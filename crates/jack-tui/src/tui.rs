@@ -57,6 +57,11 @@ const JACK_LABEL: &str = "[jack]";
 /// The environment variable a capture harness sets to pin Jack's header clock. `--record` runs
 /// must be byte-identical, so the wall clock is read only when nothing pinned it.
 const CLOCK_ENV: &str = "JACK_TUI_CLOCK";
+/// The environment variable a capture harness sets to pin the **live turn's elapsed time**.
+/// [`CLOCK_ENV`] pins only the header's wall-clock string; the status row's spinner frame is
+/// `elapsed_ms / 120`, so a recorded grid is byte-identical only when the elapsed origin is
+/// pinned too. Unset, the renderer reads its own monotonic clock as before.
+const ELAPSED_ENV: &str = "JACK_TUI_ELAPSED_MS";
 /// The gutter bar down the **full height** of Jack's reply (#319): the reply is a machine's output
 /// block, visibly distinct from the user's typed command. Unlike the old space gutter this IS
 /// copied by a drag-select — the operator's newest look supersedes #173's space-only rule for this
@@ -637,10 +642,13 @@ impl<B: Backend> TuiUi<B> {
     /// Milliseconds since the live turn started, on the same clock `draw` refreshes `elapsed_ms`
     /// from — `0` when no turn is in flight.
     fn turn_elapsed_ms(&self) -> u64 {
+        let pinned = pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref());
         self.turn_started
             .lock()
             .unwrap()
-            .map_or(0, |started| started.elapsed().as_millis() as u64)
+            .map_or(0, |started| {
+                pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
+            })
     }
 
     /// #295-U2 stall cue: record that a new token arrived for `turn` (a streamed delta), or that
@@ -1816,7 +1824,13 @@ impl<B: Backend> TuiUi<B> {
                 let row = match working {
                     Some((turn, mut metrics)) => {
                         if let Some(started) = turn_started {
-                            metrics.elapsed_ms = started.elapsed().as_millis() as u64;
+                            // A capture harness can pin the origin (#319): the spinner frame is
+                            // `elapsed_ms / 120`, so the header pin alone would leave the frame
+                            // wall-clock dependent.
+                            metrics.elapsed_ms = pinned_elapsed(
+                                std::env::var(ELAPSED_ENV).ok().as_deref(),
+                            )
+                            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         }
                         // #295 U4: the interrupt key comes from the live keymap, like the idle
                         // hints. No background-work COUNT is drawn: background sub-agents run via
@@ -2131,6 +2145,16 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
     .into_iter()
     .map(|row| Line::from(Span::styled(row, style)))
     .collect()
+}
+
+/// A pinned elapsed time in milliseconds, or `None` when a capture harness did not set
+/// [`ELAPSED_ENV`]. The renderer's spinner frame is a pure function of this number
+/// (`elapsed_ms / 120`), so pinning it makes a recorded status row reproducible; a malformed
+/// value is ignored rather than drawn as `0`, because a step the harness did not ask for must
+/// not silently become one.
+#[must_use]
+fn pinned_elapsed(pinned: Option<&str>) -> Option<u64> {
+    pinned.and_then(|p| p.trim().parse::<u64>().ok())
 }
 
 /// The timestamp in Jack's header: `HH:MM:SSZ` in UTC, or `pinned` verbatim when a capture
@@ -3544,6 +3568,13 @@ mod tests {
         // The live clock is the one nondeterministic cell in the grid; the capture harness pins
         // it, so this asserts the pin is honoured verbatim rather than re-formatted.
         assert_eq!(header_clock(Some("00:00:00Z")), "00:00:00Z");
+        // The elapsed pin is the second nondeterministic cell (the spinner frame steps every
+        // 120 ms): a valid pin is honoured, an absent or malformed one leaves the live clock in
+        // charge rather than silently drawing step 0.
+        assert_eq!(pinned_elapsed(Some("0")), Some(0));
+        assert_eq!(pinned_elapsed(Some(" 240 ")), Some(240));
+        assert_eq!(pinned_elapsed(None), None);
+        assert_eq!(pinned_elapsed(Some("soon")), None);
         let body = rows
             .iter()
             .position(|r| r.starts_with(JACK_GUTTER) && r.contains("first line"))
