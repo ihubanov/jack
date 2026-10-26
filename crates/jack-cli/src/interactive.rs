@@ -2811,6 +2811,9 @@ mod tests {
                     WorkspaceTrust::Trusted,
                 ),
                 mcp: Vec::new(),
+                // #315: this witness drives the live-output sink directly, never the built-in
+                // server, so it names the field absent exactly as the dialog runner does.
+                builtin: None,
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
                 live_output: slot,
