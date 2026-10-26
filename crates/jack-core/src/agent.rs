@@ -1255,7 +1255,7 @@ impl Agent {
         if let Some(phase) = &self.shadow_phase {
             phase.open();
         }
-        let result = self.run_with_inner(messages, observer).await;
+        let mut result = self.run_with_inner(messages, observer).await;
         // §7 (#305): this turn is over, so every loaded deferred tool ages by one — the eviction
         // clock is completed turns, not model calls, and it must tick even on a failed turn.
         if let Some(selector) = &self.selector {
@@ -1307,7 +1307,8 @@ impl Agent {
                     // tool returned could only promise a later commit; this is that commit's
                     // outcome, carried as harness feedback so the next turn — and a `--continue`
                     // session — can tell "stored" from "dropped" from "failed" without guessing.
-                    if let Some(text) = commit.receipt(verified, capture.last_failure().as_deref()) {
+                    if let Some(text) = commit.receipt(verified, capture.last_failure().as_deref())
+                    {
                         run.messages.push(Message {
                             role: Role::User,
                             content: vec![ContentBlock::Text { text }],
