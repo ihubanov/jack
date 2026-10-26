@@ -702,9 +702,17 @@ pub(crate) struct SageDecisionRecall {
 
 /// Bound on the decisions-tier call. The wire client's own socket timeouts are tens of seconds
 /// (60 s read/write); the read side must not inherit them — a mid-turn request must never block on
-/// a dead node. A healthy local node answers in milliseconds.
+/// a dead node.
+///
+/// The wire is **two** signed round-trips (embed, then query), and the observed embedding
+/// dependency alone answers in ~1.1 s (measured 2026-10-26 against the live `gte-Qwen2-1.5B`
+/// endpoint: 1.08 s for a short cue, 1.15 s for a ~700-char one). The old 1500 ms bound sat under
+/// that plus the node hop, so the tier was **slow, not dead**: one `--continue` session logged 103
+/// `recall timed out; tier left empty` lines interleaved with 30 distinct SAGE memory ids from the
+/// same process (#322 item 2 — measured on both `--debug` logs, note 17416). Five seconds covers a
+/// loaded embedder and the node hop while still bounding a wedged node.
 #[cfg(any(feature = "live-transport", feature = "tui"))]
-const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 impl SageDecisionRecall {
@@ -1256,6 +1264,117 @@ mod tests {
             jack_dynmem::RecallDeps::recall_decisions(&broken, "anything", 4).is_empty(),
             "a broken transport yields an empty tier"
         );
+    }
+
+    /// #322 item 2 — **recall after `--continue`**. The decisions tier must survive the real
+    /// embed→query latency: the observed embed dependency alone takes ~1.1 s (see
+    /// [`DECISION_RECALL_TIMEOUT`]), and the old 1500 ms bound was under that plus the node hop,
+    /// so a live session lost most recalls: 103 `recall timed out; tier left empty` lines
+    /// interleaved with 30 distinct SAGE memory ids in the same process. This drives the **real**
+    /// adapter over a scripted node whose embed step deliberately takes 1.8 s and asserts the
+    /// stored fact comes back. Under the old bound this is RED (empty tier); under the fixed bound
+    /// it is GREEN.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    #[test]
+    fn a_slow_embed_round_trip_still_returns_the_stored_fact() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        /// A JSON HTTP response with the body's own `Content-Length`.
+        fn http_json(body: &str) -> String {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        }
+
+        /// Read the head + exactly `Content-Length` body bytes, so the server's close cannot reset
+        /// the client's `read_to_end` before it sees the response (same reason as `jack-sage`'s
+        /// test helper).
+        fn read_full_request(sock: &mut std::net::TcpStream) {
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut want: Option<usize> = None;
+            loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if want.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        want = Some(pos + 4 + len);
+                    }
+                }
+                if want.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let embed = http_json(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#);
+        let query = http_json(
+            r#"{"results":[{"memory_id":"m1","content":"a durable fact","memory_type":"fact",
+                "domain_tag":"d","confidence_score":0.9}],"total_count":1,
+                "filtered":{"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+        );
+        std::thread::spawn(move || {
+            // Step 1 — the embed. Slower than the old 1500 ms bound, faster than the real
+            // endpoint's worst case. The client must wait for it.
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            read_full_request(&mut sock);
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            let _ = sock.write_all(embed.as_bytes());
+            let _ = sock.flush();
+            drop(sock);
+            // Step 2 — the query, answered immediately.
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            read_full_request(&mut sock);
+            let _ = sock.write_all(query.as_bytes());
+            let _ = sock.flush();
+        });
+
+        let config = jack_sage::HttpSageConfig {
+            endpoint: base.clone(),
+            embed_endpoint: format!("{base}/v1/embeddings"),
+            embed_model: "gte-Qwen2-1.5B-instruct".into(),
+            embedder_configured: true,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+        };
+        let live = HttpSageTransport::new(config).unwrap();
+        let transport = CliTransport::new(TransportMode::Live(live));
+        let tier = SageDecisionRecall::new(SageSurface::wrap(transport));
+
+        let items = jack_dynmem::RecallDeps::recall_decisions(&tier, "a durable fact", 4);
+        assert_eq!(
+            items.len(),
+            1,
+            "a recall that outlives the old 1500 ms bound must still return the stored fact: {items:?}"
+        );
+        assert_eq!(items[0].text, "a durable fact");
     }
 
     /// #185: with **no node** (Staging), all four kanban tools are ERRORS — never a silent

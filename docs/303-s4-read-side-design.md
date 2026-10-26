@@ -146,8 +146,11 @@ producer into the armed recall (`NoRecall` as the base when no store is armed), 
 `Agent::with_decision_tier` — deliberately **without** a jack-sage dependency. The CLI supplies
 `SageDecisionRecall` over `SageSurface::recall`: `memory_id` → `id`, `content` → `text`,
 `source = Decision`; `k == 0` and an empty cue return immediately; a `SageError` yields an empty tier.
-The blocking wire call runs on a helper thread with a **1500 ms** deadline, because the client's own
-socket timeout is 60 s and a dead node must never stall the turn path.
+The blocking wire call runs on a helper thread with a **5 s** deadline, because the client's own
+socket timeout is 60 s and a dead node must never stall the turn path. The bound must cover the real
+wire: a recall is **two** signed round-trips, and the observed embedding dependency alone answers in
+~1.1 s (1.08 s short cue / 1.15 s ~700-char cue, measured 2026-10-26), before the node hop and the
+query; the earlier 1500 ms bound was under that and every live recall timed out (#322 item 2).
 
 **Typed-link badges** (acceptance item 2): producer, renderer and both remaining parts have landed
 — ⚠ on both recalled members and `↓` on the superseded member ranked last, both derived at **read
