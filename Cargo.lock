@@ -906,6 +906,7 @@ dependencies = [
  "jack-core",
  "jack-dynmem",
  "jack-herdr",
+ "jack-hooks",
  "jack-mcp",
  "jack-peer",
  "jack-perm",

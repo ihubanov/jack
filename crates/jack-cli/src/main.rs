@@ -30,6 +30,10 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+// The generated self-map (#314): `--dump-self-map`. Unconditional — it is a default-build
+// maintainer surface, and every row it reads is ungated (the crate list, the tool registry at its
+// captured environment, the manifest, and the static vocabulary).
+mod selfmap;
 mod surface;
 // #315: the built-in MCP servers — shipped, pinned, started on first use. Gated with `turn`: both
 // consumers (the one-shot turn and the interactive launch, which implies `live-transport`) reach a
@@ -527,6 +531,16 @@ struct Cli {
     /// Print the tool array advertised to the model.
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
+
+    // Jack's own maintainer surface (#314): print the **generated self-map** — a canonical JSON
+    // map of Jack's own structure, read from the code that registers each row (the crate list,
+    // tools, the MCP-server manifest, agents, permissions, stop conditions, providers, config,
+    // skills, commands, hooks). The committed artifact is what the `self_map` tool embeds; the
+    // `self-map-drift` job regenerates it and fails when the tree moved. Hidden — a development
+    // surface, not part of Jack's user-facing CLI.
+    /// Print the generated static self-map (canonical JSON).
+    #[arg(long = "dump-self-map", hide = true)]
+    dump_self_map: bool,
 
     // Record the **current directory** as trusted (#188) and exit. This is the one-line command the
     // first-run refusal names. Jack's own design; the trust record lives in Jack's config home.
@@ -1276,6 +1290,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_tools {
         return dump::dump_tools(cli.json, &cli.disallowed_tools);
+    }
+    if cli.dump_self_map {
+        return selfmap::dump_self_map();
     }
     if cli.dump_system_prompt {
         return dump::dump_system_prompt(
