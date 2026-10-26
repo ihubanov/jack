@@ -2211,7 +2211,10 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
-    if width < 46 {
+    // The 3-row block wordmark needs MORE than 60 cells; a 60-wide frame still gets the one-row
+    // `░ JACK ░`. The boundary is INCLUSIVE at 60 — `width < 46` was the arithmetic slip that made
+    // the 60-wide assertion below unreachable, and an exclusive `< 60` would repeat it.
+    if width <= 60 {
         return vec![Line::from(Span::styled(" \u{2591} JACK \u{2591}", style))];
     }
     [
