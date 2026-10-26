@@ -310,8 +310,8 @@ fn mcp_section(root: &Path) -> Result<Value, String> {
             .insert(field.to_string(), value.trim().to_string());
     }
     let servers: Vec<Value> = rows
-        .into_iter()
-        .map(|(_, mut fields)| {
+        .into_values()
+        .map(|mut fields| {
             json!({
                 "name": fields.remove("NAME").unwrap_or_default().to_lowercase(),
                 "kind": fields.remove("KIND").unwrap_or_default(),
