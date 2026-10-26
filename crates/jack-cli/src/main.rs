@@ -1784,7 +1784,7 @@ async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) 
         call_id: "invoke-tool".into(),
         allowed_roots: add_dir.to_vec(),
         output: None,
-};
+    };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {
         Outcome::Ok { content, data } => ("ok", content, data),

@@ -643,12 +643,9 @@ impl<B: Backend> TuiUi<B> {
     /// from — `0` when no turn is in flight.
     fn turn_elapsed_ms(&self) -> u64 {
         let pinned = pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref());
-        self.turn_started
-            .lock()
-            .unwrap()
-            .map_or(0, |started| {
-                pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
-            })
+        self.turn_started.lock().unwrap().map_or(0, |started| {
+            pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
+        })
     }
 
     /// #295-U2 stall cue: record that a new token arrived for `turn` (a streamed delta), or that
@@ -1827,10 +1824,9 @@ impl<B: Backend> TuiUi<B> {
                             // A capture harness can pin the origin (#319): the spinner frame is
                             // `elapsed_ms / 120`, so the header pin alone would leave the frame
                             // wall-clock dependent.
-                            metrics.elapsed_ms = pinned_elapsed(
-                                std::env::var(ELAPSED_ENV).ok().as_deref(),
-                            )
-                            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                            metrics.elapsed_ms =
+                                pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref())
+                                    .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         }
                         // #295 U4: the interrupt key comes from the live keymap, like the idle
                         // hints. No background-work COUNT is drawn: background sub-agents run via

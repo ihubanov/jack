@@ -809,10 +809,7 @@ pub fn card_badge(
             };
             (format!("{head}  {tail}"), Tone::Error)
         }
-        ToolOutcome::Denied { .. } => (
-            format!("{head}  \u{2298} denied"),
-            Tone::Warning,
-        ),
+        ToolOutcome::Denied { .. } => (format!("{head}  \u{2298} denied"), Tone::Warning),
     }
 }
 
