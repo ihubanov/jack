@@ -17,7 +17,7 @@ crates/jack-provider/src/wire.rs:96	The `anthropic-version` request-header name 
 crates/jack-provider/src/wire.rs:97	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
 crates/jack-sandbox/src/egress.rs:23	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
 crates/jack-sandbox/src/egress.rs:36	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
-crates/jack-cli/src/main.rs:129	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2); re-landed from :117 after the four-line `mod herdr_launch;` block (#178) pushed it down, then from :121 after the three-line `mod deferred;` block (#305) pushed it down again, then from :124 after the five-line `mod builtin_mcp;` block (#315), line re-read
+crates/jack-cli/src/main.rs:133	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2); re-landed from :117 after the four-line `mod herdr_launch;` block (#178) pushed it down, then from :121 after the three-line `mod deferred;` block (#305) pushed it down again, then from :124 after the five-line `mod builtin_mcp;` block (#315), then from :129 after the four-line `mod selfmap;` block (#314), line re-read
 # ---------------------------------------------------------------------------------------------
 # jack-provider — the `AnthropicWire` adapter: protocol identifiers (#130 keep-list). Ruling 2
 # authorises the wire NAMES in code and in the crate's own tests; no prose is excused here.
