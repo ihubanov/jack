@@ -64,7 +64,7 @@ hand-maintained list.
 | `permissions` | Vocabulary only: `Decision` (`crates/jack-perm/src/lib.rs:44`), `WorkspaceTrust` (`:65`), the resolved mode spellings `PermissionMode::wire` (`crates/jack-core/src/agents.rs:192`), and the `PermissionRule` field names (`crates/jack-perm/src/lib.rs:103`). | vocabulary static; resolved mode/trust live |
 | `stop_conditions` | `TurnOutcome` (`crates/jack-core/src/stop.rs:20`), `StopCondition` (`:77`) with each variant's `plain_english()` (`:63`). | static |
 | `providers` | `Quirks::VANILLA` field values (`crates/jack-provider/src/quirks.rs:30`). The adapter **names** are deliberately absent from the published artifact: `ADAPTER_NAMES` (`crates/jack-provider/src/lib.rs:55`) carries a vendor token, and the publish-voice fence refuses any allowlist key under `generated/` — so the artifact carries quirks only, the names stay in code (allowlisted where they are written), and the live gate `ops/openai-adapter-gate.sh` is where both adapters are exercised. | quirks static; adapter names live-only |
-| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` string literal in the production region of `crates/**/*.rs`, sorted by name then `path:line`. | names/paths static; resolved values live |
+| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` name used in the production region of `crates/**/*.rs`: one row per distinct `(name, path)` pair, sorted by name then `path`. | names/paths static; resolved values live |
 | `skills` | `bundled_names()` (`crates/jack-skills/src/lib.rs:268`), `SKILL_FILE` (`:40`), and the layer labels from `SkillSource::as_str` (`:65`). | bundled names static; loaded set live |
 | `commands` | `INTERACTIVE_BUILTINS` (`crates/jack-cli/src/slash.rs`), the bundled `/orchestrate` (`:51`), and the non-interactive rule (skills only). | built-ins static; loaded plugin commands live |
 | `hooks` | The event constants and `FIRING_ORDER` (`crates/jack-hooks/src/lib.rs:50-72`). | static |
@@ -76,9 +76,17 @@ manifest as its row source, and only because MCP servers have no registry entry 
 
 **The `JACK_*` scan.** Rust has no reflection over `pub const`, so the env surface is derived by
 scanning source text: every string literal matching `^JACK_[A-Z0-9_]+$` in the production region
-(everything before the first `#[cfg(test)]` line) of every `crates/**/*.rs`, sorted by name then
-`path:line`. The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a subset;
-they are not a second source.
+(everything before the first `#[cfg(test)]` line) of every `crates/**/*.rs`, collapsed to one row
+per distinct `(name, path)` pair and sorted by name then `path`. The `*_KEYS` constants in
+`crates/jack-config/src/lib.rs:121-222` appear as a subset; they are not a second source.
+
+**No line number in a row, on purpose.** The earlier shape recorded `path:line` per literal
+occurrence. The line is an unrelated edit away from moving, nothing in the tree reads it, and
+`--check` is a byte comparison, so every branch that shifted a line anywhere in `crates/` reddened
+the drift gate for a change it did not make. The row key is therefore `(name, path)`: a rename, a
+removal, or a **new** use of a name still changes the map and still reds; only a bare line move
+does not. Dropping the field is not a loss of signal — occurrence counts and positions were never
+the contract.
 
 ## 3. The `self_map` tool (core lane)
 

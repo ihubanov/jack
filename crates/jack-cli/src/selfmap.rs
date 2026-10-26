@@ -467,13 +467,16 @@ fn config_section(root: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Every `"JACK_…"` string literal in the PRODUCTION region of `crates/**/*.rs`, sorted by name
-/// then `path:line`. The `#[cfg(test)]` cut is load-bearing: without it, test probes such as
-/// `JACK_FIRST_SET_PROBE` would enter the shipped map.
+/// Every `"JACK_…"` name used in the PRODUCTION region of `crates/**/*.rs`, one row per distinct
+/// `(name, path)` pair sorted by name then `path`. The line number is deliberately NOT recorded:
+/// it moves on every unrelated edit, nothing reads it, and recording it turned `--check` into a
+/// whole-tree line-shift tax. A rename, removal, or new use still changes this map. The
+/// `#[cfg(test)]` cut is load-bearing: without it, test probes such as `JACK_FIRST_SET_PROBE`
+/// would enter the shipped map.
 fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files)?;
-    let mut hits: Vec<(String, String, usize)> = Vec::new();
+    let mut hits: Vec<(String, String)> = Vec::new();
     for file in files {
         let text = fs::read_to_string(&file)
             .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -486,11 +489,11 @@ fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        for (line_idx, line) in production.lines().enumerate() {
+        for line in production.lines() {
             let code = strip_line_comment(line);
             for literal in string_literals(&code) {
                 if is_jack_env(literal) {
-                    hits.push((literal.to_string(), rel.clone(), line_idx + 1));
+                    hits.push((literal.to_string(), rel.clone()));
                 }
             }
         }
@@ -499,7 +502,7 @@ fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
     hits.dedup();
     Ok(hits
         .into_iter()
-        .map(|(name, file, line)| json!({"name": name, "path": file, "line": line}))
+        .map(|(name, file)| json!({"name": name, "path": file}))
         .collect())
 }
 
