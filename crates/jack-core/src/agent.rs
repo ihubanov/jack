@@ -7293,7 +7293,9 @@ mod tests {
 
         // A NEW turn re-cues: the budget is per turn, not per session.
         agent.reset_mid_turn();
-        history.push(batch("THIRDBATCH src/c.rs — the next turn has its own subject"));
+        history.push(batch(
+            "THIRDBATCH src/c.rs — the next turn has its own subject",
+        ));
         let third = agent.request_messages(&history);
         assert_eq!(
             memos(&third).len(),
