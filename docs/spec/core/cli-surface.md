@@ -171,10 +171,19 @@ note were read at `c05ab967` and are relative to that commit, not to this page's
 paths are under `crates/jack-cli/src/`. The interactive launch — no positional prompt and not the
 held session — forwards neither flag below (`main.rs:1515-1532`).
 
-- **`--fallback-model` — stated contract, followed; no divergence.** Its help text says
-  `(only with --print)` (`conformance/fixtures/core/cli-help.txt:26`; §3 row above), and the
-  interactive path builds its `AgentConfig` without it (`interactive.rs:592-596`); only the `-p`
-  turn sets it (`turn.rs:946`). Code and contract agree.
+- **`--fallback-model` — captured contract is `--print`-only; Jack diverges on the held path.**
+  The §3 Description cell is the captured reference help, `(only with --print)`
+  (`conformance/fixtures/core/cli-help.txt:26`), and it stays verbatim. The interactive TUI
+  honours that — `interactive.rs:592-596` is the `AgentConfig` literal, it sets neither field,
+  and the file carries zero `fallback_model`/`json_schema` references. The **held** stream-json
+  session does not: the shared `prepare()` (`turn.rs:790`; its doc-comment reads "Shared by the
+  single `-p` turn and the held session so both wire identically") assigns
+  `agent_config.fallback_model` at `turn.rs:946`, and `run_held` reaches it at `:495`/`:516`
+  exactly as `run_turn` does at `:214`/`:233`. It is deliberate, not a leak — `run_held`
+  explicitly destructures `fallback_model` and explicitly omits `json_schema`. No observation
+  covers reference *held* honouring, so this is a divergence from the **stated** contract,
+  unmeasured against behaviour. Declared, not resolved: removing the held forwarding (code) or
+  widening the contract (after a held probe) is outside this page.
 - **`--json-schema` — the contract is silent, so the page is amended here.** The flag's help text
   carries **no** `--print` qualifier (`cli-help.txt:35`), so nothing in the capture says what an
   interactive session does with it. What the CLI does today: the value is parsed and JSON-validated
