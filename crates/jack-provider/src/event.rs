@@ -34,6 +34,41 @@ pub struct Message {
     pub is_meta: bool,
 }
 
+/// A Jack-generated **resume event**, stored as typed transcript data rather than as marker text
+/// (#328).
+///
+/// The human-readable marker text still rides the same message — the model has to see it — so
+/// this record is **additive**: it is the authoritative source when resume decides which
+/// teammates ended, while scanning the marker text remains only as a fallback for transcripts
+/// written before this record existed. A model or tool result that merely *quotes* a marker
+/// string carries no such record, so it can never be mistaken for the real event. Because the
+/// event is a variant (not a prefix), renaming a marker constant no longer changes resume on
+/// transcripts already on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TranscriptEvent {
+    /// A background subagent was dispatched by the lead.
+    Spawned {
+        /// The spawn id minted for the child.
+        id: String,
+        /// The short description carried from the `Agent` invocation.
+        description: String,
+    },
+    /// A background subagent's report was folded back to the lead.
+    Reported {
+        /// The spawn id whose report arrived.
+        id: String,
+    },
+    /// The resume note naming the in-process teammates that ended with a restart was folded.
+    ///
+    /// The record's presence is the idempotence guard: a history already carrying it is never
+    /// re-notified.
+    TeamsEnded {
+        /// The spawn ids the note named.
+        ids: Vec<String>,
+    },
+}
+
 /// One block of message content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ContentBlock {
@@ -69,6 +104,13 @@ pub enum ContentBlock {
         /// Whether the tool reported failure.
         is_error: bool,
     },
+    /// A typed Jack resume event (#328), carried by the transcript beside the human-readable
+    /// marker text the model sees.
+    ///
+    /// It is **transcript-only**: every wire adapter drops it, exactly as it drops
+    /// [`Self::ToolResult`]'s `tool_use_result`. Resume reads it in preference to scanning marker
+    /// text.
+    Event(TranscriptEvent),
 }
 
 /// A tool the model may call, advertised in the request.

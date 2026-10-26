@@ -32,7 +32,7 @@ mod wire;
 pub use egress::{check_inference, preconnect_notice};
 pub use event::{
     ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
-    TopLogprob,
+    TopLogprob, TranscriptEvent,
 };
 #[cfg(feature = "live-transport")]
 pub use live::{RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS, MODEL_TIMEOUT_KEYS};

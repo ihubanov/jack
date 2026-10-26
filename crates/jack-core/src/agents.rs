@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
+use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition, TranscriptEvent};
 use serde_json::Value;
 
 use crate::agent::{
@@ -1449,7 +1449,14 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 SPAWNED_MARKER, handle.id, handle.description
             ),
             blocks: None,
-            transcript: None,
+            // #328: the typed resume record rides the transcript-only payload. The loop lifts it
+            // into its own typed block; resume reads that instead of parsing the marker text.
+            transcript: Some(serde_json::json!({
+                "jack_events": [TranscriptEvent::Spawned {
+                    id: handle.id.clone(),
+                    description: handle.description.clone(),
+                }],
+            })),
             is_error: false,
         }
     }
