@@ -1098,7 +1098,9 @@ pub async fn run_interactive(
                     // intercepted — Jack's system prompt tells the model to invoke user skills
                     // with the Skill tool. Its `<command-message>` expansion is #177's contract,
                     // not re-observed here.
-                    let is_builtin = matches!(word, "quit" | "exit" | "help" | "effort" | "rewind");
+                    // #314: the table lives in the ungated `slash` module so the generated
+                    // self-map can read it; this site is its consumer, not a second copy.
+                    let is_builtin = crate::slash::INTERACTIVE_BUILTINS.contains(&word);
                     let is_skill = slash_skills.iter().any(|s| s.as_str() == word);
                     if is_builtin || !is_skill {
                         // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter

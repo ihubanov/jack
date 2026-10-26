@@ -50,6 +50,13 @@ pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
 /// The bundled command this module can expand (#177).
 pub(crate) const ORCHESTRATE: &str = "orchestrate";
 
+/// The interactive built-in command table (#314): the names the interactive surface intercepts
+/// BEFORE loaded skills (`interactive.rs`). Kept here, in an ungated module, so the generated
+/// self-map can read it from a default build — a `matches!` arm inside the tui-gated module is
+/// not machine-readable. Non-interactive `-p` deliberately consults **skills only** (see
+/// [`classify`]); this table is the interactive surface's, not the non-interactive one's.
+pub(crate) const INTERACTIVE_BUILTINS: &[&str] = &["quit", "exit", "help", "effort", "rewind"];
+
 /// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
 /// (`docs/spec/agents/bundled-commands.md` §5.B; fixture
 /// `conformance/fixtures/agents/177-bundled-command-behaviour.txt` §B). Every byte is observed —

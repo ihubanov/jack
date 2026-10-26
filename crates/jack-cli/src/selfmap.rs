@@ -1,0 +1,639 @@
+//! The generated self-map (#314).
+//!
+//! `jack --dump-self-map` prints a canonical JSON map of Jack's own structure: the workspace
+//! crates, the registered tools (built-in, SAGE, and the cli-level launchers), the MCP-server
+//! manifest, the sub-agent types, the permission vocabulary, the stop conditions, the provider
+//! adapters, the config surface, the bundled skills, the interactive built-ins, and the hook
+//! events. Every row is read from the code that registers it — never from a hand-authored list.
+//!
+//! The one manifest-sourced section is `mcp_servers`: MCP servers are not in the tool registry,
+//! so `mcp-servers.lock` is their declared source (see the #314 spec, addendum §1). A green
+//! `mcp_servers` section is NOT evidence the server exists — that is the live overlay's job.
+//!
+//! Determinism: the output is canonical (sorted keys, arrays sorted by a declared key, 2-space
+//! indent, LF, trailing newline) and carries no timestamps, hostnames, cwd, user home, git refs,
+//! or process-env values. Descriptions are read with the FIXED [`DescriptionEnv::captured`]
+//! environment so `$SHELL`/cwd/git presence cannot change the artifact.
+//!
+//! The generator reads the tree relative to the current directory; the regen script
+//! (`ops/self-map-regen.sh`) runs it from the repository root. It is a development surface, not
+//! part of the user-facing CLI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde_json::{json, Value};
+
+use jack_core::{ModelChoice, PermissionMode, StopCondition, ToolAllowlist, TurnOutcome};
+use jack_perm::{Decision, WorkspaceTrust};
+use jack_skills::SkillSource;
+
+/// The hard output cap from the #314 spec.
+const MAX_BYTES: usize = 256 * 1024;
+
+/// `jack --dump-self-map` (#314). Prints only the canonical JSON on stdout; diagnostics go to
+/// stderr; any failure exits non-zero and emits no partial document.
+pub fn dump_self_map() -> ExitCode {
+    let root = match std::env::current_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("self-map: cannot read the current directory: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match build(&root) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("self-map: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn build(root: &Path) -> Result<String, String> {
+    let document = json!({
+        "schema": 1,
+        "static": {
+            "crates": crates_section(root)?,
+            "tools": tools_section(),
+            "mcp_servers": mcp_section(root)?,
+            "agents": agents_section(),
+            "permissions": permissions_section(),
+            "stop_conditions": stop_section(),
+            "providers": providers_section(),
+            "config": config_section(root)?,
+            "skills": skills_section(),
+            "commands": commands_section(),
+            "hooks": hooks_section(),
+        },
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|e| format!("cannot serialise the map: {e}"))?;
+    text.push('\n');
+    if text.len() > MAX_BYTES {
+        return Err(format!(
+            "the generated map is {} bytes, over the {MAX_BYTES}-byte cap",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
+// --- crates -----------------------------------------------------------------------------------
+
+fn crates_section(root: &Path) -> Result<Value, String> {
+    let crates_dir = root.join("crates");
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?;
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for item in entries {
+        let dir = item
+            .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?
+            .path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        let name = manifest_str(&text, "name")
+            .ok_or_else(|| format!("{} declares no package name", manifest.display()))?;
+        let description = manifest_str(&text, "description").unwrap_or_default();
+        let features = manifest_features(&text);
+        let path_deps = manifest_path_deps(&text);
+        rows.push((
+            name.clone(),
+            json!({
+                "name": name,
+                "description": description,
+                "features": features,
+                "path_deps": path_deps,
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let version = fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|t| workspace_version(&t))
+        .unwrap_or_default();
+    Ok(json!({
+        "workspace_version": version,
+        "members": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    }))
+}
+
+/// The first `key = "value"` in a manifest. `[package]` precedes `[[bin]]`, so `name` is the
+/// package name, not the binary name.
+fn manifest_str(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('#') || l.starts_with('[') {
+            continue;
+        }
+        let Some((k, rest)) = l.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let rest = rest.trim_start();
+        if let Some(rest) = rest.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The keys of the `[features]` table, in declaration order.
+fn manifest_features(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_features = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_features = l == "[features]";
+            continue;
+        }
+        if !in_features || l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = l.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() {
+                out.push(k.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// In-workspace dependency edges: every `path = "../<crate>"` in a manifest. `[[bin]] path`
+/// values point at `src/…`, so only `../` edges are kept.
+fn manifest_path_deps(text: &str) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('#') {
+            continue;
+        }
+        let Some((_, after_path)) = l.split_once("path") else {
+            continue;
+        };
+        let Some(after_eq) = after_path.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let Some(after_quote) = after_eq.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(value) = after_quote.split('"').next() else {
+            continue;
+        };
+        if value.starts_with("../") {
+            out.insert(value.to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn workspace_version(text: &str) -> Option<String> {
+    let mut in_workspace_package = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_workspace_package = l == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_package {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim() == "version" {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+// --- tools ------------------------------------------------------------------------------------
+
+fn tools_section() -> Value {
+    let env = jack_tools::description::DescriptionEnv::captured();
+    let mut set = jack_tools::default_set_with_history_in(None, &env);
+    let builtins: Vec<String> = set.names().map(str::to_string).collect();
+    crate::sage::register(&mut set);
+    let after_sage: Vec<String> = set.names().map(str::to_string).collect();
+
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for name in &builtins {
+        let description = set
+            .get(name)
+            .map(|t| t.description().to_string())
+            .unwrap_or_default();
+        let eager = jack_tools::EAGER_CORE.contains(&name.as_str());
+        rows.push((name.clone(), tool_row(name, "builtin", eager, &description)));
+    }
+    for name in &after_sage {
+        if builtins.contains(name) {
+            continue;
+        }
+        let description = set
+            .get(name)
+            .map(|t| t.description().to_string())
+            .unwrap_or_default();
+        rows.push((name.clone(), tool_row(name, "sage", false, &description)));
+    }
+    for def in crate::surface::advertised_tool_definitions(&set) {
+        if after_sage.contains(&def.name) {
+            continue;
+        }
+        rows.push((
+            def.name.clone(),
+            tool_row(&def.name, "cli", false, &def.description),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    json!({
+        "eager_core": jack_tools::EAGER_CORE,
+        "entries": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    })
+}
+
+fn tool_row(name: &str, kind: &str, eager: bool, description: &str) -> Value {
+    let first = description.lines().next().unwrap_or("").trim();
+    let summary: String = first.chars().take(240).collect();
+    json!({"name": name, "kind": kind, "eager": eager, "summary": summary})
+}
+
+// --- mcp_servers ------------------------------------------------------------------------------
+
+fn mcp_section(root: &Path) -> Result<Value, String> {
+    let path = root.join("mcp-servers.lock");
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut schema: u32 = 0;
+    let mut rows: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = l.split_once('=') else {
+            return Err(format!("{}: malformed line {l:?}", path.display()));
+        };
+        let key = key.trim();
+        if key == "MCP_SERVERS_SCHEMA" {
+            schema = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("{}: non-numeric schema", path.display()))?;
+            continue;
+        }
+        let Some(rest) = key.strip_prefix("MCP_") else {
+            return Err(format!("{}: unknown key {key}", path.display()));
+        };
+        let Some((name, field)) = rest.rsplit_once('_') else {
+            return Err(format!("{}: unknown key {key}", path.display()));
+        };
+        rows.entry(name.to_string())
+            .or_default()
+            .insert(field.to_string(), value.trim().to_string());
+    }
+    let servers: Vec<Value> = rows
+        .into_iter()
+        .map(|(_, mut fields)| {
+            json!({
+                "name": fields.remove("NAME").unwrap_or_default().to_lowercase(),
+                "kind": fields.remove("KIND").unwrap_or_default(),
+                "start": fields.remove("START").unwrap_or_default(),
+                "tools": fields.remove("TOOLS").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(json!({"schema": schema, "servers": servers}))
+}
+
+// --- agents -----------------------------------------------------------------------------------
+
+fn agents_section() -> Value {
+    let entries: Vec<Value> = jack_core::SUBAGENT_TYPES
+        .iter()
+        .map(|name| {
+            let def = jack_core::subagent_definition(Some(name));
+            let model = match def.model {
+                ModelChoice::Inherit => Value::String("inherit".to_string()),
+                ModelChoice::Named(n) => Value::String(n.to_string()),
+            };
+            let allowlist = match def.allowlist() {
+                ToolAllowlist::All => json!("all"),
+                ToolAllowlist::AllExcept(v) => json!({"all_except": v}),
+                ToolAllowlist::Only(v) => json!({"only": v}),
+            };
+            json!({
+                "name": def.agent_type,
+                "when_to_use": def.when_to_use,
+                "model": model,
+                "own_prompt": def.system.is_some(),
+                "allowlist": allowlist,
+            })
+        })
+        .collect();
+    json!({"entries": entries})
+}
+
+// --- permissions ------------------------------------------------------------------------------
+
+fn permissions_section() -> Value {
+    // Machine-checked: a variant rename breaks this match at compile time.
+    fn decision_name(d: &Decision) -> &'static str {
+        match d {
+            Decision::Allow => "allow",
+            Decision::Deny { .. } => "deny",
+            Decision::Ask { .. } => "ask",
+        }
+    }
+    fn trust_name(t: &WorkspaceTrust) -> &'static str {
+        match t {
+            WorkspaceTrust::Untrusted => "untrusted",
+            WorkspaceTrust::Trusted => "trusted",
+        }
+    }
+    let decisions = [
+        Decision::Allow,
+        Decision::Deny {
+            reason: String::new(),
+        },
+        Decision::Ask {
+            reason: String::new(),
+        },
+    ];
+    let trust = [WorkspaceTrust::Untrusted, WorkspaceTrust::Trusted];
+    let modes = [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::BypassPermissions,
+        PermissionMode::DontAsk,
+    ];
+    json!({
+        "decisions": decisions.iter().map(decision_name).collect::<Vec<_>>(),
+        "workspace_trust": trust.iter().map(trust_name).collect::<Vec<_>>(),
+        "modes": modes.iter().map(|m| m.wire()).collect::<Vec<_>>(),
+        "rule_fields": ["tool", "action", "note"],
+    })
+}
+
+// --- stop conditions --------------------------------------------------------------------------
+
+fn stop_section() -> Value {
+    fn outcome_name(o: &TurnOutcome) -> &'static str {
+        match o {
+            TurnOutcome::EndTurn => "end_turn",
+            TurnOutcome::MaxTurns => "max_turns",
+            TurnOutcome::StopCondition(_) => "stop_condition",
+            TurnOutcome::Aborted => "aborted",
+            TurnOutcome::StopGatePrevented => "stop_gate_prevented",
+        }
+    }
+    fn condition_name(c: &StopCondition) -> &'static str {
+        match c {
+            StopCondition::StreamedToolCallLost => "streamed_tool_call_lost",
+            StopCondition::NarratedToolCall => "narrated_tool_call",
+        }
+    }
+    let outcomes = [
+        TurnOutcome::EndTurn,
+        TurnOutcome::MaxTurns,
+        TurnOutcome::StopCondition(StopCondition::NarratedToolCall),
+        TurnOutcome::Aborted,
+        TurnOutcome::StopGatePrevented,
+    ];
+    let conditions = [
+        StopCondition::StreamedToolCallLost,
+        StopCondition::NarratedToolCall,
+    ];
+    json!({
+        "outcomes": outcomes.iter().map(outcome_name).collect::<Vec<_>>(),
+        "conditions": conditions
+            .iter()
+            .map(|c| json!({"name": condition_name(c), "plain_english": c.plain_english()}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+// --- providers --------------------------------------------------------------------------------
+
+fn providers_section() -> Value {
+    let quirks = jack_provider::Quirks::VANILLA;
+    json!({
+        "adapters": jack_provider::ADAPTER_NAMES,
+        "quirks": {
+            "no_stream_toolcalls": quirks.no_stream_toolcalls,
+            "narrates_instead_of_calling": quirks.narrates_instead_of_calling,
+        },
+    })
+}
+
+// --- config -----------------------------------------------------------------------------------
+
+fn config_section(root: &Path) -> Result<Value, String> {
+    let layers =
+        jack_config::SettingsLayers::resolve(Path::new("<cwd>"), Path::new("<config-home>"));
+    let env_names = scan_jack_env(root)?;
+    Ok(json!({
+        "config_home_dir": jack_config::JACK_CONFIG_DIR_NAME,
+        "layers": {
+            "managed": layers.managed.to_string_lossy().to_string(),
+            "user": layers.user.to_string_lossy().to_string(),
+            "project": layers.project.to_string_lossy().to_string(),
+            "local": layers.local.to_string_lossy().to_string(),
+        },
+        "trust_record": jack_config::TRUST_RECORD_NAME,
+        "env_names": env_names,
+    }))
+}
+
+/// Every `"JACK_…"` string literal in the PRODUCTION region of `crates/**/*.rs`, sorted by name
+/// then `path:line`. The `#[cfg(test)]` cut is load-bearing: without it, test probes such as
+/// `JACK_FIRST_SET_PROBE` would enter the shipped map.
+fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut files)?;
+    let mut hits: Vec<(String, String, usize)> = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let production = match text.find("#[cfg(test)]") {
+            Some(cut) => &text[..cut],
+            None => &text[..],
+        };
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (line_idx, line) in production.lines().enumerate() {
+            let code = strip_line_comment(line);
+            for literal in string_literals(&code) {
+                if is_jack_env(literal) {
+                    hits.push((literal.to_string(), rel.clone(), line_idx + 1));
+                }
+            }
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    Ok(hits
+        .into_iter()
+        .map(|(name, file, line)| json!({"name": name, "path": file, "line": line}))
+        .collect())
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for item in entries {
+        let path = item
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                continue;
+            }
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Cut a `//` line comment while respecting string literals on the same line.
+fn strip_line_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn string_literals(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let content_start = start + c.len_utf8();
+        let mut end = None;
+        while let Some((i, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                continue;
+            }
+            if ch == '"' {
+                end = Some(i);
+                break;
+            }
+        }
+        match end {
+            Some(i) => out.push(&line[content_start..i]),
+            None => break,
+        }
+    }
+    out
+}
+
+fn is_jack_env(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("JACK_") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+// --- skills -----------------------------------------------------------------------------------
+
+fn skills_section() -> Value {
+    let sources: Vec<&str> = [
+        SkillSource::Bundled,
+        SkillSource::Managed,
+        SkillSource::User,
+        SkillSource::Project,
+        SkillSource::Plugin,
+    ]
+    .iter()
+    .map(|s| s.as_str())
+    .collect();
+    json!({
+        "bundled": jack_skills::bundled_names(),
+        "file": jack_skills::SKILL_FILE,
+        "sources": sources,
+    })
+}
+
+// --- commands ---------------------------------------------------------------------------------
+
+fn commands_section() -> Value {
+    json!({
+        "interactive_builtins": crate::slash::INTERACTIVE_BUILTINS,
+        "non_interactive": {
+            "builtins": Vec::<String>::new(),
+            "rule": "skills only",
+        },
+        "bundled": [crate::slash::ORCHESTRATE],
+    })
+}
+
+// --- hooks ------------------------------------------------------------------------------------
+
+fn hooks_section() -> Value {
+    use jack_hooks as hooks;
+    json!({
+        "events": [
+            hooks::SESSION_START,
+            hooks::USER_PROMPT_SUBMIT,
+            hooks::PRE_TOOL_USE,
+            hooks::POST_TOOL_USE,
+            hooks::STOP,
+            hooks::SESSION_END,
+            hooks::NOTIFICATION,
+            hooks::SUBAGENT_STOP,
+            hooks::PRE_COMPACT,
+            hooks::SUBAGENT_START,
+        ],
+        "firing_order": hooks::FIRING_ORDER,
+    })
+}
