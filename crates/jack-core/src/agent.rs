@@ -610,6 +610,72 @@ pub struct RunResult {
     /// and a hand-off turn (§13.11) all leave it `false`; §13 commits staged facts only when it is
     /// true. With the gate off this is `!handoff`, which is exactly the pre-S3 behaviour.
     pub verified: bool,
+    /// #313: the provider-side facts of the **final** model turn. The transcript keeps only text
+    /// and tool calls, so a turn that carried neither leaves no record of *why* — the run would
+    /// report an empty message with nothing behind it. These ride the result instead.
+    pub last_turn: LastTurnFacts,
+}
+
+/// #313: what the provider said about the loop's final turn — the facts the transcript cannot
+/// hold. `stop_reason` is the wire's own answer; `thinking_chars` is how much **hidden
+/// reasoning** the turn streamed (display-only, #T-24, so it is not in the message, but on a
+/// reasoning model it is billed against the output budget and can consume all of it).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LastTurnFacts {
+    /// The wire's stop reason, when the stream supplied one.
+    pub stop_reason: Option<StopReason>,
+    /// Characters of hidden reasoning the turn streamed.
+    pub thinking_chars: usize,
+}
+
+impl LastTurnFacts {
+    /// The stop reason in wire spelling — diagnostic detail, never UI text.
+    #[must_use]
+    pub(crate) fn stop_word(&self) -> &'static str {
+        match self.stop_reason {
+            Some(StopReason::EndTurn) => "end_turn",
+            Some(StopReason::MaxTokens) => "max_tokens",
+            Some(StopReason::StopSequence) => "stop_sequence",
+            Some(StopReason::ToolUse) => "tool_use",
+            Some(StopReason::Other(_)) => "other",
+            None => "none",
+        }
+    }
+
+    /// #313: plain English naming **why** a turn carried no content blocks. This is the sentence
+    /// that turns a silent `final=0 blocks` into a cause an operator (and the lead's next
+    /// dispatch decision) can act on.
+    #[must_use]
+    pub fn empty_cause(&self) -> String {
+        match (&self.stop_reason, self.thinking_chars) {
+            (Some(StopReason::MaxTokens), n) if n > 0 => format!(
+                "the output token limit (max_tokens) was reached inside the model's hidden \
+                 reasoning: {n} chars of thinking, 0 chars of text"
+            ),
+            (Some(StopReason::MaxTokens), _) => {
+                "the output token limit (max_tokens) was reached before any text was written".into()
+            }
+            (Some(StopReason::EndTurn), n) if n > 0 => format!(
+                "the model answered only in hidden reasoning ({n} chars of thinking) and wrote no \
+                 text"
+            ),
+            (Some(StopReason::ToolUse), _) => {
+                "the stream announced a tool call but carried none".into()
+            }
+            (Some(_), n) if n > 0 => format!(
+                "the turn stopped ({}) after {n} chars of hidden reasoning and no text",
+                self.stop_word()
+            ),
+            (Some(_), _) => format!(
+                "the turn stopped ({}) without producing any content",
+                self.stop_word()
+            ),
+            (None, n) if n > 0 => format!(
+                "the stream ended before a stop reason, carrying only {n} chars of hidden reasoning"
+            ),
+            (None, _) => "the stream ended before a stop reason and carried no content".into(),
+        }
+    }
 }
 
 /// #193: a turn that ended (`EndTurn`) but whose final assistant message carried **zero content
@@ -1411,6 +1477,9 @@ impl Agent {
         let mut used: Vec<crate::verify::ToolCall> = Vec::new();
         let mut blocked_once = false;
         let mut force_non_stream = false;
+        // #313: the provider-side facts of the last turn seen. The transcript cannot hold them,
+        // so a run that ends on an empty message would otherwise have nothing to cite.
+        let mut last_turn = LastTurnFacts::default();
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -1421,6 +1490,7 @@ impl Agent {
                     outcome: TurnOutcome::Aborted,
                     turns,
                     verified: false,
+                    last_turn,
                 });
             }
             if self.config.max_turns.is_some_and(|max| turns >= max) {
@@ -1429,6 +1499,7 @@ impl Agent {
                     outcome: TurnOutcome::MaxTurns,
                     turns,
                     verified: false,
+                    last_turn,
                 });
             }
 
@@ -1517,6 +1588,22 @@ impl Agent {
                 turns += 1;
             }
 
+            // #313: keep the provider's own account of this turn. A zero-block turn is the one
+            // shape that leaves nothing in the transcript, so the loop must say out loud what the
+            // wire said — otherwise `final=0 blocks` is the whole story an operator ever gets.
+            last_turn = LastTurnFacts {
+                stop_reason: turn.stop_reason.clone(),
+                thinking_chars: turn.thinking_chars,
+            };
+            if turn.blocks.is_empty() {
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={}",
+                    last_turn.stop_word(),
+                    last_turn.thinking_chars,
+                    last_turn.empty_cause(),
+                ));
+            }
+
             messages.push(Message {
                 role: Role::Assistant,
                 content: turn.blocks.clone(),
@@ -1602,6 +1689,7 @@ impl Agent {
                         outcome: TurnOutcome::Aborted,
                         turns,
                         verified: false,
+                        last_turn,
                     });
                 }
                 continue;
@@ -1632,6 +1720,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    last_turn,
                 });
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
@@ -1668,6 +1757,7 @@ impl Agent {
                     outcome: TurnOutcome::StopGatePrevented,
                     turns,
                     verified: false,
+                    last_turn,
                 });
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
@@ -1678,6 +1768,7 @@ impl Agent {
                 outcome,
                 turns,
                 verified,
+                last_turn,
             });
         }
     }

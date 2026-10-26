@@ -1519,14 +1519,18 @@ async fn run_child_for_report(
     }
 }
 
-/// #313: one `--debug` line per child run pass.
+/// #313: one `--debug` line per child run pass. The final two fields carry the **provider's** own
+/// account of the last turn, so an empty-ended child is never just `final=0 blocks`.
 fn log_child_end(label: &str, pass: &str, result: &RunResult) {
     jack_provider::debug::log(&format!(
-        "subagent-end label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} final={}",
+        "subagent-end label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} final={} \
+         stop_reason={} thinking_chars={}",
         result.outcome,
         result.turns,
         last_assistant_text(&result.messages).chars().count(),
         final_shape(&result.messages),
+        result.last_turn.stop_word(),
+        result.last_turn.thinking_chars,
     ));
 }
 
@@ -1618,13 +1622,33 @@ fn final_report(result: &RunResult) -> String {
             "{SALVAGED_PREFIX} ({}); this is the last text it wrote]\n\n{earlier}",
             end_reason(result)
         ),
-        None => format!(
-            "subagent ended without a report: {} after {} rounds; its last message held {}",
-            end_reason(result),
-            result.turns,
-            final_shape(&result.messages)
-        ),
+        // #313: when the last message itself is empty, the provider's own account of that turn is
+        // the reason. Without it the lead sees `0 blocks` and re-dispatches the same child.
+        None => match final_is_empty(&result.messages) {
+            true => format!(
+                "subagent ended without a report: {} after {} rounds; its last message held {} — {}",
+                end_reason(result),
+                result.turns,
+                final_shape(&result.messages),
+                result.last_turn.empty_cause()
+            ),
+            false => format!(
+                "subagent ended without a report: {} after {} rounds; its last message held {}",
+                end_reason(result),
+                result.turns,
+                final_shape(&result.messages)
+            ),
+        },
     }
+}
+
+/// #313: whether the final assistant message carries no content block at all.
+fn final_is_empty(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .is_none_or(|message| message.content.is_empty())
 }
 
 fn subagent_error(err: &ProviderError) -> String {
@@ -2918,7 +2942,64 @@ mod report_313_tests {
             outcome,
             turns,
             verified: false,
+            last_turn: Default::default(),
         }
+    }
+
+    /// #313: the run shape the live trial produced — the output cap landed inside the model's
+    /// hidden reasoning, so the final message is empty and the wire still said `max_tokens`.
+    fn capped_while_thinking(messages: Vec<Message>, turns: u32) -> RunResult {
+        RunResult {
+            last_turn: crate::agent::LastTurnFacts {
+                stop_reason: Some(StopReason::MaxTokens),
+                thinking_chars: 910,
+            },
+            ..result(messages, TurnOutcome::EndTurn, turns)
+        }
+    }
+
+    #[test]
+    fn an_empty_turn_names_the_output_cap_and_the_hidden_reasoning_behind_it() {
+        // The #313 live shape: `final=0 blocks`, `outcome=EndTurn`, and nothing in the message to
+        // explain either. The provider's stop reason and the reasoning it burned are the cause,
+        // and the lead must read them in the tool result — not re-dispatch the same child.
+        let run = capped_while_thinking(vec![user("task"), assistant(vec![])], 38);
+        let report = final_report(&run);
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
+        assert!(report.contains("after 38 rounds"), "{report}");
+        assert!(
+            report.contains("0 blocks (0 text, 0 tool calls)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("output token limit (max_tokens)"),
+            "{report}"
+        );
+        assert!(report.contains("910 chars of thinking"), "{report}");
+        assert!(report.contains("0 chars of text"), "{report}");
+    }
+
+    #[test]
+    fn an_empty_but_uncapped_turn_says_the_model_answered_only_in_reasoning() {
+        let run = RunResult {
+            last_turn: crate::agent::LastTurnFacts {
+                stop_reason: Some(StopReason::EndTurn),
+                thinking_chars: 400,
+            },
+            ..result(
+                vec![user("task"), assistant(vec![])],
+                TurnOutcome::EndTurn,
+                4,
+            )
+        };
+        let report = final_report(&run);
+        assert!(
+            report.contains("answered only in hidden reasoning (400 chars of thinking)"),
+            "{report}"
+        );
     }
 
     #[test]

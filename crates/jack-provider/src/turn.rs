@@ -35,6 +35,12 @@ pub struct AssistantTurn {
     /// Per-token log probabilities, if the provider reported them (#206/#208). `None` when no
     /// [`Event::Logprobs`] frame arrived.
     pub logprobs: Option<Vec<LogprobEntry>>,
+    /// #313: characters of **hidden reasoning** the provider streamed. Thinking is display-only
+    /// (#T-24) and is deliberately not assembled into `blocks` — but a reasoning model's thinking
+    /// tokens are billed against `max_tokens`, so a turn that spent its whole output budget in
+    /// this channel arrives with an **empty** `blocks` and no other trace of why. Counting it here
+    /// is what lets the loop name that cause instead of reporting a silent empty turn.
+    pub thinking_chars: usize,
 }
 
 /// In-progress accumulation for one content block.
@@ -60,6 +66,7 @@ pub struct TurnAssembler {
     stop_reason: Option<StopReason>,
     usage: Option<Usage>,
     logprobs: Option<Vec<LogprobEntry>>,
+    thinking_chars: usize,
 }
 
 impl TurnAssembler {
@@ -76,8 +83,10 @@ impl TurnAssembler {
             }
             Event::TextDelta { text } => self.text.push_str(text),
             // Thinking is display-only (#T-24): it is streamed straight to the observer and is
-            // not assembled into the turn's content blocks.
-            Event::ThinkingDelta { .. } => {}
+            // not assembled into the turn's content blocks. #313: its size is still counted,
+            // because thinking tokens consume the turn's output budget and are the only evidence
+            // left when a cap lands inside this channel.
+            Event::ThinkingDelta { text } => self.thinking_chars += text.chars().count(),
             Event::ToolCallDelta {
                 id,
                 name,
@@ -153,6 +162,7 @@ impl TurnAssembler {
             stop_reason: self.stop_reason,
             usage: self.usage,
             logprobs: self.logprobs,
+            thinking_chars: self.thinking_chars,
         }
     }
 
