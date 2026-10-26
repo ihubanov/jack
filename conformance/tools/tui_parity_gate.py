@@ -101,6 +101,21 @@ ECHO_WAIT = 5.0           # seconds to wait for typed keystrokes to be echoed in
 # timing-dependent and even reference-vs-reference diverges.
 MOCK_REPLY = "PARITYOK"
 
+# #321: the ONE set of render pins a capture applies so a frame depends on WHAT was drawn, not WHEN
+# it was captured. `JACK_TUI_CLOCK` pins the `[jack] HH:MM:SSZ` header string; `JACK_TUI_ELAPSED_MS`
+# pins the live turn's elapsed origin, from which the status row derives its spinner frame
+# (`elapsed_ms / 120`). Both axes are required — a clock-only pin still steps the frame between two
+# captures 120ms apart. The renderer honours both verbatim and ignores a malformed value, so the
+# value here is the whole contract.
+PINNED_RENDER_ENV = {"JACK_TUI_CLOCK": "00:00:00Z", "JACK_TUI_ELAPSED_MS": "0"}
+
+
+def _render_pins_ok(pins: dict) -> bool:
+    """#321: both pin axes present and non-empty. A clock-only set is NOT ok — it leaves the
+    status row's frame index to capture timing, which is the half a mask cannot recover."""
+    need = ("JACK_TUI_CLOCK", "JACK_TUI_ELAPSED_MS")
+    return all(isinstance(pins.get(k), str) and pins[k].strip() for k in need)
+
 
 # --- normalisation: mask ONLY legitimate differences ------------------------------------------
 # The whole point of the gate is that these do NOT mask what the screen CONTAINS.
@@ -119,11 +134,18 @@ _LAUNCHER = re.compile(r"^\[(?:beast-sage|peering|claude-local)\]")
 # The working spinner's VERB is random per run ("Cogitating…", "Pondering…") — same glyph, random
 # word, and it carries a trailing status ("(Checking work before concluding…… 2/4 · thinking)").
 # Mask the whole line; a side with NO spinner still diverges because the row is absent.
+#
+# #321: a mask is not a pin, so this mask stays beside the pin rather than being replaced by it.
+# `PINNED_RENDER_ENV` removes the FRAMEWORK-owned half — the elapsed frame index, which our
+# renderer exposes as a knob. It cannot reach the REFERENCE-side half: that verb is model output on
+# a third-party binary with no knob, so a masked row is the only way to compare the region at all.
 _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
 # From #319 stage 2 the working status is Jack's OWN row (`jack ▸ ▖ Thinking…`) instead of the
 # reference's `✻ <Verb>…`: a lead-anchored `jack ▸ ` marker, a QUADRANT-block spinner glyph, and a
 # verb carrying the trailing ellipsis. It masks to the SAME `<SPINNER>` marker so the declared
-# non-comparison region is identical on both sides. The predicate is deliberately narrow — the
+# non-comparison region is identical on both sides. The elapsed pin (#321) fixes the FRAME INDEX
+# on Jack's side only; the verb/status text has no counterpart on the reference, so the mask stays.
+# The predicate is deliberately narrow — the
 # quadrant glyph plus the trailing ellipsis — because `jack ▸ ` also opens ordinary reply rows, and
 # a reply swallowed as process noise would hide a real content difference (the self-test's
 # negative arm watches exactly that).
@@ -1588,13 +1610,26 @@ def self_test():
             else:
                 bad(f"a mock-tool mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # #321: the pins are a SET. Deleting either key silently unpins a fixture — the failure mode
+    # is a green gate over a grid that embedded the capture time — so both arms assert on the
+    # mutable set and on the validator, not on prose.
+    if _render_pins_ok(PINNED_RENDER_ENV):
+        ok("the render pin set carries BOTH axes: header clock and elapsed spinner frame (#321)")
+    else:
+        bad(f"the render pin set must carry both axes, got {PINNED_RENDER_ENV!r}")
+    if not _render_pins_ok({"JACK_TUI_CLOCK": "00:00:00Z"}):
+        ok("a clock-only pin set is rejected (the elapsed axis is not optional)")
+    else:
+        bad("a clock-only pin set must be rejected: the status row would step with capture timing")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
         return 1
     print("SELF-TEST PASS: normalisation masks legible noise and keeps content; the diff fires on a "
           "diverged step, an empty grid, and an exit mismatch; the U6 tool turn emits a tool_use "
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
-          "that keeps the call row normalisation erases, and --diff ignores the sidecar.")
+          "that keeps the call row normalisation erases, --diff ignores the sidecar, and the "
+          "render pin set carries both the header clock and the elapsed spinner frame.")
     return 0
 
 
@@ -1737,10 +1772,14 @@ def main(argv):
         # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
         # SSE body a judge POST cannot parse) refuses at once and fails open to None.
         "JACK_JUDGE_URL": "http://127.0.0.1:9",
-        # #319: Jack's `[jack] HH:MM:SSZ` header reads the wall clock once per message. A compared
-        # frame must not depend on WHEN it was captured, so pin it here as well as in the capture
-        # harness; the renderer honours the value verbatim.
-        "JACK_TUI_CLOCK": "00:00:00Z",
+        # #321: both render pins travel as ONE set — see `PINNED_RENDER_ENV`. Jack's
+        # `[jack] HH:MM:SSZ` header reads the wall clock once per message and the status row's
+        # spinner frame is `elapsed_ms / 120`, so a clock-only pin still depends on WHEN the frame
+        # was captured. This pins the FRAME, not the verdict: after a `submit`, `project_post_turn`
+        # compares only `prompt_in_transcript`/`composer_cleared`, so even the pinned status row is
+        # outside today's compared slice — the pin exists so a future live-grid compare is not
+        # timing-dependent, and changes no verdict today.
+        **PINNED_RENDER_ENV,
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of
