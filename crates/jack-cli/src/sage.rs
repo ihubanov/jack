@@ -707,9 +707,10 @@ pub(crate) struct SageDecisionRecall {
 /// The wire is **two** signed round-trips (embed, then query), and the observed embedding
 /// dependency alone answers in ~1.1 s (measured 2026-10-26 against the live `gte-Qwen2-1.5B`
 /// endpoint: 1.08 s for a short cue, 1.15 s for a ~700-char one). The old 1500 ms bound sat under
-/// that plus the node hop, so a live recall **never** returned: one `--continue` session logged
-/// `recall timed out; tier left empty` 103 times and zero successes (#322 item 2). Five seconds
-/// covers a loaded embedder and the node hop while still bounding a wedged node.
+/// that plus the node hop, so the tier was **slow, not dead**: one `--continue` session logged 103
+/// `recall timed out; tier left empty` lines interleaved with 30 distinct SAGE memory ids from the
+/// same process (#322 item 2 — measured on both `--debug` logs, note 17416). Five seconds covers a
+/// loaded embedder and the node hop while still bounding a wedged node.
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1268,7 +1269,8 @@ mod tests {
     /// #322 item 2 — **recall after `--continue`**. The decisions tier must survive the real
     /// embed→query latency: the observed embed dependency alone takes ~1.1 s (see
     /// [`DECISION_RECALL_TIMEOUT`]), and the old 1500 ms bound was under that plus the node hop,
-    /// so a live session's tier was always empty (103/103 timeouts). This drives the **real**
+    /// so a live session lost most recalls: 103 `recall timed out; tier left empty` lines
+    /// interleaved with 30 distinct SAGE memory ids in the same process. This drives the **real**
     /// adapter over a scripted node whose embed step deliberately takes 1.8 s and asserts the
     /// stored fact comes back. Under the old bound this is RED (empty tier); under the fixed bound
     /// it is GREEN.
