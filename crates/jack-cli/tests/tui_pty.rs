@@ -3747,6 +3747,72 @@ fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     sess.quit();
 }
 
+/// GATE 59 (#325) — a provider failure is a TRANSCRIPT row, never painted onto the input line.
+///
+/// The provider arm used to `eprintln!` its sentence while the TUI owned the alternate screen.
+/// ratatui parks the cursor at the composer caret every frame, so the raw write landed on the
+/// input row, and the following frames — diffed against ratatui's own buffer — never repainted
+/// those cells, leaving `❯ error: provider: …` over the composer for the rest of the session.
+/// The same 504 the U3 gate uses, so the failure path is the shipped one; the positive half
+/// proves the sentence still reaches the transcript, and the negative half is the defect.
+#[test]
+fn gate59_a_provider_error_is_never_painted_onto_the_input_line() {
+    let _serial = pty_lock();
+    let home = private_home("325");
+    let base = serve_http_status("504 Gateway Timeout", "upstream timed out");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // This gate's subject is PLACEMENT, not the count, so it waits on the product-owned template
+    // and never re-types `TRANSIENT_ATTEMPTS` — the same stale-pin rule gate58 states above. The
+    // grid is flattened before matching so a wrapped row still counts.
+    const PREFIX: &str = "[error] provider: model call failed: HTTP 504 after ";
+    await_or_block!(
+        sess.wait_until(|s| flat_grid(s).contains(PREFIX)),
+        "the provider-error transcript row never rendered (#290):\n{}",
+        sess.grid_text()
+    );
+
+    // Positive half: the sentence is a transcript notice.
+    assert!(
+        flat_grid(&sess).contains("[error] provider:"),
+        "the `[error]` transcript row regressed (#290):\n{}",
+        sess.grid_text()
+    );
+    // The defect: the same text on the composer row. `composer_row_index` must still find the
+    // prompt (`❯`) after the error: a raw stderr write that overwrote the glyph itself would make
+    // `composer_row()` fall back to `""` and pass the negative half vacuously — so the prompt's
+    // absence is itself the defect and must RED, not default.
+    let composer_idx = sess
+        .composer_row_index()
+        .expect("the composer prompt vanished after the provider error (#325)");
+    let composer = sess.grid_rows()[composer_idx].clone();
+    assert!(
+        !composer.contains("error:") && !composer.contains("provider:"),
+        "the provider error was painted ONTO the input line (#325): {composer:?}\n\
+         full grid:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!("composer_row={composer:?}"));
+    sess.quit();
+}
+
+/// The grid with every run of whitespace collapsed to one space — template matching that must
+/// survive a row that wrapped.
+fn flat_grid(s: &Session) -> String {
+    s.grid_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// #295 U3: the same direct-fd-2 discipline as [`witness`] (libtest hides a PASSING test's
 /// captured output), with this slice's tag so the CI trace carries the rendered status-row text.
 fn witness_u3(line: &str) {

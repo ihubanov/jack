@@ -8,11 +8,21 @@
 //!
 //! [`Transport::send`] is **synchronous** — it returns a reader the adapter decodes frame by
 //! frame — while `reqwest` is async, and the agent loop already runs inside a `tokio`
-//! runtime. Calling `block_on` there would panic, so the request runs on its own thread with
-//! its own current-thread runtime and streams the response body into a channel-backed reader.
-//! Setup failures (connect, non-2xx) are reported back before the reader is returned; a
-//! mid-stream failure surfaces as an `io::Error` from the reader, which the decoder maps to a
+//! runtime. Calling `block_on` there would panic, so the request runs on its own thread and
+//! streams the response body into a channel-backed reader. Setup failures (connect, non-2xx)
+//! are reported back before the reader is returned; a mid-stream failure surfaces as an
+//! `io::Error` from the reader, which the decoder maps to a
 //! [`ProviderError`](crate::ProviderError).
+//!
+//! ## One runtime per transport, not per request (#325)
+//!
+//! The request thread used to build a **fresh** current-thread runtime and drop it when the
+//! body ended. `reqwest`'s client pools keep-alive connections, and hyper drives each pooled
+//! connection from a task on the runtime that dispatched it — so the next request handed that
+//! idle socket by the pool failed with `dispatch task is gone: runtime dropped the dispatch
+//! task`. A sub-agent sharing the lead's transport hit this 11 times in one session. The
+//! runtime therefore belongs to the transport: it outlives every request, so pooled
+//! connections keep a live driver for as long as the client that owns them.
 //!
 //! ## The request deadline (#206)
 //!
@@ -31,6 +41,7 @@
 
 use std::io::{self, BufRead, Read};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::wire::{AnthropicWire, Transport, WireRequest};
@@ -142,6 +153,11 @@ fn log_no_response(attempt: Option<u32>) {
 pub struct ReqwestTransport {
     client: reqwest::Client,
     timeouts: RequestTimeouts,
+    /// #325: **one** runtime for the life of the transport. Hyper drives a pooled connection
+    /// from a task on the runtime that dispatched it, so a runtime that dies with a single
+    /// request leaves the pool holding sockets whose dispatch task is gone. `None` only after
+    /// [`Drop`] has taken it.
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
 }
 
 impl ReqwestTransport {
@@ -169,7 +185,21 @@ impl ReqwestTransport {
             .pool_idle_timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(format!("reqwest client: {e}")))?;
-        Ok(Self { client, timeouts })
+        // Multi-thread: the lead and every sub-agent share this transport and can have requests
+        // in flight at the same time, and `block_on` on a multi-threaded runtime is legal from
+        // any number of plain threads. Two workers are enough to drive the connections without
+        // the I/O driver becoming the serialisation point.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("jack-provider")
+            .enable_all()
+            .build()
+            .map_err(|e| ProviderError::Transport(format!("runtime: {e}")))?;
+        Ok(Self {
+            client,
+            timeouts,
+            runtime: Some(Arc::new(runtime)),
+        })
     }
 }
 
@@ -203,17 +233,13 @@ impl ReqwestTransport {
         // Reports the setup outcome (headers received / connect failed) back to this thread.
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), ProviderError>>();
 
+        // #325: the transport's ONE runtime, cloned into the request thread — never a new one.
+        let Some(runtime) = self.runtime.as_ref().map(Arc::clone) else {
+            return Err(ProviderError::Transport(
+                "transport runtime is gone (#325)".into(),
+            ));
+        };
         std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(ProviderError::Transport(format!("runtime: {e}"))));
-                    return;
-                }
-            };
             runtime.block_on(async move {
                 let mut builder = client.request(reqwest::Method::POST, &request.url);
                 for (name, value) in &request.headers {
@@ -333,6 +359,30 @@ impl ReqwestTransport {
             Err(_) => Err(ProviderError::Transport(
                 "transport thread exited before responding".into(),
             )),
+        }
+    }
+}
+
+/// #325: a `tokio::runtime::Runtime` may **not** be dropped inside an async context — its
+/// shutdown blocks, which tokio refuses there and panics. The transport is held behind an `Arc`
+/// that the session drops at teardown, *inside* the `#[tokio::main]` runtime, so the last
+/// reference must be released on a plain thread. Same discipline as
+/// `jack_dynmem::thread_judge::LiveTransport`; off the async path the drop is direct.
+impl Drop for ReqwestTransport {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // `spawn` failing means thread exhaustion, and on `Err` it drops the closure — with it
+            // the runtime — on THIS thread, i.e. inside the async context this hand-off exists to
+            // avoid, so it would panic there. That state is unrecoverable anyway, so the error is
+            // deliberately not papered over with a second panic site.
+            let _ = std::thread::Builder::new()
+                .name("jack-provider-rt-drop".to_string())
+                .spawn(move || drop(runtime));
+        } else {
+            drop(runtime);
         }
     }
 }
@@ -474,6 +524,7 @@ mod tests {
     use crate::{ContentBlock, Provider, Request, StopReason, TurnAssembler};
     use std::io::Write;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TEXT_TURN: &str =
         include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
@@ -531,6 +582,126 @@ mod tests {
 
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(turn.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
+    }
+
+    /// A keep-alive server that answers successive requests on ONE socket and COUNTS accepts.
+    ///
+    /// Each accepted socket is held open by the thread serving it: a closed socket forces the
+    /// client to open a new connection, which would turn a pooling failure into a second accept
+    /// and make the assertion below look like a pass for the wrong reason.
+    fn serve_keep_alive(body: &'static str, accepts: Arc<AtomicUsize>) -> String {
+        // Drain exactly one HTTP request — headers and the `Content-Length` body — so the next
+        // read starts on the next request line instead of inside this request's JSON.
+        fn drain_request(sock: &mut std::net::TcpStream) -> io::Result<()> {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
+                    let head = String::from_utf8_lossy(&buf[..end + 4]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let have = buf.len() - (end + 4);
+                    let mut rest = vec![0u8; len.saturating_sub(have)];
+                    sock.read_exact(&mut rest)?;
+                    return Ok(());
+                }
+                let n = sock.read(&mut chunk)?;
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            accepts.fetch_add(1, Ordering::SeqCst);
+            // Serve EVERY request arriving on this socket. The serving thread holds the socket
+            // open, which is the park: dropping it would close the connection and force a second
+            // accept even when the client correctly reused this one.
+            std::thread::spawn(move || loop {
+                if drain_request(&mut sock).is_err() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                if sock.write_all(response.as_bytes()).is_err() || sock.flush().is_err() {
+                    return;
+                }
+            });
+        });
+        format!("http://{addr}")
+    }
+
+    /// GATE (#325) — two back-to-back requests through ONE transport reuse one live connection.
+    ///
+    /// This is the sub-agent shape: every child is handed the lead's `Arc<dyn Transport>`. A
+    /// per-request runtime dropped the pool's dispatch task when the first request finished, so
+    /// the pool's idle socket no longer had a driver and the second request failed with
+    /// `dispatch task is gone: runtime dropped the dispatch task`. The server counts accepts, so
+    /// the assertion is on the MECHANISM: **one** live connection reused. Two accepts would mean
+    /// the connection was closed and pooling was disabled — a change that hides the symptom
+    /// without keeping the client alive, and must not read as this cure.
+    #[test]
+    fn two_back_to_back_requests_share_one_live_connection() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let base_url = serve_keep_alive(TEXT_TURN, Arc::clone(&accepts));
+        let wire =
+            AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));
+        // The caller-side runtime is unrelated to the transport's own.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for attempt in 1..=2 {
+            let request = Request {
+                model: "m".into(),
+                system: None,
+                messages: vec![],
+                tools: vec![],
+                max_tokens: 16,
+                stream: true,
+                effort: None,
+                logprobs: false,
+                top_logprobs: None,
+            };
+            let turn =
+                rt.block_on(async {
+                    let mut stream = wire
+                        .stream(request)
+                        .unwrap_or_else(|e| panic!("request {attempt} failed at setup: {e:?}"));
+                    let mut asm = TurnAssembler::new();
+                    while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                        asm.push(&frame.unwrap_or_else(|e| {
+                            panic!("request {attempt} failed mid-stream: {e:?}")
+                        }));
+                    }
+                    asm.finish()
+                });
+            assert_eq!(
+                turn.blocks,
+                vec![ContentBlock::Text { text: "ok".into() }],
+                "request {attempt} did not produce the turn"
+            );
+        }
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the second request must reuse the first connection (#325): a second accept means \
+             the client was not kept alive, not that its runtime outlived the request"
+        );
     }
 
     #[test]

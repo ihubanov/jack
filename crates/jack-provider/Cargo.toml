@@ -24,7 +24,7 @@ thiserror.workspace = true
 # it is a pure, dep-light decision (serde only), so it does not gate with `live-transport`.
 jack-sandbox.workspace = true
 reqwest = { workspace = true, optional = true }
-tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
 
 [dev-dependencies]
 # Drive the adapter's EventStream in the offline replay tests; the lib stays runtime-agnostic.

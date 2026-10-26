@@ -44,13 +44,17 @@ crates/jack-provider/src/wire.rs:1016	Test: `AnthropicWire` egress-refusal strin
 crates/jack-provider/src/wire.rs:1019	Test: expected egress-refusal message text
 crates/jack-provider/src/wire.rs:1023	Test: `AnthropicWire` egress pass-through with a non-denylisted host
 crates/jack-provider/src/wire.rs:1030	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:36	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/live.rs:340	`impl AnthropicWire` — the live transport half of the Messages-API adapter
-crates/jack-provider/src/live.rs:473	Test: `use crate::wire::AnthropicWire`
-crates/jack-provider/src/live.rs:505	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:548	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:610	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:666	Test: constructs the `AnthropicWire` adapter
+# #325 re-landed this block: the one-runtime-per-transport change added 186 lines to live.rs,
+# shifting every entry below and adding one test construction. Every number was re-read against
+# the #325 head tree and checked to carry an `AnthropicWire` token at exactly that line.
+crates/jack-provider/src/live.rs:47	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/live.rs:390	`impl AnthropicWire` — the live transport half of the Messages-API adapter
+crates/jack-provider/src/live.rs:523	Test: `use crate::wire::AnthropicWire`
+crates/jack-provider/src/live.rs:556	Test: constructs the `AnthropicWire` adapter (reqwest_transport_streams_a_live_turn_over_tcp)
+crates/jack-provider/src/live.rs:660	Test: constructs the `AnthropicWire` adapter (two_back_to_back_requests_share_one_live_connection, #325)
+crates/jack-provider/src/live.rs:719	Test: constructs the `AnthropicWire` adapter (non_success_status_is_a_setup_error)
+crates/jack-provider/src/live.rs:781	Test: constructs the `AnthropicWire` adapter (a_server_that_never_answers_times_out_in_jacks_own_voice)
+crates/jack-provider/src/live.rs:837	Test: constructs the `AnthropicWire` adapter (a_stream_that_starts_then_stalls_is_a_distinct_failure)
 crates/jack-provider/src/lib.rs:46	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
 crates/jack-provider/src/lib.rs:51	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
 crates/jack-provider/src/lib.rs:55	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
