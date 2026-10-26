@@ -1184,6 +1184,16 @@ conformance:
     # doesn't have yet. Feature unification across the workspace gives jack-cli's binary the
     # gated jack-tools features. CI's 1.98 toolchain handles the heavy deps.
     - cargo build --workspace --all-features
+    # TEMPORARY HARVEST STEP — drop before merge. Regenerates the artifact from the exact tree this
+    # job checks, so a content change to the `JACK_*` scan (or to any other section source) can be
+    # committed without a local build. Zero compile: the binary was built `--all-features` above,
+    # and the dump is tree-dependent, so the absolute JACK_BIN is load-bearing (the script `cd`s to
+    # the repo root and must see THIS checkout).
+    # It runs BEFORE `conformance/run.sh` deliberately: it depends only on the tree and the binary,
+    # and going first means a red in the suite still leaves the file for the `when: always` upload
+    # below. A red in the BUILD above it leaves no binary and no file — that is an UNMEASURED
+    # harvest, not a delayed one.
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --write
     # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
     # under conformance/ and miss the repo-root binary.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
@@ -1193,6 +1203,12 @@ conformance:
     # is a real gate read: the script regenerates from the tree and `cmp`s against the committed
     # file, and a MISSING artifact REDs rather than passing vacuously.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --check
+  artifacts:
+    paths: [crates/jack-cli/src/generated/self-map.json]
+    # TEMPORARY HARVEST UPLOAD — drop with the `--write` step above. Upload even when a later script
+    # line reds; without this a suite/check red discards the file and the harvest is lost.
+    when: always
+    expire_in: 1 day
 
 # TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
 # mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
