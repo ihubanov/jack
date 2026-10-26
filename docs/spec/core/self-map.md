@@ -45,8 +45,14 @@ Output form: one JSON object, `{ "schema": 1, "static": { <section>: … } }`; c
 - tool descriptions are read with `DescriptionEnv::captured()`
   (`crates/jack-tools/src/description.rs:105`), never `from_process` (`:124`) — the latter
   varies with `$SHELL`, cwd, and git presence;
-- the `JACK_*` names are source-scanned (see `config` below), and the scan stops at the first
-  `#[cfg(test)]` line so test probes cannot enter the shipped map;
+- the `JACK_*` names are source-scanned (see `config` below), and the scan stops at the
+  `#[cfg(test)]` that opens the test **module**, so test probes cannot enter the shipped map
+  while a test-only `const`/`use`/`fn` early in a file does not truncate its real reads;
+  two consequences are deliberate. A test-only item that is not a module — a `#[cfg(test)]`
+  `const`, `use`, or `fn` above the module — stays inside the region, so a name appearing only
+  there would enter the map; on this tree that is harmless only because the three
+  `#[cfg(test)] const` fallbacks in `sage_node.rs` repeat names that have real production reads.
+  And a file that declares no test module is scanned whole;
 - failure is non-zero with no partial document: an unreadable manifest, a duplicate tool/section
   name, or output over 256 KiB.
 
@@ -63,8 +69,8 @@ hand-maintained list.
 | `agents` | `SUBAGENT_TYPES` (`crates/jack-core/src/agents.rs:900`); per type `when_to_use`, `model`, whether it has its own prompt, and `allowlist` (`:419`, `:235`). | static |
 | `permissions` | Vocabulary only: `Decision` (`crates/jack-perm/src/lib.rs:44`), `WorkspaceTrust` (`:65`), the resolved mode spellings `PermissionMode::wire` (`crates/jack-core/src/agents.rs:192`), and the `PermissionRule` field names (`crates/jack-perm/src/lib.rs:103`). | vocabulary static; resolved mode/trust live |
 | `stop_conditions` | `TurnOutcome` (`crates/jack-core/src/stop.rs:20`), `StopCondition` (`:77`) with each variant's `plain_english()` (`:63`). | static |
-| `providers` | `ADAPTER_NAMES` (`crates/jack-provider/src/lib.rs:55`); `Quirks::VANILLA` field values (`crates/jack-provider/src/quirks.rs:30`). | static; active adapter live |
-| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` string literal in the production region of `crates/**/*.rs`, sorted by name then `path:line`. | names/paths static; resolved values live |
+| `providers` | `Quirks::VANILLA` field values (`crates/jack-provider/src/quirks.rs:30`). The adapter **names** are deliberately absent from the published artifact: `ADAPTER_NAMES` (`crates/jack-provider/src/lib.rs:55`) carries a vendor token, and the publish-voice fence refuses any allowlist key under `generated/` — so the artifact carries quirks only, the names stay in code (allowlisted where they are written), and the live gate `ops/openai-adapter-gate.sh` is where both adapters are exercised. | quirks static; adapter names live-only |
+| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` name used in the production region of `crates/**/*.rs`: one row per distinct `(name, path)` pair, sorted by name then `path`. | names/paths static; resolved values live |
 | `skills` | `bundled_names()` (`crates/jack-skills/src/lib.rs:268`), `SKILL_FILE` (`:40`), and the layer labels from `SkillSource::as_str` (`:65`). | bundled names static; loaded set live |
 | `commands` | `INTERACTIVE_BUILTINS` (`crates/jack-cli/src/slash.rs`), the bundled `/orchestrate` (`:51`), and the non-interactive rule (skills only). | built-ins static; loaded plugin commands live |
 | `hooks` | The event constants and `FIRING_ORDER` (`crates/jack-hooks/src/lib.rs:50-72`). | static |
@@ -76,9 +82,28 @@ manifest as its row source, and only because MCP servers have no registry entry 
 
 **The `JACK_*` scan.** Rust has no reflection over `pub const`, so the env surface is derived by
 scanning source text: every string literal matching `^JACK_[A-Z0-9_]+$` in the production region
-(everything before the first `#[cfg(test)]` line) of every `crates/**/*.rs`, sorted by name then
-`path:line`. The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a subset;
-they are not a second source.
+of every `crates/**/*.rs`, collapsed to one row per distinct `(name, path)` pair and sorted by
+name then `path`. The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a
+subset; they are not a second source.
+
+**Where the production region ends.** At the `#[cfg(test)]` that introduces a `mod` — not at the
+first `#[cfg(test)]` token in the file. A test-only `const`, `use`, or `fn` carries the same
+attribute, and cutting at the first one truncates real code: `crates/jack-cli/src/sage_node.rs`
+declares three `#[cfg(test)] const` fallbacks at `:76`–`:80` and reads `JACK_NODE_ADDR`,
+`JACK_TLS_ADDR`, `JACK_CMT_RPC_ADDR`, `JACK_CMT_P2P_ADDR` at `:175`–`:178`, `JACK_CONFIG_DIR` at
+`:358`, and `JACK_SAGE_BIN` at `:439`. On that tree the first-token rule emitted 101 pairs from
+34 files and silently dropped all six of those; the module rule emits 107 pairs from 35 files and
+removes nothing. A `#[cfg(test)]` quoted inside a comment is skipped too, since it precedes no
+item.
+
+**No line number in a row, on purpose.** The earlier shape recorded `path:line` per literal
+occurrence. The line is an unrelated edit away from moving, nothing in the tree reads it, and
+`--check` is a byte comparison, so every branch that shifted a line anywhere in `crates/` reddened
+the drift gate for a change it did not make. The row key is therefore `(name, path)`: a rename, a
+removal, or a name **newly appearing in a file** still changes the map and still reds; an
+additional use of a name the file already carries does not, and neither does a bare line move.
+Dropping the field is not a loss of signal — occurrence counts and positions were never the
+contract.
 
 ## 3. The `self_map` tool (core lane)
 

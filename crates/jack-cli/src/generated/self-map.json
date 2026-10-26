@@ -1,0 +1,935 @@
+{
+  "schema": 1,
+  "static": {
+    "agents": {
+      "entries": [
+        {
+          "allowlist": "all",
+          "model": "inherit",
+          "name": "general-purpose",
+          "own_prompt": true,
+          "when_to_use": "a general-purpose agent for multi-step research and execution where you are searching for a keyword or file and are not confident you will find the right match first"
+        },
+        {
+          "allowlist": {
+            "all_except": [
+              "Agent",
+              "ExitPlanMode",
+              "Edit",
+              "Write",
+              "NotebookEdit"
+            ]
+          },
+          "model": "inherit",
+          "name": "Explore",
+          "own_prompt": true,
+          "when_to_use": "a read-only search agent for locating code — use it for \"where is X\" / \"find Y\" questions that need many searches, not a single lookup"
+        },
+        {
+          "allowlist": {
+            "all_except": [
+              "Agent",
+              "ExitPlanMode",
+              "Edit",
+              "Write",
+              "NotebookEdit"
+            ]
+          },
+          "model": "inherit",
+          "name": "Plan",
+          "own_prompt": true,
+          "when_to_use": "a read-only architect agent that designs an implementation plan — use it for \"how should we build X\" questions, not for making the change"
+        },
+        {
+          "allowlist": {
+            "all_except": [
+              "Agent",
+              "ExitPlanMode",
+              "Edit",
+              "Write",
+              "NotebookEdit"
+            ]
+          },
+          "model": "inherit",
+          "name": "verification",
+          "own_prompt": true,
+          "when_to_use": "an adversarial verification agent — invoke it after non-trivial implementation (three or more file edits, backend/API or infrastructure changes) to independently try to break the result before you report completion; pass the original task, the files changed, and the approach"
+        },
+        {
+          "allowlist": {
+            "only": [
+              "Read",
+              "Edit"
+            ]
+          },
+          "model": "inherit",
+          "name": "statusline-setup",
+          "own_prompt": true,
+          "when_to_use": "configure the user's status line setting — use it when the user asks to set up or change the status line, including converting an existing shell prompt"
+        },
+        {
+          "allowlist": {
+            "only": [
+              "Bash",
+              "Read",
+              "Edit",
+              "Write",
+              "Glob",
+              "Grep"
+            ]
+          },
+          "model": "inherit",
+          "name": "session-takeover",
+          "own_prompt": true,
+          "when_to_use": "imports another tool's project configuration into Jack"
+        }
+      ]
+    },
+    "commands": {
+      "bundled": [
+        "orchestrate"
+      ],
+      "interactive_builtins": [
+        "quit",
+        "exit",
+        "help",
+        "effort",
+        "rewind"
+      ],
+      "non_interactive": {
+        "builtins": [],
+        "rule": "skills only"
+      }
+    },
+    "config": {
+      "config_home_dir": ".jack",
+      "env_names": [
+        {
+          "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_AUTODISPATCH",
+          "path": "crates/jack-core/src/dispatch.rs"
+        },
+        {
+          "name": "JACK_AUTODISPATCH_GATE",
+          "path": "crates/jack-core/src/dispatch.rs"
+        },
+        {
+          "name": "JACK_AUTODISPATCH_WORKERS",
+          "path": "crates/jack-core/src/dispatch.rs"
+        },
+        {
+          "name": "JACK_BACKGROUND_WAIT_SECS",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_BACKGROUND_WAIT_SECS",
+          "path": "crates/jack-cli/tests/background_relay_306.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/background_relay_306.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/held_session.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/interactive_startup.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/sage_turn.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/slash_dispatch.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-core/tests/provider_wire_turn.rs"
+        },
+        {
+          "name": "JACK_CMT_P2P_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_CMT_RPC_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/background_relay_306.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/cli.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/dump.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/held_session.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/interactive_startup.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_later_agent.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_node_signal.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_setup.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_turn.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_wipe_empties.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/slash_dispatch.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYNMEM_SCOPE",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_DEBUG",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_DEBUG_FILE",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_DEBUG_FILE",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_QEXPAND",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_REPORTBACK",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_THREAD",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_THREAD",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_THREAD_GROUPS",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_EGRESS_OVERRIDE",
+          "path": "crates/jack-sandbox/src/egress.rs"
+        },
+        {
+          "name": "JACK_EMBED_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/sage.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-sage/tests/wire.rs"
+        },
+        {
+          "name": "JACK_FUNCTION_RESULT_CLEARING",
+          "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_HUNCH_E2E",
+          "path": "crates/jack-dynmem/tests/hunch_e2e.rs"
+        },
+        {
+          "name": "JACK_JUDGE_API_KEY",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_CHILD",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MANAGED_CONFIG",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MANIFEST",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-dynmem/src/judge.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_KNOWLEDGE_CUTOFF",
+          "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_LANGUAGE",
+          "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/src/main.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/held_session.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/sage_turn.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/slash_dispatch.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_MODEL_TIMEOUT_SECS",
+          "path": "crates/jack-provider/src/live.rs"
+        },
+        {
+          "name": "JACK_NODE_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_OUTPUT_STYLE",
+          "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_PERMISSION_MODE",
+          "path": "crates/jack-core/src/session.rs"
+        },
+        {
+          "name": "JACK_PERM_ASK",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_PERM_ASK",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_PERM_DENY",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_PERM_DENY",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_PROVIDER",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_RETRY_WAIT_CAP_MS",
+          "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_RETRY_WAIT_CAP_MS",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_RETRY_WAIT_CAP_MS",
+          "path": "crates/jack-core/src/agent.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/sage_later_agent.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/sage_node_signal.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/sage_setup.rs"
+        },
+        {
+          "name": "JACK_SAGE_DOMAIN",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
+          "name": "JACK_SAGE_DOMAIN",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
+          "name": "JACK_SAGE_EMBEDDING_PROVIDER",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/sage.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_SAGE_VERIFY_WRITE",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
+          "name": "JACK_SAGE_VISION_OFF",
+          "path": "crates/jack-bridge/src/lib.rs"
+        },
+        {
+          "name": "JACK_SCRATCHPAD_DIR",
+          "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_SEARCH_URL",
+          "path": "crates/jack-tools/src/websearch.rs"
+        },
+        {
+          "name": "JACK_STALL_SECS",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_STALL_SECS",
+          "path": "crates/jack-core/src/tasks.rs"
+        },
+        {
+          "name": "JACK_THEME",
+          "path": "crates/jack-tui/src/theme.rs"
+        },
+        {
+          "name": "JACK_TLS_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_TTFB_SECS",
+          "path": "crates/jack-core/src/tasks.rs"
+        },
+        {
+          "name": "JACK_TUI_CLOCK",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
+          "name": "JACK_TUI_ELAPSED_MS",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
+          "name": "JACK_VERIFY_CONFIRM",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_VERIFY_PREGATE_TOOLS",
+          "path": "crates/jack-core/src/verify.rs"
+        }
+      ],
+      "layers": {
+        "local": "<cwd>/.jack/settings.local.json",
+        "managed": "/etc/jack/managed-settings.json",
+        "project": "<cwd>/.jack/settings.json",
+        "user": "<config-home>/settings.json"
+      },
+      "trust_record": "trusted-workspaces.json"
+    },
+    "crates": {
+      "members": [
+        {
+          "description": "Jack's send-site bridges: strip/extract images and documents for text-only models (plan §5/§7-M7).",
+          "features": [],
+          "name": "jack-bridge",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's command-line entry point: argument parsing and wiring into jack-core.",
+          "features": [
+            "default",
+            "live-transport",
+            "tui"
+          ],
+          "name": "jack-cli",
+          "path_deps": [
+            "../jack-dynmem",
+            "../jack-herdr",
+            "../jack-hooks",
+            "../jack-sage",
+            "../jack-tasks"
+          ]
+        },
+        {
+          "description": "Jack's config & environment seam: config-dir resolution, the layered settings-file paths, and the env-lookup fallback shape (plan §4.4; spec docs/spec/config/config-resolution.md).",
+          "features": [],
+          "name": "jack-config",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's context-window pipeline (spec §5): token estimation (§15.6) and the accounting thresholds (§5.1). A pure, dep-light leaf with no call site yet.",
+          "features": [],
+          "name": "jack-context",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's agent core: the turn engine, stop conditions, and context assembly, driven through the Provider seam.",
+          "features": [
+            "live-transport"
+          ],
+          "name": "jack-core",
+          "path_deps": [
+            "../jack-config",
+            "../jack-context",
+            "../jack-dynmem",
+            "../jack-hooks"
+          ]
+        },
+        {
+          "description": "Jack's dynamic-memory transcript tier (spec §5): the embedding client + on-disk vector store + hybrid recall, with a token-overlap degradation path.",
+          "features": [
+            "live-transport",
+            "provider-msg"
+          ],
+          "name": "jack-dynmem",
+          "path_deps": []
+        },
+        {
+          "description": "Jack serves the `herdr-agent-stream/1` pane protocol: a newline-JSON AF_UNIX stream of a session's messages (plan §5/§7-M6, crown jewel).",
+          "features": [],
+          "name": "jack-herdr",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's hook bus seam: the observed hook config schema, event set, payload shapes, and a FAIL-OPEN command-hook runner (plan §5; spec docs/spec/hooks/hook-events.md).",
+          "features": [],
+          "name": "jack-hooks",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's MCP client seam: the transport contract (stdio first, then SSE/HTTP) and the bridge that makes an MCP tool satisfy the same Tool trait as a built-in.",
+          "features": [
+            "default",
+            "remote-transport"
+          ],
+          "name": "jack-mcp",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's peer transport: wire-compatible unix-socket messaging (plan §5; spec docs/spec/peer/peer-message-frame.md).",
+          "features": [],
+          "name": "jack-peer",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's permission seam: the allow/deny/ask decision model, workspace trust, declarative rules, and dangerous-pattern shape (plan §3/§5).",
+          "features": [],
+          "name": "jack-perm",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's model-provider seam: the Provider trait, wire-neutral streaming types, and per-adapter Quirks.",
+          "features": [
+            "live-transport"
+          ],
+          "name": "jack-provider",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's SAGE client seam: recall/record, fitness, and the board curator, wired through the jack-hooks lifecycle (docs/spec/sage/sage-client.md, #93).",
+          "features": [],
+          "name": "jack-sage",
+          "path_deps": [
+            "../jack-hooks"
+          ]
+        },
+        {
+          "description": "Jack's sandbox seam: the process-confinement contract (Sandbox trait, SandboxSpec, Availability) that the native Linux backend implements at M2 (plan §5/§6.3).",
+          "features": [
+            "default",
+            "linux-sandbox"
+          ],
+          "name": "jack-sandbox",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's markdown skill loader: discover SKILL.md skills, parse frontmatter, load on demand (plan §5).",
+          "features": [],
+          "name": "jack-skills",
+          "path_deps": []
+        },
+        {
+          "description": "Jack's SAGE-backed task-board VIEW + a non-authoritative pending-write journal (operator ruling 143cabe; spec docs/spec/core/task-board.md, issue #175). NOT a store.",
+          "features": [],
+          "name": "jack-tasks",
+          "path_deps": [
+            "../jack-config"
+          ]
+        },
+        {
+          "description": "Jack's Tool seam: the Tool trait, tool context, and outcome types that every built-in and every MCP tool implements uniformly (plan §5).",
+          "features": [
+            "default",
+            "webfetch",
+            "grep-tool"
+          ],
+          "name": "jack-tools",
+          "path_deps": [
+            "../jack-bridge",
+            "../jack-perm"
+          ]
+        },
+        {
+          "description": "Jack's Ui contract + headless renderer. The ratatui TUI lands behind the `tui` feature (M5).",
+          "features": [
+            "default",
+            "headless",
+            "tui",
+            "herdr"
+          ],
+          "name": "jack-tui",
+          "path_deps": [
+            "../jack-herdr"
+          ]
+        }
+      ],
+      "workspace_version": "0.2.0"
+    },
+    "hooks": {
+      "events": [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+        "Notification",
+        "SubagentStop",
+        "PreCompact",
+        "SubagentStart"
+      ],
+      "firing_order": [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd"
+      ]
+    },
+    "mcp_servers": {
+      "schema": 1,
+      "servers": [
+        {
+          "kind": "builtin",
+          "name": "squire",
+          "start": "on_first_use",
+          "tools": "deferred"
+        }
+      ]
+    },
+    "permissions": {
+      "decisions": [
+        "allow",
+        "deny",
+        "ask"
+      ],
+      "modes": [
+        "default",
+        "acceptEdits",
+        "plan",
+        "bypassPermissions",
+        "dontAsk"
+      ],
+      "rule_fields": [
+        "tool",
+        "action",
+        "note"
+      ],
+      "workspace_trust": [
+        "untrusted",
+        "trusted"
+      ]
+    },
+    "providers": {
+      "quirks": {
+        "narrates_instead_of_calling": false,
+        "no_stream_toolcalls": false
+      }
+    },
+    "skills": {
+      "bundled": [
+        "board",
+        "peers",
+        "team"
+      ],
+      "file": "SKILL.md",
+      "sources": [
+        "bundled",
+        "managed",
+        "user",
+        "project",
+        "plugin"
+      ]
+    },
+    "stop_conditions": {
+      "conditions": [
+        {
+          "name": "streamed_tool_call_lost",
+          "plain_english": "the model asked to use a tool but its tool call did not arrive"
+        },
+        {
+          "name": "narrated_tool_call",
+          "plain_english": "the model described a tool call but did not make one"
+        }
+      ],
+      "outcomes": [
+        "end_turn",
+        "max_turns",
+        "stop_condition",
+        "aborted",
+        "stop_gate_prevented"
+      ]
+    },
+    "tools": {
+      "eager_core": [
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "TodoWrite",
+        "ExitPlanMode",
+        "Agent",
+        "find_tools",
+        "remember_fact"
+      ],
+      "entries": [
+        {
+          "eager": false,
+          "kind": "cli",
+          "name": "Agent",
+          "summary": "Launch a new agent to handle complex, multi-step tasks autonomously."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Bash",
+          "summary": "Executes a given bash command and returns its output."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Edit",
+          "summary": "Performs exact string replacements in files."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "ExitPlanMode",
+          "summary": "Use this tool when you are in plan mode and have finished writing your plan to the plan file and are ready for user approval."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Glob",
+          "summary": "- Fast file pattern matching tool that works with any codebase size"
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Grep",
+          "summary": "A powerful search tool built on ripgrep"
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Read",
+          "summary": "Reads a file from the local filesystem. You can access any file directly by using this tool."
+        },
+        {
+          "eager": false,
+          "kind": "cli",
+          "name": "SendMessage",
+          "summary": "# SendMessage"
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "TodoWrite",
+          "summary": "Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user."
+        },
+        {
+          "eager": false,
+          "kind": "builtin",
+          "name": "WebFetch",
+          "summary": "IMPORTANT: WebFetch WILL FAIL for authenticated or private URLs. Before using this tool, check if the URL points to an authenticated service (e.g. Google Docs, Confluence, Jira, GitHub). If so, look for a specialized MCP tool that provides "
+        },
+        {
+          "eager": false,
+          "kind": "builtin",
+          "name": "WebSearch",
+          "summary": ""
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Write",
+          "summary": "Writes a file to the local filesystem."
+        },
+        {
+          "eager": false,
+          "kind": "sage",
+          "name": "remember_fact",
+          "summary": "Stage a durable project fact for persistent memory. Its SPECIFICS (names, numbers, versions, identifiers) are checked automatically against what this turn actually read and ran — you do not need to quote a source. A fact you established fro"
+        },
+        {
+          "eager": false,
+          "kind": "sage",
+          "name": "sage_backlog",
+          "summary": "List the SAGE kanban board: the OPEN tasks assigned to your agent. Only the calling agent's tasks are returned — unassigned and other agents' work is never shown."
+        },
+        {
+          "eager": false,
+          "kind": "sage",
+          "name": "sage_reflect",
+          "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`). One task_summary per call."
+        },
+        {
+          "eager": false,
+          "kind": "sage",
+          "name": "sage_task",
+          "summary": "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance an existing task's `status`. Move work planned -> in_progress -> done."
+        },
+        {
+          "eager": false,
+          "kind": "sage",
+          "name": "sage_turn",
+          "summary": "Run the SAGE mid-turn cycle for a topic: recall what is known and, when an `observation` is given, store it. One topic per call."
+        }
+      ]
+    }
+  }
+}

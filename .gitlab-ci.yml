@@ -1153,6 +1153,10 @@ feature-tui:
 # the fixtures it replays; both are listed below. (The old comment warned that a bare
 # `conformance/` directory pattern does not match — that trap belonged to `exists:`, and a
 # `changes:` glob matches the same way, which is why the wildcard is explicit.)
+# #314: the generated self-map is also checked here (`--check` at the end of `script:`), because
+# this job already builds the shipped feature set and the dump is tree-dependent. Its inputs are
+# the `crates/` walk + root `Cargo.toml` (inside `crates/**/*` / `Cargo.toml`) and
+# `mcp-servers.lock`, which is why those two extra entries below are load-bearing.
 conformance:
   image: rust:1-bookworm
   stage: conformance
@@ -1162,6 +1166,8 @@ conformance:
         - "crates/**/*"
         - "Cargo.toml"
         - "Cargo.lock"
+        - "mcp-servers.lock"
+        - "ops/self-map-regen.sh"
         - ".gitlab-ci.yml"
   script:
     # Prove the runner's OWN logic discriminates, before the (slow) build. Pure python, sub-second,
@@ -1181,6 +1187,12 @@ conformance:
     # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
     # under conformance/ and miss the repo-root binary.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
+    # #314: the committed self-map must equal what THIS feature set emits. The mode is an EXACT
+    # match in ops/self-map-regen.sh: an unknown option exits 2 as a usage error and never
+    # writes, so do not edit this flag casually. The artifact is committed in the tree, so this
+    # is a real gate read: the script regenerates from the tree and `cmp`s against the committed
+    # file, and a MISSING artifact REDs rather than passing vacuously.
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --check
 
 # TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
 # mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
