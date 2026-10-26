@@ -172,7 +172,10 @@ async fn a_verified_commit_reports_how_many_staged_facts_were_stored() {
         StubProvider::new(Quirks::VANILLA).with_script(text_turn("checked: two rules moved")),
     );
     let notices = Notices::default();
-    let agent = agent_with(MemoryCapture::new(Arc::new(StagingSink), "project.test"), stub);
+    let agent = agent_with(
+        MemoryCapture::new(Arc::new(StagingSink), "project.test"),
+        stub,
+    );
 
     let result = agent
         .run_with(vec![user(REQUEST)], Some(&notices))

@@ -644,36 +644,18 @@ fn managed_embed_path() -> Option<std::path::PathBuf> {
         .and_then(|exe| exe.parent().map(|dir| dir.join(EMBED_MANAGED_REL)))
 }
 
-/// The default locator for the peer's LIVE on-disk SAGE agent key. This is an external-system
-/// identifier observed on the peer's installation, not our product naming: renaming it would
-/// silently break every deployment that already has a key there. `SAGE_AGENT_KEY` overrides it.
-fn default_agent_key_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(|h| {
-        std::path::PathBuf::from(h)
-            .join(".sage-beast")
-            .join("beast-agent.key")
-    })
-}
-
+/// Resolve the signing seed. The wire never guesses a key location: the caller names it through
+/// `SAGE_AGENT_KEY` (the CLI points that at Jack's own key before the wire is built), so a
+/// published build carries no operator-specific home-path naming.
 fn read_agent_seed() -> Result<Vec<u8>, SageError> {
-    let default_path = default_agent_key_path();
     let path = std::env::var(AGENT_KEY_ENV)
         .ok()
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| default_path.clone())
         .ok_or_else(|| {
-            // Name the RESOLVED default rather than repeating the literal, so the observed key
-            // path is written in exactly one place: `default_agent_key_path` above.
-            SageError::Config(match &default_path {
-                Some(p) => format!(
-                    "no SAGE agent key: set {AGENT_KEY_ENV} or provide {}",
-                    p.display()
-                ),
-                None => format!(
-                    "no SAGE agent key: set {AGENT_KEY_ENV} (HOME is unset, so there is no default key path)"
-                ),
-            })
+            SageError::Config(format!(
+                "no SAGE agent key: set {AGENT_KEY_ENV} to the 32-byte Ed25519 seed file"
+            ))
         })?;
     let seed = std::fs::read(&path).map_err(|e| {
         SageError::Config(format!(
