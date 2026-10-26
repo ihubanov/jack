@@ -498,7 +498,7 @@ pub async fn run_interactive(
     ));
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
-    let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
             Ok(triple) => triple,
@@ -508,12 +508,42 @@ pub async fn run_interactive(
             }
         },
     };
+    // #315: the built-in roster, resolved from the settings layers read above (local → project →
+    // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
+    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
+    let mut builtin_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
+    match crate::builtin_mcp::setting(&settings_layers) {
+        crate::builtin_mcp::Setting::Disabled => {}
+        crate::builtin_mcp::Setting::Overridden(entry) => {
+            let mut servers = serde_json::Map::new();
+            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
+            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
+            match crate::turn::connect_mcp_servers(&cfg).await {
+                Ok((servers, defs, instructions)) => {
+                    mcp_tools.extend(servers);
+                    mcp_defs.extend(defs);
+                    mcp_instructions.extend(instructions);
+                }
+                Err(msg) => {
+                    eprintln!("error: mcpServers.squire: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        crate::builtin_mcp::Setting::Default => {
+            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
+            builtin_defs = lazy.defs().to_vec();
+            tools.extend(builtin_defs.iter().cloned());
+            builtin_mcp = Some(lazy);
+        }
+    }
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
     let selector = crate::deferred::arm(&mut set, &tools);
     tools = crate::surface::advertised_tool_definitions_interactive(&set);
     tools.extend(mcp_defs);
+    tools.extend(builtin_defs);
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     let model = crate::resolve_model(model);
@@ -654,6 +684,7 @@ pub async fn run_interactive(
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
+            builtin: builtin_mcp,
             cwd: cwd.clone(),
             allowed_roots: add_dir.to_vec(),
         }),
@@ -2429,6 +2460,8 @@ async fn rewind_notice<B: Backend + Send>(ui: &TuiUi<B>, message: &str) {
 struct SessionRunner {
     runtime: jack_tools::ToolRuntime,
     mcp: crate::turn::McpTools,
+    /// #315: the built-in that starts on its first call — never at session start.
+    builtin: Option<Arc<crate::builtin_mcp::Lazy>>,
     cwd: PathBuf,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
@@ -2443,6 +2476,19 @@ impl ToolRunner for SessionRunner {
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
         };
+        if let Some(builtin) = &self.builtin {
+            if builtin.owns(tool) {
+                return match builtin.tool(tool).await {
+                    Ok(mcp) => crate::turn::tool_output(mcp.call(input.clone(), &ctx).await),
+                    Err(message) => ToolOutput {
+                        content: message,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                    },
+                };
+            }
+        }
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -2559,6 +2605,9 @@ mod tests {
             Box::new(SessionRunner {
                 runtime,
                 mcp: Vec::new(),
+                // The permission-dialog test drives the built-in registry through the runtime,
+                // never through the on-demand MCP server, so no built-in is wired here.
+                builtin: None,
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
             }),
