@@ -439,9 +439,23 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
     );
 
     // 3. GATE leg — a completion claim is checked, blocked, confirmed, corrected, and passed.
+    //    The hand-off turn is SKIPPED (§13.11), so exactly one `skipped` verdict precedes the
+    //    observed turn's block/confirm/ok sequence.
     let verdicts = recorder.verdicts.lock().unwrap().clone();
     assert_eq!(
-        verdicts,
+        verdicts
+            .iter()
+            .filter(|(_, decision)| decision.as_str() == "skipped")
+            .count(),
+        1,
+        "the hand-off turn is skipped by the gate, got: {verdicts:?}"
+    );
+    assert_eq!(
+        verdicts
+            .iter()
+            .filter(|(_, decision)| decision.as_str() != "skipped")
+            .cloned()
+            .collect::<Vec<_>>(),
         [
             ("A".to_string(), "block".to_string()),
             ("A".to_string(), "confirmed".to_string()),
@@ -480,7 +494,7 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
 
     witness(
         "WITNESS #303-E2E dispatch=1 spawns registry=1 handoff_verified=false \
-         files=2 edits=1 gate=block+confirmed+ok commits=0,1 verified=true",
+         gate=skipped handoff + block+confirmed+ok files=2 edits=1 commits=0,1 verified=true",
     );
 }
 
