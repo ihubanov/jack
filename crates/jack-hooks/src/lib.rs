@@ -456,8 +456,26 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
     }
 }
 
-/// Run a single hook entry.
+/// Run a single hook entry with its configured timeout.
 fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
+    run_one_with_timeout(
+        hook,
+        payload,
+        cwd,
+        Duration::from_secs(hook.timeout.unwrap_or(600)),
+    )
+}
+
+/// Run a single hook entry, polling the child until it exits or `timeout` elapses.
+///
+/// The timeout is a parameter rather than read here so a test can drive the timeout path with a
+/// short, deterministic deadline instead of waiting on a production-length one.
+fn run_one_with_timeout(
+    hook: &Hook,
+    payload: &Value,
+    cwd: &Path,
+    timeout: Duration,
+) -> HookOutcome {
     if hook.kind != "command" {
         return HookOutcome::Skipped {
             reason: format!(
@@ -473,7 +491,6 @@ fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
     };
 
     let stdin_json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let timeout = Duration::from_secs(hook.timeout.unwrap_or(600));
 
     let mut child = match Command::new("/bin/sh")
         .arg("-c")
@@ -637,21 +654,38 @@ mod tests {
     }
 
     #[test]
-    fn timeout_is_fail_open() {
+    fn a_hung_hook_is_proven_timed_out_and_fail_open() {
+        // #327: deterministically prove the timeout path. The child hangs (`sleep 3600`) and can
+        // never finish on its own; the deadline is injected at 100ms so the test does not wait on
+        // a production timeout or risk a sleep-vs-timeout race. A `Failed` alone would not prove
+        // the timeout fired (a spawn error is also `Failed`), so the reason must name the timeout.
         let dir = tmp();
-        let matchers = vec![HookMatcher {
-            matcher: None,
-            hooks: vec![Hook {
-                kind: "command".into(),
-                command: Some("sleep 10".into()),
-                timeout: Some(1),
-            }],
-        }];
-        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        let hook = Hook {
+            kind: "command".into(),
+            // Never exits on its own. The loop keeps the process a shell (no exec'd `sleep` that
+            // could outlive a SIGKILL of the shell by more than the current one-second nap).
+            command: Some("while :; do sleep 1; done".into()),
+            timeout: Some(600),
+        };
+        let started = Instant::now();
+        let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        match outcome {
+            HookOutcome::Failed { reason } => assert!(
+                reason.contains("timed out"),
+                "a hung hook must be reported as timed out, got {reason:?}"
+            ),
+            other => panic!("a hung hook must be Failed (fail-open), got {other:?}"),
+        }
         assert!(
-            matches!(outcomes[0], HookOutcome::Failed { .. }),
-            "a timed-out hook must be Failed (fail-open), got {:?}",
-            outcomes[0]
+            elapsed >= Duration::from_millis(100),
+            "returned before the injected deadline: {elapsed:?}"
+        );
+        // The child sleeps an hour; returning in under a minute proves the timeout, not the child,
+        // ended the wait (fail-open and prompt).
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "a timed-out hook must not wait for the child: {elapsed:?}"
         );
     }
 

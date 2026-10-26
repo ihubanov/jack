@@ -5180,37 +5180,10 @@ mod tests {
         ));
     }
 
-    /// A disk-backed debug sink for the witnesses that need the process-wide `--debug` seam. The
-    /// install is **first-wins** (the seam's own contract), so every test that needs log lines
-    /// shares this one sink and this one file via [`install_debug_sink`].
-    struct FileSink(std::path::PathBuf);
-
-    impl jack_provider::debug::DebugSink for FileSink {
-        fn log(&self, message: &str) {
-            use std::io::Write as _;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.0)
-            {
-                let _ = file.write_all(format!("{message}\n").as_bytes());
-            }
-        }
-    }
-
-    /// Install the shared sink once and return its file. The file is never removed: a second test
-    /// reading it must see the lines the first one wrote.
+    /// The process-wide `--debug` sink. The install is **first-wins** (the seam's own contract),
+    /// so every test that needs log lines shares the crate-wide installer (#327).
     fn install_debug_sink() -> std::path::PathBuf {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        let path = std::env::temp_dir().join(format!("jack-core-debug-{}.log", std::process::id()));
-        INSTALL.call_once(|| {
-            let _ = std::fs::remove_file(&path);
-            assert!(
-                jack_provider::debug::install(std::sync::Arc::new(FileSink(path.clone()))),
-                "the first install of the process-wide sink wins"
-            );
-        });
-        path
+        crate::test_support::install_debug_sink()
     }
 
     #[tokio::test]
