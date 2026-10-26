@@ -1028,8 +1028,10 @@ impl Session {
     /// whose own first cell is the prompt, so the #319 speaker-prefixed echo of a submitted turn
     /// (`operator@jack ❯ hi`) is never mistaken for the input line (see `Grid::composer_row`).
     fn composer_row_index(&self) -> Option<usize> {
-        self.grid_text()
-            .lines()
+        // `Lines` is a DoubleEndedIterator but NOT ExactSizeIterator, and `rposition` requires
+        // the latter. `grid_rows` already materialises the rows, so search that slice instead.
+        self.grid_rows()
+            .iter()
             .rposition(|l| l.trim_start().starts_with('\u{276f}'))
     }
 
