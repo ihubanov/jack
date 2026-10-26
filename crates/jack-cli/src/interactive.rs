@@ -1611,9 +1611,16 @@ pub async fn run_interactive(
     }
 
     // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
-    // fail-soft like every other write.
+    // fail-soft like every other write. The reason is a function of *why* the loop left: a fatal
+    // input event is not a quit, and recording it as one would say the human chose to end a session
+    // the terminal killed (#329).
     if let Some(capture) = &memory {
-        capture.record_session_end("quit", None);
+        let reason = if failed.is_some() {
+            "terminal-error"
+        } else {
+            "quit"
+        };
+        capture.record_session_end(reason, None);
     }
     ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
 }
