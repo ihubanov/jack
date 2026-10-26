@@ -1607,17 +1607,26 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
-/// GATE 28 (#199) — a tool result is **capped**: a preview of a few lines plus a `… +N lines`
-/// remainder; the tail never reaches the screen.
+/// GATE 28 (#199, reshaped by #319) — a long tool result never swamps the chat pane: a finished
+/// call folds to ONE dim badge row naming the whole line count, and the uncapped body is one
+/// `ctrl+g` keypress away in the expand pager.
 ///
-/// Before the fix `push_tool_result` pushed one transcript `Line` per output line with **no bound**,
-/// so a large `Read`/`find`/`grep` swamped the pane. This drives that shape under a real pty: the
-/// mock gateway answers the first model call with a `Bash` tool_use whose command emits 40 numbered
-/// lines; the rendered grid must show the preview, the `… +N lines` remainder, and **not** the last
-/// line. The cap **size** (N) is Jack-design and is deliberately NOT pinned (#199 gate: "not 'the
-/// cap is N'") — only the *shape* is asserted.
+/// #199 first bounded the transcript with a preview plus a `… +N lines` remainder. #319 moved tool
+/// output to its own layer: `card_finish` pushes the badge (`tool_render::card_badge`, which names
+/// `{lines} lines` but carries **no** `…`) and stashes the body in `finished_cards` for the pager;
+/// chat never receives a body line. So this gate asserts the CURRENT shape under a real pty — the
+/// mock gateway's `Bash` tool_use emits 40 numbered lines, and the grid must show the header and the
+/// `40 lines` badge and **none** of the body; `ctrl+g` then opens the pager with `RES1` at the top,
+/// and `End` reaches `RES40` (uncapped, because the pager scrolls).
+///
+/// The `… +N lines` **remainder is not asserted here** and cannot be: the pager body is deliberately
+/// uncapped (`tool_render::card_body`), and the remainder now lives on the headless `-p` sink —
+/// `tool_render::raw_block`/`push_capped` → `result_rows` → `headless_summary` — where
+/// `tool_render::tests::the_generic_block_is_capped_with_a_remainder` grades the `… +28 lines` case
+/// (#319 relocation of the #199 witness). The cap **size** (N) remains Jack-design and is
+/// deliberately NOT pinned (#199 gate: "not 'the cap is N'").
 #[test]
-fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
+fn gate28_a_long_tool_result_folds_to_its_badge_and_expands_uncapped() {
     let _serial = pty_lock();
     let base = serve_turn_shape(
         "RUNNING_199_ZZZ",
@@ -1642,24 +1651,40 @@ fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
         sess.grid_text()
     );
     let grid = sess.grid_text();
-    // The tool header and a preview line are on screen...
+    // The call's header is on screen, and the finished call folds to ONE badge row naming the
+    // whole count (`40 lines`) — the #319 replacement for the #199 preview...
     assert!(
         grid.contains(&format!("{TOOL_BULLET}Bash")),
-        "the tool header never rendered (#199):\n{grid}"
+        "the tool call header never rendered (#199):\n{grid}"
     );
     assert!(
-        grid.contains("RES1"),
-        "no preview of the tool result reached the grid (#199):\n{grid}"
+        grid.contains("40 lines"),
+        "the folded badge did not name the whole line count (#319):\n{grid}"
     );
-    // ...a remainder is named...
+    // ...and NO body line reaches the chat pane — neither the first nor the last.
     assert!(
-        grid.contains('\u{2026}') && grid.contains(" lines"),
-        "the result rendered without a `… +N lines` remainder (#199):\n{grid}"
+        !grid.contains("RES1"),
+        "a tool-result body line reached the chat pane — the card did not fold (#319):\n{grid}"
     );
-    // ...and the tail is capped, not drawn whole.
     assert!(
         !grid.contains("RES40"),
-        "the whole 40-line result was rendered — the cap never fired (#199):\n{grid}"
+        "the whole 40-line result was rendered into chat — the fold never fired (#319):\n{grid}"
+    );
+
+    // `ctrl+g` (the default binding) opens the expand pager on the last finished card: the body
+    // lives there, starting at the top of the output.
+    sess.send(b"\x07");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("RES1")),
+        "ctrl+g never opened the card pager with the body (#319):\n{}",
+        sess.grid_text()
+    );
+    // The pager body is uncapped: `End` lands on the LAST line, so nothing was silently dropped.
+    sess.send(b"\x1b[F"); // End
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("RES40")),
+        "the pager's End never reached the last output line (#319):\n{}",
+        sess.grid_text()
     );
 }
 
