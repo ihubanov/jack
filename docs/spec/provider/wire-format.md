@@ -57,6 +57,10 @@ Field values observed in the capture:
 | `output_config` | `{"effort":"high"}` |
 | `metadata.user_id` | a JSON string `{"device_id":…,"account_uuid":"","session_id":…}` |
 
+**Jack:** the shipped default output cap equals the observed `32000`
+(`AgentConfig::DEFAULT_MAX_TOKENS`), so a reasoning model has room for its hidden thinking plus
+the answer. A `4096` cap was consumed entirely by thinking (#313 follow-up).
+
 **`system`** is a **list of text blocks** (4 in this capture; lengths 94 / 62 / 11692 / 15249
 chars) — not a plain string. **`messages`** is the Anthropic messages array; the first user
 message's `content` is itself a **list of text blocks** (3 in this capture).
