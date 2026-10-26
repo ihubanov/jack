@@ -1424,3 +1424,66 @@ fn herdr_register_refuses_without_a_pane_178() {
         "{stderr:?}"
     );
 }
+
+// #329 item 2: an interactive launch that supplies a flag it cannot honour SAYS SO, once, on
+// stderr. The flag stays accepted (the reference accepts it, so a refusal would break
+// habit-passers) — but it is never silently dropped. `--mcp-config` names a missing file, which
+// is a deterministic early exit AFTER the notices, so this arm never reaches a terminal, a
+// provider, or the trust prompt and is identical under every feature set.
+#[test]
+fn interactive_announces_each_flag_it_cannot_honour() {
+    let (code, stdout, stderr) = run(&[
+        "--json-schema",
+        "{}",
+        "--name",
+        "peer-xyz",
+        "--messaging-socket-path",
+        "/tmp/jack-329-nonexistent.sock",
+        "--fallback-model",
+        "some-model",
+        "--mcp-config",
+        "/nonexistent-329-xyz.json",
+    ]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    for line in [
+        "ignored: --json-schema is print-only",
+        "ignored: --name applies to held sessions only",
+        "ignored: --messaging-socket-path applies to held sessions only",
+        "ignored: --fallback-model is print-only",
+    ] {
+        assert!(
+            stderr.lines().any(|l| l == line),
+            "missing {line:?} in {stderr:?}"
+        );
+    }
+    // A notice, not a refusal: none of the four is named as an error.
+    assert!(
+        !stderr.contains("error: --json-schema")
+            && !stderr.contains("error: --name")
+            && !stderr.contains("error: --messaging-socket-path")
+            && !stderr.contains("error: --fallback-model"),
+        "{stderr:?}"
+    );
+}
+
+// The negative control: a `-p` run supplies the same flags and gets NO notice — there they are
+// honoured, not dropped. Without this arm a notice printed on every launch would pass.
+#[test]
+fn print_run_does_not_announce_those_flags() {
+    let (code, _stdout, stderr) = run(&[
+        "-p",
+        "hi",
+        "--json-schema",
+        "{}",
+        "--fallback-model",
+        "some-model",
+        "--mcp-config",
+        "/nonexistent-329-xyz.json",
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(
+        !stderr.contains("ignored:"),
+        "unexpected notice in {stderr:?}"
+    );
+}
