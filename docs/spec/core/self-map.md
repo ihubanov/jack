@@ -29,6 +29,13 @@ The artifact is **committed** and **generated**: nothing in it is hand-typed. `o
 a stale one are RED. The `cmp` is deliberate — `git diff -- <path>` is blind to an untracked file,
 which would let a missing artifact pass the drift check vacuously.
 
+**Feature set is part of the contract.** The tool registry is feature-gated (`grep-tool`,
+`webfetch`, …), so a default-feature binary emits a different `tools` section than the shipped one.
+The map describes the **shipped** build (`--workspace --all-features`, the release build), and the
+drift gate therefore compares against `jack` extracted from the release tarball (`JACK_BIN=…`),
+not against a freshly-built default binary. A locally regenerated map from any other feature set
+is a false drift, not a true one.
+
 Output form: one JSON object, `{ "schema": 1, "static": { <section>: … } }`; canonical pretty JSON
 (2-space indent, LF, UTF-8, trailing newline, keys sorted, arrays sorted by their declared key).
 **Determinism rules**, enforced by the generator:
