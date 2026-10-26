@@ -172,8 +172,6 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
 /// scrolls in place instead of pushing the conversation off the pane; the rest is one keypress
 /// away in the expand pager.
 const CARD_TAIL: usize = 4;
-/// A running card's total height: two frame rows + the header + [`CARD_TAIL`] tail rows.
-const CARD_HEIGHT: u16 = (CARD_TAIL as u16) + 3;
 /// The most rows the pinned activity pane may take from the transcript (#319). Cards and the
 /// agent tree share it; anything beyond is summarised rather than squeezing the conversation.
 const ACTIVITY_MAX: u16 = 12;
