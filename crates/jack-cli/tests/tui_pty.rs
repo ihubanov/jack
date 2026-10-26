@@ -1307,11 +1307,9 @@ fn gate3_erases_before_writing() {
     // with `--no-guardrails`, so the badge names `PermMode::BypassPermissions`.
     const MODE_BADGE: &str = "bypass permissions";
     let composer_content = |row: &str| -> String {
-        row.trim_end()
-            .strip_suffix(MODE_BADGE)
-            .unwrap_or(row.trim_end())
-            .trim_end()
-            .to_string()
+        let trimmed = row.trim_end();
+        let content = trimmed.strip_suffix(MODE_BADGE).unwrap_or(trimmed);
+        content.trim_end().to_string()
     };
     await_or_block!(
         sess.wait_until(|s| {
@@ -2742,7 +2740,8 @@ fn gate23_help_tells_the_truth_about_slash_commands() {
     // matching: the assertion is about the WORDS, not where the wrapper happened to break them
     // (measured on p6695). The negative assertion below uses the same flattened view.
     fn flat(s: &Session) -> String {
-        s.grid_text().split_whitespace().collect::<Vec<_>>().join(" ")
+        let text = s.grid_text();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
     await_or_block!(
         sess.wait_until(|s| flat(s).contains("refused by Jack")),
