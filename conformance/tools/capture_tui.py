@@ -109,6 +109,10 @@ def main(argv):
         # alone and the two-capture determinism arm (`--diff`) could never be IDENTICAL. The
         # harness knows it is recording, so the pin belongs here rather than in the renderer.
         os.environ.setdefault("JACK_TUI_CLOCK", "00:00:00Z")
+        # #321: the elapsed pin is the OTHER axis of the same determinism contract. The status
+        # row's spinner frame is `elapsed_ms / 120`, so a clock-only pin still steps between two
+        # `--record` runs. `0` freezes the frame index at 0; the renderer ignores a malformed value.
+        os.environ.setdefault("JACK_TUI_ELAPSED_MS", "0")
         os.execvp(a.cmd[0], a.cmd)
 
     import fcntl, struct, termios
