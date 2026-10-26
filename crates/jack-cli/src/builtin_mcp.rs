@@ -187,6 +187,7 @@ impl Lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_tools::Tool;
 
     /// The launch spec is the one the operator's own install runs, and the manifest claims no
     /// version of its own — `bundle.lock` carries no `SQUIRE_TAG`, so a pin here would be invented.
@@ -331,7 +332,11 @@ mod tests {
         assert_eq!(tool.name(), second.name());
 
         // A name the server does not advertise is a named error, not a spawn.
-        let err = lazy.tool("mcp__squire__no_such_tool").await.unwrap_err();
+        let err = lazy
+            .tool("mcp__squire__no_such_tool")
+            .await
+            .err()
+            .expect("an unadvertised name must be a named error");
         assert!(err.contains("does not advertise"), "{err}");
         assert_eq!(inits(), 1);
 
@@ -353,7 +358,11 @@ mod tests {
             },
             defs: Vec::new(),
         });
-        let err = lazy.tool("mcp__squire__anything").await.unwrap_err();
+        let err = lazy
+            .tool("mcp__squire__anything")
+            .await
+            .err()
+            .expect("a launch command that cannot run must be a named error");
         assert!(err.contains("could not start"), "{err}");
         assert!(err.contains("/nonexistent-jack-315-binary"), "{err}");
     }
