@@ -1004,6 +1004,15 @@ async fn prepare(
         let wake = Arc::clone(&relay_wake);
         tasks.on_change(move || wake.notify_one());
     }
+    // #306 S2: the one PRODUCTION caller of `mark_stalled`. Silence produces no registry wake, so
+    // the headless wait loop cannot surface a stall by itself; a timer asks the two-clock
+    // predicate. `-p` writes its transcript/answer on stdout, so a stall is a stderr notice (and a
+    // `--debug` trace), never a stdout line.
+    crate::stall_watch::spawn(Arc::clone(&tasks), |notice| {
+        let line = notice.line();
+        jack_provider::debug::log(&line);
+        eprintln!("{line}");
+    });
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.

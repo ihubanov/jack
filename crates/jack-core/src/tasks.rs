@@ -46,6 +46,34 @@ pub enum StallCause {
     WedgedMidStream,
 }
 
+impl StallCause {
+    /// The stable, machine-readable token a notice or trace line carries (#306 S2).
+    ///
+    /// A caller must not infer the cause from the child's id or activity text: this is the one
+    /// spelling the two clocks are rendered under.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoFirstChunk => "no-first-chunk",
+            Self::WedgedMidStream => "wedged-mid-stream",
+        }
+    }
+
+    /// The sentence a notice renders beside [`Self::label`], naming the clock that expired.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NoFirstChunk => {
+                "the model call was dispatched but produced no chunk within the first-byte budget \
+                 (JACK_TTFB_SECS)"
+            }
+            Self::WedgedMidStream => {
+                "streamed text stopped for longer than the stall limit (JACK_STALL_SECS)"
+            }
+        }
+    }
+}
+
 impl TaskStatus {
     /// The trace spelling.
     #[must_use]
@@ -776,6 +804,31 @@ mod tests {
         assert_eq!(
             stall(&registry, now),
             vec![("child-a".to_string(), 600, StallCause::WedgedMidStream)]
+        );
+    }
+
+    /// A young call that wedges AFTER its first delta: dispatched at 900, chunks through 950,
+    /// checked at 1260. The dispatch is only 360s old — inside the 600s first-byte budget — so a
+    /// predicate that skipped every call younger than `ttfb` would miss it. The delta exists, so
+    /// the first-byte gate does not apply and the 310s of silence is a mid-stream wedge.
+    ///
+    /// This is its own test, not a fold into Arm 1: without it the `delta.is_none() && dispatch
+    /// recent` gate is an untested refinement (a call inside the budget must still fire).
+    #[test]
+    fn a_young_call_that_wedges_after_a_delta_is_stalled_inside_the_ttfb_budget() {
+        let registry = TaskRegistry::new();
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-c", "long generation", false));
+        let now = at(1_260);
+        // The coarse clock is stale by itself; the delta clock is the one that decides here.
+        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(900)), Some(at(950)));
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-c".to_string(), 310, StallCause::WedgedMidStream)]
         );
     }
 

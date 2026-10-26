@@ -79,6 +79,10 @@ mod keybindings;
 mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;
+// #306 S2: the production stall watcher — the runtime caller of the two-clock predicate. Gated
+// with the sessions it observes (`tui` implies `live-transport`).
+#[cfg(feature = "live-transport")]
+mod stall_watch;
 // The `mcp` subcommand (#170, S8). Gated with `turn` because `mcp list` spawns stdio servers and
 // runs the real handshake through the MCP client, which is a `live-transport` dependency.
 #[cfg(feature = "live-transport")]
