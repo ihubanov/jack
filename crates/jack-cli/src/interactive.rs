@@ -2737,6 +2737,9 @@ mod tests {
             ) -> Decision {
                 Decision::Allow
             }
+            fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+                &[]
+            }
         }
 
         fn runner(
