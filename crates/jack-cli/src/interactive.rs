@@ -985,6 +985,10 @@ pub async fn run_interactive(
     // restarting this window on every arrival coalesces them, while a report that lands later
     // (during the relay turn) still earns its own turn.
     const RELAY_COALESCE: std::time::Duration = std::time::Duration::from_millis(250);
+    // #329: why the session ENDED, when it did not end because the human left. Only an input
+    // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
+    // decide the exit status. `None` is a normal quit and exits 0.
+    let mut failed: Option<String> = None;
     loop {
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
@@ -1563,6 +1567,12 @@ pub async fn run_interactive(
                 .await;
             }
             InputEvent::Quit => break,
+            // #329: the input stream died. Record the cause and leave; the status is decided
+            // after the loop, so a session that could not read its terminal never reports 0.
+            InputEvent::Fatal { failed: cause } => {
+                failed = Some(cause.unwrap_or_else(|| "terminal input failed".to_string()));
+                break;
+            }
             // #247: the key reader resolved the OPEN /rewind picker. Restore the chosen checkpoint,
             // or report the cancel. A resolution with no picker open is stray.
             InputEvent::RewindResolved { choice } => {
@@ -1605,7 +1615,7 @@ pub async fn run_interactive(
     if let Some(capture) = &memory {
         capture.record_session_end("quit", None);
     }
-    ExitCode::SUCCESS
+    ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()) as u8)
 }
 
 /// Map the core's [`TurnOutcome`] onto the renderer's [`StopReason`] for the status line.
@@ -2122,6 +2132,9 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
+    // #329 item 4: the blocking `crossterm::event::read()` runs HERE, on its own OS thread, never
+    // on the async runtime — a blocked read parks a thread, not a worker, so it cannot stall the
+    // agent turn draining the same channel. Do not "fix" this by awaiting a read in the driver.
     std::thread::spawn(move || {
         let mut composer = jack_tui::Composer::new();
         // T-15: the session-local paste store. A large paste is kept HERE, out of the editable
@@ -2454,8 +2467,13 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                 }
                 // Other non-key events (resize, focus) do not affect the composer.
                 Ok(_) => {}
-                Err(_) => {
-                    let _ = tx.send(InputEvent::Quit);
+                // #329: a read failure is NOT the human quitting. Send `Fatal` (which carries the
+                // cause) so the driver ends the session with a failure status; `Quit` here was a
+                // silent success for a terminal that had died under the session.
+                Err(err) => {
+                    let _ = tx.send(InputEvent::Fatal {
+                        failed: Some(format!("terminal input: {err}")),
+                    });
                     break;
                 }
             }
