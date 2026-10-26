@@ -213,6 +213,32 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         memo_text.contains("trusted continuity"),
         "the memo carries the trusted-continuity header: {memo_text}"
     );
+    // Non-vacuity: the memo found above must be the **tool-batch cue's** answer, not a start-of-turn
+    // memo riding a later request. Without this arm a future dedupe change could re-append the
+    // turn-start items after a tool result and the existential find would go green while the
+    // tool-batch seam was dead. The double's item text names the cue ordinal, so the memo itself
+    // says which cue produced it.
+    let tool_batch = {
+        let queries = queries.lock().unwrap();
+        queries
+            .iter()
+            .position(|query| query.contains("NEWFILE"))
+            .expect("the tool-batch cue is asked")
+    };
+    let memo_cues: Vec<usize> = memo_text
+        .split("RECALLED ITEM ")
+        .skip(1)
+        .filter_map(|rest| rest.split('.').next()?.parse::<usize>().ok())
+        .collect();
+    assert!(
+        !memo_cues.is_empty(),
+        "the seam memo is non-empty and carries the double's items: {memo_text}"
+    );
+    assert!(
+        memo_cues.iter().all(|cue| *cue == tool_batch + 1),
+        "the seam memo is the tool-batch cue's answer (cue {}), not another cue's: {memo_text}",
+        tool_batch + 1
+    );
     assert!(
         memo_text
             .lines()
