@@ -129,6 +129,14 @@ def handle(c):
         if record_path:
             with open(record_path, "a") as f:
                 f.write("%s %s %s\n" % (method, path, agent or "<none>"))
+        if path == "/v1/agent/register":
+            # #322: enrollment is its own RPC. Answer it explicitly so it is not mistaken for a
+            # task write (which would put an empty task on the board this test reads).
+            resp = b'{"tx_hash":"stub","nonce":1,"committed":true,"message":"ok"}'
+            head = ("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(resp)) + "\r\nConnection: close\r\n\r\n")
+            c.sendall(head.encode() + resp)
+            return
         if method == "GET":
             wait_release()
             tasks = list(created.get(agent, []))

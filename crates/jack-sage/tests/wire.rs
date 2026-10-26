@@ -9,8 +9,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use jack_sage::{
-    signed_message, HttpSageConfig, HttpSageTransport, RecallOutcome, RecallRequest, SageError,
-    SageTransport,
+    signed_message, Enrollment, HttpSageConfig, HttpSageTransport, RecallOutcome, RecallRequest,
+    SageError, SageTransport,
 };
 
 /// A scripted HTTP response keyed by a path substring.
@@ -552,4 +552,64 @@ fn agent_id_is_not_part_of_the_signed_bytes() {
         !verifies(&v.agent_id, &with_key, &v.signature),
         "X-Agent-Id must not be a signed field"
     );
+}
+
+/// #322: `POST /v1/agent/register` is how an ordinary identity becomes eligible for the board.
+/// The observed success status is 202; the node converges an already-enrolled key rather than
+/// rejecting it.
+#[test]
+fn register_agent_accepts_the_observed_202_and_a_repeat_409() {
+    for (status, what) in [(202, "accepted"), (409, "already enrolled")] {
+        let body: &'static str = r#"{"tx_hash":"aa","nonce":1,"committed":true,"message":"ok"}"#;
+        let endpoint = spawn_mock(vec![Route {
+            path: "/v1/agent/register",
+            status,
+            body,
+        }]);
+        let t = HttpSageTransport::new(config(endpoint)).unwrap();
+        assert_eq!(
+            t.register_agent("jack", None).unwrap(),
+            Enrollment::Registered,
+            "HTTP {status} ({what}) must read as enrolled, not as a failure"
+        );
+    }
+}
+
+/// #322: the node's refusal for its genesis admin is its OWN classified outcome, not a generic
+/// rejection — the remedy is identity separation, not a retry.
+#[test]
+fn register_agent_classifies_the_root_refusal_by_its_error_body() {
+    let endpoint = spawn_mock(vec![Route {
+        path: "/v1/agent/register",
+        status: 403,
+        body: r#"{"detail":"CEREBRUM Root cannot register or update an ordinary agent identity.","status":403,"title":"Root is not an agent","type":"https://sage.dev/errors/root-not-agent"}"#,
+    }]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    assert_eq!(
+        t.register_agent("jack", None).unwrap(),
+        Enrollment::RootIdentity,
+        "the root-not-agent 403 must be RootIdentity, never a generic rejection"
+    );
+}
+
+/// #322: a 403 that is NOT the Root refusal stays distinguishable — the node's own body is
+/// carried so a "pending review" can never be misfiled as Root.
+#[test]
+fn register_agent_keeps_a_non_root_403_as_its_own_rejection() {
+    let endpoint = spawn_mock(vec![Route {
+        path: "/v1/agent/register",
+        status: 403,
+        body: r#"{"detail":"agent enrollment is pending local review","status":403}"#,
+    }]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    match t.register_agent("jack", None).unwrap() {
+        Enrollment::Rejected { status, detail } => {
+            assert_eq!(status, 403);
+            assert!(
+                detail.contains("pending local review"),
+                "the node's own reason must be quoted, got: {detail}"
+            );
+        }
+        other => panic!("a non-root 403 must not be classified as {other:?}"),
+    }
 }

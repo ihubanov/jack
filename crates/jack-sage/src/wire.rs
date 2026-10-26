@@ -1345,6 +1345,85 @@ impl SageTransport for HttpSageTransport {
     }
 }
 
+/// The agent-enrollment RPC (`POST /v1/agent/register`, present in the captured recall
+/// wire evidence). Jack never called it, so the node's ordinary `agents` table stayed empty
+/// and the board answered 403 for the signing identity (#322). Enrollment is how a non-Root
+/// identity becomes eligible for the open-task API.
+pub const REGISTER_PATH: &str = "/v1/agent/register";
+
+/// What the node said about enrolling this signing identity (#322).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enrollment {
+    /// The node accepted the registration, or reported the identity already enrolled.
+    Registered,
+    /// The node refused because this identity is its genesis admin / CEREBRUM Root. Root is
+    /// structurally barred from the ordinary agent surface, so this is a distinct outcome — the
+    /// remedy is identity separation at node creation, never a retry.
+    RootIdentity,
+    /// The node answered with an explicit rejection for any other reason.
+    Rejected {
+        /// HTTP status the node returned.
+        status: u16,
+        /// The node's own body, verbatim, so the cause is quoted rather than guessed.
+        detail: String,
+    },
+}
+
+impl HttpSageTransport {
+    /// Enroll this signing identity as an ordinary agent on its node (#322).
+    ///
+    /// Best-effort by contract: the caller reports the outcome and continues, because enrollment
+    /// decides whether the **board** is usable and must never take the memory path down with it.
+    /// A repeat registration of the same key is success — enrollment is the identity's state on
+    /// the node, not a per-session event.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Malformed`] when the
+    /// request cannot be encoded. A node *answer* is classified into [`Enrollment`], not an error.
+    pub fn register_agent(
+        &self,
+        name: &str,
+        boot_bio: Option<&str>,
+    ) -> Result<Enrollment, SageError> {
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), Value::String(name.to_string()));
+        if let Some(bio) = boot_bio {
+            body.insert("boot_bio".into(), Value::String(bio.to_string()));
+        }
+        let body = serde_json::to_vec(&Value::Object(body)).map_err(|e| SageError::Malformed {
+            tool: "sage_register".into(),
+            detail: format!("serialize register request: {e}"),
+        })?;
+        let headers = self.auth_headers("POST", REGISTER_PATH, &body)?;
+        let url = format!("{}{REGISTER_PATH}", self.config.endpoint);
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let detail = response.body_text();
+        match response.status {
+            // 202 Accepted is the observed register success; 200/201 mean the node converged on
+            // an already-enrolled identity rather than rejecting it.
+            200..=202 => Ok(Enrollment::Registered),
+            // A repeat registration may be reported as a conflict. That is still "enrolled".
+            409 => Ok(Enrollment::Registered),
+            // The node's own refusal for the genesis-admin identity. Matched on its documented
+            // error body so a *different* 403 (e.g. pending review) is never miscalled Root.
+            403 if detail.contains("root-not-agent")
+                || detail.contains("Root cannot register")
+                || detail.contains("Root is not an agent") =>
+            {
+                Ok(Enrollment::RootIdentity)
+            }
+            status => Ok(Enrollment::Rejected { status, detail }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod egress_tests {
     use super::*;
