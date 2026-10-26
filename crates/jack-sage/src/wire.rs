@@ -1345,10 +1345,10 @@ impl SageTransport for HttpSageTransport {
     }
 }
 
-/// The agent-enrollment RPC (`POST /v1/agent/register`, present in the captured wire
-/// `conformance/fixtures/beast/sage-recall-wire.json`). Jack never called it, so the node's
-/// ordinary `agents` table stayed empty and the board answered 403 for the signing identity
-/// (#322). Enrollment is how a non-Root identity becomes eligible for the open-task API.
+/// The agent-enrollment RPC (`POST /v1/agent/register`, present in the captured recall
+/// wire evidence). Jack never called it, so the node's ordinary `agents` table stayed empty
+/// and the board answered 403 for the signing identity (#322). Enrollment is how a non-Root
+/// identity becomes eligible for the open-task API.
 pub const REGISTER_PATH: &str = "/v1/agent/register";
 
 /// What the node said about enrolling this signing identity (#322).

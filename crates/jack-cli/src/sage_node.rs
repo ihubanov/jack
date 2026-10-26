@@ -1059,9 +1059,7 @@ mod tests {
                 cmt_p2p: 4,
             },
         );
-        let has = cmd
-            .get_envs()
-            .any(|(k, _)| k == "SAGE_IDENTITY_PATH");
+        let has = cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH");
         assert!(
             !has,
             "an initialized node must not be re-spawned under a different identity path"
