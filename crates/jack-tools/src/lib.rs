@@ -44,6 +44,11 @@ pub type CallId = String;
 /// A tool's stable name, unique within a [`ToolSet`].
 pub type ToolName = String;
 
+/// A sink for a **running** tool's output chunks (#319).
+///
+/// `Send + Sync` because a tool may drain its child's pipes on worker threads.
+pub type OutputSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The execution context handed to every [`Tool::call`].
 ///
 /// Deliberately small: a tool needs to know *where* it may act (the workspace root and the
@@ -65,8 +70,8 @@ pub struct ToolContext {
     pub allowed_roots: Vec<PathBuf>,
     /// A sink for a **running** tool's output chunks (#319), or `None` when nothing is drawing
     /// live output (headless `-p`, tests). Display-only: the model still receives just the final
-    /// result. `Send + Sync` because a tool may drain its child's pipes on worker threads.
-    pub output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    /// result.
+    pub output: Option<OutputSink>,
 }
 
 impl std::fmt::Debug for ToolContext {

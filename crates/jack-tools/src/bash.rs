@@ -157,7 +157,7 @@ fn run(
     cwd: &Path,
     timeout: Duration,
     shell: &str,
-    output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    output: Option<crate::OutputSink>,
 ) -> Outcome {
     let mut child = match Command::new(shell)
         .arg("-c")
