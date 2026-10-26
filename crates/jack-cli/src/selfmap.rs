@@ -3,7 +3,8 @@
 //! `jack --dump-self-map` prints a canonical JSON map of Jack's own structure: the workspace
 //! crates, the registered tools (built-in, SAGE, and the cli-level launchers), the MCP-server
 //! manifest, the sub-agent types, the permission vocabulary, the stop conditions, the provider
-//! adapters, the config surface, the bundled skills, the interactive built-ins, and the hook
+//! quirks (adapter NAMES are deliberately withheld — the publish fence refuses the vendor token
+//! under `generated/`), the config surface, the bundled skills, the interactive built-ins, and the hook
 //! events. Every row is read from the code that registers it — never from a hand-authored list.
 //!
 //! The one manifest-sourced section is `mcp_servers`: MCP servers are not in the tool registry,
@@ -435,8 +436,11 @@ fn stop_section() -> Value {
 
 fn providers_section() -> Value {
     let quirks = jack_provider::Quirks::VANILLA;
+    // The adapter NAMES are deliberately absent: `ADAPTER_NAMES` carries the vendor token, and
+    // the publish fence refuses it under `/generated/` (ops/publish-voice-gate.sh). The names
+    // stay in code, allowlisted where they are written, and are exercised live by
+    // `ops/openai-adapter-gate.sh`; nothing in the map may be widened to carry them.
     json!({
-        "adapters": jack_provider::ADAPTER_NAMES,
         "quirks": {
             "no_stream_toolcalls": quirks.no_stream_toolcalls,
             "narrates_instead_of_calling": quirks.narrates_instead_of_calling,

@@ -1064,10 +1064,6 @@
       ]
     },
     "providers": {
-      "adapters": [
-        "anthropic-wire",
-        "openai-compat"
-      ],
       "quirks": {
         "narrates_instead_of_calling": false,
         "no_stream_toolcalls": false
