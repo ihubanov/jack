@@ -1184,20 +1184,31 @@ conformance:
     # doesn't have yet. Feature unification across the workspace gives jack-cli's binary the
     # gated jack-tools features. CI's 1.98 toolchain handles the heavy deps.
     - cargo build --workspace --all-features
+    # TEMPORARY HARVEST STEP — drop before merge. Generates the artifact from the exact tree this
+    # job checks, so it can be committed without a local build. Zero compile: the binary was built
+    # `--all-features` above, and the dump is tree-dependent (a bare tree emits a DIFFERENT map),
+    # so the absolute JACK_BIN is load-bearing — the script `cd`s to the repo root and must see
+    # THIS checkout.
+    # It runs BEFORE `conformance/run.sh` deliberately: it depends only on the tree and the
+    # binary, and going first means a red in the suite still leaves the file for the
+    # `when: always` upload below. A red in the BUILD above it leaves no binary and no file —
+    # that is an UNMEASURED harvest, not a delayed one.
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --write
     # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
     # under conformance/ and miss the repo-root binary.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
     # #314: the committed self-map must equal what THIS feature set emits. The mode is an EXACT
     # match in ops/self-map-regen.sh: an unknown option exits 2 as a usage error and never
-    # writes, so do not edit this flag casually. Absolute JACK_BIN for the same reason as the
-    # line above — the script `cd`s to the repo root, and the dump must see THIS checkout (a
-    # bare tree emits a different map). Zero compile: the binary was built as `--all-features`.
-    # TEMPORARY HARVEST STEP — drop before merge. Generates the artifact from the
-    # exact tree this job checks, so it can be committed without a local build.
-    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --write
+    # writes, so do not edit this flag casually. In THIS temporary commit the write above ran
+    # first, so a green here is TAUTOLOGICAL by construction — it compares the file against the
+    # tree that just wrote it — and must never be cited as a gate read. The real gate row comes
+    # from the commit that drops the harvest step.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --check
   artifacts:
     paths: [crates/jack-cli/src/generated/self-map.json]
+    # Upload even when a later script line reds. Without this a suite/check red discards the
+    # file, and the harvest — the entire point of this temporary commit — is lost with the job.
+    when: always
     expire_in: 1 day
 
 # TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
