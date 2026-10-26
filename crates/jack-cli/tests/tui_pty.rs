@@ -120,8 +120,9 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
 enum WaitOutcome {
     /// The observable condition became true — the wait is a PASS.
     Observable,
-    /// The condition never became observable within the bound. Inconclusive: on a contended runner
-    /// this is starvation, not a defect (see [`report_blocked`]).
+    /// The condition never became observable within the bound: the shape this gate exists to prove
+    /// is ABSENT (see [`fail_blocked`]). Re-ruled for #319 — it is a FAILURE, not an inconclusive
+    /// read.
     Blocked,
 }
 
@@ -135,19 +136,21 @@ fn classify_wait(observable: bool) -> WaitOutcome {
     }
 }
 
-/// Report an **inconclusive** wait (#244). The condition never became observable within the shared
-/// deadline — on a runner shared with many MR pipelines that is CPU starvation, NOT a defect, so it
-/// is loud and DISTINCT (`BLOCKED`) and does **not** fail the suite. This is the same split #241
-/// applied to the `sage-url-ownership` CASE C verdict: a red is reserved for something that
-/// *contradicts* the property under test, and "did not confirm in time" does not.
+/// FAIL a wait whose condition never became observable (#244, re-ruled for #319).
 ///
-/// Written to fd 2 DIRECTLY: libtest captures the Rust print macros per test and hides them for a
-/// PASSING test — and a BLOCKED gate passes — so a captured `eprintln!` would be invisible in CI.
-fn report_blocked(what: &str) {
+/// A blocked wait is a shape that never appeared — and returning from the gate turned that into a
+/// PASS while skipping every assertion below it: the gate reports green having measured nothing.
+/// That is the failure mode #319 is about, and it is invisible in the trace unless something fails.
+///
+/// Two things happen, in this order. The `BLOCKED (#244)` banner goes to fd 2 DIRECTLY — libtest
+/// captures the Rust print macros per test, and the CI trace reader greps for this banner — then the
+/// panic makes the gate RED with the caller's message, which names the shape that was awaited.
+/// `#[track_caller]` puts the panic at the macro's call site, not at this helper.
+#[track_caller]
+fn fail_blocked(what: &str) -> ! {
     let line = format!(
         "\nBLOCKED (#244): {what}\n  the observable condition did not appear within the shared \
-         deadline — a starved runner, not a defect. This gate did NOT prove a failure; re-run for a \
-         live read.\n"
+         deadline — this gate did NOT measure its subject, so it FAILS.\n"
     );
     unsafe {
         libc::write(
@@ -156,23 +159,26 @@ fn report_blocked(what: &str) {
             line.len(),
         );
     }
+    panic!("{what}");
 }
 
-/// Wait for `$cond`; on expiry report BLOCKED and RETURN from the gate (non-failing, #244). Use for
-/// a purely OBSERVATIONAL wait (a frame that should paint). A property that is actually WRONG stays
-/// a plain `assert!` (FAIL) — e.g. `assert!(!grid.contains(TAIL))`.
+/// Wait for `$cond`; on expiry the gate **FAILS** (re-ruled for #319 — see [`fail_blocked`]).
+///
+/// The condition is the gate's own subject: a frame that should paint, a row that should carry a
+/// token. Not appearing within the shared deadline means the shape is absent, so the safe behaviour
+/// is the default and it is unconditional at the call site. A wait that genuinely tolerates a
+/// timeout must be visible as one — `classify_wait` plus an explicit `assert!`, the way
+/// `wait_until_meets_or_expires` proves both branches — never an implicit pass.
 macro_rules! await_or_block {
     // A plain message: no `format!`, so clippy's `useless_format` (a `-D warnings` lint) stays quiet.
     ($cond:expr, $msg:literal) => {{
         if classify_wait($cond) == WaitOutcome::Blocked {
-            report_blocked($msg);
-            return;
+            fail_blocked($msg);
         }
     }};
     ($cond:expr, $fmt:literal, $($arg:tt)+) => {{
         if classify_wait($cond) == WaitOutcome::Blocked {
-            report_blocked(&format!($fmt, $($arg)+));
-            return;
+            fail_blocked(&format!($fmt, $($arg)+));
         }
     }};
 }
@@ -463,7 +469,7 @@ fn transcripts(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Write a witness line to fd 2 DIRECTLY (same reason as [`report_blocked`]: libtest hides a
+/// Write a witness line to fd 2 DIRECTLY (same reason as [`fail_blocked`]: libtest hides a
 /// PASSING test's captured output, so only a direct write reaches the CI trace).
 fn witness(line: &str) {
     let line = format!("\nWITNESS #290: {line}\n");
@@ -1097,8 +1103,10 @@ impl Session {
     /// Wall-clock, sized against the **slowest observed case on a contended runner** — not the
     /// median. Callers pass only the condition; the waiting is not a per-gate judgement. The
     /// ASSERTION is what differs between gates, and it is unchanged. On EXPIRY the CALLER decides
-    /// (#244): an observational wait goes through [`await_or_block!`] (reports BLOCKED, non-failing);
-    /// a property that is actually wrong stays a plain `assert!` (FAIL).
+    /// (#244, re-ruled for #319): [`await_or_block!`] FAILS — an awaited shape that never appeared
+    /// means the gate measured nothing, which is a red, not a shrug. A caller that wants to tolerate
+    /// a timeout must say so with an explicit `assert!` on the bool, as
+    /// `wait_until_meets_or_expires` does.
     fn wait_until<F: FnMut(&Self) -> bool>(&self, pred: F) -> bool {
         const PTY_DEADLINE_SECS: u64 = 60;
         self.wait_for(PTY_DEADLINE_SECS, pred)
@@ -1211,11 +1219,11 @@ fn boot_reply(reply: &str) -> Session {
     let base_url = serve_sse(reply);
     let sess = Session::start(&base_url, &temp_home());
     // The composer prompt `❯` — not the old `? for shortcuts` hint: #145 stopped drawing that hint
-    // (it named a feature with no dispatch), so waiting on it would hang forever. This helper returns
-    // a `Session`, so it cannot use the `return`-on-BLOCKED macro — it reports and returns the (idle)
-    // session anyway; each gate's own waits then report BLOCKED rather than failing (#244).
+    // (it named a feature with no dispatch), so waiting on it would hang forever. A boot with no
+    // composer cannot measure anything, so this FAILS — handing back an idle session would let every
+    // gate below report a blocked wait against a screen that was never up (#319 re-ruled both).
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess
 }
@@ -2421,17 +2429,31 @@ fn wait_until_meets_or_expires() {
         t.elapsed() < std::time::Duration::from_secs(15),
         "the deadline is wall-clock, not a hang"
     );
-    // The BLOCKED-vs-FAIL classifier (#244) is exercised on BOTH branches, so the distinction is a
-    // proven behavior and not a claim: an OBSERVED condition classifies Observable; an EXPIRED one
-    // classifies Blocked. The `report_blocked` call proves a Blocked is NON-failing (it does not
-    // panic), which is what lets a starved runner avoid a red. Mirrors #241's BLOCKED/FAIL split.
+    // The classifier (#244) is exercised on BOTH branches: an OBSERVED condition classifies
+    // Observable; an EXPIRED one classifies Blocked. The blocking itself is proven by
+    // `sess.wait_for` above, which asserts FALSE — a caller that wants a timeout says so.
     assert_eq!(classify_wait(true), WaitOutcome::Observable);
     assert_eq!(
         classify_wait(sess.wait_for(EXPIRY_PROBE_SECS, |_| false)),
         WaitOutcome::Blocked,
-        "an expired wait must classify as Blocked, not FAIL"
+        "an expired wait must classify as Blocked, not Observable"
     );
-    report_blocked("self-test: this BLOCKED line is EXPECTED — it proves the report does not fail");
+
+    // And the FAILING half is proven too (re-ruled for #319): a blocked wait panics instead of
+    // returning, so a gate can no longer pass by measuring nothing. Observed with the panic hook
+    // saved and replaced by a silent one, because `fail_blocked` panics at THIS call site.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let blocked_wait_fails = std::panic::catch_unwind(|| {
+        await_or_block!(false, "self-test: an unresolvable wait must FAIL the gate");
+    })
+    .is_err();
+    std::panic::set_hook(hook);
+    assert!(
+        blocked_wait_fails,
+        "a blocked wait must FAIL the gate — returning from it reports green without measuring \
+         anything, which is the defect #319 exists to stop"
+    );
 }
 
 /// GATE 19 (#213) — an unknown slash command is answered by JACK and **never reaches the provider**.
@@ -4278,7 +4300,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     let base = serve_bodies(Some(thinking_turn_body(&reasoning, REPLY)), None);
     let sess = Session::start(&base, &temp_home());
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess.send(b"go");
     std::thread::sleep(Duration::from_millis(80));
@@ -4899,7 +4921,7 @@ fn boot_accept(
 ) -> Session {
     let sess = Session::start_full(base_url, home, extra, true, child_env, true);
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess
 }
