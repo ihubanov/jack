@@ -2,15 +2,18 @@
 
 Observation-backed provenance for the #332 fix. Evidence rev is **`c47b7cbf`**, the commit that
 implements it; the fragment and rollup commits after it leave every cited file byte-identical.
-Base: `origin/main` **`c9b06556`** at push time (the merge of !326; it includes !771, #313's output
-budget, which also edits `agent.rs`). The merge sha is **pending** (the MR is not merged);
-`c47b7cbf` is reachable from the branch, so every cite below is written as `path:LINE @ c47b7cbf`
-and resolves at that rev.
+Base: `origin/main` **`c9b06556`** at push time (the merge of `jack-core/326-poison-recovery`;
+main at that point already carried `668fc54e`, the !771/#313 output-budget merge, which also edits
+`agent.rs`). The merge sha is **pending** (the MR is not merged); `c47b7cbf` is reachable from the
+branch, so every cite below is written as `path:LINE @ c47b7cbf` and resolves at that rev.
 
-The behaviour is **Jack's own design, not a reproduced reference behaviour**. The reported defect
-is a live-session observation (a supervisor instruction typed into a busy session waited for the
-turn to end — turns ran 60–98 minutes — and the only way in was Ctrl+C); no reference execution
-produced any row here.
+**The reference behaviour is quoted, not reproduced.** Issue #332 records it as: "in the reference
+CLI, a message typed while the agent is working is queued and delivered between tool calls in the
+same turn, and the agent acts on it without the turn being cancelled." No reference CLI run is
+recorded here (none was executed on the build host for this slice), so the contract implemented is
+the issue's stated one; it is not independently observed with a provenance fixture. The defect
+itself IS a live-session observation: a supervisor instruction typed into a busy session waited for
+the turn to end — turns ran 60–98 minutes — and the only way in was Ctrl+C.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
