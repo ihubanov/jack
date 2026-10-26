@@ -214,9 +214,12 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
         .as_deref()
         .unwrap()
         .contains("1853 candidate(s)"));
-    // Synthesised client-side fields carry the observed defaults.
-    assert_eq!(envelope.recall_mode, "semantic_only");
-    assert!(!envelope.semantic_degraded);
+    // Synthesised client-side fields describe the config this test actually built: the shared
+    // helper wires no dedicated embedder and the mock serves the node's own `/v1/embed`, so the
+    // honest report is the keyword-only mode, degraded. Both directions of this pairing are
+    // proven in `no_configured_embedder_is_reported_as_keyword_only`.
+    assert_eq!(envelope.recall_mode, "keyword_only");
+    assert!(envelope.semantic_degraded);
     assert_eq!(
         RecallOutcome::from_envelope(envelope).status(),
         jack_sage::RecallStatus::Withheld
