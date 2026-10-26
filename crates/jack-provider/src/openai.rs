@@ -188,6 +188,8 @@ fn encode_user_message(message: &Message, out: &mut Vec<Value>) -> Result<(), Pr
     for block in &message.content {
         match block {
             ContentBlock::Text { .. } => {}
+            // #328: typed resume events are transcript-only; the model never sees them.
+            ContentBlock::Event(_) => {}
             ContentBlock::ToolResult { .. } => tool_messages.push(tool_result_message(block)?),
             ContentBlock::ToolUse { name, .. } => {
                 return Err(refuse(

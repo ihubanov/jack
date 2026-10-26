@@ -27,23 +27,26 @@ crates/jack-provider/src/wire.rs:30	`ANTHROPIC_BETA` const — the Messages API 
 # the tagged-attempt seam: +16 in the adapter block, +31 before the tests, +42 in live.rs and
 # +1 in lib.rs. Every number below was re-read against the #292 head tree and checked to carry
 # a denylist token at exactly that line; the four entries above (:28, :30, :96, :97) are untouched.
-crates/jack-provider/src/wire.rs:487	The `AnthropicWire` adapter struct definition — Messages-API wire identifier
-crates/jack-provider/src/wire.rs:493	`impl AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/wire.rs:532	`impl Provider for AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/wire.rs:534	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
-crates/jack-provider/src/wire.rs:550	`impl AnthropicWire` — the #292 `start()` half (encode-and-send), split out of `Provider::stream` (ruling 2)
-crates/jack-provider/src/wire.rs:776	Test: asserts the `anthropic-version` request header (§1) — wire identifier
-crates/jack-provider/src/wire.rs:923	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/wire.rs:927	Test: asserts the `AnthropicWire` adapter name
-crates/jack-provider/src/wire.rs:983	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:990	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:991	Test: expected `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:1003	Test: `AnthropicWire` with `https://api.anthropic.com`
-crates/jack-provider/src/wire.rs:1009	Test: asserts the `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:1016	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:1019	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:1023	Test: `AnthropicWire` egress pass-through with a non-denylisted host
-crates/jack-provider/src/wire.rs:1030	Test: constructs the `AnthropicWire` adapter
+# #328 then added a three-line typed-event arm to `block_json` (before this block), shifting
+# every row below by +3; every number was re-read against the #328 head tree and checked to
+# carry its token at exactly that line.
+crates/jack-provider/src/wire.rs:490	The `AnthropicWire` adapter struct definition — Messages-API wire identifier
+crates/jack-provider/src/wire.rs:496	`impl AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs:535	`impl Provider for AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs:537	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
+crates/jack-provider/src/wire.rs:553	`impl AnthropicWire` — the #292 `start()` half (encode-and-send), split out of `Provider::stream` (ruling 2)
+crates/jack-provider/src/wire.rs:779	Test: asserts the `anthropic-version` request header (§1) — wire identifier
+crates/jack-provider/src/wire.rs:926	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/wire.rs:930	Test: asserts the `AnthropicWire` adapter name
+crates/jack-provider/src/wire.rs:986	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:993	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:994	Test: expected `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:1006	Test: `AnthropicWire` with `https://api.anthropic.com`
+crates/jack-provider/src/wire.rs:1012	Test: asserts the `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:1019	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:1022	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:1026	Test: `AnthropicWire` egress pass-through with a non-denylisted host
+crates/jack-provider/src/wire.rs:1033	Test: constructs the `AnthropicWire` adapter
 # #325 re-landed this block: the one-runtime-per-transport change added 186 lines to live.rs,
 # shifting every entry below and adding one test construction. Every number was re-read against
 # the #325 head tree and checked to carry an `AnthropicWire` token at exactly that line.

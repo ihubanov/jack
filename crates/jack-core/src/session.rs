@@ -843,6 +843,15 @@ fn block_to_wire(block: &ContentBlock) -> Value {
             }
             obj
         }
+        // #328: a typed resume event is additive transcript data. An older reader skips the
+        // unknown block type (`block_from_wire`'s `_ => None`), so it never breaks resume.
+        ContentBlock::Event(event) => {
+            let mut obj = serde_json::to_value(event).unwrap_or(Value::Null);
+            if let Value::Object(map) = &mut obj {
+                map.insert("type".to_string(), json!("jack_event"));
+            }
+            obj
+        }
     }
 }
 
@@ -878,6 +887,17 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
+        // #328: a typed resume event. `TranscriptEvent` is serde-tagged, so the stored object is
+        // the event's own fields plus `type`.
+        "jack_event" => {
+            let mut event = value.clone();
+            if let Some(map) = event.as_object_mut() {
+                map.remove("type");
+            }
+            serde_json::from_value::<jack_provider::TranscriptEvent>(event)
+                .ok()
+                .map(ContentBlock::Event)
+        }
         _ => None,
     }
 }
@@ -1061,6 +1081,51 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #328: a typed resume event is an **additive** transcript record. It round-trips through
+    /// the store, and a reader that does not know the block type simply skips it (so a transcript
+    /// carrying one still resumes on an older Jack). A transcript without one loads as before.
+    #[test]
+    fn typed_resume_events_round_trip_and_stay_additive() {
+        let home = scratch("typed-events");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        session
+            .record_message(&Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "the spawn text the model sees".into(),
+                    },
+                    ContentBlock::Event(jack_provider::TranscriptEvent::Spawned {
+                        id: "spawn-7".into(),
+                        description: "find the bug".into(),
+                    }),
+                ],
+                is_meta: false,
+            })
+            .unwrap();
+
+        // The stored bytes carry the typed record beside the text.
+        let raw = std::fs::read_to_string(session.path()).unwrap();
+        let record: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(record["message"]["content"][1]["type"], "jack_event");
+        assert_eq!(record["message"]["content"][1]["event"], "spawned");
+        assert_eq!(record["message"]["content"][1]["id"], "spawn-7");
+
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(
+            messages[0].content[1],
+            ContentBlock::Event(jack_provider::TranscriptEvent::Spawned {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            })
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 

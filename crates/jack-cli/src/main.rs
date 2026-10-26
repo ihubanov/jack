@@ -218,6 +218,9 @@ fn provider_replay(name: &str, file: &std::path::Path) -> ExitCode {
             jack_provider::ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
                 json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error })
             }
+            // #328: typed resume events are transcript-only; a provider turn never carries one,
+            // so this arm is unreachable on this diagnostic path.
+            jack_provider::ContentBlock::Event(_) => Value::Null,
         })
         .collect();
     let out = json!({

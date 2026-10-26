@@ -1854,6 +1854,8 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                             .await;
                         }
                         ContentBlock::ToolResult { .. } => {}
+                        // #328: a typed resume event is transcript-only; nothing to render.
+                        ContentBlock::Event(_) => {}
                     }
                 }
             }

@@ -47,6 +47,9 @@ fn estimate_block(block: &ContentBlock) -> u64 {
             estimate_text(name) + estimate_dense(&input.to_string())
         }
         ContentBlock::ToolResult { content, .. } => estimate_value(content),
+        // #328: a typed resume event is transcript-only and never sent, so it costs nothing on
+        // the wire.
+        ContentBlock::Event(_) => 0,
     }
 }
 

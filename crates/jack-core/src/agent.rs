@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use jack_provider::{
     ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
-    StreamPlan, ToolDefinition, TurnAssembler,
+    StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
 };
 use serde_json::Value;
 
@@ -172,8 +172,10 @@ pub struct ToolOutput {
     /// Optional **transcript-only** content: recorded in the returned transcript
     /// ([`RunResult::messages`]) but **never** sent to the model. A document Read puts its binary
     /// `{"type":"pdf","file":{…}}` block here (§3.1: the pdf binary stays in history, the model
-    /// gets only the short string in [`Self::content`]). `None` means the wire content is also the
-    /// transcript content.
+    /// gets only the short string in [`Self::content`]). #328: a spawn producer instead puts its
+    /// typed resume event under `jack_events`; the loop lifts it into a
+    /// [`ContentBlock::Event`] block so resume never parses marker text. `None` means the wire
+    /// content is also the transcript content.
     pub transcript: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
@@ -401,18 +403,31 @@ pub struct CompletionNotification {
 }
 
 /// The visible marker that prefixes the lead's tool result when a background child is dispatched
-/// (`SubagentRunner::spawn_background`). Shared with the resume scan
-/// ([`ended_teammates`]) so the producer and the consumer cannot drift apart.
+/// (`SubagentRunner::spawn_background`).
+///
+/// #328: this is now **display text only**. Resume reads the typed
+/// [`TranscriptEvent::Spawned`] record that accompanies it, so scanning this string is a legacy
+/// fallback for transcripts written before typed records existed — a model or tool result that
+/// merely quotes it cannot change resume, and renaming it cannot change resume on disk.
 pub const SPAWNED_MARKER: &str = "Spawned background subagent";
 
 /// The visible marker that prefixes a background teammate's folded report
-/// ([`CompletionNotification::folded`]) — the counterpart [`ended_teammates`] looks for.
+/// ([`CompletionNotification::folded`]). Display text only; resume uses
+/// [`TranscriptEvent::Reported`] (#328).
 pub const REPORT_MARKER: &str = "[background subagent";
 
 /// The visible marker that prefixes the resume note folded when a session's in-process teammates
-/// ended with a restart (#253). Its presence is also the idempotence guard: a history already
-/// carrying it is never re-notified.
+/// ended with a restart (#253). Display text only: the typed [`TranscriptEvent::TeamsEnded`]
+/// record beside it is the idempotence guard (#328). The text is the legacy guard for transcripts
+/// written before typed records existed.
 pub const TEAMS_ENDED_MARKER: &str = "[teams-ended]";
+
+// #328: the marker bytes **frozen at the pre-typed transcript format**. The legacy fallback scans
+// for these exact strings, never for the public display constants, so renaming or re-wording a
+// marker cannot change resume on transcripts already on disk.
+const LEGACY_SPAWNED_MARKER: &str = "Spawned background subagent";
+const LEGACY_REPORT_MARKER: &str = "[background subagent";
+const LEGACY_TEAMS_ENDED_MARKER: &str = "[teams-ended]";
 
 impl CompletionNotification {
     /// The block the lead folds into its context: the spawn it is attributable to, then the
@@ -1749,12 +1764,17 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_result(&id, &content, out.is_error);
                     }
+                    // #328: a spawn producer parks its typed resume event in the transcript-only
+                    // payload. Lift it into its own typed block so resume never has to parse the
+                    // marker text the model sees; every other payload is unchanged.
+                    let (events, tool_use_result) = split_transcript_events(out.transcript);
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
                         content,
-                        tool_use_result: out.transcript,
+                        tool_use_result,
                         is_error: out.is_error,
                     });
+                    results.extend(events.into_iter().map(ContentBlock::Event));
                 }
                 messages.push(Message {
                     role: Role::User,
@@ -2892,12 +2912,20 @@ impl Agent {
             .map(|n| n.folded(self.report_fold))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let block = ContentBlock::Text { text: text.clone() };
+        // #328: record each report as a typed event beside the text the model reads. Resume uses
+        // these, so a model or tool result quoting `REPORT_MARKER` cannot mark a live spawn as
+        // reported.
+        let mut content = vec![ContentBlock::Text { text: text.clone() }];
+        for notification in &reports {
+            content.push(ContentBlock::Event(TranscriptEvent::Reported {
+                id: notification.handle.id.clone(),
+            }));
+        }
         match messages.last_mut() {
-            Some(last) if last.role == Role::User => last.content.push(block),
+            Some(last) if last.role == Role::User => last.content.extend(content),
             _ => messages.push(Message {
                 role: Role::User,
-                content: vec![block],
+                content,
                 // Harness feedback, not the user's words: never a cue or a pin (#228).
                 is_meta: true,
             }),
@@ -2955,33 +2983,54 @@ impl Agent {
 
     /// #253: fold the resume note into a **resumed** lead's context, at most once per run.
     ///
-    /// A history that already carries the note is left untouched — [`TEAMS_ENDED_MARKER`] is the
-    /// guard, so running the loop again over an accumulated history (a later turn of the same
-    /// process) does not re-notify. The ended set is derived from `messages` only, so a fresh
-    /// session — whose history carries no background spawn — is inert here. A fresh **process**
-    /// restart re-folds the note, the faithful behaviour: a resume note fires once per resume.
+    /// A history that already carries the note is left untouched, so running the loop again over
+    /// an accumulated history (a later turn of the same process) does not re-notify. #328: the
+    /// guard is the typed [`TranscriptEvent::TeamsEnded`] record; the marker text is consulted
+    /// only for a transcript that has no typed record at all, so a model or tool result quoting
+    /// `[teams-ended]` cannot suppress the note. The ended set is derived from `messages` only,
+    /// so a fresh session — whose history carries no background spawn — is inert here. A fresh
+    /// **process** restart re-folds the note, the faithful behaviour: once per resume.
     fn fold_teams_ended(&self, messages: &mut Vec<Message>) {
-        let already = messages.iter().any(|message| {
-            message.content.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text }
-                    if text.contains(TEAMS_ENDED_MARKER))
-            })
+        let typed_any = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Event(_)));
+        let already_typed = messages.iter().flat_map(|m| &m.content).any(|block| {
+            matches!(
+                block,
+                ContentBlock::Event(TranscriptEvent::TeamsEnded { .. })
+            )
         });
-        if already {
+        let already_text = !typed_any
+            && messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text }
+                        if text.contains(LEGACY_TEAMS_ENDED_MARKER))
+                })
+            });
+        if already_typed || already_text {
             return;
         }
         let ended = ended_teammates(messages);
         if ended.is_empty() {
             return;
         }
-        let block = ContentBlock::Text {
+        let text = ContentBlock::Text {
             text: teams_ended_note(&ended),
         };
+        // #328: the typed record beside the text is the durable guard — renaming the marker
+        // constant can no longer change resume on transcripts already on disk.
+        let event = ContentBlock::Event(TranscriptEvent::TeamsEnded {
+            ids: ended.iter().map(|t| t.id.clone()).collect(),
+        });
         match messages.last_mut() {
-            Some(last) if last.role == Role::User => last.content.push(block),
+            Some(last) if last.role == Role::User => {
+                last.content.push(text);
+                last.content.push(event);
+            }
             _ => messages.push(Message {
                 role: Role::User,
-                content: vec![block],
+                content: vec![text, event],
                 // Harness feedback, not the user's words: never a cue or a pin (#228).
                 is_meta: true,
             }),
@@ -3059,30 +3108,52 @@ pub struct EndedTeammate {
 /// Derive the in-process teammates that ended with a restart from a **restored** transcript: every
 /// background spawn (`run_in_background`) whose attributed report never folded back (#253).
 ///
-/// The transcript is the only durable record a fresh process has: a spawn marker and a report
-/// marker both embed the same spawn id, so a spawn with no matching report is a teammate that was
-/// still owed when the previous process ended. A fresh session's history carries no spawn marker,
-/// so this is inert there; the wrap in `run_with` computes it from the **initial** history only, so
-/// a spawn made *during* this run can never be mistaken for an ended one.
+/// The transcript is the only durable record a fresh process has: #328 stores each spawn and
+/// report as a typed [`TranscriptEvent`] beside the marker text the model sees, and resume reads
+/// the typed record. Both embed the same spawn id, so a spawn with no matching report is a
+/// teammate that was still owed when the previous process ended. A transcript written before #328
+/// has no typed record, so the marker text is scanned as a legacy fallback; a transcript that has
+/// **any** typed record never scans text, so a model or tool result quoting a marker cannot
+/// change resume. A fresh session's history carries no spawn, so this is inert
+/// there; the wrap in `run_with` computes it from the **initial** history only, so a spawn made
+/// *during* this run can never be mistaken for an ended one.
 #[must_use]
 pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
     let mut spawned: Vec<(String, String)> = Vec::new();
     let mut reported: Vec<String> = Vec::new();
+    // #328: typed records are authoritative. Once *any* typed event exists, this transcript is
+    // in the typed format and marker text is never scanned — so a tool result that merely quotes
+    // `SPAWNED_MARKER`, or a model turn that quotes `REPORT_MARKER`, cannot add a phantom
+    // teammate or mark a live one reported. Text scanning remains only for a transcript written
+    // entirely before typed records existed, and it matches the **frozen pre-#328 bytes**
+    // (`LEGACY_*`), not the public display constants — so renaming a marker cannot change resume
+    // on an old transcript.
+    let typed = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| matches!(block, ContentBlock::Event(_)));
     for message in messages {
         for block in &message.content {
             match block {
-                ContentBlock::ToolResult { content, .. } => {
+                ContentBlock::Event(TranscriptEvent::Spawned { id, description }) => {
+                    spawned.push((id.clone(), description.clone()));
+                }
+                ContentBlock::Event(TranscriptEvent::Reported { id }) => {
+                    reported.push(id.clone());
+                }
+                ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
+                ContentBlock::ToolResult { content, .. } if !typed => {
                     let text = result_text(content);
-                    for (id, description) in marker_payloads(&text, SPAWNED_MARKER) {
+                    for (id, description) in marker_payloads(&text, LEGACY_SPAWNED_MARKER) {
                         spawned.push((id.to_owned(), description.to_owned()));
                     }
                 }
-                ContentBlock::Text { text } => {
-                    for (id, _) in marker_payloads(text, REPORT_MARKER) {
+                ContentBlock::Text { text } if !typed => {
+                    for (id, _) in marker_payloads(text, LEGACY_REPORT_MARKER) {
                         reported.push(id.to_owned());
                     }
                 }
-                ContentBlock::ToolUse { .. } => {}
+                _ => {}
             }
         }
     }
@@ -3104,6 +3175,31 @@ fn result_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+/// #328: split a tool's transcript-only payload into typed resume events and the ordinary
+/// transcript payload (a document Read's pdf block).
+///
+/// A spawn producer stores its event under `jack_events`; every other payload passes through
+/// untouched, so a Read's pdf block still rides `tool_use_result` exactly as before. The event is
+/// the typed record resume reads; the marker text the model sees is only a legacy fallback.
+fn split_transcript_events(transcript: Option<Value>) -> (Vec<TranscriptEvent>, Option<Value>) {
+    match transcript {
+        Some(Value::Object(mut map)) => match map.remove("jack_events") {
+            Some(raw) => {
+                let events =
+                    serde_json::from_value::<Vec<TranscriptEvent>>(raw).unwrap_or_default();
+                let rest = if map.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(map))
+                };
+                (events, rest)
+            }
+            None => (Vec::new(), Some(Value::Object(map))),
+        },
+        other => (Vec::new(), other),
     }
 }
 
@@ -3687,7 +3783,7 @@ mod tests {
     use super::*;
     use crate::testing::{SharedStub, StubProvider, StubToolRunner};
     use jack_provider::{
-        ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition,
+        ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition, TranscriptEvent,
     };
 
     /// #313 follow-up: the default output cap is the pinned capture's `32000`, not `4096`. A
@@ -5463,6 +5559,183 @@ mod tests {
             })
     }
 
+    /// A resumed history in the #328 typed form: the real `spawn-7` spawn carries a
+    /// [`TranscriptEvent::Spawned`] record. Model/tool text ALSO quotes both marker strings —
+    /// the report quote deliberately names the **real** id, so only the typed-record rule (not
+    /// an id mismatch) can keep it from counting. `reported` adds the real typed report.
+    fn typed_resumed_history(reported: bool) -> Vec<Message> {
+        let mut messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "spawn a helper".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "Agent".into(),
+                    input: serde_json::json!({
+                        "description": "find the bug",
+                        "prompt": "look at src/",
+                        "run_in_background": true
+                    }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "call-1".into(),
+                        content: Value::String(format!(
+                            "{} spawn-7 (\"find the bug\"). It runs while you continue.",
+                            SPAWNED_MARKER
+                        )),
+                        tool_use_result: None,
+                        is_error: false,
+                    },
+                    // The real event, as a typed record rather than parsed text.
+                    ContentBlock::Event(TranscriptEvent::Spawned {
+                        id: "spawn-7".into(),
+                        description: "find the bug".into(),
+                    }),
+                ],
+                is_meta: false,
+            },
+            // A tool result that merely QUOTES the spawn marker (a grep hit), in its own round.
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-2".into(),
+                    content: Value::String(format!(
+                        "src/log.rs: {} quoted-9 (\"not a spawn\"). It runs while you continue.",
+                        SPAWNED_MARKER
+                    )),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+            // A model turn that merely QUOTES the report marker, naming the real id.
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!(
+                        "I saw {} spawn-7 (\"find the bug\") completed] in an old log.",
+                        REPORT_MARKER
+                    ),
+                }],
+                is_meta: false,
+            },
+        ];
+        if reported {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: format!(
+                            "{} spawn-7 (\"find the bug\") completed]\nthe bug is on line 7",
+                            REPORT_MARKER
+                        ),
+                    },
+                    ContentBlock::Event(TranscriptEvent::Reported {
+                        id: "spawn-7".into(),
+                    }),
+                ],
+                is_meta: false,
+            });
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "any news?".into(),
+            }],
+            is_meta: false,
+        });
+        messages
+    }
+
+    #[test]
+    fn a_quoted_marker_does_not_count_but_the_typed_event_does() {
+        // #328: the transcript carries real model/tool text that quotes both marker strings.
+        // Scanning text would invent a teammate (`quoted-9`) and mark the live one (`spawn-7`)
+        // reported. Only the typed records may decide.
+        let unreported = typed_resumed_history(false);
+        assert_eq!(
+            ended_teammates(&unreported),
+            vec![EndedTeammate {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            }],
+            "the real typed spawn counts; neither quoted marker does"
+        );
+
+        let reported = typed_resumed_history(true);
+        assert!(
+            ended_teammates(&reported).is_empty(),
+            "the typed report marks spawn-7 reported; the quoted copy of the marker does not"
+        );
+    }
+
+    #[test]
+    fn the_legacy_text_form_still_resumes() {
+        // #328 back-compat: a transcript written before typed records existed has no typed
+        // event, so the marker-text scan still derives the same answer it always did.
+        assert_eq!(
+            ended_teammates(&resumed_history(false)),
+            vec![EndedTeammate {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            }]
+        );
+        assert!(ended_teammates(&resumed_history(true)).is_empty());
+    }
+
+    #[test]
+    fn a_legacy_transcript_resumes_on_the_frozen_marker_bytes() {
+        // #328: the legacy fallback parses the **pre-#328 bytes**, not the public display
+        // constants. The fixture is built from those historical literals on purpose: if a later
+        // rename/re-wording of `SPAWNED_MARKER`/`REPORT_MARKER` were wired back into the scan,
+        // this transcript would stop resuming and this test would fail.
+        assert_eq!(LEGACY_SPAWNED_MARKER, "Spawned background subagent");
+        assert_eq!(LEGACY_REPORT_MARKER, "[background subagent");
+        assert_eq!(LEGACY_TEAMS_ENDED_MARKER, "[teams-ended]");
+
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    content: Value::String(format!(
+                        "{LEGACY_SPAWNED_MARKER} spawn-7 (\"find the bug\"). It runs while you \
+                         continue."
+                    )),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "any news?".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        assert_eq!(
+            ended_teammates(&history),
+            vec![EndedTeammate {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            }],
+            "the frozen historical bytes still identify the spawn"
+        );
+    }
+
     #[tokio::test]
     async fn a_resumed_lead_is_told_its_teammates_ended() {
         // #253: a lead that spawned a background teammate, then restarted, resumes into a history
@@ -5576,6 +5849,48 @@ mod tests {
             !first.messages.iter().any(carries_teams_ended),
             "a fresh session must not be told teams ended"
         );
+    }
+
+    #[tokio::test]
+    async fn a_typed_teams_ended_note_is_not_re_folded() {
+        // #328: the typed spawn is still unresolved after the first run, so only the typed
+        // `TeamsEnded` guard can stop a second note. Text is not consulted once typed records
+        // exist, which is also why a quoted `[teams-ended]` cannot suppress the real note.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("first"))
+                .with_script(end_turn_script("second")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        let mut history = typed_resumed_history(false);
+        // An assistant turn quoting the note's marker must not be mistaken for the real note.
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: format!("the docs mention {TEAMS_ENDED_MARKER} as a marker"),
+            }],
+            is_meta: false,
+        });
+
+        let first = agent.run(history).await.unwrap();
+        assert!(
+            first.messages.iter().any(carries_teams_ended),
+            "a quoted marker must not suppress the real note"
+        );
+        let second = agent.run(first.messages).await.unwrap();
+        let notes = second
+            .messages
+            .iter()
+            .filter(|m| carries_teams_ended(m))
+            .count();
+        assert_eq!(notes, 1, "the typed guard prevents a second note");
     }
 
     #[tokio::test]

@@ -125,15 +125,15 @@ fn role_str(role: Role) -> &'static str {
 fn message_json(message: &Message) -> Value {
     json!({
         "role": role_str(message.role),
-        "content": message.content.iter().map(block_json).collect::<Vec<_>>(),
+        "content": message.content.iter().filter_map(block_json).collect::<Vec<_>>(),
     })
 }
 
-fn block_json(block: &ContentBlock) -> Value {
+fn block_json(block: &ContentBlock) -> Option<Value> {
     match block {
-        ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+        ContentBlock::Text { text } => Some(json!({ "type": "text", "text": text })),
         ContentBlock::ToolUse { id, name, input } => {
-            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+            Some(json!({ "type": "tool_use", "id": id, "name": name, "input": input }))
         }
         ContentBlock::ToolResult {
             tool_use_id,
@@ -143,14 +143,17 @@ fn block_json(block: &ContentBlock) -> Value {
             // *not* copied here, so it can never reach the model. The transcript keeps it.
             tool_use_result: _,
             is_error,
-        } => json!({
+        } => Some(json!({
             "type": "tool_result",
             "tool_use_id": tool_use_id,
             // `content` is a `Value`: a bare string, or an array of content blocks (e.g. an
             // `image` block from Read, #94). `json!` embeds it verbatim either way.
             "content": content,
             "is_error": is_error,
-        }),
+        })),
+        // #328: a typed resume event is transcript-only — the model never sees it, exactly like
+        // `tool_use_result` above.
+        ContentBlock::Event(_) => None,
     }
 }
 
