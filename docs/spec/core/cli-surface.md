@@ -371,3 +371,13 @@ fixtures captured before this date need re-capture.
 - **Runtime (non-parser) exit codes** — not reproduced; see §5 note.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
+- **`--json-schema` in an interactive session.** The observed help text does **not** qualify it
+  with `--print` (unlike `--fallback-model`, §3), and no observation establishes whether the
+  reference constrains interactive turns. Jack's interactive call site forwards none of it today
+  — `crates/jack-cli/src/main.rs:1515-1532` at `c05ab967` passes 16 arguments, none of them a
+  schema, and `interactive.rs` at the same sha has no `json_schema` reference — but that is
+  current code, not a stated contract. Whether Jack **should** apply a structured-output schema
+  to interactive turns is a **product decision — AWAITING OPERATOR**; this page rules neither
+  behaviour. (a) An interactive session ignores `--json-schema`; structured-output validation
+  applies to `--print` turns only. (b) `--json-schema` applies to every turn, including an
+  interactive session.
