@@ -328,6 +328,7 @@ mod tests {
             cwd: PathBuf::from("/w"),
             call_id: "ws".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 
