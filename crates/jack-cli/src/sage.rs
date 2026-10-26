@@ -707,9 +707,21 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
         {
             return Vec::new();
         }
-        let Ok(Ok(outcome)) = rx.recv_timeout(DECISION_RECALL_TIMEOUT) else {
-            // Timeout or a broken transport: fail open with an empty tier.
-            return Vec::new();
+        // Fail open, but NEVER silently (#322): a broken decisions tier was indistinguishable from
+        // "the store has nothing", which is how a live session lost its recall path without a line
+        // saying so.
+        let outcome = match rx.recv_timeout(DECISION_RECALL_TIMEOUT) {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(err)) => {
+                jack_provider::debug::log(&format!(
+                    "jack-sage-decisions: recall broken ({err}); tier left empty"
+                ));
+                return Vec::new();
+            }
+            Err(_) => {
+                jack_provider::debug::log("jack-sage-decisions: recall timed out; tier left empty");
+                return Vec::new();
+            }
         };
         outcome
             .envelope()
