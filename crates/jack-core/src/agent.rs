@@ -3727,7 +3727,8 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), 2, "exactly one retry, never a loop");
         assert_eq!(
-            requests[0].max_tokens, AgentConfig::DEFAULT_MAX_TOKENS,
+            requests[0].max_tokens,
+            AgentConfig::DEFAULT_MAX_TOKENS,
             "the request carries the raised default, not the old 4096"
         );
         let retry = &requests[1];
