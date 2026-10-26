@@ -63,6 +63,9 @@ jack-sage = { path = "../jack-sage" }
 # scheme-A/scheme-B tokens. Dep-light (serde only), so unconditional like jack-peer/jack-tasks:
 # the default rustc-1.87 build needs no extra feature flag.
 jack-herdr = { path = "../jack-herdr" }
+# The hook-event set (#314): the generated self-map reads the event names from the one place
+# they are declared, never a hand-copied list. Dep-light (serde/serde_json), so unconditional.
+jack-hooks = { path = "../jack-hooks" }
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.
