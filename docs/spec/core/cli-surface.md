@@ -193,12 +193,20 @@ schema into interactive turns — option (b), constraining each turn — is **de
 this ruling is the **Supervisor, under established fleet precedent — not an Operator ruling**;
 §9 records it as such. It is not observed behaviour: no such notice string exists anywhere under
 `crates/jack-cli/src/` at `0bffaeb9`, so this paragraph states the target, and does not contradict
-the "today" sentence above it. Separately: the `(only with --print)` qualifier belongs to this page
-and the runtime notice only. It must **not** be added to
-`conformance/fixtures/core/cli-help.txt` — that capture records the reference CLI's help text, and
-the reference does not print the qualifier (`cli-help.txt:35`); a capture is never edited to assert
-something the reference does not. Flag honouring only: interactive UI behaviour remains the TUI
-spec's job (§9).
+the "today" sentence above it.
+
+**Constraint — the `--print` qualifier never reaches `--help`.** The `(only with --print)` wording
+lives in this page and in the runtime notice, and nowhere else. It must **not** be added to
+`conformance/fixtures/core/cli-help.txt`: that capture records the reference CLI's help text, the
+reference prints no qualifier at `cli-help.txt:35`, and a capture is never edited to assert something
+the reference does not. The consequence runs the other way too, and it binds Jack: because `--help`
+is conformance-compared against that capture, Jack's help output **cannot** print the qualifier
+either — a Jack help text that added it would diff against the fixture and red conformance. So the
+qualifier can never be moved into `--help` while that fixture is a capture. A Jack help change that
+genuinely needs a mode qualifier must first change the fixture's provenance — i.e. a new capture of
+the reference — never an edit to the existing one.
+
+Flag honouring only: interactive UI behaviour remains the TUI spec's job (§9).
 
 ### 3.1 `--version` aliases `-v` **and** `-V`
 
