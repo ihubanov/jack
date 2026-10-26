@@ -377,7 +377,10 @@ impl SageSurface {
                     std::env::set_var("JACK_SAGE_URL", &url);
                     Self::ensure_key();
                     match HttpSageTransport::from_env()? {
-                        Some(live) => CliTransport::new(TransportMode::Live(live)),
+                        Some(live) => {
+                            Self::enroll(&live);
+                            CliTransport::new(TransportMode::Live(live))
+                        }
                         None => {
                             CliTransport::new(TransportMode::Staging(StagingTransport::default()))
                         }
@@ -396,7 +399,10 @@ impl SageSurface {
                         Self::ensure_key();
                         Self::announce_join();
                         match HttpSageTransport::from_env()? {
-                            Some(live) => CliTransport::new(TransportMode::Live(live)),
+                            Some(live) => {
+                                Self::enroll(&live);
+                                CliTransport::new(TransportMode::Live(live))
+                            }
                             None => CliTransport::new(TransportMode::Staging(
                                 StagingTransport::default(),
                             )),
@@ -454,6 +460,41 @@ impl SageSurface {
                 std::env::set_var("SAGE_AGENT_KEY", key);
             }
         }
+    }
+
+    /// #322: enroll this identity as an ordinary agent on its node, once per process, and
+    /// **classify** the outcome. Best effort — enrollment decides whether the BOARD is usable and
+    /// must never take the recall/write path down with it.
+    ///
+    /// Four states stay distinguishable on purpose, because "the board does not work" has four
+    /// different remedies:
+    /// - **registered** (or already enrolled) → silent;
+    /// - **Root** → this identity is the node's genesis admin; the remedy is identity separation
+    ///   at node creation, never a retry;
+    /// - **explicit rejection** (e.g. pending review) → the node's status and body, quoted;
+    /// - **unreachable** never reaches here — the transport is already `Broken` and names the
+    ///   address, which is why it cannot be confused with the Root case.
+    fn enroll(live: &jack_sage::HttpSageTransport) {
+        static ENROLLED: std::sync::Once = std::sync::Once::new();
+        ENROLLED.call_once(|| {
+            let id = agent_id_prefix(live.agent_id());
+            match live.register_agent("jack", None) {
+                Ok(jack_sage::Enrollment::Registered) => {}
+                Ok(jack_sage::Enrollment::RootIdentity) => eprintln!(
+                    "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
+                     The node refuses the open-task board and agent enrollment for Root, so \
+                     `sage_backlog`/`sage_task`/`sage_turn` will be refused. Remedy: a node \
+                     created with its own identity file, leaving this key an ordinary agent."
+                ),
+                Ok(jack_sage::Enrollment::Rejected { status, detail }) => eprintln!(
+                    "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
+                    detail.trim()
+                ),
+                Err(err) => {
+                    eprintln!("warning: SAGE enrollment for identity {id} did not complete: {err}");
+                }
+            }
+        });
     }
 
     /// A surface whose recall reports `err` (used when a live transport could not be built).
@@ -1004,6 +1045,12 @@ fn join_line() -> Option<String> {
         .to_string();
     let prefix = id.get(..12).unwrap_or(&id);
     Some(format!("SAGE: joined the running brain as agent {prefix}…"))
+}
+
+/// The first 16 hex characters of a derived agent id: enough to tell two identities apart in a
+/// warning, and deliberately **not** the key or its path (#322).
+fn agent_id_prefix(id: &str) -> String {
+    id.chars().take(16).collect()
 }
 
 /// A loud startup notice when SAGE cannot reach its node (#185/#147): an absent brain is announced

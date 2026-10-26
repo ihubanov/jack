@@ -845,6 +845,19 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
+    // #322: on FIRST init only, give the node its OWN identity file. Left unset, the node derives
+    // its genesis admin key from `<SAGE_HOME>/agent.key` — the very file Jack signs with — so the
+    // user's one key becomes the node's Root, and Root is structurally barred from the open-task
+    // board (`CEREBRUM Root cannot use the open-task agent API`). With a separate identity the
+    // user key stays an ordinary agent and `POST /v1/agent/register` can enroll it.
+    //
+    // Gated on a never-initialized home (`config.yaml` is written when the node first initializes).
+    // An initialized node's genesis is already fixed; re-spawning it with a different identity
+    // path would make the node refuse its own genesis, so an existing install keeps its current
+    // identity and gets the classified diagnostic instead.
+    if !home.join("config.yaml").exists() {
+        cmd.env("SAGE_IDENTITY_PATH", home.join("node-identity.key"));
+    }
     // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
     // clean exit of the session that spawned it must not take the node down under the others. A
     // start that fails readiness is still killed and reaped by `spawn_and_wait` before the next
@@ -996,6 +1009,64 @@ mod tests {
             has,
             "the spawn command must set SAGE_NO_BROWSER=1 so no browser tab opens"
         );
+    }
+
+    /// #322: a FIRST spawn gives the node its own identity file, so the user's one signing key
+    /// stays an ordinary agent instead of becoming the node's genesis admin (which the node bars
+    /// from the open-task board). Asserted on the built command — a fresh home has no `config.yaml`.
+    #[test]
+    fn a_fresh_home_gives_the_node_its_own_identity() {
+        let dir = std::env::temp_dir().join(format!("jack322-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &dir,
+            NodePorts {
+                rest: 1,
+                tls: 2,
+                cmt_rpc: 3,
+                cmt_p2p: 4,
+            },
+        );
+        let expected = dir.join("node-identity.key");
+        let got = cmd.get_envs().find_map(|(k, v)| {
+            (k == "SAGE_IDENTITY_PATH").then(|| v.map(std::path::PathBuf::from))
+        });
+        assert_eq!(
+            got.flatten().as_deref(),
+            Some(expected.as_path()),
+            "a fresh node must get its own identity file, not Jack's signing key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #322: an INITIALIZED home keeps the identity it was created with. Re-spawning it under a
+    /// different identity path would make the node refuse its own genesis, so the env is absent.
+    #[test]
+    fn an_initialized_home_keeps_the_identity_it_was_created_with() {
+        let dir = std::env::temp_dir().join(format!("jack322-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), "agent_key_file: /x/agent.key\n").unwrap();
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &dir,
+            NodePorts {
+                rest: 1,
+                tls: 2,
+                cmt_rpc: 3,
+                cmt_p2p: 4,
+            },
+        );
+        let has = cmd
+            .get_envs()
+            .any(|(k, _)| k == "SAGE_IDENTITY_PATH");
+        assert!(
+            !has,
+            "an initialized node must not be re-spawned under a different identity path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The fallback port for a named address, for the "dynamic, not the fallback" assertion.
