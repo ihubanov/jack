@@ -1516,6 +1516,9 @@ impl ToolRunner for McpRunner {
                             cwd: self.permitted.cwd.clone(),
                             call_id: call_id.to_string(),
                             allowed_roots: self.permitted.allowed_roots.clone(),
+                            // #319: `McpRunner` carries no sink — the interactive runner is the
+                            // one that holds `live_output` and forwards it for built-in calls.
+                            output: None,
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
