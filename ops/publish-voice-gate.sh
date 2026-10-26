@@ -28,6 +28,13 @@
 # `path:line` in BOTH modes: a commit's tree is a tree, so an allowlisted wire line is excused in
 # history as it is in the export. A commit MESSAGE hit is never excusable (it has no path:line).
 #
+# GENERATED FILES ARE NEVER ALLOWLISTABLE (#314). Before any scan, every key is RESOLVED (lexically:
+# `./` dropped, `..` popped) and the gate refuses — RED, exit 1 — when the resolved path has a
+# `/generated/` component or when the named file's own header declares it generated. The allowlist
+# excuses a hand-written wire line; a machine-produced artifact that needs an exemption is a
+# generator bug. The header prose below was the only guard until this fence, and prose did not stop
+# the `anthropic` hit from landing: regenerate or fix the code — never allowlist a generated file.
+#
 # SCOPE — the TREE (export) and, with --history, every commit of the export history: each commit's
 # TREE (path names AND contents, BINARY blobs included — #245) and each commit's MESSAGE (subject,
 # body, author, committer — #245: the public git LOG is a publish surface too). It never reads the
@@ -82,6 +89,54 @@ allow_keys() {
     local key; key="$(printf '%s' "$line" | awk '{print $1}')"
     [ -n "$key" ] && printf '%s\n' "$key"
   done < "$ALLOW"
+}
+
+# #314 FENCE — a GENERATED file may never be allowlisted. The allowlist exists to excuse a
+# hand-written WIRE LINE, not to bless a machine-produced artifact: a generated file that needs an
+# exemption is evidence the GENERATOR should own the value (or that the file should not be
+# published), never that the exemption should be widened. Its header prose was the only guard until
+# this arm, and prose did not stop the `anthropic` hit.
+#
+# The test is on the RESOLVED path, not the literal key text: `a/generated/../plugins/x.rs` names
+# nothing generated and must stay GREEN, while any key whose resolved form has a `/generated/`
+# component is RED. Resolution is lexical (`./` dropped, `..` popped, no symlink or fs lookup), so
+# it is deterministic and cannot be steered by a planted symlink in the export.
+norm_path() {  # lexical normalization of a repo-relative path
+  local p="$1" seg
+  local -a parts=() out=()
+  IFS='/' read -r -a parts <<< "$p"
+  for seg in "${parts[@]}"; do
+    case "$seg" in
+      ''|.) ;;
+      ..) [ "${#out[@]}" -gt 0 ] && unset 'out[-1]' ;;
+      *) out+=("$seg") ;;
+    esac
+  done
+  local IFS='/'
+  printf '%s' "${out[*]}"
+}
+
+# generated_guard : exit 1 (RED) when any allowlist KEY resolves into a `/generated/` directory, or
+# when the file it names declares itself generated in its HEADER. A key is `path:line`; the path is
+# everything before the LAST colon.
+generated_guard() {
+  [ -f "$ALLOW" ] || return 0
+  local key path norm
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    path="${key%:*}"
+    norm="$(norm_path "$path")"
+    case "/$norm/" in
+      *"/generated/"*)
+        echo "publish-voice-gate RED: allowlist key '$key' resolves into a GENERATED directory ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
+        exit 1 ;;
+    esac
+    [ -f "$ROOT/$norm" ] || continue
+    if sed -n '1,8p' "$ROOT/$norm" | grep -qiE 'generated'; then
+      echo "publish-voice-gate RED: allowlist key '$key' names a file whose HEADER declares it generated ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
+      exit 1
+    fi
+  done < <(allow_keys)
 }
 
 # scan_tree <tree> : print "path:line:content" for every CONTENT hit, plus "<path>:0:<reason>" for
@@ -348,12 +403,62 @@ do_self_test() {
     else bad "predicate: a real hit was reported as NO HITS"; fi
   fi
 
+  # --- #314 fence: the allowlist may never name a GENERATED file. Every planted key carries its
+  # own PLANTED-…-KEY marker so a grepper can tell a real RED from the arm's fixture prose. ---
+  local fb="$tmp/allow.bak" fg="$tmp/tree-clean"
+  mkdir -p "$fg"; printf 'pub fn clean() {}\n' > "$fg/lib.rs"
+  cp "$tmp/ops/publish-voice-allow.txt" "$fb"
+
+  # 15a. a key that resolves into a /generated/ directory -> RED with the mandated sentence.
+  printf 'crates/jack-cli/src/generated/self-map.json:1\tPLANTED-GENERATED-KEY (self-test) — a generated artifact must never be allowlisted\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$fg")"; then
+    bad "generated-key: expected RED (a /generated/ allowlist key), got GREEN"
+  elif printf '%s' "$out" | grep -q 'never allowlist a generated file'; then
+    ok "allowlist key resolving into a /generated/ dir -> RED (PLANTED-GENERATED-KEY, mandated text)"
+  else bad "generated-key: RED for the WRONG reason: $out"; fi
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+
+  # 15b. a key whose LITERAL text contains /generated/ but RESOLVES out of it -> GREEN. This is the
+  # arm that pins resolution over substring matching: a literal-only check reds here.
+  printf 'crates/jack-cli/src/generated/../plugins/ok.rs:1\tPLANTED-TRAVERSAL-KEY (self-test) — resolves out of generated/\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$fg")"; then
+    ok "key whose literal contains /generated/ but resolves away -> GREEN (the fence RESOLVES the path)"
+  else bad "traversal-key: a key that resolves OUT of generated/ was still RED (substring, not resolution): $out"; fi
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+
+  # 15c. a path that is NOT under /generated/, but whose file HEADER declares itself generated -> RED.
+  # The file lives at $ROOT/$norm (the copy's repo root), because that is what the guard resolves.
+  mkdir -p "$tmp/crates/jack-cli/src"
+  printf '// @generated by a tool — do not edit by hand\npub const T: u8 = 1;\n' > "$tmp/crates/jack-cli/src/gen_table.rs"
+  printf 'crates/jack-cli/src/gen_table.rs:2\tPLANTED-HEADER-KEY (self-test) — the file header declares it generated\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$fg")"; then
+    bad "generated-header: expected RED (the allowlisted file's header says generated), got GREEN"
+  elif printf '%s' "$out" | grep -q 'never allowlist a generated file'; then
+    ok "allowlisted file whose HEADER says generated -> RED (PLANTED-HEADER-KEY, mandated text)"
+  else bad "generated-header: RED for the WRONG reason: $out"; fi
+  rm -f "$tmp/crates/jack-cli/src/gen_table.rs"
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+
+  # 15d. THE CLEAN RUN AFTER THE PLANTED REDS: the restored allowlist is GREEN on the same tree.
+  # Without this half, 15a/15c would be satisfied by a gate that reds on every allowlist.
+  if out="$(run "$fg")"; then ok "restored allowlist after the planted keys -> GREEN"
+  else bad "clean-after-plant: expected GREEN, got: $out"; fi
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: an allowlist key resolving into /generated/ RED, a key that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised."
   exit 0
 }
 
 # ---------------------------------------------------------------------------------------------
+# #314 FENCE: refuse an allowlist that blesses a generated file, BEFORE any scan — including
+# --self-test, so a dirty REAL allowlist cannot be exercised past its own guard. Applies to gate,
+# --list and --history alike: the allowlist is consumed by all three, and --list prints hits but
+# still refuses, so a worklist refresh cannot quietly carry a generated key forward.
+generated_guard
+
 MODE=gate; TREE=""; HISTORY=""; REV=""
 case "${1:-}" in
   --self-test) do_self_test ;;
