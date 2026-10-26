@@ -514,18 +514,30 @@ fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
 ///
 /// NOT the first `#[cfg(test)]` in the file: a test-only `const`/`use`/`fn` also carries the
 /// attribute, and cutting there erased real production reads (see `scan_jack_env`). Occurrences
-/// that do not precede a `mod` — including ones quoted inside doc comments — are skipped.
+/// that do not precede a `mod` — including ones quoted inside doc comments — are skipped. An
+/// occurrence that sits inside a `//` line comment is skipped too: a comment such as
+/// `// #[cfg(test)] mod fake {}` would otherwise look like the real test module and cut off the
+/// production code below it. The check is string-aware (it reuses `strip_line_comment`), so a
+/// `//` inside a string literal does not hide a real attribute.
 fn test_module_start(text: &str) -> Option<usize> {
     const MARKER: &str = "#[cfg(test)]";
     let mut from = 0;
     while let Some(rel) = text[from..].find(MARKER) {
         let at = from + rel;
-        if item_after_is_mod(&text[at + MARKER.len()..]) {
+        if !marker_is_in_line_comment(text, at) && item_after_is_mod(&text[at + MARKER.len()..]) {
             return Some(at);
         }
         from = at + MARKER.len();
     }
     None
+}
+
+/// True when `at` sits inside a `//` line comment: stripping the line prefix before it (the
+/// string-aware way) removes at least one byte.
+fn marker_is_in_line_comment(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &text[line_start..at];
+    strip_line_comment(prefix).len() != prefix.len()
 }
 
 /// Whether the item following `rest` — past any attributes and `pub`/`pub(…)` — is a `mod`.
@@ -767,6 +779,18 @@ mod tests {}
         let text =
             "// the `#[cfg(test)]` cut is load-bearing\nfn real() {}\n#[cfg(test)]\nmod tests {}\n";
         let cut = test_module_start(text).expect("the file declares a test module");
+        assert!(text[..cut].contains("fn real"));
+    }
+
+    /// A marker that is itself inside a `//` line comment is not the test module: `mod fake {}`
+    /// after the marker would otherwise look mod-headed and cut off the production code below it.
+    /// Revert arm: drop the `marker_is_in_line_comment` guard and the cut lands at 0, so the
+    /// assert reds. This shape is what makes the guard load-bearing — the prose above does not.
+    #[test]
+    fn a_marker_inside_a_line_comment_does_not_cut() {
+        let text = "// #[cfg(test)] mod fake {}\nfn real() {}\n#[cfg(test)]\nmod tests {}\n";
+        let cut = test_module_start(text).expect("the real test module follows the comment");
+        assert_eq!(cut, text.rfind("#[cfg(test)]").expect("two markers"));
         assert!(text[..cut].contains("fn real"));
     }
 

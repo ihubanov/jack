@@ -48,6 +48,11 @@ Output form: one JSON object, `{ "schema": 1, "static": { <section>: … } }`; c
 - the `JACK_*` names are source-scanned (see `config` below), and the scan stops at the
   `#[cfg(test)]` that opens the test **module**, so test probes cannot enter the shipped map
   while a test-only `const`/`use`/`fn` early in a file does not truncate its real reads;
+  two consequences are deliberate. A test-only item that is not a module — a `#[cfg(test)]`
+  `const`, `use`, or `fn` above the module — stays inside the region, so a name appearing only
+  there would enter the map; on this tree that is harmless only because the three
+  `#[cfg(test)] const` fallbacks in `sage_node.rs` repeat names that have real production reads.
+  And a file that declares no test module is scanned whole;
 - failure is non-zero with no partial document: an unreadable manifest, a duplicate tool/section
   name, or output over 256 KiB.
 
