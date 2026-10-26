@@ -2659,6 +2659,7 @@ mod tests {
                 mcp: Vec::new(),
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
+                live_output: Arc::new(std::sync::Mutex::new(None)),
             }),
         );
 
@@ -2698,6 +2699,98 @@ mod tests {
             seen[0], seen[1],
             "two asks must be independently identifiable"
         );
+    }
+
+    /// #319: a running tool's output reaches the turn's UI channel through the runner's own sink,
+    /// tagged with the call it belongs to — and the model still receives only the final result.
+    /// With no turn drawing (`None`), the same call runs silently.
+    #[tokio::test]
+    async fn a_running_tool_streams_chunks_into_the_turns_channel() {
+        struct Chatty;
+        #[async_trait]
+        impl jack_tools::Tool for Chatty {
+            fn name(&self) -> &str {
+                "Chatty"
+            }
+            fn description(&self) -> &str {
+                "emits while it runs"
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(&self, _input: Value, ctx: &ToolContext) -> jack_tools::Outcome {
+                if let Some(sink) = &ctx.output {
+                    sink("line one");
+                    sink("line two");
+                }
+                jack_tools::Outcome::ok("done")
+            }
+        }
+
+        struct Allow;
+        #[async_trait]
+        impl PermissionEngine for Allow {
+            async fn evaluate(
+                &self,
+                _request: &jack_perm::PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                Decision::Allow
+            }
+        }
+
+        fn runner(
+            slot: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
+        ) -> SessionRunner {
+            let mut set = jack_tools::ToolSet::new();
+            set.register(Arc::new(Chatty));
+            SessionRunner {
+                runtime: jack_tools::ToolRuntime::new(
+                    set,
+                    Arc::new(Allow),
+                    std::env::temp_dir(),
+                    WorkspaceTrust::Trusted,
+                ),
+                mcp: Vec::new(),
+                cwd: std::env::temp_dir(),
+                allowed_roots: Vec::new(),
+                live_output: slot,
+            }
+        }
+
+        // A turn is drawing: the card's channel sees the chunks, in order, tagged with the call.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let out = ToolRunner::run(
+            &runner(Arc::clone(&slot)),
+            "call-x",
+            "Chatty",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            out.content, "done",
+            "the model sees the final result, not the stream"
+        );
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let UiEvent::ToolOutputDelta { call_id, chunk } = event {
+                assert_eq!(call_id, "call-x", "the chunk names the card it belongs to");
+                chunks.push(chunk);
+            }
+        }
+        assert_eq!(chunks, vec!["line one".to_string(), "line two".to_string()]);
+
+        // Between turns (slot `None`) the same call runs silently and still succeeds.
+        let quiet = Arc::new(std::sync::Mutex::new(None));
+        let out = ToolRunner::run(
+            &runner(Arc::clone(&quiet)),
+            "call-y",
+            "Chatty",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(out.content, "done");
     }
 
     /// #295 U3: a provider failure must END the turn carrying its reason. Before the fix the
