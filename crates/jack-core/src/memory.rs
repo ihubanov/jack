@@ -83,6 +83,40 @@ pub struct TurnCommit {
     pub dropped: usize,
 }
 
+impl TurnCommit {
+    /// The plain-language receipt the model gets for this turn's memory commit (#322).
+    ///
+    /// `None` when there is nothing to report — a turn that staged nothing, or a sink with no
+    /// staging half, must not put a line in the transcript. A **failure** always reports: when the
+    /// caller could not measure the counts, the one thing it must say is that nothing landed, and
+    /// why.
+    #[must_use]
+    pub fn receipt(&self, verified: bool, failure: Option<&str>) -> Option<String> {
+        if let Some(reason) = failure {
+            return Some(format!(
+                "memory: the facts staged this turn were NOT stored — the commit failed \
+                 ({reason}). Nothing from this turn is in the node; re-state anything that must \
+                 persist."
+            ));
+        }
+        if self.committed > 0 {
+            return Some(format!(
+                "memory: stored {} fact(s) on the node. They are durable — a later turn, \
+                 including one after `--continue`, will find them by recall.",
+                self.committed
+            ));
+        }
+        if !verified && self.dropped > 0 {
+            return Some(format!(
+                "memory: dropped {} staged fact(s) — this turn did not verify, so nothing was \
+                 stored. Re-state anything that should persist.",
+                self.dropped
+            ));
+        }
+        None
+    }
+}
+
 /// The write seam. The CLI implements this over `jack-sage`; core tests implement it over a stub.
 ///
 /// The error is a **plain string** on purpose: the core forwards it into one user-facing notice
@@ -119,6 +153,9 @@ pub struct MemoryCapture {
     /// Source ids already written to the task ledger (#303 M4). Shared across clones, so a capture
     /// handle kept for session end and the one on the `Agent` agree on what has been written.
     recorded_objectives: Arc<Mutex<HashSet<String>>>,
+    /// Why the last commit could not reach the sink (#322). `Some` only until the next successful
+    /// commit, so the receipt can say *"NOT stored, and here is why"* instead of a silent zero.
+    last_failure: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for MemoryCapture {
@@ -138,6 +175,7 @@ impl MemoryCapture {
             domain: domain.into(),
             warned: Arc::new(AtomicBool::new(false)),
             recorded_objectives: Arc::new(Mutex::new(HashSet::new())),
+            last_failure: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -170,12 +208,35 @@ impl MemoryCapture {
     /// session's one warning, never a turn failure.
     pub fn finish_turn(&self, verified: bool, observer: Option<&dyn TurnObserver>) -> TurnCommit {
         match self.sink.finish_turn(verified) {
-            Ok(commit) => commit,
-            Err(_) => {
+            Ok(commit) => {
+                *self
+                    .last_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                commit
+            }
+            Err(err) => {
                 self.warn_once(observer);
+                // #322: the default `{0,0}` was indistinguishable from "this turn staged
+                // nothing", which made a failed commit look like a quiet one. Keep the reason so
+                // the turn receipt can say plainly that nothing was stored.
+                *self
+                    .last_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
                 TurnCommit::default()
             }
         }
+    }
+
+    /// Why the most recent commit could not reach the sink, if it could not. Cleared by the next
+    /// commit that succeeds, so a stale cause is never reported for a later turn.
+    #[must_use]
+    pub fn last_failure(&self) -> Option<String> {
+        self.last_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The session's single "memory could not be recorded" notice.

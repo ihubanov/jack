@@ -1279,7 +1279,7 @@ impl Agent {
         // must never persist unverified. Order is the spec's: commit the staged facts first, then
         // record the turn's own observation. Fail-soft inside: never an error.
         if let Some(capture) = &self.memory {
-            match &result {
+            match &mut result {
                 Ok(run) => {
                     // §10.2 (#303 S3): the bit is the loop's, not a re-derivation from the outcome
                     // — a hand-off turn ends `EndTurn` but has no verified bit (§13.11).
@@ -1302,6 +1302,18 @@ impl Agent {
                                 ));
                             }
                         }
+                    }
+                    // #322: say plainly what happened to the records this turn staged. The note the
+                    // tool returned could only promise a later commit; this is that commit's
+                    // outcome, carried as harness feedback so the next turn — and a `--continue`
+                    // session — can tell "stored" from "dropped" from "failed" without guessing.
+                    if let Some(text) = commit.receipt(verified, capture.last_failure().as_deref()) {
+                        run.messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text { text }],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        });
                     }
                     if verified {
                         capture.record_turn(

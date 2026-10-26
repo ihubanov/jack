@@ -390,3 +390,139 @@ fn an_objective_pin_writes_exactly_one_task_ledger_entry() {
         if suppressed { 1 } else { 0 }
     );
 }
+
+/// #322: the harness feedback the next turn reads. Only meta user messages are eligible — the
+/// receipt is never mistaken for the user's words.
+fn meta_receipt(messages: &[Message]) -> Option<String> {
+    messages.iter().rev().find_map(|message| {
+        if !message.is_meta || message.role != Role::User {
+            return None;
+        }
+        let joined: String = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!joined.is_empty()).then_some(joined)
+    })
+}
+
+/// Sink whose commit half answers with a fixed outcome, so the test controls what the receipt
+/// has to report.
+struct CommitSink(TurnCommit);
+
+impl MemorySink for CommitSink {
+    fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish_turn(&self, _verified: bool) -> Result<TurnCommit, String> {
+        Ok(self.0)
+    }
+}
+
+/// Sink whose commit half fails: the node refused or is unreachable.
+struct FailingCommitSink(&'static str);
+
+impl MemorySink for FailingCommitSink {
+    fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+        Err(self.0.to_string())
+    }
+
+    fn finish_turn(&self, _verified: bool) -> Result<TurnCommit, String> {
+        Err(self.0.to_string())
+    }
+}
+
+/// #322 — the model asked `remember_fact` mid-turn and got only a promise. When the turn verifies
+/// and the commit lands, the receipt must say **stored**, with the count the sink reported.
+#[tokio::test]
+async fn a_verified_commit_receipt_says_the_facts_are_stored() {
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("checked: two rules moved")),
+    );
+    let sink = Arc::new(CommitSink(TurnCommit {
+        committed: 2,
+        dropped: 0,
+    }));
+    let agent = agent_with(MemoryCapture::new(sink, "project.test"), stub);
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+    let receipt = meta_receipt(&result.messages).expect("a committed turn must leave a receipt");
+    assert!(
+        receipt.contains("stored 2 fact(s)"),
+        "the receipt names what landed: {receipt}"
+    );
+    assert!(
+        !receipt.contains("NOT stored"),
+        "a successful commit must not read as a failure: {receipt}"
+    );
+    eprintln!("WITNESS #322 receipt=stored committed=2");
+}
+
+/// #322 — the failure the live session could not see: a commit that never reached the node used to
+/// fold to `{0,0}`, byte-identical to "this turn staged nothing". It must say NOT stored, and say
+/// why.
+#[tokio::test]
+async fn a_failed_commit_receipt_says_not_stored_and_names_the_cause() {
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("checked: two rules moved")),
+    );
+    let sink = Arc::new(FailingCommitSink("no SAGE node"));
+    let agent = agent_with(MemoryCapture::new(sink, "project.test"), stub);
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+    let receipt = meta_receipt(&result.messages).expect("a failed commit must leave a receipt");
+    assert!(
+        receipt.contains("NOT stored"),
+        "the receipt must not let a failed commit read as a quiet one: {receipt}"
+    );
+    assert!(
+        receipt.contains("no SAGE node"),
+        "the receipt carries the sink's reason: {receipt}"
+    );
+    eprintln!("WITNESS #322 receipt=not-stored cause=no SAGE node");
+}
+
+/// #322 — an unverified turn drops what was staged; the receipt says so rather than staying silent.
+#[tokio::test]
+async fn an_unverified_turn_receipt_says_what_was_dropped() {
+    let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(tool_turn(
+        "t1",
+        "Read",
+        json!({ "file_path": "/tmp/a" }),
+    )));
+    let sink = Arc::new(CommitSink(TurnCommit {
+        committed: 0,
+        dropped: 2,
+    }));
+    let agent = Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            session_id: Some("s2".to_string()),
+            max_turns: Some(1),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![ToolDefinition {
+            name: "Read".to_string(),
+            description: "read a file".to_string(),
+            input_schema: json!({ "type": "object" }),
+        }],
+        Box::new(StubToolRunner::returning("contents")),
+    )
+    .with_memory_capture(MemoryCapture::new(sink, "project.test"));
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+    assert_eq!(result.outcome, TurnOutcome::MaxTurns);
+    let receipt = meta_receipt(&result.messages).expect("a dropping turn must leave a receipt");
+    assert!(
+        receipt.contains("dropped 2 staged fact(s)"),
+        "the receipt names the drop: {receipt}"
+    );
+    eprintln!("WITNESS #322 receipt=dropped dropped=2");
+}
