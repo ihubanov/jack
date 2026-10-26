@@ -64,7 +64,9 @@ fn read_file_tool() -> ToolDefinition {
     }
 }
 
-/// Answers every query with four items and records the cue.
+/// Answers every query with four items and records the cue. Item ids are unique per query (see
+/// `search_transcript`): the turn-start cue and the tool-batch cue must return **different** items,
+/// or #324's once-per-turn dedupe suppresses the tool-batch append and this seam has no witness.
 struct CountingRecall {
     queries: Arc<Mutex<Vec<String>>>,
 }
@@ -80,11 +82,18 @@ impl RecallDeps for CountingRecall {
         query_text: &str,
         _k: usize,
     ) -> Vec<RecalledItem> {
-        self.queries.lock().unwrap().push(query_text.to_string());
+        // #324: unique ids per query. Returning the same ids for every cue would make the
+        // tool-batch append an `already-cued` no-op, so this double would stop witnessing the
+        // seam it is here to watch (#324's own unit test supplies repeated ids on purpose).
+        let query = {
+            let mut queries = self.queries.lock().unwrap();
+            queries.push(query_text.to_string());
+            queries.len()
+        };
         (0..4)
             .map(|i| RecalledItem {
-                id: format!("r{i}"),
-                text: format!("RECALLED ITEM {i}"),
+                id: format!("r{query}-{i}"),
+                text: format!("RECALLED ITEM {query}.{i}"),
                 source: RecallSource::Transcript,
                 links: Vec::new(),
             })
