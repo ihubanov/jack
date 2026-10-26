@@ -14,21 +14,29 @@
 //!
 //! - [`HookEmitter`] is where a fired event goes. It is a trait so the acceptance assertion can run
 //!   against a recording sink **at the seam** instead of scraping the lead's stream.
-//! - [`CommandHookEmitter`] is the real one: it hands the run to a detached thread and returns.
+//! - [`CommandHookEmitter`] is the real one: it queues the run on a **bounded** worker pool and
+//!   returns.
 //! - [`SubagentHookSeam`] fixes the session facts once and builds the payloads.
 //! - [`HookTurnObserver`] adapts the agent loop's [`TurnObserver`] callbacks onto that seam, so
 //!   `PreToolUse` fires before a tool runs and `PostToolUse` after its result comes back.
 //!
-//! ## Non-blocking, fail-open
+//! ## Non-blocking, fail-open, bounded
 //!
-//! Emission never gates a turn. The real emitter returns as soon as the thread is spawned, so a
-//! slow or hung hook cannot delay the caller; `jack-hooks` already treats a non-zero exit, a skip
-//! and a timeout as reported outcomes rather than errors. Slice 1 deliberately does **not** assert
-//! timeout behaviour — that semantic is unobserved (umbrella #256, acceptance constraints).
+//! Emission never gates a turn. The real emitter returns as soon as the job is queued, so a slow
+//! or hung hook cannot delay the caller; `jack-hooks` already treats a non-zero exit, a skip and a
+//! timeout as reported outcomes rather than errors. A fixed pool of `HOOK_WORKERS` threads runs
+//! the queued jobs, so a burst of events can never create one thread per event; at most
+//! `HOOK_QUEUE_DEPTH` jobs wait behind the running ones, and an event that arrives on a full
+//! queue is **dropped** (the fail-open posture: a hook is a notification, never turn progress) and
+//! reported through the `--debug` sink. A failed hook outcome is likewise reported there.
+//!
+//! The timeout itself is owned by `jack-hooks`; `jack-hooks`' test drives it with an injected
+//! 100ms deadline against a child that never exits, so "a hung hook is timed out" is proven
+//! without racing CI timing (#327).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use jack_hooks::{
     HooksConfig, POST_TOOL_USE, PRE_TOOL_USE, SESSION_END, SESSION_START, STOP, SUBAGENT_START,
@@ -47,28 +55,137 @@ pub trait HookEmitter: Send + Sync {
     fn emit(&self, event: &str, payload: &Value);
 }
 
+/// How many hook-event jobs run concurrently. Fixed (not an env knob) so a burst can never mint
+/// one thread per event; the pool is created once per session seam.
+const HOOK_WORKERS: usize = 4;
+
+/// How many hook-event jobs may wait behind the running ones. Beyond this an event is dropped
+/// rather than queued without bound, and a `--debug` line says so.
+const HOOK_QUEUE_DEPTH: usize = 256;
+
+/// One queued hook-event run. The job owns everything it needs; the caller keeps no handle.
+type HookJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// The shared queue + wake-up for [`HookPool`].
+struct PoolInner {
+    queue: Mutex<PoolQueue>,
+    ready: Condvar,
+}
+
+struct PoolQueue {
+    jobs: VecDeque<HookJob>,
+    shutdown: bool,
+}
+
+/// A bounded, **non-blocking** worker pool for lifecycle-hook emission.
+///
+/// [`HookPool::submit`] never waits: if the queue is full it returns `false` and the event is
+/// dropped. That keeps the two invariants at this seam — a hook can never gate a turn, and a burst
+/// can never create an unbounded number of threads. Workers are detached: dropping the pool asks
+/// idle workers to exit and leaves a worker that is mid-hook to finish (joining could block on a
+/// hook that is up to its timeout long, which the seam's fail-open rule forbids).
+struct HookPool {
+    inner: Arc<PoolInner>,
+    depth: usize,
+}
+
+impl HookPool {
+    fn new(workers: usize, depth: usize) -> Self {
+        let workers = workers.max(1);
+        let inner = Arc::new(PoolInner {
+            queue: Mutex::new(PoolQueue {
+                jobs: VecDeque::new(),
+                shutdown: false,
+            }),
+            ready: Condvar::new(),
+        });
+        for index in 0..workers {
+            let worker = Arc::clone(&inner);
+            let spawned = std::thread::Builder::new()
+                .name(format!("jack-hook-{index}"))
+                .spawn(move || worker_loop(worker));
+            if let Err(err) = spawned {
+                // A missing worker only lowers the bound; it must not abort the session.
+                jack_provider::debug::log(&format!("hook worker {index} not started: {err}"));
+            }
+        }
+        Self { inner, depth }
+    }
+
+    /// Queue `job` without waiting. `false` means the queue was full and the job was dropped.
+    fn submit(&self, job: HookJob) -> bool {
+        let mut queue = self.inner.queue.lock().expect("hook queue poisoned");
+        if queue.jobs.len() >= self.depth {
+            return false;
+        }
+        queue.jobs.push_back(job);
+        drop(queue);
+        self.inner.ready.notify_one();
+        true
+    }
+}
+
+impl Drop for HookPool {
+    fn drop(&mut self) {
+        let mut queue = self.inner.queue.lock().expect("hook queue poisoned");
+        queue.shutdown = true;
+        queue.jobs.clear();
+        drop(queue);
+        self.inner.ready.notify_all();
+    }
+}
+
+fn worker_loop(inner: Arc<PoolInner>) {
+    loop {
+        let job = {
+            let mut queue = inner.queue.lock().expect("hook queue poisoned");
+            loop {
+                if let Some(job) = queue.jobs.pop_front() {
+                    break job;
+                }
+                if queue.shutdown {
+                    return;
+                }
+                queue = inner.ready.wait(queue).expect("hook queue poisoned");
+            }
+        };
+        job();
+    }
+}
+
 /// The real emitter: run the configured **command** hooks for `event`, off the calling thread.
 ///
 /// `jack-hooks`' [`HooksConfig::emit`] is synchronous (it polls child hooks up to their timeout),
-/// so it runs on a detached thread here. The thread owns everything it needs; the caller keeps no
-/// handle and never joins it.
+/// so it runs as a job on a bounded pool here. The caller keeps no handle and never joins it.
 #[derive(Clone)]
 pub struct CommandHookEmitter {
     config: Arc<HooksConfig>,
     cwd: PathBuf,
+    /// Built on the first event that actually has hooks, so a session with none (the common case)
+    /// starts no worker threads at all. Clones share it.
+    pool: Arc<OnceLock<HookPool>>,
 }
 
 impl CommandHookEmitter {
     /// Build an emitter over the resolved hooks config, running commands in `cwd`.
     #[must_use]
     pub fn new(config: Arc<HooksConfig>, cwd: PathBuf) -> Self {
-        Self { config, cwd }
+        Self {
+            config,
+            cwd,
+            pool: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn pool(&self) -> &HookPool {
+        self.pool
+            .get_or_init(|| HookPool::new(HOOK_WORKERS, HOOK_QUEUE_DEPTH))
     }
 }
 
 impl HookEmitter for CommandHookEmitter {
     fn emit(&self, event: &str, payload: &Value) {
-        // Nothing configured for this event, nothing to spawn.
+        // Nothing configured for this event, nothing to queue.
         if self
             .config
             .0
@@ -79,12 +196,22 @@ impl HookEmitter for CommandHookEmitter {
         }
         let config = Arc::clone(&self.config);
         let cwd = self.cwd.clone();
-        let event = event.to_owned();
+        let event_name = event.to_owned();
         let payload = payload.clone();
-        std::thread::spawn(move || {
-            // Fail-open: the outcomes are the crate's report, not this seam's error.
-            let _ = config.emit(&event, &payload, &cwd);
-        });
+        let queued = self.pool().submit(Box::new(move || {
+            // Fail-open: the outcomes are the crate's report, not this seam's error. A failed
+            // hook is surfaced in `--debug` (no sink installed → the log call is a no-op).
+            for outcome in config.emit(&event_name, &payload, &cwd) {
+                if let jack_hooks::HookOutcome::Failed { reason } = outcome {
+                    jack_provider::debug::log(&format!("hook {event_name} failed: {reason}"));
+                }
+            }
+        }));
+        if !queued {
+            jack_provider::debug::log(&format!(
+                "hook {event} dropped: hook queue full ({HOOK_QUEUE_DEPTH} waiting, fail-open)"
+            ));
+        }
     }
 }
 
@@ -425,6 +552,7 @@ mod tests {
     use async_trait::async_trait;
     use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     const SESSION_ID: &str = "66666666-7777-4888-8999-000000000000";
@@ -745,6 +873,177 @@ mod tests {
             "an unconfigured event must not run a hook: {:?}",
             std::fs::read_to_string(&control.hook_log)
         );
+    }
+
+    /// #327: a burst can never mint one thread per event. Jobs block until released, so only the
+    /// pool's own workers can have started; an unbounded spawn-per-event would have started all of
+    /// them. Deterministic — the count cannot drift once the workers are parked.
+    #[test]
+    fn the_hook_pool_bounds_concurrent_execution() {
+        const WORKERS: usize = 3;
+        const JOBS: usize = 32;
+        let pool = HookPool::new(WORKERS, JOBS);
+        let started = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        for _ in 0..JOBS {
+            let started = Arc::clone(&started);
+            let running = Arc::clone(&running);
+            let peak = Arc::clone(&peak);
+            let gate = Arc::clone(&gate);
+            assert!(pool.submit(Box::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let live = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(live, Ordering::SeqCst);
+                let mut open = gate.0.lock().expect("gate poisoned");
+                while !*open {
+                    open = gate.1.wait(open).expect("gate poisoned");
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+            })));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) < WORKERS && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            WORKERS,
+            "the pool must start no more jobs than it has workers"
+        );
+
+        *gate.0.lock().expect("gate poisoned") = true;
+        gate.1.notify_all();
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) < JOBS && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            JOBS,
+            "every queued job must still run once the workers are free"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= WORKERS,
+            "peak concurrency {} exceeded the {WORKERS}-worker bound",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    /// #327: a full queue drops the event and returns; it must never make the caller wait (a
+    /// blocking submit would be a turn-latency regression, not a bound).
+    #[test]
+    fn a_saturated_hook_pool_drops_without_blocking() {
+        let pool = HookPool::new(1, 1);
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let first_started = Arc::clone(&started);
+        let first_gate = Arc::clone(&gate);
+        assert!(pool.submit(Box::new(move || {
+            first_started.fetch_add(1, Ordering::SeqCst);
+            let mut open = first_gate.0.lock().expect("gate poisoned");
+            while !*open {
+                open = first_gate.1.wait(open).expect("gate poisoned");
+            }
+        })));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the single worker must be parked in the first job"
+        );
+
+        // The one queued slot fills; the next event has nowhere to go.
+        let queued_ran = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::clone(&queued_ran);
+        assert!(pool.submit(Box::new(move || {
+            queued.fetch_add(1, Ordering::SeqCst);
+        })));
+        let refused_at = Instant::now();
+        assert!(
+            !pool.submit(Box::new(|| {})),
+            "a full queue must refuse the event"
+        );
+        assert!(
+            refused_at.elapsed() < Duration::from_secs(1),
+            "a refused submit must return promptly, not block: {:?}",
+            refused_at.elapsed()
+        );
+
+        *gate.0.lock().expect("gate poisoned") = true;
+        gate.1.notify_all();
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while queued_ran.load(Ordering::SeqCst) == 0 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            queued_ran.load(Ordering::SeqCst),
+            1,
+            "the queued job still runs after the worker is released"
+        );
+    }
+
+    /// #327: emission is non-blocking even when the hook hangs. The caller queues and returns; the
+    /// child (`sleep 30`) is left to the worker. The child runs far longer than the bound, so a
+    /// caller-blocking emitter (which would wait for it) fails this assertion clearly, while the
+    /// bound leaves ample room for CI scheduling.
+    #[test]
+    fn emitting_against_a_hung_hook_does_not_block_the_caller() {
+        let cwd = temp_dir("327-nonblocking");
+        let config: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [{ "hooks": [
+                { "type": "command", "command": "sleep 30", "timeout": 600 }
+            ] }]
+        }))
+        .expect("a command hook config parses");
+        let emitter = CommandHookEmitter::new(Arc::new(config), cwd);
+        let started = Instant::now();
+        emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "emit must return without waiting for the hung hook: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #327: a failing hook is reported through the `--debug` sink. The sink is process-wide and
+    /// first-wins, so this shares the crate's one installer (also used by the agent-loop tests);
+    /// the assertion reads the bytes back from disk.
+    #[test]
+    fn a_failing_hook_is_logged_to_the_debug_sink() {
+        let log_path = crate::test_support::install_debug_sink();
+        let cwd = temp_dir("327-debug-log");
+        let config: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [{ "hooks": [
+                { "type": "command", "command": "exit 3", "timeout": 5 }
+            ] }]
+        }))
+        .expect("a command hook config parses");
+        let emitter = CommandHookEmitter::new(Arc::new(config), cwd);
+        emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.lines().any(|line| {
+                line.contains("hook PreToolUse failed") && line.contains("exited with 3")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed hook was not logged to {}: {log:?}",
+                log_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// #282 / spec §2.8: a plugin root's `hooks/hooks.json` registers on the session's bus, and a

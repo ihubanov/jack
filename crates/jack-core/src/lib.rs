@@ -52,6 +52,10 @@ mod stop;
 pub mod tasks;
 pub mod team;
 pub mod testing;
+// Shared `cfg(test)` fixtures: one process-wide debug-sink install for every unit test that needs
+// log lines (#327).
+#[cfg(test)]
+pub(crate) mod test_support;
 // §10.2 turn-end verification gate (#303 S3): the three axes, the confirm pass, and the one
 // verified bit the memory tier commits on.
 pub mod verify;
