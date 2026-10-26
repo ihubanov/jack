@@ -106,9 +106,9 @@ records what the help text states about each flag.
 | `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:659` — accepted, no-op (#155 bucket A) |
 | `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:549` |
 | `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:675` — accepted, no-op (#155 bucket A) |
-| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:586` (#168) |
+| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:586` (#168). **Held-session-only** (Jack-implementation fact, not a captured help qualifier): `turn.rs:45-49` at `82082856` — only the held session binds an inbox, and a plain `-p` turn ignores the value. The interactive launch (`main.rs:1515-1532`) passes 16 arguments, none of them this field, so an interactive session ignores it too |
 | `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:278` |
-| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling) |
+| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling). **Held-session-only** (Jack-implementation fact): `turn.rs:60-62` at `82082856` — the identity feeds the held session's discovery entry and peer wire name; the interactive launch (`main.rs:1515-1532`) does not pass it |
 | `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:624` |
 | `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:1003` |
 | `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:592`; choice check `main.rs:1027` |
@@ -372,12 +372,13 @@ fixtures captured before this date need re-capture.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
 - **`--json-schema` in an interactive session.** The observed help text does **not** qualify it
-  with `--print` (unlike `--fallback-model`, §3), and no observation establishes whether the
+  with `--print` (unlike `--fallback-model`, whose own help text says `(only with --print)`), and
+  no observation establishes whether the
   reference constrains interactive turns. Jack's interactive call site forwards none of it today
   — `crates/jack-cli/src/main.rs:1515-1532` at `c05ab967` passes 16 arguments, none of them a
   schema, and `interactive.rs` at the same sha has no `json_schema` reference — but that is
   current code, not a stated contract. Whether Jack **should** apply a structured-output schema
   to interactive turns is a **product decision — AWAITING OPERATOR**; this page rules neither
-  behaviour. (a) An interactive session ignores `--json-schema`; structured-output validation
+  option. (a) An interactive session ignores `--json-schema`; structured-output validation
   applies to `--print` turns only. (b) `--json-schema` applies to every turn, including an
   interactive session.
