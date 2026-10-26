@@ -1,0 +1,501 @@
+{
+ "server": "squire",
+ "tools": [
+  {
+   "name": "select_platform",
+   "description": "Choose the platform for a local session (android, ios, or web).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "platform": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "platform"
+    ]
+   }
+  },
+  {
+   "name": "create_session",
+   "description": "Create a session: web for a real browser, android/ios for a device.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "platform": {
+      "type": "string"
+     },
+     "browserName": {
+      "type": "string"
+     },
+     "app": {
+      "type": "string"
+     },
+     "deviceName": {
+      "type": "string"
+     }
+    },
+    "additionalProperties": true
+   }
+  },
+  {
+   "name": "list_sessions",
+   "description": "List the sessions this server manages, with the active one marked.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "select_session",
+   "description": "Make an existing session the active one for later calls.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "sessionId": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "sessionId"
+    ]
+   }
+  },
+  {
+   "name": "delete_session",
+   "description": "Close a session; closes the active one when no id is given.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "sessionId": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "appium_scroll",
+   "description": "Scroll the current screen up or down.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "direction": {
+      "type": "string",
+      "enum": [
+       "up",
+       "down"
+      ]
+     }
+    },
+    "required": [
+     "direction"
+    ]
+   }
+  },
+  {
+   "name": "appium_scroll_to_element",
+   "description": "Scroll until an element is visible.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "strategy": {
+      "type": "string"
+     },
+     "selector": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "strategy",
+     "selector"
+    ]
+   }
+  },
+  {
+   "name": "appium_find_element",
+   "description": "Find an element by strategy and selector; returns an id for later calls.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "strategy": {
+      "type": "string"
+     },
+     "selector": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "strategy",
+     "selector"
+    ]
+   }
+  },
+  {
+   "name": "appium_click",
+   "description": "Click an element by the id a find returned.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "elementUUID"
+    ]
+   }
+  },
+  {
+   "name": "appium_set_value",
+   "description": "Type text into an element.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     },
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "elementUUID",
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "appium_get_text",
+   "description": "Read an element's text.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "elementUUID"
+    ]
+   }
+  },
+  {
+   "name": "appium_get_active_element",
+   "description": "The currently focused element.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "appium_get_page_source",
+   "description": "The page source of the current screen (HTML for a web session).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "appium_handle_alert",
+   "description": "Accept or dismiss a system alert or dialog.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "accept",
+       "dismiss"
+      ]
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  },
+  {
+   "name": "appium_screenshot",
+   "description": "Take a screenshot of the current screen and return it as a PNG image.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "maxWidth": {
+      "type": "number"
+     }
+    }
+   }
+  },
+  {
+   "name": "appium_element_screenshot",
+   "description": "Screenshot one element and return it as a PNG image.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "elementUUID"
+    ]
+   }
+  },
+  {
+   "name": "playwright_navigate",
+   "description": "Navigate the active tab to a URL in the real browser.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "url"
+    ]
+   }
+  },
+  {
+   "name": "playwright_go_back",
+   "description": "Go back to the previous page in browser history.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "playwright_go_forward",
+   "description": "Go forward to the next page in browser history.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "playwright_reload",
+   "description": "Reload the active tab.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "playwright_evaluate",
+   "description": "Evaluate JavaScript in the page and return its value.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "script": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "script"
+    ]
+   }
+  },
+  {
+   "name": "playwright_run_script",
+   "description": "Run a short browser script as a sequence of steps.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "steps": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "resume": {
+      "type": "boolean"
+     },
+     "humanize": {
+      "type": "boolean"
+     },
+     "stopOnError": {
+      "type": "boolean"
+     },
+     "pauseAfter": {
+      "type": "number"
+     },
+     "stepTimeout": {
+      "type": "number"
+     },
+     "tab": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "steps"
+    ],
+    "additionalProperties": true
+   }
+  },
+  {
+   "name": "playwright_present",
+   "description": "Walk a person through steps on the page with a spotlight, an arrow and a caption.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "steps": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "mode": {
+      "type": "string"
+     },
+     "tab": {
+      "type": "string"
+     },
+     "resume": {
+      "type": "boolean"
+     },
+     "stop": {
+      "type": "boolean"
+     },
+     "waitSeconds": {
+      "type": "number"
+     },
+     "accent": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "steps"
+    ],
+    "additionalProperties": true
+   }
+  },
+  {
+   "name": "playwright_select_option",
+   "description": "Choose an option in a select dropdown by value, label or index.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     },
+     "value": {
+      "type": "string"
+     },
+     "label": {
+      "type": "string"
+     },
+     "index": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "elementUUID"
+    ],
+    "additionalProperties": true
+   }
+  },
+  {
+   "name": "playwright_hover",
+   "description": "Hover the cursor over an element, as a person would.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "elementUUID": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "elementUUID"
+    ]
+   }
+  },
+  {
+   "name": "playwright_new_tab",
+   "description": "Open a new tab in the real browser window, optionally at a URL.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "type": "string"
+     },
+     "bringToFront": {
+      "type": "boolean"
+     }
+    }
+   }
+  },
+  {
+   "name": "playwright_switch_tab",
+   "description": "Switch to a tab by index.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "index": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "index"
+    ]
+   }
+  },
+  {
+   "name": "playwright_list_tabs",
+   "description": "List the open tabs with their indexes and URLs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "playwright_close_tab",
+   "description": "Close a tab by index.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "index": {
+      "type": "number"
+     }
+    }
+   }
+  },
+  {
+   "name": "playwright_type",
+   "description": "Type text into the focused field, character by character.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "playwright_press_key",
+   "description": "Press one key: Enter, Tab, Escape, an arrow, or a letter.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "key": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "key"
+    ]
+   }
+  },
+  {
+   "name": "playwright_get_url",
+   "description": "The active tab's current URL.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  }
+ ]
+}

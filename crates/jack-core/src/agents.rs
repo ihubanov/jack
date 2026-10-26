@@ -1386,6 +1386,11 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 agent_type: Some(agent_type.to_string()),
                 background,
                 status: crate::tasks::TaskStatus::Running,
+                started_at: None,
+                last_activity_at: None,
+                activity: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
             });
         }
     }

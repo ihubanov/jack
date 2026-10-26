@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -20,6 +20,8 @@ use jack_provider::{
     StreamPlan, ToolDefinition, TurnAssembler,
 };
 use serde_json::Value;
+
+use std::time::Instant;
 
 use jack_dynmem::HistoryItem;
 
@@ -405,11 +407,6 @@ impl CompletionNotification {
     }
 }
 
-/// The wake callback an interactive driver installs so a report deposited while it waits for a
-/// keystroke wakes it instead of forcing a poll (#306 S1). Shared behind an `Arc` so every clone
-/// of the channel reaches the same callback.
-type ReportWaker = Arc<dyn Fn() + Send + Sync>;
-
 /// The scheduler/notification channel `agents.rs:329` names as missing from the spawn seam: where a
 /// background child deposits its report (the sink) and where the lead collects it (the source).
 /// Cheap to clone; every clone shares one queue, so the runner and the lead can each hold one.
@@ -419,14 +416,14 @@ type ReportWaker = Arc<dyn Fn() + Send + Sync>;
 /// prompting** for it. Every report is *also* retained whole — evidence the lead can cite on
 /// request (requirement 3), kept out of the reply by default.
 ///
-/// #306 S1 adds [`Self::on_report`]: a plain, runtime-agnostic wake hook so the interactive loop
-/// can leave its blocking input wait when a report lands. The hook is **not** a second consumer —
-/// the queue stays the one source of truth.
+/// #306 S2 (note 15456 R1): this is a **pure report queue**. The S1 wake hook that lived here moved
+/// to [`crate::TaskRegistry::on_change`] — the registry is the one wake decision point, because it
+/// is also what `register`/`finish` (and the S2 activity updates) already own. Keeping a second
+/// waker here would let a relay be decided in two places.
 #[derive(Clone, Default)]
 pub struct NotificationChannel {
     queue: Arc<Mutex<Vec<CompletionNotification>>>,
     evidence: Arc<Mutex<Vec<CompletionNotification>>>,
-    waker: Arc<Mutex<Option<ReportWaker>>>,
 }
 
 impl std::fmt::Debug for NotificationChannel {
@@ -445,16 +442,11 @@ impl NotificationChannel {
         Self::default()
     }
 
-    /// Install the wake callback invoked after a report joins the queue (#306 S1). It runs on the
-    /// **depositing** thread, so it must be cheap and must not block on the session's executor —
-    /// the interactive driver's callback only calls `Notify::notify_one`. A later call replaces
-    /// the previous callback. Runtime-agnostic by design: core holds an ordinary closure.
-    pub fn on_report(&self, waker: impl Fn() + Send + Sync + 'static) {
-        *self.waker.lock().expect("notification waker poisoned") = Some(Arc::new(waker));
-    }
-
     /// Deposit a completed child's report (called by the background scheduler). The report joins
     /// both the pending queue (folded into the lead's context) **and** the retained evidence log.
+    ///
+    /// #306 S2: no wake fires here. The dispatcher calls [`crate::TaskRegistry::finish`] **after**
+    /// this deposit, and the registry's one waker wakes the driver once the report is queued.
     pub fn notify(&self, notification: CompletionNotification) {
         self.queue
             .lock()
@@ -464,16 +456,6 @@ impl NotificationChannel {
             .lock()
             .expect("notification evidence poisoned")
             .push(notification);
-        // Clone the callback out and release the lock BEFORE calling it, so a waker that (however
-        // indirectly) reaches back into the channel can never deadlock the depositing thread.
-        let waker = self
-            .waker
-            .lock()
-            .expect("notification waker poisoned")
-            .clone();
-        if let Some(waker) = waker {
-            waker();
-        }
     }
 
     /// Take every pending notification, oldest first (called by the lead). Does **not** clear the
@@ -811,6 +793,10 @@ pub struct Agent {
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// The children this agent has dispatched — the worker-cap input and the spawn evidence.
     tasks: Arc<TaskRegistry>,
+    /// #306 S2: this child's cancellation token. `None` for a lead (and every pre-S2 caller), so
+    /// the loop never checks and the lead path stays byte-identical; the dispatcher sets it from
+    /// the registry's per-spawn token.
+    cancel: Option<Arc<AtomicBool>>,
     /// §13 (#303 S2): the harness-side memory write path. `None` keeps the turn path
     /// byte-identical — no nudge in the system prompt, no writes at turn end.
     memory: Option<MemoryCapture>,
@@ -871,6 +857,7 @@ impl Agent {
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
+            cancel: None,
             memory: None,
             shadow_phase: None,
             mid_turn: Mutex::new(MidTurnRecall::default()),
@@ -966,6 +953,21 @@ impl Agent {
     #[must_use]
     pub fn tasks(&self) -> &Arc<TaskRegistry> {
         &self.tasks
+    }
+
+    /// #306 S2: give this child the registry's per-spawn cancellation token. The loop checks it
+    /// before each model call and before each tool call, then ends the turn [`TurnOutcome::Aborted`].
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Whether a cancellation was requested for this child (#306 S2).
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
     /// Arm the **dynmem fold** (#220, slice 2) with a recall source.
@@ -1400,6 +1402,16 @@ impl Agent {
         let mut force_non_stream = false;
 
         loop {
+            // #306 S2: a cancel requested between model calls ends the turn before the next
+            // request — the transcript is a complete round, so nothing is left unpaired.
+            if self.cancelled() {
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::Aborted,
+                    turns,
+                    verified: false,
+                });
+            }
             if self.config.max_turns.is_some_and(|max| turns >= max) {
                 return Ok(RunResult {
                     messages,
@@ -1511,6 +1523,17 @@ impl Agent {
             if !calls.is_empty() {
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
+                    // #306 S2: a cancel requested between calls stops the rest of this round. The
+                    // skipped call still gets a `tool_result`, so every `tool_use` stays paired.
+                    if self.cancelled() {
+                        results.push(ContentBlock::ToolResult {
+                            tool_use_id: id,
+                            content: Value::String("cancelled".to_string()),
+                            tool_use_result: None,
+                            is_error: true,
+                        });
+                        continue;
+                    }
                     // #229: report the call the instant it is assembled, BEFORE it executes — so a
                     // long-running tool does not hide its own call until the turn ends.
                     if let Some(obs) = observer {
@@ -1560,6 +1583,16 @@ impl Agent {
                 self.record_cue(&messages);
                 // #303 S4 / #201: the associative recall is refreshed by `request_messages` on the
                 // next model call — the tool batch is part of the transcript it reads.
+                // #306 S2: the round is complete, so the transcript is valid — end `Aborted` now
+                // rather than asking the model again.
+                if self.cancelled() {
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::Aborted,
+                        turns,
+                        verified: false,
+                    });
+                }
                 continue;
             }
 
@@ -1748,23 +1781,28 @@ impl Agent {
     fn system_for_request(&self, selection: Option<&ToolSelection>) -> Option<String> {
         // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
         // one constant line, never the §13.4 brain map (a follow-on).
-        let mut parts: Vec<&str> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         if let Some(base) = self.config.system.as_deref() {
-            parts.push(base);
+            parts.push(base.to_string());
         }
         if self.memory.is_some() {
-            parts.push(MEMORY_NUDGE);
+            parts.push(MEMORY_NUDGE.to_string());
         }
         // §7 (#305): the deferred-tools stub block is a system block, not an inline message —
         // the model sees what exists by name, and only the loaded names carry a full schema.
         if let Some(sel) = selection {
             if !sel.stubs.is_empty() {
-                parts.push(sel.stubs.as_str());
+                parts.push(sel.stubs.clone());
             }
+        }
+        // #306 S2 (note 15459): while any teammate is live the lead sees this compact rendered
+        // block on every model call, so "status?" is answered from state — no child interrupted.
+        if let Some(teammates) = self.tasks.teammates_block(Instant::now()) {
+            parts.push(teammates);
         }
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
-            parts.push(directive);
+            parts.push(directive.to_string());
         }
         if parts.is_empty() {
             None
@@ -4870,41 +4908,59 @@ mod tests {
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
     }
 
-    /// #306 S1: the interactive driver leaves its blocking input wait through this hook instead
-    /// of polling. It fires once per deposited report, and it is NOT a consumer — the queue still
-    /// holds the report for the lead's fold.
+    /// #306 S2 (note 15456 R1): the ONE wake decision point is the registry. A `register` or a
+    /// `finish` fires the installed listener; the channel is a pure queue and never wakes, so a
+    /// relay cannot be decided in two places.
     #[test]
-    fn a_report_wakes_the_installed_listener_and_stays_queued() {
+    fn the_registry_is_the_one_wake_point() {
+        use crate::tasks::{TaskEntry, TaskRegistry, TaskStatus};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let registry = TaskRegistry::shared();
         let channel = NotificationChannel::new();
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
-        channel.on_report(move || {
+        registry.on_change(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(wakes.load(Ordering::SeqCst), 0, "no report yet");
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "nothing happened yet");
 
+        registry.register(TaskEntry {
+            id: "spawn-w".into(),
+            brief: "watch".into(),
+            description: None,
+            agent_type: None,
+            background: true,
+            status: TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "a spawn wakes the driver");
+
+        // The dispatcher's order: deposit the report, THEN finish — so the wake observes a
+        // non-empty queue.
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-w", "watch"),
             report: "done".into(),
             is_error: false,
         });
-
         assert_eq!(
             wakes.load(Ordering::SeqCst),
             1,
-            "the installed listener wakes once for the deposited report"
+            "the channel is a pure queue and does not wake"
+        );
+        registry.finish("spawn-w", TaskStatus::Completed);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            2,
+            "finishing wakes the driver after the report is queued"
         );
         assert!(
             !channel.is_empty(),
             "the wake is not a consumer: the queue still holds the report for the fold"
-        );
-        assert_eq!(channel.drain().len(), 1);
-        assert_eq!(
-            wakes.load(Ordering::SeqCst),
-            1,
-            "draining does not fire the wake hook"
         );
     }
 

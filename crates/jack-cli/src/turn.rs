@@ -778,8 +778,9 @@ struct Prepared {
     reports: NotificationChannel,
     /// #306 S1: the spawn registry, so `-p` also waits for a child that has not finished yet.
     tasks: Arc<jack_core::TaskRegistry>,
-    /// #306 S1: woken by [`NotificationChannel::on_report`] so the headless wait stops sleeping
-    /// the instant a report lands instead of polling the queue.
+    /// #306 S2: woken by [`jack_core::TaskRegistry::on_change`] so the headless wait stops
+    /// sleeping the instant the registry settles a child — after the dispatcher has deposited
+    /// its report — instead of polling the queue.
     relay_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -850,13 +851,40 @@ async fn prepare(
     let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
-    let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => connect_mcp_servers(cfg).await.map_err(|msg| {
             eprintln!("error: --mcp-config: {msg}");
             ExitCode::from(1)
         })?,
     };
+    // #315: the built-in roster. `Default` offers its descriptors and starts nothing; a
+    // user-configured `mcpServers.squire` replaces the launch and connects eagerly like any other
+    // configured server; `disabledMcpServers` silences it entirely.
+    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
+    let mut builtin_defs: Vec<ToolDefinition> = Vec::new();
+    let settings_layers = jack_config::SettingsLayers::resolve(&cwd, &config_home);
+    match crate::builtin_mcp::setting(&settings_layers) {
+        crate::builtin_mcp::Setting::Disabled => {}
+        crate::builtin_mcp::Setting::Overridden(entry) => {
+            let mut servers = serde_json::Map::new();
+            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
+            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
+            let (tools_, defs, instructions) = connect_mcp_servers(&cfg).await.map_err(|msg| {
+                eprintln!("error: mcpServers.squire: {msg}");
+                ExitCode::from(1)
+            })?;
+            mcp_tools.extend(tools_);
+            mcp_defs.extend(defs);
+            mcp_instructions.extend(instructions);
+        }
+        crate::builtin_mcp::Setting::Default => {
+            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
+            builtin_defs = lazy.defs().to_vec();
+            tools.extend(builtin_defs.iter().cloned());
+            builtin_mcp = Some(lazy);
+        }
+    }
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
@@ -864,6 +892,7 @@ async fn prepare(
     let selector = crate::deferred::arm(&mut set, &tools);
     tools = crate::surface::advertised_tool_definitions(&set);
     tools.extend(mcp_defs);
+    tools.extend(builtin_defs);
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
 
     // #255: the launch's permission mode is the behavioural control — resolved from
@@ -885,6 +914,7 @@ async fn prepare(
     let inner = McpRunner {
         permitted,
         mcp: mcp_tools,
+        builtin: builtin_mcp,
     };
     let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
 
@@ -962,17 +992,18 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     let channel = NotificationChannel::new();
-    // #306 S1 (headless half): `-p` waits for a background report after its turn ends, so the
-    // wake hook is installed here, once, on the one channel every child deposits into. The
-    // permit `notify_one` leaves behind closes the check-then-wait window in the driver loop.
+    // #306 S2 (note 15456 R1): `-p` waits for a background report after its turn ends. The wake
+    // lives on the REGISTRY — the one decision point — not on the channel. The dispatcher deposits
+    // the report and then finishes the entry, so this wake observes a non-empty queue. The permit
+    // `notify_one` leaves behind closes the check-then-wait window in the driver loop.
     let relay_wake = Arc::new(tokio::sync::Notify::new());
-    {
-        let wake = Arc::clone(&relay_wake);
-        channel.on_report(move || wake.notify_one());
-    }
     // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
     // runner (which registers every child it starts).
     let tasks = jack_core::TaskRegistry::shared();
+    {
+        let wake = Arc::clone(&relay_wake);
+        tasks.on_change(move || wake.notify_one());
+    }
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.
@@ -1468,11 +1499,37 @@ pub(crate) fn route_read_payload(data: Option<Value>) -> (Option<Value>, Option<
 struct McpRunner {
     permitted: PermittedRunner,
     mcp: McpTools,
+    /// #315: a built-in server that has not started yet. Nothing is spawned until a call for one
+    /// of its tools arrives — an idle session pays no process.
+    builtin: Option<Arc<crate::builtin_mcp::Lazy>>,
 }
 
 #[async_trait]
 impl ToolRunner for McpRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if let Some(builtin) = &self.builtin {
+            if builtin.owns(tool) {
+                return match builtin.tool(tool).await {
+                    Ok(mcp) => {
+                        let ctx = ToolContext {
+                            workspace_root: self.permitted.cwd.clone(),
+                            cwd: self.permitted.cwd.clone(),
+                            call_id: call_id.to_string(),
+                            allowed_roots: self.permitted.allowed_roots.clone(),
+                        };
+                        tool_output(mcp.call(input.clone(), &ctx).await)
+                    }
+                    // A failed start is a normal tool error: the model sees the cause and the
+                    // session keeps running (the same posture a dead configured server has).
+                    Err(message) => ToolOutput {
+                        content: message,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                    },
+                };
+            }
+        }
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             let ctx = ToolContext {
                 workspace_root: self.permitted.cwd.clone(),
