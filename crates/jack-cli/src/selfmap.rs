@@ -470,7 +470,8 @@ fn config_section(root: &Path) -> Result<Value, String> {
 /// Every `"JACK_…"` name used in the PRODUCTION region of `crates/**/*.rs`, one row per distinct
 /// `(name, path)` pair sorted by name then `path`. The line number is deliberately NOT recorded:
 /// it moves on every unrelated edit, nothing reads it, and recording it turned `--check` into a
-/// whole-tree line-shift tax. A rename, removal, or new use still changes this map. The
+/// whole-tree line-shift tax. A rename, a removal, or a name newly appearing in a file still
+/// changes this map; an extra use of a name the file already carries does not. The
 /// `#[cfg(test)]` cut is load-bearing: without it, test probes such as `JACK_FIRST_SET_PROBE`
 /// would enter the shipped map.
 fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {

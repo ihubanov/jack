@@ -84,9 +84,10 @@ per distinct `(name, path)` pair and sorted by name then `path`. The `*_KEYS` co
 occurrence. The line is an unrelated edit away from moving, nothing in the tree reads it, and
 `--check` is a byte comparison, so every branch that shifted a line anywhere in `crates/` reddened
 the drift gate for a change it did not make. The row key is therefore `(name, path)`: a rename, a
-removal, or a **new** use of a name still changes the map and still reds; only a bare line move
-does not. Dropping the field is not a loss of signal — occurrence counts and positions were never
-the contract.
+removal, or a name **newly appearing in a file** still changes the map and still reds; an
+additional use of a name the file already carries does not, and neither does a bare line move.
+Dropping the field is not a loss of signal — occurrence counts and positions were never the
+contract.
 
 ## 3. The `self_map` tool (core lane)
 
