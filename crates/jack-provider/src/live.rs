@@ -374,6 +374,10 @@ impl Drop for ReqwestTransport {
             return;
         };
         if tokio::runtime::Handle::try_current().is_ok() {
+            // `spawn` failing means thread exhaustion, and on `Err` it drops the closure — with it
+            // the runtime — on THIS thread, i.e. inside the async context this hand-off exists to
+            // avoid, so it would panic there. That state is unrecoverable anyway, so the error is
+            // deliberately not papered over with a second panic site.
             let _ = std::thread::Builder::new()
                 .name("jack-provider-rt-drop".to_string())
                 .spawn(move || drop(runtime));

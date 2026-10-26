@@ -3770,29 +3770,47 @@ fn gate59_a_provider_error_is_never_painted_onto_the_input_line() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    const SENTENCE: &str = "model call failed: HTTP 504 after 3 attempts";
+    // This gate's subject is PLACEMENT, not the count, so it waits on the product-owned template
+    // and never re-types `TRANSIENT_ATTEMPTS` — the same stale-pin rule gate58 states above. The
+    // grid is flattened before matching so a wrapped row still counts.
+    const PREFIX: &str = "[error] provider: model call failed: HTTP 504 after ";
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(SENTENCE)),
-        "the provider-error row never rendered (#290):\n{}",
+        sess.wait_until(|s| flat_grid(s).contains(PREFIX)),
+        "the provider-error transcript row never rendered (#290):\n{}",
         sess.grid_text()
     );
 
     // Positive half: the sentence is a transcript notice.
     assert!(
-        sess.grid_text().contains("[error] provider:"),
+        flat_grid(&sess).contains("[error] provider:"),
         "the `[error]` transcript row regressed (#290):\n{}",
         sess.grid_text()
     );
-    // The defect: the same text on the composer row. `composer_row` is the row carrying `❯`;
-    // after a submit it is the empty composer, so any error text there came from stderr.
-    let composer = sess.composer_row();
+    // The defect: the same text on the composer row. `composer_row_index` must still find the
+    // prompt (`❯`) after the error: a raw stderr write that overwrote the glyph itself would make
+    // `composer_row()` fall back to `""` and pass the negative half vacuously — so the prompt's
+    // absence is itself the defect and must RED, not default.
+    let composer_idx = sess
+        .composer_row_index()
+        .expect("the composer prompt vanished after the provider error (#325)");
+    let composer = sess.grid_rows()[composer_idx].clone();
     assert!(
         !composer.contains("error:") && !composer.contains("provider:"),
         "the provider error was painted ONTO the input line (#325): {composer:?}\n\
          full grid:\n{}",
         sess.grid_text()
     );
+    witness(&format!("composer_row={composer:?}"));
     sess.quit();
+}
+
+/// The grid with every run of whitespace collapsed to one space — template matching that must
+/// survive a row that wrapped.
+fn flat_grid(s: &Session) -> String {
+    s.grid_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// #295 U3: the same direct-fd-2 discipline as [`witness`] (libtest hides a PASSING test's
