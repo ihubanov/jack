@@ -184,10 +184,21 @@ held session — forwards neither flag below (`main.rs:1515-1532`).
   `-p` turn (`turn.rs:371-375`); a held session ignores it (`turn.rs:75-77`). Today, therefore:
   **accepted and validated in every mode, enforced on `-p` turns only.**
 
-The second bullet records today's behaviour; it is not a recommendation. **Changing** it —
-forwarding the schema into interactive turns so each turn is constrained — is a product
-preference, **AWAITING OPERATOR** (§9). Flag honouring only: interactive UI behaviour remains the
-TUI spec's job (§9).
+The second bullet records today's behaviour; it is not a recommendation, and it is silent — as of
+`0bffaeb9` the interactive launch drops the flag without a word. **Ruled change (not yet
+implemented): do not silently drop it.** The behaviour ruling is a *runtime notice*, not
+forwarding: an interactive launch emits `ignored: --json-schema is print-only` after startup
+validation passes, so a malformed value still refuses with the named error first. Forwarding the
+schema into interactive turns — option (b), constraining each turn — is **declined**. Authority for
+this ruling is the **Supervisor, under established fleet precedent — not an Operator ruling**;
+§9 records it as such. It is not observed behaviour: no such notice string exists anywhere under
+`crates/jack-cli/src/` at `0bffaeb9`, so this paragraph states the target, and does not contradict
+the "today" sentence above it. Separately: the `(only with --print)` qualifier belongs to this page
+and the runtime notice only. It must **not** be added to
+`conformance/fixtures/core/cli-help.txt` — that capture records the reference CLI's help text, and
+the reference does not print the qualifier (`cli-help.txt:35`); a capture is never edited to assert
+something the reference does not. Flag honouring only: interactive UI behaviour remains the TUI
+spec's job (§9).
 
 ### 3.1 `--version` aliases `-v` **and** `-V`
 
@@ -394,12 +405,13 @@ fixtures captured before this date need re-capture.
 - **Runtime (non-parser) exit codes** — not reproduced; see §5 note.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
-- **`--json-schema` in an interactive session — whether to *change* today's behaviour.** The
-  observed help text does **not** qualify the flag with `--print` (unlike `--fallback-model`), so
-  the contract is silent on interactive mode; the §3 note at `c05ab967` therefore *records* what
-  the CLI does today (validated at startup in every mode, enforced on `-p` turns only). Whether
-  Jack **should** also constrain interactive turns is a **product preference — AWAITING
-  OPERATOR**: (a) an interactive session ignores `--json-schema`, and structured-output validation
-  applies to `--print` turns only — today's behaviour; (b) `--json-schema` applies to every turn,
-  including an interactive session — a behaviour change, which would require the §3 note to be
-  amended in turn.
+- **`--json-schema` in an interactive session — ruled; not reproduced.** The observed help text does
+  **not** qualify the flag with `--print` (unlike `--fallback-model`), so the contract is silent on
+  interactive mode; the §3 note at `c05ab967` therefore *records* what the CLI does today
+  (validated at startup in every mode, enforced on `-p` turns only, and silently dropped by the
+  interactive launch). **The silence is ruled out**: an interactive launch is to emit
+  `ignored: --json-schema is print-only` after startup validation. Forwarding the schema so it
+  constrains each interactive turn — option (b) — is **declined**. Authority: **Supervisor ruling
+  under fleet precedent — not an Operator ruling.** The notice is **not implemented** at
+  `0bffaeb9` (no such string under `crates/jack-cli/src/`); it is a target for #329, and the page
+  will record it as observed only once a tree carries it.
