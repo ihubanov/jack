@@ -666,8 +666,7 @@ pub async fn run_interactive(
     // #319: the per-turn UI sender, published here so the runner can stream a running tool's
     // output into the live card. The turn loop installs the channel it creates for the turn and
     // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
-    let live_output: LiveOutputSlot =
-        Arc::new(std::sync::Mutex::new(None));
+    let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -2798,9 +2797,7 @@ mod tests {
             }
         }
 
-        fn runner(
-            slot: LiveOutputSlot,
-        ) -> SessionRunner {
+        fn runner(slot: LiveOutputSlot) -> SessionRunner {
             let mut set = jack_tools::ToolSet::new();
             set.register(Arc::new(Chatty));
             SessionRunner {
