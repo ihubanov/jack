@@ -54,31 +54,6 @@ pub const ADAPTER_OPENAI: &str = "openai-compat";
 /// Every adapter name a caller may select, in the order they are tried/reported.
 pub const ADAPTER_NAMES: &[&str] = &[ADAPTER_ANTHROPIC, ADAPTER_OPENAI];
 
-/// The wire-format label for each entry of [`ADAPTER_NAMES`], **at the same index**.
-///
-/// A label names the request/response shape (`messages`, `chat-completions`), never a vendor. A
-/// generated publish surface emits these positionally against [`ADAPTER_NAMES`], so the two slices
-/// must stay index-aligned; [`adapter_wire_format`] pairs them by position rather than by a second
-/// match arm.
-pub const WIRE_FORMATS: &[&str] = &["messages", "chat-completions"];
-
-// Compile-time ratchet: adding a name to `ADAPTER_NAMES` without its label (or editing one slice
-// alone) fails the build here instead of silently shifting a published array.
-const _: () = assert!(WIRE_FORMATS.len() == ADAPTER_NAMES.len());
-
-/// The wire-format label paired with adapter `name`, or `None` when `name` is not in
-/// [`ADAPTER_NAMES`].
-///
-/// Pairs by position by construction: `name` is located in [`ADAPTER_NAMES`] and that index is used
-/// to read [`WIRE_FORMATS`], so there is no second list of names to keep in sync.
-#[must_use]
-pub fn adapter_wire_format(name: &str) -> Option<&'static str> {
-    ADAPTER_NAMES
-        .iter()
-        .position(|known| *known == name)
-        .map(|index| WIRE_FORMATS[index])
-}
-
 /// Build the adapter named `name` for `base_url`, sending through `transport`.
 ///
 /// Selection is **explicit** — a name, never sniffed from the URL. An unknown name is refused
@@ -133,6 +108,31 @@ pub fn encode_for(
             "unknown provider `{other}`; expected one of {ADAPTER_NAMES:?}"
         ))),
     }
+}
+
+/// The wire-format label for each entry of [`ADAPTER_NAMES`], **at the same index**.
+///
+/// A label names the request/response shape (`messages`, `chat-completions`), never a vendor. A
+/// generated publish surface emits these positionally against [`ADAPTER_NAMES`], so the two slices
+/// must stay index-aligned; [`adapter_wire_format`] pairs them by position rather than by a second
+/// match arm.
+pub const WIRE_FORMATS: &[&str] = &["messages", "chat-completions"];
+
+// Compile-time ratchet: adding a name to `ADAPTER_NAMES` without its label (or editing one slice
+// alone) fails the build here instead of silently shifting a published array.
+const _: () = assert!(WIRE_FORMATS.len() == ADAPTER_NAMES.len());
+
+/// The wire-format label paired with adapter `name`, or `None` when `name` is not in
+/// [`ADAPTER_NAMES`].
+///
+/// Pairs by position by construction: `name` is located in [`ADAPTER_NAMES`] and that index is used
+/// to read [`WIRE_FORMATS`], so there is no second list of names to keep in sync.
+#[must_use]
+pub fn adapter_wire_format(name: &str) -> Option<&'static str> {
+    ADAPTER_NAMES
+        .iter()
+        .position(|known| *known == name)
+        .map(|index| WIRE_FORMATS[index])
 }
 
 /// Drive a captured response `body` through `name`'s adapter and assemble the neutral turn.
@@ -310,15 +310,20 @@ mod tests {
 
     /// The published pairing is positional, so the only safe guarantee is per-name equality plus a
     /// length match. A third adapter without a label fails the `const _` assertion at compile time;
-    /// this test additionally pins each name to its own label, which a length check cannot.
+    /// this test additionally pins each name to its own label and pins the published order, which a
+    /// length check cannot.
     #[test]
     fn every_adapter_name_has_its_own_wire_format_at_the_same_index() {
         assert_eq!(WIRE_FORMATS.len(), ADAPTER_NAMES.len());
-        assert_eq!(adapter_wire_format(ADAPTER_ANTHROPIC), Some("messages"));
-        assert_eq!(
-            adapter_wire_format(ADAPTER_OPENAI),
-            Some("chat-completions")
-        );
+        // The order is the published contract: a generated surface emits this array as-is.
+        assert_eq!(WIRE_FORMATS, &["messages", "chat-completions"]);
+        for (index, name) in ADAPTER_NAMES.iter().enumerate() {
+            assert_eq!(
+                adapter_wire_format(name),
+                Some(WIRE_FORMATS[index]),
+                "adapter `{name}` at index {index} must pair with its own label"
+            );
+        }
         assert_eq!(adapter_wire_format("not-an-adapter"), None);
 
         // Distinct, non-empty labels: a duplicate would let one adapter's format stand in for
