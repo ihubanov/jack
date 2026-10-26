@@ -65,11 +65,12 @@ const PREEXISTING: &str = "ZZPREEXISTINGZZ01234567890123456789012345678901234567
 const RESIDUE: &str = "PREEXISTINGZZ0123456789";
 /// A distinctive assistant reply so gate 7 can assert the reply text reached the grid.
 const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
-/// The transcript attribution labels the renderer draws (#145). Asserted as literals: the user's
-/// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
-const USER_LABEL: &str = "  you \u{25b8} ";
-const ASSISTANT_LABEL: &str = " jack \u{25b8} ";
-/// The `● Name(args)` tool header, distinct from the ` jack ▸ ` prose gutter and drawn at column 0.
+/// The transcript attribution shapes the renderer draws (#319). Asserted as literals: the user's
+/// turn is a shell-style command prompt on its own row, and Jack's answer body hangs off the
+/// accent gutter — neither shape can be produced by the model quoting the prompt back.
+const USER_LABEL: &str = "operator@jack \u{276f} ";
+const ASSISTANT_LABEL: &str = "\u{2502} ";
+/// The `● Name(args)` tool header, distinct from Jack's `│ ` body gutter and drawn at column 0.
 const TOOL_BULLET: &str = "\u{25cf} ";
 
 const COLS: u16 = 120;
@@ -119,8 +120,9 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
 enum WaitOutcome {
     /// The observable condition became true — the wait is a PASS.
     Observable,
-    /// The condition never became observable within the bound. Inconclusive: on a contended runner
-    /// this is starvation, not a defect (see [`report_blocked`]).
+    /// The condition never became observable within the bound: the shape this gate exists to prove
+    /// is ABSENT (see [`fail_blocked`]). Re-ruled for #319 — it is a FAILURE, not an inconclusive
+    /// read.
     Blocked,
 }
 
@@ -134,19 +136,21 @@ fn classify_wait(observable: bool) -> WaitOutcome {
     }
 }
 
-/// Report an **inconclusive** wait (#244). The condition never became observable within the shared
-/// deadline — on a runner shared with many MR pipelines that is CPU starvation, NOT a defect, so it
-/// is loud and DISTINCT (`BLOCKED`) and does **not** fail the suite. This is the same split #241
-/// applied to the `sage-url-ownership` CASE C verdict: a red is reserved for something that
-/// *contradicts* the property under test, and "did not confirm in time" does not.
+/// FAIL a wait whose condition never became observable (#244, re-ruled for #319).
 ///
-/// Written to fd 2 DIRECTLY: libtest captures the Rust print macros per test and hides them for a
-/// PASSING test — and a BLOCKED gate passes — so a captured `eprintln!` would be invisible in CI.
-fn report_blocked(what: &str) {
+/// A blocked wait is a shape that never appeared — and returning from the gate turned that into a
+/// PASS while skipping every assertion below it: the gate reports green having measured nothing.
+/// That is the failure mode #319 is about, and it is invisible in the trace unless something fails.
+///
+/// Two things happen, in this order. The `BLOCKED (#244)` banner goes to fd 2 DIRECTLY — libtest
+/// captures the Rust print macros per test, and the CI trace reader greps for this banner — then the
+/// panic makes the gate RED with the caller's message, which names the shape that was awaited.
+/// `#[track_caller]` puts the panic at the macro's call site, not at this helper.
+#[track_caller]
+fn fail_blocked(what: &str) -> ! {
     let line = format!(
         "\nBLOCKED (#244): {what}\n  the observable condition did not appear within the shared \
-         deadline — a starved runner, not a defect. This gate did NOT prove a failure; re-run for a \
-         live read.\n"
+         deadline — this gate did NOT measure its subject, so it FAILS.\n"
     );
     unsafe {
         libc::write(
@@ -155,23 +159,26 @@ fn report_blocked(what: &str) {
             line.len(),
         );
     }
+    panic!("{what}");
 }
 
-/// Wait for `$cond`; on expiry report BLOCKED and RETURN from the gate (non-failing, #244). Use for
-/// a purely OBSERVATIONAL wait (a frame that should paint). A property that is actually WRONG stays
-/// a plain `assert!` (FAIL) — e.g. `assert!(!grid.contains(TAIL))`.
+/// Wait for `$cond`; on expiry the gate **FAILS** (re-ruled for #319 — see [`fail_blocked`]).
+///
+/// The condition is the gate's own subject: a frame that should paint, a row that should carry a
+/// token. Not appearing within the shared deadline means the shape is absent, so the safe behaviour
+/// is the default and it is unconditional at the call site. A wait that genuinely tolerates a
+/// timeout must be visible as one — `classify_wait` plus an explicit `assert!`, the way
+/// `wait_until_meets_or_expires` proves both branches — never an implicit pass.
 macro_rules! await_or_block {
     // A plain message: no `format!`, so clippy's `useless_format` (a `-D warnings` lint) stays quiet.
     ($cond:expr, $msg:literal) => {{
         if classify_wait($cond) == WaitOutcome::Blocked {
-            report_blocked($msg);
-            return;
+            fail_blocked($msg);
         }
     }};
     ($cond:expr, $fmt:literal, $($arg:tt)+) => {{
         if classify_wait($cond) == WaitOutcome::Blocked {
-            report_blocked(&format!($fmt, $($arg)+));
-            return;
+            fail_blocked(&format!($fmt, $($arg)+));
         }
     }};
 }
@@ -462,7 +469,7 @@ fn transcripts(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Write a witness line to fd 2 DIRECTLY (same reason as [`report_blocked`]: libtest hides a
+/// Write a witness line to fd 2 DIRECTLY (same reason as [`fail_blocked`]: libtest hides a
 /// PASSING test's captured output, so only a direct write reaches the CI trace).
 fn witness(line: &str) {
     let line = format!("\nWITNESS #290: {line}\n");
@@ -724,11 +731,17 @@ impl Grid {
             .join("\n")
     }
 
-    /// The composer row — the one line carrying the `❯` prompt.
+    /// The composer row — the BOTTOM-most line whose own first cell is the `❯` prompt.
+    ///
+    /// #319 gave the submitted user turn a speaker prefix (`operator@jack ❯ hi`), so a bare
+    /// `contains('❯')` now also matches the transcript echo of the prompt that was just submitted
+    /// and reads that echo back as if it were still in the input. The composer's own row begins
+    /// with the prompt glyph, so anchor on that and take the bottom-most match.
     fn composer_row(&self) -> String {
         self.text()
             .lines()
-            .find(|l| l.contains('\u{276f}'))
+            .rev()
+            .find(|l| l.trim_start().starts_with('\u{276f}'))
             .unwrap_or("")
             .to_string()
     }
@@ -1011,11 +1024,15 @@ impl Session {
         self.grid_text().lines().map(str::to_string).collect()
     }
 
-    /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn.
+    /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn — the BOTTOM-most row
+    /// whose own first cell is the prompt, so the #319 speaker-prefixed echo of a submitted turn
+    /// (`operator@jack ❯ hi`) is never mistaken for the input line (see `Grid::composer_row`).
     fn composer_row_index(&self) -> Option<usize> {
-        self.grid_text()
-            .lines()
-            .position(|l| l.contains('\u{276f}'))
+        // `Lines` is a DoubleEndedIterator but NOT ExactSizeIterator, and `rposition` requires
+        // the latter. `grid_rows` already materialises the rows, so search that slice instead.
+        self.grid_rows()
+            .iter()
+            .rposition(|l| l.trim_start().starts_with('\u{276f}'))
     }
 
     /// True iff some grid row, trailing-space trimmed, is exactly `want` (the transcript pane is
@@ -1028,8 +1045,9 @@ impl Session {
     /// pane's borders, with no residue of an overwritten line) — rendered *readably*.
     ///
     /// The pane is top-rule only since #173 (rows are unpadded-left text + trailing blanks) and
-    /// `ASSISTANT_LABEL` carries its own leading pad (#190's right-aligned `▸` gutter), so compare
-    /// against the full label after trimming only the trailing blanks.
+    /// `ASSISTANT_LABEL` is the column-0 `│ ` gutter (#319), so compare against the full label
+    /// after trimming only the trailing blanks. Full-row equality on purpose: a substring check
+    /// would also accept an answer row that merely quoted the marker mid-text.
     fn has_clean_reply(&self) -> bool {
         let want = format!("{ASSISTANT_LABEL}{REPLY}");
         self.grid_text().lines().any(|l| l.trim_end() == want)
@@ -1087,8 +1105,10 @@ impl Session {
     /// Wall-clock, sized against the **slowest observed case on a contended runner** — not the
     /// median. Callers pass only the condition; the waiting is not a per-gate judgement. The
     /// ASSERTION is what differs between gates, and it is unchanged. On EXPIRY the CALLER decides
-    /// (#244): an observational wait goes through [`await_or_block!`] (reports BLOCKED, non-failing);
-    /// a property that is actually wrong stays a plain `assert!` (FAIL).
+    /// (#244, re-ruled for #319): [`await_or_block!`] FAILS — an awaited shape that never appeared
+    /// means the gate measured nothing, which is a red, not a shrug. A caller that wants to tolerate
+    /// a timeout must say so with an explicit `assert!` on the bool, as
+    /// `wait_until_meets_or_expires` does.
     fn wait_until<F: FnMut(&Self) -> bool>(&self, pred: F) -> bool {
         const PTY_DEADLINE_SECS: u64 = 60;
         self.wait_for(PTY_DEADLINE_SECS, pred)
@@ -1201,11 +1221,11 @@ fn boot_reply(reply: &str) -> Session {
     let base_url = serve_sse(reply);
     let sess = Session::start(&base_url, &temp_home());
     // The composer prompt `❯` — not the old `? for shortcuts` hint: #145 stopped drawing that hint
-    // (it named a feature with no dispatch), so waiting on it would hang forever. This helper returns
-    // a `Session`, so it cannot use the `return`-on-BLOCKED macro — it reports and returns the (idle)
-    // session anyway; each gate's own waits then report BLOCKED rather than failing (#244).
+    // (it named a feature with no dispatch), so waiting on it would hang forever. A boot with no
+    // composer cannot measure anything, so this FAILS — handing back an idle session would let every
+    // gate below report a blocked wait against a screen that was never up (#319 re-ruled both).
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess
 }
@@ -1277,13 +1297,40 @@ fn gate3_erases_before_writing() {
         sess.send(&[0x7f]); // Backspace
         std::thread::sleep(Duration::from_millis(30));
     }
+    // T-40: the permission-mode badge is drawn RIGHT-ALIGNED on the composer's first row
+    // (`crates/jack-tui/src/tui.rs:1815`). It is chrome, not input, so it must not enter the
+    // residue judgement: the stale assertion required the whole row to trim to a bare `❯`, which
+    // the badge can never satisfy. Strip the badge by POSITION (a suffix only), so the predicate
+    // reads the composer's own content. The equality stays exact on purpose: a previous turn's
+    // `operator@jack ❯` echo (or any other text past the prompt) leaves content != `❯` and reds,
+    // which a bare `contains('❯')` would wrongly accept (the gate33 shape). `boot()` launches
+    // with `--no-guardrails`, so the badge names `PermMode::BypassPermissions`.
+    const MODE_BADGE: &str = "bypass permissions";
+    let composer_content = |row: &str| -> String {
+        let trimmed = row.trim_end();
+        let content = trimmed.strip_suffix(MODE_BADGE).unwrap_or(trimmed);
+        content.trim_end().to_string()
+    };
     await_or_block!(
         sess.wait_until(|s| {
             let r = s.composer_row();
-            r.trim_end() == "\u{276f}" && !r.contains("hello") && !r.contains("world")
+            composer_content(&r) == "\u{276f}" && !r.contains("hello") && !r.contains("world")
         }),
         "the short line left residue of the long one; composer row = {:?}",
         sess.composer_row()
+    );
+    // The badge's presence and position are their own clause (T-40): the prompt cell is the
+    // row's first, the badge sits at its right edge, and nothing but the (empty) input lies
+    // between them.
+    let row = sess.composer_row();
+    assert!(
+        row.starts_with('\u{276f}') && row.trim_end().ends_with(MODE_BADGE),
+        "the composer's mode badge is missing or not right-aligned (T-40): {row:?}"
+    );
+    assert_eq!(
+        composer_content(&row),
+        "\u{276f}",
+        "the short line left residue of the long one; composer row = {row:?}"
     );
 }
 
@@ -1585,15 +1632,22 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
         "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
         sess.grid_text()
     );
-    // 2. The tool call and its result are visible (they were "everything after the tool call").
+    // 2. The tool call is visible (it was "everything after the tool call") — as the ONE folded
+    //    card badge #319 leaves in the transcript: the command it ran, its outcome and the result's
+    //    line count. The result BODY is the expand pager's by design and never enters the chat text.
     let grid = sess.grid_text();
+    let badge = sess
+        .grid_rows()
+        .into_iter()
+        .find(|l| l.contains("$ echo TSHPROBE"))
+        .unwrap_or_else(|| panic!("the tool call's card never rendered (#186):\n{grid}"));
     assert!(
-        grid.contains(&format!("{TOOL_BULLET}Bash")),
-        "the tool call line never rendered (#186):\n{grid}"
+        badge.contains("\u{2714} ok"),
+        "the tool call's card never completed (#186):\n{grid}"
     );
     assert!(
-        grid.contains("TSHPROBE"),
-        "the tool result never rendered (#186):\n{grid}"
+        badge.contains("1 lines"),
+        "the tool call's badge did not name the result's line count (#186):\n{grid}"
     );
     // 3. The view is anchored to the TAIL: the head of this over-tall turn is scrolled off, so the
     //    end — not the beginning — is what the user sees. (Before the fix the pane was top-anchored
@@ -1605,17 +1659,26 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
-/// GATE 28 (#199) — a tool result is **capped**: a preview of a few lines plus a `… +N lines`
-/// remainder; the tail never reaches the screen.
+/// GATE 28 (#199, reshaped by #319) — a long tool result never swamps the chat pane: a finished
+/// call folds to ONE dim badge row naming the whole line count, and the uncapped body is one
+/// `ctrl+g` keypress away in the expand pager.
 ///
-/// Before the fix `push_tool_result` pushed one transcript `Line` per output line with **no bound**,
-/// so a large `Read`/`find`/`grep` swamped the pane. This drives that shape under a real pty: the
-/// mock gateway answers the first model call with a `Bash` tool_use whose command emits 40 numbered
-/// lines; the rendered grid must show the preview, the `… +N lines` remainder, and **not** the last
-/// line. The cap **size** (N) is Jack-design and is deliberately NOT pinned (#199 gate: "not 'the
-/// cap is N'") — only the *shape* is asserted.
+/// #199 first bounded the transcript with a preview plus a `… +N lines` remainder. #319 moved tool
+/// output to its own layer: `card_finish` pushes the badge (`tool_render::card_badge`, which names
+/// `{lines} lines` but carries **no** `…`) and stashes the body in `finished_cards` for the pager;
+/// chat never receives a body line. So this gate asserts the CURRENT shape under a real pty — the
+/// mock gateway's `Bash` tool_use emits 40 numbered lines, and the grid must show the header and the
+/// `40 lines` badge and **none** of the body; `ctrl+g` then opens the pager with `RES1` at the top,
+/// and `End` reaches `RES40` (uncapped, because the pager scrolls).
+///
+/// The `… +N lines` **remainder is not asserted here** and cannot be: the pager body is deliberately
+/// uncapped (`tool_render::card_body`), and the remainder now lives on the headless `-p` sink —
+/// `tool_render::raw_block`/`push_capped` → `result_rows` → `headless_summary` — where
+/// `tool_render::tests::the_generic_block_is_capped_with_a_remainder` grades the `… +28 lines` case
+/// (#319 relocation of the #199 witness). The cap **size** (N) remains Jack-design and is
+/// deliberately NOT pinned (#199 gate: "not 'the cap is N'").
 #[test]
-fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
+fn gate28_a_long_tool_result_folds_to_its_badge_and_expands_uncapped() {
     let _serial = pty_lock();
     let base = serve_turn_shape(
         "RUNNING_199_ZZZ",
@@ -1640,24 +1703,40 @@ fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
         sess.grid_text()
     );
     let grid = sess.grid_text();
-    // The tool header and a preview line are on screen...
+    // The call's header is on screen, and the finished call folds to ONE badge row naming the
+    // whole count (`40 lines`) — the #319 replacement for the #199 preview...
     assert!(
-        grid.contains(&format!("{TOOL_BULLET}Bash")),
-        "the tool header never rendered (#199):\n{grid}"
+        grid.contains("$ seq -f RES%g 1 40"),
+        "the tool call's card header never rendered (#199):\n{grid}"
     );
     assert!(
-        grid.contains("RES1"),
-        "no preview of the tool result reached the grid (#199):\n{grid}"
+        grid.contains("40 lines"),
+        "the folded badge did not name the whole line count (#319):\n{grid}"
     );
-    // ...a remainder is named...
+    // ...and NO body line reaches the chat pane — neither the first nor the last.
     assert!(
-        grid.contains('\u{2026}') && grid.contains(" lines"),
-        "the result rendered without a `… +N lines` remainder (#199):\n{grid}"
+        !grid.contains("RES1"),
+        "a tool-result body line reached the chat pane — the card did not fold (#319):\n{grid}"
     );
-    // ...and the tail is capped, not drawn whole.
     assert!(
         !grid.contains("RES40"),
-        "the whole 40-line result was rendered — the cap never fired (#199):\n{grid}"
+        "the whole 40-line result was rendered into chat — the fold never fired (#319):\n{grid}"
+    );
+
+    // `ctrl+g` (the default binding) opens the expand pager on the last finished card: the body
+    // lives there, starting at the top of the output.
+    sess.send(b"\x07");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("RES1")),
+        "ctrl+g never opened the card pager with the body (#319):\n{}",
+        sess.grid_text()
+    );
+    // The pager body is uncapped: `End` lands on the LAST line, so nothing was silently dropped.
+    sess.send(b"\x1b[F"); // End
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("RES40")),
+        "the pager's End never reached the last output line (#319):\n{}",
+        sess.grid_text()
     );
 }
 
@@ -1666,9 +1745,9 @@ fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
 ///
 /// Before the fix `strip_read_gutter` ran on **every** tool result, so `cat -n`, a tab-separated
 /// table, or `diff --unified=0` output silently lost a column. Driven under a real pty: the command
-/// is `cat -n <file>` (its `     1\t…` shape is exactly the `Read` gutter), and the rendered line
-/// must still carry the leading `     1` — a stripped line would read `⎿  KEEPGUTTER_ZZZ` with no
-/// digit between the gutter glyph and the content.
+/// is `cat -n <file>` (its `     1\t…` shape is exactly the `Read` gutter), and the body drawn by
+/// the expand pager (`ctrl+g`, where #319 keeps a finished call's output) must still carry the
+/// leading `     1` — a stripped line would begin with `KEEPGUTTER_ZZZ` and no digit before it.
 #[test]
 fn gate29_a_bash_gutter_column_is_not_stripped() {
     let _serial = pty_lock();
@@ -1697,18 +1776,27 @@ fn gate29_a_bash_gutter_column_is_not_stripped() {
         "the turn never completed (#199); grid:\n{}",
         sess.grid_text()
     );
-    let grid = sess.grid_text();
-    // The content reached the screen...
+    // The result BODY is the expand pager's (#319): `ctrl+g` opens the last finished card, drawn
+    // in the kind's own shape — the transcript itself keeps only the folded badge.
+    sess.send(b"\x07");
     assert!(
-        grid.contains("KEEPGUTTER_ZZZ"),
-        "the Bash result never rendered (#199):\n{grid}"
+        sess.wait_until(|s| s.grid_text().contains("KEEPGUTTER_ZZZ")),
+        "ctrl+g never opened the Bash card's body (#199):\n{}",
+        sess.grid_text()
     );
-    // ...WITH its leading column intact. The gutter prefix is `  ⎿  ` (two spaces after the glyph),
-    // so if the strip had fired the row would read `⎿  KEEPGUTTER_ZZZ` — no digit in between.
+    // ...WITH its leading column intact. A `Bash` line shaped `     1\t…` keeps the number, so the
+    // body row begins with `1` once the pager's border and indentation are trimmed. Had the
+    // Read-only strip fired, the row would begin with `KEEPGUTTER_ZZZ` — no digit in between.
+    let rows = sess.grid_rows();
+    let row = rows
+        .iter()
+        .find(|l| l.contains("KEEPGUTTER_ZZZ"))
+        .expect("the Bash card's body row");
+    let body = row.trim_start_matches('\u{2502}').trim_start();
     assert!(
-        !grid.contains("\u{23bf}  KEEPGUTTER_ZZZ"),
+        body.starts_with('1'),
         "a Bash line shaped `  <n>\\t…` lost its first column — the Read gutter must be \
-         Read-only (#199):\n{grid}"
+         Read-only (#199):\n{row:?}"
     );
 }
 
@@ -1722,8 +1810,9 @@ fn gate29_a_bash_gutter_column_is_not_stripped() {
 ///
 /// Driven under a real pty: the mock gateway answers the first model call with a `Read` tool_use for
 /// a file whose content is `READGUTTER_ZZZ`; jack's Read returns `1\tREADGUTTER_ZZZ` (`cat -n`
-/// shape), and the rendered row must read `⎿  READGUTTER_ZZZ` — the `1\t` gone. Were the strip to
-/// stop firing for `Read`, the row would be `⎿  1\tREADGUTTER_ZZZ` and this assertion would fail.
+/// shape), and the body the expand pager draws (`ctrl+g`) must begin with `READGUTTER_ZZZ` — the
+/// `1\t` gone. Were the strip to stop firing for `Read`, that row would begin with `1` and this
+/// assertion would fail.
 #[test]
 fn gate30_a_read_result_gutter_is_stripped() {
     let _serial = pty_lock();
@@ -1756,15 +1845,23 @@ fn gate30_a_read_result_gutter_is_stripped() {
         "the turn never completed (#199); grid:\n{}",
         sess.grid_text()
     );
-    let grid = sess.grid_text();
-    // The content reached the screen WITH the gutter gone — the row is `⎿  READGUTTER_ZZZ`.
+    // The body is the expand pager's (#319); open it on the last finished card.
+    sess.send(b"\x07");
     assert!(
-        grid.contains("READGUTTER_ZZZ"),
-        "the Read result never rendered (#199):\n{grid}"
+        sess.wait_until(|s| s.grid_text().contains("READGUTTER_ZZZ")),
+        "ctrl+g never opened the Read card's body (#199):\n{}",
+        sess.grid_text()
     );
+    // The content reached the pager WITH the gutter gone — the row begins with `READGUTTER_ZZZ`.
+    let rows = sess.grid_rows();
+    let row = rows
+        .iter()
+        .find(|l| l.contains("READGUTTER_ZZZ"))
+        .expect("the Read card's body row");
+    let body = row.trim_start_matches('\u{2502}').trim_start();
     assert!(
-        grid.contains("\u{23bf}  READGUTTER_ZZZ"),
-        "a Read result kept its `  <n>\\t` gutter — the strip must apply to Read (#199):\n{grid}"
+        body.starts_with("READGUTTER_ZZZ"),
+        "a Read result kept its `  <n>\\t` gutter — the strip must apply to Read (#199):\n{row:?}"
     );
 }
 
@@ -1890,9 +1987,8 @@ fn gate15_text_tool_text_render_in_order() {
     let first = rows
         .iter()
         .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FIRSTMARK_AAA")));
-    let tool = rows
-        .iter()
-        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")));
+    // #319: the call's row in the transcript is its folded card badge, `$ <command>`.
+    let tool = rows.iter().position(|l| l.contains("$ echo TTMARK"));
     let last = rows
         .iter()
         .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FINALMARK_BBB")));
@@ -2208,7 +2304,7 @@ fn gate18_a_continued_session_renders_its_history() {
 /// pins the explicit-id path the same way.
 ///
 /// Driven under a real pty: turn 1 writes a persisted turn; turn 2 launches `--resume <id>` with the
-/// id read back from the config home, and the restored `you ▸`/`jack ▸` rows must render.
+/// id read back from the config home, and the restored prompt/gutter rows must render (#319).
 #[test]
 fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();
@@ -2362,17 +2458,31 @@ fn wait_until_meets_or_expires() {
         t.elapsed() < std::time::Duration::from_secs(15),
         "the deadline is wall-clock, not a hang"
     );
-    // The BLOCKED-vs-FAIL classifier (#244) is exercised on BOTH branches, so the distinction is a
-    // proven behavior and not a claim: an OBSERVED condition classifies Observable; an EXPIRED one
-    // classifies Blocked. The `report_blocked` call proves a Blocked is NON-failing (it does not
-    // panic), which is what lets a starved runner avoid a red. Mirrors #241's BLOCKED/FAIL split.
+    // The classifier (#244) is exercised on BOTH branches: an OBSERVED condition classifies
+    // Observable; an EXPIRED one classifies Blocked. The blocking itself is proven by
+    // `sess.wait_for` above, which asserts FALSE — a caller that wants a timeout says so.
     assert_eq!(classify_wait(true), WaitOutcome::Observable);
     assert_eq!(
         classify_wait(sess.wait_for(EXPIRY_PROBE_SECS, |_| false)),
         WaitOutcome::Blocked,
-        "an expired wait must classify as Blocked, not FAIL"
+        "an expired wait must classify as Blocked, not Observable"
     );
-    report_blocked("self-test: this BLOCKED line is EXPECTED — it proves the report does not fail");
+
+    // And the FAILING half is proven too (re-ruled for #319): a blocked wait panics instead of
+    // returning, so a gate can no longer pass by measuring nothing. Observed with the panic hook
+    // saved and replaced by a silent one, because `fail_blocked` panics at THIS call site.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let blocked_wait_fails = std::panic::catch_unwind(|| {
+        await_or_block!(false, "self-test: an unresolvable wait must FAIL the gate");
+    })
+    .is_err();
+    std::panic::set_hook(hook);
+    assert!(
+        blocked_wait_fails,
+        "a blocked wait must FAIL the gate — returning from it reports green without measuring \
+         anything, which is the defect #319 exists to stop"
+    );
 }
 
 /// GATE 19 (#213) — an unknown slash command is answered by JACK and **never reaches the provider**.
@@ -2477,10 +2587,26 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         "the submitted turn never became visible — cannot interrupt an un-started turn (T-45):\n{}",
         sess.grid_text()
     );
-    sess.send(&[0x1b]); // Esc
-                        // T-45: the cancelled turn is COMMITTED (prompt kept, a cancelled marker appended).
+    // The user-turn row is drawn BEFORE the key reader is ARMED to interrupt: the driver renders
+    // it, records the prompt, spawns the turn thread, and only THEN sets `turn_active`
+    // (`crates/jack-cli/src/interactive.rs:1275`). An Esc delivered in that window is
+    // deliberately an idle-composer key (`handle_esc` calls that distinction §9.5), so ONE Esc
+    // can be swallowed — measured on p6695: the turn hung and the marker never appeared.
+    // Re-delivery is safe by construction: `handle_esc` forwards `Interrupt` only while
+    // `turn_active` is set, and the abort clears it when the turn ends (`interactive.rs:2099`,
+    // `:1335`), so an Esc arriving after the cancellation is an idle-composer key — at most one
+    // interrupt is ever in flight, and no extra Esc can exit (asserted below). Re-drive
+    // Esc until the driver has consumed an interrupt. The MARKER remains the assertion (and the
+    // prompt/accepted-input/exited checks below are untouched), so an Esc that never interrupts
+    // still reds at the same deadline; nothing is skipped or widened.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        sess.wait_until(|s| {
+            if s.grid_text().contains("turn cancelled by the user") {
+                return true;
+            }
+            s.send(&[0x1b]); // Esc
+            false
+        }),
         "the cancelled turn was not committed to the transcript (T-45):\n{}",
         sess.grid_text()
     );
@@ -2612,15 +2738,22 @@ fn gate23_help_tells_the_truth_about_slash_commands() {
         std::thread::sleep(Duration::from_millis(20));
     }
     sess.send(b"\r");
+    // The help is PROSE, and the transcript wraps it at the pane width. `grid_text()` joins rows
+    // with `\n`, so a phrase the wrapper split across two rows ("... refused by" / "Jack ...")
+    // can never match as written. Collapse row breaks and runs of blanks to single spaces before
+    // matching: the assertion is about the WORDS, not where the wrapper happened to break them
+    // (measured on p6695). The negative assertion below uses the same flattened view.
+    fn flat(s: &Session) -> String {
+        let text = s.grid_text();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("refused by Jack")),
+        sess.wait_until(|s| flat(s).contains("refused by Jack")),
         "the help did not name the refusal the user will actually see (#212):\n{}",
         sess.grid_text()
     );
     assert!(
-        !sess
-            .grid_text()
-            .contains("no other slash command is built yet"),
+        !flat(&sess).contains("no other slash command is built yet"),
         "the help still carries the sentence the user can disprove (#212):\n{}",
         sess.grid_text()
     );
@@ -2644,7 +2777,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     const RESULT: &str = "TOOLPROBE_RESULT";
     // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
     // The command is single-quoted around the literal so the invoked string does NOT itself contain
-    // RESULT: the call header now renders args (`● Bash(<cmd>)`), and a raw literal here would make
+    // RESULT: the card's header echoes the command (`$ <cmd>`), and a raw literal here would make
     // the result look "on screen with the call" and place the result row at the call row's index.
     let cmd = "sleep 2 && echo TOOLPROBE_'RESULT'".to_string();
     let lead = format!("{ALPHA} ");
@@ -2663,9 +2796,20 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     sess.send(b"\r"); // submit
 
     // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
+    //     #319 draws the call on its own card layer, headed by the command line (`$ <cmd>`), not
+    //     the retired `● Bash(<cmd>)` transcript row.
+    let call_header = format!("$ {cmd}");
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(&format!("{TOOL_BULLET}Bash"))),
+        sess.wait_until(|s| s.grid_text().contains(&call_header)),
         "the tool call never rendered (#229):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess
+            .grid_text()
+            .contains(&format!("{call_header}  \u{2714} ok")),
+        "the call's finished badge was already on screen while the tool ran — the call must \
+         render when it is made, before the result arrives (#229):\n{}",
         sess.grid_text()
     );
     assert!(
@@ -2702,21 +2846,27 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
         "the answer was printed more than once — a streamed turn replayed at the end (#229):\n{grid}"
     );
     assert!(
-        grid.contains(RESULT),
-        "the tool result never rendered (#229):\n{grid}"
+        grid.contains(&format!("{call_header}  \u{2714} ok")),
+        "the tool call's finished badge never rendered (#229):\n{grid}"
+    );
+    // The result BODY stays out of the chat text (#319): the card folds to its badge, and the
+    // badge's line count is the only residue the transcript keeps of the output.
+    assert!(
+        !grid.contains(RESULT),
+        "the tool result body mixed into the chat text — #319 folds it behind the card badge:\n{grid}"
     );
     let rows = sess.grid_rows();
     let call = rows
         .iter()
-        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")))
-        .expect("tool call row");
-    let res = rows
+        .position(|l| l.contains(&call_header))
+        .expect("tool call badge row");
+    let answer = rows
         .iter()
-        .position(|l| l.contains(RESULT))
-        .expect("tool result row");
+        .position(|l| l.contains(GAMMA))
+        .expect("answer row");
     assert!(
-        call < res,
-        "the tool result rendered above its call (#229):\n{grid}"
+        call < answer,
+        "the tool call's badge rendered below the answer it produced (#229):\n{grid}"
     );
 }
 
@@ -3523,8 +3673,9 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
 ///
 /// #290 made the cause reach the `[error]` row and the transcript, but the provider arm still
 /// emitted `TurnFinished { detail: None }`, so the bottom status row fell back to the generic
-/// `failed` label. The mock gateway refuses every call with HTTP 504 (transient, retried three
-/// times); the status row must carry the same plain-English sentence the `[error]` row draws.
+/// `failed` label. The mock gateway refuses every call with HTTP 504 (transient, so the turn
+/// exhausts the retry ladder); the status row must carry the same plain-English sentence the
+/// `[error]` row draws.
 #[test]
 fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     let _serial = pty_lock();
@@ -3540,31 +3691,56 @@ fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    const SENTENCE: &str = "provider: model call failed: HTTP 504 after 3 attempts";
-    // Wait for the turn to SETTLE on a stop label. Both possible labels are named, so the wait
-    // itself stays observable on the un-fixed binary (which draws `failed`); the assertion below
-    // then turns that fallback into a genuine RED rather than a BLOCKED timeout (#244).
+    // The status row's sentence is PRODUCT-OWNED: the template is
+    // `model call failed: <status> after <attempt> attempts`, and the attempt count is
+    // jack-core's `TRANSIENT_ATTEMPTS` (10 since #297, `crates/jack-core/src/agent.rs:2928`). A
+    // gate that re-types the count is a stale pin by construction — this one pinned the retired
+    // 3 — so assert the TEMPLATE and derive the count from the product's own retry ladder
+    // (`[note] ... retrying — attempt N of M`). The bare `failed` fallback is still accepted by
+    // the wait so the pre-fix binary reds instead of blocking (#244).
+    const PREFIX: &str = "provider: model call failed: HTTP 504 after ";
+    const SUFFIX: &str = " attempts";
     await_or_block!(
         sess.wait_until(|s| {
             let row = s.status_row();
             let row = row.trim();
-            row == SENTENCE || row == "failed"
+            row == "failed" || (row.starts_with(PREFIX) && row.ends_with(SUFFIX))
         }),
         "the turn never settled on a status label (#295 U3):\n{}",
         sess.grid_text()
     );
     let status = sess.status_row();
+    let status = status.trim();
     // The pre-fix defect: the row was the bare `failed` label while the `[error]` row already
-    // carried the cause. Exact equality with the cause rejects that fallback, so a regression
-    // cannot pass on the `[error]` row alone.
-    assert_eq!(
-        status.trim(),
-        SENTENCE,
+    // carried the cause. Rejecting that fallback is the assertion; the count is NOT re-typed.
+    assert_ne!(
+        status, "failed",
         "the status row must carry the provider cause, not a generic label (#295 U3): {status:?}"
     );
+    let attempts = status
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(SUFFIX))
+        .and_then(|n| n.parse::<u32>().ok())
+        .expect("the status row is not the provider-cause template (#295 U3)");
+    // The ladder's own advertised total is the product's count. If it is not observable, the gate
+    // cannot derive the expected count, so it must red — never pass vacuously.
+    let grid = sess.grid_text();
+    let tokens: Vec<&str> = grid.split_whitespace().collect();
+    let mut ladder_total = None;
+    for w in tokens.windows(4) {
+        if w[0] == "attempt" && w[2] == "of" {
+            ladder_total = w[3].parse::<u32>().ok().or(ladder_total);
+        }
+    }
+    let ladder_total = ladder_total.expect("the retry ladder's total never rendered (#295 U3)");
+    assert_eq!(
+        attempts, ladder_total,
+        "the status row's attempt count disagrees with the ladder it describes (#295 U3)"
+    );
+    let flat = grid.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        sess.grid_text().contains("[error] provider:"),
-        "the `[error]` row regressed (#290):\n{}",
+        flat.contains(&format!("[error] {status}")),
+        "the `[error]` row regressed or disagrees with the status row (#290):\n{}",
         sess.grid_text()
     );
     witness_u3(&format!("status_row={status:?}"));
@@ -3672,11 +3848,11 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
 /// Jack's follow-up renders `final_text`.
 fn perm_bash_turn() -> String {
     // The command single-quotes around the marker so the invoked string does NOT itself contain
-    // `PERMPROBE_OK`: the call header renders args (`● Bash(<cmd>)`), so a raw literal here would
-    // put `PERMPROBE_OK` on screen from the ECHOED COMMAND alone. That makes the allow gate pass
-    // vacuously and the deny gate (`!contains("PERMPROBE_OK")`) fail regardless of behaviour —
-    // the marker must only reach the grid via the tool's RESULT. Mirrors gate24's
-    // `TOOLPROBE_'RESULT'`.
+    // `PERMPROBE_OK`: the card's header echoes the command (`$ <cmd>`, badge included), so a raw
+    // literal here would put `PERMPROBE_OK` on screen from the ECHOED COMMAND alone. That makes
+    // the allow gate pass vacuously and the deny gate (`!contains("PERMPROBE_OK")`) fail
+    // regardless of behaviour — the marker must only reach the screen via the tool's OUTPUT (the
+    // card badge's `✔ ok`, or the expand pager's body). Mirrors gate24's `TOOLPROBE_'RESULT'`.
     serve_turn_shape(
         "let me run that",
         "call_perm",
@@ -3709,10 +3885,12 @@ fn gate39_a_permission_prompt_answered_allow_runs_the_tool() {
         "the permission dialog never rendered (#247):\n{}",
         sess.grid_text()
     );
-    // `Enter` confirms the `❯`-selected option (1 = Yes) → the tool runs.
+    // `Enter` confirms the `❯`-selected option (1 = Yes) → the tool runs. #319 folds the result
+    // into the card badge, so the run's witness is the badge reaching `✔ ok` — the `✔` can only
+    // appear once the call has an outcome (the live card's header carries the command, not it).
     sess.send(b"\r");
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("PERMPROBE_OK")),
+        sess.wait_until(|s| s.grid_text().contains("PERMPROBE_'OK'  \u{2714} ok")),
         "the ALLOWED Bash call did not execute (#247):\n{}",
         sess.grid_text()
     );
@@ -3741,17 +3919,30 @@ fn gate40_a_permission_prompt_answered_deny_blocks_the_tool() {
         "the permission dialog never rendered (#247):\n{}",
         sess.grid_text()
     );
-    // `Esc` = cancel/deny.
+    // `Esc` = cancel/deny. The card folds to a FAILURE badge; the reason is the body the expand
+    // pager keeps, so `ctrl+g` is where the denial itself surfaces (#319 moved it out of chat).
     sess.send(&[0x1b]);
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("denied")),
-        "the denial never surfaced (#247):\n{}",
+        sess.wait_until(|s| s.grid_text().contains("PERMPROBE_'OK'  \u{2718}")),
+        "the DENIED call did not surface as a failed card (#247):\n{}",
         sess.grid_text()
     );
-    // The decisive assertion: a denied tool never ran.
+    // The decisive assertion: a denied tool never ran — its badge never reached `✔ ok`, and the
+    // pager's reason names the denial.
+    assert!(
+        !sess.grid_text().contains("PERMPROBE_'OK'  \u{2714} ok"),
+        "the DENIED Bash call executed anyway (#247):\n{}",
+        sess.grid_text()
+    );
     assert!(
         !sess.grid_text().contains("PERMPROBE_OK"),
-        "the DENIED Bash call executed anyway (#247):\n{}",
+        "the DENIED Bash call's output leaked into chat (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x07"); // ctrl+g — the denied call's card body
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("denied")),
+        "the denial reason never surfaced in the denied call's card body (#247):\n{}",
         sess.grid_text()
     );
     sess.quit();
@@ -3909,7 +4100,7 @@ fn gate42_the_rewind_picker_esc_cancels_without_restoring() {
 /// gated, which is why a mode cycle exists at all. A cycle that only redrew the label would be the
 /// dead-key class the status row bans (#145/T-50, T-50's "hint that advertises a dead key"). The
 /// marker is single-quoted inside the command (`DENIED_'PROBE'`) so it reaches the grid only via
-/// the tool's RESULT — never the echoed `● Bash(<cmd>)` call header, which would make the deny half
+/// the tool's OUTCOME — never the echoed `$ <cmd>` card header, which would make the deny half
 /// pass vacuously (the gate39/40 lesson).
 #[test]
 fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
@@ -3943,8 +4134,10 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
         "turn 1 did not finish:\n{}",
         sess.grid_text()
     );
+    // #319 folds the result into the card badge, so "the tool ran" is the badge reaching `✔ ok`
+    // for THIS command — the command echo alone appears on the live card either way.
     assert!(
-        !sess.grid_text().contains("DENIED_PROBE"),
+        !sess.grid_text().contains("DENIED_'PROBE'  \u{2714} ok"),
         "the Bash call ran under `default` despite JACK_PERM_DENY=Bash — the engine is not gated \
          (T-40):\n{}",
         sess.grid_text()
@@ -3975,7 +4168,7 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
         sess.grid_text()
     );
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("ALLOWED_PROBE")),
+        sess.wait_until(|s| s.grid_text().contains("ALLOWED_'PROBE'  \u{2714} ok")),
         "the Bash call did not run after `shift+tab` flipped to bypass — the key is not wired to \
          the engine (T-40):\n{}",
         sess.grid_text()
@@ -4039,8 +4232,9 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         "turn 1 did not finish:\n{}",
         sess.grid_text()
     );
+    // #319 folds the result into the card badge: "the tool ran" is that badge reaching `✔ ok`.
     assert!(
-        !sess.grid_text().contains("DENIED_PROBE"),
+        !sess.grid_text().contains("DENIED_'PROBE'  \u{2714} ok"),
         "the Bash call ran after a CANCELLED opt-in — the mode flipped anyway (T-41):\n{}",
         sess.grid_text()
     );
@@ -4071,7 +4265,7 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         sess.grid_text()
     );
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("ALLOWED_PROBE")),
+        sess.wait_until(|s| s.grid_text().contains("ALLOWED_'PROBE'  \u{2714} ok")),
         "the Bash call did not run after confirming the opt-in (T-41):\n{}",
         sess.grid_text()
     );
@@ -4184,7 +4378,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     let base = serve_bodies(Some(thinking_turn_body(&reasoning, REPLY)), None);
     let sess = Session::start(&base, &temp_home());
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess.send(b"go");
     std::thread::sleep(Duration::from_millis(80));
@@ -4441,10 +4635,15 @@ fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
 /// Before T-23 every tool shared one renderer: a `● Name(args)` header and a capped block of raw
 /// lines. The `plan` kind — the model's structured `TodoWrite` list — was drawn as its JSON/text
 /// payload, indistinguishable from any other output. This drives the shipped binary under a real
-/// pty through a turn with **two** tool calls (`TodoWrite`, then `Bash`) and asserts each kind's
-/// own rows: the plan renders a `[x]`/`[~]`/`[ ]` checklist, Bash renders its raw output, the two
-/// headers carry their kind's argument shape (`3 tasks` vs the command), and neither kind's body
-/// leaks the other's shape.
+/// pty through a turn with **two** tool calls (`Bash`, then `TodoWrite`) and asserts each kind's own
+/// shape: the badges carry their kind's argument shape (the command vs `3 tasks`), the plan's card
+/// BODY is a `[x]`/`[~]`/`[ ]` checklist rather than a JSON/text payload, and neither kind's body
+/// mixes into the chat text.
+///
+/// **#319:** a finished call folds to a one-line badge and its body moves to the expand pager
+/// (`ctrl+g`, which opens the LAST finished card). So the plan — the kind whose body T-23 exists
+/// to distinguish — runs LAST, and its checklist is asserted in the pager. The badge row is what
+/// the transcript keeps, and the two kinds' badges are still distinct shapes end-to-end.
 ///
 /// **Non-coverage:** the pty grid carries no colour, so the dispatcher's *tones* (completed green,
 /// removed diff red, …) are graded at the renderer seam by `jack-tui`'s unit tests
@@ -4463,9 +4662,11 @@ fn gate52_tool_results_render_per_kind() {
     })
     .to_string();
     let bash = serde_json::json!({"command": "echo PERKIND_BASH_ZZZ"}).to_string();
+    // Bash first, the plan second: `ctrl+g` opens the LAST finished card, and the plan's checklist
+    // is the kind-specific body this gate has to prove.
     let base = serve_seq(vec![
-        tool_use_turn_body("call_perkind_todo", "TodoWrite", &todos),
         tool_use_turn_body("call_perkind_bash", "Bash", &bash),
+        tool_use_turn_body("call_perkind_todo", "TodoWrite", &todos),
         text_turn_body("PERKIND_TURN_DONE"),
     ]);
     let sess = Session::start(&base, &temp_home());
@@ -4485,10 +4686,54 @@ fn gate52_tool_results_render_per_kind() {
     );
     let grid = sess.grid_text();
 
-    // The plan kind: a checklist, with its own header argument shape.
+    // Each kind keeps its OWN badge row: the plan names its argument shape, Bash spells the
+    // command — one generic renderer would draw both the same way.
     assert!(
         grid.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
-        "the TodoWrite header did not carry its kind's argument shape (T-23):\n{grid}"
+        "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{grid}"
+    );
+    assert!(
+        grid.contains("$ echo PERKIND_BASH_ZZZ"),
+        "the Bash badge did not carry its command (T-23):\n{grid}"
+    );
+
+    // Neither kind's body mixes into the chat text (#319 folds it behind the badge), and the plan
+    // never leaks its JSON envelope.
+    assert!(
+        !grid.contains("PERKIND_PLAN_DONE"),
+        "the plan's checklist reached the chat text — #319 keeps it in the card body (T-23):\n{grid}"
+    );
+    assert!(
+        !grid.contains("\u{23bf}  PERKIND_BASH_ZZZ"),
+        "the Bash output mixed into the chat text instead of its card (T-23):\n{grid}"
+    );
+    assert!(
+        !grid.contains("activeForm"),
+        "the plan rendered its JSON envelope instead of a checklist (T-23):\n{grid}"
+    );
+
+    // The two kinds' badges keep call order: Bash ran first, the plan second.
+    let rows = sess.grid_rows();
+    let bash_row = rows
+        .iter()
+        .position(|l| l.contains("$ echo PERKIND_BASH_ZZZ"))
+        .expect("the Bash badge row");
+    let plan_row = rows
+        .iter()
+        .position(|l| l.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")))
+        .expect("the plan badge row");
+    assert!(
+        bash_row < plan_row,
+        "the badges rendered out of call order (T-23):\n{grid}"
+    );
+
+    // `ctrl+g` opens the last finished card — the plan — in its own kind's shape: a checklist, not
+    // a JSON envelope and not the Bash output.
+    sess.send(b"\x07");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[x] PERKIND_PLAN_DONE")),
+        "the plan's checklist never reached the card body (T-23):\n{}",
+        sess.grid_text()
     );
     for (mark, item) in [
         ("[x]", "PERKIND_PLAN_DONE"),
@@ -4496,43 +4741,20 @@ fn gate52_tool_results_render_per_kind() {
         ("[ ]", "PERKIND_PLAN_NEXT"),
     ] {
         assert!(
-            grid.contains(&format!("\u{23bf}  {mark} {item}")),
-            "the plan did not render `{mark} {item}` (T-23):\n{grid}"
+            sess.grid_text().contains(&format!("{mark} {item}")),
+            "the plan did not render `{mark} {item}` in its card body (T-23):\n{}",
+            sess.grid_text()
         );
     }
-
-    // The Bash kind: its raw output, not a checklist row.
     assert!(
-        grid.contains(&format!("{TOOL_BULLET}Bash(echo PERKIND_BASH_ZZZ)")),
-        "the Bash header did not carry its command (T-23):\n{grid}"
+        !sess.grid_text().contains("PERKIND_BASH_ZZZ"),
+        "the plan's card body carried the Bash output (T-23):\n{}",
+        sess.grid_text()
     );
     assert!(
-        grid.contains("\u{23bf}  PERKIND_BASH_ZZZ"),
-        "the Bash result was not drawn as output (T-23):\n{grid}"
-    );
-    assert!(
-        !grid.contains("\u{23bf}  [x] PERKIND_BASH_ZZZ"),
-        "the Bash result was drawn through the plan's checklist renderer (T-23):\n{grid}"
-    );
-
-    // Distinctness both ways: the plan never leaked as a JSON/text payload, and the two kinds'
-    // result rows are not the same shape.
-    assert!(
-        !grid.contains("activeForm"),
-        "the plan rendered its JSON envelope instead of a checklist (T-23):\n{grid}"
-    );
-    let rows = sess.grid_rows();
-    let plan_row = rows
-        .iter()
-        .position(|l| l.contains("\u{23bf}  [~] PERKIND_PLAN_NOW"))
-        .expect("the plan's checklist row");
-    let bash_row = rows
-        .iter()
-        .position(|l| l.contains("\u{23bf}  PERKIND_BASH_ZZZ"))
-        .expect("the Bash output row");
-    assert!(
-        plan_row < bash_row,
-        "the results rendered out of call order (T-23):\n{grid}"
+        !sess.grid_text().contains("activeForm"),
+        "the plan's card body rendered its JSON envelope instead of a checklist (T-23):\n{}",
+        sess.grid_text()
     );
     sess.quit();
 }
@@ -4777,7 +4999,7 @@ fn boot_accept(
 ) -> Session {
     let sess = Session::start_full(base_url, home, extra, true, child_env, true);
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        report_blocked("the composer never appeared");
+        fail_blocked("the composer never appeared");
     }
     sess
 }

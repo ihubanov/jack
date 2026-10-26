@@ -1034,6 +1034,8 @@ async fn prepare(
         Some(hooks.clone()),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
+        // #319: `-p` draws no tree, so no observer is wired (it would have no renderer to feed).
+        None,
         Box::new(runner),
     );
     let agent = Agent::new(
@@ -1523,6 +1525,9 @@ impl ToolRunner for McpRunner {
                             cwd: self.permitted.cwd.clone(),
                             call_id: call_id.to_string(),
                             allowed_roots: self.permitted.allowed_roots.clone(),
+                            // #319: `McpRunner` carries no sink — the interactive runner is the
+                            // one that holds `live_output` and forwards it for built-in calls.
+                            output: None,
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -1543,6 +1548,7 @@ impl ToolRunner for McpRunner {
                 cwd: self.permitted.cwd.clone(),
                 call_id: call_id.to_string(),
                 allowed_roots: self.permitted.allowed_roots.clone(),
+                output: None,
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -1611,6 +1617,7 @@ impl ToolRunner for PermittedRunner {
             cwd: self.cwd.clone(),
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
+            output: None,
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -2221,6 +2228,7 @@ mod engine_tests {
             cwd: PathBuf::from("/w"),
             call_id: "t43".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 
@@ -2526,6 +2534,7 @@ mod tool_result_tests {
             cwd: dir.to_path_buf(),
             call_id: "turn-test".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 

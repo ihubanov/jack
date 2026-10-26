@@ -21,9 +21,10 @@
 
 use crate::ToolOutcome;
 use serde_json::Value;
+use std::time::Duration;
 
-/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from the
-/// ` you ▸ `/` jack ▸ ` prose gutter.
+/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from
+/// the transcript's prompt and answer gutters (#319).
 pub const TOOL_BULLET: &str = "\u{25cf} ";
 /// The tool-result detail lead-in (`⎿`) — result rows hang beneath the call header.
 pub const TOOL_RESULT: &str = "  \u{23bf}  ";
@@ -741,6 +742,130 @@ fn generic_args(input: &Value) -> String {
         }
         Value::Null => String::new(),
         other => collapse(compact(other)),
+    }
+}
+
+/// The live tool card's one-line call header (#319).
+///
+/// The card is the tool's own visual layer, so its header reads as a command line rather than a
+/// `● Name(args)` transcript row: `$ cargo test`, `» read src/lib.rs:120-180`, `⌕ grep fn run`.
+/// Kinds without a shell-like spelling keep the generic header, so an unclassified tool is never
+/// mislabelled as one of the shaped ones (the T-23 rule).
+#[must_use]
+pub fn card_summary(name: &str, input: &Value) -> String {
+    match ToolKind::from_name(Some(name)) {
+        ToolKind::Bash => {
+            let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+            format!("$ {cmd}")
+        }
+        ToolKind::Read => {
+            let path = input.get("file_path").and_then(Value::as_str).unwrap_or("");
+            let offset = input.get("offset").and_then(Value::as_u64);
+            let limit = input.get("limit").and_then(Value::as_u64);
+            match (offset, limit) {
+                (Some(o), Some(l)) => format!("\u{00bb} read {path}:{o}-{}", o + l),
+                (Some(o), None) => format!("\u{00bb} read {path}:{o}"),
+                _ => format!("\u{00bb} read {path}"),
+            }
+        }
+        ToolKind::Grep => {
+            let pat = input.get("pattern").and_then(Value::as_str).unwrap_or("");
+            format!("\u{00bb} grep {pat}")
+        }
+        ToolKind::Glob => {
+            let pat = input.get("pattern").and_then(Value::as_str).unwrap_or("");
+            format!("\u{00bb} glob {pat}")
+        }
+        _ => call_header(name, input),
+    }
+}
+
+/// The collapsed one-liner a finished card leaves in the transcript (#319).
+///
+/// The pair is `(text, tone)`: success is green, a denial is a warning, and **only a real failure
+/// is red**. The key figure is the deciding detail — the exit code when the tool reported one, and
+/// the output's line count — so the operator can tell `ok` from `exit 101` without expanding.
+#[must_use]
+pub fn card_badge(
+    summary: &str,
+    outcome: &ToolOutcome,
+    elapsed: Duration,
+    lines: usize,
+) -> (String, Tone) {
+    let head = summary;
+    let secs = elapsed.as_secs_f64();
+    match outcome {
+        ToolOutcome::Ok { .. } => (
+            format!("{head}  \u{2714} ok {secs:.1}s \u{b7} {lines} lines"),
+            Tone::Success,
+        ),
+        ToolOutcome::Error { message } => {
+            let exit = message
+                .strip_prefix("Exit code ")
+                .and_then(|rest| rest.trim().parse::<i32>().ok());
+            let tail = match exit {
+                Some(code) => format!("\u{2718} exit {code} \u{b7} {lines} lines"),
+                None => format!("\u{2718} error \u{b7} {lines} lines"),
+            };
+            (format!("{head}  {tail}"), Tone::Error)
+        }
+        ToolOutcome::Denied { .. } => (format!("{head}  \u{2298} denied"), Tone::Warning),
+    }
+}
+
+/// Every line of a finished tool's output, for the expand pager (#319). Uncapped on purpose: the
+/// transcript keeps the one-line badge, and the whole output is one keypress away.
+#[must_use]
+pub fn card_output(outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Ok { content, .. } => content.clone(),
+        ToolOutcome::Error { message } => message.clone(),
+        ToolOutcome::Denied { reason } => format!("denied: {reason}"),
+    }
+}
+
+/// The badge's line count (#319): the output's logical lines, `0` for an empty result.
+#[must_use]
+pub fn card_line_count(outcome: &ToolOutcome) -> usize {
+    card_output(outcome).lines().count()
+}
+
+/// The expand pager's body (#319): the finished call's output in the **kind's own view** — an
+/// `Edit` shows its `+`/`-` diff rather than the plain summary, and a `Read` loses its `  <n>\t`
+/// gutter so the pager shows the file's content (#199's rule, carried over) — but **uncapped**,
+/// because the pager scrolls where the transcript only shows the folded badge.
+#[must_use]
+pub fn card_body(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<String> {
+    let kind = ToolKind::from_name(tool);
+    match outcome {
+        ToolOutcome::Ok { content, data } => match kind {
+            ToolKind::Read => content
+                .lines()
+                .map(|line| strip_read_gutter(line).to_string())
+                .collect(),
+            ToolKind::Edit | ToolKind::Write => edit_rows(kind, content, data.as_ref())
+                .into_iter()
+                .map(|row| strip_row_prefix(&row.text).to_string())
+                .collect(),
+            ToolKind::Bash
+            | ToolKind::Grep
+            | ToolKind::Glob
+            | ToolKind::TodoWrite
+            | ToolKind::WebFetch
+            | ToolKind::ExitPlanMode
+            | ToolKind::Task
+            | ToolKind::WebSearch
+            | ToolKind::Unknown => {
+                let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                if lines.is_empty() {
+                    vec!["(no output)".to_string()]
+                } else {
+                    lines
+                }
+            }
+        },
+        ToolOutcome::Error { message } => message.lines().map(str::to_string).collect(),
+        ToolOutcome::Denied { reason } => vec![format!("denied: {reason}")],
     }
 }
 

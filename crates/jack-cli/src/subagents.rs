@@ -94,6 +94,7 @@ impl RuntimeDispatcher {
 
 impl BackgroundDispatcher for RuntimeDispatcher {
     fn dispatch(&self, job: BackgroundJob) {
+        let tree = job.tree.clone();
         self.0.spawn(async move {
             // The child's own context: a single user message carrying the task prompt, no parent
             // history (mirrors the foreground path in `SubagentRunner::spawn`).
@@ -154,6 +155,10 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 report,
                 is_error,
             });
+            // #319: the tree row closes at the same join that fires `SubagentStop`.
+            if let Some(tree) = tree {
+                tree.subagent_finished(&job.handle.id, !is_error);
+            }
             // #303 S1: close the registry entry the dispatch opened — a background child that
             // never joins would hold the worker cap down forever.
             if let Some(tasks) = &job.tasks {
@@ -298,6 +303,9 @@ pub fn agent_tool_runner(
     // #303 S1: the lead's spawn record — the same `Arc` the lead agent holds, so a spawn is
     // visible to the worker-cap rule.
     tasks: Arc<jack_core::TaskRegistry>,
+    // #319: the spawn observer behind the live sub-agent tree. `None` (headless `-p`) observes
+    // nothing; the interactive host passes one that forwards into the turn's UI channel.
+    observer: Option<Arc<dyn jack_core::TurnObserver>>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -315,6 +323,9 @@ pub fn agent_tool_runner(
         .with_task_registry(tasks);
     if let Some(hooks) = hooks {
         spawner = spawner.with_hooks(hooks);
+    }
+    if let Some(observer) = observer {
+        spawner = spawner.with_observer(observer);
     }
     Box::new(AgentToolRunner::new(spawner, inner))
 }
@@ -536,6 +547,7 @@ mod tests {
             hooks: Some(seam),
             agent_type: "general-purpose".into(),
             tasks: None,
+            tree: None,
         });
 
         // The join is asynchronous. The dispatcher fires `SubagentStop` and *then* deposits the

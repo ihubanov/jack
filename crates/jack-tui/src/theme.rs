@@ -80,12 +80,57 @@ pub enum Token {
     CodeKeyword,
     /// A numeric literal inside a fenced code block (**T-30**).
     CodeNumber,
+    /// The user's own turn: its prompt glyph and body text (#319).
+    SpeakerUser,
+    /// Jack's turn identity — the `[jack]` label and the full-height gutter (#319).
+    SpeakerJack,
+    /// A quiet shade of the accent for the gutter bar and secondary marks (#319): the accent
+    /// marks the speaker, this recedes so the prose stays the loudest thing on the row.
+    SpeakerJackDim,
+    /// The faint band behind a user turn (#319). Used as a *background*, never as text.
+    UserBand,
+    /// A horizontal rule that starts a new exchange (#319).
+    Rule,
+    /// A success word or mark (`ok`, a done badge) (#319).
+    Success,
+    /// A warning word or mark (`warn`, a slow badge) (#319).
+    Warning,
+    /// The tint behind a live tool card (#319), darker than chat so tool output reads as its own
+    /// layer. Used as a *background*, never as text; the mono theme never paints it.
+    CardBg,
 }
 
 impl Token {
+    /// The token's own row in a theme table. Const so the tables live in token order and a new
+    /// token without a row is a compile error.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Token::RoleLabel => 0,
+            Token::ToolLine => 1,
+            Token::DimDetail => 2,
+            Token::Error => 3,
+            Token::Spinner => 4,
+            Token::Hint => 5,
+            Token::StatusText => 6,
+            Token::CodeComment => 7,
+            Token::CodeString => 8,
+            Token::CodeKeyword => 9,
+            Token::CodeNumber => 10,
+            Token::SpeakerUser => 11,
+            Token::SpeakerJack => 12,
+            Token::SpeakerJackDim => 13,
+            Token::UserBand => 14,
+            Token::Rule => 15,
+            Token::Success => 16,
+            Token::Warning => 17,
+            Token::CardBg => 18,
+        }
+    }
+
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 11] = [
+    pub const ALL: [Token; 19] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -97,6 +142,14 @@ impl Token {
         Token::CodeString,
         Token::CodeKeyword,
         Token::CodeNumber,
+        Token::SpeakerUser,
+        Token::SpeakerJack,
+        Token::SpeakerJackDim,
+        Token::UserBand,
+        Token::Rule,
+        Token::Success,
+        Token::Warning,
+        Token::CardBg,
     ];
 }
 
@@ -115,8 +168,19 @@ impl Theme {
     /// Build a theme by name from overrides; every token not named takes the dark default.
     #[must_use]
     pub fn new(name: impl Into<String>, overrides: &[(Token, Rgb)]) -> Self {
-        let mut values: BTreeMap<Token, Rgb> =
-            Token::ALL.into_iter().map(|t| (t, DARK[t])).collect();
+        Self::from_table(name, &DARK_TABLE, overrides)
+    }
+
+    /// Build from a full table, then apply overrides. A partial theme stays impossible.
+    fn from_table(
+        name: impl Into<String>,
+        table: &[Rgb; Token::ALL.len()],
+        overrides: &[(Token, Rgb)],
+    ) -> Self {
+        let mut values: BTreeMap<Token, Rgb> = Token::ALL
+            .into_iter()
+            .map(|t| (t, table[t.index()]))
+            .collect();
         for (t, c) in overrides {
             values.insert(*t, *c);
         }
@@ -156,6 +220,72 @@ impl Theme {
     pub fn dark() -> Self {
         Theme::new("dark", &[])
     }
+
+    /// The light-terminal variant (#319): the same vocabulary, values re-picked so the accent,
+    /// the user band and every status word stay readable on a white background.
+    #[must_use]
+    pub fn light() -> Self {
+        Self::from_table("light", &LIGHT_TABLE, &[])
+    }
+
+    /// No-colour mode (#319, `NO_COLOR`): every token is the terminal's own foreground.
+    ///
+    /// The structure — a full-height gutter, a prompt glyph, reverse video on the user band —
+    /// carries the speaker separation instead of hue.
+    #[must_use]
+    pub fn mono() -> Self {
+        Self::from_table("mono", &MONO_TABLE, &[])
+    }
+
+    /// True when colour is disabled, so a renderer can substitute a shape (reverse video) for a
+    /// hue.
+    #[must_use]
+    pub fn is_mono(&self) -> bool {
+        self.name == "mono"
+    }
+
+    /// Pick the theme from the process environment. See [`Theme::from_vars`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_vars(
+            std::env::var("NO_COLOR").ok(),
+            std::env::var("JACK_THEME").ok(),
+            std::env::var("COLORFGBG").ok(),
+        )
+    }
+
+    /// The decision, as a pure function so it is testable without mutating the environment.
+    ///
+    /// Order: `NO_COLOR` (set and non-empty) ⇒ mono; `JACK_THEME=light|dark` ⇒ that theme;
+    /// a `COLORFGBG` whose *background* index is 7 or higher ⇒ light; otherwise dark.
+    #[must_use]
+    pub fn from_vars(
+        no_color: Option<String>,
+        jack_theme: Option<String>,
+        colorfgbg: Option<String>,
+    ) -> Self {
+        if no_color.is_some_and(|v| !v.is_empty()) {
+            return Self::mono();
+        }
+        match jack_theme.map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("light") => return Self::light(),
+            Some("dark") => return Self::dark(),
+            _ => {}
+        }
+        if colorfgbg.as_deref().is_some_and(background_is_light) {
+            return Self::light();
+        }
+        Self::dark()
+    }
+}
+
+/// `COLORFGBG` is `fg;bg` (sometimes with extra fields); the **last** field is the background.
+fn background_is_light(value: &str) -> bool {
+    value
+        .rsplit(';')
+        .next()
+        .and_then(|bg| bg.trim().parse::<u8>().ok())
+        .is_some_and(|bg| bg >= 7)
 }
 
 impl Default for Theme {
@@ -164,41 +294,13 @@ impl Default for Theme {
     }
 }
 
-/// Index the dark default by token. A `const` initialiser for [`Theme::new`].
-const DARK: ThemeLookup = ThemeLookup;
-
-/// A helper that makes `DARK[token]` readable as a constant table.
-///
-/// Kept as a `struct` with an `Index` impl rather than a bare match so the default values live in
-/// exactly one place ([`DARK_TABLE`]).
-struct ThemeLookup;
-
-impl std::ops::Index<Token> for ThemeLookup {
-    type Output = Rgb;
-    fn index(&self, token: Token) -> &Rgb {
-        &DARK_TABLE[match token {
-            Token::RoleLabel => 0,
-            Token::ToolLine => 1,
-            Token::DimDetail => 2,
-            Token::Error => 3,
-            Token::Spinner => 4,
-            Token::Hint => 5,
-            Token::StatusText => 6,
-            Token::CodeComment => 7,
-            Token::CodeString => 8,
-            Token::CodeKeyword => 9,
-            Token::CodeNumber => 10,
-        }]
-    }
-}
-
-/// The dark theme's values, in [`Token::ALL`] order.
+/// The dark theme's values, in [`Token::index`] order.
 ///
 /// **These hues are the one product decision in this module** and are the operator's to change;
 /// every widget depends only on the *token*, so re-hueing the product is an edit to this table and
 /// nothing else. Values are chosen for a dark terminal: labels bright, tool lines and detail
 /// receding, errors warm, hints quiet.
-const DARK_TABLE: [Rgb; 11] = [
+const DARK_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0xC0, 0xC0, 0xC0), // RoleLabel   — present but not loud
     Rgb::new(0x8A, 0xB0, 0xD8), // ToolLine    — cool, distinct from prose
     Rgb::new(0x80, 0x80, 0x80), // DimDetail   — recedes
@@ -210,7 +312,45 @@ const DARK_TABLE: [Rgb; 11] = [
     Rgb::new(0xCE, 0x91, 0x78), // CodeString  — tan
     Rgb::new(0x56, 0x9C, 0xD6), // CodeKeyword — blue, the structural words
     Rgb::new(0xD1, 0x9A, 0x66), // CodeNumber  — orange
+    Rgb::new(0x7F, 0xD7, 0xFF), // SpeakerUser — cool cyan: the operator's voice
+    Rgb::new(0x39, 0xFF, 0x88), // SpeakerJack — phosphor green: Jack's one signature accent
+    Rgb::new(0x1F, 0x8A, 0x4C), // SpeakerJackDim — the same accent, receded for the gutter bar
+    Rgb::new(0x12, 0x24, 0x1A), // UserBand    — a faint tint, background only
+    Rgb::new(0x3A, 0x3A, 0x3A), // Rule        — the exchange divider
+    Rgb::new(0x4F, 0xD3, 0x7A), // Success     — `ok`, a done badge
+    Rgb::new(0xFF, 0xB0, 0x00), // Warning     — `warn`, a slow badge
+    Rgb::new(0x0B, 0x10, 0x0D), // CardBg      — a notch darker than chat: tool output's own layer
 ];
+
+/// The light-terminal values (#319), in [`Token::index`] order.
+///
+/// Same meanings, darker hues: the accent and the user band must stay legible on white. The
+/// accent keeps its green identity but drops to `#0F7A3F`; the band is a pale green wash.
+const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
+    Rgb::new(0x40, 0x40, 0x40), // RoleLabel
+    Rgb::new(0x3F, 0x6F, 0x9F), // ToolLine
+    Rgb::new(0x6A, 0x6A, 0x6A), // DimDetail
+    Rgb::new(0xB3, 0x26, 0x1E), // Error
+    Rgb::new(0xB2, 0x6A, 0x00), // Spinner
+    Rgb::new(0x76, 0x76, 0x76), // Hint
+    Rgb::new(0x33, 0x33, 0x33), // StatusText
+    Rgb::new(0x4F, 0x7A, 0x3A), // CodeComment
+    Rgb::new(0x8A, 0x5A, 0x3A), // CodeString
+    Rgb::new(0x1F, 0x5F, 0xA8), // CodeKeyword
+    Rgb::new(0x8A, 0x5A, 0x1A), // CodeNumber
+    Rgb::new(0x00, 0x5F, 0x87), // SpeakerUser
+    Rgb::new(0x0F, 0x7A, 0x3F), // SpeakerJack
+    Rgb::new(0x5B, 0x9A, 0x74), // SpeakerJackDim
+    Rgb::new(0xEE, 0xF7, 0xF1), // UserBand
+    Rgb::new(0xC8, 0xC8, 0xC8), // Rule
+    Rgb::new(0x0F, 0x7A, 0x3F), // Success
+    Rgb::new(0x9A, 0x61, 0x00), // Warning
+    Rgb::new(0xE9, 0xEF, 0xEB), // CardBg
+];
+
+/// No-colour values: every token is the terminal's own foreground. Separation comes from shapes
+/// (gutter, prompt glyph, reverse video on the user band), never from hue.
+const MONO_TABLE: [Rgb; Token::ALL.len()] = [Rgb::DEFAULT_FG; Token::ALL.len()];
 
 #[cfg(test)]
 mod tests {
@@ -246,21 +386,81 @@ mod tests {
         assert_eq!(a.get(Token::RoleLabel), b.get(Token::RoleLabel));
     }
 
-    /// T-02's guard on the surface **this MR owns**: the status row (`status.rs`) must resolve
-    /// colours through the theme, never a literal.
-    ///
-    /// Scoped deliberately to `status.rs`. The **rest** of the crate's audit — `tui.rs`, which is
-    /// where today's literals live — belongs to `jack-tui-pane` (#190 / !330 / !340 all touch that
-    /// file), so this test does not scan it: a guard that goes red on a file I may not edit would
-    /// block my MR on someone else's work, which is the collision this lane was told to avoid.
-    /// When `tui.rs` is converted, widen this list to `["status.rs", "tui.rs"]`.
     #[test]
-    fn status_row_resolves_colours_through_the_theme() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/status.rs");
-        let src = std::fs::read_to_string(path).expect("status.rs");
-        assert!(
-            !src.contains("Color::"),
-            "T-02: literal `Color::` in status.rs — resolve a Token via the theme instead"
+    fn the_light_theme_rehues_the_accent_but_keeps_the_vocabulary() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        for token in Token::ALL {
+            let _ = light.get(token);
+        }
+        assert_ne!(dark.get(Token::SpeakerJack), light.get(Token::SpeakerJack));
+        assert_eq!(dark.name(), "dark");
+        assert_eq!(light.name(), "light");
+    }
+
+    #[test]
+    fn no_color_wins_over_every_other_selector() {
+        let t = Theme::from_vars(Some("1".into()), Some("light".into()), Some("15;7".into()));
+        assert_eq!(t.name(), "mono");
+        for token in Token::ALL {
+            assert_eq!(t.get(token), Rgb::DEFAULT_FG);
+        }
+        assert!(t.is_mono());
+    }
+
+    #[test]
+    fn an_empty_no_color_does_not_disable_colour() {
+        // The convention: presence with a NON-EMPTY value disables colour.
+        assert_eq!(
+            Theme::from_vars(Some(String::new()), None, None).name(),
+            "dark"
         );
+    }
+
+    #[test]
+    fn jack_theme_overrides_a_light_terminal_detection() {
+        assert_eq!(
+            Theme::from_vars(None, Some("dark".into()), Some("0;7".into())).name(),
+            "dark"
+        );
+        assert_eq!(
+            Theme::from_vars(None, Some("light".into()), Some("15;0".into())).name(),
+            "light"
+        );
+    }
+
+    #[test]
+    fn a_light_terminal_background_selects_the_light_theme() {
+        assert_eq!(
+            Theme::from_vars(None, None, Some("0;15".into())).name(),
+            "light"
+        );
+        assert_eq!(
+            Theme::from_vars(None, None, Some("15;0".into())).name(),
+            "dark"
+        );
+        // Unparseable or absent: the dark default, never a panic.
+        assert_eq!(
+            Theme::from_vars(None, None, Some("garbage".into())).name(),
+            "dark"
+        );
+        assert_eq!(Theme::from_vars(None, None, None).name(), "dark");
+    }
+
+    /// T-02's guard: the drawing surfaces that were converted must resolve colours through the
+    /// theme, never a literal.
+    ///
+    /// Widened to `tui.rs` by #319, which moved the last fifteen literals there onto tokens. The
+    /// list grows as surfaces are converted; a file not on it is unaudited, not exempt.
+    #[test]
+    fn drawing_surfaces_resolve_colours_through_the_theme() {
+        for file in ["status.rs", "tui.rs"] {
+            let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+            let src = std::fs::read_to_string(&path).expect("source file");
+            assert!(
+                !src.contains("Color::"),
+                "T-02: literal `Color::` in {file} — resolve a Token via the theme instead"
+            );
+        }
     }
 }

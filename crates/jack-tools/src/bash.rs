@@ -135,6 +135,7 @@ impl Tool for Bash {
             &ctx.cwd,
             Duration::from_millis(timeout_ms),
             &profile_shell(),
+            ctx.output.clone(),
         )
     }
 }
@@ -151,7 +152,13 @@ fn profile_shell() -> String {
 
 /// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
 /// timeout.
-fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
+fn run(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    shell: &str,
+    output: Option<crate::OutputSink>,
+) -> Outcome {
     let mut child = match Command::new(shell)
         .arg("-c")
         .arg(command)
@@ -170,14 +177,45 @@ fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
     let mut err = child.stderr.take().expect("stderr piped");
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
+    // #319: each pipe is drained in chunks so a live renderer sees output while the command runs.
+    // The same bytes are still accumulated for the final result, so the display seam never changes
+    // what the model receives. Chunk boundaries are transport, not content: stdout and stderr are
+    // drained on separate threads, so their interleaving is approximate (the final result keeps the
+    // stdout-then-stderr order the spec pins).
+    let sink_out = output.clone();
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(sink) = &sink_out {
+                        sink(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let _ = out_tx.send(buf);
     });
+    let sink_err = output;
     let t_err = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = err.read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match err.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(sink) = &sink_err {
+                        sink(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let _ = err_tx.send(buf);
     });
 
@@ -245,6 +283,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             call_id: "bash-test".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 
@@ -331,6 +370,7 @@ mod tests {
             cwd: dir.clone(),
             call_id: "cwd".into(),
             allowed_roots: Vec::new(),
+            output: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {

@@ -148,6 +148,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             call_id: "write-test".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 

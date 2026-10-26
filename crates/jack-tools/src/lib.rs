@@ -44,12 +44,17 @@ pub type CallId = String;
 /// A tool's stable name, unique within a [`ToolSet`].
 pub type ToolName = String;
 
+/// A sink for a **running** tool's output chunks (#319).
+///
+/// `Send + Sync` because a tool may drain its child's pipes on worker threads.
+pub type OutputSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The execution context handed to every [`Tool::call`].
 ///
 /// Deliberately small: a tool needs to know *where* it may act (the workspace root and the
 /// current directory) and *which* call it is serving. Anything that is policy — what the
 /// tool is allowed to touch — is decided before the call, not passed in here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// Absolute path to the workspace root. Filesystem tools confine themselves here.
     pub workspace_root: PathBuf,
@@ -63,7 +68,37 @@ pub struct ToolContext {
     /// This is a **scope** widening, deliberately separate from permissions: it decides *where* a
     /// read may reach, never *whether* a permission bypass applies.
     pub allowed_roots: Vec<PathBuf>,
+    /// A sink for a **running** tool's output chunks (#319), or `None` when nothing is drawing
+    /// live output (headless `-p`, tests). Display-only: the model still receives just the final
+    /// result.
+    pub output: Option<OutputSink>,
 }
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The output sink is a closure with no useful rendering; show whether one is wired.
+        f.debug_struct("ToolContext")
+            .field("workspace_root", &self.workspace_root)
+            .field("cwd", &self.cwd)
+            .field("call_id", &self.call_id)
+            .field("allowed_roots", &self.allowed_roots)
+            .field("output", &self.output.as_ref().map(|_| "<sink>"))
+            .finish()
+    }
+}
+
+impl PartialEq for ToolContext {
+    /// Equality compares the call's *scope*, not the display sink: two contexts for the same call
+    /// in the same place are equal whether or not a card is drawing.
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace_root == other.workspace_root
+            && self.cwd == other.cwd
+            && self.call_id == other.call_id
+            && self.allowed_roots == other.allowed_roots
+    }
+}
+
+impl Eq for ToolContext {}
 
 impl ToolContext {
     /// The roots this session may READ from: the workspace root plus every `--add-dir` root.
@@ -397,6 +432,7 @@ mod tests {
             cwd: PathBuf::from("/w"),
             call_id: "c1".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 
@@ -453,6 +489,7 @@ mod tests {
             cwd: ws.clone(),
             call_id: "c".into(),
             allowed_roots: Vec::new(),
+            output: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(

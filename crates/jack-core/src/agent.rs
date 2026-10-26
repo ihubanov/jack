@@ -246,6 +246,16 @@ pub trait TurnObserver: Send + Sync {
     /// the auto-dispatch gate's fail-open path, which must say that it stood down. Defaulted to a
     /// no-op.
     fn notice(&self, _text: &str) {}
+    /// A sub-agent spawn has started (#319): `id` is the spawn id shared with its stop, `label` the
+    /// short description, `kind` the selected agent type. Fired at the child boundary, before the
+    /// child's first model call. Defaulted to a no-op.
+    fn subagent_started(&self, _id: &str, _label: &str, _kind: &str) {}
+    /// A sub-agent requested a tool call (#319): the child's own call, tagged with its spawn id so
+    /// a live tree can attribute it. Defaulted to a no-op.
+    fn subagent_tool(&self, _id: &str, _call_id: &str, _name: &str, _input: &Value) {}
+    /// A sub-agent reached a terminal state (#319): `ok` is whether it produced a report. Fired at
+    /// the join, never derived from the lead's stream. Defaulted to a no-op.
+    fn subagent_finished(&self, _id: &str, _ok: bool) {}
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the

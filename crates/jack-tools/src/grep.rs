@@ -336,6 +336,7 @@ mod tests {
             cwd: dir,
             call_id: "g".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 

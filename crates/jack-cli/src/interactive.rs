@@ -575,6 +575,10 @@ pub async fn run_interactive(
                     .unwrap_or(false);
                 (name, dirty)
             });
+        // #319: the palette follows the terminal. `NO_COLOR` disables hue entirely, `JACK_THEME`
+        // overrides, and a light `COLORFGBG` background picks the light table — the renderer itself
+        // never reads the environment, so tests stay deterministic.
+        ui.set_theme(jack_tui::Theme::from_env());
         ui.set_header(jack_tui::header_line(
             &model,
             &cwd_disp,
@@ -678,6 +682,10 @@ pub async fn run_interactive(
     // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
     // settles, drains it to give it its own turn).
     let queued_prompts = jack_core::PromptQueue::new();
+    // #319: the per-turn UI sender, published here so the runner can stream a running tool's
+    // output into the live card. The turn loop installs the channel it creates for the turn and
+    // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
+    let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -700,12 +708,17 @@ pub async fn run_interactive(
         )),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
+        // #319: spawns feed the live tree through this turn's slot.
+        Some(Arc::new(AgentTreeObserver {
+            tx: Arc::clone(&live_output),
+        })),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
             builtin: builtin_mcp,
             cwd: cwd.clone(),
             allowed_roots: add_dir.to_vec(),
+            live_output: Arc::clone(&live_output),
         }),
     );
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
@@ -822,6 +835,8 @@ pub async fn run_interactive(
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
+    let card_pager_ui = Arc::clone(&ui);
+    let card_pager_query = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
@@ -940,6 +955,9 @@ pub async fn run_interactive(
         move || transcript_ui.toggle_transcript_screen(),
         // T-24: `ctrl+r` collapses/expands the rendered thinking block (renderer-owned rows).
         move || thinking_ui.toggle_thinking(),
+        // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
+        move || card_pager_ui.toggle_card_pager(),
+        move || card_pager_query.card_pager_open(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1231,6 +1249,9 @@ pub async fn run_interactive(
                 // so an abandoned turn's late deltas are discarded rather than leaking into the
                 // next turn.
                 let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+                // #319: point the tool runner at THIS turn's channel; the sink it builds tags each
+                // chunk with the call id, so a tool's output streams into its own live card.
+                *live_output.lock().unwrap() = Some(ui_tx.clone());
                 // #290: the durable-tool-round seam. `written` is the high-water mark of messages
                 // this turn has committed (it starts at the post-prompt history length); the
                 // observer advances it from the turn thread, and the driver resumes from it at the
@@ -1358,6 +1379,9 @@ pub async fn run_interactive(
                     }
                     streamed_live = true;
                 }
+                // #319: the turn is over; a late chunk must not hold the channel open or leak
+                // into the next turn's card.
+                *live_output.lock().unwrap() = None;
                 drop(ui_tx);
                 match outcome {
                     None => {
@@ -1582,9 +1606,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
 
 /// The [`UiEvent::TurnFinished`] a provider failure emits (#295 U3).
 ///
-/// The detail is the same plain-English sentence the `[error]` row draws (the terminal
-/// bounded-retry cause, e.g. `provider: model call failed: HTTP 504 after 3 attempts`), so the
-/// status row says WHY the turn failed rather than falling back to the generic `failed` label.
+/// The detail is the same plain-English sentence the `[error]` row draws — the terminal
+/// bounded-retry cause, e.g. `provider: model call failed: HTTP 504 after N attempts`, where `N`
+/// is the core's retry budget `TRANSIENT_ATTEMPTS` — so the status row says WHY the turn failed
+/// rather than falling back to the generic `failed` label.
 /// A `None` here was exactly that defect.
 fn provider_failure_finished(turn: TurnId, detail: String) -> UiEvent {
     UiEvent::TurnFinished {
@@ -1637,6 +1662,60 @@ struct TurnJournal {
     written: Arc<AtomicUsize>,
     /// Set by the driver when the user aborts; a late round must not append after the marker.
     abandoned: Arc<AtomicBool>,
+}
+
+/// The current turn's live-output slot (#319): a running tool's chunks are sent here so its card
+/// can draw a tail. Published when a turn starts and cleared when it ends, so a late chunk from an
+/// abandoned turn is discarded. `None` between turns, and under headless `-p`.
+type LiveOutputSlot = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>;
+
+/// Forwards sub-agent lifecycle and tool calls into the current turn's UI channel (#319).
+///
+/// Reads the same per-turn slot the tool-output sink uses, so it is silent between turns and
+/// follows whatever turn is in flight. Only the child's identity, its tool names and its outcome
+/// cross this seam — never its text, which reaches the lead folded as the Agent result.
+struct AgentTreeObserver {
+    tx: LiveOutputSlot,
+}
+
+impl AgentTreeObserver {
+    fn send(&self, event: UiEvent) {
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            // A dropped receiver (the turn was cancelled) is the expected, silent case.
+            let _ = tx.send(event);
+        }
+    }
+}
+
+impl jack_core::TurnObserver for AgentTreeObserver {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+
+    fn subagent_started(&self, id: &str, label: &str, kind: &str) {
+        self.send(UiEvent::AgentStarted {
+            agent_id: id.to_string(),
+            kind: kind.to_string(),
+            label: label.to_string(),
+        });
+    }
+
+    fn subagent_tool(&self, id: &str, call_id: &str, name: &str, input: &Value) {
+        self.send(UiEvent::AgentToolCall {
+            agent_id: id.to_string(),
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            input: input.clone(),
+        });
+    }
+
+    fn subagent_finished(&self, id: &str, ok: bool) {
+        self.send(UiEvent::AgentFinished {
+            agent_id: id.to_string(),
+            ok,
+        });
+    }
 }
 
 impl LiveObserver {
@@ -1975,7 +2054,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -1990,6 +2069,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
     on_mode_confirm: G,
     on_transcript: T,
     on_thinking: R,
+    on_card_pager: U,
+    card_pager_open: V,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -1998,6 +2079,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
     D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
     O: Fn(&'static str) + Send + 'static,
     G: Fn() + Send + 'static,
+    U: Fn() + Send + 'static,
+    V: Fn() -> bool + Send + 'static,
     T: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
 {
@@ -2156,6 +2239,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
                         // renderer owns the row range, so the reader just asks it to flip; the
                         // reasoning already in the transcript is rewritten in place.
                         Some(ComposerKey::ToggleThinking) => on_thinking(),
+                        // #319: `ctrl+g` opens the last finished tool card's full output in a
+                        // pager; the renderer owns the view, the reader only asks it to flip.
+                        Some(ComposerKey::ToggleCardPager) => on_card_pager(),
+                        // #319: while the card pager is open, `esc` closes it rather than
+                        // interrupting a turn the operator cannot see.
+                        Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),
                         Some(ComposerKey::InterruptExit) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
@@ -2486,16 +2575,32 @@ struct SessionRunner {
     cwd: PathBuf,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
+    /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
+    /// live card can draw a tail. `None` between turns (and on a cancelled turn).
+    live_output: LiveOutputSlot,
 }
 
 #[async_trait]
 impl ToolRunner for SessionRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
+        // observer-less paths). Display-only — the final result still reaches the model unchanged.
+        let output: Option<jack_tools::OutputSink> =
+            self.live_output.lock().unwrap().clone().map(|tx| {
+                let call = call_id.to_string();
+                std::sync::Arc::new(move |chunk: &str| {
+                    let _ = tx.send(UiEvent::ToolOutputDelta {
+                        call_id: call.clone(),
+                        chunk: chunk.to_string(),
+                    });
+                }) as jack_tools::OutputSink
+            });
         let ctx = ToolContext {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
+            output,
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {
@@ -2631,6 +2736,7 @@ mod tests {
                 builtin: None,
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
+                live_output: Arc::new(std::sync::Mutex::new(None)),
             }),
         );
 
@@ -2670,6 +2776,102 @@ mod tests {
             seen[0], seen[1],
             "two asks must be independently identifiable"
         );
+    }
+
+    /// #319: a running tool's output reaches the turn's UI channel through the runner's own sink,
+    /// tagged with the call it belongs to — and the model still receives only the final result.
+    /// With no turn drawing (`None`), the same call runs silently.
+    #[tokio::test]
+    async fn a_running_tool_streams_chunks_into_the_turns_channel() {
+        struct Chatty;
+        #[async_trait]
+        impl jack_tools::Tool for Chatty {
+            fn name(&self) -> &str {
+                "Chatty"
+            }
+            fn description(&self) -> &str {
+                "emits while it runs"
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(&self, _input: Value, ctx: &ToolContext) -> jack_tools::Outcome {
+                if let Some(sink) = &ctx.output {
+                    sink("line one");
+                    sink("line two");
+                }
+                jack_tools::Outcome::ok("done")
+            }
+        }
+
+        struct Allow;
+        #[async_trait]
+        impl PermissionEngine for Allow {
+            async fn evaluate(
+                &self,
+                _request: &jack_perm::PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                Decision::Allow
+            }
+            fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+                &[]
+            }
+        }
+
+        fn runner(slot: LiveOutputSlot) -> SessionRunner {
+            let mut set = jack_tools::ToolSet::new();
+            set.register(Arc::new(Chatty));
+            SessionRunner {
+                runtime: jack_tools::ToolRuntime::new(
+                    set,
+                    Arc::new(Allow),
+                    std::env::temp_dir(),
+                    WorkspaceTrust::Trusted,
+                ),
+                mcp: Vec::new(),
+                // #315: this witness drives the live-output sink directly, never the built-in
+                // server, so it names the field absent exactly as the dialog runner does.
+                builtin: None,
+                cwd: std::env::temp_dir(),
+                allowed_roots: Vec::new(),
+                live_output: slot,
+            }
+        }
+
+        // A turn is drawing: the card's channel sees the chunks, in order, tagged with the call.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let out = ToolRunner::run(
+            &runner(Arc::clone(&slot)),
+            "call-x",
+            "Chatty",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            out.content, "done",
+            "the model sees the final result, not the stream"
+        );
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let UiEvent::ToolOutputDelta { call_id, chunk } = event {
+                assert_eq!(call_id, "call-x", "the chunk names the card it belongs to");
+                chunks.push(chunk);
+            }
+        }
+        assert_eq!(chunks, vec!["line one".to_string(), "line two".to_string()]);
+
+        // Between turns (slot `None`) the same call runs silently and still succeeds.
+        let quiet = Arc::new(std::sync::Mutex::new(None));
+        let out = ToolRunner::run(
+            &runner(Arc::clone(&quiet)),
+            "call-y",
+            "Chatty",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(out.content, "done");
     }
 
     /// #295 U3: a provider failure must END the turn carrying its reason. Before the fix the

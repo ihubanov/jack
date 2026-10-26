@@ -657,29 +657,59 @@ def _raw_step_file(dir_path, label):
     return os.path.join(dir_path, _step_stem(label) + _RAW_SUFFIX)
 
 
-# --- the U6 tool-block layout rule (#295) ------------------------------------------------------
-# A long tool result must FOLD under its call: a `  ⎿` lead-in that carries the first payload row,
-# its continuation indented, and a `… +N chars` marker when the result is cut. The two shapes the
-# self-test feeds this rule are not invented — they are the measured pre-fold and post-fold grids:
-#   pre-fold  (p6283 job 87311 @ ed8dee46): `  ⎿` alone, payload flush at column 0, untruncated
-#   post-fold (p6281 job 87252 @ d287cd8f): `  ⎿  {…`, continuation indented, `… +825 chars`
+# --- the U6 tool-block layout rule (#295; TWO measured shapes after #319) ----------------------
+# TWO renderer shapes are in the tree's history; the self-test feeds neither an invented grid:
+#   fold  (pre-#319, p6281 job 87252 @ d287cd8f): `● Read(…)`, `  ⎿  {…` lead-in, indented
+#         continuation, `… +825 chars` marker when the result is cut.
+#   layer (#319, p6636 job 99759 @ 79950fa5): `» read <path>  ✔ ok 0.0s · 2 lines` — the result is
+#         COLLAPSED into the row's line-count tail. There is no `⎿` lead-in and no payload body row;
+#         the block ends at the first blank row.
+# The rule accepts either measured shape and still rejects the pre-fold flood (payload flush-left at
+# column 0 under a bare `  ⎿`). COVERAGE LIMIT, stated rather than implied: the layer shape is
+# measured only in its collapsed form (the long fixture summarised as `· N lines`); an expanded
+# long-result variant of the layer has NOT been observed, so this arm does not assert one.
 # It runs on the RAW sidecar: `normalise()` drops the lead-in and the continuation, so a
-# normalised file cannot witness this layout at all.
+# normalised file cannot witness either layout.
 _RAW_LEAD = "  ⎿"
+_LAYER_CALL = re.compile(r"^\s*»\s+")
+_LAYER_TAIL = re.compile(r"[✔✘]\s*\w+.*·\s*\d+\s+lines?\b")
 _TRUNC_RE = re.compile(r"… \+\d+ chars?\s*$")
+
+
+def _is_call_row(row, tool):
+    if "●" in row and tool in row:
+        return True
+    return bool(_LAYER_CALL.match(row)) and tool.lower() in row.lower()
 
 
 def check_tool_block(raw_rows, tool="Read", require_truncation=True):
     """Judge the RAW grid layout of one tool-call block. Returns `(ok, reason)`.
 
-    The block runs from the call row to the first blank row. Inside it the fold is asserted
-    three ways, each of which the pre-fold renderer failed: the lead-in carries payload, every
-    continuation row is indented, and a long result ends in a truncation marker.
+    The block runs from the call row to the first blank row. For the fold shape the fold is
+    asserted three ways, each of which the pre-fold renderer failed: the lead-in carries payload,
+    every continuation row is indented, and a long result ends in a truncation marker. For the
+    layer shape the result is collapsed into the call row, so the arm asserts that tail and that
+    no long payload is painted flush-left beneath the call.
     """
-    calls = [i for i, r in enumerate(raw_rows) if "●" in r and tool in r]
+    calls = [i for i, r in enumerate(raw_rows) if _is_call_row(r, tool)]
     if not calls:
-        return False, f"no tool-call row (● {tool}) in the RAW grid"
-    leads = [i for i, r in enumerate(raw_rows) if i > calls[0] and "⎿" in r]
+        return False, f"no tool-call row (● or » {tool}) in the RAW grid"
+    call = calls[0]
+    if _LAYER_CALL.match(raw_rows[call]) and "●" not in raw_rows[call]:
+        if not _LAYER_TAIL.search(raw_rows[call]):
+            return False, "the » call row carries no result tail (✔/✘ … · N lines): " \
+                + repr(raw_rows[call][:64])
+        block = []
+        for r in raw_rows[call + 1:]:
+            if not r.strip():
+                break
+            block.append(r)
+        for r in block:
+            if r.lstrip().startswith(("{", '"')):
+                return False, "a layer call paints its result flush-left beneath the call: " \
+                    + repr(r[:24])
+        return True, ""
+    leads = [i for i, r in enumerate(raw_rows) if i > call and "⎿" in r]
     if not leads:
         return False, "no result lead-in (⎿) row beneath the tool call"
     i = leads[0]
@@ -1463,6 +1493,37 @@ def self_test():
             ok("a long result with no … +N chars marker is rejected on its own")
         else:
             bad("a missing truncation marker must be rejected on its own")
+        # The #319 LAYER shape, sampled verbatim from the raw grid of p6636 job 99759 @ 79950fa5
+        # (rows 2/4/5/6 of submit.raw.txt). It has no `⎿` lead-in: the long fixture is collapsed
+        # into the call row's `· 2 lines` tail and the reply is a separate `│ …` layer.
+        layer_rows = [
+            "operator@jack ❯ read the long tool result fixture",
+            "» read /tmp/tui-parity-fixture/long-tool-result.json  ✔ ok 0.0s · 2 lines",
+            "[jack] 00:00:00Z",
+            "│ PARITYOK",
+            "",
+        ]
+        layer_ok, why_layer = check_tool_block(layer_rows)
+        if layer_ok:
+            ok("the tool-block rule ACCEPTS the measured #319 layer grid")
+        else:
+            bad(f"the #319 layer grid must pass the tool-block rule: {why_layer}")
+        # Planted negative: a layer call that DOES flood the pane with its payload must still fail,
+        # so accepting the new shape never means accepting a flush-left dump.
+        layer_flood = [
+            layer_rows[1],
+            '{"matches":["crates/jack-tui/src/tool_render.rs:1:0","crates/jack-tui/src/tool_render.rs:2:0"]',
+            "",
+        ]
+        if not check_tool_block(layer_flood)[0]:
+            ok("a layer call painting its payload flush-left is rejected")
+        else:
+            bad("a layer call must not pass while its payload floods the grid")
+        # The call row must carry its collapsed tail; without it the row is not the measured shape.
+        if not check_tool_block(["» read /tmp/x", "", ])[0]:
+            ok("a » call row with no result tail is rejected on its own")
+        else:
+            bad("a » call row without a · N lines tail must be rejected")
         nl = normalise("\n".join(folded_rows))
         if not any("⎿" in r or "+825 chars" in r for r in nl):
             ok("normalise drops the fold markers (the shape rule must read the raw grid)")
@@ -1676,6 +1737,10 @@ def main(argv):
         # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
         # SSE body a judge POST cannot parse) refuses at once and fails open to None.
         "JACK_JUDGE_URL": "http://127.0.0.1:9",
+        # #319: Jack's `[jack] HH:MM:SSZ` header reads the wall clock once per message. A compared
+        # frame must not depend on WHEN it was captured, so pin it here as well as in the capture
+        # harness; the renderer honours the value verbatim.
+        "JACK_TUI_CLOCK": "00:00:00Z",
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of

@@ -265,12 +265,59 @@ pub enum UiEvent {
         /// Call identifier.
         call_id: CallId,
     },
+    /// A chunk of a running tool's output (#319), in arrival order.
+    ///
+    /// Display-only: the model still sees only the final [`UiEvent::ToolCallFinished`] result.
+    /// A renderer keeps the last few lines as the live card's tail and the whole text for the
+    /// expand pager, so tool output never interleaves with chat prose.
+    ToolOutputDelta {
+        /// Call identifier — correlates with the card this chunk belongs to.
+        call_id: CallId,
+        /// Raw output bytes as text (stdout/stderr already merged, as the tool reports them).
+        chunk: String,
+    },
     /// A tool call finished.
     ToolCallFinished {
         /// Call identifier.
         call_id: CallId,
         /// What happened.
         outcome: ToolOutcome,
+    },
+    /// A sub-agent started, so the live activity tree can show it (#319).
+    AgentStarted {
+        /// The spawned agent's id.
+        agent_id: String,
+        /// The agent type (`Explore`, `general-purpose`, …).
+        kind: String,
+        /// The task description the lead supplied.
+        label: String,
+    },
+    /// A sub-agent's own tool call is now running (rendered as a child row of the tree, #319).
+    AgentToolCall {
+        /// The sub-agent this call belongs to.
+        agent_id: String,
+        /// Call identifier within the child's own run.
+        call_id: CallId,
+        /// Tool name.
+        name: String,
+        /// Raw arguments.
+        input: Value,
+    },
+    /// A sub-agent's tool call finished.
+    AgentToolFinished {
+        /// The sub-agent this call belongs to.
+        agent_id: String,
+        /// Call identifier within the child's own run.
+        call_id: CallId,
+        /// What happened.
+        outcome: ToolOutcome,
+    },
+    /// A sub-agent finished (the tree row collapses to its one-line result, #319).
+    AgentFinished {
+        /// The spawned agent's id.
+        agent_id: String,
+        /// Whether the child run succeeded.
+        ok: bool,
     },
     /// A transient, non-fatal message (progress, warnings, hook output).
     Notice {
