@@ -473,7 +473,10 @@ fn config_section(root: &Path) -> Result<Value, String> {
 /// whole-tree line-shift tax. A rename, a removal, or a name newly appearing in a file still
 /// changes this map; an extra use of a name the file already carries does not. The
 /// `#[cfg(test)]` cut is load-bearing: without it, test probes such as `JACK_FIRST_SET_PROBE`
-/// would enter the shipped map.
+/// would enter the shipped map. The cut must land on the TEST MODULE, not on the first
+/// `#[cfg(test)]` token: `crates/jack-cli/src/sage_node.rs` declares three `#[cfg(test)] const`
+/// fallbacks before its real reads, and a first-token cut erased five shipped names there
+/// (`JACK_NODE_ADDR`, `JACK_TLS_ADDR`, `JACK_CMT_RPC_ADDR`, `JACK_CMT_P2P_ADDR`, `JACK_SAGE_BIN`).
 fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files)?;
@@ -481,7 +484,7 @@ fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
     for file in files {
         let text = fs::read_to_string(&file)
             .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let production = match text.find("#[cfg(test)]") {
+        let production = match test_module_start(&text) {
             Some(cut) => &text[..cut],
             None => &text[..],
         };
@@ -505,6 +508,91 @@ fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
         .into_iter()
         .map(|(name, file)| json!({"name": name, "path": file}))
         .collect())
+}
+
+/// Offset of the `#[cfg(test)]` that introduces a `mod`, i.e. where the shipped code stops.
+///
+/// NOT the first `#[cfg(test)]` in the file: a test-only `const`/`use`/`fn` also carries the
+/// attribute, and cutting there erased real production reads (see `scan_jack_env`). Occurrences
+/// that do not precede a `mod` — including ones quoted inside doc comments — are skipped.
+fn test_module_start(text: &str) -> Option<usize> {
+    const MARKER: &str = "#[cfg(test)]";
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(MARKER) {
+        let at = from + rel;
+        if item_after_is_mod(&text[at + MARKER.len()..]) {
+            return Some(at);
+        }
+        from = at + MARKER.len();
+    }
+    None
+}
+
+/// Whether the item following `rest` — past any attributes and `pub`/`pub(…)` — is a `mod`.
+fn item_after_is_mod(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('#') {
+            // `#[attr]` or the inner form `#![attr]`.
+            let after = after.strip_prefix('!').unwrap_or(after);
+            if !after.starts_with('[') {
+                return false;
+            }
+            let Some(end) = skip_balanced(after, '[', ']') else {
+                return false;
+            };
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("pub") {
+            if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let after = after.trim_start();
+            rest = if after.starts_with('(') {
+                match skip_balanced(after, '(', ')') {
+                    Some(end) => &after[end..],
+                    None => return false,
+                }
+            } else {
+                after
+            };
+        } else {
+            break;
+        }
+    }
+    match rest.strip_prefix("mod") {
+        Some(after) => !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'),
+        None => false,
+    }
+}
+
+/// Index just past the balanced `close` that matches the `open` at the start of `s`.
+fn skip_balanced(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + c.len_utf8());
+            }
+        }
+    }
+    None
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -644,4 +732,48 @@ fn hooks_section() -> Value {
         ],
         "firing_order": hooks::FIRING_ORDER,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_module_start;
+
+    /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
+    /// change `test_module_start` to `text.find(MARKER)` and this reds on the first assert —
+    /// that is the shape that erased six shipped names from `sage_node.rs`.
+    #[test]
+    fn a_test_only_const_does_not_end_the_production_region() {
+        let text = "\
+#[cfg(test)]
+const FALLBACK: &str = \"JACK_TEST_ONLY\";
+fn real() {
+    std::env::var(\"JACK_SHIPPED\").ok();
+}
+#[cfg(test)]
+mod tests {}
+";
+        let cut = test_module_start(text).expect("the file declares a test module");
+        // The cut is the SECOND marker — the one the module hangs off — so the real read below
+        // the early `#[cfg(test)] const` stays in the region. A first-token rule returns 0 here.
+        assert_eq!(cut, text.rfind("#[cfg(test)]").expect("two markers"));
+        assert!(cut > 0);
+        assert!(text[..cut].contains("JACK_SHIPPED"));
+    }
+
+    /// A marker quoted in prose precedes no item, so it must not cut: this file mentions the
+    /// marker in its own doc comments above real code.
+    #[test]
+    fn a_marker_inside_a_comment_is_skipped() {
+        let text =
+            "// the `#[cfg(test)]` cut is load-bearing\nfn real() {}\n#[cfg(test)]\nmod tests {}\n";
+        let cut = test_module_start(text).expect("the file declares a test module");
+        assert!(text[..cut].contains("fn real"));
+    }
+
+    /// No test module means no cut at all — a production-only file keeps every literal.
+    #[test]
+    fn a_file_without_a_test_module_keeps_everything() {
+        let text = "fn real() { std::env::var(\"JACK_ONLY\").ok(); }";
+        assert_eq!(test_module_start(text), None);
+    }
 }

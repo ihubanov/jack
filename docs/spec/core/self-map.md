@@ -45,8 +45,9 @@ Output form: one JSON object, `{ "schema": 1, "static": { <section>: … } }`; c
 - tool descriptions are read with `DescriptionEnv::captured()`
   (`crates/jack-tools/src/description.rs:105`), never `from_process` (`:124`) — the latter
   varies with `$SHELL`, cwd, and git presence;
-- the `JACK_*` names are source-scanned (see `config` below), and the scan stops at the first
-  `#[cfg(test)]` line so test probes cannot enter the shipped map;
+- the `JACK_*` names are source-scanned (see `config` below), and the scan stops at the
+  `#[cfg(test)]` that opens the test **module**, so test probes cannot enter the shipped map
+  while a test-only `const`/`use`/`fn` early in a file does not truncate its real reads;
 - failure is non-zero with no partial document: an unreadable manifest, a duplicate tool/section
   name, or output over 256 KiB.
 
@@ -76,9 +77,19 @@ manifest as its row source, and only because MCP servers have no registry entry 
 
 **The `JACK_*` scan.** Rust has no reflection over `pub const`, so the env surface is derived by
 scanning source text: every string literal matching `^JACK_[A-Z0-9_]+$` in the production region
-(everything before the first `#[cfg(test)]` line) of every `crates/**/*.rs`, collapsed to one row
-per distinct `(name, path)` pair and sorted by name then `path`. The `*_KEYS` constants in
-`crates/jack-config/src/lib.rs:121-222` appear as a subset; they are not a second source.
+of every `crates/**/*.rs`, collapsed to one row per distinct `(name, path)` pair and sorted by
+name then `path`. The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a
+subset; they are not a second source.
+
+**Where the production region ends.** At the `#[cfg(test)]` that introduces a `mod` — not at the
+first `#[cfg(test)]` token in the file. A test-only `const`, `use`, or `fn` carries the same
+attribute, and cutting at the first one truncates real code: `crates/jack-cli/src/sage_node.rs`
+declares three `#[cfg(test)] const` fallbacks at `:76`–`:80` and reads `JACK_NODE_ADDR`,
+`JACK_TLS_ADDR`, `JACK_CMT_RPC_ADDR`, `JACK_CMT_P2P_ADDR` at `:175`–`:178`, `JACK_CONFIG_DIR` at
+`:358`, and `JACK_SAGE_BIN` at `:439`. On that tree the first-token rule emitted 101 pairs from
+34 files and silently dropped all six of those; the module rule emits 107 pairs from 35 files and
+removes nothing. A `#[cfg(test)]` quoted inside a comment is skipped too, since it precedes no
+item.
 
 **No line number in a row, on purpose.** The earlier shape recorded `path:line` per literal
 occurrence. The line is an unrelated edit away from moving, nothing in the tree reads it, and
