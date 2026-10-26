@@ -197,8 +197,11 @@ pub enum UiEvent {
     ///
     /// Before this, the transcript carried only the assistant's text: nothing marked who was
     /// speaking, and the user's own turn never appeared. The interactive runner emits this once
-    /// per turn, **before** the assistant's reply, so a renderer can draw the user's turn with its
-    /// own attribution on a line of its own. A renderer must not satisfy attribution by merely
+    /// per turn, so a renderer can draw the user's turn with its own attribution on a line of its
+    /// own. It is **not** necessarily the first event of the turn: a prompt typed while the turn
+    /// was running is delivered at the next tool round (#332), so the emission can arrive after
+    /// assistant text and tool cards have already streamed — a renderer must handle it at any point
+    /// in the turn, not only at turn start. A renderer must not satisfy attribution by merely
     /// falling back to the raw prompt text: the model may quote that text back in its reply.
     UserTurn {
         /// The turn this belongs to.

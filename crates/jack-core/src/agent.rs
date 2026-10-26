@@ -270,6 +270,12 @@ pub trait TurnObserver: Send + Sync {
     /// A sub-agent reached a terminal state (#319): `ok` is whether it produced a report. Fired at
     /// the join, never derived from the lead's stream. Defaulted to a no-op.
     fn subagent_finished(&self, _id: &str, _ok: bool) {}
+    /// A prompt typed while the turn was running has just been committed into the live turn's
+    /// model-visible context (#332) — the same instant the queue marks its key delivered, after
+    /// the next tool round and before the next request is built. `text` is the submission exactly
+    /// as typed. A renderer echoes it as a user row here, so steering is visible mid-turn instead
+    /// of arriving with the follow-up turn. Defaulted to a no-op.
+    fn user_message_injected(&self, _text: &str) {}
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -527,9 +533,14 @@ impl NotificationChannel {
 /// The REPL cannot start a second turn mid-flight, so it deposits the prompt here instead of
 /// dropping it. The running turn *peeks* the queue at the top of every tool round and folds any
 /// prompt not yet surfaced into the lead's context, so a brief typed into a busy session reaches
-/// the model without waiting for the turn to end. The prompt is **never removed by the peek** — it
-/// stays queued and still receives its own turn once the current one settles (invariant: the peek
-/// is non-destructive).
+/// the model without waiting for the turn to end.
+///
+/// **Delivery is a mark, not a removal (#332).** The peek never removes the prompt. Folding it
+/// into the live context marks its key delivered; a turn that settles normally then discards the
+/// marked entry (no duplicate follow-up turn, one persist), while every unsafe teardown — cancel,
+/// error, abort — clears the marks so the prompt stays queued and still receives its own turn.
+/// The #252 invariant survives re-pointed: the prompt surfaces exactly once and is never lost;
+/// only *where* the once happens moves (mid-turn when reachable, follow-up turn otherwise).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedPrompt {
     /// The prompt text exactly as submitted.
@@ -566,11 +577,17 @@ impl QueuedPrompt {
 /// queue, so the REPL and the turn thread each hold one over the same [`Arc`].
 ///
 /// Kept deliberately separate from [`NotificationChannel`]: a background report is *consumed* by
-/// the fold (drained), while a queued prompt is only *peeked* — it survives so it still gets its
-/// own turn.
+/// the fold (drained), while a queued prompt is only *peeked* — it survives the peek.
+///
+/// The `delivered` set is the #332 handoff between the turn thread and the REPL: the turn marks a
+/// key at the moment the prompt enters the model-visible context, and the REPL decides on the
+/// settled exit — discard the marked entries (delivered mid-turn, no follow-up turn) or clear the
+/// marks (torn down before it was safe, follow-up turn keeps it).
 #[derive(Debug, Clone, Default)]
 pub struct PromptQueue {
     queue: Arc<Mutex<Vec<QueuedPrompt>>>,
+    /// Keys folded into the live turn's context (`QueuedPrompt::peek_key`).
+    delivered: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl PromptQueue {
@@ -602,6 +619,31 @@ impl PromptQueue {
         } else {
             Some(queue.remove(0))
         }
+    }
+
+    /// #332: mark a prompt as folded into the **live** turn's model-visible context. Set by the
+    /// turn at the injection seam, never at enqueue or at the UI emit.
+    pub fn mark_delivered(&self, key: &str) {
+        self.delivered.lock_ok().insert(key.to_string());
+    }
+
+    /// #332: the turn settled normally — the marked prompts already reached the model inside it,
+    /// so drop them: no follow-up turn, and the only persist is the turn's own transcript write.
+    pub fn discard_delivered(&self) {
+        let mut delivered = self.delivered.lock_ok();
+        if delivered.is_empty() {
+            return;
+        }
+        self.queue
+            .lock_ok()
+            .retain(|prompt| !delivered.contains(&prompt.peek_key()));
+        delivered.clear();
+    }
+
+    /// #332: the turn ended unsafely — cancelled, errored, aborted. Anything marked may not have
+    /// reached the model, so forget the marks and leave the prompts queued for their own turn.
+    pub fn clear_delivered(&self) {
+        self.delivered.lock_ok().clear();
     }
 
     /// How many prompts are pending.
@@ -1568,10 +1610,10 @@ impl Agent {
                     None => text,
                 });
             }
-            // #252: peek the queued-user-prompt channel at the SAME seam, so a prompt typed into a
-            // busy REPL surfaces at the next tool round even when it carries no id. Non-destructive:
-            // the prompt stays queued and still gets its own turn.
-            self.peek_queued_prompts(&mut messages, &mut surfaced);
+            // #252 / #332: peek the queued-user-prompt channel at the SAME seam, so a prompt typed
+            // into a busy REPL surfaces at the next tool round even when it carries no id. The
+            // insertion marks it delivered; the REPL decides later whether a follow-up turn runs.
+            self.peek_queued_prompts(observer, &mut messages, &mut surfaced);
 
             let quirks = self.provider.quirks();
             // The stream plan keys on the definitions actually sent: a turn whose deferred set is
@@ -3042,11 +3084,18 @@ impl Agent {
     /// two user messages never sit back-to-back), else appended as a fresh one — the same shape as
     /// [`Self::fold_background_reports`].
     ///
-    /// **Non-destructive**: the queue is only read, never drained. `surfaced` accumulates the
-    /// uuid-else-text keys already folded, so the still-queued prompt is not re-folded on the next
-    /// tool round while it waits for its own turn.
+    /// **The queue is read, not drained** — `surfaced` accumulates the uuid-else-text keys already
+    /// folded, so a prompt is not re-folded on the next tool round while it waits for the REPL to
+    /// decide its fate.
+    ///
+    /// **#332: this is the delivery commit.** The instant the text is in `messages` it is part of
+    /// the context the next request is built from, so each inserted key is marked delivered on the
+    /// queue and the observer is told to echo it as a user row. Only what was inserted is marked:
+    /// a dedupe hit (already surfaced this turn) is not. The REPL then discards marked entries on
+    /// a settled turn or clears the marks on an unsafe teardown — the decision is not made here.
     fn peek_queued_prompts(
         &self,
+        observer: Option<&dyn TurnObserver>,
         messages: &mut Vec<Message>,
         surfaced: &mut std::collections::HashSet<String>,
     ) {
@@ -3054,8 +3103,11 @@ impl Agent {
             return;
         };
         let mut texts = Vec::new();
+        let mut keys = Vec::new();
         for prompt in queue.peek() {
-            if surfaced.insert(prompt.peek_key()) {
+            let key = prompt.peek_key();
+            if surfaced.insert(key.clone()) {
+                keys.push(key);
                 texts.push(prompt.text);
             }
         }
@@ -3072,6 +3124,14 @@ impl Agent {
                 content: vec![block],
                 is_meta: false,
             }),
+        }
+        for key in &keys {
+            queue.mark_delivered(key);
+        }
+        if let Some(observer) = observer {
+            for text in &texts {
+                observer.user_message_injected(text);
+            }
         }
     }
 }
@@ -4025,6 +4085,10 @@ mod tests {
             self.0
                 .lock_ok()
                 .push(format!("usage:{input_tokens}:{output_tokens}"));
+        }
+
+        fn user_message_injected(&self, text: &str) {
+            self.0.lock_ok().push(format!("user:{text}"));
         }
     }
 
@@ -6275,14 +6339,18 @@ mod tests {
         )
         .with_queued_prompts(queue.clone());
 
+        let observer = RecordingObserver::new();
         let result = agent
-            .run(vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "read a.rs".into(),
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
                 }],
-                is_meta: false,
-            }])
+                Some(&observer),
+            )
             .await
             .unwrap();
 
@@ -6317,15 +6385,145 @@ mod tests {
             "the prompt must surface exactly once, not re-fold"
         );
 
-        // Non-destructive: the prompt is STILL queued, so it gets its own turn.
+        // #332 arm (i): the injection point is the delivery commit. The observer was told once,
+        // mid-turn, with the prompt exactly as typed — that is what the transcript row renders.
+        let injected: Vec<String> = observer
+            .events()
+            .into_iter()
+            .filter(|e| e.starts_with("user:"))
+            .collect();
+        assert_eq!(
+            injected,
+            vec!["user:stop — change of plan".to_string()],
+            "the prompt must surface as ONE mid-turn user row, not per round"
+        );
+
+        // The peek still does not remove (that is core's layer); the REPL's settled action is
+        // `discard_delivered`. Modelled here: a settled turn drops the marked entry, so NO
+        // duplicate follow-up turn and the single transcript copy above is the only persist.
+        assert_eq!(queue.len(), 1, "the peek itself never removes the prompt");
+        queue.discard_delivered();
+        assert_eq!(
+            queue.len(),
+            0,
+            "a settled turn discards the delivered prompt — no duplicate follow-up turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_stays_queued_when_the_turn_errors_after_the_injection() {
+        // #332 arm (ii-b), the NON-VACUOUS unsafe arm: the peek runs at the top of the first
+        // round, so the prompt IS in the request the model would have received, and then that
+        // request fails. The turn never settled; the REPL's unsafe exit clears the marks, so the
+        // prompt must still be queued and surface on its own follow-up turn — a delivered mark
+        // must not outlive a failed turn.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![Err(
+            ProviderError::Protocol("stub rejects the first request".into()),
+        )]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let observer = RecordingObserver::new();
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect_err("the stub's first request must fail");
+
+        // Non-vacuity: the injection happened before the failure — the request body carries it.
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("stop — change of plan"),
+            "the prompt must have been committed before the failing request, else this arm is vacuous"
+        );
+
+        // The REPL's unsafe exit: forget the mark, leave the prompt queued.
+        queue.clear_delivered();
         assert_eq!(
             queue.len(),
             1,
-            "the peek must not consume the prompt — it still gets its own turn"
+            "an errored turn must not consume the prompt — it gets its own turn"
         );
         assert_eq!(
             queue.take_one().map(|p| p.text),
             Some("stop — change of plan".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_survives_a_run_cancelled_before_the_seam() {
+        // #332 arm (ii-a), VACUOUS BY CONSTRUCTION: the cancel flag is already set, so the loop
+        // returns at its first cancellation check and never reaches the peek seam. This only
+        // shows the entry survives a run that did not get that far — it is convenience evidence,
+        // NOT the proof that the mark cannot outlive an unsafe teardown. (ii-b) is that proof.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_queued_prompts(queue.clone())
+        .with_cancel(Arc::new(AtomicBool::new(true)));
+
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("a pre-cancelled run ends normally with Aborted");
+
+        assert_eq!(result.outcome, TurnOutcome::Aborted);
+        assert!(
+            !observer.events().iter().any(|e| e.starts_with("user:")),
+            "a run that never reached the seam must not emit a mid-turn user row"
+        );
+        assert_eq!(
+            queue.len(),
+            1,
+            "the prompt is untouched by a run that cancelled first"
         );
     }
 
