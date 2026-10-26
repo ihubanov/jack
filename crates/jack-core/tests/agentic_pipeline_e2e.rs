@@ -28,8 +28,9 @@ use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK};
 use jack_core::{
     agent_tool_definition, Agent, AgentConfig, AgentToolRunner, DispatchMode, DispatchSettings,
-    MemoryCapture, MemoryKind, MemoryRecord, MemorySink, SubagentRunner, SubagentSpec, TaskRegistry,
-    TaskStatus, ToolOutput, ToolRunner, TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
+    MemoryCapture, MemoryKind, MemoryRecord, MemorySink, SubagentRunner, SubagentSpec,
+    TaskRegistry, TaskStatus, ToolOutput, ToolRunner, TurnCommit, TurnObserver, TurnOutcome,
+    VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
@@ -211,7 +212,11 @@ struct FileRunner {
 #[async_trait]
 impl ToolRunner for FileRunner {
     async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
-        self.calls.0.lock().unwrap().push((tool.to_string(), input.clone()));
+        self.calls
+            .0
+            .lock()
+            .unwrap()
+            .push((tool.to_string(), input.clone()));
         let path = input
             .get("file_path")
             .and_then(Value::as_str)
@@ -558,7 +563,5 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
         "the observer records the prevention"
     );
 
-    witness(
-        "WITNESS #303-E2E arm=false-done outcome=stop-gate-prevented commits=0 records=0",
-    );
+    witness("WITNESS #303-E2E arm=false-done outcome=stop-gate-prevented commits=0 records=0");
 }
