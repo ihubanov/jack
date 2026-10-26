@@ -1297,13 +1297,42 @@ fn gate3_erases_before_writing() {
         sess.send(&[0x7f]); // Backspace
         std::thread::sleep(Duration::from_millis(30));
     }
+    // T-40: the permission-mode badge is drawn RIGHT-ALIGNED on the composer's first row
+    // (`crates/jack-tui/src/tui.rs:1815`). It is chrome, not input, so it must not enter the
+    // residue judgement: the stale assertion required the whole row to trim to a bare `❯`, which
+    // the badge can never satisfy. Strip the badge by POSITION (a suffix only), so the predicate
+    // reads the composer's own content. The equality stays exact on purpose: a previous turn's
+    // `operator@jack ❯` echo (or any other text past the prompt) leaves content != `❯` and reds,
+    // which a bare `contains('❯')` would wrongly accept (the gate33 shape). `boot()` launches
+    // with `--no-guardrails`, so the badge names `PermMode::BypassPermissions`.
+    const MODE_BADGE: &str = "bypass permissions";
+    let composer_content = |row: &str| -> String {
+        row.trim_end()
+            .strip_suffix(MODE_BADGE)
+            .unwrap_or(row.trim_end())
+            .trim_end()
+            .to_string()
+    };
     await_or_block!(
         sess.wait_until(|s| {
             let r = s.composer_row();
-            r.trim_end() == "\u{276f}" && !r.contains("hello") && !r.contains("world")
+            composer_content(&r) == "\u{276f}" && !r.contains("hello") && !r.contains("world")
         }),
         "the short line left residue of the long one; composer row = {:?}",
         sess.composer_row()
+    );
+    // The badge's presence and position are their own clause (T-40): the prompt cell is the
+    // row's first, the badge sits at its right edge, and nothing but the (empty) input lies
+    // between them.
+    let row = sess.composer_row();
+    assert!(
+        row.starts_with('\u{276f}') && row.trim_end().ends_with(MODE_BADGE),
+        "the composer's mode badge is missing or not right-aligned (T-40): {row:?}"
+    );
+    assert_eq!(
+        composer_content(&row),
+        "\u{276f}",
+        "the short line left residue of the long one; composer row = {row:?}"
     );
 }
 
@@ -2560,10 +2589,22 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         "the submitted turn never became visible — cannot interrupt an un-started turn (T-45):\n{}",
         sess.grid_text()
     );
-    sess.send(&[0x1b]); // Esc
-                        // T-45: the cancelled turn is COMMITTED (prompt kept, a cancelled marker appended).
+    // The user-turn row is drawn BEFORE the key reader is ARMED to interrupt: the driver renders
+    // it, records the prompt, spawns the turn thread, and only THEN sets `turn_active`
+    // (`crates/jack-cli/src/interactive.rs:1275`). An Esc delivered in that window is
+    // deliberately an idle-composer key (`handle_esc` calls that distinction §9.5), so ONE Esc
+    // can be swallowed — measured on p6695: the turn hung and the marker never appeared. Re-drive
+    // Esc until the driver has consumed an interrupt. The MARKER remains the assertion (and the
+    // prompt/accepted-input/exited checks below are untouched), so an Esc that never interrupts
+    // still reds at the same deadline; nothing is skipped or widened.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        sess.wait_until(|s| {
+            if s.grid_text().contains("turn cancelled by the user") {
+                return true;
+            }
+            s.send(&[0x1b]); // Esc
+            false
+        }),
         "the cancelled turn was not committed to the transcript (T-45):\n{}",
         sess.grid_text()
     );
@@ -2695,15 +2736,21 @@ fn gate23_help_tells_the_truth_about_slash_commands() {
         std::thread::sleep(Duration::from_millis(20));
     }
     sess.send(b"\r");
+    // The help is PROSE, and the transcript wraps it at the pane width. `grid_text()` joins rows
+    // with `\n`, so a phrase the wrapper split across two rows ("... refused by" / "Jack ...")
+    // can never match as written. Collapse row breaks and runs of blanks to single spaces before
+    // matching: the assertion is about the WORDS, not where the wrapper happened to break them
+    // (measured on p6695). The negative assertion below uses the same flattened view.
+    fn flat(s: &Session) -> String {
+        s.grid_text().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("refused by Jack")),
+        sess.wait_until(|s| flat(s).contains("refused by Jack")),
         "the help did not name the refusal the user will actually see (#212):\n{}",
         sess.grid_text()
     );
     assert!(
-        !sess
-            .grid_text()
-            .contains("no other slash command is built yet"),
+        !flat(&sess).contains("no other slash command is built yet"),
         "the help still carries the sentence the user can disprove (#212):\n{}",
         sess.grid_text()
     );
@@ -3623,8 +3670,9 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
 ///
 /// #290 made the cause reach the `[error]` row and the transcript, but the provider arm still
 /// emitted `TurnFinished { detail: None }`, so the bottom status row fell back to the generic
-/// `failed` label. The mock gateway refuses every call with HTTP 504 (transient, retried three
-/// times); the status row must carry the same plain-English sentence the `[error]` row draws.
+/// `failed` label. The mock gateway refuses every call with HTTP 504 (transient, so the turn
+/// exhausts the retry ladder); the status row must carry the same plain-English sentence the
+/// `[error]` row draws.
 #[test]
 fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     let _serial = pty_lock();
@@ -3640,31 +3688,56 @@ fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    const SENTENCE: &str = "provider: model call failed: HTTP 504 after 3 attempts";
-    // Wait for the turn to SETTLE on a stop label. Both possible labels are named, so the wait
-    // itself stays observable on the un-fixed binary (which draws `failed`); the assertion below
-    // then turns that fallback into a genuine RED rather than a BLOCKED timeout (#244).
+    // The status row's sentence is PRODUCT-OWNED: the template is
+    // `model call failed: <status> after <attempt> attempts`, and the attempt count is
+    // jack-core's `TRANSIENT_ATTEMPTS` (10 since #297, `crates/jack-core/src/agent.rs:2928`). A
+    // gate that re-types the count is a stale pin by construction — this one pinned the retired
+    // 3 — so assert the TEMPLATE and derive the count from the product's own retry ladder
+    // (`[note] ... retrying — attempt N of M`). The bare `failed` fallback is still accepted by
+    // the wait so the pre-fix binary reds instead of blocking (#244).
+    const PREFIX: &str = "provider: model call failed: HTTP 504 after ";
+    const SUFFIX: &str = " attempts";
     await_or_block!(
         sess.wait_until(|s| {
             let row = s.status_row();
             let row = row.trim();
-            row == SENTENCE || row == "failed"
+            row == "failed" || (row.starts_with(PREFIX) && row.ends_with(SUFFIX))
         }),
         "the turn never settled on a status label (#295 U3):\n{}",
         sess.grid_text()
     );
     let status = sess.status_row();
+    let status = status.trim();
     // The pre-fix defect: the row was the bare `failed` label while the `[error]` row already
-    // carried the cause. Exact equality with the cause rejects that fallback, so a regression
-    // cannot pass on the `[error]` row alone.
-    assert_eq!(
-        status.trim(),
-        SENTENCE,
+    // carried the cause. Rejecting that fallback is the assertion; the count is NOT re-typed.
+    assert_ne!(
+        status, "failed",
         "the status row must carry the provider cause, not a generic label (#295 U3): {status:?}"
     );
+    let attempts = status
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(SUFFIX))
+        .and_then(|n| n.parse::<u32>().ok())
+        .expect("the status row is not the provider-cause template (#295 U3)");
+    // The ladder's own advertised total is the product's count. If it is not observable, the gate
+    // cannot derive the expected count, so it must red — never pass vacuously.
+    let grid = sess.grid_text();
+    let tokens: Vec<&str> = grid.split_whitespace().collect();
+    let mut ladder_total = None;
+    for w in tokens.windows(4) {
+        if w[0] == "attempt" && w[2] == "of" {
+            ladder_total = w[3].parse::<u32>().ok().or(ladder_total);
+        }
+    }
+    let ladder_total = ladder_total.expect("the retry ladder's total never rendered (#295 U3)");
+    assert_eq!(
+        attempts, ladder_total,
+        "the status row's attempt count disagrees with the ladder it describes (#295 U3)"
+    );
+    let flat = grid.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        sess.grid_text().contains("[error] provider:"),
-        "the `[error]` row regressed (#290):\n{}",
+        flat.contains(&format!("[error] {status}")),
+        "the `[error]` row regressed or disagrees with the status row (#290):\n{}",
         sess.grid_text()
     );
     witness_u3(&format!("status_row={status:?}"));
