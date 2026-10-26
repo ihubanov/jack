@@ -5625,7 +5625,7 @@ fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
 /// child, and the child was a REAL background child (the gateway saw its model calls and its
 /// tool round). Both children are still running: their final replies have not been served.
 #[test]
-#[ignore = "#306 S2: TaskEntry activity + the TUI teammate block are not wired"]
+#[ignore = "#330: jack-tui has no live teammate/status block, so the grid cannot show a running child — tracker #331"]
 fn accept_306_live_status_lines_show_running_children() {
     let _serial = pty_lock();
     let held = Duration::from_secs(10);
@@ -5696,7 +5696,7 @@ fn accept_306_live_status_lines_show_running_children() {
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.
 #[test]
-#[ignore = "#306 S2/R6: children have no SendMessage transport and no milestone notices"]
+#[ignore = "child milestone never reaches the user without a prompt — tracker #331 (#306 S2/R6)"]
 fn accept_306_milestone_is_posted_without_a_prompt() {
     let _serial = pty_lock();
     let milestone = "opened MR !999";
@@ -5753,7 +5753,6 @@ fn accept_306_milestone_is_posted_without_a_prompt() {
 /// children keep running. The seam assertion is the `<teammates>` block in the status turn's
 /// request: the answer is grounded in rendered harness state, not invented by the model.
 #[test]
-#[ignore = "#306 S2: the <teammates> injection and the live block do not exist"]
 fn accept_306_status_question_is_answered_mid_run() {
     let _serial = pty_lock();
     let held = Duration::from_secs(10);
@@ -5826,7 +5825,7 @@ fn accept_306_status_question_is_answered_mid_run() {
 /// #306 S2 (note 15455) — a child that stops making progress is FLAGGED as stalled and is never
 /// auto-cancelled. `JACK_STALL_SECS=2`; the child's final reply is held well past that.
 #[test]
-#[ignore = "#306 S2: TaskStatus::Stalled and the stall watcher are not built"]
+#[ignore = "no stalled notice after >2 s of child inactivity — tracker #331 (#306 S2)"]
 fn accept_306_stalled_child_is_flagged_not_cancelled() {
     let _serial = pty_lock();
     let held = Duration::from_secs(10);
@@ -5910,7 +5909,7 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
 /// unverified and is NOT treated as a ruling here. If it is confirmed, retarget this row rather
 /// than leaving a green skip standing in for the tier.
 #[test]
-#[ignore = "#303 S2b: standing/identity slots and retire-without-pin are not implemented"]
+#[ignore = "objective restore after thread switch not implemented (#303)"]
 fn accept_303_thread_tier_objective_switch_and_done() {
     let _serial = pty_lock();
     const TURN_A: &str = "Objective A: make the parser reject empty input";
