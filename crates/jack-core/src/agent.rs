@@ -28,9 +28,9 @@ use jack_dynmem::HistoryItem;
 use crate::deferred::{ToolSelection, ToolSelector};
 use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
 use crate::memory::{MemoryCapture, MEMORY_NUDGE};
-use crate::MutexExt;
 use crate::stop::{StopCondition, TurnOutcome};
 use crate::tasks::TaskRegistry;
+use crate::MutexExt;
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146, #312).
 ///
@@ -7327,11 +7327,8 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock_ok().observe_turn(
-            "sess-s4p:u9",
-            "pin the release checklist",
-            &ObjectiveJudge,
-        );
+        tier.lock_ok()
+            .observe_turn("sess-s4p:u9", "pin the release checklist", &ObjectiveJudge);
 
         let second = agent.request_messages(&history);
         assert_eq!(

@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use jack_provider::{ContentBlock, Message, Role};
 
-use crate::MutexExt;
 use crate::stop::TurnOutcome;
+use crate::MutexExt;
 use crate::TurnObserver;
 
 /// The module's one user-facing line, emitted at most once per session: a bridge that cannot be

@@ -84,4 +84,4 @@ crates/jack-cli/tests/cli.rs:293	Test fixture: writes a plugin root's manifest d
 # jack-core — the #303 S1 enforcement gate refuses "doing it here" tools. An MCP server id is an
 # EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not
 # our product naming and no prose is excused here.
-crates/jack-core/src/dispatch.rs:538	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
+crates/jack-core/src/dispatch.rs:540	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming

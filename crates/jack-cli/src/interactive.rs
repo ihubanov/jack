@@ -2593,16 +2593,15 @@ impl ToolRunner for SessionRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
         // observer-less paths). Display-only — the final result still reaches the model unchanged.
-        let output: Option<jack_tools::OutputSink> =
-            self.live_output.lock_ok().clone().map(|tx| {
-                let call = call_id.to_string();
-                std::sync::Arc::new(move |chunk: &str| {
-                    let _ = tx.send(UiEvent::ToolOutputDelta {
-                        call_id: call.clone(),
-                        chunk: chunk.to_string(),
-                    });
-                }) as jack_tools::OutputSink
-            });
+        let output: Option<jack_tools::OutputSink> = self.live_output.lock_ok().clone().map(|tx| {
+            let call = call_id.to_string();
+            std::sync::Arc::new(move |chunk: &str| {
+                let _ = tx.send(UiEvent::ToolOutputDelta {
+                    call_id: call.clone(),
+                    chunk: chunk.to_string(),
+                });
+            }) as jack_tools::OutputSink
+        });
         let ctx = ToolContext {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),

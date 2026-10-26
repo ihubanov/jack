@@ -322,8 +322,7 @@ impl TaskRegistry {
     ) -> Vec<(String, u64, StallCause)> {
         // Snapshot the clocks before taking the entries lock: `register` takes clocks before
         // entries, so the reverse order here would be a lock-order inversion.
-        let clocks: HashMap<String, Arc<ProgressClock>> =
-            self.clocks.lock_ok().clone();
+        let clocks: HashMap<String, Arc<ProgressClock>> = self.clocks.lock_ok().clone();
         let mut transitions = Vec::new();
         let mut entries = self.entries.lock_ok();
         for entry in entries.iter_mut() {

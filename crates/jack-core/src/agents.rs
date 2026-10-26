@@ -35,8 +35,8 @@ use crate::agent::{
     TurnObserver, SPAWNED_MARKER,
 };
 use crate::hooks::SubagentHookSeam;
-use crate::MutexExt;
 use crate::stop::TurnOutcome;
+use crate::MutexExt;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
