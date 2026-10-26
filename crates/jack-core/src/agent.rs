@@ -78,7 +78,7 @@ pub struct AgentConfig {
     /// **no cap**: the loop ends when the model answers without a tool call (or on interrupt / a
     /// stop-gate). `Some(n)` is the opt-in `--max-turns n` safety cap for `-p` runs.
     pub max_turns: Option<u32>,
-    /// Output token cap passed to the provider.
+    /// Output token cap passed to the provider. Defaults to [`DEFAULT_MAX_TOKENS`].
     pub max_tokens: u32,
     /// Whether the caller wants the streaming path. The loop may still fall back to
     /// non-streaming per the provider's [`jack_provider::Quirks::stream_plan`].
@@ -127,13 +127,21 @@ pub struct AgentConfig {
     pub verify: crate::verify::VerificationSettings,
 }
 
+/// The default output token cap (#313 follow-up): the **observed reference value**, not a guess.
+/// The pinned request capture `conformance/fixtures/provider/request-wire.json` records
+/// `max_tokens: 32000` from the reference on this gateway. A reasoning model bills its hidden
+/// thinking against `max_tokens`: at the old `4096` a child's final turn spent the whole budget
+/// on thinking (15.4–15.9k chars) and returned zero text blocks, so its report never fit and the
+/// run could only be recovered by the report-back nudge.
+pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: String::new(),
             system: Some(JACK_SYSTEM_PROMPT.to_string()),
             max_turns: None,
-            max_tokens: 4096,
+            max_tokens: DEFAULT_MAX_TOKENS,
             stream: true,
             effort: None,
             session_id: None,
@@ -3556,6 +3564,27 @@ mod tests {
     use jack_provider::{
         ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition,
     };
+
+    /// #313 follow-up: the default output cap is the reference-observed `32000`, not `4096`. A
+    /// reasoning model bills its hidden thinking against `max_tokens`; at `4096` a child's final
+    /// turn spent the whole budget on ~4k tokens of thinking and returned zero text blocks, so its
+    /// report never fit. Reading the pinned capture (rather than asserting a literal) keeps the
+    /// shipped default tied to the observation that justifies it.
+    #[test]
+    fn the_default_output_cap_matches_the_pinned_reference_request() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/provider/request-wire.json"
+        );
+        let raw = std::fs::read_to_string(path)
+            .expect("the pinned reference request capture must be present on this base");
+        let capture: Value = serde_json::from_str(&raw).expect("request-wire.json must parse");
+        assert_eq!(
+            Value::from(AgentConfig::default().max_tokens),
+            capture["field_values"]["max_tokens"],
+            "the shipped default must be the observed reference output cap"
+        );
+    }
 
     fn read_file_tool() -> ToolDefinition {
         ToolDefinition {
