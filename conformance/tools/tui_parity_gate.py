@@ -120,6 +120,14 @@ _LAUNCHER = re.compile(r"^\[(?:beast-sage|peering|claude-local)\]")
 # word, and it carries a trailing status ("(Checking work before concluding…… 2/4 · thinking)").
 # Mask the whole line; a side with NO spinner still diverges because the row is absent.
 _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
+# From #319 stage 2 the working status is Jack's OWN row (`jack ▸ ▖ Thinking…`) instead of the
+# reference's `✻ <Verb>…`: a lead-anchored `jack ▸ ` marker, a QUADRANT-block spinner glyph, and a
+# verb carrying the trailing ellipsis. It masks to the SAME `<SPINNER>` marker so the declared
+# non-comparison region is identical on both sides. The predicate is deliberately narrow — the
+# quadrant glyph plus the trailing ellipsis — because `jack ▸ ` also opens ordinary reply rows, and
+# a reply swallowed as process noise would hide a real content difference (the self-test's
+# negative arm watches exactly that).
+_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*…\s*$")
 # The assistant's REPLY wording is MODEL OUTPUT, not UI. The gate's mock cannot intercept the
 # local reference (measured: 0 mock hits and a live-model greeting, because the reference's own
 # configured endpoint wins over ANTHROPIC_BASE_URL), so the words differ run to run and would make
@@ -240,7 +248,7 @@ def normalise(text: str) -> list[str]:
             if not out or out[-1] != "<ART>":
                 out.append("<ART>")        # ONE marker for the whole mark (3-row or 1-row form)
             continue
-        if _SPINNER.match(line):
+        if _SPINNER.match(line) or _SPINNER_JACK.match(line):
             in_reply = False
             out.append("<SPINNER>")
             continue
@@ -1037,6 +1045,22 @@ def self_test():
         ok("a missing spinner row still diverges (masking is not 'always equal')")
     else:
         bad("an absent spinner row must remain a divergence")
+
+    # #319 stage 2's status row must collapse to the SAME marker, so the two trees compare; and it
+    # must NOT reach into reply rows that merely share the `jack ▸ ` lead.
+    if normalise("jack ▸ ▖ Thinking…") == normalise("✻ Cogitating…"):
+        ok("#319 status row masks to the SAME <SPINNER> marker as the reference's")
+    else:
+        bad("the #319 status row must collapse to <SPINNER>")
+    jr = "\n".join(normalise("jack ▸ hello world"))
+    if "<SPINNER>" not in jr and "hello world" in jr:
+        ok("a jack reply row stays content, not <SPINNER> (the mask is glyph-specific)")
+    else:
+        bad(f"a jack reply row was wrongly masked or lost: {jr}")
+    if normalise("jack ▸ ▖ Thinking…") != normalise(""):
+        ok("a missing #319 status row still diverges (masking is not 'always equal')")
+    else:
+        bad("an absent #319 status row must remain a divergence")
 
     # ...but NOT screen content.
     c = normalise("❯ hello world\n> bye")
