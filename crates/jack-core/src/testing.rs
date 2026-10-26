@@ -13,6 +13,7 @@ use jack_provider::{Event, EventStream, Provider, ProviderError, Quirks, Request
 use serde_json::Value;
 
 use crate::agent::{ToolOutput, ToolRunner};
+use crate::MutexExt;
 
 /// A [`Provider`] that replays scripted turns, one [`Provider::stream`] call per script.
 #[derive(Debug, Default)]
@@ -48,11 +49,11 @@ impl StubProvider {
 
     /// The requests received so far, in order — e.g. to assert a retry set `stream = false`.
     pub fn requests(&self) -> Vec<Request> {
-        self.requests.lock().unwrap().clone()
+        self.requests.lock_ok().clone()
     }
 
     fn push_frames(&mut self, frames: Vec<Result<Event, ProviderError>>) {
-        self.scripts.lock().unwrap().push_back(frames);
+        self.scripts.lock_ok().push_back(frames);
     }
 }
 
@@ -66,8 +67,8 @@ impl Provider for StubProvider {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-        self.requests.lock().unwrap().push(request);
-        let frames = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+        self.requests.lock_ok().push(request);
+        let frames = self.scripts.lock_ok().pop_front().unwrap_or_default();
         Ok(Box::pin(futures_util::stream::iter(frames)))
     }
 }

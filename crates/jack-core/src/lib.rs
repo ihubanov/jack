@@ -45,6 +45,9 @@ pub mod hooks;
 // §13 memory capture at turn/task completion (#303 S2): the record shape and the fail-soft write
 // path. The transport is a caller-supplied sink; the core never depends on the memory crate.
 pub mod memory;
+// #326: the ONE poison-recovery policy for locks on shared session state. Every acquisition
+// goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
+mod mutex;
 pub mod prompt;
 pub mod session;
 mod stop;
@@ -83,6 +86,7 @@ pub use memory::{
     MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit, MEMORY_NUDGE,
     MEMORY_UNAVAILABLE_NOTICE,
 };
+pub use mutex::MutexExt;
 pub use stop::{StopCondition, TurnOutcome};
 pub use tasks::{TaskEntry, TaskProgress, TaskRegistry, TaskStatus};
 pub use team::{

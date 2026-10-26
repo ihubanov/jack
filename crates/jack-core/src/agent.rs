@@ -28,6 +28,7 @@ use jack_dynmem::HistoryItem;
 use crate::deferred::{ToolSelection, ToolSelector};
 use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
 use crate::memory::{MemoryCapture, MEMORY_NUDGE};
+use crate::MutexExt;
 use crate::stop::{StopCondition, TurnOutcome};
 use crate::tasks::TaskRegistry;
 
@@ -456,7 +457,7 @@ pub struct NotificationChannel {
 
 impl std::fmt::Debug for NotificationChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let pending = self.queue.lock().map(|queue| queue.len()).unwrap_or(0);
+        let pending = self.queue.lock_ok().len();
         f.debug_struct("NotificationChannel")
             .field("pending", &pending)
             .finish_non_exhaustive()
@@ -476,30 +477,21 @@ impl NotificationChannel {
     /// #306 S2: no wake fires here. The dispatcher calls [`crate::TaskRegistry::finish`] **after**
     /// this deposit, and the registry's one waker wakes the driver once the report is queued.
     pub fn notify(&self, notification: CompletionNotification) {
-        self.queue
-            .lock()
-            .expect("notification queue poisoned")
-            .push(notification.clone());
-        self.evidence
-            .lock()
-            .expect("notification evidence poisoned")
-            .push(notification);
+        self.queue.lock_ok().push(notification.clone());
+        self.evidence.lock_ok().push(notification);
     }
 
     /// Take every pending notification, oldest first (called by the lead). Does **not** clear the
     /// retained evidence — the full reports stay retrievable via [`Self::retained`].
     #[must_use]
     pub fn drain(&self) -> Vec<CompletionNotification> {
-        std::mem::take(&mut *self.queue.lock().expect("notification queue poisoned"))
+        std::mem::take(&mut *self.queue.lock_ok())
     }
 
     /// Whether any report is pending, without taking it.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue
-            .lock()
-            .expect("notification queue poisoned")
-            .is_empty()
+        self.queue.lock_ok().is_empty()
     }
 
     /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
@@ -507,8 +499,7 @@ impl NotificationChannel {
     #[must_use]
     pub fn retained(&self, handle_id: &str) -> Option<CompletionNotification> {
         self.evidence
-            .lock()
-            .expect("notification evidence poisoned")
+            .lock_ok()
             .iter()
             .rev()
             .find(|n| n.handle.id == handle_id)
@@ -576,24 +567,21 @@ impl PromptQueue {
 
     /// Deposit a prompt submitted while a turn was running (called by the REPL).
     pub fn enqueue(&self, prompt: QueuedPrompt) {
-        self.queue
-            .lock()
-            .expect("prompt queue poisoned")
-            .push(prompt);
+        self.queue.lock_ok().push(prompt);
     }
 
     /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything
     /// — the caller filters against what it has already surfaced this turn.
     #[must_use]
     pub fn peek(&self) -> Vec<QueuedPrompt> {
-        self.queue.lock().expect("prompt queue poisoned").clone()
+        self.queue.lock_ok().clone()
     }
 
     /// Remove and return the oldest pending prompt — the REPL calls this to give it **its own
     /// turn** once the current one settles. `None` when the queue is empty.
     #[must_use]
     pub fn take_one(&self) -> Option<QueuedPrompt> {
-        let mut queue = self.queue.lock().expect("prompt queue poisoned");
+        let mut queue = self.queue.lock_ok();
         if queue.is_empty() {
             None
         } else {
@@ -604,13 +592,13 @@ impl PromptQueue {
     /// How many prompts are pending.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("prompt queue poisoned").len()
+        self.queue.lock_ok().len()
     }
 
     /// Whether the queue is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue.lock().expect("prompt queue poisoned").is_empty()
+        self.queue.lock_ok().is_empty()
     }
 }
 
@@ -2160,7 +2148,7 @@ impl Agent {
         // #201: the cue is resolved on every request — below the fold budget too — because the
         // tier's standing/pins/done block is ranked against the live ask.
         let cue = {
-            let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
+            let mut cache = self.fold_cache.lock_ok();
             jack_dynmem::resolve_cue(messages, &thread, &mut cache)
         };
         // Shape first: a fold may build or reuse the cached prefix, and the memory block is a delta
@@ -2191,7 +2179,7 @@ impl Agent {
             self.set_prefix_ids(Vec::new());
             return messages.to_vec();
         }
-        let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
+        let mut cache = self.fold_cache.lock_ok();
         // #303 S4 (note 15730): a cached stable prefix is reused verbatim — it is re-built **only**
         // when the verbatim tail has to lose items to its token cap. A new cue alone never rebuilds
         // it, so two requests that did not re-fold carry byte-identical prefix bytes.
@@ -2225,8 +2213,7 @@ impl Agent {
             // additive; with no tier (or expansion off) this is the plain cue path.
             let anchors: Vec<String> = match self.thread_state.as_ref() {
                 Some(state) => state
-                    .lock()
-                    .expect("thread tier poisoned")
+                    .lock_ok()
                     .pins()
                     .iter()
                     .map(|p| p.text.clone())
@@ -2249,7 +2236,7 @@ impl Agent {
             // to prevent. A key that is already set also means the memo still corresponds to it,
             // so leaving it alone keeps the memo and the key consistent.
             {
-                let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+                let mut st = self.mid_turn.lock_ok();
                 if st.last_cue.is_none() {
                     st.last_cue = Some(cue_change_key(cue));
                 }
@@ -2266,7 +2253,7 @@ impl Agent {
             // of the session (the prefix is rebuilt only on a re-fold).
             let (merged, pin_ids) = match self.thread_state.as_ref() {
                 Some(state) => {
-                    let mut st = state.lock().expect("thread tier poisoned");
+                    let mut st = state.lock_ok();
                     // #221 slice 8: the tier's own groups-aware entry point — identical to
                     // `inject_pins_first` when groups are off (or no head is classified), and the
                     // active-group render (advancing the read-time cursor) when they are on.
@@ -2389,7 +2376,7 @@ impl Agent {
     /// #201: record the ids the cached stable prefix carries, so the per-request memory block is
     /// the delta against it and never a duplicate.
     fn set_prefix_ids(&self, ids: Vec<String>) {
-        let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+        let mut st = self.mid_turn.lock_ok();
         st.prefix_ids = ids.into_iter().collect();
     }
 
@@ -2409,7 +2396,7 @@ impl Agent {
         out: &mut Vec<Message>,
     ) {
         let prefix_ids = {
-            let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+            let st = self.mid_turn.lock_ok();
             st.prefix_ids.clone()
         };
         // #201: an item whose own source text is already **verbatim** in the transcript must not
@@ -2426,7 +2413,7 @@ impl Agent {
             .collect();
         if let Some(state) = self.thread_state.as_ref() {
             let block: Vec<jack_dynmem::RecalledItem> = {
-                let st = state.lock().expect("thread tier poisoned");
+                let st = state.lock_ok();
                 // The frame must never be truncated by the recall cap: one standing item + at most
                 // MAX_PINS live pins + one done-ledger item. `DEFAULT_CAP` (8) would drop the done
                 // ledger at a full pin set, which is exactly the read gap #201 closes.
@@ -2458,7 +2445,7 @@ impl Agent {
             }
         }
         let memo = {
-            let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+            let st = self.mid_turn.lock_ok();
             st.memo.clone()
         };
         if let Some(items) = memo {
@@ -2471,7 +2458,7 @@ impl Agent {
             // #324: a turn is many requests and the memo is rebuilt on each, so an item would be
             // restated on every round. Cue each id once; the set is cleared at the turn boundary.
             let (fresh, already) = {
-                let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+                let mut st = self.mid_turn.lock_ok();
                 let mut already = 0usize;
                 let fresh: Vec<jack_dynmem::RecalledItem> = items
                     .into_iter()
@@ -2549,7 +2536,7 @@ impl Agent {
     /// turn's first request re-runs recall for its own cue. The prefix ids are NOT cleared — the
     /// cached prefix survives the turn boundary and remains the delta baseline.
     fn reset_mid_turn(&self) {
-        let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+        let mut st = self.mid_turn.lock_ok();
         st.last_cue = None;
         st.memo = None;
         // #324: the once-per-turn cue budget is a TURN property — the next turn re-cues freely.
@@ -2581,7 +2568,7 @@ impl Agent {
         }
         let change_key = cue_change_key(&cue);
         {
-            let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+            let st = self.mid_turn.lock_ok();
             // #201: the cue alone is the key. A pin write must not cause a second recall — the pin
             // rides `<memory>` on the next request, and only a subject change invalidates the memo.
             if st.last_cue.as_deref() == Some(change_key.as_str()) {
@@ -2600,8 +2587,7 @@ impl Agent {
         // #222: anchor on the resolved pins too — the same anchors the fold uses.
         let anchors: Vec<String> = match self.thread_state.as_ref() {
             Some(state) => state
-                .lock()
-                .expect("thread tier poisoned")
+                .lock_ok()
                 .pins()
                 .iter()
                 .map(|p| p.text.clone())
@@ -2613,7 +2599,7 @@ impl Agent {
         // Never re-inject what the cached prefix already carries. The key is recorded either way:
         // an empty answer for this cue must not be re-asked on the next request.
         let prefix_ids = {
-            let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+            let st = self.mid_turn.lock_ok();
             st.prefix_ids.clone()
         };
         let items: Vec<jack_dynmem::RecalledItem> = items
@@ -2621,14 +2607,14 @@ impl Agent {
             .filter(|item| !prefix_ids.contains(&item.id))
             .collect();
         {
-            let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+            let mut st = self.mid_turn.lock_ok();
             st.last_cue = Some(change_key);
         }
         if items.is_empty() {
             // The cue moved and the store has nothing for it: the previous cue's memo must not
             // keep riding as if it were still relevant.
             {
-                let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+                let mut st = self.mid_turn.lock_ok();
                 st.memo = None;
             }
             self.mid_turn_debug(&thread, "skipped reason=empty");
@@ -2646,7 +2632,7 @@ impl Agent {
         );
         // Stored unrendered: `append_memory_blocks` drops any item already verbatim in the
         // transcript before it renders the memo (the #201 no-duplication rule).
-        let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+        let mut st = self.mid_turn.lock_ok();
         st.memo = Some(items);
     }
 
@@ -2667,7 +2653,7 @@ impl Agent {
         let Some(thread) = self.main_thread() else {
             return;
         };
-        let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
+        let mut cache = self.fold_cache.lock_ok();
         let _ = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
     }
 
@@ -2712,14 +2698,14 @@ impl Agent {
         let sink = self.dynmem_debug.clone();
         // Cheap pre-check so a turn already judged never spawns a thread. The state re-checks under
         // its lock in `observe_turn`, which is the authoritative guard against double-judging.
-        if state.lock().expect("thread tier poisoned").seen(&turn_id) {
+        if state.lock_ok().seen(&turn_id) {
             return;
         }
         let capture = self.memory.clone();
         let _ = std::thread::Builder::new()
             .name("jack-thread-tier".to_string())
             .spawn(move || {
-                let mut st = state.lock().expect("thread tier poisoned");
+                let mut st = state.lock_ok();
                 let update = st.observe_turn(&turn_id, &text, judge.as_ref());
                 jack_dynmem::log_pins(sink.as_deref(), &session, "main", st.pins());
                 // #303 S2b: the `per_turn` capture point — the pin this turn just judged, written
@@ -3905,25 +3891,25 @@ mod tests {
         }
 
         fn events(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
+            self.0.lock_ok().clone()
         }
     }
 
     impl TurnObserver for RecordingObserver {
         fn text_delta(&self, text: &str) {
-            self.0.lock().unwrap().push(format!("text:{text}"));
+            self.0.lock_ok().push(format!("text:{text}"));
         }
 
         fn text_done(&self) {
-            self.0.lock().unwrap().push("text_done".into());
+            self.0.lock_ok().push("text_done".into());
         }
 
         fn thinking_delta(&self, text: &str) {
-            self.0.lock().unwrap().push(format!("thinking:{text}"));
+            self.0.lock_ok().push(format!("thinking:{text}"));
         }
 
         fn thinking_done(&self) {
-            self.0.lock().unwrap().push("thinking_done".into());
+            self.0.lock_ok().push("thinking_done".into());
         }
 
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
@@ -3936,13 +3922,12 @@ mod tests {
             } else {
                 detail.to_string()
             };
-            self.0.lock().unwrap().push(format!("retry:{tag}"));
+            self.0.lock_ok().push(format!("retry:{tag}"));
         }
 
         fn usage(&self, input_tokens: u32, output_tokens: u32) {
             self.0
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .push(format!("usage:{input_tokens}:{output_tokens}"));
         }
     }
@@ -4169,7 +4154,7 @@ mod tests {
         #[async_trait]
         impl ToolRunner for RecordingRunner {
             async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
-                self.0.lock().unwrap().push(call_id.to_string());
+                self.0.lock_ok().push(call_id.to_string());
                 ToolOutput {
                     content: "ok".into(),
                     blocks: None,
@@ -4217,7 +4202,7 @@ mod tests {
         );
         agent.run(vec![]).await.expect("stub turn runs");
         assert_eq!(
-            *seen.lock().unwrap(),
+            *seen.lock_ok(),
             vec!["call_a", "call_b"],
             "the runner must see the provider's own ids, in order"
         );
@@ -4414,7 +4399,7 @@ mod tests {
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
         fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
         fn notice(&self, text: &str) {
-            self.0.lock().unwrap().push(text.to_string());
+            self.0.lock_ok().push(text.to_string());
         }
     }
 
@@ -4508,7 +4493,7 @@ mod tests {
             other => panic!("expected tool result, got {other:?}"),
         }
 
-        let notices = observer.0.lock().unwrap().clone();
+        let notices = observer.0.lock_ok().clone();
         assert_eq!(notices.len(), 1, "exactly one stand-down notice");
         let notice = &notices[0];
         assert!(notice.contains("refused 3 local tool calls"), "{notice}");
@@ -6718,12 +6703,12 @@ mod tests {
 
         let state = agent.thread_state.clone().expect("tier armed");
         for _ in 0..200 {
-            if !state.lock().unwrap().pins().is_empty() {
+            if !state.lock_ok().pins().is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let pins = state.lock().unwrap().pins().to_vec();
+        let pins = state.lock_ok().pins().to_vec();
         assert_eq!(pins.len(), 1, "the objective turn must be pinned");
         assert_eq!(pins[0].text, "rename the crate", "the pin is VERBATIM");
     }
@@ -6758,8 +6743,7 @@ mod tests {
                 .thread_state
                 .clone()
                 .expect("tier armed")
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .pins()
                 .is_empty(),
             "invariant 1: a sub-agent must never pin its task prompt as the user's objective"
@@ -7016,9 +7000,9 @@ mod tests {
             query_text: &str,
             _k: usize,
         ) -> Vec<jack_dynmem::RecalledItem> {
-            self.queries.lock().unwrap().push(query_text.to_string());
+            self.queries.lock_ok().push(query_text.to_string());
             let n = {
-                let mut calls = self.calls.lock().unwrap();
+                let mut calls = self.calls.lock_ok();
                 *calls += 1;
                 *calls
             };
@@ -7056,7 +7040,7 @@ mod tests {
             query_text: &str,
             _k: usize,
         ) -> Vec<jack_dynmem::RecalledItem> {
-            self.queries.lock().unwrap().push(query_text.to_string());
+            self.queries.lock_ok().push(query_text.to_string());
             (0..self.items)
                 .map(|i| jack_dynmem::RecalledItem {
                     id: format!("st-{i}"),
@@ -7154,8 +7138,7 @@ mod tests {
 
         agent.mid_turn_recall(&history, "the fallback ask");
         let cue_count = queries
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .filter(|q| q.contains("NEWFILE"))
             .count();
@@ -7188,8 +7171,7 @@ mod tests {
 
         agent.mid_turn_recall(&history, "the fallback ask");
         let cue_count = queries
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .filter(|q| q.contains("NEWFILE"))
             .count();
@@ -7270,8 +7252,7 @@ mod tests {
         );
         assert_eq!(
             queries
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .iter()
                 .filter(|q| q.contains("SECONDBATCH"))
                 .count(),
@@ -7346,7 +7327,7 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-s4p:u9",
             "pin the release checklist",
             &ObjectiveJudge,
@@ -7400,7 +7381,7 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-201:u1",
             "objective ALPHA: ship the read path",
             &ObjectiveJudge,
@@ -7483,11 +7464,7 @@ mod tests {
         // The store itself was asked about the NEW subject (the debug line carries counts, never
         // tool-result text — a debug file must not become a content leak).
         assert!(
-            queries
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|q| q.contains("NEWFILE")),
+            queries.lock_ok().iter().any(|q| q.contains("NEWFILE")),
             "the recall cue must be the new tool-result subject"
         );
     }
@@ -7588,26 +7565,26 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock().unwrap().set_standing(vec![s4_pin(
+        tier.lock_ok().set_standing(vec![s4_pin(
             "thread://identity",
             "Identity: core lane, terse status lines.",
             "identity",
             0,
         )]);
         // ALPHA's text is the verbatim user turn below: it must NOT be re-injected.
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-201-verbatim:u1",
             "objective ALPHA: ship the read path",
             &ObjectiveJudge,
         );
         // BRAVO: a second live pin (not verbatim) plus a retiring third turn, so the done ledger
         // is non-empty and its aggregate text is exercised by the same filter.
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-201-verbatim:u2",
             "objective BRAVO: rotate the keys",
             &ObjectiveJudge,
         );
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-201-verbatim:u3",
             "objective BRAVO rotate the keys now",
             &RetiringJudge,
@@ -7688,8 +7665,7 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock()
-            .unwrap()
+        tier.lock_ok()
             .observe_turn("sess-201-tail:u9", &tail_text, &ObjectiveJudge);
         let second = agent.request_messages(&history);
         assert_eq!(
@@ -7706,7 +7682,7 @@ mod tests {
 
         // Control: a pin whose text is nowhere in the transcript still rides the delta. Without
         // this arm the assertion above would pass on a delta that never renders anything.
-        tier.lock().unwrap().observe_turn(
+        tier.lock_ok().observe_turn(
             "sess-201-tail:u10",
             "objective CHARLIE: a fresh objective with no transcript source",
             &ObjectiveJudge,
@@ -7757,7 +7733,7 @@ mod tests {
             "an above-budget request folds, so the prefix carries the recall"
         );
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock_ok(),
             1,
             "the fold recall answers the cue; the mid-turn fallback must not ask the same cue again"
         );
@@ -7766,7 +7742,7 @@ mod tests {
         let second = agent.request_messages(&history);
         assert_eq!(second[0], first[0], "the cached prefix is reused verbatim");
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock_ok(),
             1,
             "a cached prefix with an unchanged cue must not re-query the store"
         );
@@ -7808,13 +7784,13 @@ mod tests {
             is_meta: false,
         });
         agent.mid_turn_recall(&history, "the fallback ask");
-        let first = *calls.lock().unwrap();
+        let first = *calls.lock_ok();
         assert_eq!(first, 1, "the first request on a batch asks the store once");
 
         // Same batch again: exactly one query, not two.
         agent.mid_turn_recall(&history, "the fallback ask");
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock_ok(),
             1,
             "two model calls on the SAME batch must ask the store exactly once"
         );
@@ -7824,8 +7800,7 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed")
-            .lock()
-            .unwrap()
+            .lock_ok()
             .observe_turn(
                 "sess-201-key:u1",
                 "objective DELTA: pin without recalling",
@@ -7833,7 +7808,7 @@ mod tests {
             );
         agent.mid_turn_recall(&history, "the fallback ask");
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock_ok(),
             1,
             "a pin write must not cause a second recall"
         );
@@ -7851,7 +7826,7 @@ mod tests {
         });
         agent.mid_turn_recall(&history, "the fallback ask");
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock_ok(),
             2,
             "a new tool-result subject re-runs recall exactly once"
         );
@@ -7879,8 +7854,7 @@ mod tests {
 
         let cue_count = |needle: &str| {
             queries
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .iter()
                 .filter(|q| q.contains(needle))
                 .count()
@@ -7970,7 +7944,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ToolSelector for ScriptedSelector {
         async fn begin_turn(&self, _key: u64, request: &str) -> ToolSelection {
-            self.begins.lock().unwrap().push(request.to_string());
+            self.begins.lock_ok().push(request.to_string());
             ToolSelection {
                 loaded: self.loaded.iter().cloned().collect(),
                 stubs: self.stubs.clone(),
@@ -7979,7 +7953,7 @@ mod tests {
         }
 
         fn mark_used(&self, name: &str) {
-            self.used.lock().unwrap().push(name.to_string());
+            self.used.lock_ok().push(name.to_string());
         }
 
         fn direct_call_hint(&self, name: &str) -> Option<String> {
@@ -7988,7 +7962,7 @@ mod tests {
         }
 
         fn end_turn(&self) {
-            *self.ends.lock().unwrap() += 1;
+            *self.ends.lock_ok() += 1;
         }
     }
 
@@ -8000,7 +7974,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ToolRunner for RecordingRunner {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
-            self.calls.lock().unwrap().push(tool.to_string());
+            self.calls.lock_ok().push(tool.to_string());
             ToolOutput {
                 content: "ok".into(),
                 blocks: None,
@@ -8063,7 +8037,7 @@ mod tests {
         let system = request.system.as_deref().unwrap_or_default();
         assert!(system.contains("<available-deferred-tools>"), "{system}");
         assert!(system.contains("- web_search"), "{system}");
-        assert_eq!(*selector.ends.lock().unwrap(), 1);
+        assert_eq!(*selector.ends.lock_ok(), 1);
     }
 
     #[tokio::test]
@@ -8114,7 +8088,7 @@ mod tests {
             .await;
 
         assert!(
-            calls.lock().unwrap().is_empty(),
+            calls.lock_ok().is_empty(),
             "refused call reached the runner"
         );
         let requests = provider.requests();

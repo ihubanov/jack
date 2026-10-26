@@ -504,6 +504,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MutexExt;
 
     fn fixture(name: &str) -> Value {
         let raw = std::fs::read_to_string(format!(
@@ -617,8 +618,7 @@ mod tests {
     impl UdsTransport for FakeUds {
         fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String> {
             self.delivered
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .push((socket_path.to_string(), text.to_string()));
             if self.ok {
                 Ok(())
@@ -646,7 +646,7 @@ mod tests {
             json!("“hello” → uds:/tmp/jack-1000/42.sock")
         );
 
-        let delivered = transport.delivered.lock().unwrap();
+        let delivered = transport.delivered.lock_ok();
         assert_eq!(
             delivered.as_slice(),
             &[(

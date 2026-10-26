@@ -23,6 +23,8 @@ use std::sync::Mutex;
 
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 
+use crate::MutexExt;
+
 /// Requests shorter than this are acknowledgements or steering, never work (spec :424).
 pub const MIN_REQUEST_CHARS: usize = 25;
 /// Spawn cap before `always` mode switches to "reuse an idle teammate" (spec :424).
@@ -577,16 +579,16 @@ impl DispatchState {
         self.armed.store(false, Ordering::SeqCst);
         self.handed_off.store(false, Ordering::SeqCst);
         self.refusals.store(0, Ordering::SeqCst);
-        *self.directive.lock().unwrap() = None;
-        *self.mode.lock().unwrap() = None;
-        *self.score.lock().unwrap() = None;
+        *self.directive.lock_ok() = None;
+        *self.mode.lock_ok() = None;
+        *self.score.lock_ok() = None;
     }
 
     /// Arm the directive for this turn.
     pub fn arm(&self, mode: &str, score: Option<f64>, directive: Option<String>) {
-        *self.directive.lock().unwrap() = directive;
-        *self.mode.lock().unwrap() = Some(mode.to_string());
-        *self.score.lock().unwrap() = score;
+        *self.directive.lock_ok() = directive;
+        *self.mode.lock_ok() = Some(mode.to_string());
+        *self.score.lock_ok() = score;
         self.armed.store(true, Ordering::SeqCst);
     }
 
@@ -594,13 +596,13 @@ impl DispatchState {
     pub fn stand_down(&self) {
         self.handed_off.store(true, Ordering::SeqCst);
         self.armed.store(false, Ordering::SeqCst);
-        *self.directive.lock().unwrap() = None;
+        *self.directive.lock_ok() = None;
     }
 
     /// After [`MAX_REFUSALS`]: let the local work happen, directive gone.
     pub fn fail_open(&self) {
         self.armed.store(false, Ordering::SeqCst);
-        *self.directive.lock().unwrap() = None;
+        *self.directive.lock_ok() = None;
     }
 
     /// Whether the directive is currently injected.
@@ -618,7 +620,7 @@ impl DispatchState {
     /// The directive to append to the system prompt, if armed.
     #[must_use]
     pub fn directive(&self) -> Option<String> {
-        self.directive.lock().unwrap().clone()
+        self.directive.lock_ok().clone()
     }
 
     /// Count one refusal; returns the running total.
@@ -635,13 +637,13 @@ impl DispatchState {
     /// The armed mode's trace spelling.
     #[must_use]
     pub fn mode(&self) -> Option<String> {
-        self.mode.lock().unwrap().clone()
+        self.mode.lock_ok().clone()
     }
 
     /// The judge's score, when one was asked.
     #[must_use]
     pub fn score(&self) -> Option<f64> {
-        *self.score.lock().unwrap()
+        *self.score.lock_ok()
     }
 }
 

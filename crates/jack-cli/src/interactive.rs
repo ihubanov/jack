@@ -41,7 +41,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
-use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome};
+use jack_core::{
+    Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
+};
 use jack_perm::{Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
@@ -787,7 +789,7 @@ pub async fn run_interactive(
         None
     };
     let mut history = match session.as_ref() {
-        Some(session) => match session.lock().unwrap().history() {
+        Some(session) => match session.lock_ok().history() {
             Ok(history) => history,
             Err(err) => {
                 eprintln!("error: session: {err}");
@@ -1215,7 +1217,7 @@ pub async fn run_interactive(
                         is_meta: false,
                     });
                     if let Some(session) = session.as_ref() {
-                        if let Err(err) = session.lock().unwrap().record_prompt(&text) {
+                        if let Err(err) = session.lock_ok().record_prompt(&text) {
                             eprintln!("error: session: {err}");
                         }
                     }
@@ -1251,7 +1253,7 @@ pub async fn run_interactive(
                 let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
                 // #319: point the tool runner at THIS turn's channel; the sink it builds tags each
                 // chunk with the call id, so a tool's output streams into its own live card.
-                *live_output.lock().unwrap() = Some(ui_tx.clone());
+                *live_output.lock_ok() = Some(ui_tx.clone());
                 // #290: the durable-tool-round seam. `written` is the high-water mark of messages
                 // this turn has committed (it starts at the post-prompt history length); the
                 // observer advances it from the turn thread, and the driver resumes from it at the
@@ -1381,7 +1383,7 @@ pub async fn run_interactive(
                 }
                 // #319: the turn is over; a late chunk must not hold the channel open or leak
                 // into the next turn's card.
-                *live_output.lock().unwrap() = None;
+                *live_output.lock_ok() = None;
                 drop(ui_tx);
                 match outcome {
                     None => {
@@ -1426,7 +1428,7 @@ pub async fn run_interactive(
                         // identical.
                         abandoned.store(true, Ordering::SeqCst);
                         if let Some(session) = session.as_ref() {
-                            let mut session = session.lock().unwrap();
+                            let mut session = session.lock_ok();
                             match session.history() {
                                 Ok(disk) => history = disk,
                                 Err(err) => eprintln!("error: session: {err}"),
@@ -1449,7 +1451,7 @@ pub async fn run_interactive(
                         // `failed` label is only the fallback when no cause is known.
                         let detail = result.outcome.failure_detail(result.turns);
                         if let Some(session) = session.as_ref() {
-                            let mut session = session.lock().unwrap();
+                            let mut session = session.lock_ok();
                             // The observer already journaled every completed tool round; resume at
                             // its high-water mark so nothing is written twice. A user turn's
                             // opening message was written by `record_prompt` (at `start`), so its
@@ -1501,8 +1503,7 @@ pub async fn run_interactive(
                             // failed turn is still reported to the user below.
                             if !autonomous {
                                 if let Err(record_err) = session
-                                    .lock()
-                                    .unwrap()
+                                    .lock_ok()
                                     .record_last_prompt_with_detail(&text, Some(&detail))
                                 {
                                     eprintln!("error: session: {record_err}");
@@ -1687,7 +1688,7 @@ struct AgentTreeObserver {
 
 impl AgentTreeObserver {
     fn send(&self, event: UiEvent) {
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+        if let Some(tx) = self.tx.lock_ok().as_ref() {
             // A dropped receiver (the turn was cancelled) is the expected, silent case.
             let _ = tx.send(event);
         }
@@ -1784,7 +1785,7 @@ impl jack_core::TurnObserver for LiveObserver {
         if start >= messages.len() {
             return;
         }
-        let mut session = journal.session.lock().unwrap();
+        let mut session = journal.session.lock_ok();
         // Re-check UNDER the lock: a cancel that took the lock first has already appended its
         // marker, and a round must never follow it.
         if journal.abandoned.load(Ordering::SeqCst) {
@@ -2593,7 +2594,7 @@ impl ToolRunner for SessionRunner {
         // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
         // observer-less paths). Display-only — the final result still reaches the model unchanged.
         let output: Option<jack_tools::OutputSink> =
-            self.live_output.lock().unwrap().clone().map(|tx| {
+            self.live_output.lock_ok().clone().map(|tx| {
                 let call = call_id.to_string();
                 std::sync::Arc::new(move |chunk: &str| {
                     let _ = tx.send(UiEvent::ToolOutputDelta {
@@ -2682,7 +2683,7 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, call_id: &str, _name: &str, _input: &Value) {
-            self.0.lock().unwrap().push(call_id.to_string());
+            self.0.lock_ok().push(call_id.to_string());
         }
         fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
     }
@@ -2775,7 +2776,7 @@ mod tests {
             "each ask must carry the provider's own call id"
         );
         assert_eq!(
-            *observer.0.lock().unwrap(),
+            *observer.0.lock_ok(),
             seen,
             "the dialog must answer with the id the loop announced for that call"
         );
