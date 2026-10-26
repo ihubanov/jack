@@ -1443,7 +1443,7 @@ fn herdr_register_refuses_without_a_pane_178() {
 }
 
 // #329 item 2: an interactive launch that supplies a flag it cannot honour SAYS SO, once, on
-// stderr. The flag stays accepted (the reference accepts it, so a refusal would break
+// stderr. The flag stays accepted (users already pass it, so a refusal would break
 // habit-passers) — but it is never silently dropped. `--mcp-config` names a missing file, which
 // is a deterministic early exit AFTER the notices, so this arm never reaches a terminal, a
 // provider, or the trust prompt and is identical under every feature set.
@@ -1485,7 +1485,7 @@ fn interactive_announces_each_flag_it_cannot_honour() {
 }
 
 // The negative control: a `-p` run supplies the same flags and gets NO notice — the print path
-// silently accepts them (as the reference does) instead of announcing. Without this arm a notice
+// silently accepts them instead of announcing. Without this arm a notice
 // printed on every launch would pass.
 #[test]
 fn print_run_does_not_announce_those_flags() {

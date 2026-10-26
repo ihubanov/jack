@@ -1673,7 +1673,7 @@ fn invalid_setting_source(sources: &str) -> Option<&str> {
 /// #329 item 2: the four flags an interactive launch cannot honour — `--json-schema` is
 /// print-only; `--fallback-model` applies to print and held sessions (the shared `prepare` binds
 /// it on both paths); `--name` and `--messaging-socket-path` are for held sessions. Interactive
-/// keeps accepting all four (the reference does, so a refusal would break habit-passers), but it
+/// keeps accepting all four (rejecting them would break habit-passers), but it
 /// never drops one SILENTLY: each supplied flag earns exactly one stderr line naming where it
 /// does apply. Detection is presence (`Option::is_some`) — an empty value is still a supplied
 /// flag.

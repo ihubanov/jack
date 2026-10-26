@@ -549,14 +549,17 @@ mod tests {
     #[test]
     fn fatal_input_event_is_distinct_from_quit() {
         let quit = serde_json::to_value(InputEvent::Quit).unwrap();
-        let fatal =
-            serde_json::to_value(InputEvent::Fatal { reason: "terminal input: EIO".into() })
-                .unwrap();
+        let fatal = serde_json::to_value(InputEvent::Fatal {
+            reason: "terminal input: EIO".into(),
+        })
+        .unwrap();
         assert_eq!(quit["type"], "quit");
         assert_eq!(fatal["type"], "fatal");
         assert_eq!(
             serde_json::from_value::<InputEvent>(fatal).unwrap(),
-            InputEvent::Fatal { reason: "terminal input: EIO".into() }
+            InputEvent::Fatal {
+                reason: "terminal input: EIO".into()
+            }
         );
     }
 
