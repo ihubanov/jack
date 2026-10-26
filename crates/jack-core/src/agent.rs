@@ -422,6 +422,13 @@ pub const REPORT_MARKER: &str = "[background subagent";
 /// written before typed records existed.
 pub const TEAMS_ENDED_MARKER: &str = "[teams-ended]";
 
+// #328: the marker bytes **frozen at the pre-typed transcript format**. The legacy fallback scans
+// for these exact strings, never for the public display constants, so renaming or re-wording a
+// marker cannot change resume on transcripts already on disk.
+const LEGACY_SPAWNED_MARKER: &str = "Spawned background subagent";
+const LEGACY_REPORT_MARKER: &str = "[background subagent";
+const LEGACY_TEAMS_ENDED_MARKER: &str = "[teams-ended]";
+
 impl CompletionNotification {
     /// The block the lead folds into its context: the spawn it is attributable to, then the
     /// **summarised** report — never the child's output at its original length.
@@ -2995,7 +3002,7 @@ impl Agent {
             && messages.iter().any(|message| {
                 message.content.iter().any(|block| {
                     matches!(block, ContentBlock::Text { text }
-                        if text.contains(TEAMS_ENDED_MARKER))
+                        if text.contains(LEGACY_TEAMS_ENDED_MARKER))
                 })
             });
         if already_typed || already_text {
@@ -3115,7 +3122,9 @@ pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
     // in the typed format and marker text is never scanned — so a tool result that merely quotes
     // `SPAWNED_MARKER`, or a model turn that quotes `REPORT_MARKER`, cannot add a phantom
     // teammate or mark a live one reported. Text scanning remains only for a transcript written
-    // entirely before typed records existed, which is what keeps old transcripts resuming.
+    // entirely before typed records existed, and it matches the **frozen pre-#328 bytes**
+    // (`LEGACY_*`), not the public display constants — so renaming a marker cannot change resume
+    // on an old transcript.
     let typed = messages
         .iter()
         .flat_map(|message| &message.content)
@@ -3132,12 +3141,12 @@ pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
                 ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
                 ContentBlock::ToolResult { content, .. } if !typed => {
                     let text = result_text(content);
-                    for (id, description) in marker_payloads(&text, SPAWNED_MARKER) {
+                    for (id, description) in marker_payloads(&text, LEGACY_SPAWNED_MARKER) {
                         spawned.push((id.to_owned(), description.to_owned()));
                     }
                 }
                 ContentBlock::Text { text } if !typed => {
-                    for (id, _) in marker_payloads(text, REPORT_MARKER) {
+                    for (id, _) in marker_payloads(text, LEGACY_REPORT_MARKER) {
                         reported.push(id.to_owned());
                     }
                 }
@@ -5707,6 +5716,48 @@ mod tests {
             }]
         );
         assert!(ended_teammates(&resumed_history(true)).is_empty());
+    }
+
+    #[test]
+    fn a_legacy_transcript_resumes_on_the_frozen_marker_bytes() {
+        // #328: the legacy fallback parses the **pre-#328 bytes**, not the public display
+        // constants. The fixture is built from those historical literals on purpose: if a later
+        // rename/re-wording of `SPAWNED_MARKER`/`REPORT_MARKER` were wired back into the scan,
+        // this transcript would stop resuming and this test would fail.
+        assert_eq!(LEGACY_SPAWNED_MARKER, "Spawned background subagent");
+        assert_eq!(LEGACY_REPORT_MARKER, "[background subagent");
+        assert_eq!(LEGACY_TEAMS_ENDED_MARKER, "[teams-ended]");
+
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    content: Value::String(format!(
+                        "{LEGACY_SPAWNED_MARKER} spawn-7 (\"find the bug\"). It runs while you \
+                         continue."
+                    )),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "any news?".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        assert_eq!(
+            ended_teammates(&history),
+            vec![EndedTeammate {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            }],
+            "the frozen historical bytes still identify the spawn"
+        );
     }
 
     #[tokio::test]

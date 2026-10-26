@@ -41,9 +41,10 @@ pub struct Message {
 /// this record is **additive**: it is the authoritative source when resume decides which
 /// teammates ended, while scanning the marker text remains only as a fallback for transcripts
 /// written before this record existed. A model or tool result that merely *quotes* a marker
-/// string carries no such record, so it can never be mistaken for the real event. Because the
-/// event is a variant (not a prefix), renaming a marker constant no longer changes resume on
-/// transcripts already on disk.
+/// string carries no such record, so it can never be mistaken for the real event. New
+/// transcripts are decided by this record, so the marker wording is display-only; the legacy
+/// fallback in jack-core scans the **frozen pre-#328 bytes**, not the public display constants,
+/// so renaming a constant cannot change resume on a transcript already on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum TranscriptEvent {
