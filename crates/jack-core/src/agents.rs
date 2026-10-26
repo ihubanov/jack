@@ -36,7 +36,6 @@ use crate::agent::{
 };
 use crate::hooks::SubagentHookSeam;
 use crate::stop::TurnOutcome;
-use crate::MutexExt;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -1718,6 +1717,7 @@ mod tests {
     use super::*;
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
+    use crate::MutexExt;
     use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
 
     /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
