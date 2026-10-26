@@ -634,7 +634,7 @@ pub async fn run_interactive(
     // #319: the per-turn UI sender, published here so the runner can stream a running tool's
     // output into the live card. The turn loop installs the channel it creates for the turn and
     // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
-    let live_output: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>> =
+    let live_output: LiveOutputSlot =
         Arc::new(std::sync::Mutex::new(None));
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
@@ -1610,13 +1610,18 @@ struct TurnJournal {
     abandoned: Arc<AtomicBool>,
 }
 
+/// The current turn's live-output slot (#319): a running tool's chunks are sent here so its card
+/// can draw a tail. Published when a turn starts and cleared when it ends, so a late chunk from an
+/// abandoned turn is discarded. `None` between turns, and under headless `-p`.
+type LiveOutputSlot = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>;
+
 /// Forwards sub-agent lifecycle and tool calls into the current turn's UI channel (#319).
 ///
 /// Reads the same per-turn slot the tool-output sink uses, so it is silent between turns and
 /// follows whatever turn is in flight. Only the child's identity, its tool names and its outcome
 /// cross this seam — never its text, which reaches the lead folded as the Agent result.
 struct AgentTreeObserver {
-    tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
+    tx: LiveOutputSlot,
 }
 
 impl AgentTreeObserver {
@@ -2516,7 +2521,7 @@ struct SessionRunner {
     allowed_roots: Vec<PathBuf>,
     /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
     /// live card can draw a tail. `None` between turns (and on a cancelled turn).
-    live_output: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
+    live_output: LiveOutputSlot,
 }
 
 #[async_trait]
@@ -2524,7 +2529,7 @@ impl ToolRunner for SessionRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
         // observer-less paths). Display-only — the final result still reaches the model unchanged.
-        let output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> =
+        let output: Option<jack_tools::OutputSink> =
             self.live_output.lock().unwrap().clone().map(|tx| {
                 let call = call_id.to_string();
                 std::sync::Arc::new(move |chunk: &str| {
@@ -2532,7 +2537,7 @@ impl ToolRunner for SessionRunner {
                         call_id: call.clone(),
                         chunk: chunk.to_string(),
                     });
-                }) as std::sync::Arc<dyn Fn(&str) + Send + Sync>
+                }) as jack_tools::OutputSink
             });
         let ctx = ToolContext {
             workspace_root: self.cwd.clone(),
@@ -2743,7 +2748,7 @@ mod tests {
         }
 
         fn runner(
-            slot: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
+            slot: LiveOutputSlot,
         ) -> SessionRunner {
             let mut set = jack_tools::ToolSet::new();
             set.register(Arc::new(Chatty));
