@@ -1412,6 +1412,7 @@ tui-parity:
           under=[r for r in rows[call[0]+1:] if r.strip()]
           if under:
               assert not under[0].lstrip().startswith(("{", chr(34))), "the layer paints its result flush-left beneath the call: " + repr(under[0][:24])
+          assert any(r.startswith("\u2502") for r in rows[call[0]+1:]), "no \u2502 gutter row beneath the \u00bb call: the #319 layer draws its result body under the gutter (measured col 0 on 99759)"
       else:
           lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r]
           assert lead, "no result lead-in (\u23bf) row beneath the tool call"
