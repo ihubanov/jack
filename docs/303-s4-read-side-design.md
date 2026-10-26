@@ -81,8 +81,16 @@ fallback, at `:2268`). The once-per-turn latch is the key comparison at `:2278`.
   — the synchronous warm store **plus the cross-session decisions tier** (see §2.5), fail-open.
 - the ≤4 items are held in an agent field for the current turn; `request_messages` appends them as a
   **separate meta attachment after the folded prefix and the verbatim tail**, i.e. after the tool
-  results. It is re-appended on every later request in the same turn; the live history is never
-  mutated. Empty results append nothing.
+  results. The live history is never mutated. Empty results append nothing.
+- **An item is cued at most once per turn (#324).** Because the attachment is request-only, the memo
+  is re-derived on *every* request of a turn, so re-appending it unconditionally restated the same
+  items on every round — 168 times in one observed session, including a long-finished instruction the
+  model then treated as current. A per-turn `injected` id set in the same agent field filters the
+  append; the set is cleared at the turn boundary (`reset_mid_turn`), so the next turn re-cues
+  freely. The query latch is untouched: a new subject still re-queries, and its answer is filtered
+  (not re-asked). The witness names the decision: `appended … already=<n> tiers=<tier:count,…>` says
+  which tier chose each item, and `skipped reason=already-cued already=<n>` says why nothing was
+  appended.
 
 ### 2.3 Trusted-continuity header on every injected block
 
