@@ -2,6 +2,7 @@
 # Self-map regen (#314): regenerate `crates/jack-cli/src/generated/self-map.json`.
 #
 #   ops/self-map-regen.sh            # write the artifact from the current tree
+#   ops/self-map-regen.sh --write    # the same, named explicitly
 #   ops/self-map-regen.sh --check    # regenerate into a temp file and compare; RED on drift
 #   JACK_BIN=… ops/self-map-regen.sh # use an already-built binary (the CI drift gate does this,
 #                                    # with `jack` extracted from the release tarball)
@@ -16,7 +17,8 @@
 # `git diff -- path` is blind to an UNTRACKED file, so a missing artifact would pass the drift
 # check vacuously. A missing file makes `cmp` fail here.
 #
-# Exit: 0 GREEN; 1 RED (generator wrote nothing, or the artifact drifted); 2 usage/precondition.
+# Exit: 0 GREEN (--check) or WRITTEN; 1 RED (generator wrote nothing, or the artifact drifted);
+# 2 usage error (an unknown option — the mode is an exact match, never a silent write).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +28,8 @@ ART="crates/jack-cli/src/generated/self-map.json"
 # `webfetch`, ...), so a default-feature binary emits a DIFFERENT `tools` section than the one
 # that ships — and the SHIPPED binary is `--workspace --all-features` (the release build). The
 # map therefore describes that build, and every path here must reproduce it:
-#   * CI drift gate: extract `jack` from the release tarball the `build` job produced.
+#   * CI drift gate: the `conformance` job already builds `--workspace --all-features`; the check
+#     runs on that binary (`JACK_BIN="$CI_PROJECT_DIR/target/debug/jack"`). No second compile.
 #   * Locally: build the same feature set (`--workspace --all-features`), then run it.
 # A plain `cargo run -p jack-cli` (default features) would look like a drift the moment the
 # gate ran, so it is deliberately not offered here.
@@ -39,11 +42,24 @@ run_generator() {
   ./target/debug/jack --dump-self-map
 }
 
-if [ "${1:-}" = "--check" ]; then
-  tmp="$(mktemp)"
-  trap 'rm -f "$tmp"' EXIT
-  run_generator > "$tmp"
-  test -s "$tmp" || { echo "self-map: the generator wrote nothing" >&2; exit 1; }
+# The mode is an EXACT match. An unknown option is a usage error (exit 2), never a silent WRITE: a
+# near-miss flag (`--chek`) used to fall through and OVERWRITE the artifact, which is how a typo in
+# a CI line would ship a corrupted map instead of failing the job.
+case "${1:-}" in
+  --check) MODE=check ;;
+  ""|--write) MODE=write ;;
+  *)
+    echo "usage: ops/self-map-regen.sh [--check|--write]" >&2
+    echo "self-map: unknown option '$1'" >&2
+    exit 2 ;;
+esac
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+run_generator > "$tmp"
+test -s "$tmp" || { echo "self-map: the generator wrote nothing" >&2; exit 1; }
+
+if [ "$MODE" = check ]; then
   if [ ! -f "$ART" ]; then
     echo "self-map: $ART is MISSING — run 'ops/self-map-regen.sh' and commit the artifact" >&2
     exit 1
@@ -57,7 +73,11 @@ if [ "${1:-}" = "--check" ]; then
   exit 0
 fi
 
+# WRITE mode: the artifact is replaced only AFTER a non-empty generation succeeded. Writing
+# straight into $ART (`run_generator > "$ART"`) truncated the committed file the instant the
+# generator started, so a failing generator left a 0-byte artifact behind (measured: a missing
+# mcp-servers.lock did exactly that). Temp + `mv` makes a failed run a no-op on the tree.
 mkdir -p "$(dirname "$ART")"
-run_generator > "$ART"
-test -s "$ART" || { echo "self-map: the generator wrote nothing" >&2; exit 1; }
+mv "$tmp" "$ART"
+trap - EXIT
 echo "self-map: wrote $ART ($(wc -c < "$ART") bytes)"
