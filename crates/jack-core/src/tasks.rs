@@ -11,8 +11,8 @@
 //! polls the child.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -31,6 +31,47 @@ pub enum TaskStatus {
     Stalled,
     /// The child returned because it was cancelled (its turn ended `Aborted`).
     Cancelled,
+}
+
+/// Which clock expired for a child reported by [`TaskRegistry::mark_stalled`] (#306 S2).
+///
+/// Two clocks decide, so a bare `(id, idle_secs)` pair cannot tell the two failures apart: one
+/// child never started streaming while the other started and then wedged. The notice emitter
+/// needs that distinction, so the predicate names it here rather than inferring it from the id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallCause {
+    /// The model call was dispatched, no chunk had arrived, and the first-byte budget is spent.
+    NoFirstChunk,
+    /// Chunks had arrived, then the delta clock went idle for at least the stall limit.
+    WedgedMidStream,
+}
+
+impl StallCause {
+    /// The stable, machine-readable token a notice or trace line carries (#306 S2).
+    ///
+    /// A caller must not infer the cause from the child's id or activity text: this is the one
+    /// spelling the two clocks are rendered under.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoFirstChunk => "no-first-chunk",
+            Self::WedgedMidStream => "wedged-mid-stream",
+        }
+    }
+
+    /// The sentence a notice renders beside [`Self::label`], naming the clock that expired.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NoFirstChunk => {
+                "the model call was dispatched but produced no chunk within the first-byte budget \
+                 (JACK_TTFB_SECS)"
+            }
+            Self::WedgedMidStream => {
+                "streamed text stopped for longer than the stall limit (JACK_STALL_SECS)"
+            }
+        }
+    }
 }
 
 impl TaskStatus {
@@ -120,6 +161,10 @@ pub struct TaskRegistry {
     /// Per-spawn cancellation tokens, kept OUT of [`TaskEntry`]: an entry is data a renderer
     /// reads, and a live `Arc<AtomicBool>` in it would make every snapshot a shared handle.
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Per-spawn progress clocks (#306 S2), out of [`TaskEntry`] for the same reason. The child's
+    /// observer captures its clock ONCE at dispatch, so the streamed hot path is a single relaxed
+    /// store and takes no registry lock.
+    clocks: Mutex<HashMap<String, Arc<ProgressClock>>>,
     /// The runtime-agnostic wake callback (#306 S2). Shared behind an `Arc` so a clone reaches the
     /// same callback; core stays free of a tokio type here, exactly as the channel's S1 hook was.
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -188,6 +233,12 @@ impl TaskRegistry {
             .lock()
             .expect("task cancels poisoned")
             .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        // Mint the progress clock before the entry exists, so an observer built the instant
+        // `register` returns always finds its own clock.
+        self.clocks
+            .lock()
+            .expect("task clocks poisoned")
+            .insert(id.clone(), Arc::default());
         self.entries.lock().unwrap().push(entry);
         self.wake();
         id
@@ -257,25 +308,62 @@ impl TaskRegistry {
         self.wake();
     }
 
-    /// Mark every live child that has been silent for at least `limit` as [`TaskStatus::Stalled`]
-    /// and return the transitions (id, idle seconds) so the caller can emit one notice each.
+    /// Mark every live child that has stopped making **forward progress** as
+    /// [`TaskStatus::Stalled`] and return the transitions `(id, idle seconds, cause)` so the
+    /// caller can emit one notice each. `cause` says which clock expired — [`StallCause`] — so a
+    /// notice can distinguish "no first chunk within the first-byte budget" from "wedged after
+    /// deltas" without inspecting the id.
+    ///
+    /// Two clocks decide, not one (#306 S2): a child whose model call is still in flight and has
+    /// not emitted its first chunk yet is *slow to start*, not stalled, until `ttfb` has elapsed
+    /// since dispatch. Once a delta has arrived, `ttfb` no longer applies — a generation that
+    /// streams and then wedges must fire, which is the case the flag exists to catch.
     ///
     /// Stall is a flag: nothing is cancelled, and [`Self::note_activity`] moves the child back to
     /// Running. `now` is a parameter so the transition is testable without sleeping.
-    pub fn mark_stalled(&self, limit: Duration, now: Instant) -> Vec<(String, u64)> {
+    pub fn mark_stalled(
+        &self,
+        limit: Duration,
+        ttfb: Duration,
+        now: Instant,
+    ) -> Vec<(String, u64, StallCause)> {
+        // Snapshot the clocks before taking the entries lock: `register` takes clocks before
+        // entries, so the reverse order here would be a lock-order inversion.
+        let clocks: HashMap<String, Arc<ProgressClock>> =
+            self.clocks.lock().expect("task clocks poisoned").clone();
         let mut transitions = Vec::new();
         let mut entries = self.entries.lock().unwrap();
         for entry in entries.iter_mut() {
             if entry.status != TaskStatus::Running {
                 continue;
             }
-            let Some(last) = entry.last_activity_at else {
+            let clock = clocks.get(&entry.id);
+            let dispatched = clock.and_then(|clock| clock.dispatched_at());
+            let delta = clock.and_then(|clock| clock.delta_at());
+            let waiting_for_first_byte = delta.is_none()
+                && dispatched.is_some_and(|start| now.saturating_duration_since(start) < ttfb);
+            if waiting_for_first_byte {
+                continue;
+            }
+            let mut last = entry.last_activity_at;
+            if let Some(at) = delta {
+                last = Some(last.map_or(at, |previous| previous.max(at)));
+            }
+            let Some(last) = last else {
                 continue;
             };
             let idle = now.saturating_duration_since(last);
             if idle >= limit {
+                // A delta that exists means text reached us and then stopped; its absence here
+                // means the first-byte budget already expired above. The two are distinct causes,
+                // and the id must never stand in for this fact.
+                let cause = if delta.is_some() {
+                    StallCause::WedgedMidStream
+                } else {
+                    StallCause::NoFirstChunk
+                };
                 entry.status = TaskStatus::Stalled;
-                transitions.push((entry.id.clone(), idle.as_secs()));
+                transitions.push((entry.id.clone(), idle.as_secs(), cause));
             }
         }
         drop(entries);
@@ -299,6 +387,17 @@ impl TaskRegistry {
             }
             None => false,
         }
+    }
+
+    /// The progress clock for `id` (#306 S2). Captured once when the child's observer is built;
+    /// the observer then writes it lock-free and the stall check reads it.
+    #[must_use]
+    pub fn clock(&self, id: &str) -> Option<Arc<ProgressClock>> {
+        self.clocks
+            .lock()
+            .expect("task clocks poisoned")
+            .get(id)
+            .cloned()
     }
 
     /// The cancellation token for `id`, for an [`crate::Agent`] to poll at its loop boundaries.
@@ -404,15 +503,114 @@ fn truncate_activity(mut activity: String) -> String {
 /// The default stall threshold in seconds (#306 S2, note 15459 R4).
 pub const DEFAULT_STALL_SECS: u64 = 300;
 
+/// The default time-to-first-byte budget in seconds (#306 S2).
+///
+/// Deliberately a different knob from `JACK_STALL_SECS`, and larger by default: if the two shared
+/// one value, "slow to produce its first token" and "wedged mid-stream" would be the same age and
+/// the flag could not distinguish them.
+pub const DEFAULT_TTFB_SECS: u64 = 600;
+
 /// The stall threshold from `JACK_STALL_SECS` (#306 S2, note 15459 R4). A malformed value falls
 /// back to the default: a typo must not switch the stall flag off.
 #[must_use]
 pub fn stall_limit_from_env() -> Duration {
-    let secs = std::env::var("JACK_STALL_SECS")
+    secs_from_env("JACK_STALL_SECS", DEFAULT_STALL_SECS)
+}
+
+/// The time-to-first-byte budget from `JACK_TTFB_SECS` (#306 S2), with the same fall-back rule as
+/// [`stall_limit_from_env`].
+#[must_use]
+pub fn ttfb_budget_from_env() -> Duration {
+    secs_from_env("JACK_TTFB_SECS", DEFAULT_TTFB_SECS)
+}
+
+fn secs_from_env(key: &str, default: u64) -> Duration {
+    let secs = std::env::var(key)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STALL_SECS);
+        .unwrap_or(default);
     Duration::from_secs(secs)
+}
+
+/// The monotonic epoch the lock-free progress clocks count from.
+static CLOCK_BASE: OnceLock<Instant> = OnceLock::new();
+
+/// The tick meaning "never stamped". Tick values are milliseconds since [`CLOCK_BASE`], so this
+/// sentinel is unreachable in any real session.
+const NO_TICK: u64 = u64::MAX;
+
+fn clock_base() -> Instant {
+    *CLOCK_BASE.get_or_init(Instant::now)
+}
+
+fn tick_of(instant: Instant) -> u64 {
+    u64::try_from(instant.saturating_duration_since(clock_base()).as_millis())
+        .unwrap_or(NO_TICK - 1)
+}
+
+fn instant_of(tick: u64) -> Option<Instant> {
+    (tick != NO_TICK).then(|| clock_base() + Duration::from_millis(tick))
+}
+
+/// The two clocks a stall check reads for one child (#306 S2).
+///
+/// The child's own callbacks write them and the stall check reads them, so both fields are
+/// atomics: the delta stamp runs once per streamed chunk and must never take the registry lock.
+/// The registry's `last_activity_at` stays the coarse clock — it is not moved per chunk, because
+/// that would be a lock and a wake on the hot path — and these supply the fine ones.
+#[derive(Debug)]
+pub struct ProgressClock {
+    /// When the current (or most recent) model call was dispatched.
+    dispatched: AtomicU64,
+    /// When the current call's most recent streamed chunk arrived. Only a **delta** moves this:
+    /// a keepalive or transport ping must not make a wedged generation look alive again.
+    delta: AtomicU64,
+}
+
+impl Default for ProgressClock {
+    fn default() -> Self {
+        Self {
+            dispatched: AtomicU64::new(NO_TICK),
+            delta: AtomicU64::new(NO_TICK),
+        }
+    }
+}
+
+impl ProgressClock {
+    /// Stamp that a model call is now in flight, and clear the previous call's delta so a call
+    /// that has not produced its first chunk is distinguishable from one that stopped mid-stream.
+    pub fn call_started(&self) {
+        self.delta.store(NO_TICK, Ordering::Relaxed);
+        self.dispatched
+            .store(tick_of(Instant::now()), Ordering::Relaxed);
+    }
+
+    /// Stamp one streamed chunk.
+    pub fn delta(&self) {
+        self.delta.store(tick_of(Instant::now()), Ordering::Relaxed);
+    }
+
+    /// When the current (or most recent) model call was dispatched.
+    #[must_use]
+    pub fn dispatched_at(&self) -> Option<Instant> {
+        instant_of(self.dispatched.load(Ordering::Relaxed))
+    }
+
+    /// When the current call's most recent streamed chunk arrived.
+    #[must_use]
+    pub fn delta_at(&self) -> Option<Instant> {
+        instant_of(self.delta.load(Ordering::Relaxed))
+    }
+
+    /// Pin both clocks to chosen instants. The stall arms need controllable ages without
+    /// sleeping, and the base epoch is process-global.
+    #[cfg(test)]
+    fn pin(&self, dispatched: Option<Instant>, delta: Option<Instant>) {
+        self.dispatched
+            .store(dispatched.map_or(NO_TICK, tick_of), Ordering::Relaxed);
+        self.delta
+            .store(delta.map_or(NO_TICK, tick_of), Ordering::Relaxed);
+    }
 }
 
 /// The progress observer a dispatched child writes through (#306 S2, note 15459).
@@ -422,23 +620,38 @@ pub fn stall_limit_from_env() -> Duration {
 pub struct TaskProgress {
     registry: Arc<TaskRegistry>,
     id: String,
+    /// Captured once here so [`Self::text_delta`] is a single relaxed store: no map lookup, no
+    /// registry lock on the streamed hot path.
+    clock: Arc<ProgressClock>,
 }
 
 impl TaskProgress {
     /// An observer for the child registered as `id`.
     #[must_use]
     pub fn new(registry: Arc<TaskRegistry>, id: impl Into<String>) -> Self {
+        let id = id.into();
+        let clock = registry.clock(&id).unwrap_or_default();
         Self {
             registry,
-            id: id.into(),
+            id,
+            clock,
         }
     }
 }
 
 impl crate::TurnObserver for TaskProgress {
-    /// Hot path — one callback per streamed chunk. [`Self::text_done`] stamps the same progress
-    /// once the call's text is complete, so waking per chunk would buy nothing and cost a lock.
-    fn text_delta(&self, _text: &str) {}
+    /// A model call is being dispatched. Stamps the time-to-first-byte clock, so a call that has
+    /// not produced its first chunk yet is not mistaken for a stalled one (#306 S2).
+    fn model_call_start(&self) {
+        self.clock.call_started();
+    }
+
+    /// Hot path — one callback per streamed chunk. The registry field `last_activity_at` stays
+    /// untouched here (a per-chunk lock and wake would buy nothing: `text_done` stamps the same
+    /// progress once per model call); the lock-free delta clock is what the stall check reads.
+    fn text_delta(&self, _text: &str) {
+        self.clock.delta();
+    }
 
     fn text_done(&self) {
         self.registry.touch(&self.id);
@@ -522,9 +735,15 @@ mod tests {
         task.last_activity_at = Some(started);
         registry.register(task);
 
-        let stalled =
-            registry.mark_stalled(Duration::from_secs(300), started + Duration::from_secs(301));
-        assert_eq!(stalled, vec![("slow".to_string(), 301)]);
+        let stalled = registry.mark_stalled(
+            Duration::from_secs(300),
+            Duration::from_secs(600),
+            started + Duration::from_secs(301),
+        );
+        assert_eq!(
+            stalled,
+            vec![("slow".to_string(), 301, StallCause::NoFirstChunk)]
+        );
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Stalled);
         assert_eq!(
             registry.running(),
@@ -535,6 +754,154 @@ mod tests {
         registry.note_activity("slow", "Bash cargo test");
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Running);
         assert_eq!(registry.snapshot()[0].activity, "Bash cargo test");
+    }
+
+    /// An instant `secs` after the process epoch the progress clocks count from.
+    fn at(secs: u64) -> Instant {
+        clock_base() + Duration::from_secs(secs)
+    }
+
+    fn stall(registry: &TaskRegistry, now: Instant) -> Vec<(String, u64, StallCause)> {
+        registry.mark_stalled(
+            Duration::from_secs(DEFAULT_STALL_SECS),
+            Duration::from_secs(DEFAULT_TTFB_SECS),
+            now,
+        )
+    }
+
+    /// Arm 0: chunks are still arriving, so the registry clock's age is not the verdict.
+    #[test]
+    fn a_streaming_call_that_outlives_the_stall_window_is_not_stalled() {
+        let registry = TaskRegistry::new();
+        let id = registry.register(entry("streamer", "long generation", true));
+        let now = at(1_000);
+        // What `text_done`-only activity looks like: the coarse clock is older than the window.
+        registry.entries.lock().unwrap()[0].last_activity_at =
+            Some(at(1_000 - (DEFAULT_STALL_SECS + 60)));
+        // The child is visibly streaming: the last chunk landed five seconds ago.
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(400)), Some(at(995)));
+        assert!(
+            stall(&registry, now).is_empty(),
+            "a call that is still emitting chunks is making progress"
+        );
+    }
+
+    /// Arm 1: the case the flag exists to catch — text flowed, then the gateway wedged.
+    #[test]
+    fn a_generation_that_streams_then_wedges_is_stalled() {
+        let registry = TaskRegistry::new();
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-a", "long generation", false));
+        let now = at(1_000);
+        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(200)), Some(at(400)));
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-a".to_string(), 600, StallCause::WedgedMidStream)]
+        );
+    }
+
+    /// A young call that wedges AFTER its first delta: dispatched at 900, chunks through 950,
+    /// checked at 1260. The dispatch is only 360s old — inside the 600s first-byte budget — so a
+    /// predicate that skipped every call younger than `ttfb` would miss it. The delta exists, so
+    /// the first-byte gate does not apply and the 310s of silence is a mid-stream wedge.
+    ///
+    /// This is its own test, not a fold into Arm 1: without it the `delta.is_none() && dispatch
+    /// recent` gate is an untested refinement (a call inside the budget must still fire).
+    #[test]
+    fn a_young_call_that_wedges_after_a_delta_is_stalled_inside_the_ttfb_budget() {
+        let registry = TaskRegistry::new();
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-c", "long generation", false));
+        let now = at(1_260);
+        // The coarse clock is stale by itself; the delta clock is the one that decides here.
+        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(900)), Some(at(950)));
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-c".to_string(), 310, StallCause::WedgedMidStream)]
+        );
+    }
+
+    /// Arm 2: dispatched, no chunk ever arrived, and the first-byte budget is spent.
+    #[test]
+    fn a_call_with_no_first_chunk_past_the_ttfb_budget_is_stalled() {
+        let registry = TaskRegistry::new();
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-b", "long prompt", false));
+        let now = at(1_000);
+        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(100));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(300)), None);
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-b".to_string(), 900, StallCause::NoFirstChunk)]
+        );
+    }
+
+    /// Arm 3: a healthy slow start. The coarse clock is older than the stall window, but the
+    /// call is younger than the first-byte budget — a one-clock predicate fires here.
+    #[test]
+    fn a_slow_first_chunk_inside_the_ttfb_budget_is_not_stalled() {
+        let registry = TaskRegistry::new();
+        let id = registry.register(entry("slow-start", "long prompt", false));
+        let now = at(1_000);
+        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(600));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(950)), None);
+        assert!(
+            stall(&registry, now).is_empty(),
+            "no first chunk yet is not the same fact as no progress"
+        );
+    }
+
+    /// The delta clock moves on streamed text and on nothing else: a tool round, a usage report,
+    /// or a new call dispatch must not make a wedged generation look alive.
+    #[test]
+    fn only_a_delta_moves_the_delta_clock() {
+        use crate::TurnObserver as _;
+
+        let registry = Arc::new(TaskRegistry::new());
+        let id = registry.register(entry("a", "audit", true));
+        let clock = registry.clock(&id).expect("minted at register");
+        let observer = TaskProgress::new(Arc::clone(&registry), id.clone());
+
+        observer.tool_call("c1", "Bash", &Value::Null);
+        observer.tool_result("c1", &Value::Null, false);
+        observer.usage(10, 2);
+        assert!(
+            clock.delta_at().is_none(),
+            "a tool round is not streamed text"
+        );
+
+        observer.model_call_start();
+        assert!(
+            clock.dispatched_at().is_some(),
+            "a dispatched call stamps the first-byte clock"
+        );
+        assert!(
+            clock.delta_at().is_none(),
+            "a fresh call has no chunk yet, and that is a distinguishable state"
+        );
+
+        observer.text_delta("hello");
+        assert!(
+            clock.delta_at().is_some(),
+            "streamed text moves the delta clock"
+        );
     }
 
     #[test]

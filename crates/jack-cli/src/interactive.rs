@@ -655,6 +655,25 @@ pub async fn run_interactive(
         let wake = Arc::clone(&report_wake);
         tasks.on_change(move || wake.notify_one());
     }
+    // #306 S2: the one PRODUCTION caller of `mark_stalled`. A child that goes silent emits no
+    // lifecycle event, so the registry's wake alone can never surface a stall; a timer asks the
+    // two-clock predicate and renders each transition. The line names the cause, so "no first
+    // chunk" and "wedged mid-stream" are distinguishable in the transcript (and in `--debug`).
+    {
+        let ui = Arc::clone(&ui);
+        crate::stall_watch::spawn(Arc::clone(&tasks), move |notice| {
+            let line = notice.line();
+            jack_provider::debug::log(&line);
+            let ui = Arc::clone(&ui);
+            tokio::spawn(async move {
+                ui.emit(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Warn,
+                    message: line,
+                })
+                .await;
+            });
+        });
+    }
     // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
     // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
     // settles, drains it to give it its own turn).
