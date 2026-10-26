@@ -926,6 +926,12 @@ struct MidTurnRecall {
     /// **unrendered** so `append_memory_blocks` can drop an item whose source text is already
     /// verbatim in the transcript before rendering (#201: no duplication).
     memo: Option<Vec<jack_dynmem::RecalledItem>>,
+    /// The memo ids **already cued in this turn** (#324). The attachment is request-only and the
+    /// live transcript is never mutated, so `append_memory_blocks` re-derives it on every request
+    /// of the turn; `last_cue` latches the *query*, not the *append*. Without this set one long
+    /// turn restated the same recalled items on every round (168 in the observed session), and a
+    /// finished instruction read as a live one each time. An item is cued once per turn.
+    injected: std::collections::BTreeSet<String>,
 }
 
 impl Agent {
@@ -2462,16 +2468,50 @@ impl Agent {
                 .into_iter()
                 .filter(|item| !verbatim.contains(item.text.trim()))
                 .collect();
-            if !items.is_empty() {
+            // #324: a turn is many requests and the memo is rebuilt on each, so an item would be
+            // restated on every round. Cue each id once; the set is cleared at the turn boundary.
+            let (fresh, already) = {
+                let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+                let mut already = 0usize;
+                let fresh: Vec<jack_dynmem::RecalledItem> = items
+                    .into_iter()
+                    .filter(|item| {
+                        if st.injected.contains(&item.id) {
+                            already += 1;
+                            false
+                        } else {
+                            st.injected.insert(item.id.clone());
+                            true
+                        }
+                    })
+                    .collect();
+                (fresh, already)
+            };
+            if fresh.is_empty() {
+                // Nothing left to say that this turn has not already said. Log the reason: an
+                // absent attachment must not read as "the recall returned nothing".
+                if already > 0 {
+                    self.mid_turn_debug(
+                        thread,
+                        &format!("skipped reason=already-cued already={already}"),
+                    );
+                }
+                return;
+            }
+            {
                 // The witness name is the one the S4 design records
-                // (`docs/303-s4-read-side-design.md`): `appended sid=… items=… ids=…`.
-                let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
-                let memo = attachment_with_header(&items, "mid-turn-recall");
+                // (`docs/303-s4-read-side-design.md`): `appended sid=… items=… ids=…`. #324 adds
+                // `already=` (items this turn had already cued) and `tiers=` (which tier CHOSE
+                // each item — the "why was this injected" half of the same witness).
+                let ids: Vec<&str> = fresh.iter().map(|item| item.id.as_str()).collect();
+                let memo = attachment_with_header(&fresh, "mid-turn-recall");
                 jack_provider::debug::log(&format!(
-                    "jack-midturn: appended sid={} items={} ids={}",
+                    "jack-midturn: appended sid={} items={} ids={} already={} tiers={}",
                     thread.session_id(),
                     recalled_items(&memo),
-                    ids.join(",")
+                    ids.join(","),
+                    already,
+                    source_mix(&fresh)
                 ));
                 out.push(memo);
             }
@@ -2512,6 +2552,8 @@ impl Agent {
         let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
         st.last_cue = None;
         st.memo = None;
+        // #324: the once-per-turn cue budget is a TURN property — the next turn re-cues freely.
+        st.injected.clear();
     }
 
     /// #303 S4 / #201: mid-turn **associative recall** — key recall on the tail of what was just
@@ -2519,8 +2561,10 @@ impl Agent {
     /// changes** (a real subject change). A pin write is deliberately **not** a trigger: a pin
     /// already rides the `<memory>` block on the very next request, so re-running here would spend
     /// a store query for nothing. Runs below the fold budget too: the read side is not a fold
-    /// privilege. Warm store + the decisions tier, ≤4 items, fail-open. The memo rides every later
-    /// request in the same turn (see [`Self::append_memory_blocks`]).
+    /// privilege. Warm store + the decisions tier, ≤4 items, fail-open. The memo is available to
+    /// every later request in the same turn, but each item is cued only ONCE per turn: the append
+    /// is filtered by a per-turn `injected` set, cleared at the turn boundary (#324). See
+    /// [`Self::append_memory_blocks`].
     fn mid_turn_recall(&self, messages: &[Message], base_cue: &str) {
         let Some(thread) = self.main_thread() else {
             return;
@@ -3576,6 +3620,34 @@ fn recalled_items(attachment: &Message) -> usize {
         .lines()
         .filter(|line| line.starts_with("- "))
         .count()
+}
+
+/// The tier that CHOSE a recalled item, spelled for the `--debug` witness (#324: the debug line
+/// must say *why* an item was injected). `RecallSource`'s own `Debug` is CamelCase, which reads as
+/// a type name in a log line; these are the lowercase forms.
+fn source_label(source: jack_dynmem::RecallSource) -> &'static str {
+    match source {
+        jack_dynmem::RecallSource::Decision => "decision",
+        jack_dynmem::RecallSource::Transcript => "transcript",
+        jack_dynmem::RecallSource::Standing => "standing",
+        jack_dynmem::RecallSource::Pin => "pin",
+        jack_dynmem::RecallSource::Resolved => "resolved",
+    }
+}
+
+/// `decision:1,transcript:3` — the tier mix of one attachment, sorted by label so the witness line
+/// is stable between runs.
+fn source_mix(items: &[jack_dynmem::RecalledItem]) -> String {
+    let mut counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        *counts.entry(source_label(item.source)).or_default() += 1;
+    }
+    counts
+        .iter()
+        .map(|(label, count)| format!("{label}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Extract `(id, name, input)` for every tool call in the turn, in order.
@@ -6965,6 +7037,45 @@ mod tests {
         }
     }
 
+    /// #324: a recall that answers every query with the SAME ids and texts — the live shape of the
+    /// bug, where each round's query came back with the same two items. Two tiers on purpose, so
+    /// the `tiers=` witness is exercised.
+    struct StableRecall {
+        queries: Arc<Mutex<Vec<String>>>,
+        items: usize,
+    }
+
+    impl jack_dynmem::RecallDeps for StableRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            self.queries.lock().unwrap().push(query_text.to_string());
+            (0..self.items)
+                .map(|i| jack_dynmem::RecalledItem {
+                    id: format!("st-{i}"),
+                    text: format!("STABLE ITEM {i}"),
+                    source: if i == 0 {
+                        jack_dynmem::RecallSource::Decision
+                    } else {
+                        jack_dynmem::RecallSource::Transcript
+                    },
+                    links: Vec::new(),
+                })
+                .collect()
+        }
+
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
     fn s4_user(text: &str) -> Message {
         Message {
             role: Role::User,
@@ -7085,6 +7196,109 @@ mod tests {
         assert_eq!(
             cue_count, 1,
             "an unchanged cue and pin set do not re-ask the store"
+        );
+    }
+
+    /// #324: an item is cued **at most once per turn**. The memo attachment is request-only (the
+    /// live transcript is never mutated), so `append_memory_blocks` re-derives it on EVERY request
+    /// of a turn; before this, the same two items were restated on every round (168 in the observed
+    /// session) and a finished instruction read as a live one each time.
+    ///
+    /// Deliberately BELOW the fold budget: with no cached prefix there is no `prefix_ids` delta to
+    /// filter against, so the memo path is the only injection site and the assertion is about it.
+    #[tokio::test]
+    async fn a_memo_item_is_cued_at_most_once_per_turn() {
+        let debug_path = install_debug_sink();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-324".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(StableRecall {
+            queries: queries.clone(),
+            items: 2,
+        }));
+
+        let batch = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: Value::String(text.into()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        };
+        let memos = |out: &[Message]| -> Vec<String> {
+            out.iter()
+                .skip(1)
+                .filter_map(s4_text)
+                .filter(|text| text.contains("<mid-turn-recall>"))
+                .collect()
+        };
+
+        let mut history = vec![s4_user("review the recall path for stale items")];
+        history.push(batch("FIRSTBATCH src/a.rs — the batch just learned this"));
+
+        // Request 1 cues both items, once.
+        let first = agent.request_messages(&history);
+        let first_memos = memos(&first);
+        assert_eq!(first_memos.len(), 1, "the first request cues the memo once");
+        assert_eq!(
+            first_memos[0]
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count(),
+            2,
+            "both recalled items ride the first request: {first_memos:?}"
+        );
+
+        // Request 2 is the SAME turn with a new subject: the query genuinely re-fires and the store
+        // answers with the same two ids. Nothing may be cued a second time.
+        history.push(batch(
+            "SECONDBATCH src/b.rs — a different subject, the same stale items",
+        ));
+        let second = agent.request_messages(&history);
+        assert!(
+            memos(&second).is_empty(),
+            "an item already cued this turn must not be cued again: {:?}",
+            memos(&second)
+        );
+        assert_eq!(
+            queries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| q.contains("SECONDBATCH"))
+                .count(),
+            1,
+            "the second subject DID re-query — the suppression is on the append, not the query"
+        );
+
+        // The witness says WHY nothing was appended, and names the tier that chose each item.
+        let logged = std::fs::read_to_string(&debug_path).expect("the debug log is on disk");
+        assert!(
+            logged.contains("jack-midturn: skipped reason=already-cued"),
+            "the suppressed append is witnessed, not silent"
+        );
+        assert!(
+            logged.contains("jack-midturn: appended")
+                && logged.contains("tiers=decision:1,transcript:1"),
+            "the appended line names the tier that chose each item (the 'why' half of #324)"
+        );
+
+        // A NEW turn re-cues: the budget is per turn, not per session.
+        agent.reset_mid_turn();
+        history.push(batch("THIRDBATCH src/c.rs — the next turn has its own subject"));
+        let third = agent.request_messages(&history);
+        assert_eq!(
+            memos(&third).len(),
+            1,
+            "a new turn carries the memo again (the budget resets at the turn boundary)"
         );
     }
 
