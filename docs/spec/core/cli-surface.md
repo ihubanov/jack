@@ -106,9 +106,9 @@ records what the help text states about each flag.
 | `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:659` — accepted, no-op (#155 bucket A) |
 | `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:549` |
 | `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:675` — accepted, no-op (#155 bucket A) |
-| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:586` (#168) |
+| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:586` (#168). **Held-session-only** (Jack-implementation fact, not a captured help qualifier): `turn.rs:45-49` at `82082856` — only the held session binds an inbox, and a plain `-p` turn ignores the value. The interactive launch (`main.rs:1515-1532`) passes 16 arguments, none of them this field, so an interactive session ignores it too |
 | `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:278` |
-| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling) |
+| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling). **Held-session-only** (Jack-implementation fact): `turn.rs:60-62` at `82082856` — the identity feeds the held session's discovery entry and peer wire name; the interactive launch (`main.rs:1515-1532`) does not pass it |
 | `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:624` |
 | `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:1003` |
 | `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:592`; choice check `main.rs:1027` |
@@ -165,6 +165,48 @@ names, but Jack deliberately does **not** add the observed CLI's `-n` short alia
 shared vocabulary, not borrowed branding — but a *short alias* is an addition, not reproduced).
 Jack's `--add-dir` is a **scope** gate independent of the permission bypass (§3): it widens what a
 read may reach, and `--dangerously-skip-permissions` does not widen it.
+
+**Interactive-mode flag honouring — behaviour pinned at `c05ab967`.** The `file:line` cites in this
+note were read at `c05ab967` and are relative to that commit, not to this page's own anchor; all
+paths are under `crates/jack-cli/src/`. The interactive launch — no positional prompt and not the
+held session — forwards neither flag below (`main.rs:1515-1532`).
+
+- **`--fallback-model` — stated contract, followed; no divergence.** Its help text says
+  `(only with --print)` (`conformance/fixtures/core/cli-help.txt:26`; §3 row above), and the
+  interactive path builds its `AgentConfig` without it (`interactive.rs:592-596`); only the `-p`
+  turn sets it (`turn.rs:946`). Code and contract agree.
+- **`--json-schema` — the contract is silent, so the page is amended here.** The flag's help text
+  carries **no** `--print` qualifier (`cli-help.txt:35`), so nothing in the capture says what an
+  interactive session does with it. What the CLI does today: the value is parsed and JSON-validated
+  at startup in *every* mode, before the mode branch (`main.rs:1199-1208`; an invalid value prints a
+  named error and exits 1), then the interactive launch does not forward it (`main.rs:1515-1532`),
+  `interactive.rs` contains no `json_schema` reference, and the only validating consumer is the
+  `-p` turn (`turn.rs:371-375`); a held session ignores it (`turn.rs:75-77`). Today, therefore:
+  **accepted and validated in every mode, enforced on `-p` turns only.**
+
+The second bullet records today's behaviour; it is not a recommendation, and it is silent — as of
+`0bffaeb9` the interactive launch drops the flag without a word. **Ruled change (not yet
+implemented): do not silently drop it.** The behaviour ruling is a *runtime notice*, not
+forwarding: an interactive launch emits `ignored: --json-schema is print-only` after startup
+validation passes, so a malformed value still refuses with the named error first. Forwarding the
+schema into interactive turns — option (b), constraining each turn — is **declined**. Authority for
+this ruling is the **Supervisor, under established fleet precedent — not an Operator ruling**;
+§9 records it as such. It is not observed behaviour: no such notice string exists anywhere under
+`crates/jack-cli/src/` at `0bffaeb9`, so this paragraph states the target, and does not contradict
+the "today" sentence above it.
+
+**Constraint — the `--print` qualifier never reaches `--help`.** The `(only with --print)` wording
+lives in this page and in the runtime notice, and nowhere else. It must **not** be added to
+`conformance/fixtures/core/cli-help.txt`: that capture records the reference CLI's help text, the
+reference prints no qualifier at `cli-help.txt:35`, and a capture is never edited to assert something
+the reference does not. The consequence runs the other way too, and it binds Jack: because `--help`
+is conformance-compared against that capture, Jack's help output **cannot** print the qualifier
+either — a Jack help text that added it would diff against the fixture and red conformance. So the
+qualifier can never be moved into `--help` while that fixture is a capture. A Jack help change that
+genuinely needs a mode qualifier must first change the fixture's provenance — i.e. a new capture of
+the reference — never an edit to the existing one.
+
+Flag honouring only: interactive UI behaviour remains the TUI spec's job (§9).
 
 ### 3.1 `--version` aliases `-v` **and** `-V`
 
@@ -371,3 +413,13 @@ fixtures captured before this date need re-capture.
 - **Runtime (non-parser) exit codes** — not reproduced; see §5 note.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
+- **`--json-schema` in an interactive session — ruled; not reproduced.** The observed help text does
+  **not** qualify the flag with `--print` (unlike `--fallback-model`), so the contract is silent on
+  interactive mode; the §3 note at `c05ab967` therefore *records* what the CLI does today
+  (validated at startup in every mode, enforced on `-p` turns only, and silently dropped by the
+  interactive launch). **The silence is ruled out**: an interactive launch is to emit
+  `ignored: --json-schema is print-only` after startup validation. Forwarding the schema so it
+  constrains each interactive turn — option (b) — is **declined**. Authority: **Supervisor ruling
+  under fleet precedent — not an Operator ruling.** The notice is **not implemented** at
+  `0bffaeb9` (no such string under `crates/jack-cli/src/`); it is a target for #329, and the page
+  will record it as observed only once a tree carries it.
