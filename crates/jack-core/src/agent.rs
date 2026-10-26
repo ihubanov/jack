@@ -2996,7 +2996,10 @@ impl Agent {
             .flat_map(|message| &message.content)
             .any(|block| matches!(block, ContentBlock::Event(_)));
         let already_typed = messages.iter().flat_map(|m| &m.content).any(|block| {
-            matches!(block, ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }))
+            matches!(
+                block,
+                ContentBlock::Event(TranscriptEvent::TeamsEnded { .. })
+            )
         });
         let already_text = !typed_any
             && messages.iter().any(|message| {
