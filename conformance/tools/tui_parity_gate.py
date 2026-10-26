@@ -120,6 +120,14 @@ _LAUNCHER = re.compile(r"^\[(?:beast-sage|peering|claude-local)\]")
 # word, and it carries a trailing status ("(Checking work before concluding…… 2/4 · thinking)").
 # Mask the whole line; a side with NO spinner still diverges because the row is absent.
 _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
+# From #319 stage 2 the working status is Jack's OWN row (`jack ▸ ▖ Thinking…`) instead of the
+# reference's `✻ <Verb>…`: a lead-anchored `jack ▸ ` marker, a QUADRANT-block spinner glyph, and a
+# verb carrying the trailing ellipsis. It masks to the SAME `<SPINNER>` marker so the declared
+# non-comparison region is identical on both sides. The predicate is deliberately narrow — the
+# quadrant glyph plus the trailing ellipsis — because `jack ▸ ` also opens ordinary reply rows, and
+# a reply swallowed as process noise would hide a real content difference (the self-test's
+# negative arm watches exactly that).
+_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*…\s*$")
 # The assistant's REPLY wording is MODEL OUTPUT, not UI. The gate's mock cannot intercept the
 # local reference (measured: 0 mock hits and a live-model greeting, because the reference's own
 # configured endpoint wins over ANTHROPIC_BASE_URL), so the words differ run to run and would make
@@ -147,6 +155,20 @@ _TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳�
 _BANNER_REF_START = re.compile(r"^\s*╭")
 _BANNER_REF_END = re.compile(r"^\s*╰")
 _BANNER_JACK = re.compile(r"^jack · |^jack─+\s*$")
+# The #319 launch WORDMARK is brand art, not UI: three block-glyph rows above the header (a
+# one-line ` ░ JACK ░` below 46 columns), drawn only while the transcript is EMPTY — i.e. on the
+# `paint`/`type` steps, which ARE grid-compared (`crates/jack-tui/src/tui.rs:1748 banner_lines`,
+# drawn at `:1274`). The reference draws its own framed banner in the same place, so comparing the
+# marks compares two deliberately different brands.
+#
+# Match the WORDMARK'S OWN glyph run — never a general box-drawing class. The composer rule
+# (`─` U+2500), Jack's gutter (`│` U+2502) and the composer chevron (`❯`) appear in almost every
+# row and must stay comparable; a class spanning box-drawing would silently eat the two rule rows
+# that `conformance/fixtures/tui/parity/paint.txt` records. The measured forms are the 3-row mark
+# (rows lead ` ██╗`, ` ██║`, `██╔╝`) and the narrow ` ░ JACK ░`.
+_ART = re.compile(
+    r"^[ \t]*(?:[\u2588\u2554\u2557\u255a\u255d\u2551]{2,}|\u2591 JACK \u2591[ \t]*$)"
+)
 # The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
 # non-comparison, same class as the banner. Both sides render exactly one such row; collapsing it
 # to a marker keeps a side that renders none a divergence.
@@ -221,7 +243,12 @@ def normalise(text: str) -> list[str]:
         if not line.strip():
             in_reply = False               # blank row closes the reply block
             continue                       # blank rows carry no content
-        if _SPINNER.match(line):
+        if _ART.match(line):
+            in_reply = False
+            if not out or out[-1] != "<ART>":
+                out.append("<ART>")        # ONE marker for the whole mark (3-row or 1-row form)
+            continue
+        if _SPINNER.match(line) or _SPINNER_JACK.match(line):
             in_reply = False
             out.append("<SPINNER>")
             continue
@@ -855,11 +882,21 @@ def run_capture_diff(before_dir, after_dir):
 # --- diff -------------------------------------------------------------------------------------
 # The two implementations render the SUBMITTED user message in different conventions, and both
 # are correct for their own UI: the reference re-draws it as a `❯ <text>` row in its transcript,
-# Jack scrolls it as `you ▸ <text>`. A projection that only knows `❯ ` reads Jack's rendered turn
-# as an empty screen (measured: `prompt_in_transcript=False` on a grid that visibly contains
-# `you ▸ hello world`). Accept either shape, and ONLY a user-row shape — so a reply that happens
-# to quote the prompt (`jack ▸ …`) cannot satisfy it.
-_USER_ROW = re.compile(r"^(?:\u276f\s|.*\byou\s*\u25b8)")
+# Jack scrolls it as `you ▸ <text>` and, from #319, as a typed-command row
+# `operator@jack ❯ <text>` (`crates/jack-tui/src/tui.rs:48`, pushed at `:2267`). A projection that
+# only knows `❯ ` reads Jack's rendered turn as an empty screen (measured:
+# `prompt_in_transcript=False` on a grid that visibly contains `you ▸ hello world`). Accept ALL
+# THREE shapes, and ONLY a user-row shape — so a reply that happens to quote the prompt
+# (`jack ▸ …`, `│ …`) cannot satisfy it.
+#
+# The #319 arm is a WIDENING, not a replacement: the old `you ▸ ` and the reference `❯ ` shapes
+# stay live so this gate is green on the tree BEFORE #319 and after it.
+_USER_ROW = re.compile(r"^[ \t]*(?:\u276f\s|operator@jack\s*\u276f\s|.*\byou\s*\u25b8)")
+# The composer row: a BARE chevron, with the live buffer after it (#132). The `#319` typed-command
+# transcript row (`operator@jack ❯ …`) deliberately does NOT qualify — if the composer row were
+# itself unrecognisable, treating a transcript row as the composer would compare the typed text
+# against the wrong row.
+_COMPOSER = re.compile(r"^[ \t]*\u276f(?:\s|$)")
 
 
 def _is_user_row(line, typed):
@@ -878,10 +915,19 @@ def project_post_turn(lines, typed):
     """
     composer = None
     for i, ln in enumerate(lines):
-        if ln.lstrip().startswith("❯"):
+        if _COMPOSER.match(ln):
             composer = i
-    composer_line = lines[composer] if composer is not None else ""
-    before = lines[:composer] if composer is not None else lines
+    if composer is None:
+        # FAIL CLOSED. The previous code read `composer_line = ""` and therefore reported
+        # `composer_cleared=True` for a frame in which NO composer row was found — a vacuous pass
+        # that would call a deleted composer row "cleared". We cannot witness a clear we cannot
+        # locate, so report the negative; the self-test's absent-composer arm watches it fire.
+        return [
+            f"prompt_in_transcript={any(_is_user_row(ln, typed) for ln in lines)}",
+            "composer_cleared=False",
+        ]
+    composer_line = lines[composer]
+    before = lines[:composer]
     return [
         f"prompt_in_transcript={any(_is_user_row(ln, typed) for ln in before)}",
         f"composer_cleared={typed not in composer_line}",
@@ -893,14 +939,41 @@ def project_post_turn(lines, typed):
 # the implementation: measured, the SAME reference binary renders the welcome box on its first run
 # per `HOME` and not on later runs, so comparing the marker compares the caller's home directory.
 # Dropping the marker keeps the rows below it aligned, which is what the grid comparison is about.
-_DECLARED_MARKS = ("<BANNER>",)
+#
+# `<ART>` is dropped for the same reason, and the row arithmetic is deliberately ASYMMETRIC: the
+# Jack side collapses three raw wordmark rows (or one, below 46 columns) to one marker, the
+# reference collapses its framed welcome box (many rows) to one `<BANNER>`. Both markers are then
+# dropped, so the divergence this declares is the BANNER REGION as a whole — `paint`/`type` no
+# longer compare it. `diff_steps` prints the consumed rows and the raw/normalised counts per step
+# so that asymmetry is visible in the trace rather than silently balanced.
+_DECLARED_MARKS = ("<BANNER>", "<ART>")
 
 
 def _drop_declared(lines: list[str]) -> list[str]:
     return [ln for ln in lines if ln not in _DECLARED_MARKS]
 
 
-def diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited):
+def _art_rows(text: str) -> list[str]:
+    """The raw rows the `<ART>` mask consumes, so the trace can name them."""
+    return [ln for ln in text.split("\n") if _ART.match(ln.rstrip())]
+
+
+def _trace_rows(label: str, text: str, norm: list[str]) -> None:
+    """Per-step row arithmetic, printed on the real compare path.
+
+    A mask that folds rows is a coverage change, so it must be READABLE in the trace: name every
+    row `<ART>` consumed and give the raw -> normalised -> compared counts for each side. The
+    counts are deliberately ASYMMETRIC between the sides (three Jack wordmark rows against the
+    reference's framed welcome box) and are printed rather than silently balanced.
+    """
+    art = _art_rows(text)
+    print(f"[{label}] rows: raw {len(text.split(chr(10)))} -> normalised {len(norm)} -> "
+          f"compared {len(_drop_declared(norm))}; <ART> masked {len(art)} row(s)")
+    for r in art:
+        print(f"[{label}]   <ART> consumed {r.rstrip()[:36]!r}…")
+
+
+def diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited, trace=False):
     """Return a list of human-readable divergences (empty == parity)."""
     problems = []
     if len(ref_snaps) != len(jack_snaps):
@@ -909,7 +982,11 @@ def diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited):
     typed = ""
     post_turn = False
     for (rlabel, rgrid), (jlabel, jgrid) in zip(ref_snaps, jack_snaps):
-        rn, jn = _drop_declared(normalise(rgrid)), _drop_declared(normalise(jgrid))
+        r_norm, j_norm = normalise(rgrid), normalise(jgrid)
+        rn, jn = _drop_declared(r_norm), _drop_declared(j_norm)
+        if trace:
+            _trace_rows(f"{rlabel}/reference", rgrid, r_norm)
+            _trace_rows(f"{rlabel}/jack", jgrid, j_norm)
         if not rn and not jn:
             continue
         if not rn or not jn:
@@ -969,6 +1046,22 @@ def self_test():
     else:
         bad("an absent spinner row must remain a divergence")
 
+    # #319 stage 2's status row must collapse to the SAME marker, so the two trees compare; and it
+    # must NOT reach into reply rows that merely share the `jack ▸ ` lead.
+    if normalise("jack ▸ ▖ Thinking…") == normalise("✻ Cogitating…"):
+        ok("#319 status row masks to the SAME <SPINNER> marker as the reference's")
+    else:
+        bad("the #319 status row must collapse to <SPINNER>")
+    jr = "\n".join(normalise("jack ▸ hello world"))
+    if "<SPINNER>" not in jr and "hello world" in jr:
+        ok("a jack reply row stays content, not <SPINNER> (the mask is glyph-specific)")
+    else:
+        bad(f"a jack reply row was wrongly masked or lost: {jr}")
+    if normalise("jack ▸ ▖ Thinking…") != normalise(""):
+        ok("a missing #319 status row still diverges (masking is not 'always equal')")
+    else:
+        bad("an absent #319 status row must remain a divergence")
+
     # ...but NOT screen content.
     c = normalise("❯ hello world\n> bye")
     d = normalise("❯ hello world\n> BYE")
@@ -1009,6 +1102,63 @@ def self_test():
         ok("a composer that is not cleared after submit still diverges")
     else:
         bad("an uncleared composer after submit must diverge")
+
+    # --- #319 transition window: the transcript row is `operator@jack ❯ <text>`, the composer row
+    # is still a BARE `❯ ` (tui.rs:1348). The widened projection must pass the NEW shape, and both
+    # FAIL PATHS must be watched firing on the new shape — a widening nobody has seen red is not
+    # evidence, and a locator that answers when it found nothing is the false-green generator.
+    jack319 = head + [("submit",
+                       "operator@jack ❯ hello world\n│ reply B\n────\n❯\n────\n hint")]
+    if diff_steps(ref_t, jack319, True, True) == []:
+        ok("#319 typed-command prompt row satisfies the projection (widened shape)")
+    else:
+        bad(f"the #319 prompt row must satisfy the projection: "
+            f"{diff_steps(ref_t, jack319, True, True)}")
+    jac319_noprompt = head + [("submit", "│ reply B\n────\n❯\n────\n hint")]
+    if diff_steps(ref_t, jac319_noprompt, True, True):
+        ok("#319 frame with the prompt row DELETED still diverges (fail path watched)")
+    else:
+        bad("a deleted #319 prompt row must diverge")
+    jac319_uncleared = head + [("submit",
+                                "operator@jack ❯ hello world\n│ reply B\n────\n"
+                                "❯ hello world\n────\n hint")]
+    if diff_steps(ref_t, jac319_uncleared, True, True):
+        ok("#319 uncleared composer still diverges (control re-based on the new shape)")
+    else:
+        bad("an uncleared composer under the #319 shape must diverge")
+    no_composer_grid = "operator@jack ❯ hello world\n│ reply B\n────\n hint"
+    project = project_post_turn(normalise(no_composer_grid), "hello world")
+    if ("composer_cleared=False" in project
+            and diff_steps(ref_t, head + [("submit", no_composer_grid)], True, True)):
+        ok("an ABSENT composer row fails CLOSED (no vacuous composer_cleared=True)")
+    else:
+        bad(f"a missing composer row must fail closed: {project}")
+
+    # --- the #319 launch WORDMARK. It is brand art in a declared non-comparison region: mask it
+    # to ONE marker, drop that marker, and prove the mask is LEAD-ANCHORED on the wordmark's own
+    # glyphs so it can never eat the composer rule (`─`), the hints row, or a reply that quotes
+    # block glyphs. Row arithmetic is asymmetric by design and is printed by `diff_steps --trace`.
+    art3 = (" ██╗  █████╗  ██████╗██╗  ██╗\n"
+            " ██║ ██╔══██╗██╔════╝██║ ██╔╝\n"
+            "██╔╝ ███████║██████╗ █████╔╝\n"
+            "jack · m · /x · main\n❯")
+    art1 = " ░ JACK ░\njack · m · /x · main\n❯"
+    if (_drop_declared(normalise(art3)) == _drop_declared(normalise(art1)) == ["❯"]
+            and len(_art_rows(art3)) == 3 and len(_art_rows(art1)) == 1):
+        ok("the #319 wordmark collapses to one dropped <ART> (3-row and 1-row forms agree)")
+    else:
+        bad(f"wordmark mask: {_drop_declared(normalise(art3))} / "
+            f"{_drop_declared(normalise(art1))}")
+    rule_frame = "────────\n  ? for shortcuts\n❯"
+    if _drop_declared(normalise(rule_frame)) == ["────────", "<HINTS>", "❯"]:
+        ok("<ART> does not swallow the composer rule or the hints row")
+    else:
+        bad(f"<ART> ate a comparable row: {_drop_declared(normalise(rule_frame))}")
+    reply_art = "│ ██ not a wordmark"
+    if _drop_declared(normalise(reply_art)) == ["│ ██ not a wordmark"]:
+        ok("<ART> is lead-anchored (a reply quoting block glyphs survives)")
+    else:
+        bad(f"<ART> swallowed reply content: {_drop_declared(normalise(reply_art))}")
 
     # An empty grid on one side is a divergence, not a skip.
     empty = [("paint", ""), ("type hello world", "❯ hello world")]
@@ -1586,7 +1736,7 @@ def main(argv):
             print(f"[tui_parity_gate] {name}: {len(raw)} bytes, steps={[s[0] for s in snaps]}, "
                   f"exited={exited} -> {d}")
 
-    problems = diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited)
+    problems = diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited, trace=True)
     if problems:
         print("TUI PARITY: FAIL", file=sys.stderr)
         for p in problems:
