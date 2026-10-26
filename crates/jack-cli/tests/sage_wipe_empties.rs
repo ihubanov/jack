@@ -25,6 +25,9 @@
 //! Every SAGE-touching run uses its own scratch `HOME`/`JACK_CONFIG_DIR`, a stand-in node, and an
 //! OS-assigned port. The operator's live node is never read, written, or health-checked.
 
+mod common;
+
+use common::write_executable_with_guard;
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -149,47 +152,12 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Install `body` at `path` and make it executable.
 ///
-/// The bytes land in a sibling temp file that is chmod'd and then renamed over `path`. Writing
-/// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
-/// another test thread inherits that fd, and the child's `execve` of `path` then fails with
-/// ETXTBSY ("Text file busy").
-///
-/// `rename` alone is **not** enough: the rename installs the *staging inode*, so a write fd for
-/// staging held by THIS process is a write fd for the executable itself once the rename lands.
-/// Rust opens files `O_CLOEXEC`, which closes the fd only at `execve` — after the kernel's
-/// ETXTBSY check — so a fork that copies the fd still poisons the exec. Job 73289 measured
-/// exactly that: `spawn stand-in node: Os { code: 26, kind: ExecutableFileBusy }` after the
-/// rename-only fix. So the write runs in a **short-lived child** (`sh` below), which exits before
-/// `write_executable` returns; the installing process then never holds a write fd for the inode
-/// at `path`, and there is nothing for a concurrent fork to copy.
-///
-/// `fsync` is deliberately NOT part of the install: it buys crash durability, which a scratch
-/// fixture does not need, and it is the fd *close* that closes the ETXTBSY window. Adding GNU
-/// `sync FILE` would add a portability requirement for no property this test depends on.
-///
-/// Three controls back it: `reinstalling_the_executable_changes_the_destination_inode`
-/// (deterministic), `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`, and the
-/// negative control `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, which
-/// proves the failure this helper prevents is reachable in the environment running the suite.
+/// The ETXTBSY-safe shape and the measurements behind it live in `tests/common`. Every install in
+/// this binary holds `FORK_EXEC` across the installing child's spawn: a sibling fork landing
+/// inside the negative control's open-writer window is exactly what made the tail's exec flake
+/// (jobs 76722/76724), so the lock is passed into the shared installer rather than taken here.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create stand-in dir");
-    }
-    let staging = path.with_extension("tmp-stand-in");
-    // The installer forks here; keep it out of the negative control's open-writer window.
-    let _exec = fork_exec();
-    // Paths and body travel as positional args, never interpolated into the script.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
-        .arg("sh")
-        .arg(&staging)
-        .arg(body)
-        .arg(path)
-        .status()
-        .expect("install stand-in node");
-    assert!(status.success(), "the stand-in installer failed: {status}");
-    path.to_path_buf()
+    write_executable_with_guard(path, body, fork_exec)
 }
 
 /// Write the stand-in node and make it executable.

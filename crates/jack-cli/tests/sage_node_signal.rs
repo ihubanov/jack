@@ -25,6 +25,9 @@
 //! and jack stays alive, with a live node, long enough to be signalled. No real SAGE node is needed,
 //! and no provider/trust is involved — `--dump-tasks` attaches a node before either.
 
+mod common;
+
+use common::write_executable;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -50,28 +53,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
-}
-
-/// Install `body` at `path` as an executable without ever holding a write fd for the inode this
-/// process execs (#301, uniform installer shape). The write, chmod and rename run in a short-lived
-/// `sh` child that has exited before this returns, so no concurrent `fork()` can inherit a write fd
-/// and poison a child's `execve` with ETXTBSY. No hazard is live at this call site — the fd was
-/// already dropped before any spawn — the point is that the ETXTBSY-safe shape is the only
-/// installer here. See `sage_wipe_empties.rs::write_executable` for the measurements behind it.
-fn write_executable(path: &Path, body: &str) -> PathBuf {
-    let staging = path.with_extension("tmp-install");
-    // Paths and body travel as positional args, never interpolated into the script.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
-        .arg("sh")
-        .arg(&staging)
-        .arg(body)
-        .arg(path)
-        .status()
-        .expect("install fake node");
-    assert!(status.success(), "the fake node installer failed: {status}");
-    path.to_path_buf()
 }
 
 fn write_fake_node(dir: &Path) -> PathBuf {

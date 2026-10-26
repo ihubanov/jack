@@ -38,6 +38,9 @@
 //! `stand_in_node_keys_the_board_on_the_agent_header` proves the stub keys the board on
 //! `X-Agent-Id` and returns an empty board when nothing is addressed to the caller.
 
+mod common;
+
+use common::write_executable;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
@@ -180,28 +183,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
-}
-
-/// Install `body` at `path` as an executable without ever holding a write fd for the inode this
-/// process execs (#300 / #166). Writing `path` in place leaves a window where a concurrent
-/// `fork()` inherits the write fd, and the child's `execve` then fails with ETXTBSY ("Text file
-/// busy"). The write runs in a short-lived `sh` child (stage, chmod, rename) that has exited
-/// before this returns; see `sage_wipe_empties.rs::write_executable` for the measurements behind
-/// this shape.
-fn write_executable(path: &Path, body: &str) -> PathBuf {
-    let staging = path.with_extension("tmp-install");
-    // Paths and body travel as positional args, never interpolated into the script.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
-        .arg("sh")
-        .arg(&staging)
-        .arg(body)
-        .arg(path)
-        .status()
-        .expect("install stand-in node");
-    assert!(status.success(), "the stand-in installer failed: {status}");
-    path.to_path_buf()
 }
 
 fn write_stand_in(dir: &Path) -> PathBuf {
