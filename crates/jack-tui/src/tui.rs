@@ -1400,12 +1400,12 @@ impl<B: Backend> TuiUi<B> {
             Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
         };
         self.push_styled(vec![Span::styled(text, style)]);
+        // The pager shows the body in the kind's own shape (an Edit diff, a Read without its
+        // gutter), which needs the call's registered name; the badge above already folded it.
+        let tool = self.tool_names.lock().unwrap().get(call_id).cloned();
         let pager = CardPager {
             title: card.summary.clone(),
-            lines: tool_render::card_output(outcome)
-                .lines()
-                .map(str::to_string)
-                .collect(),
+            lines: tool_render::card_body(tool.as_deref(), outcome),
         };
         self.finished_cards
             .lock()
@@ -1693,7 +1693,10 @@ impl<B: Backend> TuiUi<B> {
                         .collect::<Vec<_>>(),
                 )
                 .block(block);
-                let max_scroll = card.lines.len().saturating_sub(f.area().height as usize) as u16;
+                // The block's borders take two rows off the scrolled viewport: a 40-line body in
+                // a 20-row frame scrolls 22 rows, not 20, so `End` still lands on the last line.
+                let inner = f.area().height.saturating_sub(2) as usize;
+                let max_scroll = card.lines.len().saturating_sub(inner) as u16;
                 let off = (*self.card_pager_scroll.lock().unwrap()).min(max_scroll);
                 f.render_widget(body.scroll((off, 0)), f.area());
                 return;
@@ -3711,6 +3714,9 @@ mod tests {
             text: "first line\nsecond line".into(),
         })
         .await;
+        // While streaming, the partial final line is withheld by design (T-18); the gutter's
+        // full-height promise is asserted on the settled message, so complete the stream.
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let screen = frame(&ui);
         let rows: Vec<&str> = screen.lines().collect();
         let header = rows
@@ -4205,14 +4211,21 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(text.contains("-alpha"), "diff missing removal: \n{text}");
         assert!(
-            text.contains("+overwrite"),
-            "diff missing addition: \n{text}"
+            text.contains("1 lines"),
+            "the finished Edit call folds to its badge: \n{text}"
+        );
+        // #319 witness: the structured diff is the pager's body, where the output now lives.
+        ui.toggle_card_pager();
+        let pager = frame(&ui);
+        assert!(pager.contains("-alpha"), "diff missing removal: \n{pager}");
+        assert!(
+            pager.contains("+overwrite"),
+            "diff missing addition: \n{pager}"
         );
         assert!(
-            !text.contains("        The file"),
-            "the plain summary should be replaced by the diff: \n{text}"
+            !pager.contains("        The file"),
+            "the plain summary should be replaced by the diff: \n{pager}"
         );
     }
 
@@ -4771,17 +4784,29 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
+        // #319 witness: the finished call folds to its one-line badge in the transcript; the
+        // every-line guarantee (#189) moved with the body into the expand pager.
         assert!(
-            text.contains("from calc import add"),
-            "the first line is missing:\n{text}"
+            text.contains("\u{00bb} read") && text.contains("3 lines"),
+            "the finished call folds to its badge row: \n{text}"
         );
         assert!(
-            text.contains("multiply(2, 3)") && text.contains("TODO"),
-            "the tool result was truncated to its first line (#189):\n{text}"
+            !text.contains("from calc import add"),
+            "the body must not ride the chat transcript (#319): \n{text}"
+        );
+        ui.toggle_card_pager();
+        let pager = frame(&ui);
+        assert!(
+            pager.contains("from calc import add"),
+            "the first line is missing from the expand pager:\n{pager}"
         );
         assert!(
-            !text.contains("\t") && !text.contains("     1"),
-            "the Read line-number gutter was not stripped (#189):\n{text}"
+            pager.contains("multiply(2, 3)") && pager.contains("TODO"),
+            "the tool result was truncated to its first line (#189):\n{pager}"
+        );
+        assert!(
+            !pager.contains('\t') && !pager.contains("     1"),
+            "the Read line-number gutter was not stripped (#189):\n{pager}"
         );
     }
 
@@ -4822,16 +4847,25 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
+        // #319 witness: the body lives in the expand pager; the gutter rule (#199) is asserted
+        // there, where the output is now drawn.
         assert!(
-            text.contains("     7"),
-            "a Bash line shaped `  <n>\\t…` lost its first column — the Read gutter must be Read-only (#199):\n{text}"
+            text.contains("1 lines"),
+            "the finished Bash call folds to its badge: \n{text}"
+        );
+        ui.toggle_card_pager();
+        let pager = frame(&ui);
+        assert!(
+            pager.contains("     7"),
+            "a Bash line shaped `  <n>\\t…` lost its first column — the Read gutter must be Read-only (#199):\n{pager}"
         );
     }
 
-    /// #199: a tool result is **capped** — a preview plus a `+N lines` remainder, so unbounded
-    /// output cannot swamp the pane.
+    /// #199/#319: unbounded output cannot swamp the pane — the folded badge names the whole count
+    /// (`30 lines`) and the expand pager carries every line, uncapped because it scrolls. The
+    /// transcript no longer caps with a `+N lines` remainder: it draws no body at all (#319).
     #[tokio::test]
-    async fn a_tool_result_is_capped_with_a_remainder() {
+    async fn a_folded_result_names_its_count_and_expands_uncapped() {
         let ui = TuiUi::new(TestBackend::new(90, 20));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         ui.emit(UiEvent::ToolCallRequested {
@@ -4852,8 +4886,24 @@ mod tests {
         .await;
         let text = frame(&ui);
         assert!(
-            text.contains("+18 lines"),
-            "the 30-line result was not capped with a remainder (#199):\n{text}"
+            text.contains("30 lines"),
+            "the badge names the whole output (#199/#319):\n{text}"
+        );
+        assert!(
+            !text.contains("LINE_17"),
+            "the 30-line body stays out of the chat pane (#319):\n{text}"
+        );
+        ui.toggle_card_pager();
+        let top = frame(&ui);
+        assert!(
+            top.contains("LINE_00"),
+            "the pager opens at the top of the output: \n{top}"
+        );
+        ui.scroll(ScrollCmd::End);
+        let tail = frame(&ui);
+        assert!(
+            tail.contains("LINE_29"),
+            "every line is reachable, uncapped — `End` lands on the last one: \n{tail}"
         );
     }
 

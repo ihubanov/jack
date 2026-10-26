@@ -830,6 +830,45 @@ pub fn card_line_count(outcome: &ToolOutcome) -> usize {
     card_output(outcome).lines().count()
 }
 
+/// The expand pager's body (#319): the finished call's output in the **kind's own view** — an
+/// `Edit` shows its `+`/`-` diff rather than the plain summary, and a `Read` loses its `  <n>\t`
+/// gutter so the pager shows the file's content (#199's rule, carried over) — but **uncapped**,
+/// because the pager scrolls where the transcript only shows the folded badge.
+#[must_use]
+pub fn card_body(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<String> {
+    let kind = ToolKind::from_name(tool);
+    match outcome {
+        ToolOutcome::Ok { content, data } => match kind {
+            ToolKind::Read => content
+                .lines()
+                .map(|line| strip_read_gutter(line).to_string())
+                .collect(),
+            ToolKind::Edit | ToolKind::Write => edit_rows(kind, content, data.as_ref())
+                .into_iter()
+                .map(|row| strip_row_prefix(&row.text).to_string())
+                .collect(),
+            ToolKind::Bash
+            | ToolKind::Grep
+            | ToolKind::Glob
+            | ToolKind::TodoWrite
+            | ToolKind::WebFetch
+            | ToolKind::ExitPlanMode
+            | ToolKind::Task
+            | ToolKind::WebSearch
+            | ToolKind::Unknown => {
+                let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                if lines.is_empty() {
+                    vec!["(no output)".to_string()]
+                } else {
+                    lines
+                }
+            }
+        },
+        ToolOutcome::Error { message } => message.lines().map(str::to_string).collect(),
+        ToolOutcome::Denied { reason } => vec![format!("denied: {reason}")],
+    }
+}
+
 /// Strip a `Read` line-number gutter (`  <n>\t`) — the only kind whose output carries it (#199).
 fn strip_read_gutter(line: &str) -> &str {
     let bytes = line.as_bytes();
