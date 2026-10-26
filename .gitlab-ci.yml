@@ -1192,7 +1192,13 @@ conformance:
     # writes, so do not edit this flag casually. Absolute JACK_BIN for the same reason as the
     # line above — the script `cd`s to the repo root, and the dump must see THIS checkout (a
     # bare tree emits a different map). Zero compile: the binary was built as `--all-features`.
+    # TEMPORARY HARVEST STEP — drop before merge. Generates the artifact from the
+    # exact tree this job checks, so it can be committed without a local build.
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --write
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --check
+  artifacts:
+    paths: [crates/jack-cli/src/generated/self-map.json]
+    expire_in: 1 day
 
 # TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
 # mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
