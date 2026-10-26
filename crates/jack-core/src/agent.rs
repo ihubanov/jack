@@ -372,6 +372,15 @@ impl ReportFold {
 /// judgement.
 const REPORT_BACK_NUDGE: &str = "[report-back] Your last message did not tell the user the outcome of the finished background work. Report it to the user now — what it produced and whether it succeeded.";
 
+/// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
+/// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
+/// Without it the run ends on an empty assistant message: nothing is reported, and a live session
+/// looks like it simply stopped asking. A user-role text block (the message wire has no system
+/// role), marked meta so the dynmem tier never mistakes it for the user's ask (#228).
+const EMPTY_CAP_RETRY: &str = "[output-cap] Your last turn reached the output token limit inside \
+     hidden reasoning and produced no visible text. Answer now — keep the thinking short and write \
+     the answer the user is waiting for.";
+
 /// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
 /// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
 ///
@@ -1511,6 +1520,10 @@ impl Agent {
         // #313: the provider-side facts of the last turn seen. The transcript cannot hold them,
         // so a run that ends on an empty message would otherwise have nothing to cite.
         let mut last_turn = LastTurnFacts::default();
+        // #313 follow-up: an empty turn that stopped on the output cap has spent its whole budget
+        // on hidden thinking; retry it ONCE so the answer can still exist. Bounded per run, so a
+        // model that always over-thinks ends the run instead of looping.
+        let mut cap_retried = false;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -1626,9 +1639,39 @@ impl Agent {
                 stop_reason: turn.stop_reason.clone(),
                 thinking_chars: turn.thinking_chars,
             };
+            // #313 follow-up: the live main-loop shape — the cap landed inside hidden reasoning, so
+            // the turn carries thinking and `max_tokens` but no text. Ending the run there leaves an
+            // empty assistant message and the session asks for nothing more, which is the silent
+            // stall the supervisor hit. Retry ONCE with a meta continuation; the retry request must
+            // NOT carry the empty message (a zero-block assistant turn is invalid on the wire).
+            if turn.blocks.is_empty()
+                && turn.stop_reason == Some(StopReason::MaxTokens)
+                && !cap_retried
+            {
+                cap_retried = true;
+                let cause = last_turn.empty_cause();
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={cause} \
+                     action=retry",
+                    last_turn.stop_word(),
+                    last_turn.thinking_chars,
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!("{cause} — retrying once"));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: EMPTY_CAP_RETRY.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
             if turn.blocks.is_empty() {
                 jack_provider::debug::log(&format!(
-                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={}",
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} action=end",
                     last_turn.stop_word(),
                     last_turn.thinking_chars,
                     last_turn.empty_cause(),
@@ -3584,6 +3627,153 @@ mod tests {
             capture["field_values"]["max_tokens"],
             "the shipped default must be the observed reference output cap"
         );
+    }
+
+    /// #313: the exact live shape — the output cap landed inside hidden reasoning, so the turn
+    /// carries thinking and a `max_tokens` stop but **no** content blocks.
+    fn thinking_only_cap_turn() -> Vec<Event> {
+        vec![
+            Event::ThinkingDelta {
+                text: "weighing the options ".repeat(120),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::MaxTokens,
+            },
+        ]
+    }
+
+    fn assistant_text(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    /// #313 follow-up: an empty turn that stopped on the output cap must be retried, not silently
+    /// end the run. The live main loop hit exactly this (round 19, `max_tokens`, 15 646 thinking
+    /// chars, 0 text) and then sent no request again. The retry request must NOT carry the empty
+    /// assistant message: a zero-block assistant turn is invalid on the wire.
+    #[tokio::test]
+    async fn an_empty_cap_turn_on_the_main_loop_is_retried_once_and_the_answer_lands() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the answer the user was waiting for")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the retry recovers the answer");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(run.turns, 2, "one empty capped turn plus one retry");
+        assert_eq!(
+            assistant_text(&run.messages),
+            "the answer the user was waiting for",
+            "the retry's answer is the run's answer"
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "exactly one retry, never a loop");
+        assert_eq!(
+            requests[0].max_tokens, DEFAULT_MAX_TOKENS,
+            "the request carries the raised default, not the old 4096"
+        );
+        let retry = &requests[1];
+        assert!(
+            retry
+                .messages
+                .iter()
+                .all(|m| !(m.role == Role::Assistant && m.content.is_empty())),
+            "a zero-block assistant message is invalid on the wire and must not be re-sent"
+        );
+        let continuation = retry.messages.last().expect("the continuation is sent");
+        assert_eq!(continuation.role, Role::User);
+        assert!(
+            continuation.is_meta,
+            "the retry prompt is harness feedback, never the user's words"
+        );
+        assert!(
+            continuation.content.iter().any(|b| matches!(
+                b,
+                ContentBlock::Text { text } if text.contains("output token limit")
+            )),
+            "the continuation names the cap so the model can act on it"
+        );
+    }
+
+    /// #313 follow-up: the retry is bounded. A second empty capped turn ends the run — with the
+    /// provider facts in `last_turn` naming the cap — instead of looping or hanging silently.
+    #[tokio::test]
+    async fn a_second_empty_cap_turn_ends_naming_the_cap_instead_of_looping() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("an empty capped turn is an outcome, not a transport error");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(run.turns, 2, "exactly one retry, then the run ends");
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the second empty turn does not buy a third request"
+        );
+        assert_eq!(run.last_turn.stop_reason, Some(StopReason::MaxTokens));
+        assert!(run.last_turn.thinking_chars > 0, "the thinking is counted");
+        assert!(
+            run.last_turn.empty_cause().contains("max_tokens"),
+            "the cause names the cap: {}",
+            run.last_turn.empty_cause()
+        );
+        assert_eq!(assistant_text(&run.messages), "");
     }
 
     fn read_file_tool() -> ToolDefinition {
