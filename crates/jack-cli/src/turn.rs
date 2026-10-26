@@ -739,11 +739,30 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
         return;
     };
+    // #329: SIGINT (Ctrl-C) runs the SAME cleanup. Without this arm the process-wide `sage_node`
+    // handler caught SIGINT, tore down only the SAGE node and re-raised — so the peer socket and
+    // its discovery entry survived the process, and a peer that dialled the published path hit a
+    // dead socket. Registered here exactly like SIGTERM: it REPLACES that handler for a held
+    // session, and `process::exit` skips `main`'s `detach_on_exit`, so the node teardown runs here
+    // too. The in-flight turn is deliberately NOT awaited — jack-provider has no cancel token, so
+    // joining a hung stream would deadlock; the signal ends the process with the conventional
+    // status 130 (128+SIGINT).
+    let mut sigint = signal(SignalKind::interrupt()).ok();
     tokio::spawn(async move {
-        sigterm.recv().await;
+        // A failed SIGINT registration must not cost us the SIGTERM arm: fall back to it alone.
+        let mut sigint = sigint;
+        let code = if let Some(sigint) = sigint.as_mut() {
+            tokio::select! {
+                _ = sigterm.recv() => 0,
+                _ = sigint.recv() => 130,
+            }
+        } else {
+            sigterm.recv().await;
+            0
+        };
         peer.cleanup();
         crate::sage_node::detach_on_exit();
-        std::process::exit(0);
+        std::process::exit(code);
     });
 }
 
