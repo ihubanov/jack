@@ -2603,6 +2603,9 @@ mod tests {
             Box::new(SessionRunner {
                 runtime,
                 mcp: Vec::new(),
+                // The permission-dialog test drives the built-in registry through the runtime,
+                // never through the on-demand MCP server, so no built-in is wired here.
+                builtin: None,
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
             }),
