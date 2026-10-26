@@ -104,32 +104,70 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 }],
                 is_meta: false,
             }];
-            let (report, is_error) = match job.child.run(messages).await {
-                Ok(result) => (crate::turn::final_text(&result.messages), false),
-                Err(err) => (format!("background subagent failed: {err}"), true),
+            // #306 S2 (note 15459): run the child through a progress observer so the live view
+            // (activity, tokens, stall clock) is written from the child's own callbacks, and hand
+            // it the registry's per-spawn cancellation token. With no shared registry there is
+            // nothing to render or cancel, so the plain run is kept.
+            let mut child = job.child;
+            if let Some(flag) = job
+                .tasks
+                .as_ref()
+                .and_then(|tasks| tasks.cancellation(&job.handle.id))
+            {
+                child = child.with_cancel(flag);
+            }
+            let progress = job.tasks.as_ref().map(|tasks| {
+                jack_core::TaskProgress::new(Arc::clone(tasks), job.handle.id.clone())
+            });
+            let outcome = match progress.as_ref() {
+                Some(observer) => {
+                    child
+                        .run_with(messages, Some(observer as &dyn jack_core::TurnObserver))
+                        .await
+                }
+                None => child.run(messages).await,
+            };
+            let (report, is_error, cancelled) = match outcome {
+                Ok(result) => {
+                    let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
+                    let text = crate::turn::final_text(&result.messages);
+                    let report = if cancelled && text.trim().is_empty() {
+                        "background subagent cancelled before it finished".to_string()
+                    } else {
+                        text
+                    };
+                    (report, false, cancelled)
+                }
+                Err(err) => (format!("background subagent failed: {err}"), true, false),
             };
             // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
             // child actually completed — not where it was dispatched. Emission is fire-and-forget.
             if let Some(hooks) = &job.hooks {
                 hooks.stop(&job.handle.id, &job.agent_type, None, &report);
             }
+            // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
+            // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
+            // reversing these two would let the driver wake, find nothing, and sleep past the
+            // report until the next unrelated event.
+            job.channel.notify(CompletionNotification {
+                handle: job.handle.clone(),
+                report,
+                is_error,
+            });
             // #303 S1: close the registry entry the dispatch opened — a background child that
             // never joins would hold the worker cap down forever.
             if let Some(tasks) = &job.tasks {
                 tasks.finish(
                     &job.handle.id,
-                    if is_error {
+                    if cancelled {
+                        jack_core::TaskStatus::Cancelled
+                    } else if is_error {
                         jack_core::TaskStatus::Failed
                     } else {
                         jack_core::TaskStatus::Completed
                     },
                 );
             }
-            job.channel.notify(CompletionNotification {
-                handle: job.handle,
-                report,
-                is_error,
-            });
         });
     }
 }
