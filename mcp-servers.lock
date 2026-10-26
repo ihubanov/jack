@@ -1,0 +1,7 @@
+MCP_SERVERS_SCHEMA=1
+
+# Squire - built-in, lazily started (#315). Pin of record stays in bundle.lock: do not restate.
+MCP_SQUIRE_NAME=squire
+MCP_SQUIRE_KIND=builtin
+MCP_SQUIRE_START=on_first_use
+MCP_SQUIRE_TOOLS=deferred
