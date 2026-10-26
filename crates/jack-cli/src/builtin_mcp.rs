@@ -1,0 +1,360 @@
+//! Built-in MCP servers (#315): shipped with Jack and started **on first use**.
+//!
+//! A built-in is not an extra `--mcp-config` entry. It is a server Jack knows about without the
+//! user wiring anything up, and the one constraint that shapes this module is cost: the operator's
+//! browser server is a Node process of roughly 70 MB, so an idle session must never pay for it.
+//!
+//! ## Why a checked-in manifest
+//!
+//! Deferred-tool selection (#305) needs a tool's **name and description** before the model can
+//! discover it, and discovery happens before any tool call. If the definition came from the live
+//! server, the server would have to start at session start — the exact cost this module avoids.
+//! So the manifest below is committed with the tree: a session gets the descriptors for free, and
+//! the child process starts only when a call actually arrives. `Lazy::tool` is that seam.
+//!
+//! The launch spec is the one the operator's own install runs (`npx -y @sniffski/squire`,
+//! unpinned — `bundle.lock` carries no `SQUIRE_TAG`). The manifest claims no version of its own,
+//! and a test reds if the lock gains a tag without this module being revisited.
+//!
+//! ## What is NOT here yet
+//!
+//! The manifest carries one-line descriptions and permissive schemas. The live server's exact
+//! `inputSchema`s would be better; they arrive with a follow-up that can afford to re-advertise
+//! mid-session. An absent `npx`/Node runtime surfaces as a named error on the **first call** — the
+//! session itself is never blocked, which is the same fail-open shape a dead configured server has.
+
+use jack_mcp::{McpServerConfig, McpTool, ServerSession, TransportConfig};
+use jack_provider::ToolDefinition;
+use serde_json::Value;
+
+/// The built-in server's name; also the `mcpServers` key a user config overrides.
+pub(crate) const SQUIRE: &str = "squire";
+
+/// The npm package the server ships as. Unpinned on purpose: `bundle.lock` carries no
+/// `SQUIRE_TAG` yet, and the operator's own install launches exactly this spec, so a pin here
+/// would be an invented value rather than a reproducible one. The pin arrives with the bundle.
+pub(crate) const SQUIRE_PACKAGE: &str = "@sniffski/squire";
+
+/// The manifest `include_str!` — descriptors only, never a connection.
+const SQUIRE_MANIFEST: &str = include_str!("../builtin/squire-tools.json");
+
+/// A built-in server: its launch config and the descriptors a deferred session can offer.
+pub(crate) struct Builtin {
+    /// The server name (`mcpServers` key, and the `mcp__<name>__` prefix).
+    pub name: String,
+    /// How to start it.
+    pub config: McpServerConfig,
+    /// The tools it advertises, as definitions (schemas from the manifest).
+    pub defs: Vec<ToolDefinition>,
+}
+
+/// What the user's settings say about the built-in (`docs/spec/config/config-resolution.md`:
+/// local → project → user, the first layer that decides wins).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Setting {
+    /// Nothing said: the built-in behaves as shipped.
+    Default,
+    /// `"disabledMcpServers": ["squire"]` in any layer.
+    Disabled,
+    /// A `mcpServers.squire` entry: the user's config replaces the built-in's launch, and the
+    /// server connects eagerly as a configured one does.
+    Overridden(Value),
+}
+
+/// Resolve the built-in's setting from the layered settings files.
+#[must_use]
+pub(crate) fn setting(layers: &jack_config::SettingsLayers) -> Setting {
+    for path in [&layers.local, &layers.project, &layers.user] {
+        let Ok(Some(value)) = jack_config::read_layer(path) else {
+            continue;
+        };
+        if let Some(disabled) = value.get("disabledMcpServers").and_then(Value::as_array) {
+            if disabled.iter().any(|name| name.as_str() == Some(SQUIRE)) {
+                return Setting::Disabled;
+            }
+        }
+        if let Some(entry) = value
+            .get("mcpServers")
+            .and_then(|servers| servers.get(SQUIRE))
+        {
+            return Setting::Overridden(entry.clone());
+        }
+    }
+    Setting::Default
+}
+
+/// The shipped Squire built-in: the browser-driving face of the operator's MCP server.
+///
+/// The manifest hand-picks the browser tools. The live server advertises more (device management,
+/// simulators, geolocation); those are simply not offered, and the ones that are still defer
+/// through §7 like any other pooled tool, so a session that never loads one pays one-line stubs.
+#[must_use]
+pub(crate) fn squire() -> Builtin {
+    let manifest: Value = serde_json::from_str(SQUIRE_MANIFEST)
+        .expect("the checked-in Squire manifest is valid JSON");
+    let defs = manifest
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    Some(ToolDefinition {
+                        name: format!("mcp__{SQUIRE}__{}", tool.get("name")?.as_str()?),
+                        description: tool.get("description")?.as_str()?.to_string(),
+                        input_schema: tool.get("inputSchema").cloned()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Builtin {
+        name: SQUIRE.to_string(),
+        config: McpServerConfig {
+            name: SQUIRE.to_string(),
+            transport: TransportConfig::Stdio {
+                command: "npx".to_string(),
+                args: vec!["-y".to_string(), SQUIRE_PACKAGE.to_string()],
+            },
+        },
+        defs,
+    }
+}
+
+/// A built-in whose child process starts on the **first call** and never before (#315 item 1).
+///
+/// The session is a [`tokio::sync::OnceCell`], so every later call reuses the same process; a
+/// failed start is cached too (the tool reports the reason on the call that needed it, which is
+/// the only place a user could act on it).
+pub(crate) struct Lazy {
+    builtin: Builtin,
+    session: tokio::sync::OnceCell<Result<ServerSession, String>>,
+}
+
+impl Lazy {
+    /// Wrap a built-in. Nothing is spawned here — that is the point.
+    #[must_use]
+    pub fn new(builtin: Builtin) -> Self {
+        Self {
+            builtin,
+            session: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The server's advertised definitions (manifest descriptors, no connection).
+    #[must_use]
+    pub fn defs(&self) -> &[ToolDefinition] {
+        &self.builtin.defs
+    }
+
+    /// The `mcp__<server>__` prefix this server owns.
+    #[must_use]
+    pub fn owns(&self, wire_name: &str) -> bool {
+        wire_name.starts_with(&format!("mcp__{}__", self.builtin.name))
+    }
+
+    /// The tool for `wire_name`, starting the server on the first call.
+    ///
+    /// # Errors
+    ///
+    /// The spawn/handshake failure, verbatim, so the tool result names the real cause (a missing
+    /// `npx` reads as such rather than as an empty tool list).
+    pub(crate) async fn tool(&self, wire_name: &str) -> Result<&McpTool, String> {
+        let session = self
+            .session
+            .get_or_init(|| async {
+                let session: ServerSession = crate::turn::spawn_and_connect(&self.builtin.config)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "built-in MCP server `{}` could not start: {err}",
+                            self.builtin.name
+                        )
+                    })?;
+                Ok(session)
+            })
+            .await;
+        let session = session.as_ref().map_err(Clone::clone)?;
+        session.tool(wire_name).ok_or_else(|| {
+            format!(
+                "built-in MCP server `{}` does not advertise `{wire_name}`",
+                self.builtin.name
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The launch spec is the one the operator's own install runs, and the manifest claims no
+    /// version of its own — `bundle.lock` carries no `SQUIRE_TAG`, so a pin here would be invented.
+    #[test]
+    fn the_launch_is_the_unpinned_package_the_operator_installs() {
+        let manifest: Value = serde_json::from_str(SQUIRE_MANIFEST).unwrap();
+        assert!(manifest.get("version").is_none(), "no invented version");
+        let lock = include_str!("../../../bundle.lock");
+        assert!(
+            !lock.contains("SQUIRE_TAG="),
+            "revisit the pin when the lock gains one"
+        );
+        match &squire().config.transport {
+            TransportConfig::Stdio { command, args } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, &["-y".to_string(), SQUIRE_PACKAGE.to_string()]);
+            }
+            other => panic!("the built-in launches over stdio, got {other:?}"),
+        }
+    }
+
+    /// Every descriptor is in the server's namespace, unique, and carries a schema + description.
+    #[test]
+    fn the_manifest_offers_unique_deferred_descriptors() {
+        let builtin = squire();
+        assert_eq!(builtin.name, "squire");
+        assert_eq!(builtin.defs.len(), 32, "the manifest roster");
+        let mut seen = std::collections::HashSet::new();
+        for def in &builtin.defs {
+            assert!(def.name.starts_with("mcp__squire__"), "{}", def.name);
+            assert!(seen.insert(def.name.clone()), "duplicate {}", def.name);
+            assert!(
+                !def.description.is_empty(),
+                "{} has no description",
+                def.name
+            );
+            assert_eq!(def.input_schema["type"], "object", "{}", def.name);
+        }
+    }
+
+    /// The user's switch and an override both win over the shipped default.
+    #[test]
+    fn settings_can_disable_or_override_the_builtin() {
+        let home = std::env::temp_dir().join(format!("jack-315-settings-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("user")).unwrap();
+        std::fs::create_dir_all(home.join("project")).unwrap();
+        let layers = jack_config::SettingsLayers {
+            managed: home.join("managed.json"),
+            user: home.join("user/settings.json"),
+            project: home.join("project/settings.json"),
+            local: home.join("project/settings.local.json"),
+        };
+        assert_eq!(setting(&layers), Setting::Default);
+        std::fs::write(layers.user.clone(), r#"{"disabledMcpServers":["squire"]}"#).unwrap();
+        assert_eq!(setting(&layers), Setting::Disabled);
+        std::fs::write(
+            layers.local.clone(),
+            r#"{"mcpServers":{"squire":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            setting(&layers),
+            Setting::Overridden(serde_json::json!({"command": "echo"}))
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Ownership is prefix-based: a same-named foreign server must not be captured.
+    #[test]
+    fn owns_only_its_own_wire_prefix() {
+        let lazy = Lazy::new(squire());
+        assert!(lazy.owns("mcp__squire__playwright_navigate"));
+        assert!(!lazy.owns("mcp__squireling__playwright_navigate"));
+        assert!(!lazy.owns("mcp__other__squire"));
+        assert!(!lazy.owns("WebFetch"));
+    }
+
+    /// The core witness of item 1: constructing the built-in starts NOTHING, the first call
+    /// starts it, and the second call reuses the same child.
+    ///
+    /// The child is the clean-room probe server (#7), which appends its JSON-RPC traffic to
+    /// `MCP_PROBE_LOG` and opens the log at process start — so one `initialize` in the log is one
+    /// spawn, and that is what this counts rather than trusting a timestamp.
+    #[tokio::test]
+    async fn the_server_starts_on_the_first_call_and_is_reused() {
+        let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/tools/mcp_probe_server.py");
+        if !probe.is_file() {
+            eprintln!("skipping: probe server absent at {}", probe.display());
+            return;
+        }
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let log = std::env::temp_dir().join(format!(
+            "jack-315-lazy-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::env::set_var("MCP_PROBE_LOG", &log);
+        let inits = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("IN ") && line.contains("\"initialize\""))
+                .count()
+        };
+
+        let builtin = Builtin {
+            name: SQUIRE.to_string(),
+            config: McpServerConfig {
+                name: SQUIRE.to_string(),
+                transport: TransportConfig::Stdio {
+                    command: "python3".to_string(),
+                    args: vec![probe.display().to_string()],
+                },
+            },
+            defs: Vec::new(),
+        };
+        let lazy = Lazy::new(builtin);
+        assert!(
+            !log.exists(),
+            "constructing the built-in must start nothing"
+        );
+
+        let tool = lazy
+            .tool("mcp__squire__probe_echo")
+            .await
+            .expect("the probe server advertises probe_echo");
+        assert_eq!(inits(), 1, "the first call starts exactly one child");
+        let second = lazy.tool("mcp__squire__probe_echo").await.unwrap();
+        assert_eq!(inits(), 1, "a second call reuses the running child");
+        assert_eq!(tool.name(), second.name());
+
+        // A name the server does not advertise is a named error, not a spawn.
+        let err = lazy.tool("mcp__squire__no_such_tool").await.unwrap_err();
+        assert!(err.contains("does not advertise"), "{err}");
+        assert_eq!(inits(), 1);
+
+        std::fs::remove_file(&log).ok();
+    }
+
+    /// The failing arm: a launch command that cannot run reports the cause on the call and does
+    /// not poison the session's other tools.
+    #[tokio::test]
+    async fn a_failed_start_is_a_named_error() {
+        let lazy = Lazy::new(Builtin {
+            name: SQUIRE.to_string(),
+            config: McpServerConfig {
+                name: SQUIRE.to_string(),
+                transport: TransportConfig::Stdio {
+                    command: "/nonexistent-jack-315-binary".to_string(),
+                    args: Vec::new(),
+                },
+            },
+            defs: Vec::new(),
+        });
+        let err = lazy.tool("mcp__squire__anything").await.unwrap_err();
+        assert!(err.contains("could not start"), "{err}");
+        assert!(err.contains("/nonexistent-jack-315-binary"), "{err}");
+    }
+}

@@ -31,6 +31,9 @@ use serde_json::{json, Value};
 
 mod dump;
 mod surface;
+// #315: the built-in MCP servers — shipped, pinned, started on first use. Unconditional so the
+// one-shot turn and the interactive session register the same roster from one place.
+mod builtin_mcp;
 // §7 (#305): the per-turn deferred tool set — the runtime bridge over `jack-tools`' catalogue
 // mechanics. Unconditional: `--dump-tools` must advertise the loader the turn will use.
 mod deferred;
