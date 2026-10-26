@@ -78,7 +78,8 @@ pub struct AgentConfig {
     /// **no cap**: the loop ends when the model answers without a tool call (or on interrupt / a
     /// stop-gate). `Some(n)` is the opt-in `--max-turns n` safety cap for `-p` runs.
     pub max_turns: Option<u32>,
-    /// Output token cap passed to the provider. Defaults to [`DEFAULT_MAX_TOKENS`].
+    /// Output token cap passed to the provider. Defaults to
+    /// [`DEFAULT_MAX_TOKENS`](Self::DEFAULT_MAX_TOKENS).
     pub max_tokens: u32,
     /// Whether the caller wants the streaming path. The loop may still fall back to
     /// non-streaming per the provider's [`jack_provider::Quirks::stream_plan`].
@@ -127,13 +128,15 @@ pub struct AgentConfig {
     pub verify: crate::verify::VerificationSettings,
 }
 
-/// The default output token cap (#313 follow-up): the **observed reference value**, not a guess.
-/// The pinned request capture `conformance/fixtures/provider/request-wire.json` records
-/// `max_tokens: 32000` from the reference on this gateway. A reasoning model bills its hidden
-/// thinking against `max_tokens`: at the old `4096` a child's final turn spent the whole budget
-/// on thinking (15.4–15.9k chars) and returned zero text blocks, so its report never fit and the
-/// run could only be recovered by the report-back nudge.
-pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
+impl AgentConfig {
+    /// The default output token cap (#313 follow-up): the **value the pinned capture records**,
+    /// not a guess. `conformance/fixtures/provider/request-wire.json` records `max_tokens: 32000`
+    /// on this gateway. A reasoning model bills its hidden thinking against `max_tokens`: at the
+    /// old `4096` a child's final turn spent the whole budget on thinking (15.4–15.9k chars) and
+    /// returned zero text blocks, so its report never fit and the run could only be recovered by
+    /// the report-back nudge.
+    pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
+}
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -141,7 +144,7 @@ impl Default for AgentConfig {
             model: String::new(),
             system: Some(JACK_SYSTEM_PROMPT.to_string()),
             max_turns: None,
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: Self::DEFAULT_MAX_TOKENS,
             stream: true,
             effort: None,
             session_id: None,
@@ -1644,10 +1647,9 @@ impl Agent {
             // empty assistant message and the session asks for nothing more, which is the silent
             // stall the supervisor hit. Retry ONCE with a meta continuation; the retry request must
             // NOT carry the empty message (a zero-block assistant turn is invalid on the wire).
-            if turn.blocks.is_empty()
-                && turn.stop_reason == Some(StopReason::MaxTokens)
-                && !cap_retried
-            {
+            let empty_capped =
+                turn.blocks.is_empty() && turn.stop_reason == Some(StopReason::MaxTokens);
+            if empty_capped && !cap_retried {
                 cap_retried = true;
                 let cause = last_turn.empty_cause();
                 jack_provider::debug::log(&format!(
@@ -1668,6 +1670,28 @@ impl Agent {
                     is_meta: true,
                 });
                 continue;
+            }
+            // #313 follow-up: the retry did not recover text, so the run ends here. The zero-block
+            // assistant message is NOT pushed: the wire rejects an empty assistant turn, and the CLI
+            // assigns this transcript back to its `history`, so it would be re-sent on the user's
+            // next turn — the exact invalid shape this path exists to keep off the wire. The turn
+            // made no completion claim, so the verify gate has nothing to judge and `verified` is
+            // false; the cap is named in `last_turn`.
+            if empty_capped {
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} action=end",
+                    last_turn.stop_word(),
+                    last_turn.thinking_chars,
+                    last_turn.empty_cause(),
+                ));
+                let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+                return Ok(RunResult {
+                    messages,
+                    outcome,
+                    turns,
+                    verified: false,
+                    last_turn,
+                });
             }
             if turn.blocks.is_empty() {
                 jack_provider::debug::log(&format!(
@@ -3608,7 +3632,7 @@ mod tests {
         ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition,
     };
 
-    /// #313 follow-up: the default output cap is the reference-observed `32000`, not `4096`. A
+    /// #313 follow-up: the default output cap is the pinned capture's `32000`, not `4096`. A
     /// reasoning model bills its hidden thinking against `max_tokens`; at `4096` a child's final
     /// turn spent the whole budget on ~4k tokens of thinking and returned zero text blocks, so its
     /// report never fit. Reading the pinned capture (rather than asserting a literal) keeps the
@@ -3703,7 +3727,7 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), 2, "exactly one retry, never a loop");
         assert_eq!(
-            requests[0].max_tokens, DEFAULT_MAX_TOKENS,
+            requests[0].max_tokens, AgentConfig::DEFAULT_MAX_TOKENS,
             "the request carries the raised default, not the old 4096"
         );
         let retry = &requests[1];
@@ -3774,6 +3798,13 @@ mod tests {
             run.last_turn.empty_cause()
         );
         assert_eq!(assistant_text(&run.messages), "");
+        assert!(
+            run.messages
+                .iter()
+                .all(|m| !(m.role == Role::Assistant && m.content.is_empty())),
+            "the ended transcript must stay wire-valid: the CLI reassigns it to `history` and \
+             re-sends it on the next turn, where an empty assistant turn is rejected"
+        );
     }
 
     fn read_file_tool() -> ToolDefinition {
