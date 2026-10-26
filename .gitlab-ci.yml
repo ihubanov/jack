@@ -1373,44 +1373,64 @@ tui-parity:
     # structurally incapable of passing. No assertion here reads a row COUNT: the raw file is not
     # row-count-faithful to the rendered grid.
     #
-    # THIS STEP ASSERTS PRESENCE AND STRUCTURE ONLY — the tool-call row, the `  ⎿  ` lead-in at
-    # its two-space indent, and the sidecar that makes them readable. It deliberately does NOT
-    # yet assert the U6 SHAPE (`… +N chars` fold, five-space-indented continuation), because that
-    # shape is produced by the renderer change in !675 and a shape assert here would be red on
-    # every tree that does not contain it — measured on THIS pipeline: p6255 job 86476 @ 08eb43bb
-    # failed `AssertionError: no ... +N chars row`, on a grid that reproduces byte-for-byte and
-    # whose raw submit block shows the pre-fold defect (`  ⎿` lead-in, then the 1000-char JSON
-    # drawn flush-left across nine wrapped rows). That red is the shape assert's witnessed fail
-    # path; the two shape asserts land in a follow-up CI change once !675's fold is in main.
-    - >-
-      /tmp/ptyenv/bin/python -c 'import json,sys,os;
-      d="artifacts/tui-capture-u6/capture";
-      m=json.load(open(d+"/manifest.json"));
-      assert m["window"]==[160,40], m["window"];
-      assert len(m["script"])==4, m["script"];
-      assert m.get("mock_tool")=="Read", m.get("mock_tool");
-      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
-      raw=d+"/submit.raw.txt";
-      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the tool block cannot be judged at all";
-      body=open(raw,encoding="utf-8").read();
-      want=m["window"][0]*m["window"][1]+(m["window"][1]-1);
-      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1]);
-      rows=body.splitlines();
-      assert rows, "submit.raw.txt is empty";
-      call=[i for i,r in enumerate(rows) if "\u25cf" in r and "Read" in r];
-      assert call, "no tool-call row (\u25cf Read) in the RAW submit grid";
-      lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r];
-      assert lead, "no result lead-in (\u23bf) row beneath the tool call";
-      assert rows[lead[0]].startswith("  \u23bf"), "the \u23bf lead-in does not start at the two-space indent: " + repr(rows[lead[0]][:16]);
-      # UNIT PIN, after the structure asserts so their messages win first: `want` is a CHARACTER
-      # count, and this grid carries a \u25cf and a \u23bf, so its utf-8 byte count MUST exceed it.
-      # A byte-based arm (`wc -c`, `len(body.encode())`) would be comparing a different number;
-      # this line makes that difference a checked fact rather than a comment.
-      assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry multi-byte glyphs, so this file is not the tool block";
-      print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"]);
-      print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows));
-      print("\n".join(rows[call[0]:lead[0]+6]))'
-      "$CI_PIPELINE_ID"
+    # THIS STEP ASSERTS PRESENCE AND STRUCTURE ONLY, and it accepts BOTH measured tool-block
+    # shapes, because #319 changes what the block looks like:
+    #   * pre-#319: a `● Read …` call row, then a `  ⎿  ` result lead-in at its two-space indent;
+    #   * #319:     a `» read …` call row carrying its collapsed tail (`✔ ok 0.0s · 2 lines`),
+    #               and beneath it the ASSISTANT REPLY layer under a `│` speaker gutter.
+    # The #319 tool result is NOT painted: it folds into the `· N lines` tail (ctrl+g opens the
+    # pager), so the `│` arm below asserts "a reply layer follows the call", never "the tool body
+    # is drawn". Measured on 99759's raw grid: `» read … ✔ ok 0.0s · 2 lines`, then `[jack]`,
+    # then `│ PARITYOK` — that row is the reply, not a payload row.
+    # The #319 arm was measured on job 99759's raw grid (pipeline 6636); the pre-#319 arm on the
+    # same grid mutated back to the old shape. Mutants that MUST red: tail stripped from the `»`
+    # row, flush-left JSON beneath the call, a bare-text flood at column 0 with the gutter removed,
+    # and a `⎿` moved off its two-space indent.
+    #
+    # KNOWN LIMIT, same class as the expanded-layer limit in the MR body: a frame with a collapsed
+    # call and NO following reply (`» … · N lines` → blank → prompt) has ZERO `│` rows and WILL
+    # red here. That shape is unmeasured on both sides; the arm's real name is "reply layer
+    # present", not "tool body present".
+    #
+    # THE `- |` BELOW IS LOAD-BEARING — DO NOT "TIDY" IT BACK TO `>-`. A folded scalar collapses
+    # every line into ONE python -c line, so a `#` comment inside the payload becomes a python
+    # comment that swallows every statement after it. That trap was LIVE on main: executing main's
+    # own extracted payload against a grid that passed gave rc=0 and EMPTY stdout, i.e. the
+    # byte-vs-character pin and all three prints never ran, while the logs still looked green.
+    # A literal block keeps real newlines, so comments stay comments and the tail stays live.
+    - |
+      /tmp/ptyenv/bin/python -c 'import json,sys,os
+      d="artifacts/tui-capture-u6/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_tool")=="Read", m.get("mock_tool")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the tool block cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      call=[i for i,r in enumerate(rows) if ("\u25cf" in r and "Read" in r) or (r.lstrip().startswith("\u00bb") and "read" in r.lower())]
+      assert call, "no tool-call row (\u25cf Read or \u00bb read) in the RAW submit grid"
+      row=rows[call[0]]
+      lead=None
+      if row.lstrip().startswith("\u00bb"):
+          assert ("\u2714" in row or "\u2718" in row) and "\u00b7" in row and " line" in row, "the \u00bb call row carries no collapsed tail (\u2714/\u2718 ... \u00b7 N lines): " + repr(row[:64])
+          under=[r for r in rows[call[0]+1:] if r.strip()]
+          if under:
+              assert not under[0].lstrip().startswith(("{", chr(34))), "a payload row starts flush-left beneath the collapsed call: " + repr(under[0][:24])
+          assert any(r.startswith("\u2502") for r in rows[call[0]+1:]), "no \u2502 row beneath the \u00bb call: the #319 frame must still paint a reply layer under a speaker gutter (measured col 0 on 99759; a collapsed call with no following reply has none and reds here by design)"
+      else:
+          lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r]
+          assert lead, "no result lead-in (\u23bf) row beneath the tool call"
+          assert rows[lead[0]].startswith("  \u23bf"), "the \u23bf lead-in does not start at the two-space indent: " + repr(rows[lead[0]][:16])
+      assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry multi-byte glyphs, so this file is not the tool block"
+      print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
+      print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows))
+      print("\n".join(rows[call[0]:(lead[0]+6) if lead else (call[0]+6)]))' "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
