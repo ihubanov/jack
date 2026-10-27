@@ -909,15 +909,30 @@ the `two_sessions_in_one_cwd` arm the narrower floor was cut for. That pipeline 
 before `tui-parity`/`conformance` ran; p6821 at `c0e24b42` (docs row only on top of `bd5d1cdb`)
 is the complete green row for this rev.
 
+# Provenance — core — #337: the live ask is pinned in the request and older recalled prompts are marked past
+
 | 2026-10-27 | A folding turn loses the **current user message** from the last model request and answers an older recalled prompt instead (#337): at `a0e8ed48` the fold's tail guard keeps the newest user-role item (mid-turn, a tool result), so the turn-opening ask is evictable into `older` while the recalled block renders only recall hits and pins | Observed in the live jack-trial transcript `~/.jack/projects/-media-data-fun-noSync-tools-jack-wt-jack-trial/eea2e1b2-ecf4-475e-a916-09a519571ac5.jsonl` — L3 17:27:43 (older ask), L64 17:50:51 (current ask), L65–L86 (15 tool rounds), L87 17:52:23 ("run the SAGE check that's actually being asked"), L93 17:52:50 (answers L3). The transcript does **not** persist request bodies (measured: record types `queue-operation`/`user`/`assistant`/`last-prompt`; no `messages` array), so the request shape is measured on the wire by the new `wire` conformance driver, not read from the JSONL | `docs/spec/core/request-assembly.md` §2–§5 | `conformance/fixtures/core/337-current-ask-on-last-request.meta.json` |
 
 **The fix.** Evidence rev is **`4e1e9923`**, the head of `jack-core/337-live-ask` — the final code
 tree on this branch, so its `path:LINE` cites are the ones that ship (a later docs-only commit moves
 the branch head but not these lines). Every cite below is written as `path:LINE @ 4e1e9923` and
 resolves at that rev. Base: `origin/main` **`e6375f7d`** (the `!791` merge), which is also this
-branch's merge-base. The merge sha is **pending**, and the acceptance row for this rev is the `test`
-and `conformance` result on the MR head, not quoted here in advance. Jack's own design, not a
+branch's merge-base. **Landed as `06212ff1`** — a merge commit whose parents are `e6375f7d` and
+`5e351e80`, with `06212ff1^{tree}` = `5e351e80^{tree}` = `d8d37497`, so the head green transfers to
+the merged tree. The head advanced `4e1e9923 → 5e351e80` across a **docs-only** delta
+(`docs/provenance/core.md`, `docs/provenance/core/337-request-assembly.md`; 2 files, +20/−18), which
+is what keeps every `@ 4e1e9923` code cite resolvable at the merge. Jack's own design, not a
 reproduced reference behaviour: no reference execution produced any row below.
+
+**Acceptance (measured, p6951 @ `5e351e80`):** `test` **108990** success (75.109838 s), `msrv-floor`
+**108991** success (1465.002108 s), `msrv-tightness` **108992** success (43.485880 s), `conformance`
+**108993** success (74.416769 s, fin `2026-10-27T22:17:52.535Z`), `tui-parity` **108994** success
+(139.880034 s); sole red **108988** `m8-gate-staleness` `af=True` by design. The conformance trace
+carries the arm-A line verbatim — `ok       jack-337-current-ask-on-last-request` — under
+`— 55 active passed, 33 pending, 0 failing`. **The evidence rev `4e1e9923` was never measured by
+CI:** its only pipeline, p6949, is `canceled`, and its `conformance` **108951** / `tui-parity`
+**108952** rows are canceled with 0-byte traces — **void**, a third outcome distinct from skip and
+from absent. The executed cell is therefore p6951's, and no p6949 conformance line exists to cite.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
@@ -926,9 +941,10 @@ reproduced reference behaviour: no reference execution produced any row below.
 | 2026-10-27 | **The cue is the ask, so the cue cache is a restore path only.** A text-bearing live ask in the history always wins over a cached cue from an earlier turn (`resolve_cue`, `crates/jack-dynmem/src/virtualize.rs:680 @ 4e1e9923`); the cache is reachable only from a restored transcript whose turn text is gone (the synthetic tool-only shape `fold_twice_keeps_the_cue_alive_zero_failopen` drives). The folded request itself resolves its cue from the re-inserted ask, not from the cache | `the_live_ask_wins_over_a_stale_cached_cue` (`crates/jack-dynmem/src/virtualize.rs:1799 @ 4e1e9923`: a stale cached cue loses and is replaced), and `last_user_text` asserted **on the folded request** in `fold_twice_on_real_messages_keeps_the_cue` (`crates/jack-core/tests/dynmem_fold_message.rs:129 @ 4e1e9923`) — without the pin the tail is tool traffic and that assertion reads `""` | `docs/spec/core/request-assembly.md` §2–§5 | — |
 
 **Non-coverage / declared limits.** (1) **The live wire measurement is the CI row for this rev.** Arm
-A is asserted on the LAST model request of a 12-read turn by `conformance`'s `wire` driver; at
-`4e1e9923` that has not run yet, and the fixture's `status` flip is declared here so the driver
-executes it. (2) **The transcript evidence carries no request bodies** (the row above), so the
+A is asserted on the LAST model request of a 12-read turn by `conformance`'s `wire` driver; it ran at
+the branch head `5e351e80` on p6951 (`conformance` `108993`) and passed, and the `4e1e9923` pipeline
+p6949 was canceled before `conformance` ever started — so the executed cell is p6951's, not the
+evidence rev's. (2) **The transcript evidence carries no request bodies** (the row above), so the
 negative is pinned at `a0e8ed48` by the driver, never read back from the JSONL. (3) **Arm B's
 positive is a Rust test only.** A one-turn wire run has one prompt; the driver can check only that
 the literal never lands on the live ask. (4) **`hunch_e2e.rs:58` answering "Y" to anything** is a
