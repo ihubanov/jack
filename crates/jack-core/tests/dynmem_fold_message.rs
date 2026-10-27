@@ -5,7 +5,9 @@
 //! This is the pure, unwired core: the agent-loop seams (`agent.rs`) are slice 2. Nothing here is
 //! added to the live request path.
 
-use jack_dynmem::{fold_history, FoldCache, FoldLimits, FoldOutcome, ThreadKey, DEFAULT_BUDGET};
+use jack_dynmem::{
+    fold_history, last_user_text, FoldCache, FoldLimits, FoldOutcome, ThreadKey, DEFAULT_BUDGET,
+};
 use jack_provider::{ContentBlock, Message, Role};
 use serde_json::json;
 
@@ -66,8 +68,11 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
     let thread = ThreadKey::main("sess-real");
     let mut cache: FoldCache<Message> = FoldCache::new();
 
-    // One earlier turn supplies `older`. The live turn itself is never split (#333), so its ask
-    // and its tool traffic stay in the tail.
+    // One earlier turn supplies `older`. The cut lands on the newest round (#333), which moves the
+    // message that OPENED the live turn — "wire the fold into the agent loop" — into `older`; #337
+    // re-inserts it at the head of the folded tail, and the assertion below pins exactly that. (An
+    // earlier version of this comment claimed the ask "stays in the tail": it did not, and that
+    // false premise is how the live defect survived a green suite.)
     let h1 = vec![
         user_text("an earlier ask"),
         assistant_text("an earlier answer"),
@@ -93,12 +98,36 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         other => panic!("first fold should fold, got {other:?}"),
     };
     assert_eq!(prefix, attachment1);
+    // #337 arm A on the real message type: the folded tail is led by the live ask, verbatim.
+    let first = tail.first().expect("a fold returns a non-empty tail");
+    assert_eq!(first.role, Role::User, "the folded tail begins on the ask");
+    assert!(!first.is_meta, "the ask is not harness memory");
+    assert!(
+        matches!(
+            &first.content[..],
+            [ContentBlock::Text { text }] if text.as_str() == "wire the fold into the agent loop"
+        ),
+        "the folded tail must begin with the live ask verbatim: {tail:?}"
+    );
 
-    // The next turn sees [attachment, ...tail] plus its own tool traffic (no text-bearing user).
+    // The next turn sees [attachment, ask, ...tail] plus its own tool traffic. Since #337 the ask
+    // is carried, so this second fold resolves a FRESH cue rather than the cache; the cache arm is
+    // witnessed by `fold_twice_keeps_the_cue_alive_zero_failopen` in jack-dynmem.
     let mut h2 = vec![prefix.clone()];
     h2.extend(tail);
     h2.push(assistant_tool_use("t9"));
     h2.push(user_tool_result("t9"));
+
+    // #337 — the premise the fix rests on: on the folded request the cue resolves to the LIVE ask,
+    // so the per-thread cue cache is never the path that answers the turn. `last_user_text` is the
+    // FIRST arm of `resolve_cue`; without the pin it would be empty here (the tail is tool traffic)
+    // and the cache — an earlier turn's cue — would answer instead. Fail-capable: remove the
+    // fold-seam re-insertion and this is `""`.
+    assert_eq!(
+        last_user_text(&h2),
+        "wire the fold into the agent loop",
+        "the folded request still resolves its cue from the live ask, not from the cache"
+    );
 
     let out2 = fold_history(
         &thread,

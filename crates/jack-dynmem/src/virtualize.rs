@@ -648,22 +648,27 @@ impl<T> FoldCache<T> {
     }
 }
 
-/// The most recent user turn's text, or the empty string when no user turn carries any. Scans from
-/// the end, skipping text-less user turns (a tool-result-only user message is a user turn with no
-/// text) **and meta turns** (ledger #228 row `a93727b`): a folded report or a reminder is not the
-/// user's ask, so it can never become the recall cue or an objective pin.
+/// The index of the **live ask** — the message that opened the turn in flight: the newest user item
+/// that carries text and is not meta. Scans from the end, skipping text-less user turns (a
+/// tool-result-only user message is a user turn with no text) **and meta turns** (ledger #228 row
+/// `a93727b`): a folded report or a reminder is not the user's ask, so it can never become the
+/// recall cue or an objective pin.
+///
+/// #337: this is also the item [`fold_history`] re-inserts into the folded tail, so the ask whose
+/// text becomes the cue is exactly the ask the request carries verbatim — one predicate, never two
+/// that can disagree.
+#[must_use]
+pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    items
+        .iter()
+        .rposition(|m| m.is_user_turn() && !m.is_meta() && !m.user_text().trim().is_empty())
+}
+
+/// The most recent user turn's text ([`live_ask_index`]), or the empty string when no user turn
+/// carries any.
 #[must_use]
 pub fn last_user_text<T: HistoryItem>(history: &[T]) -> String {
-    for m in history.iter().rev() {
-        if m.is_user_turn() && !m.is_meta() {
-            let t = m.user_text();
-            let t = t.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    String::new()
+    live_ask_index(history).map_or_else(String::new, |i| history[i].user_text().trim().to_string())
 }
 
 /// Resolve this request's cue: the last text-bearing user turn's text **first**; only when no such
@@ -911,7 +916,7 @@ pub enum FoldOutcome<T> {
     Folded {
         /// The stable attachment to prepend.
         prefix: T,
-        /// The recent turns kept verbatim.
+        /// The recent turns kept verbatim, led by the live ask (#337).
         tail: Vec<T>,
     },
     /// The fold refused to act. The caller still owns its history and must send it unchanged
@@ -937,6 +942,11 @@ pub enum FoldOutcome<T> {
 ///   built `prefix`; only the first fold adopts (and stores) the passed `prefix`.
 /// - **Invariant 3** — with no cached prefix and no `prefix` supplied (recall returned nothing),
 ///   the history is returned unchanged rather than crippled.
+/// - **The live ask is never folded (#337)** — the message that opened the turn is re-inserted
+///   verbatim at the head of the folded tail (`live_ask_index`), once, after the cap trim. It is a
+///   floor **outside** the token cap, not overflow the cap failed to trim: the cap bounds in-flight
+///   tool results, and pinning the ask may leave the request above the nominal budget by one
+///   message. That is intended.
 pub fn fold_history<T: HistoryItem + Clone>(
     thread: &ThreadKey,
     history: &[T],
@@ -977,6 +987,26 @@ pub fn fold_history<T: HistoryItem + Clone>(
             None => return FoldOutcome::Unchanged(history.to_vec()),
         },
     };
+    // #337: the live ask is pinned verbatim and never folded. Everything above is what lets a long
+    // tool loop fold at all — the turn's **settled** rounds move into `older`, and the cap may trim
+    // them — but the message that OPENED the turn must survive that, because once it is gone the
+    // only instruction-shaped content left in the request is an older prompt carried by recall, and
+    // the model answers that instead (the live symptom).
+    //
+    // The pin is a **re-insertion**, not a floor on the cut: moving `split_tail_safe`'s floor down
+    // to the ask would empty `older` for a long first turn and stop the fold entirely (the
+    // starvation the #333 rationale warns about), leaving the request to grow unsummarised until
+    // the window overflows. Re-inserting keeps the fold's cut untouched and puts the ask back at the
+    // head of the folded tail — so the request carries it above the recalled block that replaced
+    // `older`, exactly once (a copy the cut left in the tail is removed first), and below the cap's
+    // reach (`trim_tail_to_cap` has already run). The tail may therefore exceed `tail_token_cap` by
+    // this one message; that is the contract, not an overtake to trim.
+    if let Some(idx) = live_ask_index(history) {
+        let ask = history[idx].clone();
+        let ask_text = ask.user_text().trim().to_string();
+        tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
+        tail.insert(0, ask);
+    }
     // #225: count the fold so the debug FOLD line can number it.
     cache.note_fold(thread);
     FoldOutcome::Folded {
@@ -1544,12 +1574,15 @@ mod tests {
         }
     }
 
-    /// #333: the round in flight is never split by the COUNT ceiling — a burst of reads keeps its
-    /// newest `tool_use` and the result answering it in the tail, and the cut lands on a round
-    /// boundary so no `tool_result` is stranded without its request. The settled rounds of the same
-    /// turn fold normally, which is what lets a long loop fold at all.
+    /// #337 — **inverts** `split_tail_safe_never_splits_the_round_in_flight` (the `:1551` test whose
+    /// contract was "the settled rounds of the turn, ask included, may fold"): the cut still folds
+    /// the turn, because pinning the whole turn would leave `older` empty and stop a long loop from
+    /// folding at all (see `live_step_start`), but the **fold** must put the message that opened the
+    /// turn back at the head of the tail, verbatim and exactly once. Before #337 the ask left with
+    /// the settled rounds and the request carried only recalled copies of older prompts — which is
+    /// the reported defect.
     #[test]
-    fn split_tail_safe_never_splits_the_round_in_flight() {
+    fn fold_reinserts_the_live_ask_when_the_cut_folds_it() {
         const READS: [&str; 12] = [
             "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
         ];
@@ -1562,6 +1595,8 @@ mod tests {
             history.push(TItem::ToolUse(id));
             history.push(TItem::ToolResult(id));
         }
+        // Precondition, unchanged by #337: the cut lands on a round boundary and the opened turn
+        // moves into `older`. A fix that moved this floor would starve the fold.
         let (older, tail) = split_tail_safe(&history, 4);
         assert_eq!(
             tail.as_slice(),
@@ -1575,12 +1610,75 @@ mod tests {
         );
         assert!(
             older.contains(&TItem::UserText("the live ask")),
-            "the settled rounds of the turn, ask included, may fold"
+            "the settled rounds of the turn fold — the pin is a re-insertion, not a floor on the cut"
         );
+        // ...and the fold the agent performs puts the ask back, first and once.
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            limits(1, 4),
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.first(),
+                    Some(&TItem::UserText("the live ask")),
+                    "the live ask must lead the folded tail, above the recalled block"
+                );
+                assert_eq!(
+                    tail.iter()
+                        .filter(|m| **m == TItem::UserText("the live ask"))
+                        .count(),
+                    1,
+                    "exactly one copy of the ask in the folded tail"
+                );
+                assert_eq!(
+                    tail.last(),
+                    Some(&TItem::ToolResult("r11")),
+                    "the round in flight still closes the tail"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+        // The other side of the same rule: a cut that leaves the ask IN the tail must not duplicate
+        // it. `tail_count` 25 cuts at index 2 — `older` is the two earlier turns, and the ask is the
+        // tail's own first item.
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            limits(1, 25),
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.iter()
+                        .filter(|m| **m == TItem::UserText("the live ask"))
+                        .count(),
+                    1,
+                    "a cut that already kept the ask must not add a second copy"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
     }
 
     /// #333: the protected floor is the newest assistant item — an injected meta turn (a folded
     /// report, or a #332 steering note) sits *after* it and must not move that floor.
+    ///
+    /// #337 keeps this floor where it is **on purpose** and names the second predicate instead: the
+    /// ask is protected by re-insertion at the fold seam ([`fold_history`]), not by pulling this
+    /// floor down to it. Pulling it down would put the whole opened turn after the cut, `older`
+    /// would be empty on a long first turn, and the fold would stop engaging — starving exactly the
+    /// workload it exists for. The two indices are asserted side by side so a later change cannot
+    /// quietly conflate them.
     #[test]
     fn live_step_start_names_the_newest_request() {
         let h = [
@@ -1590,10 +1688,17 @@ mod tests {
             TItem::MetaUserText("a folded report"),
         ];
         assert_eq!(live_step_start(&h), Some(1));
+        assert_eq!(
+            live_ask_index(&h),
+            Some(0),
+            "the live ask is named by its own predicate, not by the in-flight floor"
+        );
         let only_tool_traffic = [TItem::ToolUse("t1"), TItem::ToolResult("t1")];
         assert_eq!(live_step_start(&only_tool_traffic), Some(0));
+        assert_eq!(live_ask_index(&only_tool_traffic), None);
         let no_request_yet = [TItem::UserText("a"), TItem::UserText("b")];
         assert_eq!(live_step_start(&no_request_yet), None);
+        assert_eq!(live_ask_index(&no_request_yet), Some(1), "the newest ask");
     }
 
     #[test]
@@ -1686,6 +1791,28 @@ mod tests {
         );
     }
 
+    /// #337: on the live path the cue is the ask, so the cache fallback is a **restore** path, not
+    /// the path that answers a turn. A stale cached cue from an earlier turn must never win over a
+    /// text-bearing ask that is present in the history. (Fail-capable: making `resolve_cue` prefer
+    /// the cache would return the "older" text here.)
+    #[test]
+    fn the_live_ask_wins_over_a_stale_cached_cue() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        assert!(cache.set_cue(&thread, "an older ask from the cache"));
+        let h = [
+            TItem::UserText("the live ask"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(resolve_cue(&h, &thread, &mut cache), "the live ask");
+        assert_eq!(
+            cache.cue(&thread),
+            Some("the live ask"),
+            "the fresh cue replaces the stale one"
+        );
+    }
+
     #[test]
     fn fold_twice_keeps_the_cue_alive_zero_failopen() {
         // The exact sequence from the issue: FOLD, then the tail has no text → the fold must NOT
@@ -1695,8 +1822,9 @@ mod tests {
         let mut cache: FoldCache<TItem> = FoldCache::new();
         let budget = DEFAULT_BUDGET;
 
-        // One earlier turn gives the fold something to replace; the live turn itself is never
-        // split (#333), so its ask and all of its tool traffic stay in the tail.
+        // One earlier turn gives the fold something to replace; the newest ROUND stays whole
+        // (#333). The turn's ask is re-inserted by #337, but the second fold below is a synthetic
+        // tool-only history on purpose — that is the restore/no-cue shape the cache must survive.
         let h1 = [
             TItem::UserText("an earlier ask"),
             TItem::AssistantText("an earlier answer"),
@@ -1725,8 +1853,10 @@ mod tests {
         assert_eq!(folded_prefix, prefix1);
         assert_eq!(cache.folds(&thread), 1, "#225 numbers the FOLD line");
 
-        // The folded request the next turn sees: [attachment, ...tool-only traffic]. The live ask
-        // is NOT re-sent verbatim here — this is the no-cue shape the cache fallback must survive.
+        // A synthetic tool-only history (a restored transcript whose turn text is gone) — the
+        // no-cue shape the cache fallback must survive. It is deliberately NOT what
+        // `fold_history` emits: since #337 a folded request always carries its ask, so the cache
+        // arm is reachable only from this restore shape, never as the path that answers a turn.
         let mut h2 = vec![folded_prefix.clone()];
         h2.push(TItem::ToolUse("t9"));
         h2.push(TItem::ToolResult("t9"));
@@ -1895,6 +2025,49 @@ mod tests {
             0,
             "dropping the pair would leave no tail at all"
         );
+        // #337 — inverts the rationale this test used to carry ("keeping one large read verbatim is
+        // always cheaper than dropping it"): the cap may keep a 40k-token read, but it must not
+        // cost the two-line ask that says what to do with it. The fold now keeps BOTH — the ask at
+        // the head of the tail, the in-flight read at the end — and the ask is outside the cap, not
+        // overflow the cap is failing to trim.
+        let history = vec![
+            TItem::UserText("the two-line ask"),
+            TItem::AssistantText("working"),
+            TItem::ToolUse("big"),
+            TItem::ToolResult("big"),
+        ];
+        let big_estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 40_000,
+            _ => 1,
+        };
+        let field_limits = FoldLimits {
+            budget: 1,
+            tail_count: 2,
+            tail_token_cap: 8_000,
+        };
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            field_limits,
+            big_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.first(),
+                    Some(&TItem::UserText("the two-line ask")),
+                    "the ask survives the cap that keeps the read"
+                );
+                assert!(
+                    tail.contains(&TItem::ToolResult("big")),
+                    "the in-flight read stays verbatim"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
         assert_eq!(pair.len(), 2);
         // A cap of zero disables the trim entirely.
         let mut all = vec![TItem::UserText("x"), TItem::UserText("y")];
