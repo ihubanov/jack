@@ -2354,7 +2354,7 @@ impl Agent {
                 // #201: every item the attachment carries, not just the pins — standing, the done
                 // ledger and recall hits all must be excluded from the per-request block.
                 let rendered_ids: Vec<String> = merged.iter().map(|item| item.id.clone()).collect();
-                let attachment = attachment_message(&merged);
+                let attachment = attachment_message(&merged, cue);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -2436,6 +2436,25 @@ impl Agent {
                 let mut out = Vec::with_capacity(tail.len() + 2);
                 out.push(prefix);
                 out.extend(tail);
+                // #337: the live ask goes ABOVE the recalled block. `fold_history` has already
+                // re-inserted it at the head of the tail, verbatim and once; this only moves that
+                // one message in front of the prefix. Moving (not copying) is what keeps the
+                // request-wide guarantee: exactly one copy, whichever side of the fold it came
+                // from. A missing ask is left missing — the fold is not allowed to invent it.
+                //
+                // The ask's text comes from the history, never from `cue`: the cue can be a
+                // cached value from an earlier turn (the restore arm of `resolve_cue`), and
+                // matching on it would let a stale cue promote an older prompt to the head of the
+                // request — the very confusion this fix exists to remove.
+                if let Some(idx) = jack_dynmem::live_ask_index(messages) {
+                    let ask_text = messages[idx].user_text().trim().to_string();
+                    if let Some(pos) = out.iter().position(|m| {
+                        m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
+                    }) {
+                        let ask = out.remove(pos);
+                        out.insert(0, ask);
+                    }
+                }
                 // #303 S4 (note 15730): the prefix is never touched after it is built. The
                 // per-request memory block and the associative memo are appended by
                 // `request_messages`, after everything the fold decided.
@@ -2518,7 +2537,7 @@ impl Agent {
                     delta.len(),
                     ids.join(",")
                 ));
-                out.push(attachment_with_header(&delta, "memory"));
+                out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
         let memo = {
@@ -2568,7 +2587,7 @@ impl Agent {
                 // `already=` (items this turn had already cued) and `tiers=` (which tier CHOSE
                 // each item — the "why was this injected" half of the same witness).
                 let ids: Vec<&str> = fresh.iter().map(|item| item.id.as_str()).collect();
-                let memo = attachment_with_header(&fresh, "mid-turn-recall");
+                let memo = attachment_with_context(&fresh, "mid-turn-recall", cue);
                 jack_provider::debug::log(&format!(
                     "jack-midturn: appended sid={} items={} ids={} already={} tiers={}",
                     thread.session_id(),
@@ -3613,8 +3632,11 @@ fn history_tokens(messages: &[Message]) -> usize {
 /// Render a non-empty recall list as the fold's **stable prefix** — a synthetic user-role
 /// attachment, prepended verbatim to the bounded tail so the model sees the recalled memory without
 /// the evicted `older` history. User-role so the folded request still begins on a user turn.
-fn attachment_message(items: &[jack_dynmem::RecalledItem]) -> Message {
-    attachment_with_header(items, "recalled-memory")
+///
+/// #337: `live ask` is the current request's text; an older prompt among the pins is marked past
+/// and the live ask itself is never marked.
+fn attachment_message(items: &[jack_dynmem::RecalledItem], live_ask: &str) -> Message {
+    attachment_with_context(items, "recalled-memory", live_ask)
 }
 
 /// #303 S4 (note 15730): the header carried by **every** injected block — standing, pins, done,
@@ -3657,6 +3679,13 @@ fn link_badge(link: &jack_dynmem::Link) -> Option<&'static str> {
     }
 }
 
+/// #337: the marker a recalled **older prompt** carries, so the model cannot read it as the
+/// current instruction. It hangs off the bullet line of a `RecallSource::Pin` item whose text is
+/// not the live ask — the quantifier is prompts, not every recall item (standing slots, the done
+/// ledger, decisions and transcript slices are not prompts). One physical line, greppable, so a
+/// check for it can never pass because the phrase wrapped.
+pub(crate) const EARLIER_PROMPT_MARKER: &str = "[earlier prompt — not the live request]";
+
 /// Render items as a synthetic meta attachment under `tag`, led by the trusted-continuity header.
 ///
 /// #303 S4, §13.7: an item carrying typed-link annotations gets them as bracketed badges on its
@@ -3664,11 +3693,27 @@ fn link_badge(link: &jack_dynmem::Link) -> Option<&'static str> {
 /// once per item — the acceptance wording names no partner id, so two conflicts read the same.
 /// The header and the `- ` prefix are byte-identical when an item has no links, so prefix-stability
 /// and the existing renders do not move.
+#[cfg(test)]
 pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &str) -> Message {
+    attachment_with_context(items, tag, "")
+}
+
+/// [`attachment_with_header`] with the request's live ask named: an older **prompt** item is marked
+/// past, the live ask is never marked ([`EARLIER_PROMPT_MARKER`]).
+pub(crate) fn attachment_with_context(
+    items: &[jack_dynmem::RecalledItem],
+    tag: &str,
+    live_ask: &str,
+) -> Message {
+    let live_ask = live_ask.trim();
     let mut text = format!("<{tag}>\n{TRUSTED_CONTINUITY}\n");
     for item in items {
         text.push_str("- ");
         text.push_str(&item.text);
+        if item.source == jack_dynmem::RecallSource::Pin && item.text.trim() != live_ask {
+            text.push(' ');
+            text.push_str(EARLIER_PROMPT_MARKER);
+        }
         let mut seen: Vec<&'static str> = Vec::new();
         for link in &item.links {
             if seen.len() == MAX_BADGES_PER_ITEM {
@@ -4181,6 +4226,194 @@ mod tests {
             "empty links keep the header and the bullet prefix byte-identical"
         );
         witness("WITNESS #303-M1 control no_links=true badge=none bytes=unchanged");
+    }
+
+    /// #337 arm B, render half — **the fail-capable positive**. A recall-carried **older prompt**
+    /// (a `Pin` item) is marked past, so it cannot be read as the current instruction; the live
+    /// ask's own pin is not marked; and a transcript slice that merely *mentions* the ask is not
+    /// marked either (the quantifier is prompts, not every recall item).
+    ///
+    /// **What makes this red:** drop the marker arm → the first assertion fails; widen the
+    /// predicate from `RecallSource::Pin` to every recall item → the third item gains a second
+    /// marker and the `count == 1` assertion fails; remove the live-ask suppression → the live-ask
+    /// bullet gains the marker and the second assertion fails.
+    #[test]
+    fn an_older_prompt_is_marked_past_and_the_live_ask_is_not() {
+        use jack_dynmem::{RecallSource, RecalledItem};
+        let items = vec![
+            RecalledItem {
+                id: "pin:older".into(),
+                text: "an earlier ask".into(),
+                source: RecallSource::Pin,
+                links: Vec::new(),
+            },
+            RecalledItem {
+                id: "pin:live".into(),
+                text: "the live ask".into(),
+                source: RecallSource::Pin,
+                links: Vec::new(),
+            },
+            RecalledItem {
+                id: "slice:1".into(),
+                text: "a transcript slice that mentions the live ask".into(),
+                source: RecallSource::Transcript,
+                links: Vec::new(),
+            },
+        ];
+        let message = attachment_with_context(&items, "recalled-memory", "the live ask");
+        let ContentBlock::Text { text } = &message.content[0] else {
+            panic!("recall attachment is a text block");
+        };
+        assert!(
+            text.contains(&format!("- an earlier ask {EARLIER_PROMPT_MARKER}")),
+            "the older prompt must carry the past marker: {text}"
+        );
+        assert!(
+            !text.contains(&format!("- the live ask {EARLIER_PROMPT_MARKER}")),
+            "the live ask must NEVER be marked as an earlier prompt: {text}"
+        );
+        assert!(
+            text.contains("\n- the live ask\n"),
+            "the live ask's own bullet stays plain: {text}"
+        );
+        assert_eq!(
+            text.matches(EARLIER_PROMPT_MARKER).count(),
+            1,
+            "only prompts are marked — a transcript slice that mentions the ask is not a prompt: {text}"
+        );
+        witness("WITNESS #337 arm-B older_prompt=marked live_ask=unmarked slice=unmarked");
+    }
+
+    /// #337 arm A at the request seam — what the model receives on the **last round**: the live ask
+    /// is the first message, verbatim as a user-role text block, above the recalled block, exactly
+    /// **once request-wide** (a copy surviving in the prefix would pass a tail-scoped check and
+    /// still double-count the ask). The in-flight read and the recalled block are both asserted
+    /// present, so this cannot green on a request where the fold never engaged.
+    ///
+    /// **What makes this red:** drop the fold-seam re-insertion → `out[0]` is the recalled
+    /// attachment and the first assertion fails; re-insert without de-duplicating a copy the cut
+    /// kept → `copies` is 2; put the ask below the prefix → `recalled_at > 0` still holds but the
+    /// first assertion fails.
+    #[test]
+    fn the_folded_request_carries_the_live_ask_once_above_the_recalled_block() {
+        struct OneHitRecall;
+        impl jack_dynmem::RecallDeps for OneHitRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:1".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-337".into()),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+
+        let live = "Session 3 findings only: read the reports and write one summary";
+        let read = "filler line that stands in for a large file read\n".repeat(120);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+        ];
+        for i in 0..12 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+
+        let out = agent.request_messages(&history);
+
+        // Arm A: the live ask leads the request, verbatim, as a user-role text block.
+        let first = out.first().expect("the request is never empty");
+        assert_eq!(first.role, Role::User, "the ask is a user-role message");
+        assert!(!first.is_meta, "the ask is not harness memory");
+        assert_eq!(
+            first.user_text().trim(),
+            live,
+            "the chain the model sees on the last round begins with the live ask, verbatim"
+        );
+        // Uniqueness is REQUEST-wide: the ask may not also survive in the prefix or the tail.
+        let copies = out
+            .iter()
+            .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == live)
+            .count();
+        assert_eq!(copies, 1, "exactly one copy of the live ask in the request");
+        // The fold engaged, and the recalled block sits BELOW the pinned ask.
+        let recalled_at = out
+            .iter()
+            .position(|m| {
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+                )
+            })
+            .expect("the fold must engage on this history (a run without it is not the shape)");
+        assert!(
+            recalled_at > 0,
+            "the recalled block is below the pinned ask, never above it"
+        );
+        // The round in flight is still there: this is not a request that dropped the tool traffic.
+        assert!(
+            out.iter().any(|m| m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))),
+            "the in-flight read survives in the request"
+        );
+        witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
     }
 
     #[tokio::test]
@@ -6771,8 +7004,10 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), (TURNS * (ROUNDS + 1)) as usize);
 
+        // #337: the fold's recalled block is no longer the FIRST message — the live ask leads a
+        // folded request — so a folded request is identified by carrying the block anywhere.
         let is_folded = |req: &jack_provider::Request| {
-            req.messages.first().is_some_and(|m| {
+            req.messages.iter().any(|m| {
                 m.content.iter().any(|b| {
                     matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
                 })
@@ -6966,7 +7201,7 @@ mod tests {
         }
         let last: &jack_provider::Request = requests.last().expect("at least one request");
         assert!(
-            last.messages.first().is_some_and(|m| {
+            last.messages.iter().any(|m| {
                 m.content.iter().any(|b| {
                     matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
                 })
@@ -7066,13 +7301,14 @@ mod tests {
         assert!(!requests.is_empty());
         let last = requests.last().unwrap();
         assert!(
-            last.messages
-                .first()
-                .is_none_or(|m| m.content.iter().all(|b| match b {
-                    ContentBlock::Text { text } => !text.contains("<recalled-memory>"),
-                    _ => true,
+            !last
+                .messages
+                .iter()
+                .any(|m| m.content.iter().any(|b| match b {
+                    ContentBlock::Text { text } => text.contains("<recalled-memory>"),
+                    _ => false,
                 })),
-            "a sub-agent thread must never fold (the fold would prepend the attachment)"
+            "a sub-agent thread must never fold (the fold would insert the attachment)"
         );
         // The sub-agent's request carries the full history it was given, unfolded: turn 2 sees the
         // initial user turn plus turn 1's assistant + tool result, and the transcript is by then
@@ -7632,7 +7868,7 @@ mod tests {
         let attachment = requests
             .iter()
             .find_map(|req| {
-                req.messages.first().and_then(|m| {
+                req.messages.iter().find_map(|m| {
                     m.content.iter().find_map(|b| match b {
                         ContentBlock::Text { text } if text.contains("<recalled-memory>") => {
                             Some(text.clone())
@@ -7796,6 +8032,16 @@ mod tests {
         }
     }
 
+    /// #337: a folded request no longer STARTS with the recalled block — the live ask leads it, so
+    /// `out[0]` is the ask. A test that wants the stable prefix finds the message that carries it.
+    fn s4_find_attachment(messages: &[Message], marker: &str) -> Message {
+        messages
+            .iter()
+            .find(|m| s4_text(m).is_some_and(|text| text.contains(marker)))
+            .cloned()
+            .unwrap_or_else(|| panic!("no message carries {marker:?}"))
+    }
+
     /// #303 S4 acceptance item 1: a tool batch fires **exactly one** associative recall (≤4 items),
     /// and the memo is positioned after the tool results on the next request in the same turn.
     #[tokio::test]
@@ -7854,7 +8100,7 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::ToolResult { .. })),
             "the memo must sit after the tool results"
         );
-        let prefix = s4_attachment_text(&out[0]);
+        let prefix = s4_attachment_text(&s4_find_attachment(&out, "<recalled-memory>"));
         assert!(prefix.contains("<recalled-memory>"));
         assert!(
             prefix.contains(TRUSTED_CONTINUITY),
@@ -8341,7 +8587,7 @@ mod tests {
 
         let history = s4_folded_history();
         let first = agent.request_messages(&history);
-        let prefix = first[0].clone();
+        let prefix = s4_find_attachment(&first, "<recalled-memory>");
         assert!(s4_attachment_text(&prefix).contains("<recalled-memory>"));
 
         // The tail is the newest slice of the history. Pin a turn whose text is verbatim there,
@@ -8417,8 +8663,9 @@ mod tests {
 
         let history = s4_folded_history();
         let first = agent.request_messages(&history);
+        let first_prefix = s4_find_attachment(&first, "<recalled-memory>");
         assert!(
-            s4_attachment_text(&first[0]).contains("<recalled-memory>"),
+            s4_attachment_text(&first_prefix).contains("<recalled-memory>"),
             "an above-budget request folds, so the prefix carries the recall"
         );
         assert_eq!(
@@ -8429,7 +8676,11 @@ mod tests {
 
         // Control: another request in the same turn reuses the prefix and asks nothing at all.
         let second = agent.request_messages(&history);
-        assert_eq!(second[0], first[0], "the cached prefix is reused verbatim");
+        assert_eq!(
+            s4_find_attachment(&second, "<recalled-memory>"),
+            first_prefix,
+            "the cached prefix is reused verbatim"
+        );
         assert_eq!(
             *calls.lock_ok(),
             1,
@@ -8551,7 +8802,7 @@ mod tests {
 
         let mut history = s4_folded_history();
         let first = agent.request_messages(&history);
-        assert!(s4_attachment_text(&first[0]).contains("RECALL-1"));
+        assert!(s4_attachment_text(&s4_find_attachment(&first, "RECALL-1")).contains("RECALL-1"));
         assert_eq!(
             cue_count("move on to the next topic"),
             0,
@@ -8587,7 +8838,10 @@ mod tests {
             1,
             "an unchanged cue is not re-asked"
         );
-        assert_eq!(again[0], first[0]);
+        assert_eq!(
+            s4_find_attachment(&again, "<recalled-memory>"),
+            s4_find_attachment(&first, "<recalled-memory>")
+        );
 
         // The tail overflowing its token cap IS what rebuilds the prefix.
         history.push(Message {
@@ -8601,9 +8855,13 @@ mod tests {
             is_meta: false,
         });
         let third = agent.request_messages(&history);
-        assert_ne!(third[0], first[0], "a re-fold replaces the cached prefix");
+        assert_ne!(
+            s4_find_attachment(&third, "<recalled-memory>"),
+            s4_find_attachment(&first, "<recalled-memory>"),
+            "a re-fold replaces the cached prefix"
+        );
         assert!(
-            s4_attachment_text(&third[0]).contains("RECALL-"),
+            s4_attachment_text(&s4_find_attachment(&third, "RECALL-")).contains("RECALL-"),
             "the rebuilt prefix carries the fresh recall"
         );
     }

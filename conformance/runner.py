@@ -751,10 +751,24 @@ def _text_blocks(message: dict) -> list[str]:
 def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Drive one `-p` turn against a recording stub; assert on the LAST model request.
 
-    Arm A only: the current user message is present **verbatim as a user-role text block** in the
-    last request. A run whose fold never engaged (no recalled block) is a failure, not a pass.
-    Arm B (an older, memory-recalled *prompt* marked past) is deliberately not implemented here:
-    it is pinned only once core's predicate literal and anchor exist at the fix head.
+    **Arm A** (#337): the current user message is present **verbatim as a user-role text block** in
+    the last request. A run whose fold never engaged (no recalled block) is a failure, not a pass.
+
+    **Arm B** is split by what this surface can honestly measure. A single-turn run has exactly one
+    prompt — the live ask — so a *positive* "an older prompt is marked past" cannot be witnessed
+    here; that positive lives in `crates/jack-core/src/agent.rs`
+    (`an_older_prompt_is_marked_past_and_the_live_ask_is_not`). What this driver can check is the
+    guard: the live ask's own bullet must never carry the past literal. Three outcomes, all printed
+    to the job trace (a JSON field nobody greps is not measurable):
+
+    * ``arm B: exercised (positive)`` — some bullet carries the literal;
+    * ``arm B: exercised (fail-closed)`` — a bullet is exactly the live ask and carries no literal;
+    * ``arm B: not exercised (no pin bullet in this run)`` — no bullet is the live ask at all.
+
+    The third is the honest state when the objective tier pins nothing: the tier's judge is dialled
+    at ``JACK_JUDGE_URL``, which this driver pins to a **closed loopback port**, so the outcome never
+    depends on whether a judge service happens to be listening on the default 127.0.0.1:8791 (that
+    ambient dependency is filed as its own issue, #347).
     """
     wire = meta["wire"]
     prompt = wire["prompt"]
@@ -790,6 +804,13 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
                 "JACK_API_KEY": "wire-stub-key",
                 "JACK_MODEL": "wire-stub-model",
                 "JACK_PROVIDER": "anthropic-wire",
+                # Determinism, not luck: the objective tier's judge resolves its own URL
+                # (`DEFAULT_JUDGE_URL` = 127.0.0.1:8791), NOT `JACK_BASE_URL`. Left unset, whether
+                # this run produces pin bullets depends on an ambient service being up, and a
+                # case's status would be decided by the machine. A closed loopback port makes the
+                # judge fail fast and deterministically (connection refused), leaving the tier
+                # armed in its production shape but pinning nothing — see issue #347.
+                "JACK_JUDGE_URL": "http://127.0.0.1:1",
             }
         )
         # A fresh scratch cwd is untrusted on first run; record the trust so the turn can run.
@@ -863,6 +884,44 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
                 f"block in the last request ({len(last['messages'])} messages, "
                 f"{len(blocks)} text block(s))"
             )
+
+        # ---- arm B (#337): the guard that the past marker never lands on the live ask. ----
+        # The positive half ("an older prompt carries the marker") is the Rust test's job; this
+        # surface can only see one prompt, so it states which of the three outcomes it reached.
+        past_literal = (meta.get("expect") or {}).get("recalled_past_literal")
+        if isinstance(past_literal, str) and past_literal:
+            bullets = [
+                line.strip()
+                for text in recalled
+                for line in text.splitlines()
+                if line.strip().startswith("- ")
+            ]
+            ask_bullets = [b for b in bullets if b.startswith(f"- {prompt}")]
+            marked = [b for b in bullets if past_literal in b]
+            ask_marked = [b for b in ask_bullets if past_literal in b]
+            if ask_marked:
+                problems.append(
+                    "arm B: the live ask's own recalled bullet carries the past marker "
+                    f"({past_literal!r}), so the model is told its current instruction is past: "
+                    f"{ask_marked[0][:160]}"
+                )
+            if marked:
+                print(
+                    "arm B: exercised (positive) — an older prompt bullet carries the past marker"
+                )
+            elif ask_bullets:
+                print(
+                    "arm B: exercised (fail-closed) — the live ask bullet is present and carries "
+                    "no past marker"
+                )
+            else:
+                print(
+                    "arm B: not exercised (no pin bullet in this run) — a single-turn wire fixture "
+                    "carries only the live ask; the positive arm is "
+                    "`an_older_prompt_is_marked_past_and_the_live_ask_is_not` in jack-core"
+                )
+        else:
+            print("arm B: not configured (the manifest names no `expect.recalled_past_literal`)")
         return (not problems, problems)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
