@@ -8,7 +8,8 @@
 //! What this file asserts against the shipped binary:
 //!
 //! 1. a fresh `jack --dump-tasks` starts Jack's node (live pid, this jack recorded as an attacher)
-//!    and mints exactly ONE identity: `<home>/sage/agent.key`, 32 bytes, mode 0600;
+//!    and mints exactly ONE identity: `<home>/sage/agents/jack/agent.key`, 32 bytes, mode 0600
+//!    (#335: `<home>/sage/agent.key` is now the node's own Root key, minted by the node);
 //! 2. session A (`jack --sage-board`) attaches/starts the brain and reads the board carrying the
 //!    task addressed to the shared id;
 //! 3. session B, later and WITHOUT re-running setup, attaches to the SAME node (the sentinel pid
@@ -406,7 +407,7 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     let node = write_stand_in(&dir);
     let io = NodeIo::in_dir(&dir);
     let sage_dir = dir.join("sage");
-    let key = sage_dir.join("agent.key");
+    let key = sage_dir.join("agents").join("jack").join("agent.key");
 
     // 1. Fresh state: the first run starts the node and mints the ONE identity.
     assert!(

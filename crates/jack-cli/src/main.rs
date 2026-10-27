@@ -871,7 +871,8 @@ enum SageCommand {
     // Empty the brain under Jack's data root and stop its node: a board read after the wipe
     // returns nothing where it previously returned rows. Destructive and irreversible, so it
     // requires `--yes`; without it the command refuses and changes nothing. Keeps `bin/` (the
-    // bundled node) and `agent.key` (the user's one signing key, #238).
+    // bundled node), `agent.key` (the node's Root key, #335) and `agents/jack/agent.key` (the
+    // user's one signing key, #238).
     /// Empty the SAGE brain and stop the node (destructive; needs `--yes`)
     Wipe {
         /// Confirm the destructive wipe. Without it nothing is stopped and nothing is removed.

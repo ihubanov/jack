@@ -364,12 +364,168 @@ pub(crate) fn sage_home() -> Option<PathBuf> {
     config_home().map(|c| c.join("sage"))
 }
 
-/// Jack's **default** client key path, `<data root>/agent.key` (#267). The `SAGE_AGENT_KEY`
-/// override is resolved where the key is read, not here: `jack_sage` honours it in
-/// `read_agent_seed` (`jack-sage/src/wire.rs`), and this path is only passed to
-/// `jack_sage::ensure_agent_key` when that env is unset.
-pub(crate) fn agent_key_path() -> Option<PathBuf> {
-    sage_home().map(|h| h.join("agent.key"))
+/// The directory holding Jack's companion identity on the #335 layout, `<data root>/agents/jack`
+/// (owner-only). The node mints its OWN Root key at `<data root>/agent.key`; Jack never writes
+/// that file.
+fn companion_key_dir(home: &Path) -> PathBuf {
+    home.join("agents").join("jack")
+}
+
+/// Jack's companion signing key, `<data root>/agents/jack/agent.key` (#335).
+fn companion_key_path(home: &Path) -> PathBuf {
+    companion_key_dir(home).join("agent.key")
+}
+
+/// A pre-#335 home: the node's Root key lives at `<data root>/agent.key`, Jack signed with that same
+/// file, and there is no `agents/jack` companion directory. It cannot be fixed in place (the node's
+/// genesis is already Root = that key), so Jack leaves it alone and signs with its Root key as
+/// before; the operator migrates it by hand (#335).
+fn legacy_layout(home: &Path) -> bool {
+    home.join("agent.key").is_file() && !companion_key_dir(home).exists()
+}
+
+/// The signing key Jack's client uses for `home` (#335): the companion key on the new layout, the
+/// node's Root key on a legacy home (left untouched).
+fn client_key_path(home: &Path) -> PathBuf {
+    if legacy_layout(home) {
+        home.join("agent.key")
+    } else {
+        companion_key_path(home)
+    }
+}
+
+/// The first-party companion's home domain in the genesis-only bootstrap (#335). The node grants
+/// only this ONE domain; others need a Root-signed grant.
+const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
+
+/// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
+const VENDORED_AGENT_CLEARANCE: &str = "1";
+
+/// The one-time startup-grace message (#335). A brand-new node admits the companion only after
+/// app-v24 activates (~height 204, ~13 min after genesis), so SAGE tools answer with THIS instead
+/// of looking like a Root/authorisation failure until the window passes.
+pub(crate) const STARTUP_GRACE_MSG: &str = "SAGE is still starting (one-time, ~13 min)";
+
+/// The grace fence: a little over the measured ~13 min, so a slow first chain still fits.
+const STARTUP_GRACE_SECS: u64 = 15 * 60;
+
+/// Whether `age_secs` since the fresh bootstrap is still inside the pre-activation window.
+fn within_startup_grace(age_secs: u64) -> bool {
+    age_secs < STARTUP_GRACE_SECS
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before it).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// #335: is the companion still waiting for app-v24 activation? True only for a node Jack
+/// bootstrapped itself (the sentinel records `bootstrap_at`) and only inside the grace window.
+pub(crate) fn startup_grace_active() -> bool {
+    let Some(home) = sage_home() else {
+        return false;
+    };
+    let Some(v) = read_sentinel_json(&home) else {
+        return false;
+    };
+    let Some(at) = v.get("bootstrap_at").and_then(serde_json::Value::as_u64) else {
+        return false;
+    };
+    within_startup_grace(unix_now().saturating_sub(at))
+}
+
+/// Create `dir` owner-only (0700), whatever the umask. SAGE's fresh-layout check refuses a
+/// group/other-writable data root or parent.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    let mut perms = std::fs::metadata(dir)?.permissions();
+    perms.set_mode(0o700);
+    std::fs::set_permissions(dir, perms)
+}
+
+/// Set `path` to `mode` (owner-only for keys/dirs this module creates).
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(mode);
+    std::fs::set_permissions(path, perms)
+}
+
+/// Print ONE clear #335 warning for a legacy home. Never touches the home itself.
+fn warn_legacy_once(home: &Path) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "warning: the SAGE home at {} predates #335: agent.key is the node's Root key and there \
+             is no agents/jack/ identity. Leaving it untouched — the operator migrates it by hand.",
+            home.display()
+        );
+    });
+}
+
+/// Create the 0700 `agents/jack` directory and mint the companion key there (0600) when absent.
+/// Never touches `<home>/agent.key`; the node mints its own Root key there.
+fn ensure_companion_key(home: &Path) -> Result<PathBuf, String> {
+    let dir = companion_key_dir(home);
+    private_dir(&home.join("agents"))
+        .map_err(|e| format!("create {}: {e}", home.join("agents").display()))?;
+    private_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let key = companion_key_path(home);
+    jack_sage::ensure_agent_key(&key)
+        .map_err(|e| format!("create the SAGE companion key {}: {e}", key.display()))?;
+    set_mode(&key, 0o600).map_err(|e| format!("make the SAGE companion key private: {e}"))?;
+    Ok(key)
+}
+
+/// #335: make Jack's client signing key available for this process, minting the companion identity
+/// when it is absent. A legacy home is left untouched (Jack keeps signing with its Root key) and
+/// gets the one #335 warning.
+pub(crate) fn ensure_client_key() -> Result<PathBuf, String> {
+    let Some(home) = sage_home() else {
+        return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
+    };
+    ensure_client_key_in(&home)
+}
+
+/// The env-free half of [`ensure_client_key`] (so the layout rule is testable without touching a
+/// real config home).
+fn ensure_client_key_in(home: &Path) -> Result<PathBuf, String> {
+    if legacy_layout(home) {
+        warn_legacy_once(home);
+        return Ok(client_key_path(home));
+    }
+    ensure_companion_key(home)
+}
+
+/// #335: prepare the data root before attach-or-start. Creates the 0700 home, makes Jack's config
+/// home 0700 when it is group/other-writable (SAGE refuses otherwise), then either warns about a
+/// legacy layout or mints the companion key. Idempotent.
+fn prepare_data_root(home: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    // A pre-#335 home is left exactly as found — not even its modes are changed.
+    if legacy_layout(home) {
+        warn_legacy_once(home);
+        return Ok(());
+    }
+    private_dir(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    let writable_cfg = config_home().filter(|cfg| {
+        std::fs::metadata(cfg).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o022 != 0)
+    });
+    if let Some(cfg) = writable_cfg {
+        set_mode(&cfg, 0o700)
+            .map_err(|e| format!("make the config home {} private (0700): {e}", cfg.display()))?;
+    }
+    ensure_companion_key(home).map(|_| ())
+}
+
+/// Is this a genuinely fresh chain? Only then may the genesis-only companion bootstrap be sent:
+/// the node has not written `config.yaml` yet AND there is no legacy Root key at the root.
+fn first_init(home: &Path) -> bool {
+    !home.join("config.yaml").exists() && !legacy_layout(home)
 }
 
 /// The ownership sentinel: written when Jack starts the node, recording its pid + address.
@@ -477,7 +633,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // there too, so the root must exist BEFORE we take the lock. On a fresh install — no
     // `~/.jack/sage` yet — acquiring the lock first fails with ENOENT and the node is never even
     // attempted (#218 regression: `start_locked`'s `create_dir_all` ran only *after* the lock).
-    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    // #335: this also makes the home 0700, makes a group/other-writable config home 0700 (SAGE
+    // refuses otherwise), and prepares the companion identity or warns about a legacy home.
+    prepare_data_root(&home)?;
     // Serialise the whole attach-or-start against concurrent attachers and a possible teardown.
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
@@ -637,12 +795,15 @@ pub(crate) fn stop() -> Result<String, String> {
 ///
 /// The contract is "the wipe command empties the brain, shown by a recall returning nothing where
 /// it previously returned something" — so this REMOVES the state the node keeps, it does not hide
-/// it behind a flag or a tombstone. Two entries are deliberately KEPT, and the result names them:
+/// it behind a flag or a tombstone. Three things are deliberately KEPT, and the result names them:
 ///
 /// * `bin/` — the bundled `sage-gui` the node is started from. Deleting it would strand the
 ///   install until `install.sh` ran again, which is not what emptying a brain asks for.
-/// * `agent.key` — the user's ONE signing key (#238, operator ruling). Wiping memory must not
-///   force a re-mint: a fresh identity is a new user, not a wiped brain.
+/// * `agent.key` — on the #335 layout this is the node's OWN Root key (the node minted it at
+///   genesis); deleting it would make the next genesis a different node.
+/// * `agents/jack/agent.key` — the user's ONE signing key (#238, operator ruling), now the
+///   companion identity. Wiping memory must not force a re-mint: a fresh identity is a new user,
+///   not a wiped brain. The rest of the node's per-identity `agents/` records are removed.
 ///
 /// The node is stopped FIRST, under the same start lock [`ensure`]/[`stop`] use, and the wipe
 /// **refuses** if the node is still answering on the address its own sentinel recorded — state is
@@ -701,17 +862,20 @@ pub(crate) fn wipe() -> Result<String, String> {
             preserved.push(name.into_owned());
             continue;
         }
+        // #335: `agents/` holds the node's per-identity records AND the companion signing key. Keep
+        // the key, remove the node state around it.
+        if name.as_ref() == "agents" {
+            if prune_agents_dir(&home)? {
+                preserved.push("agents/jack/agent.key".into());
+            }
+            continue;
+        }
         // The start lock is HELD by this process for the whole wipe; unlinking it would hand the
         // mutual exclusion away halfway through the removal it protects.
         if name.as_ref() == "start.lock" {
             continue;
         }
-        let outcome = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        outcome.map_err(|e| format!("remove {}: {e}", path.display()))?;
+        remove_path(&path)?;
         removed += 1;
     }
     preserved.sort();
@@ -724,6 +888,44 @@ pub(crate) fn wipe() -> Result<String, String> {
         "wiped the brain at {}: {stopped}, removed {removed} entries, {preserved}",
         home.display()
     ))
+}
+
+/// Remove a file or a directory tree, naming the entry on failure.
+fn remove_path(path: &Path) -> Result<(), String> {
+    let outcome = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    outcome.map_err(|e| format!("remove {}: {e}", path.display()))
+}
+
+/// #335: clear the node's per-identity records under `<home>/agents/` while keeping ONLY the
+/// companion signing key at `agents/jack/agent.key`. Returns whether that key was kept.
+fn prune_agents_dir(home: &Path) -> Result<bool, String> {
+    let agents = home.join("agents");
+    let keep = companion_key_path(home);
+    let keep_jack = keep.is_file();
+    let Ok(entries) = std::fs::read_dir(&agents) else {
+        return Ok(false);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == companion_key_dir(home) && keep_jack {
+            // Keep the companion directory but drop anything beside the key.
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                for child in inner.flatten() {
+                    let child = child.path();
+                    if child != keep {
+                        remove_path(&child)?;
+                    }
+                }
+            }
+            continue;
+        }
+        remove_path(&path)?;
+    }
+    Ok(keep_jack)
 }
 
 /// Stop the node recorded in `v` and remove the sentinel. Assumes the start lock is held.
@@ -845,18 +1047,19 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
-    // #322: on FIRST init only, give the node its OWN identity file. Left unset, the node derives
-    // its genesis admin key from `<SAGE_HOME>/agent.key` — the very file Jack signs with — so the
-    // user's one key becomes the node's Root, and Root is structurally barred from the open-task
-    // board (`CEREBRUM Root cannot use the open-task agent API`). With a separate identity the
-    // user key stays an ordinary agent and `POST /v1/agent/register` can enroll it.
-    //
-    // Gated on a never-initialized home (`config.yaml` is written when the node first initializes).
-    // An initialized node's genesis is already fixed; re-spawning it with a different identity
-    // path would make the node refuse its own genesis, so an existing install keeps its current
-    // identity and gets the classified diagnostic instead.
-    if !home.join("config.yaml").exists() {
-        cmd.env("SAGE_IDENTITY_PATH", home.join("node-identity.key"));
+    // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
+    // its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never places its key there), and this
+    // enrols Jack's separate companion key as an ordinary Member with an owned home domain in one
+    // step. `SAGE_IDENTITY_PATH` is a CLIENT knob the node ignores at init, so the pre-#335
+    // approach (!768) is gone. The node only honours this on a fresh chain, so an initialized home
+    // never gets it again.
+    if first_init(home) {
+        cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
+            .env(
+                "SAGE_VENDORED_AGENT_HOME_DOMAIN",
+                VENDORED_AGENT_HOME_DOMAIN,
+            )
+            .env("SAGE_VENDORED_AGENT_CLEARANCE", VENDORED_AGENT_CLEARANCE);
     }
     // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
     // clean exit of the session that spawned it must not take the node down under the others. A
@@ -871,6 +1074,9 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
 /// it when the last attacher exits (#218 item 3).
 fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
+    // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
+    // initializes). This timestamp fences the pre-activation grace window.
+    let bootstrap_at = first_init(home).then(unix_now);
     let child = spawn_command(bin, home, ports)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -881,8 +1087,9 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
     // The sentinel is the ownership record: only a node Jack started has one, and it records the
     // address Jack CHOSE — the source of truth for `node_url`/`addr_answers` thereafter. #218 adds
     // the node's `starttime` (pid-reuse safety) and an empty `attachers` list this Jack fills in.
+    // #335 records `bootstrap_at` for a fresh chain so the startup-grace message is bounded.
     let pid = u64::from(child.id());
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "pid": pid,
         "starttime": proc_starttime(pid),
         "addr": rest,
@@ -890,6 +1097,9 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
                    "cmt_rpc": ports.cmt_rpc, "cmt_p2p": ports.cmt_p2p },
         "attachers": [],
     });
+    if let (Some(at), Some(obj)) = (bootstrap_at, record.as_object_mut()) {
+        obj.insert("bootstrap_at".into(), serde_json::json!(at));
+    }
     if let Err(e) = write_sentinel_json(home, &record) {
         let mut child = child;
         let _ = child.kill();
@@ -1011,60 +1221,193 @@ mod tests {
         );
     }
 
-    /// #322: a FIRST spawn gives the node its own identity file, so the user's one signing key
-    /// stays an ordinary agent instead of becoming the node's genesis admin (which the node bars
-    /// from the open-task board). Asserted on the built command — a fresh home has no `config.yaml`.
-    #[test]
-    fn a_fresh_home_gives_the_node_its_own_identity() {
-        let dir = std::env::temp_dir().join(format!("jack322-fresh-{}", std::process::id()));
+    fn test_ports() -> NodePorts {
+        NodePorts {
+            rest: 1,
+            tls: 2,
+            cmt_rpc: 3,
+            cmt_p2p: 4,
+        }
+    }
+
+    fn env_of(cmd: &Command, key: &str) -> Option<std::ffi::OsString> {
+        cmd.get_envs().find_map(|(k, v)| {
+            if k == key {
+                v.map(std::ffi::OsStr::to_os_string)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack335-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cmd = spawn_command(
-            Path::new("/nonexistent/sage-gui"),
-            &dir,
-            NodePorts {
-                rest: 1,
-                tls: 2,
-                cmt_rpc: 3,
-                cmt_p2p: 4,
-            },
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn id_of(seed: &[u8]) -> String {
+        jack_sage::SageSigner::from_seed(seed)
+            .expect("32-byte Ed25519 seed")
+            .agent_id()
+            .to_string()
+    }
+
+    /// #335: on a fresh home Jack signs with a SEPARATE companion key and leaves `<home>/agent.key`
+    /// absent, so the node mints its own genesis Root key there. This checks the on-disk layout AND
+    /// the built spawn env (all three bootstrap values, not one var), then simulates the node's mint
+    /// and asserts the genesis admin id differs from the companion agent id. No live node is started.
+    #[test]
+    fn a_fresh_home_keeps_the_companion_identity_distinct_from_the_nodes_root() {
+        let home = temp_home("fresh").join("sage");
+        private_dir(&home).unwrap();
+        let companion = ensure_companion_key(&home).unwrap();
+
+        assert!(
+            companion.is_file(),
+            "the companion key is minted before the first spawn"
         );
-        let expected = dir.join("node-identity.key");
-        let got = cmd.get_envs().find_map(|(k, v)| {
-            (k == "SAGE_IDENTITY_PATH").then(|| v.map(std::path::PathBuf::from))
-        });
+        assert!(
+            !home.join("agent.key").exists(),
+            "Jack must not place its key at <home>/agent.key; the node mints its Root there"
+        );
+        assert!(!legacy_layout(&home), "a fresh layout is not legacy");
+        assert_eq!(client_key_path(&home), companion);
+        assert_eq!(mode_of(&home), 0o700, "the SAGE home is owner-only");
         assert_eq!(
-            got.flatten().as_deref(),
-            Some(expected.as_path()),
-            "a fresh node must get its own identity file, not Jack's signing key"
+            mode_of(&home.join("agents")),
+            0o700,
+            "agents/ is owner-only"
         );
+        assert_eq!(
+            mode_of(&companion_key_dir(&home)),
+            0o700,
+            "agents/jack is owner-only"
+        );
+        assert_eq!(
+            mode_of(&companion),
+            0o600,
+            "the companion key is owner-only"
+        );
+
+        // The built command carries the genesis-only bootstrap ...
+        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        assert_eq!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
+            Some(companion.as_os_str()),
+            "the bootstrap must name the companion key"
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
+            Some(std::ffi::OsStr::new(VENDORED_AGENT_HOME_DOMAIN))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_CLEARANCE").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        // ... and NOT the pre-#335 node knob.
+        assert!(
+            !cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH"),
+            "the node-identity env from !768 is gone"
+        );
+
+        // Simulate the node minting its genesis Root key at <home>/agent.key. The genesis
+        // initial_admin is that key's id, which must differ from the companion's.
+        let companion_id = id_of(&std::fs::read(&companion).unwrap());
+        let root_seed = [7u8; 32];
+        std::fs::write(home.join("agent.key"), root_seed).unwrap();
+        let genesis_admin = id_of(&root_seed);
+        assert_ne!(
+            genesis_admin, companion_id,
+            "the genesis initial_admin must differ from the companion agent id"
+        );
+
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// #335: a pre-#335 home (Root key at the top, no `agents/jack/`) is LEFT UNTOUCHED — Jack keeps
+    /// signing with that Root key, sends no genesis bootstrap, and never creates a companion there.
+    #[test]
+    fn a_legacy_home_is_left_untouched_and_keeps_signing_with_its_root_key() {
+        let dir = temp_home("legacy");
+        let home = dir.join("sage");
+        std::fs::create_dir_all(&home).unwrap();
+        let root = home.join("agent.key");
+        std::fs::write(&root, [3u8; 32]).unwrap();
+        std::fs::write(home.join("config.yaml"), "agent_key_file: /x/agent.key\n").unwrap();
+        let before = std::fs::read(&root).unwrap();
+
+        assert!(legacy_layout(&home));
+        assert_eq!(client_key_path(&home), root);
+        assert_eq!(
+            ensure_client_key_in(&home).unwrap(),
+            root,
+            "a legacy home signs with its Root key"
+        );
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            before,
+            "the legacy Root key is never modified"
+        );
+        assert!(
+            !companion_key_dir(&home).exists(),
+            "no companion identity is created on a legacy home"
+        );
+
+        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        assert!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
+            "an initialized legacy node must not be re-bootstrapped"
+        );
+        assert!(!cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #322: an INITIALIZED home keeps the identity it was created with. Re-spawning it under a
-    /// different identity path would make the node refuse its own genesis, so the env is absent.
+    /// #335: the pre-activation grace is bounded, and the message is the one the issue pins.
     #[test]
-    fn an_initialized_home_keeps_the_identity_it_was_created_with() {
-        let dir = std::env::temp_dir().join(format!("jack322-init-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.yaml"), "agent_key_file: /x/agent.key\n").unwrap();
-        let cmd = spawn_command(
-            Path::new("/nonexistent/sage-gui"),
-            &dir,
-            NodePorts {
-                rest: 1,
-                tls: 2,
-                cmt_rpc: 3,
-                cmt_p2p: 4,
-            },
+    fn the_startup_grace_window_is_bounded_and_names_the_wait() {
+        assert_eq!(
+            STARTUP_GRACE_MSG,
+            "SAGE is still starting (one-time, ~13 min)"
         );
-        let has = cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH");
+        assert!(within_startup_grace(0));
+        assert!(within_startup_grace(12 * 60));
+        assert!(!within_startup_grace(15 * 60));
+        assert!(!within_startup_grace(STARTUP_GRACE_SECS + 1));
+    }
+
+    /// #335: the wipe prunes the node's per-identity records but keeps `agents/jack/agent.key`.
+    #[test]
+    fn wipe_keeps_the_companion_key_and_removes_the_node_records() {
+        let home = temp_home("wipe-335");
+        let companion = companion_key_path(&home);
+        std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
+        std::fs::write(&companion, [5u8; 32]).unwrap();
+        std::fs::write(home.join("agents").join("other-record"), b"state").unwrap();
+        std::fs::write(companion_key_dir(&home).join("stale"), b"state").unwrap();
+
+        assert!(prune_agents_dir(&home).unwrap());
         assert!(
-            !has,
-            "an initialized node must not be re-spawned under a different identity path"
+            companion.is_file(),
+            "the companion signing key must survive the wipe"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !home.join("agents").join("other-record").exists(),
+            "node identity records must be removed"
+        );
+        assert!(
+            !companion_key_dir(&home).join("stale").exists(),
+            "only the companion key is kept"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The fallback port for a named address, for the "dynamic, not the fallback" assertion.
