@@ -43,6 +43,19 @@ fn wait_for(path: &Path, deadline: Duration) -> bool {
 fn sigint_on_a_held_session_unlinks_the_peer_socket_and_exits_130() {
     let home = scratch("held-sigint-329");
     let sock = home.join("held-329.sock");
+
+    // #188: a fresh temp directory is NOT trusted, and the trust gate REFUSES a live session there
+    // by design. Opt in the way a user does — record it with the config home pointed at THIS test's
+    // scratch — so the real opt-in path is exercised and no real store is touched.
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
             "--input-format",
