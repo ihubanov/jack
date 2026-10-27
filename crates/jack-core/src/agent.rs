@@ -3700,6 +3700,10 @@ pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &
 
 /// [`attachment_with_header`] with the request's live ask named: an older **prompt** item is marked
 /// past, the live ask is never marked ([`EARLIER_PROMPT_MARKER`]).
+///
+/// An EMPTY `live_ask` names nothing, so nothing is marked: the mark asserts "this is not the live
+/// request", which is not a claim to make when the caller did not resolve one (a restore path with
+/// no text-bearing turn, and every pre-#337 test render).
 pub(crate) fn attachment_with_context(
     items: &[jack_dynmem::RecalledItem],
     tag: &str,
@@ -3710,7 +3714,10 @@ pub(crate) fn attachment_with_context(
     for item in items {
         text.push_str("- ");
         text.push_str(&item.text);
-        if item.source == jack_dynmem::RecallSource::Pin && item.text.trim() != live_ask {
+        if !live_ask.is_empty()
+            && item.source == jack_dynmem::RecallSource::Pin
+            && item.text.trim() != live_ask
+        {
             text.push(' ');
             text.push_str(EARLIER_PROMPT_MARKER);
         }
@@ -7050,10 +7057,14 @@ mod tests {
             "the last request ({last}) must be far below the transcript ({transcript})"
         );
         // The stable prefix is reused VERBATIM between folds: one identical attachment throughout.
-        let first_attachment = requests[folded_idx[0]].messages[0].clone();
+        // #337: `messages[0]` is now the live ask, which differs per turn, so the attachment is
+        // located by what it carries rather than by position.
+        let first_attachment =
+            s4_find_attachment(&requests[folded_idx[0]].messages, "<recalled-memory>");
         for &i in &folded_idx {
             assert_eq!(
-                requests[i].messages[0], first_attachment,
+                s4_find_attachment(&requests[i].messages, "<recalled-memory>"),
+                first_attachment,
                 "the stable prefix must be reused verbatim, not rebuilt"
             );
         }
@@ -7498,10 +7509,9 @@ mod tests {
             out.len(),
             history.len()
         );
-        let attachment = match &out[0].content[0] {
-            ContentBlock::Text { text } => text.clone(),
-            other => panic!("the fold prefix must be a text attachment, got {other:?}"),
-        };
+        // #337: the folded request starts with the live ask, so the prefix is located by its
+        // `<recalled-memory>` header rather than by index.
+        let attachment = s4_attachment_text(&s4_find_attachment(&out, "<recalled-memory>"));
         let pin_at = attachment
             .find("add the export filter")
             .expect("the pinned objective must be injected into the attachment");
@@ -7594,10 +7604,8 @@ mod tests {
         });
 
         let out = agent.request_messages(&history);
-        let attachment = match &out[0].content[0] {
-            ContentBlock::Text { text } => text.clone(),
-            other => panic!("the fold prefix must be a text attachment, got {other:?}"),
-        };
+        // #337: the folded request starts with the live ask — find the prefix by its header.
+        let attachment = s4_attachment_text(&s4_find_attachment(&out, "<recalled-memory>"));
         assert!(
             attachment.contains("PIN ANCHORED MEMORY"),
             "the pinned objective must anchor transcript recall (#222) — attachment:\n{attachment}"
@@ -8258,7 +8266,8 @@ mod tests {
             "the pinned text must not be verbatim in the history, or this arm proves nothing"
         );
         let first = agent.request_messages(&history);
-        let prefix = first[0].clone();
+        // #337: the folded request leads with the live ask, so the prefix is found by its header.
+        let prefix = s4_find_attachment(&first, "<recalled-memory>");
 
         // The write lands after the prefix was built, through the real tier path and judge.
         let tier = agent
@@ -8270,7 +8279,8 @@ mod tests {
 
         let second = agent.request_messages(&history);
         assert_eq!(
-            second[0], prefix,
+            s4_find_attachment(&second, "<recalled-memory>"),
+            prefix,
             "the prefix bytes must be unchanged between two requests that did not re-fold"
         );
         // #201: the pin written after the prefix was built rides as its own block after the tail.
@@ -8604,7 +8614,8 @@ mod tests {
             .observe_turn("sess-201-tail:u9", &tail_text, &ObjectiveJudge);
         let second = agent.request_messages(&history);
         assert_eq!(
-            second[0], prefix,
+            s4_find_attachment(&second, "<recalled-memory>"),
+            prefix,
             "no re-fold: the prefix bytes are unchanged"
         );
         let blocks: Vec<String> = second.iter().skip(1).map(s4_attachment_text).collect();
@@ -8624,7 +8635,8 @@ mod tests {
         );
         let third = agent.request_messages(&history);
         assert_eq!(
-            third[0], prefix,
+            s4_find_attachment(&third, "<recalled-memory>"),
+            prefix,
             "no re-fold: the prefix bytes are unchanged"
         );
         let block = third
@@ -8818,8 +8830,11 @@ mod tests {
             1,
             "a material cue change re-runs recall exactly once"
         );
+        // #337: the new cue is a NEW live ask, so index 0 legitimately differs — the stable prefix
+        // is the message carrying the recalled block.
         assert_eq!(
-            second[0], first[0],
+            s4_find_attachment(&second, "<recalled-memory>"),
+            s4_find_attachment(&first, "<recalled-memory>"),
             "the cached prefix bytes are unchanged by a new cue"
         );
         assert!(
