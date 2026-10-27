@@ -1572,8 +1572,8 @@ mod tests {
         // a range, not an equality, so the two arms cannot disagree about a single item.
         let kept = kept_tail_tokens(&history, limits, estimate);
         assert!(
-            kept >= TOOL_ROUND_WINDOW * 5_000
-                && kept <= TOOL_ROUND_WINDOW * 5_000 + TOOL_ROUND_WINDOW + 1,
+            (TOOL_ROUND_WINDOW * 5_000..=TOOL_ROUND_WINDOW * 5_000 + TOOL_ROUND_WINDOW + 1)
+                .contains(&kept),
             "the kept tail is the window's rounds, got {kept}"
         );
         // And the fold the agent actually performs keeps both of the last two reads.
