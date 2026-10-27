@@ -9,25 +9,44 @@
 # hand-written index. CI runs this and fails if the committed rollups drift.
 #
 #   ops/provenance-build.sh              # regenerate the committed rollups in place (the CI job)
-#   ops/provenance-build.sh --self-test  # prove the drift-check is LOAD-BEARING (#118): regenerate
-#                                        #   a clean tree (GREEN), drift one committed rollup (RED).
+#   ops/provenance-build.sh --self-test  # prove the gates are LOAD-BEARING (#118). Three RED shapes:
+#                                        #   drift      — a committed rollup disagrees with its fragments
+#                                        #   under-publish — an area dir with no committed rollup
+#                                        #   over-publish  — a committed rollup with no area dir
 #                                        #   Same discipline as ops/publish-gate.sh --self-test.
 #
 # Why --self-test exists (#118): the `provenance` job had executed 5 times and PASSED every time, so
 # "keep the rollup committed because the drift-check protects us" was a claim, not a gate (plan
 # §6.4.1: a check only ever seen to pass is not a gate). This makes the FAIL reproducible on demand.
-# It fires exactly when a committed rollup disagrees with what the fragments generate — the drift the
-# CI job catches. NB the perturbation must be of the COMMITTED rollup: perturbing the working tree is
-# a no-op, because the build overwrites it before the diff runs.
+# It fires when a committed rollup disagrees with what the fragments generate — the drift the CI job
+# catches — AND, since #118's follow-up, when the committed SET of rollups does not match the set of
+# area dirs. NB a perturbation must be of the COMMITTED tree: perturbing the working tree is a no-op,
+# because the build overwrites it before the diff runs.
+#
+# Two arms, and neither subsumes the other (this is why both exist):
+#   MEMBERSHIP (HEAD↔HEAD) — the committed artifact set is exactly one rollup per area dir. Reads
+#     the SAME tree on both sides on purpose: a rollup that exists only in the regenerated tree must
+#     NOT satisfy it. That is precisely the under-publish defect (regen would create the missing
+#     rollup in the working tree and the content diff would then pass).
+#   CONTENT (HEAD↔WORKING) — regen reproduces the committed bytes. Silent on an orphan rollup: regen
+#     never reaches it, so the working copy stays byte-identical to HEAD and the diff passes.
+# MEMBERSHIP is silent on drift; CONTENT is silent on an orphan. wt-dirs ≡ head-dirs by construction
+# because regen writes files only (no mkdir/rmdir/prune); if a prune is ever added inside regen, the
+# membership arm changes meaning silently — keep regen write-only.
+#
+# Precondition for MEMBERSHIP: every top-level *.md under docs/provenance is a generated rollup (the
+# basename of an area dir). A hand-written file there (e.g. a README) is an over-publish by this
+# contract; keep such files outside docs/provenance.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # regen <provenance-dir>: rewrite <dir>/<area>.md as the sorted concatenation of <dir>/<area>/*.md.
 # Shared by the real build and --self-test, so the self-test exercises the real mechanism.
 regen() {
-  local pv="$1" d a
+  local pv="$1" d a n_dirs=0
   for d in "$pv"/*/; do
     [ -d "$d" ] || continue
+    n_dirs=$((n_dirs + 1))
     a="$(basename "$d")"
     {
       for f in $(LC_ALL=C ls "${d}"*.md | LC_ALL=C sort); do
@@ -36,6 +55,40 @@ regen() {
       done
     } > "$pv/${a}.md"
   done
+  # A starved tree must not report success. With no area dirs the loop above writes nothing, and
+  # the old live arm then printed "regenerated 0 area rollup(s)" at rc=0 — shipping a fragment tree
+  # with no rollups (under-publish). `return`, not `exit`: set -e aborts both call sites (:49, :live).
+  [ "$n_dirs" -gt 0 ] || {
+    echo "provenance: no area dirs under $pv — refusing to report success (a fragments-only tree is under-publish)" >&2
+    return 1
+  }
+}
+
+# set_eq <provenance-dir>: the MEMBERSHIP arm described above (HEAD↔HEAD, set equality).
+# Exports the counts as SE_ND (dirs) / SE_NR (rollups) so the caller prints ONE shape.
+set_eq() {
+  local pv="$1" d r b
+  local -a dirs rolls
+  local glob_state
+  glob_state="$(shopt -p nullglob || true)"
+  shopt -s nullglob
+  for d in "$pv"/*/; do dirs+=("${d%/}"); done
+  for r in "$pv"/*.md; do rolls+=("$r"); done
+  eval "$glob_state"
+  local nd=${#dirs[@]} nr=${#rolls[@]}
+  SE_ND=$nd; SE_NR=$nr
+  local dnames rnames
+  dnames="$(for d in "${dirs[@]}"; do printf '%s\n' "${d##*/}"; done | LC_ALL=C sort)"
+  rnames="$(for r in "${rolls[@]}"; do b="${r##*/}"; printf '%s\n' "${b%.md}"; done | LC_ALL=C sort)"
+  if [ "$dnames" = "$rnames" ]; then
+    return 0
+  fi
+  echo "MEMBERSHIP FAIL: ${nd} dir(s) / ${nr} rollup(s) under $pv — the sets are not equal." >&2
+  comm -23 <(printf '%s\n' "$dnames") <(printf '%s\n' "$rnames") \
+    | sed 's/^/  under-publish (area dir, no committed rollup): /' >&2 || true
+  comm -13 <(printf '%s\n' "$dnames") <(printf '%s\n' "$rnames") \
+    | sed 's/^/  over-publish (committed rollup, no area dir): /' >&2 || true
+  return 1
 }
 
 case "${1:-}" in
@@ -43,26 +96,31 @@ case "${1:-}" in
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     # Faithful model of the CI job: HEAD holds the committed rollups; the working tree is REGENERATED
     # from the fragments; CI diffs the regenerated working rollups against HEAD's.
-    # GREEN: on a clean tree, regeneration reproduces HEAD's rollups exactly.
     cp -a docs/provenance "$tmp/head"
     cp -a docs/provenance "$tmp/wt"
-    regen "$tmp/wt"
-    n=0
+    regen "$tmp/wt"          # the 0-dir guard is exercised here: a starved tree cannot pass
+
+    # ARM 1 — MEMBERSHIP (HEAD↔HEAD): every area dir has a committed rollup and vice versa.
+    set_eq "$tmp/head" || exit 1
+    nd=$SE_ND; n=$SE_NR
+    [ "$n" -gt 0 ] || { echo "SELF-TEST FAIL: no rollups found to test."; exit 1; }
+    echo "  ok   MEMBERSHIP: ${nd} dirs / ${n} rollups (set-equal)"
+
+    # ARM 2 — CONTENT (HEAD↔WORKING): GREEN on a clean tree means regeneration reproduces HEAD.
     for r in "$tmp/head"/*.md; do
       [ -e "$r" ] || continue
       a="$(basename "$r")"
       if ! diff -q "$r" "$tmp/wt/$a" >/dev/null; then
         echo "SELF-TEST FAIL: clean tree regenerated to a DIFFERENT $a (GREEN expected)."; exit 1
       fi
-      n=$((n + 1))
     done
-    [ "$n" -gt 0 ] || { echo "SELF-TEST FAIL: no rollups found to test."; exit 1; }
-    echo "  ok   GREEN: regenerated rollups == committed rollups ($n area(s))"
-    # RED: HEAD's rollup was hand-edited (drifted). The working tree carries that same drift, then
-    # regeneration must OVERWRITE it from the fragments and thus DIFFER from HEAD — that difference
-    # IS the CI failure. Because the drift is regenerated away (not merely compared), an INERT regen
-    # makes the working rollup stay drifted == HEAD, so the diff is empty and this check FAILS —
-    # i.e. this negative control catches a regen that does nothing.
+    echo "  ok   CONTENT: regenerated == committed (${nd} dirs / ${n} rollups)"
+
+    # RED — CONTENT. HEAD's rollup was hand-edited (drifted). The working tree carries that same
+    # drift, then regeneration must OVERWRITE it from the fragments and thus DIFFER from HEAD —
+    # that difference IS the CI failure. Because the drift is regenerated away (not merely
+    # compared), an INERT regen makes the working rollup stay drifted == HEAD, so the diff is empty
+    # and this check FAILS — i.e. this negative control catches a regen that does nothing.
     rm -rf "$tmp/wt"; cp -a docs/provenance "$tmp/wt"
     r="$(LC_ALL=C ls "$tmp/wt"/*.md | head -1)"; a="$(basename "$r")"
     printf '\n| 9999-99-99 | SELF-TEST DRIFT ROW (#118) | n/a | — | — |\n' >> "$r"
@@ -72,10 +130,38 @@ case "${1:-}" in
       echo "SELF-TEST FAIL: a drifted $a was NOT detected — the drift-check is INERT."; exit 1
     fi
     echo "  ok   RED: a drifted $a is detected as staleness"
-    echo "SELF-TEST PASS: the drift-check is load-bearing (GREEN clean, RED on a perturbation)."
+
+    # RED — MEMBERSHIP, planted in both directions. Before this arm existed both mutations printed
+    # GREEN (measured on a tree with 19 dirs: a 20-dir tree still reported "19 area(s)"), so the
+    # control is what makes the arm a gate rather than a claim (plan §6.4.1).
+    _planted() {
+      local mut="$1" out
+      rm -rf "$tmp/ctl"; cp -a "$tmp/head" "$tmp/ctl"   # pristine copy, never the mutated wt
+      case "$mut" in
+        under) mkdir "$tmp/ctl/zz-planted-under" ;;   # area dir, no committed rollup
+        over)  : > "$tmp/ctl/zz-planted-over.md" ;;   # committed rollup, no area dir
+      esac
+      if out="$(set_eq "$tmp/ctl" 2>&1)"; then
+        echo "SELF-TEST FAIL: a planted ${mut}-publish was NOT detected — the membership arm is INERT."; exit 1
+      fi
+      printf '%s\n' "$out" | grep -q "${mut}-publish" || {
+        echo "SELF-TEST FAIL: planted ${mut}-publish went RED for the WRONG reason:"
+        printf '%s\n' "$out"
+        exit 1
+      }
+      echo "  ok   RED: a planted ${mut}-publish is detected"
+    }
+    _planted under
+    _planted over
+    echo "SELF-TEST PASS: the gates are load-bearing (GREEN clean; RED on drift, under-publish, over-publish)."
     ;;
   *)
     regen docs/provenance
-    echo "provenance: regenerated $(ls -d docs/provenance/*/ | wc -l) area rollup(s)"
+    # REPORT only — the guard is the dir check inside regen() and the set-equality arm in
+    # --self-test. Both numbers, from the same shape the self-test prints; the old line counted
+    # dirs but labelled them "area rollup(s)".
+    nd=$(ls -d docs/provenance/*/ | wc -l)
+    nr=$(ls -1 docs/provenance/*.md | wc -l)
+    echo "provenance: regenerated ${nd} dirs / ${nr} rollups"
     ;;
 esac
