@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jack_core::UdsTransport;
-use jack_peer::registry::write_entry;
+use jack_peer::registry::{entry_path, write_entry};
 use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry};
 
 use std::io;
@@ -82,6 +82,27 @@ pub struct SessionPeer {
 }
 
 impl SessionPeer {
+    /// The two paths this session owns, resolved WITHOUT creating either (#329).
+    ///
+    /// [`SessionPeer::bind`] is handed the same pair; this exists so `run_held` can arm the
+    /// signal cleanup BEFORE the inbox exists. The arm needs no bound socket — [`cleanup`] only
+    /// unlinks, and unlinking a file that was never created is a no-op — so ordering it first
+    /// makes the peer-visible invariant true: a socket or discovery entry that exists always has
+    /// an armed owner that unlinks it. Armed after the bind instead, a Ctrl-C in the startup
+    /// window was owned by the `sage_node` re-raise path, which left both behind.
+    ///
+    /// [`cleanup`]: SessionPeer::cleanup
+    #[must_use]
+    pub fn paths(config_home: &Path, socket_path: Option<&Path>) -> Self {
+        let pid = std::process::id();
+        Self {
+            socket_path: socket_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid)),
+            registry_path: entry_path(config_home, pid),
+        }
+    }
+
     /// Bind the inbox at `<socket-dir>/<pid>.sock`, start serving it, and write
     /// `<config-home>/sessions/<pid>.json`.
     ///

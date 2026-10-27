@@ -28,15 +28,17 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn wait_for(path: &Path, deadline: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < deadline {
-        if path.exists() {
-            return true;
+/// The child's own last words. A red here must say WHY it never bound, not only that it didn't:
+/// the 105338 red carried no trust line and no child output, so trust, an early exit and a hung
+/// bind were indistinguishable from it.
+fn stderr_tail(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => {
+            let lines: Vec<&str> = s.lines().collect();
+            lines[lines.len().saturating_sub(20)..].join("\n")
         }
-        std::thread::sleep(Duration::from_millis(20));
+        Err(e) => format!("<unreadable: {e}>"),
     }
-    false
 }
 
 #[test]
@@ -55,6 +57,13 @@ fn sigint_on_a_held_session_unlinks_the_peer_socket_and_exits_130() {
         .status()
         .expect("run jack --trust-workspace");
     assert!(status.success(), "recording trust must succeed");
+
+    // Deliberately a File redirect, not a pipe: this file has to survive an abrupt child death.
+    // A pipe reader can lose the tail when the child dies mid-write; Rust's std::io::stderr() is
+    // unbuffered, so the file carries whatever the child wrote before dying with no flush risk.
+    // Do not "fix" this into a pipe.
+    let err_path = home.join("child-stderr.txt");
+    let err_file = std::fs::File::create(&err_path).expect("child stderr file");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
@@ -77,16 +86,44 @@ fn sigint_on_a_held_session_unlinks_the_peer_socket_and_exits_130() {
         .current_dir(&home)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(err_file))
         .spawn()
         .expect("spawn jack");
 
-    // Anti-vacuity: the gate only means something once the inbox is actually bound.
-    assert!(
-        wait_for(&sock, Duration::from_secs(20)),
-        "the held session never bound {}",
-        sock.display()
-    );
+    // The marker is SOUND only because the session arms its signal cleanup BEFORE it binds
+    // (`SessionPeer::paths` → `spawn_peer_cleanup`, then `bind`): "the socket exists" therefore
+    // implies "SIGINT has an armed owner". While the arm followed the bind, this poll could win a
+    // microsecond race, `sage_node`'s re-raise path took the signal, and the child died OF SIGINT
+    // (wait status 2) instead of exiting 130 — p6809 `feature-live-transport` 105609. Do not
+    // weaken this into a sleep.
+    //
+    // Anti-vacuity: the gate only means something once the inbox is actually bound. Poll the child
+    // as well as the path — a session that exited without a bind is a different defect from one
+    // that hung before binding, and a bare path timeout cannot tell them apart. The exit arm is
+    // labelled "without an observed bind", not "before binding": these two polls cannot rule out a
+    // bind that happened and was unlinked between 20 ms samples.
+    let bind_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if sock.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!(
+                "the held session exited ({status:?}) without an observed bind of {}; child stderr:\n{}",
+                sock.display(),
+                stderr_tail(&err_path)
+            );
+        }
+        if Instant::now() >= bind_deadline {
+            let _ = child.kill();
+            panic!(
+                "the held session never bound {} within 20s; child stderr:\n{}",
+                sock.display(),
+                stderr_tail(&err_path)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let pid = child.id();
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };

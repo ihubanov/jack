@@ -543,6 +543,16 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             None
         }
     };
+    // #329: arm the signal cleanup BEFORE the inbox exists. The arm needs only the two paths
+    // (`SessionPeer::paths`), not a bound socket, and ordering it first is what makes the gate
+    // race-free: "the socket path exists" must imply "the process has an armed owner that
+    // unlinks it". Armed after the bind, a Ctrl-C in the startup window was still owned by the
+    // `sage_node` re-raise path — the process then died of SIGINT and left the socket + its
+    // discovery entry behind (measured: p6809 `feature-live-transport` 105609, wait status 2).
+    spawn_peer_cleanup(crate::peer::SessionPeer::paths(
+        &prep.config_home,
+        messaging_socket_path,
+    ));
     let peer = match crate::peer::SessionPeer::bind(
         &prep.config_home,
         &prep.session_id,
@@ -582,7 +592,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         name: peer_name(&prep.cwd, &prep.session_id, name),
         socket_path: peer.socket_path().to_path_buf(),
     });
-    spawn_peer_cleanup(peer.clone());
 
     let mut messages = match prep.session.as_ref() {
         Some(session) => match session.history() {
@@ -747,6 +756,11 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     // too. The in-flight turn is deliberately NOT awaited — jack-provider has no cancel token, so
     // joining a hung stream would deadlock; the signal ends the process with the conventional
     // status 130 (128+SIGINT).
+    //
+    // Armed BEFORE the inbox binds (`SessionPeer::paths` carries the two paths), so a socket a
+    // peer can see always has an armed owner behind it. The teardown below is BOUNDED and a
+    // second Ctrl-C is an escape hatch: "clean up then exit" is one blocking call away from the
+    // hang this ticket was opened with.
     let mut sigint = signal(SignalKind::interrupt()).ok();
     tokio::spawn(async move {
         // A failed SIGINT registration must not cost us the SIGTERM arm: fall back to it alone.
@@ -760,8 +774,29 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
             sigterm.recv().await;
             0
         };
-        peer.cleanup();
-        crate::sage_node::detach_on_exit();
+        // #329: both streams stay registered after the select above resolves, so a SECOND Ctrl-C
+        // lands in `sigint` and is never read unless this arm polls it — without it a wedged
+        // teardown would be unkillable by the very signal that asked it to stop.
+        let second_signal = async {
+            match sigint.as_mut() {
+                Some(sigint) => {
+                    let _ = sigint.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        // The cleanup is blocking (two unlinks, then the node's start lock), so it runs on the
+        // blocking pool: the deadline and the second signal must preempt the WAIT for it, which an
+        // inline blocking call could not be interrupted out of.
+        let teardown_peer = peer.clone();
+        let teardown = async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                teardown_peer.cleanup();
+                crate::sage_node::detach_on_exit();
+            })
+            .await;
+        };
+        let code = teardown_window(teardown, second_signal, SIGNAL_TEARDOWN_DEADLINE, code).await;
         std::process::exit(code);
     });
 }
@@ -769,6 +804,106 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
 /// Non-unix builds have no `SIGTERM`; the socket lifecycle is unix-only (`m6-peer-gate.md` §6).
 #[cfg(not(unix))]
 fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer) {}
+
+/// How long a terminating signal's teardown may run before the process exits anyway (#329).
+///
+/// Bounded because the teardown is filesystem work (two unlinks, then the node's start lock): a
+/// wedged unlink must not turn Ctrl-C into the hang this ticket was opened with.
+#[cfg(unix)]
+const SIGNAL_TEARDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Race a signal-triggered teardown against its deadline and a second terminating signal, then
+/// return the exit code for the caller to hand to `process::exit`.
+///
+/// `process::exit` stays OUT of this seam so all three paths are proven by futures alone — no
+/// production test hook (`JACK_*` delay knob) in the shipped binary (#329): a normal teardown
+/// returns at once, a wedged one returns at `deadline`, and a second signal returns before either.
+#[cfg(unix)]
+async fn teardown_window<C, E>(
+    teardown: C,
+    second_signal: E,
+    deadline: std::time::Duration,
+    code: i32,
+) -> i32
+where
+    C: std::future::Future<Output = ()>,
+    E: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        _ = teardown => code,
+        // A second Ctrl-C is the escape hatch: no teardown wait, no deadline.
+        _ = second_signal => code,
+        _ = tokio::time::sleep(deadline) => code,
+    }
+}
+
+/// #329: the three teardown paths, proven deterministically and without raising a signal.
+///
+/// The seam is a future pair, so each arm is a plain test — and each arm REDS when its constraint
+/// is removed: delete the deadline arm and (a) trips the outer timeout, delete the second-signal
+/// arm and (b) waits out a 60s deadline, delete the teardown arm and (c) does too.
+#[cfg(all(test, unix))]
+mod teardown_tests {
+    use super::*;
+
+    /// (a) A teardown that never completes still returns — AT the deadline.
+    #[tokio::test]
+    async fn a_wedged_teardown_returns_at_the_deadline() {
+        let deadline = std::time::Duration::from_millis(50);
+        let started = Instant::now();
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            teardown_window(
+                std::future::pending::<()>(),
+                std::future::pending::<()>(),
+                deadline,
+                130,
+            ),
+        )
+        .await
+        .expect("a wedged teardown must exit at the deadline, not hang the signal");
+        assert_eq!(code, 130);
+        assert!(
+            started.elapsed() >= deadline,
+            "returned before the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// (b) A second signal returns before the teardown finishes — and before the deadline.
+    #[tokio::test]
+    async fn a_second_signal_returns_before_the_deadline() {
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            teardown_window(
+                std::future::pending::<()>(),
+                std::future::ready(()),
+                std::time::Duration::from_secs(60),
+                130,
+            ),
+        )
+        .await
+        .expect("a second signal must not wait out the teardown deadline");
+        assert_eq!(code, 130);
+    }
+
+    /// (c) A normal teardown returns at once, and the signal's code passes through.
+    #[tokio::test]
+    async fn a_normal_teardown_returns_immediately() {
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            teardown_window(
+                std::future::ready(()),
+                std::future::pending::<()>(),
+                std::time::Duration::from_secs(60),
+                0,
+            ),
+        )
+        .await
+        .expect("a completed teardown must not wait out the deadline");
+        assert_eq!(code, 0, "the caller's signal code must pass through");
+    }
+}
 
 /// Everything a session needs, wired once and reused across its turns.
 struct Prepared {
