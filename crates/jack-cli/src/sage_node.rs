@@ -1305,7 +1305,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
-            Some(std::ffi::OsStr::new("beast-sage.v2.agents"))
+            Some(std::ffi::OsStr::new(VENDORED_AGENT_HOME_DOMAIN))
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_CLEARANCE").as_deref(),
