@@ -35,5 +35,12 @@ assertion.** `the_fold_bounds_the_sent_request_as_the_transcript_grows`
 48-round turn. Under the step floor the single-turn shape folds again — that is exactly what
 `two_sessions_in_one_cwd_never_recall_each_others_chunks` measures — so the driver change is retained
 for between-turn coverage, not forced. Its three properties — the fold engages at least twice, folded
-requests stay under the budget, the stable prefix is reused verbatim — are unchanged. (4) Covered
-branches only: no live `--debug` session replay is recorded at this rev.
+requests stay under the budget, the stable prefix is reused verbatim — are unchanged. (4) **#333 was
+re-scoped, not cured.** The live-loop arm that red'd at p6812,
+`a_fold_keeps_every_read_the_live_turn_still_needs`, is **gone, not satisfied**: `21b3e87a` renames it
+`a_fold_keeps_the_read_the_live_turn_has_not_acted_on` and replaces its per-request `body_count == k`
+plus final-request `== READS` assertions with `body_count >= 1` for `k > 0` and the anti-vacuity
+`k > 1 && body_count < k`. A green pipeline at this rev is evidence for a **strictly weaker** property
+than the one that failed; it does not demonstrate the old whole-turn floor would pass — it would not,
+which is why it was rewritten. (5) Covered branches only: no live `--debug` session replay is recorded
+at this rev.
