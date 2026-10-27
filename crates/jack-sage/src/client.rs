@@ -165,10 +165,13 @@ impl<T: SageTransport> SageClient<T> {
 
     /// `sage_recall`, classified for the empty-vs-broken contract — see [`RecallOutcome`].
     ///
+    /// A **failed query** does not reach the error arm: it degrades to an empty outcome whose
+    /// envelope carries `semantic_degraded` and the node's reason (#345).
+    ///
     /// # Errors
     ///
-    /// [`SageError`] iff the recall is **broken** (unreachable/malformed); an empty store is
-    /// **not** an error.
+    /// [`SageError`] iff the recall is **broken** (unreachable node or embedding step); an empty
+    /// store is **not** an error.
     pub fn recall_outcome(&self, request: &RecallRequest) -> Result<RecallOutcome, SageError> {
         Ok(RecallOutcome::from_envelope(self.recall(request)?))
     }

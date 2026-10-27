@@ -34,9 +34,9 @@ fn spawn_mock(routes: Vec<Route>) -> String {
     format!("http://127.0.0.1:{}", addr.port())
 }
 
-fn handle(mut stream: TcpStream, route: &Route) {
-    // Read the request head, honouring Content-Length so the whole body is consumed before we
-    // answer (the client waits for a response and we must not reply mid-request).
+/// Read one full request (head + body), honouring Content-Length so the whole body is consumed
+/// before we answer (the client waits for a response and we must not reply mid-request).
+fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 1024];
     loop {
@@ -59,6 +59,11 @@ fn handle(mut stream: TcpStream, route: &Route) {
             Err(_) => break,
         }
     }
+    buf
+}
+
+fn handle(mut stream: TcpStream, route: &Route) {
+    let buf = read_request(&mut stream);
     let req_head = String::from_utf8_lossy(&buf);
     assert!(
         req_head.contains(route.path),
@@ -66,10 +71,7 @@ fn handle(mut stream: TcpStream, route: &Route) {
         route.path,
         req_head.lines().next().unwrap_or("")
     );
-    let body = match route.status {
-        200 => route.body.as_bytes().to_vec(),
-        _ => route.body.as_bytes().to_vec(),
-    };
+    let body = route.body.as_bytes().to_vec();
     let response = format!(
         "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         route.status,
@@ -78,6 +80,42 @@ fn handle(mut stream: TcpStream, route: &Route) {
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.write_all(&body);
     let _ = stream.flush();
+}
+
+/// One captured request, asserted on the TEST thread. A panic inside a mock's handler thread
+/// does NOT fail the test, so a signature assertion must travel back here rather than live there.
+struct Captured {
+    head: String,
+    body: Vec<u8>,
+}
+
+/// Accept exactly one connection, return its raw request to the test, answer with a fixed
+/// status/body.
+fn spawn_capturing_mock(
+    status: u16,
+    response_body: &'static str,
+) -> (String, std::sync::mpsc::Receiver<Captured>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let raw = read_request(&mut stream);
+        let split = find(&raw, b"\r\n\r\n").unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let body = raw.get(split + 4..).unwrap_or(&[]).to_vec();
+        let _ = tx.send(Captured { head, body });
+        let response = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            response_body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(response_body.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), rx)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -323,24 +361,111 @@ fn node_unreachable_is_a_transport_error_naming_sage() {
     assert!(err.to_string().contains("SAGE node unreachable"), "{err}");
 }
 
+/// #344: with a PREFIXED endpoint the signature must cover the path the request line actually
+/// names. The pre-existing containment assertion cannot fail — `config()` uses a bare origin, so
+/// the signed suffix and the requested path are the same string.
+///
+/// Fail-capable both ways: the positive arm reds against the old `submit_once` (which signed
+/// `/v1/memory/submit` while requesting `/sage/v1/memory/submit`), and the second arm asserts the
+/// suffix-only construction does NOT verify, so re-introducing the bug cannot pass silently.
 #[test]
-fn query_error_is_rejected_not_transport() {
-    let endpoint = spawn_mock(vec![
-        Route {
-            path: "/v1/embed",
-            status: 200,
-            body: EMBED_OK,
-        },
-        Route {
-            path: "/v1/memory/query",
-            status: 403,
-            body: r#"{"title":"Access denied"}"#,
-        },
-    ]);
-    let t = HttpSageTransport::new(config(endpoint)).unwrap();
-    let err = call(&t, "anything").unwrap_err();
-    assert!(matches!(err, SageError::Rejected { .. }), "got {err:?}");
-    assert!(!err.is_transport());
+fn a_prefixed_endpoint_signs_exactly_the_path_it_requests() {
+    let (origin, rx) = spawn_capturing_mock(200, r#"{"memory_id":"m"}"#);
+    let mut cfg = config(format!("{origin}/sage"));
+    cfg.commit_on_remember = true;
+    let t = HttpSageTransport::new(cfg).unwrap();
+    let input = serde_json::json!({"content": "jack-344 prefix", "domain": "jack-dev"});
+    t.call("sage_remember", &input).unwrap();
+
+    let captured = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("mock should have seen the submit");
+    let request_line = captured.head.lines().next().unwrap_or("").to_string();
+    assert_eq!(
+        request_line, "POST /sage/v1/memory/submit HTTP/1.1",
+        "the request must carry the prefixed path"
+    );
+
+    let header = |name: &str| -> String {
+        captured
+            .head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_string())
+            .unwrap_or_else(|| panic!("request is missing the {name} header"))
+    };
+    let agent = header("X-Agent-Id");
+    let timestamp: i64 = header("X-Timestamp").parse().unwrap();
+    let nonce = hex(&header("X-Nonce"));
+    let signature = header("X-Signature");
+    let requested = "/sage/v1/memory/submit";
+
+    assert!(
+        verifies(
+            &agent,
+            &signed_message("POST", requested, &captured.body, timestamp, &nonce),
+            &signature
+        ),
+        "#344: the signature must cover the exact requested path {requested}"
+    );
+    assert!(
+        !verifies(
+            &agent,
+            &signed_message(
+                "POST",
+                "/v1/memory/submit",
+                &captured.body,
+                timestamp,
+                &nonce
+            ),
+            &signature
+        ),
+        "#344 revert arm: the pre-fix suffix-only path must not verify"
+    );
+}
+
+/// #345: a failed semantic query degrades the recall — an empty envelope that SAYS it is degraded,
+/// carrying the node's reason — instead of aborting the tool call.
+///
+/// The config here HAS an embedder, so a successful query reports `semantic_only` and
+/// `semantic_degraded=false`; these assertions therefore cannot pass on the happy path (they red
+/// against a harness that never reaches the degraded branch, because the call errors instead).
+#[test]
+fn a_failed_query_degrades_the_recall_instead_of_aborting() {
+    for status in [500u16, 403] {
+        let endpoint = spawn_mock(vec![
+            Route {
+                path: "/v1/embeddings",
+                status: 200,
+                body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+            },
+            Route {
+                path: "/v1/memory/query",
+                status,
+                body: r#"{"title":"Query failed","detail":"node said no"}"#,
+            },
+        ]);
+        let mut cfg = config(endpoint.clone());
+        cfg.embedder_configured = true;
+        cfg.embed_endpoint = format!("{endpoint}/v1/embeddings");
+        let t = HttpSageTransport::new(cfg).unwrap();
+        let value = call(&t, "anything")
+            .unwrap_or_else(|err| panic!("HTTP {status} query must degrade, not abort: {err:?}"));
+        let envelope: jack_sage::RecallEnvelope = serde_json::from_value(value).unwrap();
+        assert!(
+            envelope.semantic_degraded,
+            "the degraded marker must be SET and RETURNED (HTTP {status})"
+        );
+        assert_eq!(envelope.recall_mode, "keyword_only");
+        assert!(envelope.memories.is_empty());
+        assert_eq!(envelope.total_count, 0);
+        let note = envelope.filter_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("query failed"),
+            "the failure must be carried in the returned envelope: {note:?}"
+        );
+    }
 }
 
 fn hex(s: &str) -> Vec<u8> {

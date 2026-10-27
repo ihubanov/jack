@@ -10,9 +10,10 @@
 //!   and must NOT fall back** to a second (shared/MCP) write — either would double-write. The node
 //!   reconciles by `tx_hash`. It is checked **first** because 202 is itself a 2xx and must never ride
 //!   that coincidence.
-//! * **`Held`** (HTTP 503 whose body actually names the fence): the fence is checked **before
-//!   anything is signed or sent**, so retrying the **identical** submit is safe — no double-write.
-//!   Bounded retry, ~150 ms apart. A *generic* 503 is NOT retryable (it falls through to `Fail`).
+//! * **`Held`** (HTTP 503 — or a 409 carrying the same fence body — whose body actually names the
+//!   fence): the fence is checked **before anything is signed or sent**, so retrying the
+//!   **identical** submit is safe — no double-write. Bounded retry, ~150 ms apart. A *generic*
+//!   503/409 is NOT retryable (it falls through to `Fail`).
 //!
 //! And the invariant that outranks both: **a memory is never lost — attribution degrades, not the
 //! write.** `Fail` / `GrantMissing` fall back to the shared write path rather than dropping content.
@@ -70,9 +71,13 @@ pub fn classify_submit(status: u16, body: &Value) -> SubmitClass {
         return SubmitClass::Ok;
     }
 
-    // The signing-key fence. ONLY a 503 whose body actually names it is retryable; a generic 503
-    // falls through to `Fail` rather than being retried blindly.
-    if status == 503 {
+    // The signing-key fence. Retryable ONLY when the body actually names it — a generic 503/409
+    // falls through to `Fail` rather than being retried blindly. The status is a TOLERANCE SET,
+    // not the discriminator (#345): the node's own submit path answers the fence with 503
+    // ("Signing key temporarily held", `api/rest/nonce_submission.go`), but the same fenced body
+    // has been observed arriving as a 409 through a transport in front of it. The body is the
+    // evidence that nothing was signed or sent, so an identical retry is safe either way.
+    if status == 503 || status == 409 {
         // Normalise `_` -> space before matching: a node may send `reason_code: "awaiting_proof"`
         // while the authority's needle is the SPACE form. Without this a fence would classify as
         // `Fail`, whose action is a FALLBACK -> a second write -> the double-write the fence exists
@@ -153,6 +158,44 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// #345: the node's fenced body delivered as a 409. The title and detail are the node's own
+    /// strings (`signerFencedPublicMessage` in `api/rest/nonce_submission.go`); the node's submit
+    /// path currently pairs them with 503, but a transport in front of it has been observed
+    /// re-mapping the status to 409. Discriminating on the status alone dropped the write.
+    #[test]
+    fn a_fenced_409_is_held_and_retries_identically() {
+        let body = json!({
+            "status": 409,
+            "title": "Signing key temporarily held",
+            "detail": "An earlier transaction from this signing key is still waiting to be \
+                       confirmed. Nothing was signed or sent for this request, and nothing needs \
+                       undoing. Retry shortly: the node lifts the hold itself once that \
+                       transaction's fate is proven."
+        });
+        let c = classify_submit(409, &body);
+        assert_eq!(c, SubmitClass::Held, "{body}");
+        assert_eq!(
+            action_for(c),
+            SubmitAction::Retry {
+                attempts: 3,
+                delay_ms: 150
+            }
+        );
+    }
+
+    /// The other half of #345: a 409 that does NOT name the fence (a gate/claim conflict) is a
+    /// verdict, and retrying it identically would be wrong.
+    #[test]
+    fn a_generic_409_is_fail_not_held() {
+        assert_eq!(
+            classify_submit(
+                409,
+                &json!({"title": "Conflict", "detail": "the gate changed"})
+            ),
+            SubmitClass::Fail
+        );
     }
 
     #[test]

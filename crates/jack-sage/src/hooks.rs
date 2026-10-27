@@ -93,22 +93,25 @@ impl<T: SageTransport> HookedSage<T> {
     }
 
     /// The per-turn recall: classify what the node holds for `query` (spec §6, adaptive
-    /// mid-turn recall). Empty-vs-broken is preserved in the return type.
+    /// mid-turn recall). Empty-vs-broken is preserved in the return type — except a **failed
+    /// query**, which degrades to an empty outcome whose envelope carries `semantic_degraded`
+    /// and the node's reason (#345).
     ///
     /// # Errors
     ///
-    /// [`SageError`] iff the node is unreachable/malformed.
+    /// [`SageError`] iff the node is unreachable or the embedding step fails.
     pub fn mid_turn_recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
         self.recall_request(&RecallRequest::new(query))
     }
 
     /// Recall for an explicit [`RecallRequest`] (the model-facing `sage_recall` tool, #322).
     /// The session role/domain is applied when the request leaves `domain` unset, exactly as the
-    /// per-turn and prefetch paths do.
+    /// per-turn and prefetch paths do. A failed query degrades to an empty `semantic_degraded`
+    /// envelope (#345); see [`Self::mid_turn_recall`].
     ///
     /// # Errors
     ///
-    /// [`SageError`] iff the node is unreachable/malformed.
+    /// [`SageError`] iff the node is unreachable or the embedding step fails.
     pub fn recall_request(&self, request: &RecallRequest) -> Result<RecallOutcome, SageError> {
         let mut req = request.clone();
         if req.domain.is_none() {

@@ -38,6 +38,7 @@
 //!   fixture) — [`synthesise_filter_note`] composes the observed sentence shape.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -744,6 +745,8 @@ pub struct HttpSageTransport {
     /// at turn end, once per turn. Shared by every clone so the CLI's sink handle and the tool
     /// transport are the same buffer.
     staged: Arc<Mutex<Vec<RememberRequest>>>,
+    /// #345: the seeded source of the additive jitter on held-retry sleeps.
+    jitter: RetryJitter,
 }
 
 /// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, port of the
@@ -754,6 +757,66 @@ pub struct HttpSageTransport {
 /// (This is the cross-process fence policy. [`crate::submit_class::HELD_DELAY_MS`] is the narrower
 /// session-local default carried by the #210 classifier.)
 pub const HELD_RETRY_BACKOFF_SECS: [u64; 3] = [2, 4, 6];
+
+/// The additive jitter cap on a held-retry sleep (#345).
+///
+/// The 2/4/6 s schedule alone is machine-wide lockstep: every Jack process of the same user
+/// contends for one signing key, so they all wake and retry the same node in the same instant.
+/// Each sleep is `base + U(0, cap)` instead. Additive (never shortening the base) so the fence
+/// keeps at least the ruled minimum between attempts.
+pub const HELD_RETRY_JITTER_MS: u64 = 750;
+
+/// The jitter source for held-retry sleeps (#345).
+///
+/// Seeded splitmix64 over an atomic cursor: deterministic for a given seed (so tests can assert
+/// the bound without sampling and without flaking), independent per process in production. Shared
+/// by clones of one transport.
+#[derive(Debug, Clone)]
+struct RetryJitter {
+    state: Arc<AtomicU64>,
+}
+
+impl RetryJitter {
+    const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    /// A deterministic source — also the test seam (the production seed is `system`).
+    fn seeded(seed: u64) -> Self {
+        Self {
+            state: Arc::new(AtomicU64::new(seed)),
+        }
+    }
+
+    /// A per-process source seeded from the wall clock and the pid.
+    fn system() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        Self::seeded(nanos ^ pid.rotate_left(32))
+    }
+
+    fn next_u64(&self) -> u64 {
+        let mut z = self
+            .state
+            .fetch_add(Self::STEP, Ordering::Relaxed)
+            .wrapping_add(Self::STEP);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn delay(&self, base: Duration, cap: Duration) -> Duration {
+        delay_with_jitter(base, cap, self.next_u64())
+    }
+}
+
+/// `base + (raw mod (cap+1))` — a pure function so both bounds are pinned deterministically.
+fn delay_with_jitter(base: Duration, cap: Duration, raw: u64) -> Duration {
+    let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
+    let offset_ms = if cap_ms == 0 { 0 } else { raw % (cap_ms + 1) };
+    base + Duration::from_millis(offset_ms)
+}
 
 /// The held-retry log line (#238; ledger #228 row 26 names `…, held, retry n/3`). A pure function
 /// so the wording is asserted directly rather than by capturing stderr.
@@ -788,6 +851,7 @@ impl HttpSageTransport {
             signer,
             write_lock: Arc::new(Mutex::new(())),
             staged: Arc::new(Mutex::new(Vec::new())),
+            jitter: RetryJitter::system(),
         })
     }
 
@@ -860,8 +924,9 @@ impl HttpSageTransport {
             tool: "sage_recall".into(),
             detail: format!("serialize embed request: {e}"),
         })?;
-        let headers = self.auth_headers("POST", EMBED_PATH, &body)?;
         let url = format!("{}{EMBED_PATH}", self.config.endpoint);
+        // #344: sign the path the request will actually carry (endpoint prefix included).
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::Transport(format!(
@@ -955,8 +1020,9 @@ impl HttpSageTransport {
             tool: "sage_recall".into(),
             detail: format!("serialize query request: {e}"),
         })?;
-        let headers = self.auth_headers("POST", QUERY_PATH, &body)?;
         let url = format!("{}{QUERY_PATH}", self.config.endpoint);
+        // #344: sign the path the request will actually carry (endpoint prefix included).
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::Transport(format!(
@@ -1024,7 +1090,8 @@ impl HttpSageTransport {
     ///
     /// At most **one** SAGE write is in flight per process ([`Self::write_lock`]); across processes
     /// of the same user, a response naming the signing-key fence is retried **identically** up to
-    /// three times at 2/4/6 s ([`HELD_RETRY_BACKOFF_SECS`]). An `Indeterminate` response is
+    /// three times at 2/4/6 s plus additive jitter ([`HELD_RETRY_BACKOFF_SECS`],
+    /// [`HELD_RETRY_JITTER_MS`]). An `Indeterminate` response is
     /// **never** retried — it is a 2xx whose tx may already have committed and there is no
     /// idempotency key for non-task memory, so a resubmit would double-write (the node reconciles
     /// by `tx_hash`).
@@ -1083,7 +1150,13 @@ impl HttpSageTransport {
                     if retries < schedule.len() {
                         retries += 1;
                         eprintln!("{}", held_retry_log(retries, schedule.len()));
-                        std::thread::sleep(schedule[retries - 1]);
+                        // #345: jitter the pause. Without it every process of the same user —
+                        // they share one signing key — retries the same node in lockstep.
+                        let delay = self.jitter.delay(
+                            schedule[retries - 1],
+                            Duration::from_millis(HELD_RETRY_JITTER_MS),
+                        );
+                        std::thread::sleep(delay);
                         continue;
                     }
                     return Err(SageError::Rejected {
@@ -1108,7 +1181,12 @@ impl HttpSageTransport {
     /// this is still the *identical* payload; reusing a nonce would be a replay. A transport
     /// failure is **not** a fence and is not retried here.
     fn submit_once(&self, url: &str, body: &[u8]) -> Result<(u16, Value), SageError> {
-        let headers = self.auth_headers("POST", SUBMIT_PATH, body)?;
+        // #344: the signature must cover the path the HTTP request line actually carries. Signing
+        // `SUBMIT_PATH` alone is correct only for a bare-origin endpoint; with a path prefix
+        // (`https://host/sage`) the node verified `/v1/memory/submit` against the requested
+        // `/sage/v1/memory/submit` and answered 401 — which reads like a dead node while the write
+        // is silently dropped. Derive the signed path from the URL, as every call site now does.
+        let headers = self.auth_headers("POST", signed_path(url), body)?;
         self.ensure_egress(url)?;
         let response = crate::http::request(url, "POST", &headers, body).map_err(|e| {
             SageError::Transport(format!(
@@ -1161,9 +1239,10 @@ impl HttpSageTransport {
         } else {
             format!("{TASKS_PATH}?{}", query.join("&"))
         };
-        // A GET carries no body; the path (including the query string) is signed.
-        let headers = self.auth_headers("GET", &path, &[])?;
+        // A GET carries no body; the path (including the query string AND any endpoint prefix) is
+        // what the request line names, so it is what must be signed (#344).
         let url = format!("{}{path}", self.config.endpoint);
+        let headers = self.auth_headers("GET", signed_path(&url), &[])?;
         self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
             SageError::Transport(format!(
@@ -1201,6 +1280,28 @@ impl HttpSageTransport {
     }
 }
 
+/// The path-and-query a built request URL will actually put on the wire (#344).
+///
+/// The signed field must be what the HTTP request line names — including any path prefix the
+/// configured endpoint carries. `https://host/sage` + `/v1/memory/submit` is requested as
+/// `/sage/v1/memory/submit`; signing the bare suffix made the node verify a path it was never
+/// asked for and answer 401 (indistinguishable from a dead node, write dropped).
+///
+/// A URL with no `://` is returned unchanged (it is already a path); a URL with a scheme but no
+/// path signs `/` (the request line's target for an origin-form root request).
+fn signed_path(url: &str) -> &str {
+    match url.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &url[scheme_end + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash..],
+                None => "/",
+            }
+        }
+        None => url,
+    }
+}
+
 /// Percent-encode the characters that are unsafe in a URL query value (the minimal set the query
 /// string needs; a domain tag is `[A-Za-z0-9._-]` in practice, but encode defensively).
 fn url_encode(value: &str) -> String {
@@ -1226,7 +1327,33 @@ impl SageTransport for HttpSageTransport {
                         detail: e.to_string(),
                     })?;
                 let embedding = self.embed(&request.query)?;
-                let response = self.query(&request, embedding)?;
+                let response = match self.query(&request, embedding) {
+                    Ok(response) => response,
+                    // #345: a failed semantic query degrades THIS recall instead of aborting the
+                    // tool call. The mode fields are the existing channel: `semantic_degraded`
+                    // plus `keyword_only` says this answer is not a semantic-lane "nothing
+                    // matched", and the note carries the node's reason. An EMBEDDING failure is a
+                    // different dependency and still surfaces as its own named error above.
+                    Err(err) => {
+                        let envelope = RecallEnvelope {
+                            memories: Vec::new(),
+                            total_count: 0,
+                            confidence_floor: request
+                                .min_confidence
+                                .unwrap_or(self.config.min_confidence),
+                            hidden_by_confidence_floor: 0,
+                            filter_note: Some(format!(
+                                "recall query failed ({err}); returning a degraded, empty result"
+                            )),
+                            recall_mode: RECALL_MODE_KEYWORD.to_string(),
+                            semantic_degraded: true,
+                        };
+                        return serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
+                            tool: tool.to_string(),
+                            detail: e.to_string(),
+                        });
+                    }
+                };
                 let envelope = response.into_envelope(self.config.semantic_degraded());
                 serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
                     tool: tool.to_string(),
@@ -1402,8 +1529,9 @@ impl HttpSageTransport {
             tool: "sage_register".into(),
             detail: format!("serialize register request: {e}"),
         })?;
-        let headers = self.auth_headers("POST", REGISTER_PATH, &body)?;
         let url = format!("{}{REGISTER_PATH}", self.config.endpoint);
+        // #344: sign the path the request will actually carry (endpoint prefix included).
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::Transport(format!(
@@ -1954,6 +2082,66 @@ mod egress_tests {
     #[test]
     fn the_fence_backoff_is_two_four_six_seconds() {
         assert_eq!(HELD_RETRY_BACKOFF_SECS, [2, 4, 6]);
+    }
+
+    /// #345: the held-retry sleep is `base + jitter`, bounded, and seeded. The bound is asserted
+    /// deterministically over a fixed seed — NOT by sampling two sleeps and asserting they differ,
+    /// which would flake whenever the source happened to repeat.
+    #[test]
+    fn the_held_retry_delay_is_bounded_additive_jitter() {
+        let base = Duration::from_secs(2);
+        let cap = Duration::from_millis(HELD_RETRY_JITTER_MS);
+        let a = RetryJitter::seeded(0x5EED_0BAD);
+        let b = RetryJitter::seeded(0x5EED_0BAD);
+        let mut saw_offset = false;
+        for _ in 0..256 {
+            let da = a.delay(base, cap);
+            let db = b.delay(base, cap);
+            assert_eq!(da, db, "a seed must fix the sequence");
+            assert!(
+                da >= base,
+                "jitter must never shorten the ruled base: {da:?}"
+            );
+            assert!(da <= base + cap, "jitter must stay within the cap: {da:?}");
+            saw_offset |= da > base;
+        }
+        assert!(
+            saw_offset,
+            "the jitter must actually move the delay sometimes"
+        );
+        // Both extremes are pinned by the pure function, not by sampling.
+        assert_eq!(delay_with_jitter(base, cap, 0), base);
+        assert_eq!(
+            delay_with_jitter(base, cap, HELD_RETRY_JITTER_MS),
+            base + cap
+        );
+        assert_eq!(
+            delay_with_jitter(base, Duration::ZERO, u64::MAX),
+            base,
+            "a zero cap is exactly the base"
+        );
+    }
+
+    /// #344: the signed path is the request-line target, including an endpoint's path prefix —
+    /// this is the value the signature must cover.
+    #[test]
+    fn the_signed_path_is_what_the_request_line_carries() {
+        assert_eq!(
+            signed_path("http://127.0.0.1:8099/v1/memory/submit"),
+            "/v1/memory/submit"
+        );
+        assert_eq!(
+            signed_path("https://host.example/sage/v1/memory/query"),
+            "/sage/v1/memory/query",
+            "an endpoint prefix is part of the requested path"
+        );
+        assert_eq!(
+            signed_path("https://host.example/sage/v1/memory/tasks?domain=jack-dev"),
+            "/sage/v1/memory/tasks?domain=jack-dev",
+            "the query string is signed with the path"
+        );
+        assert_eq!(signed_path("https://host.example"), "/");
+        assert_eq!(signed_path("/already/a/path"), "/already/a/path");
     }
 
     /// The held-retry log line names the fence and the attempt (`held, retry n/3`).
