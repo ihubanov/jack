@@ -200,13 +200,15 @@ malformed value still refuses with the named error first. This is a *runtime not
 forwarding. Forwarding the schema into interactive turns — option (b),
 constraining each turn — is **declined**. Authority for this ruling is the **Supervisor, under
 established fleet precedent — not an Operator ruling**; §9 records it as such. The notice is
-**observed**, not a target, at `db3a28b7` (merge) / `c63d457e` (branch head, tree-identical):
+**observed**, not a target, at `db3a28b7` (merge) / `c63d457e` (branch head, tree-identical): a
+launch that supplies a flag the interactive path cannot honour emits it on stderr;
 `crates/jack-cli/src/main.rs:1682` prints it from `announce_interactive_ignores` (called at
 `main.rs:1235`), and the plain `#[test]` `interactive_announces_each_flag_it_cannot_honour`
 (`crates/jack-cli/tests/cli.rs:1450`) asserts exact-line equality against real child stderr for
-all four notices. The flag stays accepted, so a refusal would break habit-passers, but it is never
-silently dropped; the test names `--mcp-config /nonexistent-329-xyz.json`, a deterministic early
-exit after the notices that touches no terminal, provider, or trust prompt (identical under every
+all four notices; executed green in the `test` job at `db3a28b7`. The flag stays accepted (no
+error), so a refusal would break habit-passers, but it is never silently dropped; the mechanism
+at `cli.rs:1445-1449` names `--mcp-config /nonexistent-329-xyz.json`, a deterministic early exit
+after the notices that touches no terminal, provider, or trust prompt (identical under every
 feature set).
 
 **Constraint — the `--print` qualifier never reaches `--help`.** The `(only with --print)` wording
@@ -432,7 +434,8 @@ fixtures captured before this date need re-capture.
   interactive mode; the §3 note at `c05ab967` therefore *records* what the CLI did at that rev
   (validated at startup in every mode, enforced on `-p` turns only, and silently dropped by the
   interactive launch). **The silence was ruled out**: an interactive launch emits
-  `ignored: --json-schema is print-only` after startup validation. Forwarding the schema so it
+  `ignored: --json-schema is print-only` on stderr for a supplied flag it cannot honour; the flag
+  stays accepted (no error). Forwarding the schema so it
   constrains each interactive turn — option (b) — is **declined**. Authority: **Supervisor ruling
   under fleet precedent — not an Operator ruling.** The notice is **observed** at `db3a28b7`
   (merge) / `c63d457e` (branch head, tree-identical): `crates/jack-cli/src/main.rs:1682` prints
