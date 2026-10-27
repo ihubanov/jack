@@ -922,6 +922,12 @@
         {
           "eager": false,
           "kind": "sage",
+          "name": "sage_recall",
+          "summary": "Recall memories from SAGE by semantic query. Returns the memory records the node ranks for the query, plus the node's confidence floor and how many matches it withheld below that floor. A zero-result answer is distinct from an error: only a"
+        },
+        {
+          "eager": false,
+          "kind": "sage",
           "name": "sage_reflect",
           "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`). One task_summary per call."
         },

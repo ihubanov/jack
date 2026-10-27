@@ -1311,11 +1311,18 @@ impl SageTransport for HttpSageTransport {
             // the captured wire and are deliberately not invented. They fail LOUDLY with the
             // reason, never a silent success (#185) — an absent write route must be
             // distinguishable from a completed one in the model-visible result.
+            //
+            // #322 point 1: this is NOT a recall refusal. Recall is the observed embed+query wire
+            // and is exposed to the model as the separate `sage_recall` tool. The bundled node
+            // (v11.23.23) serves no POST turn/task/reflect route at all (observed: POST
+            // /v1/memory/{turn,task,reflect} -> 405; the paths only match a GET single-memory
+            // lookup by id), so there is no write RPC to route these three onto.
             other @ ("sage_task" | "sage_reflect" | "sage_turn") => {
                 Err(SageError::Transport(format!(
                     "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
-                     of the captured wire; Jack refuses to invent a route. The board READ \
-                     (`sage_backlog`) is available; create/advance tasks through SAGE directly."
+                     of the captured wire; Jack refuses to invent a route. Semantic recall is \
+                     available as `sage_recall`, and the board READ (`sage_backlog`) is available; \
+                     create/advance tasks through SAGE directly."
                 )))
             }
             other => Err(SageError::Transport(format!(
