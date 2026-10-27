@@ -859,7 +859,18 @@ plus final-request `== READS` assertions with `body_count >= 1` for `k > 0` and 
 `k > 1 && body_count < k`. A green pipeline at this rev is evidence for a **strictly weaker** property
 than the one that failed; it does not demonstrate the old whole-turn floor would pass — it would not,
 which is why it was rewritten. (5) Covered branches only: no live `--debug` session replay is recorded
-at this rev.
+at this rev. (6) **Two pre-existing trim arms encoded the pre-floor contract and were retargeted.**
+`tail_overflows_is_the_same_trim_the_fold_performs`' eviction arm and
+`tail_token_cap_never_orphans_a_tool_result` both built a two-pair tail and asserted the *whole* pair
+run evicts (4 items; the ask alone left), which the step floor now forbids — `trim_tail_to_cap`
+refuses any unit that would cross the newest `tool_use` (`unit > protect_from`), so on `21b3e87a`
+they cannot pass. They now put the settled pair *above* the round in flight and assert only that pair
+evicts (`2`), plus an explicit arm that a single round over the cap is kept intact (`0`). The suite
+therefore states the step floor; the pre-floor assertion is gone, not satisfied — the same discipline
+as (4). Neither arm had a completed `test` row on this branch when it was rewritten (p6815 at
+`f0a628a0` was canceled on every row, and no pipeline ran a `test` row at `21b3e87a` to completion),
+so that is a by-inspection prediction, and the first full `test` row at the retargeted rev is the
+measurement.
 
 | 2026-10-05 | jack-cli interactive launch (#81): the no-`-p` path constructs jack-tui's ratatui `TuiUi::crossterm()` (behind the off-by-default `tui` feature, which implies `live-transport`) and drives the agent loop through it — a terminal key reader feeds the composer (`Enter` submits, the one observed composer binding), each submitted prompt runs one agent turn, and the turn's text/tool lifecycle is pushed to the renderer as `UiEvent`s; `--permission-mode <mode>` is accepted per cli-surface §3 | Launch wiring is Jack's own design (plan §5: `jack-cli` owns the entrypoint); the interactive behaviors it targets come only from `docs/spec/tui/interactive.md` (§1 starts a session, §4 composer, §6 `Enter` submits). Streaming animation, permission dialogs, the model picker and the non-`Enter` keybindings are #75–#77 and are **not** reproduced here; no reference source read | `docs/spec/core/cli-surface.md` §1/§3, `docs/spec/tui/interactive.md` §4/§6 | — (no fixture owed; the #78 side-by-side gate is the acceptance) |
 

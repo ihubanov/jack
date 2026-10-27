@@ -1447,12 +1447,22 @@ mod tests {
             "a tool-pair tail above the cap must report overflow"
         );
         let (_, mut tail) = split_tail_safe(&tool_history, tool_limits.tail_count);
+        // #333: only the SETTLED pair may go. `t2` is the newest `tool_use`, so it and the result
+        // answering it are the step in flight and outrank the cap; `t1`'s pair is settled and
+        // leaves whole, never orphaning its result.
         assert_eq!(
             trim_tail_to_cap(&mut tail, tool_limits.tail_token_cap, unit_estimate),
-            4,
-            "both pairs evict whole; no tool_result is orphaned"
+            2,
+            "the settled pair evicts whole; the round in flight stays"
         );
-        assert_eq!(tail.as_slice(), &[TItem::UserText("the ask")]);
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("t2"),
+                TItem::ToolResult("t2"),
+                TItem::UserText("the ask")
+            ]
+        );
     }
 
     /// #333: the tail cap may not evict the result of the round **in flight** — the one the next
@@ -1843,17 +1853,40 @@ mod tests {
 
     #[test]
     fn tail_token_cap_never_orphans_a_tool_result() {
-        // The leading tool_use is still answered inside the tail, so it and its answer are evicted
-        // TOGETHER — the pair leaves as one unit and no `tool_result` is ever left behind without
-        // the `tool_use` that produced it.
+        // A SETTLED pair — one a newer `tool_use` has followed — is evicted TOGETHER: the pair
+        // leaves as one unit and no `tool_result` is ever left behind without the `tool_use`
+        // that produced it. `t2`'s pair stays: it is the round in flight (see the next arm).
         let mut tail = vec![
             TItem::ToolUse("t1"),
             TItem::ToolResult("t1"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
             TItem::UserText("the ask"),
         ];
-        let trimmed = trim_tail_to_cap(&mut tail, 1, unit_estimate);
+        let trimmed = trim_tail_to_cap(&mut tail, 2, unit_estimate);
         assert_eq!(trimmed, 2, "the pair is evicted as one unit");
-        assert_eq!(tail.as_slice(), &[TItem::UserText("the ask")]);
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("t2"),
+                TItem::ToolResult("t2"),
+                TItem::UserText("the ask")
+            ]
+        );
+        // #333: the newest pair is the step in flight — the result the model has not acted on yet.
+        // The cap may not evict it even when it alone exceeds the cap: re-reading the file costs a
+        // whole round, more than the overflow does.
+        let mut in_flight = vec![
+            TItem::ToolUse("t3"),
+            TItem::ToolResult("t3"),
+            TItem::UserText("the ask"),
+        ];
+        assert_eq!(
+            trim_tail_to_cap(&mut in_flight, 1, unit_estimate),
+            0,
+            "the round in flight outranks the cap"
+        );
+        assert_eq!(in_flight.len(), 3, "and it is kept intact");
         // The floor wins over the cap: a pair that IS the whole tail is never consumed down to
         // nothing, so the final item always survives even when it is the result.
         let mut pair = vec![TItem::ToolUse("t2"), TItem::ToolResult("t2")];

@@ -43,4 +43,15 @@ plus final-request `== READS` assertions with `body_count >= 1` for `k > 0` and 
 `k > 1 && body_count < k`. A green pipeline at this rev is evidence for a **strictly weaker** property
 than the one that failed; it does not demonstrate the old whole-turn floor would pass — it would not,
 which is why it was rewritten. (5) Covered branches only: no live `--debug` session replay is recorded
-at this rev.
+at this rev. (6) **Two pre-existing trim arms encoded the pre-floor contract and were retargeted.**
+`tail_overflows_is_the_same_trim_the_fold_performs`' eviction arm and
+`tail_token_cap_never_orphans_a_tool_result` both built a two-pair tail and asserted the *whole* pair
+run evicts (4 items; the ask alone left), which the step floor now forbids — `trim_tail_to_cap`
+refuses any unit that would cross the newest `tool_use` (`unit > protect_from`), so on `21b3e87a`
+they cannot pass. They now put the settled pair *above* the round in flight and assert only that pair
+evicts (`2`), plus an explicit arm that a single round over the cap is kept intact (`0`). The suite
+therefore states the step floor; the pre-floor assertion is gone, not satisfied — the same discipline
+as (4). Neither arm had a completed `test` row on this branch when it was rewritten (p6815 at
+`f0a628a0` was canceled on every row, and no pipeline ran a `test` row at `21b3e87a` to completion),
+so that is a by-inspection prediction, and the first full `test` row at the retargeted rev is the
+measurement.
