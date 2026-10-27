@@ -822,7 +822,11 @@ pub fn card_hint(hidden: usize, key: &str) -> String {
 /// output sink. A bare `Exit code N` line is dropped because the header already names it.
 #[must_use]
 pub fn card_error_preview(message: &str, live: &str, max: usize) -> Vec<String> {
-    let source = if live.trim().is_empty() { message } else { live };
+    let source = if live.trim().is_empty() {
+        message
+    } else {
+        live
+    };
     source
         .lines()
         .map(str::trim_end)

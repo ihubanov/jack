@@ -1496,7 +1496,11 @@ impl<B: Backend> TuiUi<B> {
             self.push_styled(line.spans.clone());
         }
         let len = collapsed.len();
-        let block = ToolOutputBlock { start, len, expanded };
+        let block = ToolOutputBlock {
+            start,
+            len,
+            expanded,
+        };
         self.tool_blocks.lock().unwrap().push(block);
         // The pager carries the same body, so `ctrl+g` shows the identical output.
         let pager = CardPager {

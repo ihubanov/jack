@@ -6699,7 +6699,9 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
             let grid = s.grid_text();
             grid.contains('\u{256d}')
                 && grid.contains("$ for i in 1 2 3")
-                && s.grid_rows().iter().any(|r| r.contains("\u{2502} RUNNING_TAIL_"))
+                && s.grid_rows()
+                    .iter()
+                    .any(|r| r.contains("\u{2502} RUNNING_TAIL_"))
         }),
         "the running tool's card did not show an expanded output tail (#336):\n{}",
         sess.grid_text()
