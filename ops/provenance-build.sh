@@ -43,13 +43,24 @@ cd "$(dirname "$0")/.."
 # regen <provenance-dir>: rewrite <dir>/<area>.md as the sorted concatenation of <dir>/<area>/*.md.
 # Shared by the real build and --self-test, so the self-test exercises the real mechanism.
 regen() {
-  local pv="$1" d a n_dirs=0
+  local pv="$1" d a n_dirs=0 frags
   for d in "$pv"/*/; do
     [ -d "$d" ] || continue
     n_dirs=$((n_dirs + 1))
     a="$(basename "$d")"
+    # Enumerate BEFORE the redirect. `for f in $(...)` swallows a failed substitution — errexit and
+    # pipefail cannot see it — so the block below still runs (empty) and the redirect TRUNCATES
+    # $pv/$a.md to 0 bytes at rc=0. That happens when the area has no fragments at all AND when
+    # `ls` itself fails (EACCES); the old code could not tell either from a real regeneration.
+    # Refuse instead. The message states the CONSEQUENCE it prevents; `ls`'s own stderr above it is
+    # the cause, and this guard must not guess an axis it did not measure.
+    frags="$(LC_ALL=C ls "${d}"*.md | LC_ALL=C sort)" || true
+    if [ -z "$frags" ]; then
+      echo "provenance: FAIL: cannot enumerate ${a}/*.md fragments — refusing to truncate $pv/$a.md (see ls error above)." >&2
+      return 1
+    fi
     {
-      for f in $(LC_ALL=C ls "${d}"*.md | LC_ALL=C sort); do
+      printf '%s\n' "$frags" | while IFS= read -r f; do
         cat "$f"
         printf '\n'
       done
@@ -57,7 +68,7 @@ regen() {
   done
   # A starved tree must not report success. With no area dirs the loop above writes nothing, and
   # the old live arm then printed "regenerated 0 area rollup(s)" at rc=0 — shipping a fragment tree
-  # with no rollups (under-publish). `return`, not `exit`: set -e aborts both call sites (:49, :live).
+  # with no rollups (under-publish). `return`, not `exit`: set -e aborts both call sites.
   [ "$n_dirs" -gt 0 ] || {
     echo "provenance: no area dirs under $pv — refusing to report success (a fragments-only tree is under-publish)" >&2
     return 1
@@ -153,7 +164,57 @@ case "${1:-}" in
     }
     _planted under
     _planted over
-    echo "SELF-TEST PASS: the gates are load-bearing (GREEN clean; RED on drift, under-publish, over-publish)."
+
+    # RED — TRUNCATION. regen must refuse to overwrite a committed rollup when the area's fragments
+    # cannot be enumerated, instead of rewriting it to 0 bytes at rc=0. Measured before this guard:
+    # an EMPTY area dir made regen truncate the rollup, and the zero-rollup end state (0-byte
+    # rollup + empty area dir) passed EVERY self-test line — including the one certifying the
+    # drift-check is load-bearing, because the planted drift row was regenerated straight back to
+    # empty. The committed rollup must also SURVIVE the refusal: a guard that fails AFTER the
+    # redirect would still have destroyed it.
+    _truncation() {
+      local mut="$1" out rc=0 probe="zz-planted-trunc"
+      rm -rf "$tmp/ctl"; cp -a "$tmp/head" "$tmp/ctl"
+      mkdir "$tmp/ctl/$probe"
+      printf 'a fragment\n' > "$tmp/ctl/$probe/seed.md"
+      printf '| committed row |\n' > "$tmp/ctl/$probe.md"
+      case "$mut" in
+        empty)  rm -f "$tmp/ctl/$probe/seed.md" ;;          # area dir, no fragments at all
+        zeroed) rm -f "$tmp/ctl/$probe/seed.md"; : > "$tmp/ctl/$probe.md" ;;  # the cascade end state
+        eacces) chmod 000 "$tmp/ctl/$probe" ;;              # fragments present, unreadable
+      esac
+      out="$(regen "$tmp/ctl" 2>&1)" || rc=$?
+      case "$mut" in eacces) chmod 755 "$tmp/ctl/$probe" ;; esac
+      [ "$rc" -ne 0 ] || {
+        echo "SELF-TEST FAIL: a ${mut} fragment set was NOT refused — regen still truncates the rollup:"
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out" | grep -q "cannot enumerate" || {
+        echo "SELF-TEST FAIL: the ${mut} refusal went RED for the WRONG reason:"
+        printf '%s\n' "$out"
+        exit 1
+      }
+      [ -e "$tmp/ctl/$probe.md" ] || {
+        echo "SELF-TEST FAIL: the ${mut} refusal DELETED the committed rollup."
+        exit 1
+      }
+      if [ "$mut" != zeroed ] && ! grep -q "committed row" "$tmp/ctl/$probe.md"; then
+        echo "SELF-TEST FAIL: the ${mut} refusal TRUNCATED the committed rollup it was protecting."
+        exit 1
+      fi
+      echo "  ok   RED: ${mut} fragments refused, rollup preserved"
+    }
+    _truncation empty
+    _truncation zeroed
+    # The permission-bit cell cannot fail as uid 0 (CAP_DAC_OVERRIDE bypasses the mode), and CI runs
+    # in the image as root. Skipping is stated, never silent: an unmeasured cell must not read green.
+    if [ "$(id -u)" -eq 0 ]; then
+      echo "  skip RED: eacces fragments (uid 0 bypasses the mode bits; run as a user to exercise it)"
+    else
+      _truncation eacces
+    fi
+    echo "SELF-TEST PASS: the gates are load-bearing (GREEN clean; RED on drift, under-publish, over-publish, truncation)."
     ;;
   *)
     regen docs/provenance
