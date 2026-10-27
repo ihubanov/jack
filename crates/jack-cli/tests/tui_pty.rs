@@ -698,6 +698,9 @@ struct Grid {
     cells: Vec<char>,
     row: usize,
     col: usize,
+    /// Bytes of a control sequence that was split across two `feed` calls — carried so the tail of
+    /// an OSC (e.g. #343's OSC 52 clipboard payload) is never drawn as text.
+    hold: Vec<u8>,
 }
 
 impl Grid {
@@ -708,6 +711,7 @@ impl Grid {
             cells: vec![' '; COLS as usize * ROWS as usize],
             row: 0,
             col: 0,
+            hold: Vec::new(),
         }
     }
 
@@ -747,6 +751,15 @@ impl Grid {
     }
 
     fn feed(&mut self, bytes: &[u8]) {
+        // A control sequence may span two reads. Rejoin the carried prefix so nothing is drawn.
+        let joined;
+        let bytes: &[u8] = if self.hold.is_empty() {
+            bytes
+        } else {
+            self.hold.extend_from_slice(bytes);
+            joined = std::mem::take(&mut self.hold);
+            &joined
+        };
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -758,6 +771,7 @@ impl Grid {
                         j += 1;
                     }
                     if j >= bytes.len() {
+                        self.hold.extend_from_slice(&bytes[i..]);
                         return;
                     }
                     let seq = String::from_utf8_lossy(&bytes[start..j]).into_owned();
@@ -788,6 +802,8 @@ impl Grid {
                     }
                     i = j + 1;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                    // OSC (e.g. #343's OSC 52 clipboard) — consumed, never drawn. A BEL or ST
+                    // terminator ends it; an unterminated tail is carried into the next feed.
                     let mut j = i + 2;
                     while j < bytes.len()
                         && bytes[j] != 0x07
@@ -795,13 +811,17 @@ impl Grid {
                     {
                         j += 1;
                     }
-                    i = if j < bytes.len() && bytes[j] == 0x1b {
-                        j + 2
-                    } else {
-                        j + 1
-                    };
-                } else {
+                    if j >= bytes.len() {
+                        self.hold.extend_from_slice(&bytes[i..]);
+                        return;
+                    }
+                    i = if bytes[j] == 0x1b { j + 2 } else { j + 1 };
+                } else if i + 1 < bytes.len() {
                     i += 2;
+                } else {
+                    // A trailing lone ESC: carry it so the next feed can see its introducer.
+                    self.hold.extend_from_slice(&bytes[i..]);
+                    return;
                 }
             } else if b == b'\n' {
                 self.row += 1;
@@ -2009,9 +2029,9 @@ fn gate15_text_tool_text_render_in_order() {
 
 /// GATE 16 (#200) — the mouse WHEEL scrolls the transcript.
 ///
-/// Keyboard scrollback (#202 — the wheel was removed with mouse reporting OFF, because any
-/// reporting steals drag-select in VTE). Feed PgUp/PgDn through the pty and assert the view moves:
-/// a tall turn shows only its tail, PgUp reveals the head, PgDn returns to the tail.
+/// Keyboard scrollback (#202) — the always-available path now that #343 also reports the wheel.
+/// The pty feeds the wheel's alternate-scroll arrow bytes and asserts the view moves: a tall turn
+/// shows only its tail, Up reveals the head, End returns to the tail.
 ///
 /// **Non-coverage:** the scroll step per key is Jack's own; this pins the scrollback wiring.
 #[test]
@@ -2185,40 +2205,50 @@ fn gate46_user_keybinding_overrides_are_merged_over_defaults() {
     sess.quit();
 }
 
-/// GATE 17 (#200) — the EXACT set of DEC mouse modes Jack emits on enter and on leave.
+/// GATE 17 (#343, superseding #202) — the EXACT set of DEC mouse modes Jack enables, and undoes.
 ///
-/// The #200 regression was not "no mouse": crossterm's `EnableMouseCapture` also sets 1002/1003
-/// (motion / drag tracking), which makes the APPLICATION the consumer of a drag and so suppresses
-/// the terminal's own selection — the operator's actual complaint. Pin the exact set: **enter
-/// enables 1000 + 1006 ONLY** (no motion tracking), and the leave disables exactly those, so a
-/// future change cannot silently turn motion tracking back on and the restore is proven to undo
-/// everything the enter set. This is pty-observable; selection behaviour itself is the terminal's,
-/// which is precisely why the mode SET is the thing we pin.
+/// #202 turned reporting OFF because the terminal's own drag-select was considered the copy path.
+/// #343 makes copy-on-select Jack's job (a completed drag is copied with OSC 52), so the
+/// application must receive the pointer. The set is deliberately **1000 + 1002 + 1006**: press and
+/// release, motion only while a button is held, and SGR encoding. **1003 (all motion) must stay
+/// off** — hover events are not needed and would flood the reader. The leave must undo exactly the
+/// enabled set, or the shell inherits a mouse-grabbing terminal. All of it is pty-observable.
 #[test]
-fn gate17_emits_no_mouse_mode_by_default() {
+fn gate17_mouse_reporting_is_the_selection_mode_set() {
     let _serial = pty_lock();
     let sess = boot();
     let raw = sess.raw_bytes();
-    // #202: NO mouse mode, on enter. #200 shipped 1000 + 1006; the ruling flipped reporting OFF,
-    // because in VTE/gnome-terminal ANY reporting — even 1000, no motion — routes button presses to
-    // the app and stops the terminal starting its own selection (drag-select/copy break).
     assert!(
-        !contains(&raw, b"\x1b[?1000h"),
-        "1000 (button reporting) IS enabled — any reporting steals drag-select in VTE (#202)"
+        contains(&raw, b"\x1b[?1000h"),
+        "1000 (button press/release) is not enabled — copy-on-select cannot see a drag (#343)"
     );
-    assert!(!contains(&raw, b"\x1b[?1002h"), "1002 IS enabled (#202)");
-    assert!(!contains(&raw, b"\x1b[?1003h"), "1003 IS enabled (#202)");
     assert!(
-        !contains(&raw, b"\x1b[?1006h"),
-        "1006 (SGR encoding) IS enabled (#202)"
+        contains(&raw, b"\x1b[?1002h"),
+        "1002 (motion while a button is held) is not enabled — a drag never arrives (#343)"
     );
-    // On exit there is nothing to disable; assert the terminal is still left cleanly.
+    assert!(
+        contains(&raw, b"\x1b[?1006h"),
+        "1006 (SGR encoding) is not enabled (#343)"
+    );
+    assert!(
+        !contains(&raw, b"\x1b[?1003h"),
+        "1003 (all motion) IS enabled — hover events would flood the reader (#343)"
+    );
     sess.expect_raw_mode();
     sess.quit(); // Ctrl-C ×2 → Quit → the Screen guard restores the terminal
     await_or_block!(
         sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
         "the alternate screen was not left on exit:\n{:?}",
         String::from_utf8_lossy(&sess.raw_bytes())
+    );
+    let after = sess.raw_bytes();
+    assert!(
+        contains(&after, b"\x1b[?1006l"),
+        "1006 was not disabled on exit — the shell inherits mouse reporting (#343)"
+    );
+    assert!(
+        contains(&after, b"\x1b[?1002l") && contains(&after, b"\x1b[?1000l"),
+        "1002/1000 were not disabled on exit (#343)"
     );
 }
 
@@ -6786,5 +6816,296 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     assert!(
         failed.contains("to expand"),
         "the failed block's hint is missing (#336):\n{failed}"
+    );
+}
+
+/// The 1-based column of `needle` inside a grid row, in **characters** (a terminal column), not
+/// bytes — the gutter glyph is multi-byte UTF-8, so `str::find`'s byte index would be wrong.
+fn char_col(row: &str, needle: &str) -> Option<u16> {
+    row.find(needle).map(|b| row[..b].chars().count() as u16)
+}
+
+/// Send one SGR mouse event (#343). `button` 0 = left, 32 = left held (drag); `press` picks the
+/// `M`/`m` terminator. Coordinates are 0-based here and encoded 1-based, as the protocol requires.
+fn send_mouse(sess: &Session, button: u8, col: u16, row: u16, press: bool) {
+    let term = if press { 'M' } else { 'm' };
+    sess.send(format!("\x1b[<{button};{};{}{term}", col + 1, row + 1).as_bytes());
+}
+
+/// Standard-alphabet Base64, written independently of the renderer's encoder so the gate can state
+/// the expected OSC 52 payload literally.
+fn test_base64(input: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(A[(n >> 18) as usize & 63] as char);
+        out.push(A[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            A[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// GATE 61 (#343) — a jump-to-live pill appears for output that arrives while scrolled up, and
+/// `ctrl+End` returns to the live tail and hides it.
+///
+/// The pill must NOT be up merely because the view is scrolled (that would pass a weaker
+/// "always show a pill" gate); the first assertion pins that. Output then arrives, the pill rises,
+/// and the tail stays out of view until `ctrl+End` — proving the view was not yanked.
+#[test]
+fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
+    let _serial = pty_lock();
+    let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+    let base = serve_seq(vec![
+        text_turn_body(&reply),
+        text_turn_body("PILL_SECOND_ZZZ"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
+        "the first turn's tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // Let the turn settle: a trailing in-place re-render is new output too, and the pill arm below
+    // is about the SECOND turn's output specifically.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the first turn never went idle:\n{}",
+        sess.grid_text()
+    );
+    // Scroll up past the tail with plain Up (composer empty). The view is pinned now...
+    for _ in 0..45 {
+        sess.send(b"\x1b[A");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_00")),
+        "scrolling up never reached the head:\n{}",
+        sess.grid_text()
+    );
+    // ...and NO new output has arrived, so the pill must not be up yet.
+    assert!(
+        !sess.grid_text().contains("back to live"),
+        "the pill is drawn merely because the view is scrolled — it must announce NEW output (#343):\n{}",
+        sess.grid_text()
+    );
+    // A second turn arrives while the view is pinned.
+    for b in b"more" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("back to live")),
+        "no jump-to-live pill appeared for output while scrolled up (#343):\n{}",
+        sess.grid_text()
+    );
+    // The new output did not yank the view: its marker is below the pinned frame.
+    assert!(
+        !sess.grid_text().contains("PILL_SECOND_ZZZ"),
+        "new output pulled the view back to the tail while the user was reading (#343):\n{}",
+        sess.grid_text()
+    );
+    // ctrl+End returns to the live tail and the pill disappears.
+    sess.send(b"\x1b[1;5F"); // ctrl+End
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("PILL_SECOND_ZZZ") && !s.grid_text().contains("back to live")
+        }),
+        "ctrl+End did not return to the live tail and hide the pill (#343):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 62 (#343) — output arriving **during a mouse selection** must not move the view.
+///
+/// The drag is held down (press, extend) while a second turn is submitted. The still-selected row
+/// must stay on the same grid line: a tail-relative view would slide it up as content grows.
+#[test]
+fn gate62_output_during_a_selection_does_not_move_the_view() {
+    let _serial = pty_lock();
+    let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+    let base = serve_seq(vec![
+        text_turn_body(&reply),
+        text_turn_body("SEL_SECOND_ZZZ"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
+        "the first turn's tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // Settle the first turn before pinning: its trailing re-render must not be mistaken for the
+    // output this gate injects during the selection.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the first turn never went idle:\n{}",
+        sess.grid_text()
+    );
+    // Pick a transcript row in the upper half (away from the pill's bottom row) and its marker.
+    let rows = sess.grid_rows();
+    let (row_idx, marker) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(i, line)| {
+            if (4..=30).contains(&i) {
+                let token = line
+                    .split_whitespace()
+                    .find(|t| t.starts_with("SCROLL_"))?
+                    .to_string();
+                Some((i, token))
+            } else {
+                None
+            }
+        })
+        .expect("a visible SCROLL_ marker in the upper transcript");
+    let col = char_col(&rows[row_idx], &marker).expect("the marker's column");
+    // Begin a drag and extend it ten cells — the button stays DOWN.
+    send_mouse(&sess, 0, col, row_idx as u16, true);
+    std::thread::sleep(Duration::from_millis(100));
+    send_mouse(&sess, 32, col + 10, row_idx as u16, true);
+    std::thread::sleep(Duration::from_millis(100));
+    let before = sess.grid_rows();
+    // Output arrives while the selection is held.
+    for b in b"more" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("back to live")),
+        "output arrived during a selection but the pill did not rise (#343):\n{}",
+        sess.grid_text()
+    );
+    let after = sess.grid_rows();
+    assert_eq!(
+        after.get(row_idx),
+        before.get(row_idx),
+        "the selected row moved on screen when output arrived mid-selection (#343):\nbefore={:?}\nafter={:?}",
+        before.get(row_idx),
+        after.get(row_idx)
+    );
+    assert!(
+        after[row_idx].contains(&marker),
+        "the row now holds different content — the view slid under the selection (#343):\n{}",
+        after[row_idx]
+    );
+    assert!(
+        !after.join("\n").contains("SEL_SECOND_ZZZ"),
+        "new output was drawn into the pinned view during a selection (#343)"
+    );
+    // Release (the copy itself is gate63's subject).
+    send_mouse(&sess, 0, col + 10, row_idx as u16, false);
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+/// GATE 63 (#343) — a completed mouse selection emits OSC 52 with the plain selected text: a
+/// screen-wrapped line comes back as ONE line, and the footer/status rows are not included.
+///
+/// Clipboard state is unobservable from a pty, so the gate decodes the emitted escape sequence and
+/// compares its payload literally — never a clipboard read. The token is longer than the pane so
+/// the screen must wrap it; selecting exactly its glyphs proves the join.
+#[test]
+fn gate63_a_completed_selection_copies_its_text_with_osc52() {
+    let _serial = pty_lock();
+    // 175 ASCII chars: no whitespace, so the pane's word wrap must break it mid-token.
+    let token = format!("COPYTOKEN{}", "Q".repeat(170));
+    let base = serve_seq(vec![text_turn_body(&token)]);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("copied "),
+        "a 'copied' hint is on screen before any selection (#343):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("COPYTOKEN")),
+        "the long token never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let first = rows
+        .iter()
+        .position(|r| r.contains("COPYTOKEN"))
+        .expect("the token's first row");
+    let last = rows
+        .iter()
+        .rposition(|r| r.contains('Q'))
+        .expect("the token's wrapped row");
+    assert!(
+        last > first,
+        "the token did not soft-wrap across two rows; the join arm cannot be measured:\n{}",
+        sess.grid_text()
+    );
+    let start_col = char_col(&rows[first], "COPYTOKEN").expect("the token's start column");
+    let end_col = rows[last]
+        .chars()
+        .enumerate()
+        .filter(|(_, c)| *c == 'Q')
+        .map(|(i, _)| i as u16)
+        .last()
+        .expect("the token's last character");
+    // Select exactly the token: press on its first char, drag to its last, release.
+    send_mouse(&sess, 0, start_col, first as u16, true);
+    std::thread::sleep(Duration::from_millis(80));
+    send_mouse(&sess, 32, end_col, last as u16, true);
+    std::thread::sleep(Duration::from_millis(80));
+    send_mouse(&sess, 0, end_col, last as u16, false);
+    // The exact OSC 52 payload — plain text, no newline from the screen wrap, no footer.
+    let want = format!("\x1b]52;c;{}\x07", test_base64(token.as_bytes()));
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), want.as_bytes())),
+        "a completed selection did not emit OSC 52 with the token as ONE line (#343); raw={:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+    );
+    // Sanity: the helper itself is a real Base64 encoder (RFC 4648 vector).
+    assert_eq!(test_base64(b"Man"), "TWFu");
+    // The brief footer acknowledgement names the copied character count.
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("copied {} chars", token.chars().count()))),
+        "the 'copied N chars' footer hint did not appear (#343):\n{}",
+        sess.grid_text()
     );
 }
