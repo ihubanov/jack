@@ -348,9 +348,14 @@ gate asserts only the OSC 52 path, so the fallback is **implemented but unwitnes
 `copy_to_clipboard` (`crates/jack-tui/src/tui.rs:1020 @ a37e8c30`) writes OSC 52 only when stdout is
 a tty, then — when `DISPLAY` or `WAYLAND_DISPLAY` is set — pipes the same text into the first of
 `wl-copy` / `xclip -selection clipboard` / `xsel --clipboard --input` found on `PATH` by
-`clipboard_tool` (`crates/jack-tui/src/tui.rs:2702 @ a37e8c30`), best-effort in a spawned thread. No
-gate drives that path, so this row claims nothing about it, and **no system-clipboard fallback is
-claimed anywhere in this file**. (3) **The pill's wording is not pinned.** Both pill gates match the
+`clipboard_tool` (`crates/jack-tui/src/tui.rs:2702 @ a37e8c30`), best-effort in a spawned thread.
+**Two conditions must both hold** before any tool runs — a display (`DISPLAY`/`WAYLAND_DISPLAY`) and
+a tool on `PATH` — and a bare pty session has neither; the child's stdout/stderr go to
+`Stdio::null()` and its exit status is dropped (`let _ = child.wait()`), so a failing tool is
+unobservable by construction. `clipboard_tool` has exactly **two** references in the tree at this rev
+— the call site (`:1031`) and its definition (`:2702`) — and **none in any test**. So this row
+claims nothing about the path, and **no system-clipboard fallback is claimed anywhere in this
+file**. (3) **The pill's wording is not pinned.** Both pill gates match the
 substring `back to live`; a rewording that keeps that substring passes. (4) **Selection is
 mouse-primary only:** no gate drives keyboard selection or a selection that starts below the fold.
 (5) The copy payload's length and the footer count are asserted for a 179-character ASCII token;
