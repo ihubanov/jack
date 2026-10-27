@@ -66,7 +66,11 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
     let thread = ThreadKey::main("sess-real");
     let mut cache: FoldCache<Message> = FoldCache::new();
 
+    // One earlier turn supplies `older`. The live turn itself is never split (#333), so its ask
+    // and its tool traffic stay in the tail.
     let h1 = vec![
+        user_text("an earlier ask"),
+        assistant_text("an earlier answer"),
         user_text("wire the fold into the agent loop"),
         assistant_text("on it"),
         assistant_tool_use("t1"),
