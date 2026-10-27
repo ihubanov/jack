@@ -202,7 +202,12 @@ constraining each turn — is **declined**. Authority for this ruling is the **S
 established fleet precedent — not an Operator ruling**; §9 records it as such. The notice is
 **observed**, not a target, at `db3a28b7` (merge) / `c63d457e` (branch head, tree-identical):
 `crates/jack-cli/src/main.rs:1682` prints it from `announce_interactive_ignores` (called at
-`main.rs:1235`), and `crates/jack-cli/tests/cli.rs:1467` asserts the string.
+`main.rs:1235`), and the plain `#[test]` `interactive_announces_each_flag_it_cannot_honour`
+(`crates/jack-cli/tests/cli.rs:1450`) asserts exact-line equality against real child stderr for
+all four notices. The flag stays accepted, so a refusal would break habit-passers, but it is never
+silently dropped; the test names `--mcp-config /nonexistent-329-xyz.json`, a deterministic early
+exit after the notices that touches no terminal, provider, or trust prompt (identical under every
+feature set).
 
 **Constraint — the `--print` qualifier never reaches `--help`.** The `(only with --print)` wording
 lives in this page and in the runtime notice, and nowhere else. It must **not** be added to
@@ -431,4 +436,5 @@ fixtures captured before this date need re-capture.
   constrains each interactive turn — option (b) — is **declined**. Authority: **Supervisor ruling
   under fleet precedent — not an Operator ruling.** The notice is **observed** at `db3a28b7`
   (merge) / `c63d457e` (branch head, tree-identical): `crates/jack-cli/src/main.rs:1682` prints
-  it, and `crates/jack-cli/tests/cli.rs:1467` asserts the string.
+  it, and `interactive_announces_each_flag_it_cannot_honour` (`cli.rs:1450`) asserts exact-line
+  equality against real child stderr for all four notices.
