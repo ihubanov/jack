@@ -1513,3 +1513,132 @@ fn print_run_does_not_announce_those_flags() {
         "unexpected notice in {stderr:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tool-selection surface (#164, #330): `--allowed-tools`/`--allowedTools` and
+// `--disallowed-tools`/`--disallowedTools`.
+//
+// Exercised through the SHIPPED binary and the shipped `--dump-tools` surface, never by calling
+// `toolsel::split_names` directly — that would re-test the splitter instead of the flag. Each
+// removal test first proves the tool WAS in the baseline, because "Bash is absent" passes
+// vacuously if the advertised surface ever loses Bash for an unrelated reason.
+// ---------------------------------------------------------------------------
+
+/// The advertised tool names from a real `jack --dump-tools` in an isolated scratch tree (an
+/// empty cwd means no project `.mcp.json` can add tools), sorted — ordering is not a contract.
+fn dump_tools_names(flags: &[&str]) -> Vec<String> {
+    let home = scratch("toolsel");
+    let mut args: Vec<&str> = flags.to_vec();
+    args.push("--dump-tools");
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .args(&args)
+        .output()
+        .expect("run jack --dump-tools");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "jack {args:?} exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "the advertised tool set must not be empty"
+    );
+    names.sort();
+    names
+}
+
+#[test]
+fn disallowed_tools_removes_the_named_tool_from_the_advertised_set() {
+    let baseline = dump_tools_names(&[]);
+    // Preconditions: without these, the absence assertions below prove nothing.
+    assert!(baseline.contains(&"Bash".to_string()), "{baseline:?}");
+    assert!(baseline.contains(&"Read".to_string()), "{baseline:?}");
+
+    let denied = dump_tools_names(&["--disallowed-tools", "Bash"]);
+    assert!(
+        !denied.contains(&"Bash".to_string()),
+        "Bash survived --disallowed-tools: {denied:?}"
+    );
+    assert!(
+        denied.contains(&"Read".to_string()),
+        "the deny removed an unnamed tool: {denied:?}"
+    );
+}
+
+#[test]
+fn the_camel_case_alias_is_the_same_option() {
+    let kebab = dump_tools_names(&["--disallowed-tools", "Bash"]);
+    let camel = dump_tools_names(&["--disallowedTools", "Bash"]);
+    assert_eq!(
+        kebab, camel,
+        "kebab and camelCase spellings must reach one option"
+    );
+    assert!(!camel.contains(&"Bash".to_string()), "{camel:?}");
+}
+
+#[test]
+fn the_list_accepts_commas_spaces_and_repeats() {
+    let comma = dump_tools_names(&["--disallowed-tools", "Bash,Read"]);
+    let spaced = dump_tools_names(&["--disallowed-tools", "Bash", "Read"]);
+    let repeated = dump_tools_names(&["--disallowed-tools", "Bash", "--disallowed-tools", "Read"]);
+    for (form, denied) in [("comma", &comma), ("space", &spaced), ("repeat", &repeated)] {
+        assert!(
+            !denied.contains(&"Bash".to_string()) && !denied.contains(&"Read".to_string()),
+            "{form} form did not remove both names: {denied:?}"
+        );
+    }
+    assert_eq!(comma, spaced, "comma and space forms must mean one list");
+    assert_eq!(comma, repeated, "repeat form must mean one list");
+}
+
+#[test]
+fn allowed_tools_is_a_preapproval_list_not_a_whitelist() {
+    // The documented semantics of `--allowed-tools`: a tool that is NOT named is not removed, so
+    // the advertised set is identical with and without the flag.
+    let baseline = dump_tools_names(&[]);
+    let allowed = dump_tools_names(&["--allowed-tools", "Bash"]);
+    assert_eq!(
+        baseline, allowed,
+        "--allowed-tools must not change the advertised set"
+    );
+}
+
+#[test]
+fn a_scoped_entry_does_not_remove_the_tool() {
+    // A bare name removes the tool; a scoped `name(pattern)` entry is invocation-scoped and must
+    // leave the tool in the advertised set.
+    let scoped = dump_tools_names(&["--disallowed-tools", "Bash(git:*)"]);
+    assert!(
+        scoped.contains(&"Bash".to_string()),
+        "a scoped entry removed the tool: {scoped:?}"
+    );
+}
+
+#[test]
+fn the_deny_wins_when_a_tool_is_both_allowed_and_disallowed() {
+    let denied = dump_tools_names(&["--allowed-tools", "Bash", "--disallowed-tools", "Bash"]);
+    assert!(
+        !denied.contains(&"Bash".to_string()),
+        "the deny must win over the pre-approval: {denied:?}"
+    );
+}
+
+#[test]
+fn an_unknown_tool_name_is_silently_ignored() {
+    let baseline = dump_tools_names(&[]);
+    let unknown = dump_tools_names(&["--disallowed-tools", "NoSuchToolZZZ"]);
+    assert_eq!(
+        baseline, unknown,
+        "an unknown name must be ignored, not an error"
+    );
+}
