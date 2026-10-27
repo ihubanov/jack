@@ -86,7 +86,8 @@ absence of `1003h`.
 
 ## 5. Copy on release
 
-Copy fires on the release event when the selected text is non-empty (:994-998).
+Copy fires on the release event when the selected text is non-empty (:993); the live-resume check
+that follows starts at :1001.
 
 **Text extraction** (`selection_text`, :2622): only recorded transcript-pane rows are considered, so
 the composer and the status row can never leak into the payload. The two endpoints are ordered
