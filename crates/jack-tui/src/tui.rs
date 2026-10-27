@@ -1445,7 +1445,9 @@ impl<B: Backend> TuiUi<B> {
             }
             _ => tool_render::card_body(tool.as_deref(), outcome),
         };
-        let (header_text, tone) = tool_render::card_header(&card.summary, outcome, elapsed);
+        let total_lines = tool_render::card_line_count(outcome);
+        let (header_text, tone) =
+            tool_render::card_header(&card.summary, outcome, elapsed, total_lines);
         let header = Line::from(Span::styled(header_text, style(tone)));
         // A failure keeps its first error lines visible while collapsed (#336).
         let error_preview = match outcome {
@@ -1459,7 +1461,7 @@ impl<B: Backend> TuiUi<B> {
         // live output minus the preview lines that stay visible.
         let hidden = match outcome {
             crate::ToolOutcome::Error { .. } => body.len().saturating_sub(error_preview.len()),
-            _ => tool_render::card_line_count(outcome),
+            _ => total_lines,
         };
         let expand_key = self
             .keymap

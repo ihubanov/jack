@@ -783,22 +783,31 @@ pub fn card_summary(name: &str, input: &Value) -> String {
 /// The collapsed **header** line a finished card leaves in the transcript (#319, #336).
 ///
 /// The pair is `(text, tone)`: success is green, a denial is a warning, and **only a real failure
-/// is red**. The header carries the call summary and the verdict/duration; the output's line count
-/// and the expand affordance live on the [`card_hint`] row beneath it (#336), so the header stays
-/// one short row whatever the output size.
+/// is red**. The header carries the call summary, the verdict/duration and the output's line count
+/// — the `· N lines` tail the #319 contract pins (the `tui-parity` U6 capture asserts it on the
+/// call row). The [`card_hint`] row beneath it repeats the hidden count with the expand key (#336),
+/// so the collapsed block is a header plus a one-line affordance; expansion adds the body only.
 #[must_use]
-pub fn card_header(summary: &str, outcome: &ToolOutcome, elapsed: Duration) -> (String, Tone) {
+pub fn card_header(
+    summary: &str,
+    outcome: &ToolOutcome,
+    elapsed: Duration,
+    lines: usize,
+) -> (String, Tone) {
     let head = summary;
     let secs = elapsed.as_secs_f64();
     match outcome {
-        ToolOutcome::Ok { .. } => (format!("{head}  \u{2714} ok {secs:.1}s"), Tone::Success),
+        ToolOutcome::Ok { .. } => (
+            format!("{head}  \u{2714} ok {secs:.1}s \u{b7} {lines} lines"),
+            Tone::Success,
+        ),
         ToolOutcome::Error { message } => {
             let exit = message
                 .strip_prefix("Exit code ")
                 .and_then(|rest| rest.trim().parse::<i32>().ok());
             let tail = match exit {
-                Some(code) => format!("\u{2718} exit {code}"),
-                None => "\u{2718} error".to_string(),
+                Some(code) => format!("\u{2718} exit {code} \u{b7} {lines} lines"),
+                None => format!("\u{2718} error \u{b7} {lines} lines"),
             };
             (format!("{head}  {tail}"), Tone::Error)
         }
@@ -1264,21 +1273,17 @@ mod tests {
         assert_eq!(bash, "RAW", "Bash keeps its full output in -p");
     }
 
-    /// #336: the collapsed header names the call and its verdict, and the hint names the hidden
-    /// line count and the LIVE expand key. The count is no longer on the header.
+    /// #336: the collapsed header keeps the #319 `· N lines` tail (the tui-parity U6 capture pins
+    /// it on the call row) and adds the LIVE expand key on a hint row beneath it.
     #[test]
     fn a_collapsed_card_header_and_hint_are_separate_rows() {
         let ok = ToolOutcome::Ok {
             content: "a\nb\nc".into(),
             data: None,
         };
-        let (header, tone) = card_header("$ run", &ok, Duration::from_millis(1500));
-        assert_eq!(header, "$ run  \u{2714} ok 1.5s");
+        let (header, tone) = card_header("$ run", &ok, Duration::from_millis(1500), 3);
+        assert_eq!(header, "$ run  \u{2714} ok 1.5s \u{b7} 3 lines");
         assert_eq!(tone, Tone::Success);
-        assert!(
-            !header.contains("lines"),
-            "the line count moved to the hint row: {header}"
-        );
         assert_eq!(card_hint(3, "^O"), "\u{2026} +3 lines (^O to expand)");
 
         let (failed, failed_tone) = card_header(
@@ -1287,8 +1292,9 @@ mod tests {
                 message: "Exit code 7".into(),
             },
             Duration::ZERO,
+            1,
         );
-        assert_eq!(failed, "$ false  \u{2718} exit 7");
+        assert_eq!(failed, "$ false  \u{2718} exit 7 \u{b7} 1 lines");
         assert_eq!(failed_tone, Tone::Error);
     }
 
