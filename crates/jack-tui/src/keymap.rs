@@ -400,6 +400,16 @@ impl Keymap {
             .map(|(_, action)| *action)
     }
 
+    /// The key bound to a composer `action`, if any — so a hint can name the **live** binding
+    /// instead of a hard-coded default (the T-50 rule; used by the collapsed tool-block hint, #336).
+    #[must_use]
+    pub fn composer_binding(&self, action: ComposerKey) -> Option<Key> {
+        self.composer
+            .iter()
+            .find(|(_, bound)| *bound == action)
+            .map(|(key, _)| *key)
+    }
+
     /// The dialog action bound to `key`, if any.
     #[must_use]
     pub fn dialog(&self, key: Key) -> Option<DialogKey> {
