@@ -436,28 +436,26 @@ impl SageSurface {
     }
 
     /// Make sure a readable agent key is available to the wire: if `SAGE_AGENT_KEY` is unset or
-    /// empty, point it at Jack's own key file for this process only (`sage_node::agent_key_path`)
-    /// and MINT that identity when the file does not exist yet.
+    /// empty, point it at Jack's companion identity for this process only and MINT it when absent.
     ///
     /// #259 (§5.1 zero questions): a fresh install has no identity, and setup must not ask. Minting
     /// here means the first run reaches a LIVE transport instead of a `SageError::Config` — the
     /// where-withal the wire needs to sign its very first request. An existing file is never
     /// overwritten (see [`jack_sage::ensure_agent_key`]).
+    ///
+    /// #335: on the new layout that key is `<data root>/agents/jack/agent.key`; `<data root>/agent.key`
+    /// is now the NODE's Root credential and must never be used by the client. A pre-#335 home is
+    /// left untouched and keeps signing with its Root key (the operator migrates it by hand).
     fn ensure_key() {
         let key_unset = std::env::var("SAGE_AGENT_KEY")
             .map(|s| s.trim().is_empty())
             .unwrap_or(true);
         if key_unset {
-            if let Some(key) = crate::sage_node::agent_key_path() {
-                if let Err(err) = jack_sage::ensure_agent_key(&key) {
-                    // The wire will refuse an absent identity loudly; name WHY the mint failed so
-                    // the user can fix the filesystem instead of hunting a config knob.
-                    eprintln!(
-                        "warning: could not create the SAGE agent key at {}: {err}",
-                        key.display()
-                    );
-                }
-                std::env::set_var("SAGE_AGENT_KEY", key);
+            match crate::sage_node::ensure_client_key() {
+                Ok(key) => std::env::set_var("SAGE_AGENT_KEY", key),
+                // The wire will refuse an absent identity loudly; name WHY the key could not be
+                // prepared so the user can fix the filesystem instead of hunting a config knob.
+                Err(err) => eprintln!("warning: could not prepare the SAGE agent key: {err}"),
             }
         }
     }
@@ -478,7 +476,17 @@ impl SageSurface {
         static ENROLLED: std::sync::Once = std::sync::Once::new();
         ENROLLED.call_once(|| {
             let id = agent_id_prefix(live.agent_id());
-            match live.register_agent("jack", None) {
+            let outcome = live.register_agent("jack", None);
+            // #335: on a brand-new node the first-party companion is only admitted after app-v24
+            // activates (~13 min after genesis). Until then enrollment refuses it — report the
+            // one-time wait instead of a Root/authorisation failure (which is a different remedy).
+            if crate::sage_node::startup_grace_active()
+                && !matches!(&outcome, Ok(jack_sage::Enrollment::Registered))
+            {
+                eprintln!("warning: {}", crate::sage_node::STARTUP_GRACE_MSG);
+                return;
+            }
+            match outcome {
                 Ok(jack_sage::Enrollment::Registered) => {}
                 Ok(jack_sage::Enrollment::RootIdentity) => eprintln!(
                     "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
@@ -500,6 +508,21 @@ impl SageSurface {
     /// A surface whose recall reports `err` (used when a live transport could not be built).
     pub(crate) fn broken(err: SageError) -> Self {
         Self::wrap(CliTransport::new(TransportMode::Broken(err)))
+    }
+
+    /// #335: during a fresh node's pre-activation window an authorisation rejection is really
+    /// "the companion is not admitted yet", not a permanent Root/permission defect. Rewrite it to
+    /// the one-time wait message so the tools do not send the model hunting for a Root remedy.
+    fn startup_grace_error(err: &SageError) -> Option<String> {
+        if !crate::sage_node::startup_grace_active() {
+            return None;
+        }
+        let rejected_for_auth = matches!(
+            err,
+            SageError::Rejected { detail, .. }
+                if detail.starts_with("HTTP 401") || detail.starts_with("HTTP 403")
+        );
+        rejected_for_auth.then(|| crate::sage_node::STARTUP_GRACE_MSG.to_string())
     }
 
     /// The surface used for a live session / the record tool: live when configured, staging
@@ -552,7 +575,15 @@ impl SageSurface {
     /// [`SageError`] iff the recall is **broken**; an empty store is `Ok(RecallOutcome::Empty)`
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        self.sage.mid_turn_recall(query)
+        self.sage
+            .mid_turn_recall(query)
+            .map_err(|err| match Self::startup_grace_error(&err) {
+                Some(msg) => SageError::Rejected {
+                    tool: "sage_recall".into(),
+                    detail: msg,
+                },
+                None => err,
+            })
     }
 
     /// §13.8: commit one record **now** (verified turn end, harness path).
@@ -596,7 +627,10 @@ impl SageSurface {
                 let data = serde_json::to_value(&tasks).unwrap_or(Value::Null);
                 Outcome::ok_with_data(render_backlog(&tasks), data)
             }
-            Err(err) => Outcome::error(format!("sage_backlog failed: {err}")),
+            Err(err) => match Self::startup_grace_error(&err) {
+                Some(msg) => Outcome::error(msg),
+                None => Outcome::error(format!("sage_backlog failed: {err}")),
+            },
         }
     }
 
@@ -620,7 +654,10 @@ impl SageSurface {
                     .unwrap_or("?");
                 Outcome::ok_with_data(format!("SAGE task {id}: {status}"), value)
             }
-            Err(err) => Outcome::error(format!("sage_task failed: {err}")),
+            Err(err) => match Self::startup_grace_error(&err) {
+                Some(msg) => Outcome::error(msg),
+                None => Outcome::error(format!("sage_task failed: {err}")),
+            },
         }
     }
 
@@ -635,7 +672,10 @@ impl SageSurface {
                 format!("SAGE reflection recorded for: {}", request.task_summary),
                 value,
             ),
-            Err(err) => Outcome::error(format!("sage_reflect failed: {err}")),
+            Err(err) => match Self::startup_grace_error(&err) {
+                Some(msg) => Outcome::error(msg),
+                None => Outcome::error(format!("sage_reflect failed: {err}")),
+            },
         }
     }
 
@@ -650,7 +690,10 @@ impl SageSurface {
                 format!("SAGE turn recorded for topic: {}", request.topic),
                 value,
             ),
-            Err(err) => Outcome::error(format!("sage_turn failed: {err}")),
+            Err(err) => match Self::startup_grace_error(&err) {
+                Some(msg) => Outcome::error(msg),
+                None => Outcome::error(format!("sage_turn failed: {err}")),
+            },
         }
     }
 }

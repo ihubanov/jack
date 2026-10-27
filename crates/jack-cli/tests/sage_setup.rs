@@ -13,8 +13,9 @@
 //!
 //! * the ownership sentinel (`sage/jack-node.json`) recording a LIVE node pid and THIS jack as an
 //!   attacher — setup started/attached Jack's own node;
-//! * the minted identity (`sage/agent.key`, exactly a 32-byte Ed25519 seed) — the wire cannot sign
-//!   without it, so a "working brain" needs it to exist;
+//! * the minted identity (`sage/agents/jack/agent.key`, exactly a 32-byte Ed25519 seed) — the wire
+//!   cannot sign without it, so a "working brain" needs it to exist. (#335 moved it off
+//!   `sage/agent.key`, which is now the node's own Root key.)
 //! * exit 0 with the empty board rendered, proving the LIVE transport answered (not the loud
 //!   `Broken` fallback that a missing identity or node would select).
 //!
@@ -87,6 +88,11 @@ fn sage_dir(dir: &Path) -> PathBuf {
     dir.join("sage")
 }
 
+/// #335: Jack's signing key is the companion identity, NOT `sage/agent.key` (the node's Root key).
+fn companion_key(dir: &Path) -> PathBuf {
+    sage_dir(dir).join("agents").join("jack").join("agent.key")
+}
+
 /// `(node pid, is THIS jack recorded as an attacher)` from the ownership sentinel, if present.
 fn sentinel_state(dir: &Path, jack_pid: u64) -> Option<(u64, bool)> {
     let raw = std::fs::read_to_string(sage_dir(dir).join("jack-node.json")).ok()?;
@@ -139,7 +145,7 @@ fn fresh_setup_completes_with_zero_questions() {
             node_alive_seen |= Path::new(&format!("/proc/{node_pid}")).exists();
             attacher_seen |= attached;
         }
-        if let Ok(bytes) = std::fs::read(sage_dir(&dir).join("agent.key")) {
+        if let Ok(bytes) = std::fs::read(companion_key(&dir)) {
             key_seen = true;
             key_len = bytes.len();
         }
@@ -165,7 +171,7 @@ fn fresh_setup_completes_with_zero_questions() {
 
     // The minted identity is the one setup artifact that PERSISTS: score it from disk rather than
     // relying only on the poll window (the mint precedes the last request, which can be fast).
-    let key_after = std::fs::read(sage_dir(&dir).join("agent.key")).ok();
+    let key_after = std::fs::read(companion_key(&dir)).ok();
     if let Some(bytes) = &key_after {
         key_seen = true;
         key_len = bytes.len();
@@ -193,8 +199,8 @@ fn fresh_setup_completes_with_zero_questions() {
     );
     assert!(
         key_seen,
-        "no agent identity was minted (`sage/agent.key`) — a fresh state cannot sign a request, so \
-         setup did not reach a working brain; stderr:\n{stderr}"
+        "no agent identity was minted (`sage/agents/jack/agent.key`) — a fresh state cannot sign a \
+         request, so setup did not reach a working brain; stderr:\n{stderr}"
     );
     assert_eq!(
         key_len, 32,
