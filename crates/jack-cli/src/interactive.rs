@@ -1427,6 +1427,10 @@ pub async fn run_interactive(
                         // re-read from disk — the in-memory view and a `--continue` replay stay
                         // identical.
                         abandoned.store(true, Ordering::SeqCst);
+                        // #332: the turn was torn down. Any prompt it folded into its context may
+                        // have gone down with it (the history above is re-read from disk), so it
+                        // must not be treated as delivered — it stays queued and gets its own turn.
+                        queued_prompts.clear_delivered();
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock_ok();
                             match session.history() {
@@ -1446,6 +1450,11 @@ pub async fn run_interactive(
                         history.push(cancelled.clone());
                     }
                     Some(Ok(result)) => {
+                        // #332: the turn settled, so every prompt it folded into its context
+                        // reached the model inside it — the observer already echoed each as a
+                        // mid-turn user row and the persist below carries it once. Drop the marked
+                        // entries so the outer loop does NOT run a duplicate follow-up turn.
+                        queued_prompts.discard_delivered();
                         // #290: the specific cause of a non-normal end, in plain English. It is
                         // drawn in the status row AND written to the transcript; the generic
                         // `failed` label is only the fallback when no cause is known.
@@ -1491,6 +1500,9 @@ pub async fn run_interactive(
                         history = result.messages;
                     }
                     Some(Err(err)) => {
+                        // #332: the turn errored, so a prompt it folded in may not have reached
+                        // the model — forget the marks; it stays queued for its own turn.
+                        queued_prompts.clear_delivered();
                         // The provider path already renders `[error] provider: …` in the TUI
                         // (crates/jack-tui/src/tui.rs). #290 second finding: the dogfood report
                         // showed a bare `failed` and NO `[error]` line, which means this arm never
@@ -1743,6 +1755,18 @@ impl jack_core::TurnObserver for LiveObserver {
 
     fn text_done(&self) {
         self.send(UiEvent::AssistantTextDone { turn: self.turn });
+    }
+
+    // #332: a prompt typed while this turn was running was just committed into the model-visible
+    // context (#252's tool-round seam). Echo it as the user row NOW, mid-turn, so steering is
+    // visible while it happens rather than arriving with the follow-up turn. The renderer's
+    // `UserTurn` arm is order-agnostic — it seals the open assistant/thinking blocks and opens a
+    // new exchange — so this is the same event, only its timing widens.
+    fn user_message_injected(&self, text: &str) {
+        self.send(UiEvent::UserTurn {
+            turn: self.turn,
+            text: text.to_string(),
+        });
     }
 
     // T-24: reasoning is DISPLAY-ONLY. It reaches the renderer so the human can watch (and

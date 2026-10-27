@@ -5486,6 +5486,86 @@ fn accept_306_report_arriving_while_user_types_is_not_lost() {
     );
 }
 
+/// #332: a prompt typed while the turn is WORKING — not at idle — must reach the model inside the
+/// SAME turn, at the next tool-call boundary, and must not become a duplicate follow-up turn.
+///
+/// The tool call (`Bash` sleeping 2 s) holds the turn open, so the composer is still readable and
+/// the submission is deposited on the #252 queue. The evidence is the lead's SECOND request body
+/// (the post-tool round): it must carry the steer text, which proves delivery before the turn
+/// ended. The request count then stays at two: a delivered steer is discarded on the settled turn,
+/// so the old double-processing contract (`still queued → own turn`) would show a third request
+/// and a second user row.
+#[test]
+fn accept_332_steer_typed_during_a_tool_call_reaches_the_same_turn() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(text_tool_body(
+                "STARTING ",
+                "call_332",
+                "Bash",
+                r#"{"command":"sleep 2"}"#,
+            )),
+            GatewayReply::now(text_turn_body("steer applied")),
+            GatewayReply::now(text_turn_body("DUPLICATE_TURN")),
+        ],
+        children: vec![],
+    });
+    // Accept-mode boot: the scripted `Bash` call must actually run, and a permission prompt
+    // would hold the turn open with no tool result instead of the post-tool round under test.
+    let sess = boot_accept(&url, &temp_home(), &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "run the check");
+
+    // Wait until the Bash call is on screen — the turn is live and the tool is still running.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("sleep 2")),
+        "the tool call never rendered:\n{}",
+        sess.grid_text()
+    );
+    // Type and submit WHILE the tool runs: this is the steering case, never an idle submission.
+    sess.send(b"STEER_332 stop after this round");
+    std::thread::sleep(Duration::from_millis(250));
+    sess.send(b"\r");
+
+    // The steer reached the model in the SAME turn: it rides the post-tool request.
+    let landed = sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2);
+    {
+        let log = log.lock().unwrap();
+        assert!(
+            landed,
+            "the turn never made its post-tool request:\n{}",
+            sess.grid_text()
+        );
+        assert!(
+            log.lead_body_text(1).contains("STEER_332"),
+            "the steer typed during the tool call did not reach the model in the same turn: \
+             request 2 body={}",
+            log.lead_body_text(1)
+        );
+    }
+
+    // It is also visible as a user row mid-turn, exactly once.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("STEER_332")),
+        "the steer never rendered as a user row:\n{}",
+        sess.grid_text()
+    );
+
+    // A delivered steer is discarded on the settled turn: no duplicate follow-up turn.
+    std::thread::sleep(Duration::from_millis(700));
+    let leads = log.lock().unwrap().lead_count();
+    let grid = sess.grid_text();
+    assert_eq!(
+        leads, 2,
+        "a delivered steer must not run a duplicate follow-up turn (leads={leads}):\n{grid}"
+    );
+    assert_eq!(
+        grid.matches("STEER_332").count(),
+        1,
+        "the steer must appear as ONE user row, not a mid-turn row plus a follow-up turn:\n{grid}"
+    );
+}
+
 /// #306 S1 row 2 — two children finishing together are relayed in ONE lead turn.
 ///
 /// The count is the assertion: dispatch A → dispatch B → end → began, plus exactly ONE relay turn.
