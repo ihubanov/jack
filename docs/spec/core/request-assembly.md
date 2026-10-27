@@ -3,17 +3,21 @@
 **Anchor:** every `file:line` below is declared at `a0e8ed48`. The worktree this page was written
 in stands at `eceeeb4d`, which touches only `docs/provenance/**` and `ops/provenance-build.sh`, so
 the crate line numbers are identical at both shas. **Exception — the #337 fix-head cites** (§1, §5,
-and the Status below) are declared at `eb0f4300`, the head of core MR !798, which is **unlanded**;
-those line numbers move when it rebases, and the landed sha replaces this anchor.
+and the Status below) are declared at `354d7099`, the head of core MR !798, which is **unlanded**.
+`eb0f4300` was an earlier head of the same MR; !798 rebased onto `e6375f7d` once !791 landed. The
+four files these cites live in are byte-identical at the two heads — `agent.rs` blob `3a09f687`,
+`thread.rs` `32667360`, `runner.py` `f1742b2c`, the fixture meta `7f849678` — so the rebase moved
+the anchor without moving a line. Those lines move when it rebases again, and the landed sha
+replaces this anchor.
 
 **Status:** the contract in §1 is pinned and the second arm's predicate literal is now
-**resolvable** at the fix head `eb0f4300` — `"[earlier prompt — not the live request]"`
+**resolvable** at the fix head `354d7099` — `"[earlier prompt — not the live request]"`
 (`crates/jack-core/src/agent.rs:3687`) guarded by a non-empty live ask, `source == Pin`, and an
 item text that is not the live ask (`agent.rs:3717-3722`). The conformance fixture already carries
 the literal and is `status: active`
-(`conformance/fixtures/core/337-current-ask-on-last-request.meta.json:4,18`, `eb0f4300`). What is
-**not** yet measured is the GREEN row of §6: pipeline 6938's `conformance` job (108744) was still
-`created` at this write. Nothing in this page is greened by guesswork.
+(`conformance/fixtures/core/337-current-ask-on-last-request.meta.json:4,18`, `354d7099`). What is
+**not** yet measured is the GREEN row of §6: the fix head's `conformance` row (108921, pipeline
+6947) has not started. Nothing in this page is greened by guesswork.
 
 ## §1 The contract
 
@@ -24,9 +28,9 @@ a recalled block (`<recalled-memory>`, `<mid-turn-recall>`).
 An **older prompt** that recall carries (a pin-derived item, `RecallSource::Pin` via
 `Pin::as_recalled`, `crates/jack-dynmem/src/thread.rs:184-191`, `a0e8ed48`) must be marked **past**
 with the literal `"[earlier prompt — not the live request]"`
-(`crates/jack-core/src/agent.rs:3687`, `eb0f4300`), applied where the live ask is non-empty, the
+(`crates/jack-core/src/agent.rs:3687`, `354d7099`), applied where the live ask is non-empty, the
 item's source is `RecallSource::Pin`, and the item text is not the live ask
-(`agent.rs:3717-3722`, `eb0f4300`). The quantifier is prompts, not
+(`agent.rs:3717-3722`, `354d7099`). The quantifier is prompts, not
 every recall item: standing slots, the done ledger, decisions and transcript slices are not
 prompts and must not carry "earlier prompt" wording. The **live** ask never receives the marker:
 the read side already skips pins whose text is verbatim in the emitted tail.
@@ -107,13 +111,13 @@ text turn. It then asserts on the **last** POST:
   request, is a failure: a run where the fold never engaged would otherwise pass vacuously.
 
 **Arm B.** It asserts that an older, memory-recalled *prompt* is marked past, and the fix head now
-ships both things it needs: the literal (`agent.rs:3687`, `eb0f4300`) and its guard
-(`agent.rs:3717-3722`, `eb0f4300`). A single-turn wire run carries only the live ask, so the driver
-can reach one of three outcomes (`conformance/runner.py:908-922`, `eb0f4300`): `exercised
+ships both things it needs: the literal (`agent.rs:3687`, `354d7099`) and its guard
+(`agent.rs:3717-3722`, `354d7099`). A single-turn wire run carries only the live ask, so the driver
+can reach one of three outcomes (`conformance/runner.py:908-922`, `354d7099`): `exercised
 (positive)`, `exercised (fail-closed)`, or `not exercised (no pin bullet)`. **`not exercised` is not
 a problem** — Arm A is this fixture's gate. The driver does fail if the live ask's own recalled
 bullet carries the marker (`runner.py:901-907`). The positive half is core's Rust test
-`an_older_prompt_is_marked_past_and_the_live_ask_is_not` (`agent.rs:4248`, `eb0f4300`), which
+`an_older_prompt_is_marked_past_and_the_live_ask_is_not` (`agent.rs:4248`, `354d7099`), which
 renders an older pin item and the live ask in one request; no wire run can produce that pair.
 
 ## §6 Evidence log
@@ -121,9 +125,9 @@ renders an older pin item and the live ask in one request; no wire run can produ
 | arm | sha | job | result |
 |---|---|---|---|
 | RED (arm A) | `a0e8ed48` | CI job 107051 (pipeline 6871 `build`, artifact `jack-v0.2.0-ga0e8ed481-linux-x64.tar.gz`) | **measured** — 12 Read rounds against the recording stub, then `FAIL arm A: the current user message is not present verbatim as a user-role text block in the last request (3 messages, 1 text block(s))`. The fail-closed fold arm did **not** fire, so the fold did engage: the ask is missing from a request that already carries a recalled block |
-| GREEN | `eb0f4300` (fix head, unlanded) | `conformance`, pipeline 6938 (job 108744) | **not measured** — this row is the measurement; job 108744 was `created` at this write |
+| GREEN | `354d7099` (fix head, unlanded) | `conformance` row 108921, pipeline 6947 (`refs/merge-requests/798/head`, `354d7099`) | **not measured — no executed row exists at this rev.** Row 108921 was `created` at this read and the pipeline `pending` (21 rows, 0 started). The earlier head's row, p6938 job 108744, is **void by supersession**: !798 rebased to `354d7099` at 20:52:44Z and 108744 was canceled at 20:52:46.9Z with `started_at: null` — never executed. A superseded pipeline is not a witness in either direction |
 
 The case is already `status: active` and carries `expect.recalled_past_literal` at the fix head
-(`337-current-ask-on-last-request.meta.json:4,18`, `eb0f4300`). What the page still owes is the
-measured GREEN row, which is job 108744's to produce; until it terminals, §6 records the measured
+(`337-current-ask-on-last-request.meta.json:4,18`, `354d7099`). What the page still owes is the
+measured GREEN row, which is row 108921's to produce; until it executes, §6 records the measured
 RED alone.
