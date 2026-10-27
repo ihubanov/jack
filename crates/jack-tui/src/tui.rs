@@ -256,6 +256,20 @@ struct CardPager {
     lines: Vec<String>,
 }
 
+/// One finished tool call's collapsed footprint in the transcript, plus the rows it expands to
+/// (#336). The transcript always stores the **collapsed** form (header + any visible error lines +
+/// the expand hint); the full-screen transcript view swaps in `expanded` on the fly, so collapsing
+/// is display-only and the persisted session log keeps the whole output.
+#[derive(Debug, Clone)]
+struct ToolOutputBlock {
+    /// First transcript row of the collapsed block.
+    start: usize,
+    /// Rows the collapsed block currently occupies.
+    len: usize,
+    /// The expanded form: the same header, then every body row.
+    expanded: Vec<Line<'static>>,
+}
+
 /// A sub-agent label for the tree: one line, at most 40 cells, with an ellipsis when clipped.
 fn truncate_label(label: &str) -> String {
     let first = label.lines().next().unwrap_or("").trim();
@@ -320,6 +334,9 @@ pub struct TuiUi<B: Backend> {
     tool_cards: Mutex<Vec<ToolCard>>,
     /// Full outputs of finished cards, keyed by `call_id`, so `ctrl+g` can open any of them.
     finished_cards: Mutex<HashMap<String, CardPager>>,
+    /// Finished tool blocks in transcript order, with the rows each expands to (#336). The
+    /// transcript stores the collapsed form; the full-screen transcript view expands these in place.
+    tool_blocks: Mutex<Vec<ToolOutputBlock>>,
     /// The most recently finished card id — what `ctrl+g` opens.
     last_finished_card: Mutex<Option<String>>,
     /// The card currently open in the expand pager, if any (#319).
@@ -448,6 +465,7 @@ impl<B: Backend> TuiUi<B> {
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
             finished_cards: Mutex::new(HashMap::new()),
+            tool_blocks: Mutex::new(Vec::new()),
             last_finished_card: Mutex::new(None),
             card_pager: Mutex::new(None),
             card_pager_scroll: Mutex::new(0),
@@ -1265,6 +1283,9 @@ impl<B: Backend> TuiUi<B> {
         }
         let mut t = self.transcript.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
+        // Finished tool blocks sit below the reasoning they followed; a thinking splice changes the
+        // row count above them, so their recorded anchors move by the same delta (#336).
+        let mut tool_blocks = self.tool_blocks.lock().unwrap();
         for i in (0..blocks.len()).rev() {
             let new_lines = thinking_lines(&blocks[i].text, collapsed, &theme);
             let start = blocks[i].start;
@@ -1285,10 +1306,16 @@ impl<B: Backend> TuiUi<B> {
                 if *assistant_start > start {
                     *assistant_start = (*assistant_start as isize + delta) as usize;
                 }
+                for tool in tool_blocks.iter_mut() {
+                    if tool.start >= end {
+                        tool.start = (tool.start as isize + delta) as usize;
+                    }
+                }
             }
         }
         drop(assistant_start);
         drop(t);
+        drop(tool_blocks);
         drop(blocks);
         self.bump_transcript();
     }
@@ -1369,8 +1396,14 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
-    /// Collapse a finished card to its one-line badge (#319) and keep the full output for the
-    /// expand pager. Only a failure is red; success is green and a denial is a warning.
+    /// Collapse a finished card to its header + hint (#319, #336) and keep the full output for the
+    /// expand pager and the full-screen transcript view. Only a failure is red; success is green
+    /// and a denial is a warning.
+    ///
+    /// The transcript receives the **collapsed** rows only: a header line, the first error lines of
+    /// a failure (#336 — the reason stays visible without expanding), and a `… +N lines (key to
+    /// expand)` hint. The expanded rows are recorded in [`ToolOutputBlock`] and spliced in by the
+    /// full-screen transcript view, so collapse never truncates what is persisted.
     fn card_finish(&self, call_id: &str, outcome: &crate::ToolOutcome) {
         let card = {
             let mut cards = self.tool_cards.lock().unwrap();
@@ -1388,10 +1421,8 @@ impl<B: Backend> TuiUi<B> {
         }
         let Some(card) = card else { return };
         let elapsed = card.started.elapsed();
-        let lines = tool_render::card_line_count(outcome);
-        let (text, tone) = tool_render::card_badge(&card.summary, outcome, elapsed, lines);
         let theme = self.theme.lock().unwrap().clone();
-        let style = match tone {
+        let style = |tone: Tone| match tone {
             Tone::Plain => Style::default().fg(theme.resolve(Token::StatusText)),
             Tone::Dim => Style::default().fg(theme.resolve(Token::DimDetail)),
             Tone::Success => Style::default().fg(theme.resolve(Token::Success)),
@@ -1399,13 +1430,78 @@ impl<B: Backend> TuiUi<B> {
             Tone::Error => Style::default().fg(theme.resolve(Token::Error)),
             Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
         };
-        self.push_styled(vec![Span::styled(text, style)]);
-        // The pager shows the body in the kind's own shape (an Edit diff, a Read without its
-        // gutter), which needs the call's registered name; the badge above already folded it.
+        // The body is the kind's own view (an Edit diff, a Read without its gutter). A failure
+        // prefers the live output the sink captured, because `ToolOutcome::Error` for `Bash`
+        // carries only `Exit code N` while the stderr arrived as live chunks.
         let tool = self.tool_names.lock().unwrap().get(call_id).cloned();
+        let body: Vec<String> = match outcome {
+            crate::ToolOutcome::Error { message } => {
+                let live: Vec<String> = card.full.lines().map(str::to_string).collect();
+                if live.is_empty() {
+                    message.lines().map(str::to_string).collect()
+                } else {
+                    live
+                }
+            }
+            _ => tool_render::card_body(tool.as_deref(), outcome),
+        };
+        let (header_text, tone) = tool_render::card_header(&card.summary, outcome, elapsed);
+        let header = Line::from(Span::styled(header_text, style(tone)));
+        // A failure keeps its first error lines visible while collapsed (#336).
+        let error_preview = match outcome {
+            crate::ToolOutcome::Error { message } => {
+                tool_render::card_error_preview(message, &card.full, 2)
+            }
+            _ => Vec::new(),
+        };
+        // The hint names the output lines that are not drawn. A success keeps the #319 figure (the
+        // result content's line count, which the kind's diff view can exceed); a failure counts the
+        // live output minus the preview lines that stay visible.
+        let hidden = match outcome {
+            crate::ToolOutcome::Error { .. } => body.len().saturating_sub(error_preview.len()),
+            _ => tool_render::card_line_count(outcome),
+        };
+        let expand_key = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(crate::keymap::ComposerKey::ToggleTranscript)
+            .map(|key| key.label())
+            .unwrap_or_else(|| "ctrl+o".to_string());
+        let mut collapsed: Vec<Line<'static>> = vec![header.clone()];
+        for line in &error_preview {
+            collapsed.push(Line::from(Span::styled(
+                format!("{}{line}", tool_render::TOOL_RESULT),
+                style(Tone::Error),
+            )));
+        }
+        if hidden > 0 {
+            let hint = tool_render::card_hint(hidden, &expand_key);
+            collapsed.push(Line::from(Span::styled(
+                format!("{}{hint}", tool_render::TOOL_RESULT),
+                style(Tone::Dim),
+            )));
+        }
+        // The expanded form the full-screen transcript view swaps in: the same header, then every
+        // body row. It never enters the chat transcript unless that view is open.
+        let mut expanded: Vec<Line<'static>> = vec![header];
+        for line in &body {
+            expanded.push(Line::from(Span::styled(
+                format!("{}{line}", tool_render::TOOL_RESULT),
+                style(Tone::Plain),
+            )));
+        }
+        let start = self.transcript.lock().unwrap().len();
+        for line in &collapsed {
+            self.push_styled(line.spans.clone());
+        }
+        let len = collapsed.len();
+        let block = ToolOutputBlock { start, len, expanded };
+        self.tool_blocks.lock().unwrap().push(block);
+        // The pager carries the same body, so `ctrl+g` shows the identical output.
         let pager = CardPager {
             title: card.summary.clone(),
-            lines: tool_render::card_body(tool.as_deref(), outcome),
+            lines: body,
         };
         self.finished_cards
             .lock()
@@ -1604,6 +1700,30 @@ impl<B: Backend> TuiUi<B> {
         *self.status.lock().unwrap() = status.into();
     }
 
+    /// The transcript rows as the **full-detail** view draws them (#336): every finished tool
+    /// block's collapsed footprint (`start`/`len`) is replaced by its expanded rows. The stored
+    /// transcript is never mutated, so closing the view restores the collapsed shape and the
+    /// session log is untouched.
+    fn expanded_transcript(&self, transcript: &[Line<'static>]) -> Vec<Line<'static>> {
+        let blocks = self.tool_blocks.lock().unwrap();
+        if blocks.is_empty() {
+            return transcript.to_vec();
+        }
+        let mut out: Vec<Line<'static>> = Vec::with_capacity(transcript.len());
+        let mut cursor = 0usize;
+        for block in blocks.iter() {
+            let end = block.start + block.len;
+            if block.start < cursor || end > transcript.len() {
+                continue;
+            }
+            out.extend(transcript[cursor..block.start].iter().cloned());
+            out.extend(block.expanded.iter().cloned());
+            cursor = end;
+        }
+        out.extend(transcript[cursor..].iter().cloned());
+        out
+    }
+
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
     /// the pane width changed (T-20/T-22). A frame that arrives with no content change — a spinner
     /// tick, a keystroke redraw — recomputes nothing, so the redraw cost no longer tracks the
@@ -1655,7 +1775,11 @@ impl<B: Backend> TuiUi<B> {
                     .borders(Borders::ALL)
                     .title("transcript \u{b7} ctrl+o to close");
                 let inner = block.inner(f.area());
-                let decorated: Vec<Line<'static>> = transcript
+                // #336: the full-detail view is where a finished tool's output is EXPANDED; the
+                // prompt screen keeps the collapsed header + hint. Expansion is applied here, to a
+                // copy, so the stored transcript (and the persisted log) is never truncated.
+                let expanded = self.expanded_transcript(&transcript);
+                let decorated: Vec<Line<'static>> = expanded
                     .iter()
                     .map(|line| decorate_row(line.clone(), inner.width, &theme))
                     .collect();
@@ -3239,10 +3363,11 @@ mod tests {
         );
     }
 
-    /// #319 snapshot: a finished ok card collapses to one badge line with the elapsed time and the
-    /// output's line count; the tail is gone from the transcript.
+    /// #319/#336 snapshot: a finished ok card collapses to a header line plus a `… +N lines (^O to
+    /// expand)` hint; the tail is gone from the transcript, and ctrl+o's full-detail view expands it
+    /// in place and collapses it again.
     #[tokio::test]
-    async fn a_finished_ok_card_collapses_to_one_badge() {
+    async fn a_finished_ok_card_collapses_to_a_header_and_hint() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         ui.emit(UiEvent::ToolCallRequested {
@@ -3272,8 +3397,8 @@ mod tests {
             "the badge names the call and its verdict: \n{text}"
         );
         assert!(
-            text.contains("61 lines"),
-            "the badge carries the line-count figure: \n{text}"
+            text.contains("61 lines") && text.contains("to expand"),
+            "the collapsed block hints how to expand and how much is hidden: \n{text}"
         );
         assert!(
             !text.contains("still-running-tail") && !text.contains("passed_line_"),
@@ -3282,6 +3407,74 @@ mod tests {
         assert!(
             !text.contains('\u{256d}'),
             "no card remains once the call finished: \n{text}"
+        );
+        // #336: ctrl+o's full-detail view expands every finished tool block in place...
+        ui.toggle_transcript_screen();
+        let expanded = frame(&ui);
+        assert!(
+            expanded.contains("passed_line_61"),
+            "the full-detail view did not expand the call's output: \n{expanded}"
+        );
+        assert!(
+            expanded.contains("transcript \u{b7} ctrl+o to close"),
+            "the expanded rows are the full-screen transcript view: \n{expanded}"
+        );
+        // ...and toggling it off re-collapses the block, without having mutated the transcript.
+        ui.toggle_transcript_screen();
+        let collapsed = frame(&ui);
+        assert!(
+            !collapsed.contains("passed_line_"),
+            "closing the full-detail view did not re-collapse the output: \n{collapsed}"
+        );
+        assert!(
+            collapsed.contains("61 lines"),
+            "the collapsed hint came back: \n{collapsed}"
+        );
+    }
+
+    /// #336: a FAILED tool keeps its first error lines visible when collapsed — the reason must not
+    /// require an expand. The rest of the error output stays behind the hint.
+    #[tokio::test]
+    async fn a_failed_card_keeps_its_error_lines_visible_when_collapsed() {
+        let ui = TuiUi::new(TestBackend::new(90, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "fail2".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "boom"}),
+        })
+        .await;
+        // The stderr the live sink captured; `ToolOutcome::Error` for Bash really carries only the
+        // exit code, so this is the visible error evidence (#336).
+        ui.emit(UiEvent::ToolOutputDelta {
+            call_id: "fail2".into(),
+            chunk: "FIRST_ERROR_LINE\nSECOND_ERROR_LINE\nhidden_third\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "fail2".into(),
+            outcome: crate::ToolOutcome::Error {
+                message: "Exit code 7".into(),
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("$ boom  \u{2718} exit 7"),
+            "the failure header names the exit code: \n{text}"
+        );
+        assert!(
+            text.contains("FIRST_ERROR_LINE") && text.contains("SECOND_ERROR_LINE"),
+            "a failed tool must keep its first error lines visible when collapsed: \n{text}"
+        );
+        assert!(
+            !text.contains("hidden_third"),
+            "only the first error lines stay visible; the rest is behind the hint: \n{text}"
+        );
+        assert!(
+            text.contains("\u{2026} +1 lines") && text.contains("to expand"),
+            "the hidden remainder is named: \n{text}"
         );
     }
 

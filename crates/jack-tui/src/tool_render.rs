@@ -780,37 +780,57 @@ pub fn card_summary(name: &str, input: &Value) -> String {
     }
 }
 
-/// The collapsed one-liner a finished card leaves in the transcript (#319).
+/// The collapsed **header** line a finished card leaves in the transcript (#319, #336).
 ///
 /// The pair is `(text, tone)`: success is green, a denial is a warning, and **only a real failure
-/// is red**. The key figure is the deciding detail — the exit code when the tool reported one, and
-/// the output's line count — so the operator can tell `ok` from `exit 101` without expanding.
+/// is red**. The header carries the call summary and the verdict/duration; the output's line count
+/// and the expand affordance live on the [`card_hint`] row beneath it (#336), so the header stays
+/// one short row whatever the output size.
 #[must_use]
-pub fn card_badge(
-    summary: &str,
-    outcome: &ToolOutcome,
-    elapsed: Duration,
-    lines: usize,
-) -> (String, Tone) {
+pub fn card_header(summary: &str, outcome: &ToolOutcome, elapsed: Duration) -> (String, Tone) {
     let head = summary;
     let secs = elapsed.as_secs_f64();
     match outcome {
-        ToolOutcome::Ok { .. } => (
-            format!("{head}  \u{2714} ok {secs:.1}s \u{b7} {lines} lines"),
-            Tone::Success,
-        ),
+        ToolOutcome::Ok { .. } => (format!("{head}  \u{2714} ok {secs:.1}s"), Tone::Success),
         ToolOutcome::Error { message } => {
             let exit = message
                 .strip_prefix("Exit code ")
                 .and_then(|rest| rest.trim().parse::<i32>().ok());
             let tail = match exit {
-                Some(code) => format!("\u{2718} exit {code} \u{b7} {lines} lines"),
-                None => format!("\u{2718} error \u{b7} {lines} lines"),
+                Some(code) => format!("\u{2718} exit {code}"),
+                None => "\u{2718} error".to_string(),
             };
             (format!("{head}  {tail}"), Tone::Error)
         }
         ToolOutcome::Denied { .. } => (format!("{head}  \u{2298} denied"), Tone::Warning),
     }
+}
+
+/// The one-line hint under a collapsed tool block (#336): how many output lines are hidden and the
+/// key that reveals them. `key` is the **live** binding's label, so a rebound key is never
+/// mis-advertised (the T-50 rule).
+#[must_use]
+pub fn card_hint(hidden: usize, key: &str) -> String {
+    format!("\u{2026} +{hidden} lines ({key} to expand)")
+}
+
+/// The first lines of a **failed** call's output that stay visible while the block is collapsed
+/// (#336): the operator must see *why* a tool failed without expanding it.
+///
+/// The live output is preferred over the outcome message — a `Bash` failure carries only
+/// `Exit code N` in its `ToolOutcome::Error`, while the captured stderr arrived through the live
+/// output sink. A bare `Exit code N` line is dropped because the header already names it.
+#[must_use]
+pub fn card_error_preview(message: &str, live: &str, max: usize) -> Vec<String> {
+    let source = if live.trim().is_empty() { message } else { live };
+    source
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim_start().starts_with("Exit code "))
+        .take(max)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every line of a finished tool's output, for the expand pager (#319). Uncapped on purpose: the
@@ -1238,5 +1258,55 @@ mod tests {
             },
         );
         assert_eq!(bash, "RAW", "Bash keeps its full output in -p");
+    }
+
+    /// #336: the collapsed header names the call and its verdict, and the hint names the hidden
+    /// line count and the LIVE expand key. The count is no longer on the header.
+    #[test]
+    fn a_collapsed_card_header_and_hint_are_separate_rows() {
+        let ok = ToolOutcome::Ok {
+            content: "a\nb\nc".into(),
+            data: None,
+        };
+        let (header, tone) = card_header("$ run", &ok, Duration::from_millis(1500));
+        assert_eq!(header, "$ run  \u{2714} ok 1.5s");
+        assert_eq!(tone, Tone::Success);
+        assert!(
+            !header.contains("lines"),
+            "the line count moved to the hint row: {header}"
+        );
+        assert_eq!(card_hint(3, "^O"), "\u{2026} +3 lines (^O to expand)");
+
+        let (failed, failed_tone) = card_header(
+            "$ false",
+            &ToolOutcome::Error {
+                message: "Exit code 7".into(),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(failed, "$ false  \u{2718} exit 7");
+        assert_eq!(failed_tone, Tone::Error);
+    }
+
+    /// #336: a failure's first error lines are what stays visible while collapsed. The live output
+    /// is preferred (it carries the stderr a `Bash` error drops), and a bare `Exit code N` is
+    /// skipped because the header already names it.
+    #[test]
+    fn a_failed_card_previews_its_first_error_lines() {
+        // No live output: the message itself is the only evidence, but a bare exit code is not
+        // repeated under the header.
+        assert!(
+            card_error_preview("Exit code 7", "", 2).is_empty(),
+            "the header already names the exit code"
+        );
+        assert_eq!(
+            card_error_preview("Exit code 7\nboom\nboom2\nboom3", "", 2),
+            vec!["boom".to_string(), "boom2".to_string()]
+        );
+        // Live output wins over the outcome message.
+        assert_eq!(
+            card_error_preview("Exit code 7", "stdout_line\nstderr_line\nthird\n", 2),
+            vec!["stdout_line".to_string(), "stderr_line".to_string()]
+        );
     }
 }
