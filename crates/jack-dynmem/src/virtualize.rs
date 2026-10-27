@@ -2030,7 +2030,7 @@ mod tests {
         // cost the two-line ask that says what to do with it. The fold now keeps BOTH — the ask at
         // the head of the tail, the in-flight read at the end — and the ask is outside the cap, not
         // overflow the cap is failing to trim.
-        let mut history = vec![
+        let history = vec![
             TItem::UserText("the two-line ask"),
             TItem::AssistantText("working"),
             TItem::ToolUse("big"),
