@@ -716,6 +716,35 @@ pub fn live_step_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
     items.iter().rposition(|m| !m.is_user_turn())
 }
 
+/// #339: how many of the most recent **tool rounds** a fold keeps verbatim, the round in flight
+/// included. The number matches the reference harness's micro-compaction — "replace all but the
+/// most-recent N (5) bulky results" (`docs/AGENTIC_HARNESS_SPEC.md` §5) — so Jack keeps the same
+/// working set the predecessor keeps.
+///
+/// #333 protected only the round in flight: the result the *next* request consumes. That is not
+/// enough for the read-then-write turn the live repro ran. Each new read settles the previous one,
+/// so a two-file batch — the live prompt's own "write after every two files" — never has both
+/// files in view: reading file 2 evicts file 1, the model re-reads file 1, which evicts file 2, and
+/// the turn cycles through the same files (7 report files, 21 reads, no write in ~25 minutes).
+/// A **bounded window** of recent rounds keeps the working set both files belong to. It stays
+/// bounded: five rounds is not the whole turn, and older settled rounds still fold.
+pub const TOOL_ROUND_WINDOW: usize = 5;
+
+/// Where the verbatim **tool-round window** starts: the newest [`TOOL_ROUND_WINDOW`] rounds, or the
+/// earliest round when fewer exist. `None` when the tail carries no `tool_use` at all.
+///
+/// A "round" starts at an assistant item that requests tool calls; its result(s) follow. Only
+/// `tool_use` items are counted — plain assistant text and meta turns cannot be a read the model
+/// needs back.
+#[must_use]
+pub fn tool_round_window_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    let starts: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].is_user_turn() && !items[i].tool_use_ids().is_empty())
+        .collect();
+    let keep_from = starts.len().saturating_sub(TOOL_ROUND_WINDOW);
+    starts.get(keep_from).copied()
+}
+
 /// Split a message list into `{older, tail}` with **tool-pair safety** and **turn retention**,
 /// keeping the last `keep_tail` items verbatim as a starting point.
 ///
@@ -795,11 +824,13 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
 /// tokenizer dependency.
 ///
 /// #333: the cap is a **target, not a licence**. Nothing at or after [`live_step_start`] is ever
-/// evicted — the newest `tool_use` unit and the results that answer it. Settled rounds are evicted
-/// normally, so the cap still bounds a long tool loop; the tail may end a call above the cap only
-/// by the one step in flight, and [`kept_tail_tokens`] reports that overtake so the wiring can name
-/// it in `--debug`. Keeping one large read verbatim is always cheaper than dropping it and having
-/// the model read the same file again.
+/// evicted — the newest `tool_use` unit and the results that answer it. #339: the same protection
+/// extends back over the [`TOOL_ROUND_WINDOW`] most recent tool rounds, so a read-then-write batch
+/// keeps the file it just read *and* the one before it (the two-file working set); beyond that
+/// window settled rounds are evicted normally, so the cap still bounds a long tool loop. The tail
+/// may end a call above the cap by the window held verbatim, and [`kept_tail_tokens`] reports that
+/// overtake so the wiring can name it in `--debug`. Keeping a recent read verbatim is always
+/// cheaper than dropping it and having the model read the same file again.
 pub fn trim_tail_to_cap<T: HistoryItem>(
     tail: &mut Vec<T>,
     tail_token_cap: usize,
@@ -811,9 +842,11 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
     let mut total: usize = tail.iter().map(&estimate).sum();
     let mut trimmed = 0;
     while total > tail_token_cap && tail.len() > 1 {
-        // #333: the floor the cap may not cross — the step in flight (the newest `tool_use` and the
-        // results answering it). Everything before it is settled and evictable.
-        let protect_from = live_step_start(&tail[..]).unwrap_or(tail.len());
+        // The floor the cap may not cross: the step in flight (#333) and the recent read window
+        // around it (#339), whichever starts earlier.
+        let protect_from = live_step_start(&tail[..])
+            .unwrap_or(tail.len())
+            .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
         let use_ids = tail[0].tool_use_ids();
         // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
         // contiguous run of following items that answer it.
@@ -1450,58 +1483,45 @@ mod tests {
             tail_token_cap: 8,
         };
         assert!(!tail_overflows(&history, roomy, unit_estimate));
-        // The shape the real loop produces: an alternating tool history whose 16-message tail
-        // begins on a `tool_use` whose result is inside the tail. Pair-unit eviction must make the
-        // cap reachable here — with per-item refusal this arm would report no overflow forever.
-        let tool_history = [
-            TItem::UserText("u1"),
-            TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
-            TItem::ToolUse("t2"),
-            TItem::ToolResult("t2"),
-            TItem::UserText("the ask"),
-        ];
+        // The shape the real loop produces: an alternating tool history. Pair-unit eviction must
+        // make the cap reachable once rounds fall outside the read window — with per-item refusal
+        // this arm would report no overflow forever.
+        let mut tool_history = vec![TItem::UserText("u1")];
+        for id in ["t0", "t1", "t2", "t3", "t4", "t5", "t6"] {
+            tool_history.push(TItem::ToolUse(id));
+            tool_history.push(TItem::ToolResult(id));
+        }
+        tool_history.push(TItem::UserText("the ask"));
         let tool_limits = FoldLimits {
             budget: 1,
-            tail_count: 4,
+            tail_count: 16,
             tail_token_cap: 2,
         };
-        // `split_tail_safe` moves the cut to the `tool_use` answering the earliest result, so the
-        // tail is the 5 items from `t1`'s turn to the ask.
-        assert_eq!(
-            tail_token_count(&tool_history, tool_limits, unit_estimate),
-            5
-        );
         assert!(
             tail_overflows(&tool_history, tool_limits, unit_estimate),
             "a tool-pair tail above the cap must report overflow"
         );
         let (_, mut tail) = split_tail_safe(&tool_history, tool_limits.tail_count);
-        // #333: only the SETTLED pair may go. `t2` is the newest `tool_use`, so it and the result
-        // answering it are the step in flight and outrank the cap; `t1`'s pair is settled and
-        // leaves whole, never orphaning its result.
+        // #333/#339: settled pairs are released whole, never orphaning a result; the five-round
+        // read window (the newest rounds, `t2`..`t6`) outranks the cap.
         assert_eq!(
             trim_tail_to_cap(&mut tail, tool_limits.tail_token_cap, unit_estimate),
-            2,
-            "the settled pair evicts whole; the round in flight stays"
+            5,
+            "the oldest text item and the settled pairs leave; the read window stays"
         );
-        assert_eq!(
-            tail.as_slice(),
-            &[
-                TItem::ToolUse("t2"),
-                TItem::ToolResult("t2"),
-                TItem::UserText("the ask")
-            ]
-        );
+        assert_eq!(tail.first(), Some(&TItem::ToolUse("t2")));
+        assert_eq!(tail.len(), 11, "five tool rounds plus the ask");
     }
 
-    /// #333: the tail cap may not evict the result of the round **in flight** — the one the next
-    /// request is about to consume. A turn that reads several files larger than the cap must keep
-    /// the newest result verbatim; dropping it is the re-read loop (the model no longer sees that it
-    /// read the file). The **settled** rounds of the same turn are released normally: pinning them
-    /// would leave `older` empty and stop the fold from engaging at all.
+    /// #333/#339: the tail cap may not evict the result of the round **in flight** (#333) nor the
+    /// few rounds before it that form the read-then-write working set (#339). A turn that reads
+    /// several files larger than the cap must keep the newest rounds verbatim — dropping the file
+    /// it just read, or the one it was told to combine with it ("write after every two files"), is
+    /// the re-read loop the live repro measured (7 files, 21 reads, no write). Beyond the window,
+    /// settled rounds are released normally: pinning the whole turn would leave `older` empty and
+    /// stop the fold from engaging at all.
     #[test]
-    fn a_fold_keeps_the_round_in_flight_and_releases_settled_ones() {
+    fn a_fold_keeps_the_recent_read_window_and_releases_older_rounds() {
         const READS: [&str; 7] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6"];
         let mut history = vec![
             TItem::UserText("an earlier ask"),
@@ -1520,39 +1540,37 @@ mod tests {
         };
         let limits = FoldLimits {
             budget: 1,
-            tail_count: 4,
+            tail_count: 16,
             tail_token_cap: 8_000,
         };
-        // The count cut keeps the newest round whole — `[use r6, result r6]` — plus the settled
-        // pair in front of it.
+        // The count cut keeps the whole burst; the token trim then releases the rounds outside the
+        // five-round window and refuses to cross into it.
         let (older, mut tail) = split_tail_safe(&history, limits.tail_count);
-        assert_eq!(
-            tail.as_slice(),
-            &[
-                TItem::ToolUse("r5"),
-                TItem::ToolResult("r5"),
-                TItem::ToolUse("r6"),
-                TItem::ToolResult("r6"),
-            ],
-            "the cut lands on the round boundary, never inside a pair"
-        );
-        assert_eq!(older.len(), 13, "the earlier turns and settled rounds fold");
-        // The cap evicts the settled pair (10k tokens) and refuses to cross into the round in
-        // flight, so `r6` — the result the next request consumes — reaches the model verbatim.
+        assert_eq!(older.len(), 1, "only the earlier ask folds on the count cut");
         assert_eq!(
             trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
-            2,
-            "the settled pair must go; the round in flight must stay"
+            6,
+            "the two text items and the two rounds outside the window leave; the read window stays"
         );
         assert_eq!(
-            tail.as_slice(),
-            &[TItem::ToolUse("r6"), TItem::ToolResult("r6")]
+            tail.iter()
+                .flat_map(|m| m.tool_use_ids())
+                .collect::<Vec<_>>(),
+            vec!["r2", "r3", "r4", "r5", "r6"],
+            "the five newest reads — the working set — reach the model verbatim"
         );
+        // The overtake is the window itself, not the whole turn: named here so the `--debug` line
+        // and this arm cannot disagree about what an over-cap request means.
         assert!(
-            kept_tail_tokens(&history, limits, estimate) <= limits.tail_token_cap,
-            "with only the round in flight protected, the kept tail is back under the cap"
+            kept_tail_tokens(&history, limits, estimate) > limits.tail_token_cap,
+            "the read window outranks the cap (that is the point)"
         );
-        // And the fold the agent actually performs keeps that read verbatim.
+        assert_eq!(
+            kept_tail_tokens(&history, limits, estimate),
+            TOOL_ROUND_WINDOW * 5_000 + TOOL_ROUND_WINDOW,
+            "the kept tail is exactly the window's rounds"
+        );
+        // And the fold the agent actually performs keeps both of the last two reads.
         let mut cache = FoldCache::default();
         match fold_history(
             &main_thread(),
@@ -1564,6 +1582,7 @@ mod tests {
             &mut cache,
         ) {
             FoldOutcome::Folded { tail, .. } => {
+                assert!(tail.contains(&TItem::ToolResult("r5")));
                 assert_eq!(
                     tail.last(),
                     Some(&TItem::ToolResult("r6")),
@@ -1572,6 +1591,38 @@ mod tests {
             }
             other => panic!("expected a fold, got {other:?}"),
         }
+    }
+
+    /// #339: the case that made the loop unbreakable — a **two-file batch**. The live prompt says
+    /// "write after every two files", so the working set is the last two reads. #333 kept only the
+    /// round in flight, which for two reads is the second one: reading file 2 evicted file 1, and
+    /// re-reading file 1 evicted file 2. Both must survive even though they alone exceed the cap.
+    #[test]
+    fn a_two_file_batch_keeps_both_reads_above_the_cap() {
+        let history = [
+            TItem::UserText("read two reports, then write"),
+            TItem::ToolUse("f1"),
+            TItem::ToolResult("f1"),
+            TItem::ToolUse("f2"),
+            TItem::ToolResult("f2"),
+        ];
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 5_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 1,
+            tail_count: 16,
+            tail_token_cap: 8_000,
+        };
+        let (_, mut tail) = split_tail_safe(&history, limits.tail_count);
+        assert_eq!(
+            trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
+            1,
+            "the leading ask may fold; both reads are the working set and neither may be evicted"
+        );
+        assert!(tail.contains(&TItem::ToolResult("f1")));
+        assert!(tail.contains(&TItem::ToolResult("f2")));
     }
 
     /// #337 — **inverts** `split_tail_safe_never_splits_the_round_in_flight` (the `:1551` test whose
@@ -1985,24 +2036,21 @@ mod tests {
     fn tail_token_cap_never_orphans_a_tool_result() {
         // A SETTLED pair — one a newer `tool_use` has followed — is evicted TOGETHER: the pair
         // leaves as one unit and no `tool_result` is ever left behind without the `tool_use`
-        // that produced it. `t2`'s pair stays: it is the round in flight (see the next arm).
-        let mut tail = vec![
-            TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
-            TItem::ToolUse("t2"),
-            TItem::ToolResult("t2"),
-            TItem::UserText("the ask"),
-        ];
+        // that produced it. Rounds inside the read window stay (#339); the ones pushed out leave.
+        let mut tail = vec![TItem::UserText("the ask")];
+        for id in ["t0", "t1", "t2", "t3", "t4", "t5"] {
+            tail.push(TItem::ToolUse(id));
+            tail.push(TItem::ToolResult(id));
+        }
+        tail.push(TItem::UserText("a later ask"));
         let trimmed = trim_tail_to_cap(&mut tail, 2, unit_estimate);
-        assert_eq!(trimmed, 2, "the pair is evicted as one unit");
-        assert_eq!(
-            tail.as_slice(),
-            &[
-                TItem::ToolUse("t2"),
-                TItem::ToolResult("t2"),
-                TItem::UserText("the ask")
-            ]
+        assert_eq!(trimmed, 3, "the oldest text item and the settled pair leave whole");
+        assert_eq!(tail.first(), Some(&TItem::ToolUse("t1")));
+        assert!(
+            tail.iter().any(|m| m.tool_result_ids().contains(&"t1")),
+            "a surviving `tool_use` keeps its result"
         );
+        assert!(!tail.iter().any(|m| m.tool_result_ids().contains(&"t0")));
         // #333: the newest pair is the step in flight — the result the model has not acted on yet.
         // The cap may not evict it even when it alone exceeds the cap: re-reading the file costs a
         // whole round, more than the overflow does.

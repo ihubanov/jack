@@ -2363,16 +2363,17 @@ impl Agent {
                 (Some(attachment), Some(counts), Some(rendered_ids))
             }
         };
-        // #333: the tail cap is a target, not a licence to drop the step in flight. When the kept
-        // tail lands above the cap, the overtake is that one step held verbatim — the result the
-        // model has not yet acted on, which a trim would drop and the model would re-read. Name
-        // the condition in `--debug`; never treat it as a trigger to trim harder.
+        // #333/#339: the tail cap is a target, not a licence to drop the reads the turn is working
+        // on. When the kept tail lands above the cap, the overtake is the read window held
+        // verbatim — the step in flight (#333) plus the recent rounds it is combined with (#339) —
+        // which a trim would drop and the model would re-read. Name the condition in `--debug`;
+        // never treat it as a trigger to trim harder.
         let kept_tail = jack_dynmem::kept_tail_tokens(messages, limits, |m: &Message| {
             jack_context::estimate_tokens(&m.content) as usize
         });
         if kept_tail > limits.tail_token_cap {
             jack_provider::debug::log(&format!(
-                "jack-fold: #333 live-turn-kept sid={} tail_tokens={} cap={}",
+                "jack-fold: #339 read-window-kept sid={} tail_tokens={} cap={}",
                 thread.session_id(),
                 kept_tail,
                 limits.tail_token_cap
@@ -7229,6 +7230,207 @@ mod tests {
                 .any(|(k, req)| k > 1 && body_count(req) < k),
             "the fold must release settled reads; every request carrying every read so far means \
              the cap was never applied to this long turn"
+        );
+    }
+
+    /// #339 — THE READ-THEN-WRITE GATE. The live repro's turn read seven report files and appended
+    /// findings after every two; it made 21 reads of 7 files and never wrote. The cause is the fold
+    /// dropping a **settled** read: while the model works on file 2, file 1 is already answerable
+    /// by a newer step, so the cap evicted it — and re-reading file 1 evicted file 2. #333 protected
+    /// only the step in flight, which for a two-file batch is exactly half the working set.
+    ///
+    /// This drives the real loop over four two-file batches with a write after each, over bodies
+    /// large enough that one read is over half the cap. At every write request the *pair* must be
+    /// present verbatim; the release of the earliest rounds is asserted too, so the arm cannot pass
+    /// by pinning the whole turn.
+    #[tokio::test]
+    async fn a_read_then_write_turn_keeps_the_pair_it_was_told_to_act_on() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        struct PairRunner;
+        #[async_trait]
+        impl ToolRunner for PairRunner {
+            async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+                if tool == "write_file" {
+                    return ToolOutput {
+                        content: "wrote".into(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                    };
+                }
+                let file = input.get("file").and_then(Value::as_str).unwrap_or("?");
+                // ~10,000 estimated tokens: two reads outgrow the 16,000-token fold budget, and a
+                // single read is well over the 8,000-token tail cap — the field shape.
+                let body = format!("BODY-{file} {}", "x".repeat(40_000));
+                ToolOutput {
+                    content: body,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let write_file_tool = || ToolDefinition {
+            name: "write_file".into(),
+            description: "Write a file".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let read_call = |file: &str| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("read-{file}"),
+                    name: Some("read_file".into()),
+                    arguments_json: format!("{{\"file\":\"{file}\"}}"),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let write_call = |n: u32| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("write-{n}"),
+                    name: Some("write_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for pair in 0..4u32 {
+            provider = provider.with_script(read_call(&format!("f{}", pair * 2)));
+            provider = provider.with_script(read_call(&format!("f{}", pair * 2 + 1)));
+            provider = provider.with_script(write_call(pair));
+        }
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "appended the findings".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+
+        // A completed earlier turn long enough that the first write request already has history in
+        // `older` — otherwise the count cut keeps everything and the fold never engages.
+        let mut history = Vec::new();
+        for i in 0..14 {
+            history.push(Message {
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text {
+                    text: format!("earlier turn {i}"),
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "read eight report files two at a time and append findings after every two"
+                    .into(),
+            }],
+            is_meta: false,
+        });
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(20),
+                session_id: Some("sess-339".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), write_file_tool()],
+            Box::new(PairRunner),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        let result = agent.run(history).await.expect("stub turn runs");
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the turn must reach its answer, not a turn cap"
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 13, "8 reads + 4 writes + the final answer");
+        let marks = |req: &jack_provider::Request, file: &str| -> usize {
+            let needle = format!("BODY-{file} ");
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.matches(&needle).count(),
+                    ContentBlock::ToolResult { content, .. } => {
+                        content.to_string().matches(&needle).count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+        for (pair, write_at) in [(0u32, 2usize), (1, 5), (2, 8), (3, 11)] {
+            let a = format!("f{}", pair * 2);
+            let b = format!("f{}", pair * 2 + 1);
+            let req = &requests[write_at];
+            assert!(
+                marks(req, &a) >= 1 && marks(req, &b) >= 1,
+                "write request {write_at} dropped a file of the two-file batch ({a}: {}, {b}: {}) \
+                 — the model would re-read it, the live repro's loop",
+                marks(req, &a),
+                marks(req, &b)
+            );
+        }
+        // The fold really engaged: the last request carries the stable recall attachment.
+        assert!(
+            requests.last().is_some_and(|r| r.messages.first().is_some_and(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            })),
+            "the last request must be folded — otherwise this arm proves nothing"
+        );
+        // ...and it stays BOUNDED: the window is five rounds, not the whole turn, so the first
+        // pair is gone by the last write.
+        assert_eq!(
+            marks(&requests[11], "f0"),
+            0,
+            "older settled reads must still fold: the read window is bounded, not the whole turn"
         );
     }
 
