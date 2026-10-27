@@ -1506,7 +1506,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let outcome = rt.block_on(tool.call(json!({ "query": "the earlier fact" }), &witness_ctx()));
+        let outcome =
+            rt.block_on(tool.call(json!({ "query": "the earlier fact" }), &witness_ctx()));
         match outcome {
             Outcome::Ok { content, .. } => assert!(
                 content.contains(fact),
