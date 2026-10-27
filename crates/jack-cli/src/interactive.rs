@@ -181,9 +181,9 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        // Leave the alternate screen and show the cursor (#200). `enter` sets no mouse reporting by
-        // default (#202), so nothing needs disabling — the restore undoes exactly the enter.
-        let seq = b"\x1b[?1049l\x1b[?25h";
+        // Leave the alternate screen and show the cursor (#200). Mouse reporting (#343) is switched
+        // back off first, so a signal-restored tty is left exactly as the enter found it.
+        let seq = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
@@ -231,15 +231,14 @@ impl Screen {
             );
         }
         crossterm::terminal::enable_raw_mode()?;
-        // Take the alternate screen and hide the cursor. **NO mouse reporting by default.**
+        // Take the alternate screen and hide the cursor.
         //
-        // #200 shipped mouse reporting (1000 + 1006). The operator's ruling is OFF: in
-        // VTE/gnome-terminal, ANY mouse reporting — even 1000, which reports no motion — makes the
-        // terminal route button presses to the APPLICATION and never begin a local selection, so
-        // drag-select and copy stop working (his repeated ask). 1002/1003 only change WHAT is
-        // reported, not WHETHER the terminal keeps selection for itself. With reporting off,
-        // selection and copy work exactly as in any other terminal program. Scrolling is by
-        // KEYBOARD (PgUp/PgDn, shift+arrows). The wheel would be an explicit opt-in if ever wanted.
+        // #343 supersedes #202's "no mouse reporting": copy-on-select needs the application to own
+        // the selection, because a completed drag must copy the text (OSC 52) rather than leaving it
+        // to a terminal whose selection Jack cannot read. The exact set is deliberate —
+        // **1000 (button press/release) + 1002 (motion only while a button is held) + 1006 (SGR
+        // encoding)** — and NOT 1003 (all motion), which would report every hover and flood the key
+        // reader. A plain drag now selects in Jack; shift+drag still selects in the terminal itself.
         //
         // Jack's own choice, unpinned by any capture (#132).
         use std::io::Write as _;
@@ -248,6 +247,9 @@ impl Screen {
         // typing (a stream of `Event::Key`s) — the reader inserts it at the caret as a single edit.
         // Jack's own choice, unpinned by any capture.
         crossterm::execute!(out, EnableBracketedPaste, EnterAlternateScreen, Hide)?;
+        // #343: pointer reporting, as the exact three modes named above (crossterm's
+        // `EnableMouseCapture` would also turn on 1003, which is why it is not used here).
+        out.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
         out.flush()?;
         Ok(Self { is_tty: true })
     }
@@ -261,11 +263,14 @@ impl Drop for Screen {
         use crossterm::cursor::Show;
         use crossterm::event::DisableBracketedPaste;
         use crossterm::terminal::LeaveAlternateScreen;
+        use std::io::Write as _;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        // Nothing to undo for mouse reporting — `enter` sets none (#202). Bracketed paste IS turned
-        // back off (T-14), so the shell is not left in paste mode.
+        // Undo exactly what `enter` set (#343): mouse reporting 1006/1002/1000 off, bracketed paste
+        // off (T-14), then leave the alternate screen — so the shell is left as it was found.
+        let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let _ = out.flush();
     }
 }
 
@@ -2379,12 +2384,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                                 composer.delete_forward();
                                 echo(&composer);
                             }
-                            // Keyboard scrollback (#202): mouse reporting is OFF by default (any
-                            // reporting steals drag-select in VTE), so the wheel arrives as plain
-                            // arrow keys (xterm alternate-scroll) and the engine is KEYS.
-                            // shift+arrows always scroll one line; Up/Down/Home/End scroll ONLY
-                            // while the composer is empty — editing keeps them for the caret and
-                            // the input history (T-12). PgUp/PgDn a page (#215).
+                            // Keyboard scrollback (#202): the wheel also arrives as a mouse event
+                            // now (#343), but keys remain the always-available path — a terminal
+                            // without reporting still scrolls. shift+arrows always scroll one line;
+                            // Up/Down/Home/End scroll ONLY while the composer is empty — editing
+                            // keeps them for the caret and the input history (T-12). PgUp/PgDn a
+                            // page (#215).
                             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineUp);
                             }
@@ -2425,6 +2430,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                             KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
                             KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
                             KeyCode::Home if composer.is_empty() => on_scroll(ScrollCmd::Home),
+                            // #343: ctrl+End jumps to the live tail from anywhere — the pill names
+                            // it, and unlike a bare End it keeps working while the composer holds
+                            // text (bare End still means "end of the line" then).
+                            KeyCode::End if ctrl => {
+                                on_scroll(ScrollCmd::End);
+                            }
                             KeyCode::End if composer.is_empty() => on_scroll(ScrollCmd::End),
                             KeyCode::Home => {
                                 composer.home();
@@ -2458,16 +2469,22 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                     }
                     echo(&composer);
                 }
-                // Mouse: with reporting OFF by default (#202) no mouse event arrives, so this arm
-                // is inert in the shipped default — kept for an explicit opt-in that would re-enable
-                // the wheel, at the cost its help text must state.
+                // Mouse (#200, #343): reporting is on (1000/1002/1006), so the wheel scrolls and a
+                // drag is Jack's own selection — press/drag/release map to the renderer, which
+                // copies the chosen text on release. A press in the composer still places its caret.
                 Ok(Event::Mouse(m)) => {
                     use crossterm::event::{MouseButton, MouseEventKind};
                     match m.kind {
                         MouseEventKind::ScrollUp => on_mouse(MouseHint::ScrollUp),
                         MouseEventKind::ScrollDown => on_mouse(MouseHint::ScrollDown),
                         MouseEventKind::Down(MouseButton::Left) => {
-                            on_mouse(MouseHint::Click(m.column, m.row));
+                            on_mouse(MouseHint::Down(m.column, m.row));
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            on_mouse(MouseHint::Drag(m.column, m.row));
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            on_mouse(MouseHint::Up(m.column, m.row));
                         }
                         _ => {}
                     }

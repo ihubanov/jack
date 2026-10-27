@@ -38,9 +38,9 @@ use ratatui::Terminal;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Stdout;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The user's turn reads as a typed command (#319): a shell-style prompt wordmark, then the
 /// operator's text. Kept apart from Jack's header so a gate can assert the user's turn *with its
@@ -87,21 +87,26 @@ const THINKING_PREFIX: &str = "  \u{22ef} ";
 /// gutter.
 const CODE_INDENT: &str = "  ";
 
-/// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
-/// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
+/// A mouse interaction routed from the terminal to the renderer (#200, #343). The renderer never
+/// sees crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseHint {
     /// Wheel up — scroll the transcript toward older content.
     ScrollUp,
     /// Wheel down — scroll toward the newest content.
     ScrollDown,
-    /// A left click at a terminal cell `(column, row)` — positions the composer cursor.
-    Click(u16, u16),
+    /// The left button went down at a terminal cell `(column, row)`. In the transcript this starts
+    /// a text selection (#343); in the composer it places the caret (#200).
+    Down(u16, u16),
+    /// The pointer moved with the left button held — extend the selection (#343).
+    Drag(u16, u16),
+    /// The left button was released — finish the selection and copy it (#343).
+    Up(u16, u16),
 }
 
-/// A **keyboard** scroll request (#202/operator). Mouse reporting is OFF (any reporting steals
-/// drag-select in VTE), so the wheel arrives as plain arrow keys (xterm alternate-scroll) and the
-/// engine is keys, not a mouse mode.
+/// A **key-driven** scroll request (#202/operator; the wheel now also arrives as a mouse event,
+/// #343). Keys remain the primary engine: the bare arrows scroll while the composer is empty and
+/// shift+arrows always do, so a terminal without mouse reporting still scrolls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollCmd {
     /// One line toward older content.
@@ -296,6 +301,40 @@ struct ThinkingBlock {
     text: String,
 }
 
+/// A transcript selection in **view-local** cells (#343): row 0 is the transcript pane's top
+/// visible row and column 0 its left edge. Local coordinates are what the drawn rows expose, so a
+/// selection maps to exactly the text the user saw — including a line the pane soft-wrapped.
+#[derive(Debug, Clone, Copy)]
+struct Selection {
+    /// Where the drag began.
+    anchor: (u16, u16),
+    /// The moving end of the drag.
+    focus: (u16, u16),
+}
+
+/// One visible transcript row as last drawn (#343): one cell symbol per terminal column, plus
+/// whether the row continues the previous row's logical line (a soft wrap).
+struct SelectionRow {
+    /// One entry per pane column. An empty symbol (the continuation cell of a wide glyph) is kept
+    /// as [`CELL_CONTINUATION`] so a column index still addresses the same cell.
+    cells: Vec<char>,
+    /// True when this row is a wrapped continuation — the copy joins it to the previous row with
+    /// no newline.
+    continuation: bool,
+}
+
+/// The placeholder kept for a wide glyph's continuation cell, so `cells` stays one entry per pane
+/// column and a mouse column maps straight to it. Dropped when the text is copied.
+const CELL_CONTINUATION: char = '\u{0}';
+
+/// The transcript pane as last drawn (#343) — the geometry a mouse selection is resolved against.
+struct SelectionView {
+    /// The pane's absolute rectangle.
+    area: Rect,
+    /// The visible rows, top first.
+    rows: Vec<SelectionRow>,
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -420,9 +459,25 @@ pub struct TuiUi<B: Backend> {
     /// `Ctrl-R` (`ComposerKey::ToggleThinking`); the same preference applies to blocks committed
     /// later in the session.
     thinking_collapsed: Mutex<bool>,
-    /// Lines scrolled **up** from the auto-anchored tail (#200): 0 follows the newest content.
-    /// Wheel up increments, wheel down decrements — the transcript is otherwise tail-anchored.
-    scroll_back: Mutex<u16>,
+    /// Where the transcript view sits as an **absolute** wrapped-row offset from the top of the
+    /// content (#343): `None` follows the live tail. Absolute, not a distance from the tail, so
+    /// output arriving while the user reads or selects cannot shift the frame underneath them.
+    scroll_offset: Mutex<Option<usize>>,
+    /// Output arrived while the view was pinned (#343) — what raises the jump-to-live pill.
+    unseen: Mutex<bool>,
+    /// `transcript_version` seen on the last prompt-screen frame, so [`TuiUi::draw`] can tell that
+    /// new output arrived while the view was pinned.
+    seen_version: Mutex<u64>,
+    /// Total wrapped rows and viewport height from the last frame — the tail a scroll from the
+    /// live view starts at.
+    last_total_rows: Mutex<usize>,
+    last_view_rows: Mutex<u16>,
+    /// The in-progress or last mouse selection (#343).
+    selection: Mutex<Option<Selection>>,
+    /// The transcript pane as last drawn: the map a mouse cell is resolved through (#343).
+    selection_view: Mutex<Option<SelectionView>>,
+    /// The `copied N chars` footer hint and when it was set (#343) — dropped once stale.
+    copy_hint: Mutex<Option<(String, Instant)>>,
     /// The composer caret's column within the composer text (0-based), moved by a click (#200).
     composer_cursor: Mutex<u16>,
     /// The composer's permission-mode indicator (**T-40**): the label of the mode currently in
@@ -434,7 +489,7 @@ pub struct TuiUi<B: Backend> {
     /// the transcript alone, filling the frame, instead of the prompt screen (header / transcript
     /// pane / composer / status row) — so a long history can be read back without the prompt in the
     /// way. Toggled by the interactive key reader on `Ctrl-O`
-    /// ([`TuiUi::toggle_transcript_screen`]); the same [`TuiUi::scroll_back`] offset drives both
+    /// ([`TuiUi::toggle_transcript_screen`]); the same [`TuiUi::scroll_offset`] drives both
     /// screens, so PgUp/PgDn keep scrolling here. Defaults to `false` (the prompt screen).
     transcript_screen: Mutex<bool>,
     /// The live key → action table (**T-49**): the pinned defaults merged with any user
@@ -494,7 +549,14 @@ impl<B: Backend> TuiUi<B> {
             thinking_len: Mutex::new(0),
             thinking_blocks: Mutex::new(Vec::new()),
             thinking_collapsed: Mutex::new(false),
-            scroll_back: Mutex::new(0),
+            scroll_offset: Mutex::new(None),
+            unseen: Mutex::new(false),
+            seen_version: Mutex::new(0),
+            last_total_rows: Mutex::new(0),
+            last_view_rows: Mutex::new(0),
+            selection: Mutex::new(None),
+            selection_view: Mutex::new(None),
+            copy_hint: Mutex::new(None),
             composer_cursor: Mutex::new(0),
             perm_mode: Mutex::new(crate::keymap::PermMode::Default.label().to_string()),
             transcript_screen: Mutex::new(false),
@@ -728,33 +790,85 @@ impl<B: Backend> TuiUi<B> {
         self.composer.lock().unwrap().clone()
     }
 
-    /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
-    /// composer caret. Jack does not consume the drag — text selection stays the terminal's own
-    /// (enable mouse *reporting*, not selection) — so a drag still copies with the terminal's
-    /// selection, which is clean because the pane is a top rule and results carry no gutter.
+    /// Handle a mouse interaction (#200, #343): the wheel scrolls the transcript; a left press in
+    /// the transcript starts a text selection, a drag extends it, and the release copies the
+    /// selected text (OSC 52). A press in the composer still places its caret. A press on the
+    /// jump-to-live pill returns to the live tail.
     pub fn on_mouse(&self, hint: MouseHint) {
         match hint {
             MouseHint::ScrollUp => self.scroll_up(3),
             MouseHint::ScrollDown => self.scroll_down(3),
-            MouseHint::Click(col, _) => self.click_composer(col),
+            MouseHint::Down(col, row) => {
+                if let Some(pill) = self.pill_rect() {
+                    if row == pill.y && col >= pill.x && col < pill.x + pill.width {
+                        self.scroll_to_live();
+                        return;
+                    }
+                }
+                if self.clamp_to_view(col, row).is_some() {
+                    self.selection_start(col, row);
+                } else {
+                    self.click_composer(col);
+                }
+            }
+            MouseHint::Drag(col, row) => self.selection_extend(col, row),
+            MouseHint::Up(col, row) => self.selection_finish(col, row),
         }
     }
 
-    /// Scroll the transcript up, toward older content, by `n` lines (#200). The view is otherwise
-    /// tail-anchored; scrolling back to zero resumes following the newest content.
+    /// Scroll the transcript up, toward older content, by `n` rows (#200). The view stops
+    /// following the tail the moment it moves; `End` (or scrolling back to the bottom) resumes.
     pub fn scroll_up(&self, n: u16) {
-        let mut s = self.scroll_back.lock().unwrap();
-        *s = s.saturating_add(n);
-        drop(s);
+        let (tail, _) = self.tail_bounds();
+        let mut off = self.scroll_offset.lock().unwrap();
+        let cur = (*off).unwrap_or(tail);
+        *off = Some(cur.saturating_sub(n as usize));
+        drop(off);
         self.draw();
     }
 
-    /// Scroll the transcript down, toward the newest content, by `n` lines (#200).
+    /// Scroll the transcript down, toward the newest content, by `n` rows (#200). Reaching the
+    /// bottom goes live again and clears the pill.
     pub fn scroll_down(&self, n: u16) {
-        let mut s = self.scroll_back.lock().unwrap();
-        *s = s.saturating_sub(n);
-        drop(s);
+        let (tail, _) = self.tail_bounds();
+        let mut off = self.scroll_offset.lock().unwrap();
+        let mut live = false;
+        if let Some(o) = *off {
+            let next = o.saturating_add(n as usize);
+            if next >= tail {
+                *off = None;
+                live = true;
+            } else {
+                *off = Some(next);
+            }
+        }
+        drop(off);
+        if live {
+            self.go_live();
+        }
         self.draw();
+    }
+
+    /// The last wrapped-row offset a scrollable view can show, plus the view height, from the last
+    /// frame — what a scroll gesture converts into an absolute offset while the view is live.
+    fn tail_bounds(&self) -> (usize, u16) {
+        let view = *self.last_view_rows.lock().unwrap();
+        let total = *self.last_total_rows.lock().unwrap();
+        (total.saturating_sub(view as usize), view)
+    }
+
+    /// Jump to the live tail (#343): follow the newest content, drop the pill and the selection —
+    /// a highlight pinned to rows that are about to move would only mislead.
+    fn scroll_to_live(&self) {
+        *self.scroll_offset.lock().unwrap() = None;
+        self.go_live();
+        self.draw();
+    }
+
+    /// Clear the per-view chrome that only makes sense while the view is pinned.
+    fn go_live(&self) {
+        *self.unseen.lock().unwrap() = false;
+        *self.selection.lock().unwrap() = None;
     }
 
     /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
@@ -784,8 +898,156 @@ impl<B: Backend> TuiUi<B> {
             // `Home` = the whole transcript back; the offset clamps against the live line count in
             // `draw`, so a very large value is exactly "the top".
             ScrollCmd::Home => self.scroll_up(u16::MAX),
-            ScrollCmd::End => self.scroll_down(u16::MAX),
+            ScrollCmd::End => self.scroll_to_live(),
         }
+    }
+
+    /// The jump-to-live pill's rectangle, when it is up (#343) — a press inside it returns to the
+    /// live tail. Centred on the transcript pane's bottom row, directly above the composer rule.
+    fn pill_rect(&self) -> Option<Rect> {
+        let pinned = self.scroll_offset.lock().unwrap().is_some();
+        if !pinned || !*self.unseen.lock().unwrap() {
+            return None;
+        }
+        let view = self.selection_view.lock().unwrap();
+        let area = view.as_ref()?.area;
+        let width = PILL_LABEL.chars().count() as u16;
+        if area.height == 0 || area.width <= width {
+            return None;
+        }
+        Some(Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + area.height - 1,
+            width,
+            height: 1,
+        })
+    }
+
+    /// Map an absolute terminal cell to a local `(row, column)` inside the transcript pane, or
+    /// `None` when the cell is outside it (the composer, the status row, the header).
+    fn clamp_to_view(&self, col: u16, row: u16) -> Option<(u16, u16)> {
+        let view = self.selection_view.lock().unwrap();
+        let v = view.as_ref()?;
+        if v.rows.is_empty() || row < v.area.y || row >= v.area.y + v.area.height {
+            return None;
+        }
+        let r = (row - v.area.y).min(v.rows.len() as u16 - 1);
+        let c = col
+            .saturating_sub(v.area.x)
+            .min(v.area.width.saturating_sub(1));
+        Some((r, c))
+    }
+
+    /// Begin a selection at an absolute terminal cell (#343). Starting it **pins the view** at its
+    /// current offset, so output arriving mid-drag cannot move the text under the pointer.
+    fn selection_start(&self, col: u16, row: u16) {
+        let Some(at) = self.clamp_to_view(col, row) else {
+            return;
+        };
+        // Pin BEFORE publishing the selection, so the very next frame already holds position.
+        let need_pin = self.scroll_offset.lock().unwrap().is_none();
+        if need_pin {
+            let (tail, _) = self.tail_bounds();
+            *self.scroll_offset.lock().unwrap() = Some(tail);
+        }
+        *self.selection.lock().unwrap() = Some(Selection {
+            anchor: at,
+            focus: at,
+        });
+        self.draw();
+    }
+
+    /// Extend the open selection to an absolute terminal cell (#343).
+    fn selection_extend(&self, col: u16, row: u16) {
+        if self.selection.lock().unwrap().is_none() {
+            return;
+        }
+        let Some(at) = self.clamp_to_view(col, row) else {
+            return;
+        };
+        if let Some(sel) = self.selection.lock().unwrap().as_mut() {
+            sel.focus = at;
+        }
+        self.draw();
+    }
+
+    /// Finish the open selection (#343): copy the selected text (OSC 52, plus a clipboard tool
+    /// when one is present) and show the `copied N chars` hint. The view stays pinned if output
+    /// arrived during the drag; otherwise it resumes following the tail.
+    fn selection_finish(&self, col: u16, row: u16) {
+        if let Some(at) = self.clamp_to_view(col, row) {
+            if let Some(sel) = self.selection.lock().unwrap().as_mut() {
+                sel.focus = at;
+            }
+        }
+        let sel = *self.selection.lock().unwrap();
+        let text = match sel {
+            Some(s) => {
+                let view = self.selection_view.lock().unwrap();
+                view.as_ref()
+                    .map(|v| selection_text(v, s))
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        if !text.is_empty() {
+            self.copy_to_clipboard(&text);
+            let chars = text.chars().count();
+            *self.copy_hint.lock().unwrap() =
+                Some((format!("copied {chars} chars"), Instant::now()));
+        }
+        // No new output arrived while the drag was held: the frame is still at the tail, so go
+        // live again rather than leaving the user pinned at the bottom of the history.
+        let (tail, _) = self.tail_bounds();
+        let still_at_tail = {
+            let mut off = self.scroll_offset.lock().unwrap();
+            if off.as_ref().is_some_and(|o| *o >= tail) {
+                *off = None;
+                true
+            } else {
+                false
+            }
+        };
+        if still_at_tail {
+            self.go_live();
+        }
+        self.draw();
+    }
+
+    /// Copy `text` to the user's clipboard (#343): emit OSC 52 to the terminal, and — when a
+    /// display server and a clipboard tool are present — also feed that tool, so a terminal that
+    /// drops OSC 52 still copies. Both are best-effort; neither failure is surfaced.
+    fn copy_to_clipboard(&self, text: &str) {
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        if crossterm::tty::IsTty::is_tty(&out) {
+            let _ = out.write_all(&osc52(text));
+            let _ = out.flush();
+        }
+        // Clipboard tools need a display to talk to; a bare pty session has none.
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let Some((cmd, args)) = clipboard_tool() else {
+            return;
+        };
+        let payload = text.to_owned();
+        let _ = std::thread::spawn(move || {
+            use std::process::{Command, Stdio};
+            let Ok(mut child) = Command::new(cmd)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let _ = child.wait();
+        });
     }
 
     /// Toggle the full-screen transcript scrollback view (**T-44**) and redraw. The interactive key
@@ -1772,7 +2034,7 @@ impl<B: Backend> TuiUi<B> {
         let _ = term.draw(|f| {
             // T-44: the full-screen transcript scrollback view. When on, the transcript fills the
             // whole frame — the prompt screen's header, composer and status rows are hidden — so a
-            // long history can be read back without the prompt in the way. The SAME `scroll_back`
+            // long history can be read back without the prompt in the way. The SAME `scroll_offset`
             // offset drives this view as the prompt screen's pane, so PgUp/PgDn and Home/End keep
             // scrolling here. A pending dialog/rewind is still drawn over it, so a decision the user
             // is mid-answer on is never hidden.
@@ -1792,8 +2054,14 @@ impl<B: Backend> TuiUi<B> {
                 let body = Paragraph::new(decorated).wrap(Wrap { trim: false });
                 let lines = body.line_count(inner.width.max(1));
                 let tail = lines.saturating_sub(inner.height as usize);
-                let back = *self.scroll_back.lock().unwrap() as usize;
-                let offset = tail.saturating_sub(back) as u16;
+                // Same tail bookkeeping as the prompt screen, so the scroll keys work here too.
+                *self.last_total_rows.lock().unwrap() = lines;
+                *self.last_view_rows.lock().unwrap() = inner.height;
+                let offset = match *self.scroll_offset.lock().unwrap() {
+                    None => tail,
+                    Some(o) => o.min(tail),
+                }
+                .min(u16::MAX as usize) as u16;
                 f.render_widget(body.scroll((offset, 0)).block(block), f.area());
                 if let Some(dialog) = &dialog {
                     render_dialog_overlay(f, dialog, selected);
@@ -1889,15 +2157,48 @@ impl<B: Backend> TuiUi<B> {
             let inner = chunks[2];
             // Auto-scroll to the newest content (#186), measured through the **cached** per-line
             // wrapped heights (T-20/T-22) rather than by re-wrapping the whole history every frame.
-            // The pane is a fixed height; a top-anchored paragraph silently *clips* everything past
-            // the bottom, so the view is tail-anchored, then a wheel scrolls BACK from it (#200):
-            // `scroll_back` is how many rows up from the newest content the view sits. Only the
-            // logical lines the viewport actually shows are handed to the paragraph, and the
+            // The view is held as an **absolute** top-row offset (#343): `None` follows the tail, and
+            // a scroll pins a fixed row. Absolute is the point — new output extends the content
+            // below a pinned offset and cannot pull the frame the operator is reading or selecting.
+            // Only the logical lines the viewport actually shows are handed to the paragraph, and the
             // measured prefix before them becomes the paragraph's own scroll offset, so the frame is
             // byte-for-byte the same as wrapping everything — for a slice whose size is the pane,
             // not the conversation.
-            let back = *self.scroll_back.lock().unwrap();
             let heights = self.heights(inner.width);
+            let total: usize = heights.iter().map(|h| *h as usize).sum();
+            let view = inner.height as usize;
+            let tail = total.saturating_sub(view);
+            let pinned_offset = {
+                let mut off = self.scroll_offset.lock().unwrap();
+                let selecting = self.selection.lock().unwrap().is_some();
+                match *off {
+                    None => tail,
+                    Some(o) => {
+                        let o = o.min(tail);
+                        // At the bottom is live again — unless a selection pins it there.
+                        if o >= tail && !selecting {
+                            *off = None;
+                        }
+                        o
+                    }
+                }
+            };
+            // Output that arrived while the view is pinned raises the pill; the frame itself does
+            // not move, because the offset above is absolute.
+            {
+                let version = *self.transcript_version.lock().unwrap();
+                let mut seen = self.seen_version.lock().unwrap();
+                if version != *seen {
+                    let pinned = self.scroll_offset.lock().unwrap().is_some();
+                    if pinned {
+                        *self.unseen.lock().unwrap() = true;
+                    }
+                    *seen = version;
+                }
+            }
+            *self.last_total_rows.lock().unwrap() = total;
+            *self.last_view_rows.lock().unwrap() = inner.height;
+            let back = tail.saturating_sub(pinned_offset).min(u16::MAX as usize) as u16;
             let (start, end, inner_scroll) = viewport_window(&heights, inner.height, back);
             let end = end.min(transcript.len());
             let start = start.min(end);
@@ -1907,6 +2208,71 @@ impl<B: Backend> TuiUi<B> {
                 .collect();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
             f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
+            // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
+            // mouse selection can be turned back into the text the user saw, then tint it. Done
+            // before the pill/chrome overlays, so those never leak into a copy.
+            {
+                let sel = *self.selection.lock().unwrap();
+                let buf = f.buffer_mut();
+                let mut rows: Vec<SelectionRow> = Vec::with_capacity(view);
+                let mut cursor = start;
+                let mut skip = inner_scroll as usize;
+                while rows.len() < view && cursor < end {
+                    let h = heights.get(cursor).copied().unwrap_or(1) as usize;
+                    let visible = h.saturating_sub(skip);
+                    for k in 0..visible {
+                        if rows.len() >= view {
+                            break;
+                        }
+                        let y = inner.y + rows.len() as u16;
+                        let mut cells = Vec::with_capacity(inner.width as usize);
+                        for x in inner.x..inner.x + inner.width {
+                            match buf[(x, y)].symbol().chars().next() {
+                                Some(ch) => cells.push(ch),
+                                None => cells.push(CELL_CONTINUATION),
+                            }
+                        }
+                        rows.push(SelectionRow {
+                            cells,
+                            continuation: k + skip > 0,
+                        });
+                    }
+                    skip = 0;
+                    cursor += 1;
+                }
+                if let Some(sel) = sel.filter(|_| !rows.is_empty()) {
+                    let (a, b) = ordered_selection(sel);
+                    let last = b.0.min(rows.len().saturating_sub(1) as u16);
+                    for r in a.0..=last {
+                        let from = if r == a.0 { a.1 } else { 0 };
+                        let to = if r == b.0 {
+                            b.1.saturating_add(1).min(inner.width)
+                        } else {
+                            inner.width
+                        };
+                        for c in from..to {
+                            if let Some(cell) = buf.cell_mut((inner.x + c, inner.y + r)) {
+                                cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                            }
+                        }
+                    }
+                }
+                *self.selection_view.lock().unwrap() = Some(SelectionView { area: inner, rows });
+            }
+            // #343: the jump-to-live pill, centred on the pane's last row — directly above the
+            // composer rule. Present only while the view is pinned AND output has arrived since.
+            if let Some(pill) = self.pill_rect() {
+                f.render_widget(Clear, pill);
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        PILL_LABEL,
+                        Style::default()
+                            .fg(theme.resolve(Token::Hint))
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    pill,
+                );
+            }
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -2021,9 +2387,29 @@ impl<B: Backend> TuiUi<B> {
             //      so they were dropped (#145).
             // Every span is drawn in the colour its `Token` resolves to through the ACTIVE theme
             // (T-02): the row names no literal colour, only meanings.
+            //
+            // #343: `copied N chars` is a brief acknowledgement of the selection copy. It sits
+            // below a real status/error but above the idle hints, and is dropped once stale so it
+            // does not become permanent chrome.
+            let copy_hint = {
+                let mut hint = self.copy_hint.lock().unwrap();
+                let fresh = hint
+                    .as_ref()
+                    .filter(|pair| pair.1.elapsed() < Duration::from_secs(2))
+                    .map(|pair| pair.0.clone());
+                if fresh.is_none() {
+                    *hint = None;
+                }
+                fresh
+            };
             let spans: Vec<Span> = if !status.is_empty() {
                 vec![Span::styled(
                     status.clone(),
+                    Style::default().fg(theme.resolve(Token::StatusText)),
+                )]
+            } else if let Some(hint) = copy_hint {
+                vec![Span::styled(
+                    hint,
                     Style::default().fg(theme.resolve(Token::StatusText)),
                 )]
             } else {
@@ -2214,6 +2600,132 @@ fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16)
         return (heights.len(), heights.len(), 0);
     }
     (start, end, (offset - start_cum) as u16)
+}
+
+/// The jump-to-live pill's label (#343): short, lowercase, terminal-native.
+const PILL_LABEL: &str = "\u{2193} back to live \u{b7} ctrl+End";
+
+/// A selection's endpoints in reading order — top-left first — so every consumer (copy, tint)
+/// agrees which corner is the start.
+fn ordered_selection(sel: Selection) -> ((u16, u16), (u16, u16)) {
+    if (sel.anchor.0, sel.anchor.1) <= (sel.focus.0, sel.focus.1) {
+        (sel.anchor, sel.focus)
+    } else {
+        (sel.focus, sel.anchor)
+    }
+}
+
+/// The text a selection covers (#343): the cells the user dragged over, joined as the screen was
+/// written — a soft-wrapped line stays **one** line, and a wrap at whitespace keeps its word
+/// separator. Only rows in [`SelectionView`] are considered, and that view is the transcript pane
+/// alone, so the composer and the status/footer row can never leak into a copy.
+fn selection_text(view: &SelectionView, sel: Selection) -> String {
+    if view.rows.is_empty() {
+        return String::new();
+    }
+    let (a, b) = ordered_selection(sel);
+    let last = b.0.min(view.rows.len().saturating_sub(1) as u16);
+    let mut out = String::new();
+    // Whether the previous row's selected piece ran to the pane's right edge. A wrap there broke a
+    // word (no separator to restore); a wrap short of it broke at whitespace, which the display
+    // consumed, so a single space is put back.
+    let mut prev_reached_edge = false;
+    for (i, r) in (a.0..=last).enumerate() {
+        let row = &view.rows[r as usize];
+        let start = if r == a.0 { a.1 as usize } else { 0 };
+        let end = if r == b.0 {
+            (b.1 as usize + 1).min(row.cells.len())
+        } else {
+            row.cells.len()
+        };
+        if i > 0 {
+            if row.continuation && !prev_reached_edge {
+                out.push(' ');
+            } else if !row.continuation {
+                out.push('\n');
+            }
+        }
+        let mut piece = String::new();
+        for cell in row.cells.get(start..end).unwrap_or(&[]) {
+            if *cell != CELL_CONTINUATION {
+                piece.push(*cell);
+            }
+        }
+        let trimmed = piece.trim_end_matches(' ');
+        out.push_str(trimmed);
+        // "Reached the edge" means the TEXT did: a row whose text stops early has blank padding,
+        // and the wrap broke at whitespace (restore a space on the next row); a row whose text runs
+        // to the last cell was broken mid-word (join directly).
+        prev_reached_edge = end >= row.cells.len() && trimmed.len() == piece.len();
+    }
+    out
+}
+
+/// The OSC 52 sequence that puts `text` on the terminal's clipboard (#343).
+fn osc52(text: &str) -> Vec<u8> {
+    let encoded = base64_encode(text.as_bytes());
+    let mut seq = Vec::with_capacity(encoded.len() + 8);
+    seq.extend_from_slice(b"\x1b]52;c;");
+    seq.extend_from_slice(encoded.as_bytes());
+    seq.push(0x07);
+    seq
+}
+
+/// Minimal standard-alphabet Base64 — OSC 52's payload encoding. Kept local (no new dependency)
+/// and unit-tested against the RFC 4648 vectors.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// A system clipboard tool to also feed, when one is installed (#343). OSC 52 is the primary path;
+/// this is the fallback for a terminal that drops it.
+fn clipboard_tool() -> Option<(&'static str, &'static [&'static str])> {
+    const TOOLS: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    TOOLS.iter().copied().find(|pair| command_in_path(pair.0))
+}
+
+/// Whether `cmd` is an executable file on `PATH`.
+fn command_in_path(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(cmd))))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// Upper bound on cached Markdown blocks (**T-29**). A long session accumulates one entry per
@@ -3140,6 +3652,71 @@ mod tests {
     fn witness(line: &str) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
+    #[test]
+    fn base64_encode_matches_the_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// #343: a screen-wrapped line is copied as ONE line, a wrap at whitespace keeps its word
+    /// separator, and only cells inside the transcript view are ever returned.
+    #[test]
+    fn selection_text_joins_a_soft_wrap_and_trims_padding() {
+        fn row(text: &str, width: usize, continuation: bool) -> SelectionRow {
+            let mut cells: Vec<char> = text.chars().collect();
+            cells.resize(width, ' ');
+            SelectionRow {
+                cells,
+                continuation,
+            }
+        }
+        let view = SelectionView {
+            area: Rect::new(0, 0, 10, 3),
+            rows: vec![
+                row("\u{2502} ALPHABET", 10, false), // text runs to the right edge -> mid-word
+                row("GAMMA", 10, true),
+                row("next", 10, false),
+            ],
+        };
+        // Select "ALPHABETGAMMA" alone: the wrap does not become a newline.
+        let one = selection_text(
+            &view,
+            Selection {
+                anchor: (0, 2),
+                focus: (1, 4),
+            },
+        );
+        assert_eq!(one, "ALPHABETGAMMA");
+        // A vertical selection keeps a newline between logical lines; nothing outside the view.
+        let all = selection_text(
+            &view,
+            Selection {
+                anchor: (0, 0),
+                focus: (2, 3),
+            },
+        );
+        assert_eq!(all, "\u{2502} ALPHABETGAMMA\nnext");
+        // A row whose text stops early broke at whitespace: the separator is restored.
+        let words = SelectionView {
+            area: Rect::new(0, 0, 10, 2),
+            rows: vec![row("foo", 10, false), row("bar", 10, true)],
+        };
+        let joined = selection_text(
+            &words,
+            Selection {
+                anchor: (0, 0),
+                focus: (1, 2),
+            },
+        );
+        assert_eq!(joined, "foo bar");
     }
 
     #[tokio::test]
