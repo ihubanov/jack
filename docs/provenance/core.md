@@ -851,8 +851,15 @@ assertion.** `the_fold_bounds_the_sent_request_as_the_transcript_grows`
 48-round turn. Under the step floor the single-turn shape folds again — that is exactly what
 `two_sessions_in_one_cwd_never_recall_each_others_chunks` measures — so the driver change is retained
 for between-turn coverage, not forced. Its three properties — the fold engages at least twice, folded
-requests stay under the budget, the stable prefix is reused verbatim — are unchanged. (4) Covered
-branches only: no live `--debug` session replay is recorded at this rev.
+requests stay under the budget, the stable prefix is reused verbatim — are unchanged. (4) **#333 was
+re-scoped, not cured.** The live-loop arm that red'd at p6812,
+`a_fold_keeps_every_read_the_live_turn_still_needs`, is **gone, not satisfied**: `21b3e87a` renames it
+`a_fold_keeps_the_read_the_live_turn_has_not_acted_on` and replaces its per-request `body_count == k`
+plus final-request `== READS` assertions with `body_count >= 1` for `k > 0` and the anti-vacuity
+`k > 1 && body_count < k`. A green pipeline at this rev is evidence for a **strictly weaker** property
+than the one that failed; it does not demonstrate the old whole-turn floor would pass — it would not,
+which is why it was rewritten. (5) Covered branches only: no live `--debug` session replay is recorded
+at this rev.
 
 | 2026-10-05 | jack-cli interactive launch (#81): the no-`-p` path constructs jack-tui's ratatui `TuiUi::crossterm()` (behind the off-by-default `tui` feature, which implies `live-transport`) and drives the agent loop through it — a terminal key reader feeds the composer (`Enter` submits, the one observed composer binding), each submitted prompt runs one agent turn, and the turn's text/tool lifecycle is pushed to the renderer as `UiEvent`s; `--permission-mode <mode>` is accepted per cli-surface §3 | Launch wiring is Jack's own design (plan §5: `jack-cli` owns the entrypoint); the interactive behaviors it targets come only from `docs/spec/tui/interactive.md` (§1 starts a session, §4 composer, §6 `Enter` submits). Streaming animation, permission dialogs, the model picker and the non-`Enter` keybindings are #75–#77 and are **not** reproduced here; no reference source read | `docs/spec/core/cli-surface.md` §1/§3, `docs/spec/tui/interactive.md` §4/§6 | — (no fixture owed; the #78 side-by-side gate is the acceptance) |
 
