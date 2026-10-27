@@ -7416,16 +7416,32 @@ mod tests {
                 marks(req, &b)
             );
         }
-        // The fold really engaged: the last request carries the stable recall attachment.
+        // (1) is the containment, (2) is the fold witness — neither stands alone. (1) alone passes
+        // on an UNFOLDED request too, so it can never fail and is not a fold proof; (2) alone
+        // passes a request that lost the recall. Only together do they witness the fold engaging
+        // AND the #337 ask-above layout the model actually sees. The old guard checked
+        // `messages.first()` for the attachment; after #337 the pinned ask leads the request, so
+        // that layout check read false on a CORRECTLY folded request.
+        let last = requests
+            .last()
+            .expect("the turn issued at least one request");
+        // (1) the containment: the recalled block is present ANYWHERE in the last request.
+        let has_recall = last
+            .messages
+            .iter()
+            .any(|m| s4_text(m).is_some_and(|t| t.contains("<recalled-memory>")));
+        // (2) the fold witness: `first()` is the live ask, not the attachment — in the unfolded
+        // layout `first()` IS the attachment, so this reddens exactly when the fold fails to engage.
+        let ask_first = last.messages.first().is_some_and(|m| {
+            m.is_user_turn()
+                && !m.is_meta
+                && m.user_text().trim()
+                    == "read eight report files two at a time and append findings after every two"
+        });
         assert!(
-            requests
-                .last()
-                .is_some_and(|r| r.messages.first().is_some_and(|m| {
-                    m.content.iter().any(|b| {
-                        matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
-                    })
-                })),
-            "the last request must be folded — otherwise this arm proves nothing"
+            has_recall && ask_first,
+            "the last request must be folded (recalled block present) AND lead with the pinned \
+             live ask (#337) — got recalled={has_recall} ask_first={ask_first}"
         );
         // ...and it stays BOUNDED: the window is five rounds, not the whole turn, so the first
         // pair is gone by the last write.
