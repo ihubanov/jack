@@ -2363,6 +2363,21 @@ impl Agent {
                 (Some(attachment), Some(counts), Some(rendered_ids))
             }
         };
+        // #333: the tail cap is a target, not a licence to drop the step in flight. When the kept
+        // tail lands above the cap, the overtake is the live turn held verbatim — a fold that would
+        // otherwise have dropped a result the model has not yet acted on (the re-read loop). Name
+        // the condition in `--debug`; never treat it as a trigger to trim harder.
+        let kept_tail = jack_dynmem::kept_tail_tokens(messages, limits, |m: &Message| {
+            jack_context::estimate_tokens(&m.content) as usize
+        });
+        if kept_tail > limits.tail_token_cap {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #333 live-turn-kept sid={} tail_tokens={} cap={}",
+                thread.session_id(),
+                kept_tail,
+                limits.tail_token_cap
+            ));
+        }
         match jack_dynmem::fold_history(
             thread,
             messages,
@@ -6675,22 +6690,33 @@ mod tests {
             }
         }
 
-        // Each turn requests a tool with a UNIQUE id (tool-pair safety matches by id), so the
-        // transcript grows by one assistant tool_use + one fat tool result per turn.
-        const TURNS: u32 = 48;
+        // #333: the fold bounds history **across turns**. A live turn is never split or trimmed, so
+        // a driver that is one endless tool loop would never fold at all (and that single-turn
+        // shape was exactly the re-read loop). Drive successive user turns instead — each a short
+        // burst of tool rounds — and let the transcript grow across them.
+        //
+        // Each tool call carries a UNIQUE id (tool-pair safety matches by id), so the transcript
+        // grows by one assistant tool_use + one fat tool result per round.
+        const TURNS: u32 = 10;
+        const ROUNDS: u32 = 4;
         let big = "x".repeat(2_400); // ~600 estimated tokens per tool result
         let mut provider = StubProvider::new(Quirks::VANILLA);
         for turn in 0..TURNS {
-            provider = provider.with_script(vec![
-                Event::ToolCallDelta {
-                    id: format!("c{turn}"),
-                    name: Some("read_file".into()),
-                    arguments_json: "{}".into(),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::ToolUse,
-                },
-            ]);
+            for round in 0..ROUNDS {
+                provider = provider.with_script(vec![
+                    Event::ToolCallDelta {
+                        id: format!("c{turn}_{round}"),
+                        name: Some("read_file".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ]);
+            }
+            provider = provider.with_script(vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]);
         }
         let provider = SharedStub::new(provider);
 
@@ -6698,7 +6724,7 @@ mod tests {
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
-                max_turns: Some(TURNS),
+                max_turns: Some(ROUNDS + 1),
                 session_id: Some("sess-220".into()),
                 ..Default::default()
             },
@@ -6709,23 +6735,41 @@ mod tests {
         )
         .with_dynmem(Box::new(FixedRecall("the recalled memory text")));
 
-        let result = agent
-            .run(vec![Message {
+        // One `run` per user turn; the transcript is carried forward, so the fold sees a growing
+        // history with completed turns behind the live one.
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "fold this long session".into(),
+            }],
+            is_meta: false,
+        }];
+        let mut result = None;
+        for turn in 0..TURNS {
+            let out = agent.run(history).await.expect("stub turn runs");
+            let mut next = out.messages.clone();
+            next.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: "fold this long session".into(),
+                    text: format!("continue {turn}"),
                 }],
                 is_meta: false,
-            }])
-            .await
-            .unwrap();
+            });
+            history = next;
+            result = Some(out);
+        }
+        let result = result.expect("at least one turn ran");
 
         // The transcript is NOT destroyed: every turn accumulated onto it.
-        assert_eq!(result.messages.len(), 1 + (TURNS as usize) * 2);
+        assert!(
+            result.messages.len() > 1 + (TURNS as usize) * (ROUNDS as usize) * 2,
+            "every turn's rounds accumulated onto the transcript (got {})",
+            result.messages.len()
+        );
         let transcript = history_tokens(&result.messages);
 
         let requests = provider.requests();
-        assert_eq!(requests.len(), TURNS as usize);
+        assert_eq!(requests.len(), (TURNS * (ROUNDS + 1)) as usize);
 
         let is_folded = |req: &jack_provider::Request| {
             req.messages.first().is_some_and(|m| {
@@ -6778,6 +6822,157 @@ mod tests {
                 "the stable prefix must be reused verbatim, not rebuilt"
             );
         }
+    }
+
+    /// #333 — THE RE-READ LOOP GATE. A turn that reads several files larger than the fold cap must
+    /// keep every result it has produced. Before the fix the cap evicted all but the newest pair, so
+    /// the model no longer saw that it had read a file and read it again — the live repro grew its
+    /// transcript from 18 MB to 27 MB in thirty minutes and never wrote an answer.
+    ///
+    /// Measured on the **sent** requests: request `k` must carry all `k` reads so far, and the last
+    /// one must be folded (a stable prefix present) with all twelve reads still in it.
+    #[tokio::test]
+    async fn a_fold_keeps_every_read_the_live_turn_still_needs() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        const READS: u32 = 12;
+        const BODY: &str = "REPORT-BODY-7f3c";
+        // ~5,000 estimated tokens per read: one is over half the 8,000-token cap, two are over it.
+        let big = format!("{BODY} {}", "x".repeat(20_000));
+
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for read in 0..READS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{read}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "one summary".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(READS + 1),
+                session_id: Some("sess-333".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(big)),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        // A completed earlier turn, so the fold has something to replace (and is really engaged).
+        let result = agent
+            .run(vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "an earlier ask".into(),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: "an earlier answer".into(),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read the twelve reports and write one summary".into(),
+                    }],
+                    is_meta: false,
+                },
+            ])
+            .await
+            .expect("stub turn runs");
+
+        assert!(
+            history_tokens(&result.messages) > jack_dynmem::DEFAULT_BUDGET,
+            "the turn must outgrow the fold budget for the cap to be exercised"
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), (READS + 1) as usize);
+        // How many read bodies a request carries.
+        let body_count = |req: &jack_provider::Request| -> usize {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.matches(BODY).count(),
+                    ContentBlock::ToolResult { content, .. } => {
+                        content.to_string().matches(BODY).count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+        for (k, req) in requests.iter().enumerate() {
+            assert_eq!(
+                body_count(req),
+                k,
+                "request {k} must carry all {k} reads so far — a fold dropped one, so the model \
+                 would read that file again"
+            );
+        }
+        let last: &jack_provider::Request = requests.last().expect("at least one request");
+        assert!(
+            last.messages.first().is_some_and(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            }),
+            "the last request must be folded — otherwise this test would pass without the fold \
+             ever engaging"
+        );
+        assert_eq!(
+            body_count(last),
+            READS as usize,
+            "the folded request must still carry every read of the live turn"
+        );
     }
 
     /// #220 — the thread guard, measured on the live loop: an agent whose config marks it a
