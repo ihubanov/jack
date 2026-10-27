@@ -78,7 +78,7 @@ impl<T: SageTransport> HookedSage<T> {
     ///
     /// [`SageError`] iff the node is unreachable/malformed.
     pub fn session_start(&self, query: &str) -> Result<String, SageError> {
-        let outcome = self.recall_outcome(query)?;
+        let outcome = self.recall_request(&RecallRequest::new(query))?;
         Ok(self.render_warm(&outcome))
     }
 
@@ -99,11 +99,18 @@ impl<T: SageTransport> HookedSage<T> {
     ///
     /// [`SageError`] iff the node is unreachable/malformed.
     pub fn mid_turn_recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        self.recall_outcome(query)
+        self.recall_request(&RecallRequest::new(query))
     }
 
-    fn recall_outcome(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        let mut req = RecallRequest::new(query);
+    /// Recall for an explicit [`RecallRequest`] (the model-facing `sage_recall` tool, #322).
+    /// The session role/domain is applied when the request leaves `domain` unset, exactly as the
+    /// per-turn and prefetch paths do.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] iff the node is unreachable/malformed.
+    pub fn recall_request(&self, request: &RecallRequest) -> Result<RecallOutcome, SageError> {
+        let mut req = request.clone();
         if req.domain.is_none() {
             req.domain.clone_from(&self.domain);
         }

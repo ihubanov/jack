@@ -13,11 +13,13 @@
 //!   record-level `{staged, grounding, note}` payload. Backed by
 //!   [`jack_sage`]'s [`RememberRequest`]/[`StagedRecord`] (`docs/spec/sage/sage-client.md`
 //!   §3). **Unchanged by #140** — its name/description/schema are byte-identical.
-//! - **Recall** — the observed `sage_recall` envelope/outcome
-//!   (`docs/spec/sage/sage-client.md` §2.2/§2.3) through [`HookedSage::mid_turn_recall`].
-//!   Recall is **not** a model-facing tool: the observed tool list has no recall tool, so
-//!   `jack-cli` exposes recall as its own hidden `--sage-recall` surface rather than inventing a
-//!   tool name.
+//! - **`sage_recall`** — the observed recall envelope/outcome
+//!   (`docs/spec/sage/sage-client.md` §2.1/§2.2/§2.3) through [`HookedSage::mid_turn_recall`] /
+//!   [`HookedSage::recall_request`]. #322 point 1 made it a **model-facing tool**: `sage_turn`
+//!   was the main agent's only recall path and it needs a kanban write RPC the bundled node does
+//!   not serve (observed: no POST turn/task/reflect route). Recall itself rides the observed
+//!   `POST /v1/embed` + `POST /v1/memory/query` wire, so it needs no write route at all. The
+//!   hidden `--sage-recall` CLI surface still exposes it for scripts.
 //! - **Kanban** (#140, re-aimed by #185) — the SAGE board client (`sage_backlog`/`sage_task`/
 //!   `sage_reflect`/`sage_turn`, spec §5/§1) is wired through this transport and **advertised to
 //!   the model**. #185 deleted the `is_kanban_tool` bypass that sent all four to a process-local
@@ -61,8 +63,9 @@ use async_trait::async_trait;
 #[cfg(feature = "live-transport")]
 use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit};
 use jack_sage::{
-    BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
-    RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
+    BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallRequest, RecallStatus,
+    ReflectRequest, RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest,
+    TurnRequest,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
@@ -185,6 +188,40 @@ const SAGE_TURN_SCHEMA: &str = r#"{
     "domain": { "description": "Domain tag.", "type": "string" }
   },
   "required": ["topic"],
+  "type": "object"
+}"#;
+
+/// The `sage_recall` description (#322 point 1). This is the observed recall tool name (spec
+/// §2.1), exposed to the main agent so it can read the store without the absent kanban write RPC.
+/// Empty-vs-broken is preserved: "nothing matched" and "the node could not be asked" are different
+/// results.
+pub(crate) const SAGE_RECALL_DESCRIPTION: &str = "Recall memories from SAGE by semantic query. \
+Returns the memory records the node ranks for the query, plus the node's confidence floor and how \
+many matches it withheld below that floor. A zero-result answer is distinct from an error: only a \
+node that could not be reached is reported as a failure.";
+
+/// The `sage_recall` input schema (spec §2.1).
+const SAGE_RECALL_SCHEMA: &str = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "query": { "description": "The semantic query.", "type": "string" },
+    "top_k": { "description": "Max results to return.", "type": "integer" },
+    "min_confidence": { "description": "Caller-side confidence floor.", "type": "number" },
+    "domain": { "description": "Restrict to one domain tag.", "type": "string" },
+    "scope": {
+      "description": "Recall scope (default local).",
+      "enum": ["local", "auto", "federated"],
+      "type": "string"
+    },
+    "federated": { "description": "Also query connected SAGEs.", "type": "boolean" },
+    "federate_chains": {
+      "description": "Exact remote chain ids.",
+      "items": { "type": "string" },
+      "type": "array"
+    }
+  },
+  "required": ["query"],
   "type": "object"
 }"#;
 
@@ -586,6 +623,28 @@ impl SageSurface {
             })
     }
 
+    /// `sage_recall` (spec §2.1): the model-facing semantic recall. This is the read path the main
+    /// agent was missing (#322 point 1) — it rides the observed embed+query wire, so it needs **no**
+    /// kanban write RPC. An empty store is `Ok` (rendered as an explicit "no memories" line); only a
+    /// node that could not be asked is an error.
+    pub(crate) fn recall_tool(&self, input: &Value) -> Outcome {
+        let request: RecallRequest = match serde_json::from_value(input.clone()) {
+            Ok(request) => request,
+            Err(err) => return Outcome::error(format!("sage_recall: invalid input: {err}")),
+        };
+        match self.sage.recall_request(&request) {
+            Ok(outcome) => {
+                let content = outcome.render();
+                let data = recall_json(&Ok(outcome));
+                Outcome::ok_with_data(content, data)
+            }
+            Err(err) => match Self::startup_grace_error(&err) {
+                Some(msg) => Outcome::error(msg),
+                None => Outcome::error(format!("sage_recall failed: {err}")),
+            },
+        }
+    }
+
     /// §13.8: commit one record **now** (verified turn end, harness path).
     ///
     /// # Errors
@@ -862,6 +921,41 @@ impl Tool for RememberFactTool {
     }
 }
 
+/// The `sage_recall` model tool (#322 point 1), backed by the same shared [`SageSurface`].
+///
+/// This is the read half of the observed `sage_turn` surface, split out because the bundled node
+/// serves **no** turn/kanban write RPC: recall is the observed `POST /v1/embed` +
+/// `POST /v1/memory/query` wire. Exposing it gives the main agent a recall path that needs no
+/// write route at all.
+pub(crate) struct SageRecallTool {
+    surface: SageSurface,
+}
+
+impl SageRecallTool {
+    fn new(surface: SageSurface) -> Self {
+        Self { surface }
+    }
+}
+
+#[async_trait]
+impl Tool for SageRecallTool {
+    fn name(&self) -> &str {
+        "sage_recall"
+    }
+
+    fn description(&self) -> &str {
+        SAGE_RECALL_DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::from_str(SAGE_RECALL_SCHEMA).expect("sage_recall schema is valid JSON")
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+        self.surface.recall_tool(&input)
+    }
+}
+
 /// A model-facing SAGE kanban tool (#140), backed by a shared [`SageSurface`].
 ///
 /// The four tools (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) are the client surface
@@ -931,8 +1025,10 @@ sage_kanban_tool!(
 );
 
 /// Register the SAGE model tools into a tool set (used by both the live turn's tool list and
-/// Jack's `--invoke-tool` test surface). All five tools share **one** [`SageSurface`], so they
-/// route to the same node (#140, re-aimed by #185).
+/// Jack's `--invoke-tool` test surface). Every tool shares **one** [`SageSurface`], so they route
+/// to the same node (#140, re-aimed by #185). `remember_fact` and `sage_recall` are the record/read
+/// pair the main agent uses; `sage_recall` is the recall path that needs no kanban write RPC
+/// (#322 point 1).
 pub(crate) fn register(set: &mut ToolSet) {
     register_with(set, SageSurface::for_session());
 }
@@ -948,6 +1044,7 @@ pub(crate) fn session_surface() -> SageSurface {
 /// inspect the surface it registered the tools over).
 pub(crate) fn register_with(set: &mut ToolSet, surface: SageSurface) {
     set.register(Arc::new(RememberFactTool::new_with(surface.clone())));
+    set.register(Arc::new(SageRecallTool::new(surface.clone())));
     set.register(Arc::new(SageBacklogTool::new(surface.clone())));
     set.register(Arc::new(SageTaskTool::new(surface.clone())));
     set.register(Arc::new(SageReflectTool::new(surface.clone())));
@@ -1205,6 +1302,219 @@ pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A JSON HTTP response with the body's own `Content-Length`.
+    fn http_json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Read the head + exactly `Content-Length` body bytes, so the server's close cannot reset
+    /// the client's read before it sees the response.
+    fn read_full_request(sock: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut want: Option<usize> = None;
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if want.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    want = Some(pos + 4 + len);
+                }
+            }
+            if want.is_some_and(|total| buf.len() >= total) {
+                break;
+            }
+        }
+    }
+
+    /// The observed live wire config: no dedicated embedder, so recall uses the node's
+    /// `POST /v1/embed` `{text}` step (the exact path the live node serves).
+    fn observed_wire_config(base: &str) -> jack_sage::HttpSageConfig {
+        jack_sage::HttpSageConfig {
+            endpoint: base.to_string(),
+            embed_endpoint: base.to_string(),
+            embed_model: "gte-Qwen2-1.5B-instruct".into(),
+            embedder_configured: false,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+        }
+    }
+
+    /// The model-visible [`ToolContext`] for a direct tool call in a witness.
+    fn witness_ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "sage-recall-witness".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+        }
+    }
+
+    /// #322 point 1 (fail-before / pass-after): `sage_recall` must be **advertised to the model**
+    /// and must return what the observed recall wire serves. Before this change it was not
+    /// registered at all, so `set.get("sage_recall")` was `None` and this witness reds.
+    ///
+    /// It drives the real [`HttpSageTransport`] over a scripted node that speaks the captured
+    /// order — `POST /v1/embed` then `POST /v1/memory/query` — so the assertion is against the
+    /// observed route, never an invented one. It compiles against the pre-change tree (it uses
+    /// only `register_with`/`ToolSet::get`/`Tool::call`), so the before-state is a real RED.
+    #[test]
+    fn sage_recall_is_a_model_tool_and_returns_the_node_answer() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fact = "a stored fact that recall must return";
+        let embed = http_json(r#"{"embedding":[0.1,0.2,0.3]}"#);
+        let query = http_json(
+            &json!({
+                "results": [{
+                    "memory_id": "m1", "content": fact, "memory_type": "fact",
+                    "domain_tag": "d", "confidence_score": 0.9
+                }],
+                "total_count": 1,
+                "filtered": {"confidence_floor": 0.7, "hidden_by_confidence_floor": 0}
+            })
+            .to_string(),
+        );
+        std::thread::spawn(move || {
+            for body in [embed, query] {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                read_full_request(&mut sock);
+                let _ = sock.write_all(body.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let mut set = ToolSet::new();
+        register_with(&mut set, surface);
+
+        let tool = set
+            .get("sage_recall")
+            .expect("sage_recall must be advertised to the model (#322 point 1)");
+        assert_eq!(tool.name(), "sage_recall");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(tool.call(json!({ "query": "where is it" }), &witness_ctx()));
+        match outcome {
+            Outcome::Ok { content, .. } => assert!(
+                content.contains(fact),
+                "the recall tool must return the node's record: {content}"
+            ),
+            other => panic!("sage_recall must succeed over the observed wire: {other:?}"),
+        }
+    }
+
+    /// #322 done-when, at the transport level: a fact **committed through the submit path** comes
+    /// back through the `sage_recall` tool. The scripted node serves the three observed routes in
+    /// order — `POST /v1/memory/submit` (the commit), then the recall pair `POST /v1/embed` and
+    /// `POST /v1/memory/query`. This is the `remember_fact`/submit → recall round trip, driven
+    /// through the real transport, with no invented route.
+    ///
+    /// Gated with the §13.8 commit call it exercises (it runs in the `feature-live-transport` and
+    /// `msrv-floor` sets). It compiles pre-change and reds at the `set.get` — the pre-change
+    /// before-state, not merely a type error.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn a_fact_committed_through_submit_comes_back_from_the_sage_recall_tool() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fact = "a fact committed in an earlier session";
+        let submit = http_json(r#"{"status":"committed","committed":true}"#);
+        let embed = http_json(r#"{"embedding":[0.1,0.2,0.3]}"#);
+        let query = http_json(
+            &json!({
+                "results": [{
+                    "memory_id": "m1", "content": fact, "memory_type": "fact",
+                    "domain_tag": "d", "confidence_score": 0.9
+                }],
+                "total_count": 1,
+                "filtered": {"confidence_floor": 0.7, "hidden_by_confidence_floor": 0}
+            })
+            .to_string(),
+        );
+        std::thread::spawn(move || {
+            for body in [submit, embed, query] {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                read_full_request(&mut sock);
+                let _ = sock.write_all(body.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+
+        // Stage then commit through the observed submit route (the harness's verified turn end).
+        assert!(
+            matches!(
+                surface.remember(&json!({ "fact": fact })),
+                Outcome::Ok { .. }
+            ),
+            "the record must stage"
+        );
+        assert_eq!(
+            surface.commit_staged().expect("the submit must land"),
+            1,
+            "exactly the staged record is submitted"
+        );
+
+        let mut set = ToolSet::new();
+        register_with(&mut set, surface);
+        let tool = set
+            .get("sage_recall")
+            .expect("sage_recall must be advertised to the model (#322 point 1)");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(tool.call(json!({ "query": "the earlier fact" }), &witness_ctx()));
+        match outcome {
+            Outcome::Ok { content, .. } => assert!(
+                content.contains(fact),
+                "a committed fact must come back by recall: {content}"
+            ),
+            other => panic!("the committed fact must be recallable: {other:?}"),
+        }
+    }
 
     #[test]
     fn schema_and_description_match_the_observed_fixture_shape() {
