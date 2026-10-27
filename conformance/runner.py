@@ -21,15 +21,18 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import gzip
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-KINDS = {"cli", "cli-cases", "http", "socket", "tool"}
+KINDS = {"cli", "cli-cases", "http", "socket", "tool", "wire"}
 STATUSES = {"active", "pending"}
 SOURCES = {"reference", "jack-internal"}
 COMPARES = {"exact", "contains", "regex", "nonempty", "json_subset"}
@@ -91,6 +94,36 @@ def validate_meta(meta: dict) -> list[str]:
     # separately and does not use the single-case `runner`/`expect` block.
     if meta.get("kind") == "cli-cases":
         return _validate_cli_cases(meta, errs)
+
+    # `wire` drives its own invocation (it supplies argv and a stub gateway), so it validates
+    # separately too; the assertion literal is a REQUIRED named parameter with no default —
+    # a case whose literal is unfilled or still the placeholder fails at run time.
+    if meta.get("kind") == "wire":
+        wire = meta.get("wire")
+        if not isinstance(wire, dict):
+            errs.append("kind=wire requires a `wire` object")
+        else:
+            prompt = wire.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                errs.append("`wire.prompt` must be a non-empty string")
+            rounds = wire.get("tool_rounds")
+            if not isinstance(rounds, int) or rounds < 1:
+                errs.append("`wire.tool_rounds` must be a positive int")
+            for field in ("tool_name", "final_text"):
+                if wire.get(field) is not None and not isinstance(wire.get(field), str):
+                    errs.append(f"`wire.{field}` must be a string")
+            if wire.get("tool_args") is not None and not isinstance(wire.get("tool_args"), dict):
+                errs.append("`wire.tool_args` must be an object")
+            for field in ("read_bytes", "timeout_s"):
+                if wire.get(field) is not None and (
+                    not isinstance(wire.get(field), int) or wire.get(field) < 1
+                ):
+                    errs.append(f"`wire.{field}` must be a positive int")
+        if not isinstance(meta.get("expect"), dict):
+            errs.append("kind=wire requires an `expect` object")
+        if "runner" in meta:
+            errs.append("kind=wire supplies its own argv; drop the `runner` block")
+        return errs
 
     if meta.get("status") == "active":
         if meta.get("kind") == "tool":
@@ -544,10 +577,304 @@ def evaluate_tool(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
             shutil.rmtree(ws_tmp, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------- wire
+
+
+# The tags the harness renders recalled memory under. The driver only needs the tag pair: what a
+# recalled block must carry is named by the manifest (`expect.recalled_past_literal`), never here.
+RECALL_TAGS = ("recalled-memory", "mid-turn-recall")
+
+
+def _sse(events: list[tuple[str, dict]]) -> bytes:
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
+    ).encode()
+
+
+def _wire_message_start() -> tuple[str, dict]:
+    return (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_wire",
+                "type": "message",
+                "role": "assistant",
+                "model": "wire-stub",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        },
+    )
+
+
+def _tool_use_turn(tool_name: str, tool_input: dict, call_id: str) -> bytes:
+    return _sse(
+        [
+            _wire_message_start(),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": tool_name,
+                        "input": {},
+                    },
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(tool_input)},
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                    "usage": {"output_tokens": 1},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
+def _text_turn(text: str) -> bytes:
+    return _sse(
+        [
+            _wire_message_start(),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text},
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 1},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
+class _WireStub:
+    """A local Anthropic-Messages stub that records every request body.
+
+    Answers `tool_rounds` model calls with a `tool_use` block, then one text turn so the turn
+    ends. No gateway, no model: the binary under test dials 127.0.0.1 only.
+    """
+
+    def __init__(self, rounds: int, tool_name: str, tool_input: dict, final_text: str) -> None:
+        self.bodies: list[bytes] = []
+        self.model_calls = 0
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: object) -> None:  # noqa: D401 - silence per-request logging
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802 - http.server API
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                raw = self.rfile.read(length) if length else b""
+                if self.headers.get("Content-Encoding", "") == "gzip":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception:  # noqa: BLE001 - an undecodable body is recorded as-is
+                        pass
+                stub.bodies.append(raw)
+                if "count_tokens" in self.path:
+                    payload = json.dumps({"input_tokens": 1}).encode()
+                    ctype = "application/json"
+                else:
+                    stub.model_calls += 1
+                    if stub.model_calls <= rounds:
+                        payload = _tool_use_turn(tool_name, tool_input, f"toolu_wire_{stub.model_calls}")
+                    else:
+                        payload = _text_turn(final_text)
+                    ctype = "text/event-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _text_blocks(message: dict) -> list[str]:
+    """The text payload of one wire message, tolerating a bare-string content."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    texts: list[str] = []
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            texts.append(block.get("text") or "")
+        elif isinstance(block, str):
+            texts.append(block)
+    return texts
+
+
+def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
+    """Drive one `-p` turn against a recording stub; assert on the LAST model request.
+
+    Arm A only: the current user message is present **verbatim as a user-role text block** in the
+    last request. A run whose fold never engaged (no recalled block) is a failure, not a pass.
+    Arm B (an older, memory-recalled *prompt* marked past) is deliberately not implemented here:
+    it is pinned only once core's predicate literal and anchor exist at the fix head.
+    """
+    wire = meta["wire"]
+    prompt = wire["prompt"]
+    rounds = int(wire["tool_rounds"])
+    tool_name = wire.get("tool_name", "Read")
+    read_bytes = int(wire.get("read_bytes", 20_000))
+    final_text = wire.get("final_text", "ok")
+    timeout = int(wire.get("timeout_s", 180))
+
+    tmp = tempfile.mkdtemp(prefix="jack-wire-")
+    try:
+        cfg = Path(tmp) / "cfg"
+        home = Path(tmp) / "home"
+        work = Path(tmp) / "work"
+        for directory in (cfg, home, work):
+            directory.mkdir(parents=True)
+        filler = "filler line for the #337 wire arm: the fold must keep the ask, not the reads.\n"
+        (work / "read-target.txt").write_text(filler * max(1, read_bytes // len(filler)))
+        tool_args = wire.get("tool_args")
+        if tool_args is None:
+            tool_args = {"file_path": str(work / "read-target.txt")}
+        else:
+            tool_args = json.loads(json.dumps(tool_args).replace("$WIRE_FILE", str(work / "read-target.txt")))
+
+        stub = _WireStub(rounds, tool_name, tool_args, final_text)
+        stub.start()
+        env = dict(os.environ)
+        env.update(
+            {
+                "JACK_CONFIG_DIR": str(cfg),
+                "HOME": str(home),
+                "JACK_BASE_URL": f"http://127.0.0.1:{stub.port}",
+                "JACK_API_KEY": "wire-stub-key",
+                "JACK_MODEL": "wire-stub-model",
+                "JACK_PROVIDER": "anthropic-wire",
+            }
+        )
+        # A fresh scratch cwd is untrusted on first run; record the trust so the turn can run.
+        subprocess.run(
+            [bin_path, "--trust-workspace"],
+            cwd=work,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        try:
+            subprocess.run(
+                [bin_path, "-p", prompt, "--no-guardrails"],
+                cwd=work,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                False,
+                [
+                    f"the turn did not finish within {timeout}s "
+                    f"(stub saw {stub.model_calls} model call(s))"
+                ],
+            )
+        finally:
+            stub.stop()
+
+        requests: list[dict] = []
+        for raw in stub.bodies:
+            try:
+                parsed = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001 - a count_tokens probe or a non-body is skipped
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+                requests.append(parsed)
+        if len(requests) < 2:
+            return (
+                False,
+                [
+                    f"the stub recorded {len(requests)} model request(s); a folding turn needs "
+                    f"more than one (tool_rounds={rounds})"
+                ],
+            )
+
+        last = requests[-1]
+        blocks: list[tuple[object, str]] = []
+        for message in last["messages"]:
+            if not isinstance(message, dict):
+                continue
+            for text in _text_blocks(message):
+                blocks.append((message.get("role"), text))
+        recalled = [
+            text for _role, text in blocks if any(f"<{tag}>" in text for tag in RECALL_TAGS)
+        ]
+
+        problems: list[str] = []
+        if not recalled:
+            problems.append(
+                "the fold did not engage: the last request carries no recalled-memory block, so "
+                "this case would pass vacuously"
+            )
+        if not any(role == "user" and text == prompt for role, text in blocks):
+            problems.append(
+                "arm A: the current user message is not present verbatim as a user-role text "
+                f"block in the last request ({len(last['messages'])} messages, "
+                f"{len(blocks)} text block(s))"
+            )
+        return (not problems, problems)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Run one active case; return (ok, problems)."""
     if meta.get("kind") == "tool":
         return evaluate_tool(meta, meta_path, bin_path)
+    if meta.get("kind") == "wire":
+        return evaluate_wire(meta, meta_path, bin_path)
+
     runner = meta["runner"]
     argv = [bin_path, *runner.get("args", [])]
     env = dict(os.environ)

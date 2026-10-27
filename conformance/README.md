@@ -58,12 +58,13 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | Field | Meaning |
 |---|---|
 | `name` | case name, unique within the category |
-| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (drivers exist for `cli`, `cli-cases` and `tool`; `http`/`socket` are **reserved names in `KINDS` with no driver** — no fixture uses them, and an `active` case of either kind is not dispatched as http/socket) |
+| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` \| `wire` (drivers exist for `cli`, `cli-cases`, `tool` and `wire`; `http`/`socket` are **reserved names in `KINDS` with no driver** — no fixture uses them, and an `active` case of either kind is not dispatched as http/socket) |
 | `status` | `active` (executed + compared) \| `pending` (listed, not failed) |
 | `source` | `reference` (clean-room oracle capture) \| `jack-internal` (Jack-surface smoke) |
 | `captured_against_commit` | reference revision (hex sha) for `reference`; required always |
-| `runner` | `{ args, stdin?, env? }` — how to invoke the binary (required when `active`) |
+| `runner` | `{ args, stdin?, env? }` — how to invoke the binary (required when `active`, not used by `wire`) |
 | `expect` | `{ exit_code?, stdout?, stderr? }`; each stream is a `match` (required when `active`) |
+| `wire` | `{ prompt, tool_rounds, tool_name?, tool_args?, read_bytes?, final_text?, timeout_s? }` — `kind: "wire"` runs one `-p` turn against a recording stub gateway and asserts on the captured request bodies (see `fixtures/core/337-current-ask-on-last-request.meta.json`) |
 | `reason` | why a `pending` case is not yet reproducible (required when `pending`) |
 | `payload` / `notes` | optional, for humans |
 
