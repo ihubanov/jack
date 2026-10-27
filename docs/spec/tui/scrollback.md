@@ -151,3 +151,7 @@ while the composer holds text.
 5. **Copy is asserted for one shape**: a 179-character single-line ASCII token that must wrap. A
    multi-byte selection, a selection spanning non-adjacent logical lines, and a drag whose release
    lands outside the pane are not exercised.
+6. **CI does not read this page.** No job in the repo runs a check over `docs/spec/**` (the self-map
+   gate's scope is `crates/**`), so a green pipeline on this file licenses "markdown added, no repo
+   gate objected" and not one statement below. Every `file:line` here rests on a read at `a37e8c30`,
+   not on a pipeline row.
