@@ -881,7 +881,7 @@ pub fn kept_tail_tokens<T: HistoryItem + Clone>(
     estimate: impl Fn(&T) -> usize,
 ) -> usize {
     let (_, mut tail) = split_tail_safe(history, limits.tail_count);
-    let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate);
+    let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
     tail.iter().map(estimate).sum()
 }
 
