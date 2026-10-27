@@ -120,7 +120,7 @@ pub use thread_judge::{
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
     annotate_and_rank, chunk_candidate, combine_recall, fold_history, kept_tail_tokens,
-    last_user_text, live_turn_start, qexpand_enabled, qexpand_enabled_from, recall_for_request,
+    last_user_text, live_step_start, qexpand_enabled, qexpand_enabled_from, recall_for_request,
     recall_for_request_anchored, resolve_cue, should_virtualize, split_tail, split_tail_safe,
     tail_overflows, tail_token_count, trim_tail_to_cap, FoldCache, FoldLimits, FoldOutcome,
     FoldRefusal, HistoryItem, NoRecall, RecallDeps, RecallOptions, RecallSource, RecalledItem,

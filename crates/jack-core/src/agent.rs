@@ -2364,8 +2364,8 @@ impl Agent {
             }
         };
         // #333: the tail cap is a target, not a licence to drop the step in flight. When the kept
-        // tail lands above the cap, the overtake is the live turn held verbatim — a fold that would
-        // otherwise have dropped a result the model has not yet acted on (the re-read loop). Name
+        // tail lands above the cap, the overtake is that one step held verbatim — the result the
+        // model has not yet acted on, which a trim would drop and the model would re-read. Name
         // the condition in `--debug`; never treat it as a trigger to trim harder.
         let kept_tail = jack_dynmem::kept_tail_tokens(messages, limits, |m: &Message| {
             jack_context::estimate_tokens(&m.content) as usize
@@ -6825,14 +6825,16 @@ mod tests {
     }
 
     /// #333 — THE RE-READ LOOP GATE. A turn that reads several files larger than the fold cap must
-    /// keep every result it has produced. Before the fix the cap evicted all but the newest pair, so
-    /// the model no longer saw that it had read a file and read it again — the live repro grew its
-    /// transcript from 18 MB to 27 MB in thirty minutes and never wrote an answer.
+    /// keep the result of the round **in flight**: the read that produced the next step has to reach
+    /// the model. Before the fix the cap could evict that result after it landed, so the model no
+    /// longer saw that it had read the file and read it again — the live repro grew its transcript
+    /// from 18 MB to 27 MB in thirty minutes and never wrote an answer.
     ///
-    /// Measured on the **sent** requests: request `k` must carry all `k` reads so far, and the last
-    /// one must be folded (a stable prefix present) with all twelve reads still in it.
+    /// Measured on the **sent** requests: request `k` carries the read issued in step `k-1`, the last
+    /// request is folded (a stable prefix is present), and the fold really releases *settled* reads —
+    /// if every request carried every read so far, nothing was folded and the gate would be vacuous.
     #[tokio::test]
-    async fn a_fold_keeps_every_read_the_live_turn_still_needs() {
+    async fn a_fold_keeps_the_read_the_live_turn_has_not_acted_on() {
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -6951,12 +6953,16 @@ mod tests {
                 .sum()
         };
         for (k, req) in requests.iter().enumerate() {
-            assert_eq!(
-                body_count(req),
-                k,
-                "request {k} must carry all {k} reads so far — a fold dropped one, so the model \
-                 would read that file again"
-            );
+            // #333: request `k` consumes the result read in the step before it, so that result
+            // must reach it verbatim — otherwise the model sees no evidence it read the file and
+            // reads it again. `k == 0` has no prior step.
+            if k > 0 {
+                assert!(
+                    body_count(req) >= 1,
+                    "request {k} dropped the read it was answering — the model would read that \
+                     file again"
+                );
+            }
         }
         let last: &jack_provider::Request = requests.last().expect("at least one request");
         assert!(
@@ -6968,10 +6974,15 @@ mod tests {
             "the last request must be folded — otherwise this test would pass without the fold \
              ever engaging"
         );
-        assert_eq!(
-            body_count(last),
-            READS as usize,
-            "the folded request must still carry every read of the live turn"
+        // Anti-vacuity: the fold must actually have released settled rounds. If every request
+        // carries every read so far, nothing was folded and the loop above proves nothing.
+        assert!(
+            requests
+                .iter()
+                .enumerate()
+                .any(|(k, req)| k > 1 && body_count(req) < k),
+            "the fold must release settled reads; every request carrying every read so far means \
+             the cap was never applied to this long turn"
         );
     }
 

@@ -688,20 +688,27 @@ pub fn resolve_cue<T: HistoryItem>(
     }
 }
 
-/// Where the **live turn** starts: the index of the last user turn that carries the user's own
-/// text (not a tool result, not an injected meta turn). Everything from here on is what the model is
-/// working on right now.
+/// Where the **step in flight** starts: the newest assistant-authored item (the `tool_use` request)
+/// and everything after it — the results that next request is about to consume.
 ///
-/// #333: this is the boundary a fold may never move history across. A tool result after this index
-/// is evidence the model has just read and has not yet acted on; evicting it makes the next request
+/// #333: this is the boundary a fold may never move history across. A result after this index is
+/// evidence the model has just produced and has not yet acted on; evicting it makes the next request
 /// look as if the read never happened, so the model re-reads the same file — and with a tail cap
 /// smaller than one file read, that loop never converges (the live repro grew a transcript from
 /// 18 MB to 27 MB in 30 minutes and never wrote an answer).
+///
+/// The floor is the **step**, not the whole user turn, and the difference is load. Once a result has
+/// been answered by a newer assistant item, it is settled: the model has seen it, and folding it
+/// into the summary is the fold's job. Pinning the whole turn instead starves the fold on exactly
+/// the workload it exists for — one ask driving a long tool loop — so `older` stays empty, no fold
+/// happens, and the request grows unsummarised until the context window overflows. The re-read loop
+/// needs only the *unanswered* result protected.
+///
+/// Returns `None` when no assistant item exists yet (nothing has been acted on, so nothing needs
+/// protecting).
 #[must_use]
-pub fn live_turn_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
-    items
-        .iter()
-        .rposition(|m| m.is_user_turn() && !m.is_meta() && !m.user_text().trim().is_empty())
+pub fn live_step_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    items.iter().rposition(|m| !m.is_user_turn())
 }
 
 /// Split a message list into `{older, tail}` with **tool-pair safety** and **turn retention**,
@@ -714,10 +721,11 @@ pub fn live_turn_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
 ///    would move it into `older`, the cut moves back so it stays.
 /// 2. **Never separate a `tool_use` from its `tool_result`.** Pull the cut left until every
 ///    `tool_result` in the tail has the `tool_use` that answers it also in the tail.
-/// 3. **Never split the live turn** (#333). The cut also moves left to [`live_turn_start`], so a
-///    turn that runs longer than `keep_tail` messages (a burst of reads) keeps its ask **and every
-///    result it has produced so far** in the tail. The count ceiling is a steady-state bound, not
-///    a licence to forget the step in flight.
+/// 3. **Never split the step in flight** (#333). The cut also moves left to [`live_step_start`], so
+///    the newest `tool_use` and the results that answer it stay in the tail even when they land more
+///    than `keep_tail` messages behind the end (a burst of reads followed by an injected meta turn).
+///    The count ceiling is a steady-state bound, not a licence to forget the step in flight. Settled
+///    rounds are *not* protected here — they fold normally, so a long tool loop still folds.
 ///
 /// All corrections only move the cut **left** (more into the tail), so they compose; the result is
 /// a superset of the count tail and satisfies every invariant.
@@ -735,8 +743,8 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
         cut = cut.min(last_user);
     }
 
-    // (3) Keep the live turn whole (#333) — see `live_turn_start`.
-    if let Some(start) = live_turn_start(messages) {
+    // (3) Keep the step in flight whole (#333) — see `live_step_start`.
+    if let Some(start) = live_step_start(messages) {
         cut = cut.min(start);
     }
 
@@ -781,11 +789,12 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
 /// tool-heavy request. `estimate` is the caller's token ruler, so `jack-dynmem` stays free of a
 /// tokenizer dependency.
 ///
-/// #333: the cap is a **target, not a licence**. Nothing at or after [`live_turn_start`] is ever
-/// evicted — nor, when no live turn resolves, the newest `tool_use` unit. The tail may therefore
-/// end a call above the cap; [`kept_tail_tokens`] reports that overtake so the wiring can name it
-/// in `--debug`. Keeping one large read verbatim is always cheaper than dropping it and having the
-/// model read the same file again.
+/// #333: the cap is a **target, not a licence**. Nothing at or after [`live_step_start`] is ever
+/// evicted — the newest `tool_use` unit and the results that answer it. Settled rounds are evicted
+/// normally, so the cap still bounds a long tool loop; the tail may end a call above the cap only
+/// by the one step in flight, and [`kept_tail_tokens`] reports that overtake so the wiring can name
+/// it in `--debug`. Keeping one large read verbatim is always cheaper than dropping it and having
+/// the model read the same file again.
 pub fn trim_tail_to_cap<T: HistoryItem>(
     tail: &mut Vec<T>,
     tail_token_cap: usize,
@@ -797,11 +806,9 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
     let mut total: usize = tail.iter().map(&estimate).sum();
     let mut trimmed = 0;
     while total > tail_token_cap && tail.len() > 1 {
-        // #333: the floor the cap may not cross — the whole live turn, or (with no live ask in the
-        // tail) the newest tool round.
-        let protect_from = live_turn_start(&tail[..])
-            .or_else(|| tail.iter().rposition(|m| !m.tool_use_ids().is_empty()))
-            .unwrap_or(tail.len());
+        // #333: the floor the cap may not cross — the step in flight (the newest `tool_use` and the
+        // results answering it). Everything before it is settled and evictable.
+        let protect_from = live_step_start(&tail[..]).unwrap_or(tail.len());
         let use_ids = tail[0].tool_use_ids();
         // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
         // contiguous run of following items that answer it.
@@ -828,7 +835,7 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
             end
         };
         // Never consume the whole tail: the final item (the user's turn) always survives, and
-        // never consume anything the live turn still needs.
+        // never consume anything the step in flight still needs.
         if unit >= tail.len() || unit > protect_from {
             break;
         }
@@ -1448,11 +1455,13 @@ mod tests {
         assert_eq!(tail.as_slice(), &[TItem::UserText("the ask")]);
     }
 
-    /// #333: the tail cap may not evict anything the live turn produced. A turn that reads several
-    /// files larger than the cap must keep every result it has produced so far — dropping them is
-    /// the re-read loop (the model no longer sees that it read the file).
+    /// #333: the tail cap may not evict the result of the round **in flight** — the one the next
+    /// request is about to consume. A turn that reads several files larger than the cap must keep
+    /// the newest result verbatim; dropping it is the re-read loop (the model no longer sees that it
+    /// read the file). The **settled** rounds of the same turn are released normally: pinning them
+    /// would leave `older` empty and stop the fold from engaging at all.
     #[test]
-    fn a_fold_never_drops_a_read_the_live_turn_has_not_acted_on() {
+    fn a_fold_keeps_the_round_in_flight_and_releases_settled_ones() {
         const READS: [&str; 7] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6"];
         let mut history = vec![
             TItem::UserText("an earlier ask"),
@@ -1474,26 +1483,36 @@ mod tests {
             tail_count: 4,
             tail_token_cap: 8_000,
         };
-        // The count cut alone (keep 4) would strand most of the turn in `older`; the cut moves
-        // left to the live ask, so only the earlier turn folds away.
+        // The count cut keeps the newest round whole — `[use r6, result r6]` — plus the settled
+        // pair in front of it.
         let (older, mut tail) = split_tail_safe(&history, limits.tail_count);
-        assert_eq!(older.len(), 2, "only the earlier turn may go to `older`");
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("r5"),
+                TItem::ToolResult("r5"),
+                TItem::ToolUse("r6"),
+                TItem::ToolResult("r6"),
+            ],
+            "the cut lands on the round boundary, never inside a pair"
+        );
+        assert_eq!(older.len(), 13, "the earlier turns and settled rounds fold");
+        // The cap evicts the settled pair (10k tokens) and refuses to cross into the round in
+        // flight, so `r6` — the result the next request consumes — reaches the model verbatim.
         assert_eq!(
             trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
-            0,
-            "nothing of the live turn may be trimmed by the cap"
+            2,
+            "the settled pair must go; the round in flight must stay"
         );
-        for id in READS {
-            assert!(
-                tail.iter().any(|m| m == &TItem::ToolResult(id)),
-                "read {id} was folded away while the turn still needed it"
-            );
-        }
+        assert_eq!(
+            tail.as_slice(),
+            &[TItem::ToolUse("r6"), TItem::ToolResult("r6")]
+        );
         assert!(
-            kept_tail_tokens(&history, limits, estimate) > limits.tail_token_cap,
-            "the kept tail must be reported above the cap — that overtake is the live turn"
+            kept_tail_tokens(&history, limits, estimate) <= limits.tail_token_cap,
+            "with only the round in flight protected, the kept tail is back under the cap"
         );
-        // And the fold the agent actually performs keeps every read verbatim.
+        // And the fold the agent actually performs keeps that read verbatim.
         let mut cache = FoldCache::default();
         match fold_history(
             &main_thread(),
@@ -1505,21 +1524,22 @@ mod tests {
             &mut cache,
         ) {
             FoldOutcome::Folded { tail, .. } => {
-                for id in READS {
-                    assert!(
-                        tail.iter().any(|m| m == &TItem::ToolResult(id)),
-                        "fold_history dropped read {id}"
-                    );
-                }
+                assert_eq!(
+                    tail.last(),
+                    Some(&TItem::ToolResult("r6")),
+                    "fold_history must keep the round in flight"
+                );
             }
             other => panic!("expected a fold, got {other:?}"),
         }
     }
 
-    /// #333: the live turn is also never split by the COUNT ceiling — a turn longer than
-    /// `tail_count` messages keeps its ask and all of its rounds in the tail.
+    /// #333: the round in flight is never split by the COUNT ceiling — a burst of reads keeps its
+    /// newest `tool_use` and the result answering it in the tail, and the cut lands on a round
+    /// boundary so no `tool_result` is stranded without its request. The settled rounds of the same
+    /// turn fold normally, which is what lets a long loop fold at all.
     #[test]
-    fn split_tail_safe_never_splits_the_live_turn() {
+    fn split_tail_safe_never_splits_the_round_in_flight() {
         const READS: [&str; 12] = [
             "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
         ];
@@ -1533,29 +1553,37 @@ mod tests {
             history.push(TItem::ToolResult(id));
         }
         let (older, tail) = split_tail_safe(&history, 4);
-        assert_eq!(older.len(), 2, "the live turn start is the cut");
-        assert_eq!(tail[0], TItem::UserText("the live ask"));
-        for id in READS {
-            assert!(
-                tail.iter().any(|m| m == &TItem::ToolResult(id)),
-                "read {id} was stranded in `older`"
-            );
-        }
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("r10"),
+                TItem::ToolResult("r10"),
+                TItem::ToolUse("r11"),
+                TItem::ToolResult("r11"),
+            ],
+            "the cut lands on a round boundary; the pair in flight is whole"
+        );
+        assert!(
+            older.contains(&TItem::UserText("the live ask")),
+            "the settled rounds of the turn, ask included, may fold"
+        );
     }
 
-    /// #333: an injected meta turn is not the live turn — it must not widen the protected region
-    /// (a folded report or reminder is not the user's ask).
+    /// #333: the protected floor is the newest assistant item — an injected meta turn (a folded
+    /// report, or a #332 steering note) sits *after* it and must not move that floor.
     #[test]
-    fn live_turn_start_ignores_meta_and_textless_turns() {
+    fn live_step_start_names_the_newest_request() {
         let h = [
             TItem::UserText("the ask"),
             TItem::ToolUse("t1"),
             TItem::ToolResult("t1"),
             TItem::MetaUserText("a folded report"),
         ];
-        assert_eq!(live_turn_start(&h), Some(0));
+        assert_eq!(live_step_start(&h), Some(1));
         let only_tool_traffic = [TItem::ToolUse("t1"), TItem::ToolResult("t1")];
-        assert_eq!(live_turn_start(&only_tool_traffic), None);
+        assert_eq!(live_step_start(&only_tool_traffic), Some(0));
+        let no_request_yet = [TItem::UserText("a"), TItem::UserText("b")];
+        assert_eq!(live_step_start(&no_request_yet), None);
     }
 
     #[test]
