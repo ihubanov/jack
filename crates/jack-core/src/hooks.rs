@@ -115,7 +115,7 @@ impl HookPool {
 
     /// Queue `job` without waiting. `false` means the queue was full and the job was dropped.
     fn submit(&self, job: HookJob) -> bool {
-        let mut queue = self.inner.queue.lock().expect("hook queue poisoned");
+        let mut queue = self.inner.queue.lock_ok();
         if queue.jobs.len() >= self.depth {
             return false;
         }
@@ -128,10 +128,17 @@ impl HookPool {
 
 impl Drop for HookPool {
     fn drop(&mut self) {
-        let mut queue = self.inner.queue.lock().expect("hook queue poisoned");
-        queue.shutdown = true;
-        queue.jobs.clear();
-        drop(queue);
+        // #334: `shutdown` means "take no new work, finish what is queued", never "discard the
+        // queue". Workers pop before they test the flag (`worker_loop`), so leaving the queue
+        // intact drains it; the `Arc` each worker holds keeps `PoolInner` alive until the last
+        // queued job has run. The previous `jobs.clear()` here dropped every job a worker had not
+        // yet popped — that is the lost `PostToolUse` in pipeline 6824 job 106061. Dropping stays
+        // non-blocking, so a hook mid-flight can never stall teardown.
+        {
+            // #326: recovering, not `expect` — a poison here must not become a panic in `Drop`.
+            let mut queue = self.inner.queue.lock_ok();
+            queue.shutdown = true;
+        }
         self.inner.ready.notify_all();
     }
 }
@@ -139,15 +146,19 @@ impl Drop for HookPool {
 fn worker_loop(inner: Arc<PoolInner>) {
     loop {
         let job = {
-            let mut queue = inner.queue.lock().expect("hook queue poisoned");
+            let mut queue = inner.queue.lock_ok();
             loop {
+                // Pop FIRST: a job queued before shutdown must still run (#334).
                 if let Some(job) = queue.jobs.pop_front() {
                     break job;
                 }
                 if queue.shutdown {
                     return;
                 }
-                queue = inner.ready.wait(queue).expect("hook queue poisoned");
+                queue = inner
+                    .ready
+                    .wait(queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
         job();
@@ -982,6 +993,62 @@ mod tests {
             queued_ran.load(Ordering::SeqCst),
             1,
             "the queued job still runs after the worker is released"
+        );
+    }
+
+    /// #334: dropping the pool must not discard a job that is still queued. The old `Drop` called
+    /// `jobs.clear()`, so a `PostToolUse` submitted just before the turn's seam dropped its last
+    /// handle was lost outright — pipeline 6824 job 106061 held one record (`PreToolUse`) where the
+    /// turn had fired two.
+    ///
+    /// One worker, two jobs: the worker parks inside the first, so the second is provably still
+    /// queued when `drop(pool)` runs. With the `clear()` the second job never runs and the wait
+    /// below expires; with the drain it runs once the first is released. Deterministic in both
+    /// directions — no reliance on losing a scheduling race.
+    #[test]
+    fn dropping_the_pool_still_runs_the_jobs_it_left_queued() {
+        let pool = HookPool::new(1, 8);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::new(AtomicUsize::new(0));
+
+        let first_running = Arc::clone(&running);
+        let first_gate = Arc::clone(&gate);
+        assert!(pool.submit(Box::new(move || {
+            first_running.fetch_add(1, Ordering::SeqCst);
+            let mut open = first_gate.0.lock().expect("gate poisoned");
+            while !*open {
+                open = first_gate.1.wait(open).expect("gate poisoned");
+            }
+        })));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while running.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            1,
+            "the single worker must be parked in the first job"
+        );
+
+        let second_drained = Arc::clone(&drained);
+        assert!(pool.submit(Box::new(move || {
+            second_drained.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // Drop while the second job is demonstrably still queued.
+        drop(pool);
+
+        *gate.0.lock().expect("gate poisoned") = true;
+        gate.1.notify_all();
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while drained.load(Ordering::SeqCst) == 0 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            drained.load(Ordering::SeqCst),
+            1,
+            "a job queued when the pool was dropped must still run"
         );
     }
 
