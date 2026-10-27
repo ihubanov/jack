@@ -193,16 +193,26 @@ held session — forwards neither flag below (`main.rs:1515-1532`).
   `-p` turn (`turn.rs:371-375`); a held session ignores it (`turn.rs:75-77`). Today, therefore:
   **accepted and validated in every mode, enforced on `-p` turns only.**
 
-The second bullet records today's behaviour; it is not a recommendation, and it is silent — as of
-`0bffaeb9` the interactive launch drops the flag without a word. **Ruled change (not yet
-implemented): do not silently drop it.** The behaviour ruling is a *runtime notice*, not
-forwarding: an interactive launch emits `ignored: --json-schema is print-only` after startup
-validation passes, so a malformed value still refuses with the named error first. Forwarding the
-schema into interactive turns — option (b), constraining each turn — is **declined**. Authority for
-this ruling is the **Supervisor, under established fleet precedent — not an Operator ruling**;
-§9 records it as such. It is not observed behaviour: no such notice string exists anywhere under
-`crates/jack-cli/src/` at `0bffaeb9`, so this paragraph states the target, and does not contradict
-the "today" sentence above it.
+The second bullet records the flag's pre-#329 behaviour; it is not a recommendation. The old
+silence at `0bffaeb9` was **ruled out** — the interactive launch no longer drops the flag without
+a word. It now emits `ignored: --json-schema is print-only` after startup validation passes, so a
+malformed value still refuses with the named error first. This is a *runtime notice*, not
+forwarding. Forwarding the schema into interactive turns — option (b),
+constraining each turn — is **declined**. Authority for this ruling is the **Supervisor, under
+established fleet precedent — not an Operator ruling**; §9 records it as such. The notice is
+**observed**, not a target, at `db3a28b7` (merge) / `c63d457e` (branch head, tree-identical): a
+launch that supplies a flag the interactive path cannot honour emits it on stderr;
+`crates/jack-cli/src/main.rs:1682` prints it from `announce_interactive_ignores` (called at
+`main.rs:1235`). The paired tests assert both directions:
+`interactive_announces_each_flag_it_cannot_honour` (`crates/jack-cli/tests/cli.rs:1450-1451`)
+asserts exact-line equality against real child stderr for all four notices, and
+`print_run_does_not_announce_those_flags` (`cli.rs:1490-1491`) asserts no `ignored:` line at all
+on the print path (`:1511-1514`), which makes the notice a gate on the interactive path rather
+than on whether a flag has a consumer: `--name` has no print consumer either (`:1505-1506`).
+Executed green in the `test` job at `db3a28b7`. The flag stays accepted (no error), so a refusal
+would break habit-passers, but it is never silently dropped; the mechanism at `cli.rs:1445-1449`
+names `--mcp-config /nonexistent-329-xyz.json`, a deterministic early exit after the notices
+that touches no terminal, provider, or trust prompt (identical under every feature set).
 
 **Constraint — the `--print` qualifier never reaches `--help`.** The `(only with --print)` wording
 lives in this page and in the runtime notice, and nowhere else. It must **not** be added to
@@ -422,13 +432,16 @@ fixtures captured before this date need re-capture.
 - **Runtime (non-parser) exit codes** — not reproduced; see §5 note.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
-- **`--json-schema` in an interactive session — ruled; not reproduced.** The observed help text does
+- **`--json-schema` in an interactive session — observed.** The observed help text does
   **not** qualify the flag with `--print` (unlike `--fallback-model`), so the contract is silent on
-  interactive mode; the §3 note at `c05ab967` therefore *records* what the CLI does today
+  interactive mode; the §3 note at `c05ab967` therefore *records* what the CLI did at that rev
   (validated at startup in every mode, enforced on `-p` turns only, and silently dropped by the
-  interactive launch). **The silence is ruled out**: an interactive launch is to emit
-  `ignored: --json-schema is print-only` after startup validation. Forwarding the schema so it
+  interactive launch). **The silence was ruled out**: an interactive launch emits
+  `ignored: --json-schema is print-only` on stderr for a supplied flag it cannot honour; the flag
+  stays accepted (no error). Forwarding the schema so it
   constrains each interactive turn — option (b) — is **declined**. Authority: **Supervisor ruling
-  under fleet precedent — not an Operator ruling.** The notice is **not implemented** at
-  `0bffaeb9` (no such string under `crates/jack-cli/src/`); it is a target for #329, and the page
-  will record it as observed only once a tree carries it.
+  under fleet precedent — not an Operator ruling.** The notice is **observed** at `db3a28b7`
+  (merge) / `c63d457e` (branch head, tree-identical): `crates/jack-cli/src/main.rs:1682` prints
+  it, and `interactive_announces_each_flag_it_cannot_honour` (`cli.rs:1450-1451`) asserts exact-line
+  equality against real child stderr for all four notices; its negative partner
+  `print_run_does_not_announce_those_flags` (`:1490-1491`) asserts no notice at all on the print path.
