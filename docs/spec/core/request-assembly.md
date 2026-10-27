@@ -106,7 +106,7 @@ the recalled block's text (the per-item seam is the badge suffix, `agent.rs:3684
 
 | arm | sha | job | result |
 |---|---|---|---|
-| RED (arm A) | `a0e8ed48` | — | pending measurement; recorded here with the CI job id when the case's first pipeline runs |
+| RED (arm A) | `a0e8ed48` | CI job 107051 (pipeline 6871 `build`, artifact `jack-v0.2.0-ga0e8ed481-linux-x64.tar.gz`) | **measured** — 12 Read rounds against the recording stub, then `FAIL arm A: the current user message is not present verbatim as a user-role text block in the last request (3 messages, 1 text block(s))`. The fail-closed fold arm did **not** fire, so the fold did engage: the ask is missing from a request that already carries a recalled block |
 | GREEN | core #337 fix sha | — | not measured; requires the shipped predicate literal |
 
 The case stays `pending` until core's #337 commit fills `expect.recalled_past_literal` and sets
