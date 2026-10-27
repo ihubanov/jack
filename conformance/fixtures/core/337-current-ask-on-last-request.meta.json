@@ -1,0 +1,21 @@
+{
+  "name": "jack-337-current-ask-on-last-request",
+  "kind": "wire",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/request-assembly.md §#337",
+  "wire": {
+    "prompt": "Session 3 findings only: read the seven s3-*.md reports and append a findings section to jack-cli.md. Write after every two files, then end the turn with the top 3 new findings.",
+    "tool_name": "Read",
+    "tool_rounds": 12,
+    "read_bytes": 20000,
+    "final_text": "done",
+    "timeout_s": 240
+  },
+  "expect": {
+    "current_ask_in_last_request": true
+  },
+  "reason": "core #337 slice unlanded (no fix sha yet): arm A is pinned at a0e8ed48 and measured RED there (see docs/spec/core/request-assembly.md §6). Flip = the commit that lands core's #337 fix sets status=active after arm A greens. Arm B (an older, memory-recalled prompt marked past) is NOT yet pinned: it waits for core's predicate literal + anchor.",
+  "notes": "Docs/spec/core/request-assembly.md carries the observed symptom (session JSONL eea2e1b2 L3/L64/L87/L93) and the measured negative that the JSONL does not persist request bodies. The driver is `kind:wire` in conformance/runner.py; it runs jack -p against a recording stub gateway on 127.0.0.1."
+}
