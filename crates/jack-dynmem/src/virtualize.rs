@@ -717,9 +717,8 @@ pub fn live_step_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
 }
 
 /// #339: how many of the most recent **tool rounds** a fold keeps verbatim, the round in flight
-/// included. The number matches the reference harness's micro-compaction — "replace all but the
-/// most-recent N (5) bulky results" (`docs/AGENTIC_HARNESS_SPEC.md` §5) — so Jack keeps the same
-/// working set the predecessor keeps.
+/// included. The number matches the micro-compaction policy in `docs/AGENTIC_HARNESS_SPEC.md` §5 —
+/// "replace all but the most-recent N (5) bulky results" — so Jack keeps that working set.
 ///
 /// #333 protected only the round in flight: the result the *next* request consumes. That is not
 /// enough for the read-then-write turn the live repro ran. Each new read settles the previous one,
@@ -1546,7 +1545,11 @@ mod tests {
         // The count cut keeps the whole burst; the token trim then releases the rounds outside the
         // five-round window and refuses to cross into it.
         let (older, mut tail) = split_tail_safe(&history, limits.tail_count);
-        assert_eq!(older.len(), 1, "only the earlier ask folds on the count cut");
+        assert_eq!(
+            older.len(),
+            1,
+            "only the earlier ask folds on the count cut"
+        );
         assert_eq!(
             trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
             6,
@@ -2044,7 +2047,10 @@ mod tests {
         }
         tail.push(TItem::UserText("a later ask"));
         let trimmed = trim_tail_to_cap(&mut tail, 2, unit_estimate);
-        assert_eq!(trimmed, 3, "the oldest text item and the settled pair leave whole");
+        assert_eq!(
+            trimmed, 3,
+            "the oldest text item and the settled pair leave whole"
+        );
         assert_eq!(tail.first(), Some(&TItem::ToolUse("t1")));
         assert!(
             tail.iter().any(|m| m.tool_result_ids().contains(&"t1")),

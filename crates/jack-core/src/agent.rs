@@ -7418,11 +7418,13 @@ mod tests {
         }
         // The fold really engaged: the last request carries the stable recall attachment.
         assert!(
-            requests.last().is_some_and(|r| r.messages.first().is_some_and(|m| {
-                m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
-                })
-            })),
+            requests
+                .last()
+                .is_some_and(|r| r.messages.first().is_some_and(|m| {
+                    m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                    })
+                })),
             "the last request must be folded — otherwise this arm proves nothing"
         );
         // ...and it stays BOUNDED: the window is five rounds, not the whole turn, so the first
