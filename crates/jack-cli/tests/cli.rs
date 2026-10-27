@@ -31,6 +31,23 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
+/// Like [`run`], against a scratch config home: a machine's own settings/plugins must not add a
+/// stderr line the exact-string assertions would then see (#329).
+fn run_isolated(args: &[&str]) -> (Option<i32>, String, String) {
+    let home = scratch("isolated");
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .args(args)
+        .output()
+        .expect("run jack");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 #[test]
 fn version_prints_a_jack_version_and_exits_zero() {
     for flag in ["--version", "-v", "-V"] {
@@ -1422,5 +1439,77 @@ fn herdr_register_refuses_without_a_pane_178() {
     assert!(
         stderr.contains("needs a pane id: set HERDR_PANE_ID or pass --pane"),
         "{stderr:?}"
+    );
+}
+
+// #329 item 2: an interactive launch that supplies a flag it cannot honour SAYS SO, once, on
+// stderr. The flag stays accepted (users already pass it, so a refusal would break
+// habit-passers) — but it is never silently dropped. `--mcp-config` names a missing file, which
+// is a deterministic early exit AFTER the notices, so this arm never reaches a terminal, a
+// provider, or the trust prompt and is identical under every feature set.
+#[test]
+fn interactive_announces_each_flag_it_cannot_honour() {
+    let (code, stdout, stderr) = run_isolated(&[
+        "--json-schema",
+        "{}",
+        "--name",
+        "peer-xyz",
+        "--messaging-socket-path",
+        "/tmp/jack-329-nonexistent.sock",
+        "--fallback-model",
+        "some-model",
+        "--mcp-config",
+        "/nonexistent-329-xyz.json",
+    ]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    for line in [
+        "ignored: --json-schema is print-only",
+        "ignored: --name applies to held sessions only",
+        "ignored: --messaging-socket-path applies to held sessions only",
+        "ignored: --fallback-model applies to print and held sessions only",
+    ] {
+        assert!(
+            stderr.lines().any(|l| l == line),
+            "missing {line:?} in {stderr:?}"
+        );
+    }
+    // A notice, not a refusal: none of the four is named as an error.
+    assert!(
+        !stderr.contains("error: --json-schema")
+            && !stderr.contains("error: --name")
+            && !stderr.contains("error: --messaging-socket-path")
+            && !stderr.contains("error: --fallback-model"),
+        "{stderr:?}"
+    );
+}
+
+// The negative control: a `-p` run supplies the same flags and gets NO notice — the print path
+// silently accepts them instead of announcing. Without this arm a notice
+// printed on every launch would pass.
+#[test]
+fn print_run_does_not_announce_those_flags() {
+    let (code, _stdout, stderr) = run(&[
+        "-p",
+        "hi",
+        "--json-schema",
+        "{}",
+        "--name",
+        "peer-xyz",
+        "--fallback-model",
+        "some-model",
+        "--mcp-config",
+        "/nonexistent-329-xyz.json",
+    ]);
+    assert_eq!(code, Some(1));
+    // `--name` has no print consumer either, so its silence proves the notice is gated on the
+    // INTERACTIVE path, not on whether the flag has somewhere to be consumed.
+    assert!(
+        !stderr.contains("ignored: --name"),
+        "a print run must not announce --name: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("ignored:"),
+        "unexpected notice in {stderr:?}"
     );
 }

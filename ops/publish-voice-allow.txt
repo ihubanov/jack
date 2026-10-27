@@ -82,7 +82,7 @@ crates/jack-sage/src/wire.rs:592	Default key FILENAME, observed on the peer's in
 # carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
 # captured directory name the load path must open, so the value cannot live anywhere else.
 crates/jack-cli/src/plugin_cmd.rs:228	`PLUGIN_MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the load path builds from it
-crates/jack-cli/tests/cli.rs:293	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const
+crates/jack-cli/tests/cli.rs:310	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const. Re-landed from :293 after the #329 item-2 arms added lines above it
 # ---------------------------------------------------------------------------------------------
 # jack-core — the #303 S1 enforcement gate refuses "doing it here" tools. An MCP server id is an
 # EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not

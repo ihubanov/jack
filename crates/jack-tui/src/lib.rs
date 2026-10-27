@@ -400,6 +400,30 @@ pub enum InputEvent {
         /// Whether the human accepted the opt-in.
         accepted: bool,
     },
+    /// A **fatal input failure** (#329): the terminal could not be read, so no further keystroke
+    /// can arrive and the session cannot continue. Distinct from [`InputEvent::Quit`], which is
+    /// the human asking to leave — a session that ends because its input stream died must not
+    /// report success. `reason` carries the plain-English cause.
+    Fatal {
+        /// The cause of the failure.
+        reason: String,
+    },
+}
+
+/// #329: the interactive session's exit status.
+///
+/// `None` is a normal end — the human quit, or the composer was closed — and is success.
+/// `Some(cause)` means the session ended because its input stream failed; the cause is the
+/// reason to report, and the status is 1.
+///
+/// A turn that failed *mid-session* is deliberately NOT folded in here: the session is still
+/// alive and the user can retry, so only a failure that ENDS the session decides the status.
+pub fn interactive_exit_code(failed: Option<&str>) -> u8 {
+    if failed.is_some() {
+        1
+    } else {
+        0
+    }
 }
 
 /// A request for the user to approve or deny an action before it runs.
@@ -509,6 +533,34 @@ mod tests {
         };
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["outcome"]["denied"]["reason"], "outside workspace");
+    }
+
+    /// #329: only a session that ENDED on an input failure reports failure. A clean quit (`None`)
+    /// is success; any recorded cause is 1. The `None` arm is what a normal Ctrl-D/`/exit` takes,
+    /// so this is not a dead path.
+    #[test]
+    fn interactive_exit_code_is_zero_only_without_a_failure_cause() {
+        assert_eq!(interactive_exit_code(None), 0);
+        assert_eq!(interactive_exit_code(Some("terminal input: EIO")), 1);
+    }
+
+    /// #329: the split is real on the wire too — `Quit` and `Fatal` are distinct tags, and a
+    /// fatal carrying a cause round-trips as a fatal (not a quit), keeping the text.
+    #[test]
+    fn fatal_input_event_is_distinct_from_quit() {
+        let quit = serde_json::to_value(InputEvent::Quit).unwrap();
+        let fatal = serde_json::to_value(InputEvent::Fatal {
+            reason: "terminal input: EIO".into(),
+        })
+        .unwrap();
+        assert_eq!(quit["type"], "quit");
+        assert_eq!(fatal["type"], "fatal");
+        assert_eq!(
+            serde_json::from_value::<InputEvent>(fatal).unwrap(),
+            InputEvent::Fatal {
+                reason: "terminal input: EIO".into()
+            }
+        );
     }
 
     #[test]
