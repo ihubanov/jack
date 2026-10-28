@@ -20,7 +20,14 @@
 //! - the documented write-capable `find` predicates (`-exec`, `-delete`, …) and write-capable
 //!   `git` subcommands are refused;
 //! - an allowlisted command is not invoked with one of its own write-capable options
-//!   ([`WRITE_OPTIONS`]: `git`'s `--output`, `xxd`'s `-r`) — the write-flag hole of issue #246.
+//!   ([`WRITE_OPTIONS`]: `git`'s `--output`, `xxd`'s `-r`) — the write-flag hole of issue #246;
+//! - no segment carries a leading `VAR=value` assignment — it is the `env` wrapper with no
+//!   command name to refuse, and it can point an allowlisted name at a different binary
+//!   (`PATH=/tmp/evil ls`, `LD_PRELOAD=…`);
+//! - the command is a bare name, not a path — a command word containing `/` is refused, so a
+//!   planted `./ls` does not inherit `ls`'s verdict;
+//! - tokens are compared with shell quote and escape removal applied, so a quoted predicate or
+//!   option (`find . "-delete"`, `git diff "--output=x"`) does not slip past an equality rule.
 //!
 //! Default-deny is deliberate: these types *are* the harness's read-only posture, so an
 //! unrecognised command fails closed rather than being trusted. The **documented** read-only
@@ -30,10 +37,13 @@
 //! ## Scope / limits
 //!
 //! The classifier is a **best-effort syntactic** guard, not a shell parser: quoting is honoured
-//! when splitting segments and detecting redirection, but a command can still write through a
-//! channel this list does not name (e.g. a language runtime reached by a bare-name command that
-//! is *not* allowlisted is refused, which is the common case; the residual risk is an allowlisted
-//! command taking a write-capable flag **not** named in [`WRITE_OPTIONS`]). It is a safety net
+//! when splitting segments and detecting redirection, and quote/escape removal is applied before
+//! tokens are compared against the allowlists, so a benign quoted argument that happens to spell a
+//! refused predicate (`find . -name '-delete'`) is refused too — over-refusal in the safe
+//! direction. A command can still write through a channel this list does not name (e.g. a language
+//! runtime reached by a bare-name command that is *not* allowlisted is refused, which is the
+//! common case; the residual risk is an allowlisted command taking a write-capable flag **not**
+//! named in [`WRITE_OPTIONS`]). It is a safety net
 //! over the documented contract, not a kernel boundary — the sandbox (`jack-sandbox`) remains the
 //! enforcement of last resort.
 
@@ -304,27 +314,48 @@ fn scan(command: &str) -> Scan {
     }
 }
 
+/// `token` with shell quoting and backslash escapes removed, for comparing against the allowlists.
+///
+/// The shell performs quote and escape removal before it runs a command, so `"-delete"`,
+/// `'-delete'` and `\-delete` all reach `find` as exactly `-delete`. Comparing the raw token lets
+/// any of them slip past an equality rule (issue #352). Removing every quote and backslash
+/// over-approximates the shell's word — a quote with no closing pair is dropped too — so a benign
+/// quoted argument that spells a refused token is refused; that errs in the safe direction.
+fn unquote(token: &str) -> String {
+    token
+        .chars()
+        .filter(|c| *c != '\'' && *c != '"' && *c != '\\')
+        .collect()
+}
+
 /// Whether one pipeline / sequence segment is a read-only invocation.
 fn segment_is_read_only(segment: &str) -> bool {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    // Skip leading `VAR=value` environment assignments (`FOO=bar ls`).
-    let mut idx = 0;
-    while idx < tokens.len() && is_assignment(tokens[idx]) {
-        idx += 1;
-    }
-    let Some(&word) = tokens.get(idx) else {
+    // Compare the dequoted token, or quoting one character defeats every equality rule below
+    // (issue #352).
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    let Some(word) = tokens.first() else {
         return true; // an empty segment (`;;`) imposes nothing
     };
-    // A path (`/bin/ls`) is judged by its basename.
-    let word = word.rsplit('/').next().unwrap_or(word);
-    let args = &tokens[idx + 1..];
-    if has_write_option(word, args) {
+    // #352: a leading `VAR=value` is the `env` wrapper with no command name to refuse. It can
+    // point an allowlisted name at a different binary (`PATH=/tmp/evil ls`, `LD_PRELOAD=…`), so
+    // refuse the segment instead of skipping the assignment and judging only the command word.
+    if is_assignment(word) {
         return false;
     }
-    match word {
-        "git" => git_is_read_only(args),
+    // #352: judge a command by NAME, not by a path's basename. A planted executable (`./ls`,
+    // `/tmp/attacker/ls`) must not inherit `ls`'s verdict, and a read-only invocation has no
+    // need to name its command by path.
+    if word.contains('/') {
+        return false;
+    }
+    let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    if has_write_option(word, &args) {
+        return false;
+    }
+    match word.as_str() {
+        "git" => git_is_read_only(&args),
         "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
-        _ => READ_ONLY_COMMANDS.contains(&word),
+        _ => READ_ONLY_COMMANDS.contains(&word.as_str()),
     }
 }
 
@@ -460,6 +491,38 @@ mod tests {
             "env rm -f src/main.rs",
             "ls | xargs rm",
             "echo `pwned > x`",
+        ] {
+            assert!(
+                !is_read_only_command(command),
+                "should be refused: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoting_or_a_path_or_an_assignment_does_not_buy_an_allow() {
+        // #352: each shape below was APPROVED by the pre-fix classifier. A quoted token kept its
+        // quotes and so missed every equality rule; a leading assignment was skipped and only the
+        // allowlisted name was judged; a command word was judged by its basename, so any path was
+        // trusted. The shell strips quotes/escapes and applies the assignment, so each of these
+        // really writes, execs, or runs a different binary.
+        for command in [
+            // quoting (or escaping) defeats token equality — the shell removes it first
+            r#"find . "-delete""#,
+            r#"find . "-exec" rm {} ;"#,
+            r#"git diff "--output=/tmp/pwn""#,
+            r#"git log "--output" /tmp/pwn"#,
+            r#"xxd "-r" dump.hex out.bin"#,
+            r#"find . \-delete"#,
+            // a leading `VAR=value` is the `env` wrapper without a command name to refuse
+            "PATH=/tmp/evil ls",
+            "LD_PRELOAD=/tmp/x.so cat f",
+            "GIT_EXTERNAL_DIFF=/tmp/x git log -p",
+            "RIPGREP_CONFIG_PATH=/tmp/cfg rg x",
+            // a command judged by basename trusts any planted executable
+            "./ls",
+            "/tmp/attacker/ls",
+            "/tmp/attacker/find .",
         ] {
             assert!(
                 !is_read_only_command(command),
