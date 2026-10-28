@@ -1696,9 +1696,10 @@ test-macos-census:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes: *rust-inputs
-    # An MR only pays for this when it touches the `/proc` set (derived with
-    # `git grep -l /proc crates/`, not recited), or the CI file itself so the MR that changes THIS
-    # job exercises it rather than main after the fact.
+    # An MR only pays for this when it touches a target this job runs — the `/proc` set
+    # (`git grep -l /proc crates/`) UNION the python3 stand-in scripts
+    # (`git grep -l '#!/usr/bin/env python3' crates/jack-cli/tests`, which is FOUR files, not three) —
+    # or the CI file itself, so the MR that changes THIS job exercises it rather than main after the fact.
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - "crates/jack-peer/**/*"
@@ -1707,6 +1708,7 @@ test-macos-census:
         - "crates/jack-cli/tests/sage_later_agent.rs"
         - "crates/jack-cli/tests/sage_node_signal.rs"
         - "crates/jack-cli/tests/sage_setup.rs"
+        - "crates/jack-cli/tests/sage_wipe_empties.rs"
         - "crates/jack-core/src/dynmem.rs"
         - ".gitlab-ci.yml"
   script:
@@ -1714,7 +1716,10 @@ test-macos-census:
     - uname -m
     - 'rustc --version || true'
     - 'cargo --version || echo "NO CARGO ON PATH — the census cannot run, and that is the finding"'
-    - 'python3 --version || echo "NO PYTHON3 — the three integration targets will be UNMEASURED"'
+    # The stand-in nodes pin PATH=/usr/bin:/bin, so `#!/usr/bin/env python3` resolves only there —
+    # print what actually exists rather than inferring it from a version string.
+    - 'ls -l /usr/bin/python3 /bin/python3 2>&1 || true'
+    - 'python3 --version || echo "NO PYTHON3 — the four integration targets will be UNMEASURED"'
     - |
       set +e
       FAIL=0
@@ -1744,8 +1749,9 @@ test-macos-census:
         run later  -p jack-cli --test sage_later_agent --no-fail-fast
         run signal -p jack-cli --test sage_node_signal --no-fail-fast
         run setup  -p jack-cli --test sage_setup --no-fail-fast
+        run wipe   -p jack-cli --test sage_wipe_empties --no-fail-fast
       else
-        echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup did not run"
+        echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup / sage_wipe_empties did not run"
       fi
       echo "=== CENSUS-VERDICT $([ "$FAIL" -eq 0 ] && echo all-suites-rc0 || echo some-suite-red) ==="
       exit $FAIL
