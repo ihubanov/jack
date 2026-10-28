@@ -6480,6 +6480,117 @@ fn accept_306_live_status_lines_show_running_children() {
     );
 }
 
+/// #370 — each running sub-agent is ONE row, with its own elapsed time and its own tool count.
+///
+/// The defect was two producers writing one list under different keys: the lead's `Agent` dispatch
+/// (keyed by the model's tool-use id) and the child's own `AgentStarted` (keyed by a fresh spawn
+/// id). One child therefore drew twice — a dispatch row frozen at `0 tools` beside the real row —
+/// and the elapsed figure was the row's own age rather than the run's duration. Two children are
+/// dispatched in the same turn and read while BOTH are still running (their final replies are
+/// held): the grid must hold exactly two agent rows, each naming its own brief, each carrying its
+/// own tool count, and each showing an elapsed within a second of the real time since that
+/// child's first model call.
+#[test]
+fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
+    let _serial = pty_lock();
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), Duration::from_secs(12)),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            // Held, so the lead's turn is still in flight while the background children report
+            // their tool calls (#319 keeps the live channel open for the turn only).
+            GatewayReply::held(text_turn_body("Both are working."), Duration::from_secs(8)),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("370-rows");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+
+    // The clock the row's elapsed figure must measure against: both children have made their
+    // first model call, so each child has started (the poll is 25 ms).
+    let both_ran = sess.wait_until(|_| {
+        let log = log.lock().unwrap();
+        log.child_calls("child-a") >= 1 && log.child_calls("child-b") >= 1
+    });
+    let started = Instant::now();
+    assert!(
+        both_ran,
+        "the two scripted children never both called the model:\n{}",
+        sess.grid_text()
+    );
+
+    let both_tooled = sess.wait_until(|s| {
+        let grid = s.grid_text();
+        grid.matches("\u{b7} 1 tools").count() == 2
+            && grid.contains(BRIEF_A)
+            && grid.contains(BRIEF_B)
+    });
+    assert!(
+        both_tooled,
+        "two running children did not each show one tool:\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let grid = sess.grid_text();
+    let rows: Vec<&str> = grid
+        .lines()
+        .filter(|line| line.contains("\u{21e2} agent:"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "two running sub-agents must be TWO rows — a dispatch row beside the child's own row is \
+         the #370 duplicate:\n{grid}"
+    );
+    for (brief, other) in [(BRIEF_A, BRIEF_B), (BRIEF_B, BRIEF_A)] {
+        let row = rows
+            .iter()
+            .find(|line| line.contains(brief))
+            .unwrap_or_else(|| panic!("no agent row names its own brief {brief:?}:\n{grid}"));
+        assert!(
+            !row.contains(other),
+            "one row carries both briefs, so the two children collapsed into one:\n{grid}"
+        );
+        assert!(
+            row.contains("\u{b7} 1 tools"),
+            "the row for {brief:?} does not carry its own tool count:\n{grid}"
+        );
+        let drawn = row
+            .split('\u{b7}')
+            .next()
+            .map(str::trim_end)
+            .and_then(|head| head.rsplit_once(' '))
+            .and_then(|(_, secs)| secs.strip_suffix('s'))
+            .and_then(|secs| secs.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("the row for {brief:?} shows no elapsed seconds:\n{grid}"));
+        let real = started.elapsed().as_secs_f64();
+        assert!(
+            (drawn - real).abs() <= 1.0,
+            "the elapsed figure for {brief:?} is {drawn}s but the child has been running \
+             {real:.1}s — the row reports its own age, not the run (#370):\n{grid}"
+        );
+    }
+}
+
 /// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.

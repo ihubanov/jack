@@ -263,12 +263,28 @@ struct AgentRow {
     kind: String,
     label: String,
     started: Instant,
+    /// When the row stopped: `None` while it runs, `Some(_)` once it finishes (#370). The elapsed
+    /// figure is measured to this instant, not to the frame clock, so a finished child reports the
+    /// duration it actually took instead of its age.
+    finished_at: Option<Instant>,
     /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
     finished: Option<bool>,
+    /// Whether the child's own `AgentStarted` has adopted this row (#370). A row is created by the
+    /// lead's `Agent` dispatch and adopted by the child's real id; a dispatch that never produced a
+    /// child (a failed spawn) keeps `spawned == false` and is closed by the call's own outcome.
+    spawned: bool,
     /// Child tool calls, newest last (the `├─`/`└─` rows).
     children: Vec<String>,
     /// How many tools the child has called — the tree's count figure.
     tools: usize,
+}
+
+impl AgentRow {
+    /// Seconds drawn in the tree: the run's real duration once it finished, its age while live.
+    fn elapsed_secs(&self) -> f64 {
+        let end = self.finished_at.unwrap_or_else(Instant::now);
+        end.saturating_duration_since(self.started).as_secs_f64()
+    }
 }
 
 /// The full output of one finished card, open in the expand pager (#319).
@@ -2146,12 +2162,17 @@ impl<B: Backend> TuiUi<B> {
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| input.get("prompt").and_then(serde_json::Value::as_str))
                 .unwrap_or("");
+            // #370: this row is provisional. The lead's dispatch speaks under the model's tool-use
+            // id, while the child announces itself under a fresh spawn id, so the two can only be
+            // one row if the child's `AgentStarted` adopts this one (see the `AgentStarted` arm).
             self.agent_rows.lock().unwrap().push(AgentRow {
                 agent_id: call_id.to_string(),
                 kind: kind.to_string(),
                 label: truncate_label(label),
                 started: Instant::now(),
+                finished_at: None,
                 finished: None,
+                spawned: false,
                 children: Vec::new(),
                 tools: 0,
             });
@@ -2199,11 +2220,18 @@ impl<B: Backend> TuiUi<B> {
                 .position(|c| c.call_id == call_id)
                 .map(|i| cards.remove(i))
         };
-        // A sub-agent row completes in the tree instead of leaving a transcript badge.
+        // A sub-agent row completes in the tree instead of leaving a transcript badge. Only a row
+        // the child never adopted is closed here (#370): once `spawned`, this event is the *dispatch
+        // call* returning — at once for a background child — and the child's own `AgentFinished`
+        // owns the row's outcome.
         {
             let mut agents = self.agent_rows.lock().unwrap();
-            if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == call_id) {
+            if let Some(agent) = agents
+                .iter_mut()
+                .find(|a| !a.spawned && a.agent_id == call_id)
+            {
                 agent.finished = Some(matches!(outcome, crate::ToolOutcome::Ok { .. }));
+                agent.finished_at = Some(Instant::now());
             }
         }
         let Some(card) = card else { return };
@@ -2522,7 +2550,7 @@ impl<B: Backend> TuiUi<B> {
                         None => (
                             format!(
                                 "\u{2596} {:.0}s \u{b7} {} tools",
-                                agent.started.elapsed().as_secs_f64(),
+                                agent.elapsed_secs(),
                                 agent.tools
                             ),
                             plain,
@@ -2530,7 +2558,7 @@ impl<B: Backend> TuiUi<B> {
                         Some(true) => (
                             format!(
                                 "\u{2714} {:.0}s \u{b7} {} tools",
-                                agent.started.elapsed().as_secs_f64(),
+                                agent.elapsed_secs(),
                                 agent.tools
                             ),
                             success,
@@ -2538,7 +2566,7 @@ impl<B: Backend> TuiUi<B> {
                         Some(false) => (
                             format!(
                                 "\u{2718} {:.0}s \u{b7} {} tools",
-                                agent.started.elapsed().as_secs_f64(),
+                                agent.elapsed_secs(),
                                 agent.tools
                             ),
                             failure,
@@ -4240,6 +4268,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.set_status(String::new());
                 *self.working.lock().unwrap() = Some((turn, TurnMetrics::default()));
                 *self.turn_started.lock().unwrap() = Some(Instant::now());
+                // #370: the tree is a liveness cue for THIS turn. A finished child's row would
+                // otherwise sit in the pane for the rest of the session, reappearing beside every
+                // later spawn — the row that showed an hours-old "elapsed".
+                self.agent_rows
+                    .lock()
+                    .unwrap()
+                    .retain(|a| a.finished.is_none());
                 self.seal_assistant_block();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
@@ -4377,16 +4412,34 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 label,
             } => {
                 let mut agents = self.agent_rows.lock().unwrap();
+                // A repeated lifecycle event for a child already in the tree changes nothing.
                 if !agents.iter().any(|a| a.agent_id == agent_id) {
-                    agents.push(AgentRow {
-                        agent_id,
-                        kind,
-                        label: truncate_label(&label),
-                        started: Instant::now(),
-                        finished: None,
-                        children: Vec::new(),
-                        tools: 0,
-                    });
+                    if let Some(row) = agents
+                        .iter_mut()
+                        .rev()
+                        .find(|a| !a.spawned && a.finished.is_none())
+                    {
+                        // #370: adopt the provisional dispatch row instead of appending a second
+                        // one. The spawn id is the identity every later child event carries, and
+                        // the child's own start is the clock the row should show.
+                        row.agent_id = agent_id;
+                        row.kind = kind;
+                        row.label = truncate_label(&label);
+                        row.started = Instant::now();
+                        row.spawned = true;
+                    } else {
+                        agents.push(AgentRow {
+                            agent_id,
+                            kind,
+                            label: truncate_label(&label),
+                            started: Instant::now(),
+                            finished_at: None,
+                            finished: None,
+                            spawned: true,
+                            children: Vec::new(),
+                            tools: 0,
+                        });
+                    }
                 }
             }
             UiEvent::AgentToolCall {
@@ -4414,6 +4467,8 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.finished = Some(ok);
+                    // #370: the elapsed figure is the child's run time, so it stops here.
+                    agent.finished_at = Some(Instant::now());
                 }
             }
             UiEvent::Notice { message, .. } => {
@@ -5265,22 +5320,30 @@ mod tests {
     async fn the_agent_tree_shows_a_live_row_then_a_one_line_summary() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // #370: the dispatch speaks under the model's tool-use id and the child under its own spawn
+        // id — the two must still be ONE row, so this test uses two different ids on purpose.
         ui.emit(UiEvent::ToolCallRequested {
             turn: 1,
-            call_id: "agent1".into(),
+            call_id: "toolu_agent1".into(),
             name: "Agent".into(),
             input: serde_json::json!({"subagent_type": "Explore", "description": "map jack-core"}),
         })
         .await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
         ui.emit(UiEvent::AgentToolCall {
-            agent_id: "agent1".into(),
+            agent_id: "spawn-1".into(),
             call_id: "child1".into(),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "src/agent.rs"}),
         })
         .await;
         ui.emit(UiEvent::AgentToolCall {
-            agent_id: "agent1".into(),
+            agent_id: "spawn-1".into(),
             call_id: "child2".into(),
             name: "Bash".into(),
             input: serde_json::json!({"command": "grep -n \"fn run\""}),
@@ -5300,14 +5363,20 @@ mod tests {
             running.contains("^K stop background agents"),
             "the live tree must advertise the stop key: \n{running}"
         );
+        assert_eq!(
+            running.matches("\u{21e2} agent:").count(),
+            1,
+            "one sub-agent is one row, not a dispatch row plus a spawn row (#370): \n{running}"
+        );
         ui.emit(UiEvent::AgentFinished {
-            agent_id: "agent1".into(),
+            agent_id: "spawn-1".into(),
             ok: true,
         })
         .await;
-        // The tool call itself also finishes (the Agent tool's report), which closes the row.
+        // The dispatch call also finishes (the Agent tool's report). It must not reopen or double
+        // the row the child already owns.
         ui.emit(UiEvent::ToolCallFinished {
-            call_id: "agent1".into(),
+            call_id: "toolu_agent1".into(),
             outcome: crate::ToolOutcome::Ok {
                 content: "report".into(),
                 data: None,
