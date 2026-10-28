@@ -429,15 +429,35 @@ run_session() {
             # that very port, and a single snapshot cannot tell "never bound" from "not yet bound".
             # The arm asserts on the union of the samples and names the first one that carried the
             # port, so a red is decidable from the trace alone.
-            local k=0 first_hit=""
+            #
+            # A port captured ONCE is evidence of one ATTEMPT, not of the node that finally serves
+            # the turn: `start_locked` retries a failed start with a FRESHLY selected set
+            # (`for _ in 0..START_ATTEMPTS { select_ports()?; spawn_and_wait(..) }`, START_ATTEMPTS
+            # = 3 with START_TIMEOUT 30s each, so worst case 90s < TURN_BOUND) and every attempt
+            # REWRITES the sentinel. So re-read the LIVE sentinel
+            # on each sample and match the port it carries NOW — otherwise a retry leaves the whole
+            # budget watching a port the node already abandoned.
+            local k=0 first_hit="" first_port="" ports_seen=""
             while [ -n "$node_port" ] && kill -0 "$turn_pid" 2>/dev/null \
                   && [ $((SECONDS - t0)) -lt "$TURN_BOUND" ]; do
                 k=$((k + 1))
+                local live_port
+                live_port=$(node_port_from_sentinel "$sentinel" 2>/dev/null || true)
+                if [ -n "$live_port" ] && [ "$live_port" != "$node_port" ]; then
+                    say "node      sentinel re-written: port $node_port -> $live_port before sample $k (a start retry selects fresh ports)"
+                    cp "$sentinel" "$sb/node-sentinel.captured.$k" 2>/dev/null || :
+                    node_port=$live_port
+                fi
+                case " $ports_seen " in
+                    *" $node_port "*) : ;;
+                    *) ports_seen="${ports_seen:+$ports_seen }$node_port" ;;
+                esac
                 local snap="$sb/listen.sample.$k"
                 listen_ports >"$snap"
                 last_sample_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
                 if grep -qx "$node_port" "$snap"; then
                     first_hit=$k
+                    first_port=$node_port
                     first_hit_at=$last_sample_at
                     say "listen    sample $k at $last_sample_at: port $node_port PRESENT ($(wc -l <"$snap" | tr -d ' ') listening)"
                     break
@@ -450,7 +470,7 @@ run_session() {
             else
                 : >"$sb/listen.during"
             fi
-            say "listen    port ${node_port:-?} sampled during the turn ($k sample(s), first hit ${first_hit:-none} at ${first_hit_at:-none}, last at ${last_sample_at:-none}, $(wc -l <"$sb/listen.during" | tr -d ' ') distinct listening)"
+            say "listen    port(s) ${ports_seen:-${node_port:-?}} sampled during the turn ($k sample(s), first hit ${first_hit:-none} on ${first_port:-none} at ${first_hit_at:-none}, last at ${last_sample_at:-none}, $(wc -l <"$sb/listen.during" | tr -d ' ') distinct listening)"
         fi
         if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
             kill -9 "$turn_pid" 2>/dev/null || true
