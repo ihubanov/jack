@@ -719,10 +719,7 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
 fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;
-    loop {
-        let Some((size_line, after)) = rest.split_once("\r\n") else {
-            break;
-        };
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
         let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
             break;
         };
@@ -787,6 +784,11 @@ pub(crate) fn startup_grace_active() -> bool {
 
 /// The user-facing first-time-setup line, carrying the node's REAL block height when it reports
 /// one. `None` when the node is ready, not Jack's, or not observable.
+///
+/// Gated to its callers' features (`interactive` is `tui`, `turn` is `live-transport`): with
+/// neither compiled in there is no surface that prints it, and the default clippy build would
+/// (correctly) call it dead code.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub(crate) fn first_setup_notice() -> Option<String> {
     let home = sage_home()?;
     let progress = first_setup_pending(&home)?;
@@ -795,10 +797,9 @@ pub(crate) fn first_setup_notice() -> Option<String> {
             "SAGE first-time setup: block {height}. The node is still starting (one-time, \
              ~16 min); facts are NOT stored until it completes."
         ),
-        None => format!(
-            "SAGE first-time setup: the node is still starting (one-time, ~16 min); facts are \
-             NOT stored until it completes."
-        ),
+        None => "SAGE first-time setup: the node is still starting (one-time, ~16 min); facts \
+                 are NOT stored until it completes."
+            .to_string(),
     })
 }
 
