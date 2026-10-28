@@ -1,7 +1,8 @@
 # Darwin liveness: the `/proc` dependency inventory
 
 **Area:** `area::spec` (cross-cutting platform) · **Issue:** #357 (step 3, "`/proc`-free process checks")
-**Status:** measured inventory at `a718fda6`; §2 is PROPOSAL. **Nature:** a reading of Jack's **own** source,
+**Status:** measured inventory at `a718fda6`; §2 is PROPOSAL; §3.1 now carries a **first executed darwin
+census** at `19398e59` (census-branch head, not yet on main). **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -29,7 +30,8 @@ Findings that bound the count:
   liveness**, and are entirely behind `cfg(all(target_os = "linux", feature = "linux-sandbox"))`. They are
   listed so the inventory is complete, and marked out of scope rather than silently dropped.
 
-Counts: **5 production rows (A), 4 test rows (B), 2 Linux-only-gated rows (C)**.
+Counts: **5 production rows (A), 4 test rows (B), 2 Linux-only-gated rows (C)** — plus three **bin-unit** test
+rows (**B5**) that this grep-and-name inventory missed and a real darwin run found (§3.1).
 
 ## §1 Measured inventory
 
@@ -180,14 +182,91 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
 7. **Stale comments updated in the same MR** — otherwise the tree still asserts Linux:
    `sage_node.rs:31`, `:302`, `:307`, `:956`; `registry.rs:88–92`; `peer.rs:194–195`; `inbox.rs:198–199`;
    `dynmem.rs:446–447`. A code change that leaves "the cheap liveness probe (Linux)" in place fails this item.
-8. **A darwin row that RUNS the tests.** This is **ABSENT today**: the `macos-arm64` jobs build and smoke the
-   bundle but no job in the matrix executes `jack-cli`'s integration tests on darwin. Until such a row exists,
-   items 2–7 are **compile-checked only, UNOBSERVED** — S3 cannot be closed by a green `build-macos`.
+8. **A darwin row that RUNS the tests.** Status: **SUPPLIED on the census branch at `19398e59`** (job
+   `112720`, §3.1) — the row exists and executes all four integration targets plus the `jack-cli` bin unit
+   suite on `macos-arm64`. **It is not yet on main** (the job lives in MR !821, Draft), so items 2–7 remain
+   **UNOBSERVED on main** until that MR lands and a `macos-arm64` row runs from `main`. A green `build-macos`
+   still cannot close S3 by itself.
+
+## §3.1 First executed darwin census — measured at `19398e59`
+
+**Anchor: this section is measured at `19398e59`** (census-branch head of MR !821), *not* at `a718fda6`. Every
+`file:line` below is a cite at `19398e59`. Run: job **`112720`** `test-macos-census`, pipeline **`7086`**,
+runner `fdef-mac-mini` (`macos-arm64`), `status=failed`, `allow_failure=true`, `duration=261.49 s`,
+`finished_at=2026-10-28T09:28:47.764Z`, rustc 1.99.1 / Python 3.9.6 (`/usr/bin/python3`).
+
+**Read rule — `fail=` is a flag, never a count.** The verdict line is
+`=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===`. `fail=1` means *at least one* suite reported
+test failures; **six** suites did. Count reds only from the per-suite `test result:` lines. `unmeasured=<n>`
+*is* a count, and it is the number of suites that emitted no `test result:` line at all (a compile error, a
+missing tool, or a hang) — those are UNMEASURED, never green and never red.
+
+| suite | rc | `test result:` | failing tests (file:line) |
+|---|---|---|---|
+| peer | 101 | 14 passed, 4 failed (0.01 s) | `registry.rs:205`, `registry.rs:233`, `inbox.rs:376`, `inbox.rs:436` |
+| core | 0 | 10 passed, 0 failed (0.02 s; `dynmem` filter, 231 filtered out) | — |
+| clilib | 101 | 68 passed, 3 failed (0.39 s) | `sage_node.rs:1510`, `sage_node.rs:1519`, `sage_node.rs:1546` |
+| later | 101 | 1 passed, 1 failed (60.15 s) | `sage_later_agent.rs:397` |
+| signal | 101 | 0 passed, 2 failed (25.22 s) | `sage_node_signal.rs:119` (×2) |
+| setup | 101 | 1 passed, 1 failed (60.06 s) | `sage_setup.rs:160` |
+| wipe | 101 | 4 passed, 2 failed (85.55 s) | `sage_wipe_empties.rs:689`, `sage_wipe_empties.rs:217` |
+
+**13 failing tests across 6 suites.** Four root-cause families:
+
+- **F1 — `/proc` pid liveness (5 tests).** `registry.rs:205` (`assert!(pid_is_running(std::process::id()))`),
+  `registry.rs:233`, and the three bin-unit tests **B5** below. One cause: `/proc/<pid>` does not exist on
+  darwin, so every liveness probe reads dead, including the process's own pid. This is the A1 row.
+- **F2 — uid / `SO_PEERCRED` (2 tests).** `inbox.rs:376` (`PeerInbox::bind … .expect("a stale socket owned by
+  this uid is reused")` — `current_uid` is dead, so a stale socket cannot be recognised as owned) and
+  `inbox.rs:436` (the wrong-uid connection **is answered** because the non-Linux `authorize_peer` arm is a
+  no-op). This is the **already-declared darwin limit**, not a new defect (R-A3/R-A4 note).
+- **F3 — spawn-and-wait deadline (5 tests).** `sage_later_agent.rs:397`, `sage_node_signal.rs:119` ×2,
+  `sage_setup.rs:160`, `sage_wipe_empties.rs:217`. All five are **deadline panics**, not assertion panics.
+  Consistent with the §1 B-rows, but **not proof of them** — a real spawn failure looks identical from the
+  trace. The discriminating experiment is the R-B1/R-B2/R-B4 replacement: whatever remains after the `/proc`
+  closures are gone was never a `/proc` defect.
+- **F4 — ETXTBSY contract (1 test).** `sage_wipe_empties.rs:689`: `.expect_err("exec while a write handle is
+  open must fail with ETXTBSY")` fires, i.e. the **exec succeeded** — macOS 15.5 did not return `ETXTBSY` for
+  an exec with the file open for writing. The assertion *after* it (`raw_os_error() == ETXTBSY`) never runs.
+  This is a **separate contract**: it needs its own ruling (a `cfg` gate to Linux, or a darwin-shaped
+  assertion), not a liveness fix.
+
+**Site corrections this run makes to §1** (the inventory was derived by reading source; the run is the gate):
+
+| §1 row | §1 predicted site | Measured site | Reading |
+|---|---|---|---|
+| B1 | `sage_later_agent.rs:423` → panic `:397` | `:397` | **matches** |
+| B2 | `sage_node_signal.rs:126`/`:134` | `:119` | different hop — the failure is `wait_for_attacher`'s "jack never attached its node", upstream of the `alive`/`wait_gone` poll the row names |
+| B4 | asserted at `sage_setup.rs:192–195` | `:160` | the test never reaches that assertion — **setup itself does not complete** within `SETUP_DEADLINE` (60 s); a stronger and different symptom than "the node pid never read alive" |
+
+**B5 — the bin-unit rows §1 missed.** `cargo test -p jack-cli --bin jack` compiles `src/main.rs` with
+`cfg(test)`, so the module's own unit tests read `/proc` through the A1 helper. The grep-and-name inventory in
+§0 did not list them (the literals are in the helper, and `live_attachers…` does not match `fn .*alive`). All
+three red at `19398e59`:
+
+| # | Site | Assertion |
+|---|---|---|
+| **B5a** | `crates/jack-cli/src/sage_node.rs:1510` (`this_process_is_alive_and_an_unused_pid_is_not`) | `assert!(is_alive(me), "our own pid must read as alive")` |
+| **B5b** | `crates/jack-cli/src/sage_node.rs:1519` (`a_mismatched_start_time_is_not_the_same_process`) | `proc_starttime(me).expect("our own start time is readable")` — panics on the `None` from `/proc/<pid>/stat` |
+| **B5c** | `crates/jack-cli/src/sage_node.rs:1546` (`live_attachers_drops_dead_claims_and_keeps_live_ones`) | `assert_eq!(live, vec![me], …)` — the self-attacher is read dead, so it ages itself out |
+
+Before this run the suite was **unmeasurable by construction**: `cargo test -p jack-cli --lib` exits with
+`error: no library targets found in package jack-cli` (the package declares `[[bin]] name = "jack"`, no
+`[lib]`). The row now measures because the job targets `--bin jack`. Recorded 2026-10-28.
+
+**A5 does not move.** The `core` row is green, but it is still the `contains("rss_kb=")` assertion: the trace
+never prints the value, and `rss_kb()` reads `/proc/self/status`, so a green dynmem row is **emitted, not
+measured**. A5 stays ABSENT until a `macos-arm64` arm asserts `rss_kb().is_some()` (R-A5, core lane).
+
+**The `#308` ephemeral-port flake did not fire.** `sage_node::tests::selected_ports_are_free_distinct_and_dynamic`
+(`sage_node.rs:1430`) ran inside the bin suite and **passed** on darwin at `19398e59`.
 
 ## §4 What this page does not establish
 
-- It does **not** measure darwin. Every row is a Linux-side reading of source at `a718fda6`; the darwin arms
-  above are proposals until a `macos-arm64` row executes them.
+- §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
+  arms in §2 are proposals. §3.1 is the exception: it is an executed `macos-arm64` census, at a different
+  anchor (`19398e59`) and a different status (census-branch head, not main). Read every cite at the anchor
+  named in its own section.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
