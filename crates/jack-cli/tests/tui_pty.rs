@@ -7172,7 +7172,7 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     );
 }
 
-/// GATE 61 (#358) — a RUN of finished tool calls collapses to ONE dim summary row under a single
+/// GATE 67 (#358) — a RUN of finished tool calls collapses to ONE dim summary row under a single
 /// `▸ tools` header on the prompt screen; Ctrl+O expands the run in place and closing it collapses
 /// it again. Only the running call stays expanded.
 ///
@@ -7180,7 +7180,7 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
 /// (`tool_render::tests::run_summary_aggregates_by_verb_in_first_seen_order`); the pty grid carries
 /// the geometry — one pill, no per-call headers.
 #[test]
-fn tui_gate61_prompt_runs_collapse_to_one_pill() {
+fn gate67_prompt_runs_collapse_to_one_pill() {
     // Three consecutive Bash calls with no prose between them: one run.
     let body =
         |cmd: &str| tool_use_turn_body("t1", "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"));
@@ -7255,7 +7255,7 @@ fn tui_gate61_prompt_runs_collapse_to_one_pill() {
     sess.quit();
 }
 
-/// GATE 62 (#358) — the reasoning fold is READING-ORDERED: a `▸ thought` pill keeps its arrival
+/// GATE 68 (#358) — the reasoning fold is READING-ORDERED: a `▸ thought` pill keeps its arrival
 /// slot when later output opens BELOW it. The pill's `anchor` is the row count at publication, so a
 /// conversation rebuild that grows the parent block must not stack the pill onto the last row.
 ///
@@ -7263,7 +7263,7 @@ fn tui_gate61_prompt_runs_collapse_to_one_pill() {
 /// thought pill and the answer, and nothing else; a stacking rebuild draws the pill where the
 /// answer ends and the answer above it.
 #[test]
-fn tui_gate62_prompt_fold_is_reading_ordered() {
+fn gate68_prompt_fold_is_reading_ordered() {
     let a = "GREASON_A";
     let b = "GREASON_B";
     let base = serve_seq(vec![
@@ -7315,12 +7315,12 @@ fn tui_gate62_prompt_fold_is_reading_ordered() {
     sess.quit();
 }
 
-/// GATE 63 (#358) — `Ctrl+O` is a GLOBAL "expand everything": one press opens (a) the committed
+/// GATE 69 (#358) — `Ctrl+O` is a GLOBAL "expand everything": one press opens (a) the committed
 /// reasoning block and (b) the finished tool run, and a second press collapses BOTH. The local
 /// toggle (`Ctrl+R`) keeps working on the transcript, not the prompt fold — that asymmetry is the
 /// convention: the prompt fold is opt-in per run.
 #[test]
-fn tui_gate63_ctrl_o_expands_everything_once() {
+fn gate69_ctrl_o_expands_everything_once() {
     let a = "GREASON_GLOBAL";
     let tool_body = tool_use_turn_body("t1", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
     let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
