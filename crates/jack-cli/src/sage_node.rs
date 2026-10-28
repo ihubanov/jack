@@ -289,6 +289,11 @@ fn arm_termination_handlers() {
 
 #[cfg(windows)]
 unsafe extern "system" fn record_console_control(ctrl_type: u32) -> i32 {
+    // A TUI must give the console back before the teardown runs: `std::process::exit` skips
+    // destructors, so this handler is the only point where the alternate screen and raw mode are
+    // undone (the unix arm does it from the signal handler itself).
+    #[cfg(feature = "tui")]
+    crate::interactive::restore_line_settings();
     let sig = match ctrl_type {
         0 => libc::SIGINT,  // CTRL_C_EVENT
         1 => libc::SIGINT,  // CTRL_BREAK_EVENT

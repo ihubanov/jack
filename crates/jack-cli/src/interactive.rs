@@ -167,9 +167,10 @@ static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Restore `ECHO`/`ICANON` and leave the alternate screen, using **async-signal-safe** calls only
-/// (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler.
-fn restore_line_settings() {
+/// Restore `ECHO`/`ICANON` and leave the alternate screen. Unix uses **async-signal-safe** calls
+/// only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has no
+/// signal context, so `sage_node`'s console-control handler calls this from its own thread.
+pub(crate) fn restore_line_settings() {
     use std::sync::atomic::Ordering;
     if !SAVED_SET.load(Ordering::SeqCst) {
         return;
