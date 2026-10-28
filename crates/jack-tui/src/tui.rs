@@ -27,7 +27,7 @@ use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::status::{Row, TurnMetrics};
 use crate::theme::{Theme, Token};
 use crate::tool_render::{self, Tone};
-use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
+use crate::{ComposerKey, InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::Buffer;
@@ -2525,6 +2525,21 @@ impl<B: Backend> TuiUi<B> {
                 }
             }
         }
+        // #371: a live sub-agent has a stop key, and the listing must name it (T-50: read from the
+        // LIVE keymap, so a rebound key is advertised under its new name and an unbound action
+        // leaves no dead hint). Background children are the ones the key stops; a foreground
+        // child is already ended by the turn's own Esc/Ctrl-C.
+        let stop_key = if agents.iter().any(|agent| agent.finished.is_none()) {
+            self.keymap.lock().unwrap().composer_binding(ComposerKey::StopAgents)
+        } else {
+            None
+        };
+        if let Some(key) = stop_key {
+            out.push(Line::from(Span::styled(
+                format!("{} stop background agents", key.label()),
+                dim,
+            )));
+        }
         let cap = ACTIVITY_MAX as usize;
         let card_h = CARD_HEIGHT as usize;
         // The pane's total is capped (#319). `out` holds the agent tree at this point and is
@@ -3065,11 +3080,10 @@ impl<B: Backend> TuiUi<B> {
                                     .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         }
                         // #295 U4: the interrupt key comes from the live keymap, like the idle
-                        // hints. No background-work COUNT is drawn: background sub-agents run via
-                        // `subagents::RuntimeDispatcher`, but it keeps no in-flight registry and
-                        // `NotificationChannel` carries only COMPLETED reports; no `UiEvent`
-                        // carries a count either. A number the process cannot observe would be
-                        // fabricated — the counter is a separate item that needs that source.
+                        // hints. No background-work COUNT is drawn on the status row: the count is
+                        // a separate item (#373 owns the waiting-on-agent status), and a number
+                        // the renderer cannot derive from its own rows would be fabricated. The
+                        // activity tree (#371) is the observable listing today.
                         let interrupt = self.keymap.lock().unwrap().interrupt_hint();
                         Row::working(turn, metrics, interrupt.as_deref())
                     }
@@ -5237,6 +5251,11 @@ mod tests {
             running.contains("\u{2514}\u{2500} $ grep -n"),
             "child tool calls hang under the agent: \n{running}"
         );
+        // #371: a live sub-agent's listing names the stop key, read from the LIVE keymap.
+        assert!(
+            running.contains("^K stop background agents"),
+            "the live tree must advertise the stop key: \n{running}"
+        );
         ui.emit(UiEvent::AgentFinished {
             agent_id: "agent1".into(),
             ok: true,
@@ -5259,6 +5278,10 @@ mod tests {
         assert!(
             !done.contains("\u{2514}\u{2500}"),
             "the child rows are gone once every agent finished: \n{done}"
+        );
+        assert!(
+            !done.contains("stop background agents"),
+            "no live agent, no stop hint — the key is not advertised when there is nothing to stop: \n{done}"
         );
     }
 

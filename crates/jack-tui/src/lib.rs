@@ -378,6 +378,12 @@ pub enum InputEvent {
     },
     /// The user interrupted the current turn (e.g. Ctrl-C).
     Interrupt,
+    /// The user asked to stop the sub-agents left running in the background (#371).
+    ///
+    /// A background child is deliberately detached: cancelling the turn does not kill it, so it
+    /// needs its own stop. The driver cancels every live background child it owns and reports how
+    /// many it stopped.
+    StopAgents,
     /// The user wants to quit.
     Quit,
     /// A **modal was resolved by a keystroke** (#247): the open permission dialog was answered.

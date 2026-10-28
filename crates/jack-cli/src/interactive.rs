@@ -721,6 +721,11 @@ pub async fn run_interactive(
     // output into the live card. The turn loop installs the channel it creates for the turn and
     // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
     let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
+    // #371: the sub-agent tree's events outlive a turn BY DESIGN — a background child started in
+    // one turn finishes in another, and its row must update there (and its stop must be seen). A
+    // session-long channel, drained by whichever loop is running, keeps the listing truthful
+    // instead of frozen on "running"; the per-turn `live_output` slot stays for tool output.
+    let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
@@ -746,9 +751,10 @@ pub async fn run_interactive(
         )),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
-        // #319: spawns feed the live tree through this turn's slot.
+        // #319 / #371: spawns feed the sub-agent tree through the SESSION-long channel, so a
+        // background child that finishes after its turn still updates its row and shows as done.
         Some(Arc::new(AgentTreeObserver {
-            tx: Arc::clone(&live_output),
+            tx: tree_tx.clone(),
         })),
         // #346: the same handle the lead arms below — children fold against this session's store.
         Some(dynmem.clone()),
@@ -1110,6 +1116,12 @@ pub async fn run_interactive(
                 // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
                 // into a relay above; a non-empty one leaves it queued for the user's turn end.
                 _ = report_wake.notified() => continue,
+                // #371: a background child started earlier changed state (a tool, or its join).
+                // Render it and stay idle — this is the listing the stop key acts on.
+                Some(tree_event) = tree_rx.recv() => {
+                    ui.emit(tree_event).await;
+                    continue;
+                }
             }
         };
         match event {
@@ -1369,6 +1381,11 @@ pub async fn run_interactive(
                                 streamed_live = true;
                             }
                         }
+                        // #371: a sub-agent lifecycle event — its own start, a tool it runs, or
+                        // its join — reaches the tree even when the child outlives this turn.
+                        Some(tree_event) = tree_rx.recv() => {
+                            ui.emit(tree_event).await;
+                        }
                         // #247: the policy asked. Render the dialog now the terminal is ours and
                         // PARK the reply on `pending_ask`; the key reader (which the modal now owns)
                         // resolves it, and the `rx` arm below answers. Only ONE branch borrows `rx`,
@@ -1386,7 +1403,20 @@ pub async fn run_interactive(
                                     ui.clear_dialog();
                                     let _ = reply.send(PermissionDecision::Deny { feedback: None });
                                 }
+                                // #371: Esc/Ctrl-C ends the lead's turn AND reaches every
+                                // foreground child it started and every tool call those children
+                                // have in flight. This is the ACK point: once the loop breaks, the
+                                // turn is abandoned — a late tool round is dropped by `abandoned`
+                                // below, a cancelled child's run ends `Aborted` (so §13 memory
+                                // capture records nothing), and the registry may only settle the
+                                // entry as `Cancelled`, never `Completed`.
+                                cancel_foreground_tasks(&tasks);
                                 break None
+                            }
+                            // #371: Ctrl-K deliberately stops the detached background children;
+                            // the turn itself keeps running.
+                            Some(InputEvent::StopAgents) => {
+                                stop_background_agents(&*ui, &tasks).await;
                             }
                             // #247: the permission dialog was answered — release the asking turn.
                             Some(InputEvent::PermissionResolved { decision }) => {
@@ -1617,6 +1647,11 @@ pub async fn run_interactive(
                 })
                 .await;
             }
+            // #371: Ctrl-K at the idle composer stops the detached background children — the
+            // turn's interrupt keys never reach them by design.
+            InputEvent::StopAgents => {
+                stop_background_agents(&*ui, &tasks).await;
+            }
             InputEvent::Quit => break,
             // #329: the input stream died. Record the cause and leave; the status is decided
             // after the loop, so a session that could not read its terminal never reports 0.
@@ -1692,6 +1727,46 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     }
 }
 
+/// #371: cancel every **foreground** child still live in this turn.
+///
+/// A foreground child runs inside the lead's turn, so a user interrupt must reach it there too:
+/// cancelling the lead's select only stops the lead's own loop, and before this the child's
+/// per-spawn token was never polled on the foreground path. Background children are deliberately
+/// detached (#371 / harness spec §11.1) and are NOT touched here — they end with
+/// [`stop_background_agents`] or by completing.
+fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
+    for entry in tasks.snapshot() {
+        if !entry.background && entry.status.is_live() {
+            tasks.cancel(&entry.id);
+        }
+    }
+}
+
+/// #371: stop every live **background** child and say what was stopped.
+///
+/// Ctrl-K reaches this from the idle composer or mid-turn. A stop is per-registry rather than
+/// per-row: the activity tree lists the children but carries no selection, so the one key stops
+/// every background child of this session. The notice is the feedback — including the honest
+/// "nothing was running" arm, so a dead key is never silently dead.
+async fn stop_background_agents(ui: &dyn Ui, tasks: &jack_core::TaskRegistry) {
+    let mut stopped = 0usize;
+    for entry in tasks.snapshot() {
+        if entry.background && entry.status.is_live() && tasks.cancel(&entry.id) {
+            stopped += 1;
+        }
+    }
+    let message = if stopped == 0 {
+        "no background agents are running".to_string()
+    } else {
+        format!("stopped {stopped} background agent(s)")
+    };
+    ui.emit(UiEvent::Notice {
+        level: jack_tui::NoticeLevel::Info,
+        message,
+    })
+    .await;
+}
+
 /// The [`UiEvent::TurnFinished`] a provider failure emits (#295 U3).
 ///
 /// The detail is the same plain-English sentence the `[error]` row draws — the terminal
@@ -1757,21 +1832,19 @@ struct TurnJournal {
 /// abandoned turn is discarded. `None` between turns, and under headless `-p`.
 type LiveOutputSlot = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>;
 
-/// Forwards sub-agent lifecycle and tool calls into the current turn's UI channel (#319).
+/// Forwards sub-agent lifecycle and tool calls to the renderer (#319 / #371).
 ///
-/// Reads the same per-turn slot the tool-output sink uses, so it is silent between turns and
-/// follows whatever turn is in flight. Only the child's identity, its tool names and its outcome
-/// cross this seam — never its text, which reaches the lead folded as the Agent result.
+/// Sends on the session-long tree channel, not the per-turn slot: a background child outlives its
+/// turn, so its completion must still reach the UI. Only the child's identity, its tool names and
+/// its outcome cross this seam — never its text, which reaches the lead folded as the Agent result.
 struct AgentTreeObserver {
-    tx: LiveOutputSlot,
+    tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
 }
 
 impl AgentTreeObserver {
     fn send(&self, event: UiEvent) {
-        if let Some(tx) = self.tx.lock_ok().as_ref() {
-            // A dropped receiver (the turn was cancelled) is the expected, silent case.
-            let _ = tx.send(event);
-        }
+        // A closed receiver (the session ended) is the expected, silent case.
+        let _ = self.tx.send(event);
     }
 }
 
@@ -2360,6 +2433,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
                         // #319: `ctrl+g` opens the last finished tool card's full output in a
                         // pager; the renderer owns the view, the reader only asks it to flip.
                         Some(ComposerKey::ToggleCardPager) => on_card_pager(),
+                        // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
+                        // It is a separate intent from the turn's interrupt, so it neither arms nor
+                        // resets the Ctrl-C exit window.
+                        Some(ComposerKey::StopAgents) => {
+                            let _ = tx.send(InputEvent::StopAgents);
+                        }
                         // #319: while the card pager is open, `esc` closes it rather than
                         // interrupting a turn the operator cannot see.
                         Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),

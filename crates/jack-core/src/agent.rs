@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ use crate::deferred::{ToolSelection, ToolSelector};
 use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
 use crate::memory::{MemoryCapture, MEMORY_NUDGE};
 use crate::stop::{StopCondition, TurnOutcome};
-use crate::tasks::TaskRegistry;
+use crate::tasks::{CancelToken, TaskRegistry};
 use crate::MutexExt;
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146, #312).
@@ -934,10 +934,12 @@ pub struct Agent {
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// The children this agent has dispatched — the worker-cap input and the spawn evidence.
     tasks: Arc<TaskRegistry>,
-    /// #306 S2: this child's cancellation token. `None` for a lead (and every pre-S2 caller), so
-    /// the loop never checks and the lead path stays byte-identical; the dispatcher sets it from
-    /// the registry's per-spawn token.
-    cancel: Option<Arc<AtomicBool>>,
+    /// #306 S2 / #371: this child's cancellation token. `None` for a lead (and every pre-S2
+    /// caller), so the loop never checks and the lead path stays byte-identical; the dispatcher
+    /// and the foreground spawner set it from the registry's per-spawn token. The same token is
+    /// raced against an in-flight tool call, so a cancel stops the call itself, not only the next
+    /// round (#371).
+    cancel: Option<CancelToken>,
     /// §13 (#303 S2): the harness-side memory write path. `None` keeps the turn path
     /// byte-identical — no nudge in the system prompt, no writes at turn end.
     memory: Option<MemoryCapture>,
@@ -1102,19 +1104,18 @@ impl Agent {
         &self.tasks
     }
 
-    /// #306 S2: give this child the registry's per-spawn cancellation token. The loop checks it
-    /// before each model call and before each tool call, then ends the turn [`TurnOutcome::Aborted`].
+    /// #306 S2 / #371: give this child the registry's per-spawn cancellation token. The loop
+    /// checks it before each model call and before each tool call, **and races a running tool
+    /// call against it**, then ends the turn [`TurnOutcome::Aborted`].
     #[must_use]
-    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
         self
     }
 
-    /// Whether a cancellation was requested for this child (#306 S2).
+    /// Whether a cancellation was requested for this child (#306 S2 / #371).
     fn cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
     /// Arm the **dynmem fold** (#220, slice 2) with a recall source.
@@ -2034,7 +2035,15 @@ impl Agent {
                 }
             }
         }
-        let out = self.runner.run(id, name, input).await;
+        // #371: a cancel that lands while this call is IN FLIGHT drops the call's future at once —
+        // the child stops before the tool's next step instead of running it to completion and only
+        // then noticing the flag. A cancel seen before the call is refused here, so the two arms
+        // (before, during) both produce the same paired `cancelled` result.
+        let out = self.run_tool_cancellable(id, name, input).await;
+        if out.is_error && self.cancelled() {
+            // A cancelled call is not a hand-off and must not teach the selector anything.
+            return out;
+        }
         if let Some(selector) = &self.selector {
             selector.mark_used(name);
         }
@@ -2042,6 +2051,30 @@ impl Agent {
             self.dispatch_state.stand_down();
         }
         out
+    }
+
+    /// Run the tool, racing it against this child's cancellation (#371).
+    ///
+    /// No token → the plain call, byte-identical to the pre-#371 path. With a token, an already-set
+    /// flag refuses the call outright, and a cancel that arrives **during** the call completes the
+    /// race first: the tool's future is dropped, so a call that would have written after this point
+    /// never reaches its next step. The synthesized result keeps every `tool_use` paired, which is
+    /// what lets the round end `Aborted` with a valid transcript.
+    async fn run_tool_cancellable(&self, id: &str, name: &str, input: &Value) -> ToolOutput {
+        let Some(token) = &self.cancel else {
+            return self.runner.run(id, name, input).await;
+        };
+        if token.is_cancelled() {
+            return cancelled_tool_output();
+        }
+        let call = self.runner.run(id, name, input);
+        futures_util::pin_mut!(call);
+        let cancelled = token.cancelled();
+        futures_util::pin_mut!(cancelled);
+        match futures_util::future::select(call, cancelled).await {
+            futures_util::future::Either::Left((out, _)) => out,
+            futures_util::future::Either::Right(((), _)) => cancelled_tool_output(),
+        }
     }
 
     /// The `system` block for the next model call: the configured prompt plus this turn's armed
@@ -4029,6 +4062,17 @@ fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     Some((text, machine_delivered))
 }
 
+/// The `tool_result` a cancelled call returns (#371): paired with its `tool_use` like any skipped
+/// call, so the transcript the abandoned turn leaves behind is still valid.
+fn cancelled_tool_output() -> ToolOutput {
+    ToolOutput {
+        content: "cancelled".to_string(),
+        blocks: None,
+        transcript: None,
+        is_error: true,
+    }
+}
+
 fn tool_calls(blocks: &[ContentBlock]) -> Vec<(String, String, Value)> {
     blocks
         .iter()
@@ -4057,6 +4101,13 @@ mod tests {
     use jack_provider::{
         ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition, TranscriptEvent,
     };
+
+    /// A token that is already cancelled — the fixture for the pre-cancelled arms (#306 S2/#371).
+    fn pre_cancelled() -> crate::tasks::CancelToken {
+        let token = crate::tasks::CancelToken::new();
+        token.cancel();
+        token
+    }
 
     /// #313 follow-up: the default output cap is the pinned capture's `32000`, not `4096`. A
     /// reasoning model bills its hidden thinking against `max_tokens`; at `4096` a child's final
@@ -7026,7 +7077,7 @@ mod tests {
             },
         )
         .with_queued_prompts(queue.clone())
-        .with_cancel(Arc::new(AtomicBool::new(true)));
+        .with_cancel(pre_cancelled());
 
         let observer = RecordingObserver::new();
         let result = agent
