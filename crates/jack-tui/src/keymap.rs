@@ -735,7 +735,7 @@ mod tests {
             Keymap::defaults().composer_hints(),
             concat!(
                 "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ",
-                "shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
+                "^O expand \u{b7} shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
             )
         );
         let mut keymap = Keymap::defaults();
