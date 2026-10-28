@@ -1,9 +1,24 @@
 //! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
 //!
-//! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,meta}` per
-//! line) and load into memory; brute-force cosine is milliseconds at transcript scale. It is
+//! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
+//! per line) and load into memory; brute-force cosine is milliseconds at transcript scale. It is
 //! **embedding-agnostic**: callers pass the query vector in, so it needs no network and is fully
 //! unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never thrown.
+//!
+//! # Vectors are namespaced by the model that produced them (#227)
+//!
+//! Two embedders' vectors are not comparable — cosine between an fp16 model's output and another
+//! model's output is noise, so a mixed store corrupts recall *silently*. Every stored vector
+//! therefore records its producing model ([`Chunk::model`]), and a dense query names its own model
+//! ([`QueryVector`]); a chunk produced by a different model is excluded from that query's candidate
+//! pool outright.
+//!
+//! **A NULL namespace is a wildcard, never a gap.** A row written before this field existed (or
+//! without an embedder) has no namespace; it is returned by **every** model's query and ranked on
+//! its text. Its vector, however, is never cosine-scored — an unattributable vector cannot be
+//! compared with any model's. Such rows are **not** backfilled to the configured model: relabelling
+//! an old vector is the silent corruption this field exists to stop. [`unnamespaced_rows`] makes
+//! their presence reportable rather than inferred.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -26,9 +41,31 @@ pub struct Chunk {
     pub text: String,
     /// The embedding.
     pub vec: Vec<f32>,
+    /// The **model that produced `vec`** — the vector's namespace (#227).
+    ///
+    /// Recorded with the vector because a vector cannot be compared with one from another model,
+    /// and config alone cannot say which model wrote an existing line. `None` means the chunk
+    /// carries no vector (the sparse-only production path) or the line predates this field; such a
+    /// chunk is never dense-scored, it only ever ranks on its text. Absent on old lines, so the
+    /// store still opens fail-open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Optional caller metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+}
+
+/// A query embedding **together with the model that produced it** — one value, so a dense query
+/// cannot be posed without naming its vector's namespace (#227).
+///
+/// A [`Chunk`] is dense-eligible for this query only when its [`Chunk::model`] equals
+/// [`QueryVector::model`]; a vector from any other model is excluded, never merely down-ranked.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryVector<'a> {
+    /// The query embedding.
+    pub vec: &'a [f32],
+    /// The model that produced `vec` — the one namespace this query may draw vectors from.
+    pub model: &'a str,
 }
 
 /// An open store: its directory, its JSONL file, and the chunks loaded into memory.
@@ -62,17 +99,45 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
             // else: skip a corrupt line — never let the store fail to open.
         }
     }
-    VectorStore { dir, file, chunks }
+    let store = VectorStore { dir, file, chunks };
+    // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
+    // wildcards; nothing is relabelled. The sink is a file or nothing (#225), so this is a no-op
+    // unless the operator enabled the debug file.
+    let unnamespaced = unnamespaced_rows(&store);
+    if unnamespaced > 0 {
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!("[store] unnamespaced_rows={unnamespaced}"),
+        );
+    }
+    store
 }
 
 /// Append one chunk to memory and disk (durable + recallable next turn). Dedupes by id.
 ///
-/// Returns the write result so a caller can decide; the in-memory push happens regardless, so a
-/// read-only store still recalls for the current session. Fail-open callers ignore the error.
+/// Returns the write result so a caller can decide; the in-memory push happens regardless **of an
+/// I/O error**, so a read-only store still recalls for the current session. Fail-open callers
+/// ignore the error. (A *refused* chunk, below, is not pushed at all.)
+///
+/// **#227:** a vector whose producing model is unrecorded is refused rather than persisted — an
+/// unattributable vector is exactly the silent corruption this store must not accept. A chunk
+/// with no vector (the sparse-only path) is unaffected.
 ///
 /// # Errors
-/// Propagates any I/O error from appending to the JSONL file.
-pub fn add_chunk(store: &mut VectorStore, chunk: Chunk) -> std::io::Result<()> {
+/// Propagates any I/O error from appending to the JSONL file, and returns
+/// [`std::io::ErrorKind::InvalidInput`] for a non-empty [`Chunk::vec`] with no [`Chunk::model`].
+pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<()> {
+    // A blank model is "no namespace", not a model named "": one on-disk representation, so a
+    // blank row and a pre-#227 row are the same wildcard on read.
+    if chunk.model.as_deref() == Some("") {
+        chunk.model = None;
+    }
+    if !chunk.vec.is_empty() && chunk.model.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#227: refusing to persist a vector with no producing model",
+        ));
+    }
     if store.chunks.iter().any(|c| c.id == chunk.id) {
         return Ok(());
     }
@@ -93,22 +158,26 @@ pub fn size(store: &VectorStore) -> usize {
     store.chunks.len()
 }
 
-/// Hybrid top-`k` search: `cosine(query_vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
+/// Hybrid top-`k` search: `cosine(query.vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
 /// fused by RRF. Returns the top chunks, best first. An empty store → empty.
 ///
-/// When `query_vec` is `None` (the embedding could not be produced — config absent, endpoint
+/// When `query` is `None` (the embedding could not be produced — config absent, endpoint
 /// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather
 /// than returning nothing: the embedding tier fails open, it never fails the turn.
+///
+/// When `query` is `Some`, only chunks produced by **that** model are dense-scored (#227): a
+/// vector from another model never contributes a rank. A chunk with **no namespace** is a wildcard
+/// — eligible under every model — but its vector is never scored; it ranks on its text alone.
 #[must_use]
 pub fn search<'a>(
     store: &'a VectorStore,
-    query_vec: Option<&[f32]>,
+    query: Option<QueryVector<'_>>,
     query_text: &str,
     k: usize,
 ) -> Vec<&'a Chunk> {
     // The store-wide default is exactly the scoped search with an always-true predicate, so the two
     // paths share one implementation.
-    search_scoped(store, query_vec, query_text, k, |_| true)
+    search_scoped(store, query, query_text, k, |_| true)
 }
 
 /// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
@@ -118,10 +187,12 @@ pub fn search<'a>(
 /// the BM25 index — `df`, `n`, `avgdl`, hence IDF and length normalisation — is built over the
 /// WHOLE store, and only the *candidate* set is narrowed before ranking. A session-filtered corpus
 /// must never compute degenerate/zero IDF; the filter is for *ranking*, not for the statistics.
+/// The model namespace (#227) narrows the same candidate set, for the same reason: a foreign
+/// model's vector must never be scored, but it stays part of the corpus's own statistics.
 #[must_use]
 pub fn search_scoped<'a>(
     store: &'a VectorStore,
-    query_vec: Option<&[f32]>,
+    query: Option<QueryVector<'_>>,
     query_text: &str,
     k: usize,
     eligible: impl Fn(&Chunk) -> bool,
@@ -134,18 +205,29 @@ pub fn search_scoped<'a>(
     let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
     let sparse_all = bm25_scores(query_text, &build_index(&texts), BM25_K1, BM25_B);
     // Candidate pool: only eligible chunks are rankable — and only they can ever be returned.
+    // The model namespace (#227) is part of eligibility: a vector attributed to another model is
+    // not a candidate at all. A NULL namespace is a wildcard — a candidate under every model.
     let candidates: Vec<usize> = (0..chunks.len())
-        .filter(|&i| eligible(&chunks[i]))
+        .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
         .collect();
     if candidates.is_empty() {
         return Vec::new();
     }
     let sparse: Vec<f64> = candidates.iter().map(|&i| sparse_all[i]).collect();
-    let order = match query_vec {
-        Some(qv) => {
+    let order = match query {
+        Some(q) => {
+            // Only a vector whose namespace is the query's model may be compared. A wildcard
+            // (NULL-namespace) row is rankable, but its vector is unattributable: score it as the
+            // worst possible so it can only ever rank on its text.
             let dense: Vec<f64> = candidates
                 .iter()
-                .map(|&i| cosine(qv, &chunks[i].vec))
+                .map(|&i| {
+                    if dense_comparable(&chunks[i], q) {
+                        cosine(q.vec, &chunks[i].vec)
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                })
                 .collect();
             rrf_fuse_scores(&dense, &sparse, RRF_K0)
         }
@@ -162,6 +244,54 @@ pub fn search_scoped<'a>(
         .collect()
 }
 
+/// A chunk's namespace — the model that produced its vector. `None` (or a blank string) means
+/// **no namespace**: a row written before #227 existed, or written with no embedder.
+#[must_use]
+fn namespace_of(chunk: &Chunk) -> Option<&str> {
+    chunk.model.as_deref().filter(|model| !model.is_empty())
+}
+
+/// Rows whose namespace is missing — pre-#227 rows and rows written without an embedder. They are
+/// **wildcards** in every model's query (see `in_namespace`) and are never backfilled to the
+/// configured model; this count makes their presence reportable rather than inferred (#227).
+#[must_use]
+pub fn unnamespaced_rows(store: &VectorStore) -> usize {
+    store
+        .chunks
+        .iter()
+        .filter(|chunk| namespace_of(chunk).is_none())
+        .count()
+}
+
+/// Whether `chunk` may enter a candidate pool for `query` (#227).
+///
+/// A dense query is namespaced to the model that produced its vector: a chunk produced by a
+/// **different** model is excluded outright, never merely down-weighted — cosine across models is
+/// noise, so it must never contribute a rank. A row with **no** namespace is a **wildcard**: it is
+/// eligible under every model (adopt-as-wildcard), because the alternative — hiding it — makes the
+/// first run after this ships read as "recall broke", the same silent-corruption class reversed.
+fn in_namespace(chunk: &Chunk, query: Option<QueryVector<'_>>) -> bool {
+    match query {
+        // No dense comparison is performed, so every eligible chunk may rank on its text.
+        None => true,
+        Some(q) => match namespace_of(chunk) {
+            // A named namespace must be the query's own model.
+            Some(model) => model == q.model,
+            // A NULL namespace is a wildcard, never a gap.
+            None => true,
+        },
+    }
+}
+
+/// Whether `chunk`'s vector may be cosine-scored for `query`: only a vector whose recorded
+/// namespace **is** the query's model. A wildcard (NULL-namespace) row is recallable on its text,
+/// but its unattributable vector is never compared with any model's — that comparison is the
+/// corruption #227 exists to prevent.
+#[must_use]
+fn dense_comparable(chunk: &Chunk, query: QueryVector<'_>) -> bool {
+    namespace_of(chunk) == Some(query.model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,11 +303,21 @@ mod tests {
         d
     }
 
+    /// The fixture embedder these unit tests write through (#227).
+    const TEST_MODEL: &str = "test-embed-model";
+
     fn mk(id: &str, text: &str, vec: Vec<f32>) -> Chunk {
+        // A vector is written with its producing model, exactly as `add_chunk` requires.
+        let model = if vec.is_empty() {
+            None
+        } else {
+            Some(TEST_MODEL.to_string())
+        };
         Chunk {
             id: id.into(),
             text: text.into(),
             vec,
+            model,
             meta: None,
         }
     }
@@ -217,7 +357,15 @@ mod tests {
         add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
         add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
         let q = [1.0f32, 0.0];
-        let hits = search(&s, Some(&q), "convention tabs", 3);
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "convention tabs",
+            3,
+        );
         assert_eq!(hits.len(), 3);
         // both a dense-strong and a sparse-strong chunk outrank the noise chunk.
         assert_eq!(hits[2].id, "noise", "weak-on-both must be last");
@@ -281,6 +429,7 @@ mod tests {
             id: id.into(),
             text: text.into(),
             vec: Vec::new(),
+            model: None,
             meta: Some(json!({ "sessionId": session })),
         }
     }
@@ -290,6 +439,54 @@ mod tests {
             .as_ref()
             .and_then(|m| m.get("sessionId"))
             .and_then(|v| v.as_str())
+    }
+
+    /// #227: a NULL namespace is a wildcard (a candidate under every model) but its vector is
+    /// never dense-scored; a foreign namespace is not a candidate at all.
+    #[test]
+    fn a_null_namespace_is_a_wildcard_and_its_vector_is_never_scored() {
+        let qv = [1.0f32, 0.0];
+        let q = QueryVector {
+            vec: &qv,
+            model: TEST_MODEL,
+        };
+
+        let own = mk("own", "x", vec![1.0, 0.0]);
+        assert!(in_namespace(&own, Some(q)));
+        assert!(dense_comparable(&own, q));
+
+        let mut wildcard = mk("wild", "x", vec![1.0, 0.0]);
+        wildcard.model = None;
+        assert!(
+            in_namespace(&wildcard, Some(q)),
+            "a NULL namespace is a wildcard, never a gap"
+        );
+        assert!(
+            !dense_comparable(&wildcard, q),
+            "an unattributable vector is never scored"
+        );
+
+        let foreign = Chunk {
+            model: Some("another-model".into()),
+            ..mk("foreign", "x", vec![1.0, 0.0])
+        };
+        assert!(
+            !in_namespace(&foreign, Some(q)),
+            "a foreign namespace is not a candidate"
+        );
+        assert!(!dense_comparable(&foreign, q));
+    }
+
+    /// #227: a blank model is stored as NULL, and `unnamespaced_rows` counts both.
+    #[test]
+    fn a_blank_namespace_is_stored_as_null_and_counted() {
+        let d = tmpdir("blank-ns");
+        let mut s = open_vector_store(&d);
+        let mut blank = mk("blank", "text with a blank namespace", vec![]);
+        blank.model = Some(String::new());
+        add_chunk(&mut s, blank).unwrap();
+        assert!(s.chunks[0].model.is_none());
+        assert_eq!(unnamespaced_rows(&s), 1);
     }
 
     /// #220 slice 4: a scoped search NEVER returns an ineligible candidate, even a lexically

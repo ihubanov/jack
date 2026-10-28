@@ -33,6 +33,9 @@
 //! * `sufficiency: p=0.NN recalled=N sid=<sid> tid=<tid>` (or `p=null` when the judge is
 //!   unreachable).
 //! * `FOLD #<n>: sid=<sid> tid=<tid> older=<o> tail=<t> recalled=<r> cap=<c>`.
+//! * `[store] unnamespaced_rows=N` — emitted once when a store opens and it holds rows written
+//!   before the vector-namespace field existed (#227). Those rows are wildcards in every model's
+//!   query and are never backfilled; the line makes their presence reported, not inferred.
 //!
 //! `sid`/`tid` are passed in by the caller: the sink carries no session state.
 
