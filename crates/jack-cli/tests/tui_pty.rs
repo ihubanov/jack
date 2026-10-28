@@ -2330,6 +2330,11 @@ fn await_copy(sess: &Session) -> String {
 
 const SEL_ROWS: usize = 60;
 
+/// How far two wheel events move the view: `tui.rs:824` sends `selection_scroll(-3, ..)` per
+/// crossterm wheel event while a drag is held, so 2 × 3 = 6 lines. Bare arrow bytes are a
+/// different path and move ONE line each (`ScrollCmd::LineUp` → `scroll_up(1)`).
+const WHEEL_LINES: usize = 6;
+
 fn sel_reply() -> String {
     (0..SEL_ROWS).map(|n| format!("SELROW_{n:02}\n")).collect()
 }
@@ -2349,6 +2354,14 @@ fn submit_sel_turn(sess: &Session) {
 /// button is held and the copied span is unchanged, because the endpoints keep naming transcript
 /// content.
 ///
+/// **Path:** bare arrow bytes are `KeyCode::Up` on an empty composer → `ScrollCmd::LineUp` →
+/// `tui.rs:929` `scroll_up(1)`, ONE line per event, and `scroll_up` never consults the selection.
+/// That is deliberately a different path from the wheel (see gate66), which is a crossterm mouse
+/// event and routes through `MouseHint::ScrollUp` → `selection_scroll(-3, ..)`. Do not conflate
+/// the two: a ten-event arrow scroll moves ten lines, a ten-event wheel scroll moves thirty.
+///
+/// The anchor is the TOPMOST visible SELROW, so the ten lines stay inside the pane; anchoring near
+/// the tail would push the row off-screen and `row_of` would fail before the equality is measured.
 /// The release lands on the STATUS row, outside the pane: a pointer still over the pane re-aims the
 /// moving end at whatever content is under it now, which is correct, but would make this gate
 /// measure the pointer rather than the anchor.
@@ -2357,18 +2370,28 @@ fn gate64_a_selection_stays_on_its_text_across_a_scroll() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
-    let row = row_of(&sess, "SELROW_55").expect("SELROW_55 must be on screen before the drag");
+    let (_, bottom) = pane_bounds(&sess);
+    let (label, row) = (0..SEL_ROWS)
+        .find_map(|n| {
+            let label = format!("SELROW_{n:02}");
+            row_of(&sess, &label).map(|r| (label, r))
+        })
+        .expect("at least one SELROW must be on screen before the drag");
+    assert!(
+        bottom.saturating_sub(row) >= 12,
+        "the pane is too short for this gate: the topmost row {label} sits at {row} with the pane \
+         bottom at {bottom}, and ten one-line scrolls would leave it off-screen:\n{}",
+        sess.grid_text()
+    );
     sess.send(&sgr(0, 1, row, false)); // press at the row's left edge
     tick(60);
     sess.send(&sgr(32, ASSISTANT_LABEL.len() as u16 + 10, row, false)); // drag across the row
     tick(60);
-    // Ten one-line scrolls with the button still held (the arrow bytes a terminal emits for a
-    // wheel in the alternate screen — the same path gate16 pins).
     for _ in 0..10 {
         sess.send(b"\x1b[A");
         tick(25);
     }
-    let moved = row_of(&sess, "SELROW_55").expect("the row must still be drawn");
+    let moved = row_of(&sess, &label).expect("the row must still be drawn");
     assert_ne!(
         moved,
         row,
@@ -2379,7 +2402,7 @@ fn gate64_a_selection_stays_on_its_text_across_a_scroll() {
     let copied = await_copy(&sess);
     assert_eq!(
         copied.trim_end(),
-        format!("{ASSISTANT_LABEL}SELROW_55"),
+        format!("{ASSISTANT_LABEL}{label}"),
         "the selection followed the screen instead of the text after a 10-line scroll"
     );
 }
@@ -2435,25 +2458,41 @@ fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
 /// GATE 66 (#351c) — the wheel during a held drag EXTENDS the selection: it scrolls the pinned
 /// view and the moving end rides the edge, so the copy gains lines that were above the pane when
 /// the drag began.
+///
+/// **Path:** a wheel is a crossterm `MouseEventKind::ScrollUp`, which routes to
+/// `MouseHint::ScrollUp` → `selection_scroll(-3, true)` when a selection is held (`tui.rs:824`),
+/// three lines per event. That is deliberately a different path from bare arrow bytes, which are
+/// `KeyCode::Up` → `ScrollCmd::LineUp` → `scroll_up(1)` (gate64). Two wheel events move six lines.
+///
+/// The press column must be TEXT (`sgr` columns are 1-based, so `2` is the first text cell). At
+/// column 1 the pointer lands on the pane's left BORDER cell, `join_rows` trims the final row to
+/// `b.col + 1`, and the anchor line comes back as a bare `│` with its text outside the span.
 #[test]
 fn gate66_wheel_during_a_drag_extends_the_selection() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
+    let top_before = (0..SEL_ROWS)
+        .find_map(|n| row_of(&sess, &format!("SELROW_{n:02}")).map(|_| n))
+        .expect("a SELROW must be on screen before the wheel");
+    assert!(
+        top_before >= WHEEL_LINES,
+        "the pane top is only {top_before} rows from SELROW_00 — the wheel would reveal nothing"
+    );
     let start = row_of(&sess, "SELROW_30").expect("SELROW_30 must be on screen at the live tail");
-    sess.send(&sgr(0, 1, start, false));
+    sess.send(&sgr(0, 2, start, false)); // press on TEXT, never the border cell
     tick(60);
     sess.send(&sgr(32, 20, start + 1, false)); // a two-line selection to begin with
     tick(60);
-    // Two wheel-ups while the button is held: six rows of history, focus on the new top row.
     for _ in 0..2 {
         sess.send(&sgr(64, 10, start + 1, false));
         tick(40);
     }
     let moved = row_of(&sess, "SELROW_30").expect("SELROW_30 must still be drawn");
-    assert!(
-        moved > start,
-        "the wheel did not scroll the view during the drag:\n{}",
+    assert_eq!(
+        moved,
+        start + WHEEL_LINES,
+        "two wheel events scroll three lines each, so the anchored row moves exactly six:\n{}",
         sess.grid_text()
     );
     sess.send(&sgr(0, 10, ROWS as usize - 1, true));
@@ -2463,13 +2502,20 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
         "the wheel did not extend the selection ({:?}): {copied:?}",
         copied.lines().count()
     );
+    let anchor_line = copied
+        .lines()
+        .find(|line| line.contains("SELROW_30"))
+        .unwrap_or_else(|| panic!("the anchored line is missing from the copy: {copied:?}"));
     assert!(
-        copied.contains("SELROW_30"),
-        "the anchored line is missing from the copy: {copied:?}"
+        anchor_line.trim_end().ends_with("SELROW_30"),
+        "the anchored line is truncated — the anchor column cut its text: {copied:?}"
     );
+    // The revealed row is DERIVED from the pane top measured before the wheel, never a literal:
+    // the pane height varies with the runner's terminal.
+    let revealed = format!("SELROW_{:02}", top_before - WHEEL_LINES);
     assert!(
-        copied.contains("SELROW_19"),
-        "the copy must reach the history only the wheel revealed: {copied:?}"
+        copied.contains(&revealed),
+        "the copy must reach the history only the wheel revealed ({revealed}): {copied:?}"
     );
 }
 
