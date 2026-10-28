@@ -4711,9 +4711,21 @@ mod tests {
             text.contains("$ cargo test -p jack-core  \u{2714} ok"),
             "the badge names the call and its verdict: \n{text}"
         );
+        // #358 retired the per-row `… +N lines (^O to expand)` hint: the hidden count rides the
+        // header tail and the key is advertised ONCE for the whole screen.
         assert!(
-            text.contains("61 lines") && text.contains("to expand"),
-            "the collapsed block hints how to expand and how much is hidden: \n{text}"
+            text.contains("61 lines"),
+            "the collapsed header carries how much is hidden: \n{text}"
+        );
+        assert!(
+            !text.contains("to expand"),
+            "a collapsed block no longer repeats the expand key (#358): \n{text}"
+        );
+        assert_eq!(
+            crate::keymap::composer_hints().matches("^O expand").count(),
+            1,
+            "the expand key is advertised exactly once, globally: {}",
+            crate::keymap::composer_hints()
         );
         assert!(
             !text.contains("still-running-tail") && !text.contains("passed_line_"),
@@ -4787,9 +4799,15 @@ mod tests {
             !text.contains("hidden_third"),
             "only the first error lines stay visible; the rest is behind the hint: \n{text}"
         );
+        // #358 retired the per-row `… +1 lines (^O to expand)` hint, and the header's `· N lines`
+        // tail is NOT a replacement: for a failed call N is the outcome's own line count (`Exit
+        // code 7` = 1), not the captured stderr's 3. So the hidden remainder is named nowhere —
+        // declared here rather than asserted, because the visibility rule above is what #336
+        // actually requires and a count that happens to match in this fixture would be a
+        // coincidence, not a contract.
         assert!(
-            text.contains("\u{2026} +1 lines") && text.contains("to expand"),
-            "the hidden remainder is named: \n{text}"
+            !text.contains("to expand"),
+            "a collapsed block no longer repeats the expand key (#358): \n{text}"
         );
     }
 
@@ -6690,24 +6708,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The foreground of the thinking glyph `⋯` in the current frame — the dimmed-reasoning pin.
-    fn thinking_glyph_fg(ui: &TuiUi<TestBackend>) -> Color {
+    /// The foreground of a thinking glyph in the current frame — the dimmed-reasoning pin. The
+    /// collapsed row carries [`THINK_GLYPH`] (`▸`); an expanded block's rows carry the `⋯` prefix.
+    fn thinking_glyph_fg(ui: &TuiUi<TestBackend>, glyph: char) -> Color {
         ui.draw();
         let term = ui.terminal.lock().unwrap();
         let buf = term.backend().buffer();
+        let needle = glyph.to_string();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
-                if buf[(x, y)].symbol() == "\u{22ef}" {
+                if buf[(x, y)].symbol() == needle {
                     return buf[(x, y)].fg;
                 }
             }
         }
-        panic!("the thinking glyph `\u{22ef}` is not drawn");
+        panic!("the thinking glyph `{glyph}` is not drawn");
     }
 
-    /// T-24: reasoning renders **dimmed** and the collapse toggle rewrites the rendered rows. The
-    /// assertion reads the frame (the glyph's colour, the row text) rather than a helper, so a
-    /// toggle that stops repainting fails here — the #145/T-50 dead-key discipline.
+    /// T-24 × #358: reasoning renders **dimmed**, arrives **collapsed** as one summary row, and the
+    /// toggle rewrites the rendered rows. The assertion reads the frame (the glyph's colour, the row
+    /// text) rather than a helper, so a toggle that stops repainting fails here — the #145/T-50
+    /// dead-key discipline.
     #[tokio::test]
     async fn thinking_renders_dimmed_and_can_be_collapsed() {
         let ui = TuiUi::new(TestBackend::new(60, 16));
@@ -6718,32 +6739,24 @@ mod tests {
         })
         .await;
 
-        // While streaming, the first (complete) line is visible and painted the dim detail colour.
+        // #358: collapsed by DEFAULT — one dim `▸ thought Ns` row while the reasoning streams.
+        assert!(ui.thinking_collapsed(), "reasoning starts collapsed");
         let streaming = frame(&ui);
         assert!(
-            streaming.contains("pondering the question"),
-            "reasoning streams visibly: {streaming:?}"
+            !streaming.contains("pondering the question"),
+            "a collapsed block hides its text while streaming: {streaming:?}"
+        );
+        assert!(
+            streaming.contains("thought"),
+            "the collapsed row names the block: {streaming:?}"
         );
         assert_eq!(
-            thinking_glyph_fg(&ui),
+            thinking_glyph_fg(&ui, THINK_GLYPH),
             Theme::dark().resolve(Token::DimDetail),
             "reasoning is dimmed detail text, not ordinary assistant text"
         );
 
-        // Collapse mid-stream: the same rows become one summary line.
-        ui.toggle_thinking();
-        let collapsed = frame(&ui);
-        assert!(ui.thinking_collapsed());
-        assert!(
-            !collapsed.contains("pondering the question"),
-            "a collapsed block hides its text: {collapsed:?}"
-        );
-        assert!(
-            collapsed.contains("1 line hidden"),
-            "the summary counts the rows the streaming block actually holds: {collapsed:?}"
-        );
-
-        // Expand again mid-stream: the block returns, and only once (in-place, not appended).
+        // Expand: the block returns, and only once (in-place, not appended).
         ui.toggle_thinking();
         let expanded = frame(&ui);
         assert!(!ui.thinking_collapsed());
@@ -6756,9 +6769,24 @@ mod tests {
             1,
             "the block is re-rendered in place: {expanded:?}"
         );
+        assert_eq!(
+            thinking_glyph_fg(&ui, '\u{22ef}'),
+            Theme::dark().resolve(Token::DimDetail),
+            "expanded reasoning rows carry the dim detail colour"
+        );
 
-        // Done draws the WHOLE buffer (the streaming clip hid the partial tail), then the toggle
-        // rewrites the **committed** block from its recorded row range.
+        // Collapse again mid-stream: the same rows become one summary line.
+        ui.toggle_thinking();
+        let collapsed = frame(&ui);
+        assert!(ui.thinking_collapsed());
+        assert!(
+            !collapsed.contains("pondering the question"),
+            "a collapsed block hides its text: {collapsed:?}"
+        );
+
+        // Done draws the WHOLE buffer (expanded, so the streaming clip's hidden tail appears), then
+        // the toggle rewrites the **committed** block from its recorded row range.
+        ui.toggle_thinking();
         ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
         let done = frame(&ui);
         assert!(done.contains("checking the edge case"), "{done:?}");
@@ -6768,11 +6796,15 @@ mod tests {
             !committed.contains("checking the edge case"),
             "a finished block collapses too: {committed:?}"
         );
-        assert!(committed.contains("2 lines hidden"), "{committed:?}");
+        assert!(
+            committed.contains("thought"),
+            "the finished block keeps its one-row summary: {committed:?}"
+        );
     }
 
-    /// T-24: the answer is drawn **below** the committed reasoning block, and committing the block
-    /// does not let the assistant's in-place re-render reclaim (or duplicate) its rows.
+    /// T-24 × #358: the answer is drawn **below** the committed reasoning block, and committing the
+    /// block does not let the assistant's in-place re-render reclaim (or duplicate) its rows. #358
+    /// leaves the block collapsed, so the row order is measured with the block expanded.
     #[tokio::test]
     async fn the_answer_is_drawn_below_the_committed_thinking_block() {
         let ui = TuiUi::new(TestBackend::new(60, 16));
@@ -6783,14 +6815,28 @@ mod tests {
         })
         .await;
         ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
+
+        // Collapsed by default: the chat keeps the one-row summary, not the reasoning text.
+        let collapsed = frame(&ui);
+        assert!(
+            !collapsed.contains("reasoning-here"),
+            "a committed block stays collapsed by default: {collapsed:?}"
+        );
+        assert!(
+            collapsed.contains("thought"),
+            "the committed block keeps its one-row summary: {collapsed:?}"
+        );
+
         ui.emit(UiEvent::AssistantTextDelta {
             turn: 1,
             text: "the answer".to_string(),
         })
         .await;
-
+        ui.toggle_thinking();
         let text = frame(&ui);
-        let reasoning = text.find("reasoning-here").expect("reasoning is drawn");
+        let reasoning = text
+            .find("reasoning-here")
+            .expect("reasoning is drawn when expanded");
         let answer = text.find("the answer").expect("the answer is drawn");
         assert!(reasoning < answer, "thinking precedes the answer: {text:?}");
         assert_eq!(
