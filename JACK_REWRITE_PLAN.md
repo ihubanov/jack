@@ -406,6 +406,35 @@ previous one's acceptance passes (except where marked parallelizable).
 - **Acceptance:** a clean machine installs and runs Jack from one artifact; a license/IP
   review of `docs/provenance.md` passes.
 
+### Standing — lane substitution (dogfood, #231)
+
+Runs **beside** the milestone order above, not after it. The operator lifted #231's gate on
+2026-10-28: Jack instances replace claude-local dev lanes one at a time so the work is
+observable and the gaps get fixed from real use. Tracked on #231 (label `dogfood`); this is
+not a milestone and gates nothing.
+
+| Step | Lane | Starts when | Done when |
+|---|---|---|---|
+| J1 | `jack-trial` (Jack) on a real dev issue | live 2026-10-28 (#354) | its first MR merges green |
+| J2 | Jack replaces the **tools** lane | J1 green **and** !842/!846 land | two MRs landed |
+| J3 | Jack replaces **core** or **spec** | J1 and J2 have two MRs each | two MRs landed |
+| last | architect stays claude-local | — | a Jack lane has run the merge train for a day under supervision |
+
+Rules that make it safe:
+
+- **Dogfood-labelled issues are normal work.** Take them in the train like any other issue;
+  the label only says who worked it.
+- A Jack lane gets its own branch (`jack-trial/<issue>-<slug>`), one MR titled
+  `Relates to #N: …`, its commits co-authored by Jack, and the `by-jack` label. The
+  architect reviews and merges — a Jack lane never self-merges.
+- Whatever queue is carved out for a new lane is **announced to the lane being replaced**;
+  #354 was taken off the tools queue before that lane was told, and it cost a round trip.
+- Jack lanes run the newest green main bundle; upgrade between turns, never mid-turn.
+- Every problem a Jack lane hits is filed as its own issue (label `dogfood`, observable
+  behaviour only) and linked to #231 — that is the point of the exercise.
+- The architect is last: the merge train stays claude-local until a Jack lane has shown it
+  can run it.
+
 ---
 
 ## 8. First three tasks (what a fresh session does, in order)
