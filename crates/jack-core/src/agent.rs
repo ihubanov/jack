@@ -2216,30 +2216,53 @@ impl Agent {
         // Shape first: a fold may build or reuse the cached prefix, and the memory block is a delta
         // against exactly what that prefix carries. Then refresh the associative memo on a material
         // cue change, and only then append — the prefix bytes set here are never touched again.
-        let mut out = self.shape_request(messages, &thread, &cue);
+        let (mut out, folded) = self.shape_request(messages, &thread, &cue);
         self.mid_turn_recall(messages, &cue);
         self.append_memory_blocks(&thread, &cue, &mut out);
+        // #339: a folded request no longer carries the oldest tool rounds verbatim, and a read
+        // whose trace is gone becomes "I never read that" to the model. The ledger is rebuilt from
+        // the LIVE transcript on every request, so it is refreshed after each read and each write,
+        // and it is appended here — after the fold — so the fold can never elide it.
+        let ledger = if folded {
+            crate::read_ledger::ledger_message(messages)
+        } else {
+            None
+        };
+        if let Some(ledger) = ledger {
+            let files = message_text(&ledger)
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count();
+            jack_provider::debug::log(&format!(
+                "jack-fold: read-ledger sid={} files={}",
+                thread.session_id(),
+                files
+            ));
+            out.push(ledger);
+        }
         out
     }
 
     /// #220: the fold half of request assembly. Returns the transcript unchanged unless the fold is
     /// armed, the thread is main, the history is above budget, a cue resolves, and recall yields a
-    /// non-empty attachment — any miss keeps the full history (fail-open, invariant 3).
+    /// non-empty attachment — any miss keeps the full history (fail-open, invariant 3). The `bool`
+    /// is whether the fold actually engaged; #339 uses it to add the read ledger only where reads
+    /// can have been elided.
     fn shape_request(
         &self,
         messages: &[Message],
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
-    ) -> Vec<Message> {
+    ) -> (Vec<Message>, bool) {
         let Some(recall) = self.recall.as_ref() else {
             self.set_prefix_ids(Vec::new());
-            return messages.to_vec();
+            return (messages.to_vec(), false);
         };
         let tokens = history_tokens(messages);
         let limits = jack_dynmem::FoldLimits::default();
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
             self.set_prefix_ids(Vec::new());
-            return messages.to_vec();
+            return (messages.to_vec(), false);
         }
         let mut cache = self.fold_cache.lock_ok();
         // #303 S4 (note 15730): a cached stable prefix is reused verbatim — it is re-built **only**
@@ -2459,13 +2482,13 @@ impl Agent {
                 // #303 S4 (note 15730): the prefix is never touched after it is built. The
                 // per-request memory block and the associative memo are appended by
                 // `request_messages`, after everything the fold decided.
-                out
+                (out, true)
             }
             // Unchanged / Refused: send the full history (fail-open). There is no prefix, so the
             // per-request block carries the whole memory rather than a delta.
             _ => {
                 self.set_prefix_ids(Vec::new());
-                messages.to_vec()
+                (messages.to_vec(), false)
             }
         }
     }
@@ -7450,6 +7473,211 @@ mod tests {
             0,
             "older settled reads must still fold: the read window is bounded, not the whole turn"
         );
+    }
+
+    /// #339 residual — THE LIVE REPRO, exactly: six ranged reads of one file (1-2093), then a
+    /// write. The five-round window is right for the budget, but it drops the first chunk while the
+    /// turn is still running; on `f0e3b0af` the model then said it had NOT read 1-350, re-read
+    /// 1-350 and 351-700, and lost the turn. The ledger names every range the turn covered, from
+    /// the live transcript, and is appended AFTER the fold so it cannot itself be folded.
+    ///
+    /// The paired assertions are the measurement: the first chunk's body is absent from the folded
+    /// request (so content alone cannot preserve the fact), and the ledger still names 1-2093. An
+    /// arm that only checked containment would pass on an unfolded request and prove nothing.
+    #[tokio::test]
+    async fn the_folded_request_still_names_every_range_the_turn_read() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        struct ChunkRunner;
+        #[async_trait]
+        impl ToolRunner for ChunkRunner {
+            async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+                if tool == "write_file" {
+                    return ToolOutput {
+                        content: "wrote".into(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                    };
+                }
+                let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(350) as usize;
+                // Numbered exactly as the `Read` tool numbers (`<n>\t<line>`), with a marker only
+                // on the first line of each chunk, so the body assertion cannot collide with the
+                // ledger's range text.
+                let body = (0..limit)
+                    .map(|i| {
+                        let n = offset + i;
+                        if i == 0 {
+                            format!("{n}\tCHUNK-{offset} {}", "x".repeat(90))
+                        } else {
+                            format!("{n}\t{}", "x".repeat(90))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ToolOutput {
+                    content: body,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let write_file_tool = || ToolDefinition {
+            name: "write_file".into(),
+            description: "Write a file".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let read_call = |offset: usize, limit: usize| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("read-{offset}"),
+                    name: Some("read_file".into()),
+                    arguments_json: format!(
+                        "{{\"file_path\":\"/w/wire.rs\",\"offset\":{offset},\"limit\":{limit}}}"
+                    ),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let chunks: [(usize, usize); 6] = [
+            (1, 350),
+            (351, 350),
+            (701, 350),
+            (1051, 350),
+            (1401, 350),
+            (1751, 343),
+        ];
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for (offset, limit) in chunks {
+            provider = provider.with_script(read_call(offset, limit));
+        }
+        provider = provider.with_script(vec![
+            Event::ToolCallDelta {
+                id: "write-0".into(),
+                name: Some("write_file".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "wrote the map".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+
+        let mut history = Vec::new();
+        for i in 0..14 {
+            history.push(Message {
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text {
+                    text: format!("earlier turn {i}"),
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "read wire.rs in chunks and write the map once".into(),
+            }],
+            is_meta: false,
+        });
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(20),
+                session_id: Some("sess-339-ledger".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![
+                ToolDefinition {
+                    name: "read_file".into(),
+                    description: "Read a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+                write_file_tool(),
+            ],
+            Box::new(ChunkRunner),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        let result = agent.run(history).await.expect("stub turn runs");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 8, "6 reads + 1 write + the answer");
+        let request_text = |req: &jack_provider::Request| -> String {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.clone(),
+                    ContentBlock::ToolResult { content, .. } => content.to_string(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // Request 6 decides the write (six reads behind it); request 7 is the one AFTER the write,
+        // where the live run said "I have NOT read 1-350".
+        for at in [6usize, 7] {
+            let text = request_text(&requests[at]);
+            assert!(
+                text.contains("<read-ledger>"),
+                "request {at} must carry the per-turn read ledger"
+            );
+            assert!(
+                text.contains("/w/wire.rs: lines 1-2093"),
+                "request {at} must name every range the turn read, got:\n{text}"
+            );
+            assert!(
+                !text.contains("CHUNK-1 "),
+                "request {at} must have folded the first chunk's body — otherwise the ledger is \
+                 not what preserves the read fact"
+            );
+        }
     }
 
     /// #220 — the thread guard, measured on the live loop: an agent whose config marks it a
