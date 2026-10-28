@@ -8,11 +8,14 @@
 of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. §3.4 records the **gate** row —
 the harness-port head `114373` @ `47380b40`, and its merged tree on main `115007` @ `061b97b3` (whole-tree
 identity) — where the arc reads 13 → 5 → 1 on main, the last red being the declared ETXTBSY divergence, not a
-`/proc` red. §3.4 also carries the rung's reproduction at main's next tip, `115051` @`737b9c6e`; the
-**terminal** rung `115327` @`a4d3f0cf` (`!834`'s head, base `737b9c6e`) is the first `all-suites-green
-(fail=0 unmeasured=0)` census — but it is green because the ETXTBSY divergence became an **assertion**, not
-because darwin changed; and the census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f` — green, but a
-platform-neutral lib arm, not a darwin sandbox measurement. **Nature:** a reading of Jack's **own** source,
+`/proc` red. §3.4 also carries the rung's reproductions at main's next tips, `115051` @`737b9c6e` and
+`115679` @`2181e5fe`; the **terminal** rung `115327` @`a4d3f0cf` (`!834`'s head, base `737b9c6e`) is the first
+`all-suites-green (fail=0 unmeasured=0)` census — but it is green because the ETXTBSY divergence became an
+**assertion**, not because darwin changed; and the census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f`
+and `115635` @`5d1235e5` — green, but a platform-neutral lib arm whose 12 tests predate `!836`, not a darwin
+sandbox measurement. `115635` is also the **first darwin trace that carries the ETXTBSY panic message** —
+`ExitStatus(unix_wait_status(0))`, i.e. the spawn returned `Ok` and the child exited 0 — which turns §3.1's F4
+inference into a measurement: on darwin the test's premise does not hold. **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -322,7 +325,8 @@ four arms its canceled trace measured, and `114219` only as the void attempt sup
   open must fail with ETXTBSY")` fires, i.e. the **exec succeeded** — macOS 15.5 did not return `ETXTBSY` for
   an exec with the file open for writing. The assertion *after* it (`raw_os_error() == ETXTBSY`) never runs.
   This is a **separate contract**: it needs its own ruling (a `cfg` gate to Linux, or a darwin-shaped
-  assertion), not a liveness fix.
+  assertion), not a liveness fix. §3.4's `115635` supplies the payload this inference lacked —
+  `ExitStatus(unix_wait_status(0))`, the child ran to completion — so read "the exec succeeded" as measured.
 
 **Site corrections this run makes to §1** (the inventory was derived by reading source; the run is the gate):
 
@@ -667,20 +671,25 @@ main-branch row it licenses are below, and they are a separate job at a separate
 The ladder, each column its own anchor. Each cell is `rc` · `passed`/`failed` (from the suite's
 `test result:` line) with the suite time where the 60 s deadlines make it evidence:
 
-| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` | `115327` @`a4d3f0cf` `!834` head |
-|---|---|---|---|---|---|---|
-| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
-| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
-| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
-| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s | 0 · 2/0 · 3.78 s | 0 · 2/0 · 2.47 s |
-| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s | 0 · 2/0 · 5.18 s | 0 · 2/0 · 4.43 s |
-| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s | 0 · 2/0 · 2.87 s | 0 · 2/0 · 2.89 s |
-| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s | 101 · 5/1 · 77.10 s | **0 · 6/0 · 66.93 s** ‡ |
-| **reds** | **13** | **5** | **1** | **1** | **1** | **0** |
+| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` | `115679` @`2181e5fe` main, +`!836` | `115327` @`a4d3f0cf` `!834` head | `115635` @`5d1235e5` `!837` head |
+|---|---|---|---|---|---|---|---|---|
+| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
+| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
+| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
+| `sandbox` | — | — | — | — | — | — | — | **0 · 12/0** † |
+| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s | 0 · 2/0 · 3.78 s | 0 · 2/0 · 2.19 s | 0 · 2/0 · 2.47 s | 0 · 2/0 · 2.29 s |
+| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s | 0 · 2/0 · 5.18 s | 0 · 2/0 · 4.33 s | 0 · 2/0 · 4.43 s | 0 · 2/0 · 4.71 s |
+| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s | 0 · 2/0 · 2.87 s | 0 · 2/0 · 2.79 s | 0 · 2/0 · 2.89 s | 0 · 2/0 · 2.58 s |
+| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s | 101 · 5/1 · 77.10 s | 101 · 5/1 · 41.85 s | **0 · 6/0 · 66.93 s** ‡ | 101 · 5/1 · 41.68 s |
+| **reds** | **13** | **5** | **1** | **1** | **1** | **1** | **0** | **1** |
 
 ‡ **`wipe`'s six at `a4d3f0cf` are not the same six.** The Linux arm is `#[cfg]`-excluded on darwin and a
 darwin arm replaces it, so the total is flat while one of its members changes identity — see the terminal-rung
 paragraph below.
+
+† **`sandbox` is an eighth arm, not a darwin measurement, and its 12 is a pre-`!836` count.** Only `!837`
+adds the suite; `115635`'s tree is `737b9c6e` + `!837`, so `!836`'s darwin-gated test — which would make the
+count 13 — is not in it. See the eighth-arm paragraphs below.
 
 **The arc is 13 red → 5 red → 1 red → 0, and the merged main tree reproduces the 1.** The three `/proc`-derived suites flip their `rc` from 101 to 0, and
 `later` drops 60.17 s → 2.08 s because the 60 s deadline no longer fires. Every suite keeps its **total**
@@ -718,6 +727,23 @@ cure: the rung is 1 red before !827 and 1 red after it, and the one red is the s
 site (`sage_wipe_empties.rs:689:10`). Its `wipe` suite time is 77.10 s against 42.54 s at `061b97b3` for that
 identical single failure — **suite time is not a discriminator here**; the failure's identity is its panic
 site and its name, not its duration.
+
+**`!836` merged onto main and the census row at that merge measures none of it.** `main` advanced again to
+`2181e5fe` (parents `737b9c6e` + `8e5d335d`; `Merge branch 'jack-core/357-macos-sandbox-posture' into 'main'`,
+MR `!836`, merged `2026-10-28T14:16:23.979Z`) — a **code** change, not a docs one: the increment against the
+first parent is `crates/jack-sandbox/src/lib.rs` +59 plus two provenance fragments, and the 59 lines add
+`confines_nothing_reason()` plus a `#[cfg(target_os = "macos")]` test. Its `push` pipeline `7185` ran the census
+as job **`115679`**: `ref: main`, `status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`,
+`duration=76.029779 s`, `created_at=14:16:26.290Z`, `started_at=14:16:37.254Z`,
+`finished_at=14:17:53.283Z`, `failure_reason=script_failure`; `commit.id` =
+`2181e5fef90aed3aeb020385bdaa0c27a7fd06c1`. Seven `=== CENSUS-SUMMARY` lines, verdict
+`some-suite-red (fail=1 unmeasured=0)` at `14:17:52Z`. Every one of the seven cells holds its `115007` value —
+`core` still `11/0 (231 filtered)`, `wipe` still `5/1` at `sage_wipe_empties.rs:689:10` in 41.85 s — so the
+third main-tip reproduction says the same thing the second did. **But the row has no `sandbox` suite**, so
+`!836`'s new darwin-gated test is neither compiled nor run by any cell of the census that watched its merge:
+the Seatbelt *posture* landed with `!836`, and its *measurement* needs `!837` as well. Note the ordering that
+makes this a trap — the job was created 2.3 s after the merge commit, so "a census row at the merge" is not "a
+census row that tests what the merge added".
 
 **The terminal rung is green, and it is green for a reason that is not a product cure.** `!834`
 (`spec/357-darwin-etxtbsy`, head `a4d3f0cf`, base `737b9c6e`) touches **tests only** — three files:
@@ -779,9 +805,49 @@ reference at all (`git grep -c macos -- 'crates/jack-sandbox/**'` = 0, read at `
 `tests/escape_suite.rs` (the M2 escape gate against `LinuxSandbox`) is a `--test` target that `--lib` never
 builds. This closes a **harness** hole and leaves the darwin sandbox finding **UNMEASURED**: `3f6f502f`
 carries main `737b9c6e` plus `!837` only, so its `jack-sandbox` test set is main's — 12 tests, none
-darwin-gated. The `#[cfg(target_os = "macos")]` Seatbelt arm arrives with **`!836`**, and the first census row
-at or after `!836`'s merge is the cell that measures it. Until such a row exists, no cell on this page says
-anything about a macOS sandbox backend.
+darwin-gated.
+
+**`!837`'s current head reproduces that cell, and the 12 is a measured pre-`!836` count.** Job **`115635`**
+(`ref=refs/merge-requests/837/head`, head `5d1235e5`, pipeline `7184`, `status=failed`, `allow_failure=true`,
+`duration=77.526555 s`, sampled `14:16:20Z`) is the first eight-arm census on a branch that also carries the
+harness fix: `sandbox` fourth, `rc=0`, `test result: ok. 12 passed; 0 failed; … 0 filtered out`. That the 12 is
+`737b9c6e`'s count rather than a post-`!836` one is a **content check, not an inference**:
+`crates/jack-sandbox/src/lib.rs` at `5d1235e5` is 12101 bytes and contains neither `confines_nothing_reason`
+nor `darwin_report_names_seatbelt_and_the_surviving_egress_guard`; the same file at `2181e5fe` is 14739 bytes
+and contains both (the same 12101 bytes as at `3f6f502f`). `!836` adds exactly one darwin-gated lib test, so
+an eight-arm census whose `sandbox` cell reads **13** is the one that measures the Seatbelt arm — and it needs
+`!837` merged **onto or after** `2181e5fe`. Neither row in hand is that cell, and no cell on this page says
+anything about a macOS sandbox backend. Read `115635` as **prediction-conditional**: `!837` is an undrafted MR
+head with MWPS armed, so a merge that rebases it onto a post-`!836` main would move this cell from 12 to 13 —
+this row is a branch head, never main state.
+
+**The cell's oracle is narrow even when it exists.** `darwin_report_names_seatbelt_and_the_surviving_egress_guard`
+asserts that `NoopSandbox::availability()`'s reason string contains `Seatbelt` and `egress` and that
+`mechanisms().all_active()` is false. That is a **reporting** assertion about the no-op backend, not a
+measurement of confinement — `!836`'s own comment says Jack has no Seatbelt backend and that nothing in the
+product spawn path consumes `Sandbox` today. Write it as "the macOS posture is named correctly", never as
+"darwin sandboxing is measured".
+
+**The ETXTBSY divergence now has a payload, and it is not "the test fails".** `115635` is the first darwin
+trace that carries the panic message, because `5d1235e5` also fixes the census harness's panic capture (Rust
+≥1.73 prints the message on the line *after* the panic location). Trace lines `:139`/`:140` read:
+
+```
+:139 panicked at crates/jack-cli/tests/sage_wipe_empties.rs:689:10:
+:140 exec while a write handle is open must fail with ETXTBSY: ExitStatus(unix_wait_status(0))
+```
+
+`unix_wait_status(0)` is exit status 0 — the spawn returned `Ok` and the child ran to completion. So on darwin
+the *premise* does not hold: an exec with the inode open for writing is not refused. That is the measurement
+§3.1's F4 inferred from `expect_err` firing. Write the divergence as **"the target does not enforce ETXTBSY,
+so the Linux arm can never reach its assertion here"**, never as "fails with a different error".
+
+**Corollary: no red from a pre-`5d1235e5` trace has a known payload.** The harness truncated the message, so
+on `112720`, `113092`, `113742`, `114659`, `115007`, `115051` and `115679` the message line is **ABSENT
+(harness)** — not empty, and not "there was no message". The two independent observations of the one site are
+`114659` @`572524da6f` (`wipe` 42.03 s; the panic line is followed immediately by `test result: FAILED`) and
+`115635` @`5d1235e5` (`wipe` 41.68 s), and only the second carries the payload; cite them as a pair, and do not
+read the earlier silence as a different symptom.
 
 **Read `fail=1` as a label, not a count — it is an assignment** (`.gitlab-ci.yml:1747`,
 `[ "$rc" -eq 0 ] || FAIL=1`, against the real counter `UNMEASURED=$((UNMEASURED+1))` at `:1750`, merged into
@@ -826,10 +892,11 @@ declaration — that is a ruling for the S3 lane, not this page.
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
   arms in §2 are proposals. The exceptions are §3.1, §3.2, §3.3 and §3.4: executed `macos-arm64` censuses,
-  each at its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325` and `1e6613c9` for
-  the main runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair; `b145aead87` for the post-merge
-  control; `47380b40` for the harness-port head and `061b97b3` for the same tree merged on main) and its own
-  job. Read every cite at the anchor named in its own section.
+  each at its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325`, `1e6613c9`,
+  `737b9c6e` and `2181e5fe` for the main runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair;
+  `b145aead87` for the post-merge control; `47380b40` for the harness-port head and `061b97b3` for the same
+  tree merged on main; `a4d3f0cf` for the `!834` head and `5d1235e5` for the `!837` head) and its own job.
+  Read every cite at the anchor named in its own section.
 - §3.1–§3.4 measure **one macOS runner image on one day**. They do not establish that the reds
   reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
   `macos-x86_64` or any other Apple host.
@@ -840,7 +907,12 @@ declaration — that is a ruling for the S3 lane, not this page.
   same 1 red at `115007` (§3.4), so the row no longer has to be read off a branch ref. That residual red is
   the declared ETXTBSY divergence, not a `/proc` red. Whether a one-red row closes S3, and whether the §3
   item-8 row is also required, is a ruling for the S3 lane — and no main-branch row yet supplies a green one:
-  `113092` at `239be6ba` reads 13, `114273` at `b145aead87` reads 5, and only the harness port reaches 1.
+  `113092` at `239be6ba` reads 13, `114273` at `b145aead87` reads 5, and `115007` @`061b97b3`,
+  `115051` @`737b9c6e` and `115679` @`2181e5fe` all read 1.
+- It does **not** measure the macOS sandbox posture, including after `!836` merged at `2181e5fe`: no census
+  row has yet run a `sandbox` suite on a tree that carries `!836`, so
+  `darwin_report_names_seatbelt_and_the_surviving_egress_guard` is UNMEASURED, and its oracle is a reporting
+  assertion on `NoopSandbox` in any case.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
