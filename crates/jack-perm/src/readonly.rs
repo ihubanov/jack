@@ -181,16 +181,26 @@ impl ReadOnlyBashEngine {
 impl PermissionEngine for ReadOnlyBashEngine {
     async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
         if request.tool == "Bash" {
-            if let Some(command) = request.input.get("command").and_then(|v| v.as_str()) {
-                if !is_read_only_command(command) {
-                    return Decision::Deny {
-                        reason: format!(
-                            "Permission to use Bash has been denied: read-only sub-agents may \
-                             not run a command that writes or is not recognised as read-only \
-                             ({command:?})."
-                        ),
-                    };
-                }
+            // #352: fail CLOSED. A `Bash` request with no `command`, or one whose `command` is
+            // not a string, is not provably read-only — so it is denied here rather than
+            // deferred. Deferring it let the one check this decorator exists to make fall
+            // through to an inner engine that knows nothing about the read-only posture.
+            let Some(command) = request.input.get("command").and_then(|v| v.as_str()) else {
+                return Decision::Deny {
+                    reason: "Permission to use Bash has been denied: read-only sub-agents may \
+                             not run a Bash request whose `command` is missing or is not a \
+                             string."
+                        .to_string(),
+                };
+            };
+            if !is_read_only_command(command) {
+                return Decision::Deny {
+                    reason: format!(
+                        "Permission to use Bash has been denied: read-only sub-agents may \
+                         not run a command that writes or is not recognised as read-only \
+                         ({command:?})."
+                    ),
+                };
             }
         }
         self.inner.evaluate(request, ctx).await
@@ -484,6 +494,44 @@ mod tests {
             input: json!({ "file_path": "/w/x" }),
         };
         assert_eq!(engine.evaluate(&read, &ctx()).await, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn decorator_denies_a_bash_request_without_a_usable_command() {
+        // #352: the guard used to fall through to the inner engine whenever `command` was absent
+        // or not a string — a read-only sub-agent could then run whatever that engine allowed.
+        // Every arm below is Deny on the fixed guard and Allow on the permissive one, so this
+        // test reds if the fall-through is restored.
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        for input in [
+            // no `command` key at all
+            json!({}),
+            // explicitly null
+            json!({ "command": null }),
+            // wrong type (number)
+            json!({ "command": 42 }),
+            // wrong type (array)
+            json!({ "command": ["ls", "-la"] }),
+            // wrong type (object)
+            json!({ "command": { "run": "ls" } }),
+        ] {
+            let request = PermissionRequest {
+                call_id: "test-call".into(),
+                tool: "Bash".into(),
+                input: input.clone(),
+            };
+            let decision = engine.evaluate(&request, &ctx()).await;
+            assert!(
+                matches!(decision, Decision::Deny { .. }),
+                "a Bash request with input {input} must be denied, got {decision:?}"
+            );
+        }
+        // Positive control: a readable, read-only command still defers to the inner engine, so
+        // the cure above is not a blanket deny for every `Bash` request.
+        assert_eq!(
+            engine.evaluate(&req("ls -la"), &ctx()).await,
+            Decision::Allow
+        );
     }
 
     #[tokio::test]
