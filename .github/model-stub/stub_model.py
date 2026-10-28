@@ -1,4 +1,4 @@
-"""Canned Anthropic-Messages SSE server for the Windows CI turn.
+"""Canned Messages-API SSE server for the Windows CI turn.
 
 argv: <port-file> <rounds-file> [tool]
 
