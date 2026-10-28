@@ -869,6 +869,7 @@ pub async fn run_interactive(
     let transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
     let card_pager_ui = Arc::clone(&ui);
+    let block_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
@@ -991,6 +992,9 @@ pub async fn run_interactive(
         // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
         move || card_pager_ui.toggle_card_pager(),
         move || card_pager_query.card_pager_open(),
+        // #358: `tab` / `shift+tab` move the block-focus marker and `enter`/`esc` use it. The
+        // renderer owns which rows are collapsible, so the reader only forwards the intent.
+        move |key| block_ui.block_key(key),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -2136,7 +2140,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -2153,6 +2157,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
     on_thinking: R,
     on_card_pager: U,
     card_pager_open: V,
+    on_block_key: W,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -2165,6 +2170,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
     V: Fn() -> bool + Send + 'static,
     T: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
+    W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -2253,6 +2259,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let mapped_key = to_keymap_key(&keymap, key.code, key.modifiers);
                     match mapped_key.and_then(|k| keymap.composer(k)) {
+                        // #358: `Enter` on an EMPTY composer belongs to the focused block. With a
+                        // text buffer Enter still submits — the focused block never eats a turn.
+                        Some(ComposerKey::Submit)
+                            if composer.text().is_empty()
+                                && on_block_key(jack_tui::BlockKey::Toggle) => {}
                         Some(ComposerKey::Submit) => {
                             // T-11 (multiline): an EXPLICIT modifier — `shift+Enter` — inserts a
                             // newline instead of submitting; and a trailing `\` is the shell-style
@@ -2305,6 +2316,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                         // the first time it would step into `bypass` (and only then), open the opt-in
                         // dialog instead of flipping. A confirmed session (or a `--permission-mode
                         // bypassPermissions` launch) steps straight in; leaving bypass never asks.
+                        // #358: while block focus is OPEN, `shift+tab` walks it backwards. With no
+                        // focus this arm declines (returns false) and the mode cycle below runs, so
+                        // `shift+tab mode` is untouched until the operator `tab`s into focus mode.
+                        Some(ComposerKey::CycleMode)
+                            if composer.text().is_empty()
+                                && on_block_key(jack_tui::BlockKey::FocusPrev) => {}
                         Some(ComposerKey::CycleMode) => {
                             let entering_bypass = !bypass.load(Ordering::Relaxed);
                             let confirmed = mode_confirmed.load(Ordering::Relaxed);
@@ -2330,6 +2347,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                         // #319: while the card pager is open, `esc` closes it rather than
                         // interrupting a turn the operator cannot see.
                         Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),
+                        // #358: `Esc` leaves block focus before it means anything else — but never
+                        // while a turn is streaming, where Esc must still abort (T-08/T-45).
+                        Some(ComposerKey::Interrupt)
+                            if !turn_active.load(Ordering::Relaxed)
+                                && composer.text().is_empty()
+                                && on_block_key(jack_tui::BlockKey::Clear) => {}
                         Some(ComposerKey::InterruptExit) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
@@ -2371,6 +2394,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                             if let Some(done) = on_menu(MenuKey::Complete) {
                                 composer.set(done);
                                 echo(&composer);
+                            } else if composer.text().is_empty() {
+                                // #358: there is nothing to complete on an EMPTY composer, so Tab
+                                // enters the block-focus mode (and then walks forward). With text —
+                                // or a dropdown — Tab keeps its completion meaning.
+                                on_block_key(jack_tui::BlockKey::FocusNext);
                             }
                         }
                         // A named key the live table does not bind (the dialog's Ctrl-E, the

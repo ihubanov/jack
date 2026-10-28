@@ -75,7 +75,7 @@ pub use tool_render::{Tone, ToolKind, ToolRow};
 #[cfg(feature = "tui")]
 pub use ratatui::backend::Backend;
 #[cfg(feature = "tui")]
-pub use tui::{MenuKey, MouseHint, ScrollCmd, TuiUi};
+pub use tui::{BlockKey, MenuKey, MouseHint, ScrollCmd, TuiUi};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

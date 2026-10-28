@@ -1656,6 +1656,13 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     //    block #319/#336 leaves in the transcript: a header naming the command and its outcome,
     //    then a hint naming the hidden line count and the expand key. The result BODY is the
     //    full-detail view's by design and never enters the chat text.
+    //    #358 moved the expand key to the IDLE footer, so the spinner owns that row until the turn
+    //    ends — wait for the hint itself before reading the frame, or the read races the spinner.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("expand")),
+        "the idle footer never advertised the expand key (#336/#358):\n{}",
+        sess.grid_text()
+    );
     let grid = sess.grid_text();
     let header = sess
         .grid_rows()
@@ -1666,9 +1673,12 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
         header.contains("\u{2714} ok"),
         "the tool call's card never completed (#186):\n{grid}"
     );
+    // #358 moved the expand key out of every collapsed row and into the footer, once. The header
+    // still names the hidden line count (`· 1 lines`, the #319 contract).
     assert!(
-        grid.contains("1 lines") && grid.contains("to expand"),
-        "the collapsed block did not name the hidden line count and the expand key (#336):\n{grid}"
+        header.contains("1 lines") && grid.contains("expand"),
+        "the collapsed block did not name the hidden line count, or the footer did not advertise \
+         the expand key (#336/#358):\n{grid}"
     );
     // 3. The view is anchored to the TAIL: the head of this over-tall turn is scrolled off, so the
     //    end — not the beginning — is what the user sees. (Before the fix the pane was top-anchored
@@ -2386,8 +2396,10 @@ fn submit_sel_turn(sess: &Session) {
     // spinner row leaves the status line when the turn finishes, and `AssistantTextDone` pushes
     // the one blank line that ends the exchange. A row read on either pre-final frame names its
     // NEIGHBOUR once the shift lands — the retest copied `SELROW_26` for an anchor read as
-    // `SELROW_25`, and gate66 saw two six-line wheel moves as five. Both settles are observable,
-    // so await them instead of sleeping, and let the gates read the frame the turn leaves behind.
+    // `SELROW_25`, and gate66 saw two six-line wheel moves as five. These gates find their press
+    // row by TEXT and press one frame later, so a read taken on the settling frame lands on the
+    // row ABOVE the one the press actually hits (#351/#358). Both settles are observable, so await
+    // them instead of sleeping, and let the gates read the frame the turn leaves behind.
     await_or_block!(
         sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
         "the turn never went idle:\n{}",
@@ -4788,8 +4800,10 @@ fn gate47_disable_slash_commands_refuses_interactive_builtins() {
     sess.quit();
 }
 
-/// GATE 48 (T-24) — streamed **reasoning** renders as its own block above the answer, and `Ctrl-R`
-/// collapses that block to one summary row and expands it again.
+/// GATE 48 (T-24, reshaped by #358) — streamed **reasoning** arrives COLLAPSED as one dim
+/// `▸ thought …s` row above the answer, and `Ctrl-R` expands that block in place and collapses it
+/// again. (#358 made collapsed the default; before it the block streamed one `⋯` row per line and
+/// Ctrl-R collapsed it. Same key, same splice, inverted default.)
 ///
 /// This drives the WHOLE path through the shipped binary: the mock gateway streams a `thinking`
 /// content block before the text block, jack-core's `TurnObserver::thinking_delta`/`thinking_done`
@@ -4815,13 +4829,34 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    // The reasoning rows and the answer are all drawn, in that order.
+    // #358: reasoning arrives COLLAPSED — one dim `▸ thought …` row above the answer, not a row
+    // per `⋯` line. The answer is what the operator reads first.
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains(REASON_A) && g.contains(REASON_B) && g.contains(REPLY)
+            g.contains(REPLY) && g.contains("thought") && !g.contains(REASON_A)
         }),
-        "the streamed reasoning and the answer were not both rendered:\n{}",
+        "reasoning did not arrive as one summary row above the answer (#358):\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let summary = rows.iter().position(|l| l.contains("thought")).unwrap();
+    let reply = rows.iter().position(|l| l.contains(REPLY)).unwrap();
+    assert!(
+        summary < reply,
+        "the reasoning summary must sit above the answer (summary={summary}, answer={reply}):\n{}",
+        sess.grid_text()
+    );
+
+    // Ctrl-R expands the committed block in place: the text rows appear, in arrival order, still
+    // above the answer.
+    sess.send(&[0x12]); // Ctrl+R
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains(REASON_A) && g.contains(REASON_B)
+        }),
+        "ctrl+r did not expand the committed thinking block (T-24):\n{}",
         sess.grid_text()
     );
     let rows = sess.grid_rows();
@@ -4833,34 +4868,26 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
         "reasoning must render in arrival order, above the answer (a={a}, b={b}, answer={reply}):\n{}",
         sess.grid_text()
     );
+    assert_eq!(
+        sess.grid_text().matches(REASON_A).count(),
+        1,
+        "the expanded block was drawn twice — the splice re-appended it:\n{}",
+        sess.grid_text()
+    );
 
-    // Ctrl-R collapses the committed block in place: the text rows become one summary row.
+    // Ctrl-R again collapses it, in place and exactly once.
     sess.send(&[0x12]); // Ctrl+R
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains("thinking (2 lines hidden)") && !g.contains(REASON_A)
+            g.contains("thought") && !g.contains(REASON_A)
         }),
-        "ctrl+r did not collapse the thinking block (T-24):\n{}",
+        "ctrl+r did not collapse the thinking block again (T-24):\n{}",
         sess.grid_text()
     );
     assert!(
         sess.grid_text().contains(REPLY),
         "the answer must survive the reasoning collapse:\n{}",
-        sess.grid_text()
-    );
-
-    // Ctrl-R again expands it, in place and exactly once.
-    sess.send(&[0x12]); // Ctrl+R
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(REASON_A)),
-        "ctrl+r did not expand the thinking block again (T-24):\n{}",
-        sess.grid_text()
-    );
-    assert_eq!(
-        sess.grid_text().matches(REASON_A).count(),
-        1,
-        "the expanded block was drawn twice — the splice re-appended it:\n{}",
         sess.grid_text()
     );
     sess.quit();
@@ -5117,15 +5144,11 @@ fn gate52_tool_results_render_per_kind() {
     );
     let grid = sess.grid_text();
 
-    // Each kind keeps its OWN badge row: the plan names its argument shape, Bash spells the
-    // command — one generic renderer would draw both the same way.
+    // #358: on the prompt screen the two finished calls fold into ONE run pill that names both
+    // kinds; the per-kind badges are graded in the full-detail view below.
     assert!(
-        grid.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
-        "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{grid}"
-    );
-    assert!(
-        grid.contains("$ echo PERKIND_BASH_ZZZ"),
-        "the Bash badge did not carry its command (T-23):\n{grid}"
+        grid.contains("1 command") && grid.contains("1 plan"),
+        "the run pill did not name both kinds (#358):\n{grid}"
     );
 
     // Neither kind's body mixes into the chat text (#319 folds it behind the badge), and the plan
@@ -5143,6 +5166,25 @@ fn gate52_tool_results_render_per_kind() {
         "the plan rendered its JSON envelope instead of a checklist (T-23):\n{grid}"
     );
 
+    // Ctrl+O (#358) opens the full-detail view, where each kind again keeps its OWN badge row:
+    // the plan names its argument shape, Bash spells the command — one generic renderer would draw
+    // both the same way.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "the full-detail view did not open (#358):\n{}",
+        sess.grid_text()
+    );
+    let full = sess.grid_text();
+    assert!(
+        full.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
+        "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{full}"
+    );
+    assert!(
+        full.contains("$ echo PERKIND_BASH_ZZZ"),
+        "the Bash badge did not carry its command (T-23):\n{full}"
+    );
+
     // The two kinds' badges keep call order: Bash ran first, the plan second.
     let rows = sess.grid_rows();
     let bash_row = rows
@@ -5155,7 +5197,15 @@ fn gate52_tool_results_render_per_kind() {
         .expect("the plan badge row");
     assert!(
         bash_row < plan_row,
-        "the badges rendered out of call order (T-23):\n{grid}"
+        "the badges rendered out of call order (T-23):\n{full}"
+    );
+    // Back to the prompt screen: `ctrl+g` is a prompt-screen pager and must not be left under an
+    // open full-detail view.
+    sess.send(&[0x0f]); // Ctrl+O — close
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "closing the full-detail view did not return the composer (#358):\n{}",
+        sess.grid_text()
     );
 
     // `ctrl+g` opens the last finished card — the plan — in its own kind's shape: a checklist, not
@@ -7070,8 +7120,11 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     );
 
     // 2. Once it finishes, the call collapses to a header + hint; the body leaves the chat pane.
+    // The answer row lands before the turn is idle; the footer hint is the idle signal (#358).
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("CRD_ANSWER_OK")),
+        sess.wait_until(|s| {
+            s.grid_text().contains("CRD_ANSWER_OK") && s.grid_text().contains("expand")
+        }),
         "the turn never completed (#336); grid:\n{}",
         sess.grid_text()
     );
@@ -7080,9 +7133,10 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         grid.contains("$ for i in 1 2 3") && grid.contains("\u{2714} ok"),
         "the finished call's header is missing (#336):\n{grid}"
     );
+    // #358: the expand key lives in the footer once, not on every collapsed row.
     assert!(
-        grid.contains("to expand"),
-        "the collapsed block never hinted how to expand (#336):\n{grid}"
+        grid.contains("expand"),
+        "the footer never advertised the expand key (#336/#358):\n{grid}"
     );
     assert!(
         !grid.contains('\u{256d}'),
@@ -7118,8 +7172,8 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         "closing the full-detail view did not re-collapse the output (#336):\n{collapsed}"
     );
     assert!(
-        collapsed.contains("$ for i in 1 2 3") && collapsed.contains("to expand"),
-        "the collapsed header + hint did not come back (#336):\n{collapsed}"
+        collapsed.contains("$ for i in 1 2 3") && collapsed.contains("expand"),
+        "the collapsed header + footer hint did not come back (#336/#358):\n{collapsed}"
     );
 
     // 4. A FAILED tool keeps its first error lines visible while collapsed; only the remainder is
@@ -7128,7 +7182,9 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("CRD_ANSWER_FAIL")),
+        sess.wait_until(|s| {
+            s.grid_text().contains("CRD_ANSWER_FAIL") && s.grid_text().contains("expand")
+        }),
         "the failing turn never completed (#336):\n{}",
         sess.grid_text()
     );
@@ -7145,10 +7201,234 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         !failed.contains("BOOM_ERR_LINE_3"),
         "only the first error lines stay visible; the remainder is behind the hint (#336):\n{failed}"
     );
+    // #358: the failed block no longer carries its own hint — the footer expand key is the one
+    // place, and the block's preview lines are the visible evidence.
     assert!(
-        failed.contains("to expand"),
-        "the failed block's hint is missing (#336):\n{failed}"
+        failed.contains("expand"),
+        "the footer's expand key is missing (#336/#358):\n{failed}"
     );
+}
+
+/// GATE 67 (#358) — a RUN of finished tool calls collapses to ONE dim summary row under a single
+/// `▸ tools` header on the prompt screen; Ctrl+O expands the run in place and closing it collapses
+/// it again. Only the running call stays expanded.
+///
+/// The summary row's shape and tone are graded at the renderer seam
+/// (`tool_render::tests::run_summary_aggregates_by_verb_in_first_seen_order`); the pty grid carries
+/// the geometry — one pill, no per-call headers.
+#[test]
+fn gate67_prompt_runs_collapse_to_one_pill() {
+    // Three consecutive Bash calls with no prose between them: one run. Each carries its own
+    // call id — the renderer keys cards by call id, so reusing one would merge the calls.
+    let body = |id: &str, cmd: &str| {
+        tool_use_turn_body(id, "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"))
+    };
+    let base = serve_seq(vec![
+        body("pill_a", "PILCMD_A"),
+        body("pill_b", "PILCMD_B"),
+        body("pill_c", "PILCMD_C"),
+        text_turn_body("PILL_ANSWER"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PILL_ANSWER")),
+        "the run of tool calls never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    let pills = sess
+        .grid_rows()
+        .into_iter()
+        .filter(|l| l.contains("3 commands"))
+        .count();
+    assert_eq!(
+        pills, 1,
+        "three finished commands must collapse to ONE summary row (#358):\n{grid}"
+    );
+    assert!(
+        !grid.contains("PILCMD_A") && !grid.contains("PILCMD_B") && !grid.contains("PILCMD_C"),
+        "the finished run's per-call headers stayed on the prompt screen (#358):\n{grid}"
+    );
+
+    // Ctrl+O opens the full-detail transcript; the run expands IN PLACE into its per-call headers.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "the full-detail view did not open (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("PILCMD_A") && sess.grid_text().contains("PILCMD_C"),
+        "the full-detail view did not expand the run (#358):\n{}",
+        sess.grid_text()
+    );
+    // The expanded run no longer draws its collapsed pill.
+    assert!(
+        !sess.grid_text().contains("3 commands"),
+        "the collapsed pill was left in the transcript while expanded (#358):\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(&[0x0f]); // Ctrl+O — back to the collapsed prompt screen
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.composer_row_index().is_some() && s.grid_text().contains("3 commands")
+        }),
+        "closing the full-detail view did not re-collapse the run to its pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("echo PILCMD_A"),
+        "the per-call headers came back after the full-detail view closed (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 68 (#358) — the reasoning fold is READING-ORDERED: a `▸ thought` pill keeps its arrival
+/// slot when later output opens BELOW it. The pill's `anchor` is the row count at publication, so a
+/// conversation rebuild that grows the parent block must not stack the pill onto the last row.
+///
+/// The visible physics: 2×2 rows before the answer, 1 row after — so a preserving rebuild draws the
+/// thought pill and the answer, and nothing else; a stacking rebuild draws the pill where the
+/// answer ends and the answer above it.
+#[test]
+fn gate68_prompt_fold_is_reading_ordered() {
+    let a = "GREASON_A";
+    let b = "GREASON_B";
+    let base = serve_seq(vec![
+        thinking_turn_body(a, "RO_ANSWER_A"),
+        thinking_turn_body(b, "RO_ANSWER_B"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // Turn 1: one thought pill + one answer.
+    sess.send(b"one");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RO_ANSWER_A")),
+        "turn 1 never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    // Turn 2: the new answer must land BELOW the existing thought pill, not above it.
+    sess.send(b"two");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RO_ANSWER_B")),
+        "turn 2 never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let thought = rows
+        .iter()
+        .position(|l| l.contains("thought"))
+        .expect("the thought pill vanished (#358)");
+    let a_row = rows
+        .iter()
+        .position(|l| l.contains("RO_ANSWER_A"))
+        .expect("turn 1's answer vanished (#358)");
+    let b_row = rows
+        .iter()
+        .position(|l| l.contains("RO_ANSWER_B"))
+        .expect("turn 2's answer vanished (#358)");
+    assert!(
+        thought < a_row && a_row < b_row,
+        "the fold is not reading-ordered: thought={thought} answer_a={a_row} answer_b={b_row} (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 69 (#358) — `Ctrl+O` is a GLOBAL "expand everything": one press opens (a) the committed
+/// reasoning block and (b) the finished tool run, and a second press collapses BOTH. The local
+/// toggle (`Ctrl+R`) keeps working on the transcript, not the prompt fold — that asymmetry is the
+/// convention: the prompt fold is opt-in per run.
+#[test]
+fn gate69_ctrl_o_expands_everything_once() {
+    let a = "GREASON_GLOBAL";
+    // TWO calls, so the collapsed form is the aggregate pill and the expanded form is the per-call
+    // headers: with one call those two forms are identical and the gate would be vacuous.
+    let tool_a = tool_use_turn_body("g_a", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
+    let tool_b = tool_use_turn_body("g_b", "Bash", "{\"command\":\"echo GLOBAL_TOOL_2\"}");
+    let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
+    let base = serve_seq(vec![tool_a, tool_b, think_body]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"both");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("GLOBAL_ANSWER")),
+        "the turn never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    // Both surfaces are collapsed: the aggregate run pill and the thought pill, no raw reasoning
+    // and no per-call command headers.
+    assert!(
+        sess.grid_text().contains("thought"),
+        "the reasoning fold is missing its pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("2 commands"),
+        "the two-call run did not collapse to one aggregate pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(a) && !sess.grid_text().contains("echo GLOBAL_TOOL"),
+        "a collapsed surface streamed its raw content (#358):\n{}",
+        sess.grid_text()
+    );
+
+    // ONE Ctrl+O opens both.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("ctrl+o to close") && g.contains(a) && g.contains("echo GLOBAL_TOOL")
+        }),
+        "Ctrl+O did not expand BOTH the reasoning and the tool run (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(sess.grid_text().contains("GLOBAL_ANSWER"));
+    // ONE Ctrl+O collapses both again.
+    sess.send(&[0x0f]);
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            s.composer_row_index().is_some()
+                && !g.contains("ctrl+o to close")
+                && g.contains("thought")
+                && !g.contains(&a)
+        }),
+        "a second Ctrl+O did not re-collapse everything (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("echo GLOBAL_TOOL"),
+        "the tool run stayed expanded after closing the full-detail view (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }
 
 /// The 1-based column of `needle` inside a grid row, in **characters** (a terminal column), not

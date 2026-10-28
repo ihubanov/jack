@@ -497,6 +497,15 @@ impl Keymap {
             "/ cmds".to_string(),
             "\u{21e5} complete".to_string(),
         ];
+        // #358: the expand key is advertised ONCE here, not on every collapsed transcript row.
+        // Read from the live table like the rest (T-50), so a rebound key is never mis-advertised.
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::ToggleTranscript)
+        {
+            parts.push(format!("{} expand", key.label()));
+        }
         if let Some((key, _)) = self
             .composer
             .iter()
@@ -726,7 +735,7 @@ mod tests {
             Keymap::defaults().composer_hints(),
             concat!(
                 "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ",
-                "shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
+                "^O expand \u{b7} shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
             )
         );
         let mut keymap = Keymap::defaults();

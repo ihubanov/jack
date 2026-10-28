@@ -818,9 +818,75 @@ pub fn card_header(
 /// The one-line hint under a collapsed tool block (#336): how many output lines are hidden and the
 /// key that reveals them. `key` is the **live** binding's label, so a rebound key is never
 /// mis-advertised (the T-50 rule).
+///
+/// #358 retired the per-row form of this hint — the expand key is advertised once in the footer,
+/// so a column of collapsed rows no longer repeats it. The text is still the tail of an inline
+/// expansion's remainder row, where the count matters and the key does not need repeating.
 #[must_use]
 pub fn card_hint(hidden: usize, key: &str) -> String {
     format!("\u{2026} +{hidden} lines ({key} to expand)")
+}
+
+/// The verb a run summary counts a tool under (#358): `read`, `search`, `edit`, … — the operator's
+/// own vocabulary, not the wire name. Unknown tools say `tool`, so nothing is mislabelled
+/// (the same rule [`card_summary`] follows for an unclassified call).
+#[must_use]
+pub fn run_verb(name: &str) -> &'static str {
+    match ToolKind::from_name(Some(name)) {
+        ToolKind::Read => "read",
+        ToolKind::Grep | ToolKind::Glob | ToolKind::WebSearch => "search",
+        ToolKind::Edit => "edit",
+        ToolKind::Write => "write",
+        ToolKind::Bash => "command",
+        ToolKind::TodoWrite | ToolKind::ExitPlanMode => "plan",
+        ToolKind::WebFetch => "fetch",
+        ToolKind::Task => "agent",
+        ToolKind::Unknown => "tool",
+    }
+}
+
+/// Pluralise a run verb for a count (#358): `1 edit`, `6 reads`, `2 searches`.
+fn run_plural(verb: &str, n: usize) -> String {
+    if n == 1 {
+        return format!("1 {verb}");
+    }
+    if verb.ends_with('s') || verb.ends_with("ch") {
+        format!("{n} {verb}es")
+    } else {
+        format!("{n} {verb}s")
+    }
+}
+
+/// One dim summary row for a **run** of consecutive tool calls (#358).
+///
+/// `members` is `(tool name, duration, failed)` per call, in call order. The row counts verbs in
+/// first-seen order — `▸ 6 reads · 2 searches · 1 edit  ✔ ok 12.4s` — calls out failures
+/// (`· 1 failed`) and takes the error tone when any did, so a failed call stays visible on the
+/// collapsed summary, which is the operator's done-when (e).
+#[must_use]
+pub fn run_summary(members: &[(String, Duration, bool)]) -> (String, Tone) {
+    let failed = members.iter().filter(|(_, _, failed)| *failed).count();
+    let secs: f64 = members.iter().map(|(_, d, _)| d.as_secs_f64()).sum();
+    let mut counts: Vec<(&'static str, usize)> = Vec::new();
+    for (name, _, _) in members {
+        let verb = run_verb(name);
+        match counts.iter_mut().find(|(v, _)| *v == verb) {
+            Some(entry) => entry.1 += 1,
+            None => counts.push((verb, 1)),
+        }
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(verb, n)| run_plural(verb, *n))
+        .collect();
+    let mut out = format!("\u{25b8} {}", parts.join(" \u{b7} "));
+    if failed > 0 {
+        out.push_str(&format!(" \u{b7} {failed} failed  \u{2718} {secs:.1}s"));
+        (out, Tone::Error)
+    } else {
+        out.push_str(&format!("  \u{2714} ok {secs:.1}s"));
+        (out, Tone::Dim)
+    }
 }
 
 /// The first lines of a **failed** call's output that stay visible while the block is collapsed
@@ -934,6 +1000,48 @@ mod tests {
 
     fn texts(rows: &[ToolRow]) -> Vec<&str> {
         rows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// #358: a run's summary row aggregates PURE kinds by verb, in first-seen order — one line for
+    /// the whole run, never a row per call. Three commands + one read must not claim five rows.
+    #[test]
+    fn run_summary_aggregates_by_verb_in_first_seen_order() {
+        let d = std::time::Duration::from_millis(250);
+        let (text, tone) = run_summary(&[
+            ("Read".into(), d, false),
+            ("Bash".into(), d, false),
+            ("Bash".into(), d, false),
+            ("Bash".into(), d, false),
+        ]);
+        assert_eq!(text, "\u{25b8} 1 read \u{b7} 3 commands  \u{2714} ok 1.0s");
+        assert_eq!(tone, Tone::Dim);
+    }
+
+    /// #358: a failed member turns the whole run's pill into an error with the failure count — the
+    /// operator sees *that* something failed without expanding the run.
+    #[test]
+    fn run_summary_names_failures() {
+        let d = std::time::Duration::from_secs(1);
+        let (text, tone) = run_summary(&[
+            ("Grep".into(), d, false),
+            ("Bash".into(), d, true),
+            ("Edit".into(), d, true),
+        ]);
+        assert_eq!(
+            text,
+            "\u{25b8} 1 search \u{b7} 1 command \u{b7} 1 edit \u{b7} 2 failed  \u{2718} 3.0s"
+        );
+        assert_eq!(tone, Tone::Error);
+    }
+
+    /// #358: the pluraliser survives the sibilant verbs (`search` → `searches`), so the pill never
+    /// reads `2 searchs`.
+    #[test]
+    fn run_plural_handles_sibilants() {
+        assert_eq!(run_plural("edit", 1), "1 edit");
+        assert_eq!(run_plural("read", 6), "6 reads");
+        assert_eq!(run_plural("search", 2), "2 searches");
+        assert_eq!(run_plural("command", 3), "3 commands");
     }
 
     /// The acceptance seam: two kinds with the same raw content must not render the same shape.
