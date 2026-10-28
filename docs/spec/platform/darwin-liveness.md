@@ -391,6 +391,29 @@ gates), which no census suite runs. So this is a **determinism** witness — the
 two independent machine runs, yields the same red set — **not** a robustness witness that the reds survive
 changes to their own files. Say the former, not the latter.
 
+**A third main row at `1e6613c9` — the same 13 reds, one green added.** Job **`114119`**, pipeline `7139`,
+`ref: main`, `tag_list=['macos-arm64']`, `started_at=2026-10-28T12:12:52.759Z`, verdict
+`some-suite-red (fail=1 unmeasured=0)` printed at `12:16:39.678Z`, `finished_at=2026-10-28T12:16:42.103Z`,
+`status=canceled`, `duration=235.479 s`. All thirteen red names are the same set, suite for suite (`peer`
+14/4, `clilib` 71/3, `later` 1/1, `signal` 0/2, `setup` 1/1, `wipe` 4/2), and exactly one count moved:
+`core` reads **11/0** where `239be6ba` and `6714d325` read 10/0. `dynmem.rs` is not blob-identical at this
+sha, and the reason is measured: !823 landed `rss_kb_declares_absence_where_no_source_exists`
+(`#[cfg(not(target_os = "linux"))]`), which compiles and runs on darwin and joins the `core` filter. Same
+reds on a **differing** tree, plus one green: this row is the one that shows the red set does not track the
+`core` count.
+
+**Its `status` field says `canceled`; its trace says the census ran and failed, and the trace is the
+measurement.** The script ran all seven suites, printed the verdict at `12:16:39.678Z`, and then exited 1 —
+the runner's own line `ERROR: Job failed: exit status 1` is in the trace at `12:16:41.719Z`, followed by the
+`upload_artifacts_on_failure` and cleanup sections. Only after that did main advance and take pipeline `7139`
+down, so the job's final status field reads `canceled` (`finished_at=2026-10-28T12:16:42.103Z`) over a run
+that had already graded. A status-only read calls this a void row; `unmeasured=0` is the row's own word, and
+the seven `=== CENSUS-SUMMARY` lines are in `/jobs/114119/trace`. **This row is not a union witness** — the
+tree it measured predates `!825`'s merge — and it is not used as one here; it is a main-tree row. It is the
+mirror of the `6714d325` case above: there the job graded and the pipeline was canceled 22 minutes later,
+here a supersession overwrote a graded job's status 0.4 s after it exited. In both directions, a pipeline's
+fate and a row's measurement are two clocks.
+
 Two field readings worth quoting, because both are easy to misread:
 
 - **The platform witness is the tag, not the name.** `tag_list=['macos-arm64']` is what establishes this ran
@@ -477,11 +500,40 @@ declaration; it measures how much of the fix has landed.
 
 **The gate is narrower than "a census row exists on main", and the distinction is load-bearing.** Such a
 row already exists: `113092` at `239be6ba` (§3.2) is the first `test-macos-census` row on a main-branch
-pipeline. So the question is not whether main has ever run the census — it has — but whether the row on
-**`!825`'s merge commit** still shows this 13 → 5 shape. That row must sit on the pipeline whose `ref` and
-`sha` *are* the merge commit, and it must be graded off `/jobs/:id`, never off a pipeline listing. A reader
-who takes `113092` as the gate witness is reading the pre-fix census: same numbers, wrong sha, and it would
-license a "the fix landed" claim on a tree that never contained the fix.
+pipeline. So the question is not whether main has ever run the census — it has — but what the row on
+**`!825`'s merge commit** shows, because that is the first main tree carrying the product pair. That row
+must sit on the pipeline whose `ref` and `sha` *are* the merge commit, and it must be graded off `/jobs/:id`,
+never off a pipeline listing. A reader who takes `113092` as that row's witness is reading the pre-fix
+census: same numbers, wrong sha, and it would license a "the fix landed" claim on a tree that never
+contained the fix.
+
+**The row on the merge sha is a CONTROL, not the cure's witness — and no such row has graded yet.** `!825`
+merged as `b145aead87` (2026-10-28T12:16:31Z; parents `1e6613c9` + `a5bce9d0`), so the `test-macos-census`
+row on the pipeline whose `sha` **is** `b145aead87` measures the **product pair on a main tree with the
+harness port still unlanded** — the four `/proc` harness files above are not on main, and no merge can put
+them there. Its result therefore cannot say the cure works: it says whether the pair moved the failure point
+while the harness gap stayed put. That row's first attempt (`114219`, pipeline `7143`) was **canceled
+mid-run** at `132.6 s` — main advanced and took the pipeline down — and carries no verdict; a second
+`test-macos-census` job in that pipeline, `114273`, is queued. Neither has graded. **No census of the
+post-`!825` main tree has graded, and this page asserts no result for one.** If `114273` runs, grade it as
+its own `/jobs/:id` and trace — never as "pipeline `7143` measured", because that pipeline's own outcome is
+`canceled` and says nothing about the row.
+
+The S3 gate proper is a `test-macos-census` row on the **harness-port MR's head**, which does not exist at
+this writing; it is not pre-written here against a guessed sha.
+
+What a shape match can look like is reasoned from the objects, not assumed. The merged tree is **not** the
+tested tree — `b145aead87:crates` = `f79a4d4e`, `a5bce9d0:crates` = `223157b3` — because the head sat on
+`6714d325` and main advanced **27 paths** past it. What licenses reading the branch census as a predictor is
+**non-overlap, not identity**: the merge's increment against its first parent is exactly `!825`'s own 7 files
+(+142/−23), and those 7 paths meet main's 27-path advance in **zero** places. That is the claim; "the tested
+tree is the merged tree" is not, and this page does not make it.
+
+Because the union is not the tested tree, grade any merge-sha census on the **five red test names**, not on
+suite totals. §3.2's `1e6613c9` row already measured why: `core` reads `11/0` there against `10/0` at
+`239be6ba`, because !823's darwin-arm `dynmem` test is in that filter. So `core` 11/0 with the same five reds
+is the match — a grader requiring identical per-suite counts would reject a correct row, and one accepting
+`core` 11/0 with *different* reds would accept a wrong one.
 
 ## §4 What this page does not establish
 
