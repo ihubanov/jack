@@ -722,27 +722,56 @@ fn collapse(s: String) -> String {
     }
 }
 
-/// The pre-T-23 argument rule for a tool without a kind: a single string-valued key, then compact
-/// JSON, then empty — never a multi-line blob.
+/// How much of an unclassified tool's argument a header shows before it is elided (#358).
+///
+/// Narrower than [`ROW_SHOW`] on purpose: a `● Name(args)` header is ONE transcript row and is not
+/// folded through [`visual_rows`], so an unbounded argument is what used to wrap the row over
+/// three lines of terminal — the operator's complaint about `sage_task`.
+const GENERIC_ARGS_SHOW: usize = 64;
+
+/// The pre-T-23 argument rule for a tool without a kind: its most telling string value, then
+/// compact JSON, then empty — never a multi-line blob and never a whole multi-key envelope (#358).
+///
+/// "Most telling" is the sole string value when there is one, otherwise the LONGEST one: a summary
+/// field (`content`, `query`, `prompt`) reads longer than the id or the status beside it. Ties keep
+/// the first in the map's own order, so the label is deterministic.
 fn generic_args(input: &Value) -> String {
     let compact = |v: &Value| match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    match input {
+    let picked = match input {
         Value::Object(map) => {
-            if map.len() == 1 {
-                return compact(map.values().next().expect("len == 1"));
+            let mut strings = map.values().filter_map(Value::as_str);
+            match strings.next() {
+                Some(first) => Some(
+                    strings
+                        .fold(first, |best, s| if s.len() > best.len() { s } else { best })
+                        .to_string(),
+                ),
+                None => None,
             }
-            let strings: Vec<&Value> = map.values().filter(|v| v.is_string()).collect();
-            if strings.len() == 1 {
-                return collapse(compact(strings[0]));
-            }
-            collapse(compact(input))
         }
-        Value::Null => String::new(),
-        other => collapse(compact(other)),
+        Value::Null => return String::new(),
+        other => Some(compact(other)),
+    };
+    match picked {
+        Some(text) => elide(&collapse(text), GENERIC_ARGS_SHOW),
+        None => elide(&collapse(compact(input)), GENERIC_ARGS_SHOW),
     }
+}
+
+/// Cut `s` to at most `max` characters, naming the rest with `…` (#358).
+///
+/// Character-wise, so a multi-byte argument is never split mid-scalar; the elision is one cell, so
+/// the header stays the single row it promises to be.
+fn elide(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// The live tool card's one-line call header (#319).
@@ -1256,6 +1285,51 @@ mod tests {
             call_header("Bash", &json!({"command": "echo a\necho b"})),
             format!("{TOOL_BULLET}Bash(echo a echo b)")
         );
+    }
+
+    /// #358: an unclassified tool (`sage_task` is registered under its bare name, so no kind
+    /// claims it) names its most telling argument — never the whole JSON envelope, which used to
+    /// wrap the header over three terminal rows.
+    #[test]
+    fn an_unknown_tool_header_names_its_most_telling_argument() {
+        let long = "Implement #358's short tool labels so a sage_task header stops wrapping over \
+                    three rows of the transcript";
+        let header = call_header(
+            "sage_task",
+            &json!({"content": long, "memory_id": "3f2a91c4", "status": "in_progress"}),
+        );
+        assert!(
+            header.contains("Implement #358's short tool labels"),
+            "the summary field must be the label: {header}"
+        );
+        for absent in ["memory_id", "3f2a91c4", "in_progress", "{"] {
+            assert!(
+                !header.contains(absent),
+                "the envelope must not leak into the header ({absent}): {header}"
+            );
+        }
+        let args = call_args(
+            "sage_task",
+            &json!({"content": long, "memory_id": "3f2a91c4", "status": "in_progress"}),
+        );
+        assert!(
+            args.chars().count() <= GENERIC_ARGS_SHOW + 1 && args.ends_with('\u{2026}'),
+            "a long argument is elided, never wrapped: {args:?}"
+        );
+        assert!(
+            !header.contains('\n'),
+            "the header stays one logical row: {header:?}"
+        );
+
+        // A single-key envelope is still collapsed: the pre-#358 rule returned it verbatim, so a
+        // multi-line value could break the one-row promise.
+        assert_eq!(
+            call_header("describe", &json!({"text": "line one\nline two"})),
+            format!("{TOOL_BULLET}describe(line one line two)")
+        );
+        // Nothing string-valued: compact JSON, still elided and still one row.
+        let plain = call_args("custom", &json!({"count": 3, "nested": {"a": 1}}));
+        assert!(plain.starts_with('{') && !plain.contains('\n'), "{plain:?}");
     }
 
     /// The **live** path: `ToolCallFinished` carries the wire result string, not the structured

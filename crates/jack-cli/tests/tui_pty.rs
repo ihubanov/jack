@@ -7431,6 +7431,128 @@ fn gate69_ctrl_o_expands_everything_once() {
     sess.quit();
 }
 
+/// GATE 70 (#358) — a CLICK and `Tab`+`Enter` each toggle exactly ONE collapsed row, and the
+/// keyboard focus marker is VISIBLE on every form a collapsible row takes: the run pill (`▸`), a
+/// shell-style solo call (`$`), and the reasoning pill.
+///
+/// The operator's report was that with several collapsed blocks on screen nobody could tell which
+/// row a key press would open. `gate67`/`gate69` grade the GLOBAL Ctrl+O; this gate grades the
+/// per-row path, which had no coverage at all, and pins the marker on `$` — the glyph
+/// `mark_focus_row` used to miss, so a focused single-call row showed no visible change.
+#[test]
+fn gate70_a_click_and_tab_enter_toggle_one_row() {
+    let tool_a = tool_use_turn_body("g70_a", "Bash", "{\"command\":\"echo G70_ALPHA\"}");
+    let tool_b = tool_use_turn_body("g70_b", "Bash", "{\"command\":\"echo G70_BETA\"}");
+    let prose = text_turn_body("G70_PROSE");
+    let solo = tool_use_turn_body("g70_solo", "Bash", "{\"command\":\"echo G70_SOLO\"}");
+    let think = thinking_turn_body("G70_REASONING", "G70_ANSWER");
+    let base = serve_seq(vec![tool_a, tool_b, prose, solo, think]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("G70_ANSWER") && g.contains("2 commands") && g.contains("thought")
+        }),
+        "the turn never collapsed into pills (#358):\n{}",
+        sess.grid_text()
+    );
+    let collapsed = sess.grid_text();
+    for hidden in ["G70_ALPHA", "echo G70_SOLO", "G70_REASONING"] {
+        assert!(
+            !collapsed.contains(hidden),
+            "a collapsed block streamed {hidden} (#358):\n{collapsed}"
+        );
+    }
+
+    // CLICK the aggregate pill: only that run opens. The reasoning pill and the solo call stay
+    // folded, which is what makes this a per-row gate rather than a second Ctrl+O gate.
+    let pill_row = sess
+        .grid_rows()
+        .iter()
+        .position(|line| line.contains("2 commands"))
+        .expect("the aggregate pill row");
+    let col = char_col(&sess.grid_rows()[pill_row], "2 commands").expect("the pill's column");
+    send_mouse(&sess, 0, col, pill_row as u16, true);
+    std::thread::sleep(Duration::from_millis(120));
+    send_mouse(&sess, 0, col, pill_row as u16, false);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G70_ALPHA")),
+        "a click on the pill did not expand that run (#358):\n{}",
+        sess.grid_text()
+    );
+    let clicked = sess.grid_text();
+    assert!(
+        !clicked.contains("echo G70_ALPHA"),
+        "the inline form must not bring back per-call headers (#358):\n{clicked}"
+    );
+    assert!(
+        !clicked.contains("G70_SOLO") && !clicked.contains("G70_REASONING"),
+        "the click expanded a block it did not name (#358):\n{clicked}"
+    );
+
+    // A second click on the same row collapses it again. The row is re-found rather than reused:
+    // the expansion spliced rows in BELOW the pill, so the pane may have shifted it.
+    let again = sess
+        .grid_rows()
+        .iter()
+        .position(|line| line.contains("2 commands"))
+        .expect("the expanded run's summary row");
+    let col = char_col(&sess.grid_rows()[again], "2 commands").expect("the pill's column");
+    send_mouse(&sess, 0, col, again as u16, true);
+    std::thread::sleep(Duration::from_millis(120));
+    send_mouse(&sess, 0, col, again as u16, false);
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("G70_ALPHA")),
+        "a second click did not collapse the run (#358):\n{}",
+        sess.grid_text()
+    );
+
+    // KEYBOARD: `Tab` opens focus on the first block and the marker is VISIBLE on its row.
+    sess.send(b"\t");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{25b6} 2 commands")),
+        "Tab did not put a visible focus marker on the run pill (#358):\n{}",
+        sess.grid_text()
+    );
+    // `Enter` toggles the focused block.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G70_ALPHA")),
+        "Enter did not expand the focused run (#358):\n{}",
+        sess.grid_text()
+    );
+
+    // Next block is the SOLO call, whose header bullet is `$` — the arm the marker used to miss.
+    sess.send(b"\t");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{25b6} echo G70_SOLO")),
+        "the focus marker is invisible on a `$` single-call row (#358):\n{}",
+        sess.grid_text()
+    );
+    // Next block is the reasoning pill; the marker reaches it too.
+    sess.send(b"\t");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{25b6} thought")),
+        "the focus marker is invisible on the reasoning pill (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G70_REASONING")),
+        "Enter did not expand the focused reasoning block (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// The 1-based column of `needle` inside a grid row, in **characters** (a terminal column), not
 /// bytes — the gutter glyph is multi-byte UTF-8, so `str::find`'s byte index would be wrong.
 fn char_col(row: &str, needle: &str) -> Option<u16> {

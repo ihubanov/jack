@@ -3671,20 +3671,33 @@ fn clip_streaming_tail(text: &str) -> &str {
 /// swapped for [`FOCUS_GLYPH`] and the line is bolded. The bullet is one cell in every form
 /// (`»`, `▸`, `⋯`), so this never changes a row's width or wrapped height.
 fn mark_focus_row(mut line: Line<'static>) -> Line<'static> {
-    for span in line.spans.iter_mut() {
-        let at = span
-            .content
-            .char_indices()
-            .find(|&(_, c)| matches!(c, '\u{00bb}' | '\u{25b8}' | '\u{22ef}' | '\u{25b6}'))
-            .map(|(i, c)| (i, c.len_utf8()));
-        if let Some((i, len)) = at {
-            let mut text = String::with_capacity(span.content.len());
-            text.push_str(&span.content[..i]);
-            text.push(FOCUS_GLYPH);
-            text.push_str(&span.content[i + len..]);
-            span.content = text.into();
-            break;
+    // The marker replaces the row's OWN lead glyph, whatever form the block took: a run summary or
+    // a reasoning line (`▸`), an expanded reasoning line (`⋯`), a shaped call (`»`), a generic call
+    // (`●`), a shell-style call (`$`), or an already-focused row (`▶`). Matching only the first
+    // non-space character is what keeps a `$` inside a Bash command from being mistaken for the
+    // bullet — the bug that made a focused single-call row look unfocused.
+    let mut lead = None;
+    'search: for (index, span) in line.spans.iter().enumerate() {
+        for (i, c) in span.content.char_indices() {
+            if c == ' ' {
+                continue;
+            }
+            if matches!(
+                c,
+                '\u{00bb}' | '\u{25b8}' | '\u{22ef}' | '\u{25b6}' | '\u{25cf}' | '$'
+            ) {
+                lead = Some((index, i, c.len_utf8()));
+            }
+            break 'search;
         }
+    }
+    if let Some((index, i, len)) = lead {
+        let span = &mut line.spans[index];
+        let mut text = String::with_capacity(span.content.len());
+        text.push_str(&span.content[..i]);
+        text.push(FOCUS_GLYPH);
+        text.push_str(&span.content[i + len..]);
+        span.content = text.into();
     }
     line.style = line.style.add_modifier(Modifier::BOLD);
     line
@@ -4332,6 +4345,46 @@ mod tests {
     fn witness(line: &str) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// #358: the keyboard focus marker replaces the focused row's OWN lead glyph in every form a
+    /// collapsible row takes — the run/reasoning `▸`, an expanded reasoning `⋯`, a shaped call `»`,
+    /// the generic `●`, and the shell-style `$`. The `$` arm only matches the LEAD, so a `$` inside
+    /// a Bash command survives (matching any `$` was why a focused single-call row looked unfocused).
+    #[test]
+    fn the_focus_marker_covers_generic_and_shell_headers() {
+        let rendered = |line: Line<'static>| -> String {
+            mark_focus_row(line)
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect()
+        };
+        assert_eq!(
+            rendered(Line::from(format!("{THINK_GLYPH} thought 42s"))),
+            format!("{FOCUS_GLYPH} thought 42s")
+        );
+        assert_eq!(
+            rendered(Line::from("\u{00bb} read src/lib.rs")),
+            format!("{FOCUS_GLYPH} read src/lib.rs")
+        );
+        assert_eq!(
+            rendered(Line::from(format!(
+                "{}sage_task(do the thing)",
+                tool_render::TOOL_BULLET
+            ))),
+            format!("{FOCUS_GLYPH} sage_task(do the thing)")
+        );
+        assert_eq!(
+            rendered(Line::from("$ echo $HOME")),
+            format!("{FOCUS_GLYPH} echo $HOME"),
+            "the marker takes the lead `$`, never the one inside the command (#358)"
+        );
+        // A row with no lead glyph is still bolded (the fallback), never rewritten.
+        assert_eq!(
+            rendered(Line::from("plain prose")),
+            "plain prose".to_string()
+        );
     }
 
     /// #358: the reasoning fold is ONE line when collapsed — the duration, not a row per `⋯` — and
