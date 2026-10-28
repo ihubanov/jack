@@ -10,14 +10,28 @@
 //! - anything else (including an unparseable line) → `receipt`/`error`/`unrecognised frame`.
 
 use crate::frame::Frame;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::thread::JoinHandle;
 
 use std::io;
+
+/// The transport does not exist on this target yet: an explicit refusal, never a silent no-op.
+#[cfg(windows)]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the peer inbox is an AF_UNIX socket: not available on this platform yet (#365)",
+    )
+}
 
 /// The filesystem identity of a socket node: its device and inode.
 ///
@@ -25,18 +39,27 @@ use std::io;
 /// session has since bound at the same path is never removed (#340).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketIdentity {
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
 }
 
 impl SocketIdentity {
     /// The identity of the node at `path` (does not follow a symlink).
+    #[cfg(unix)]
     pub fn of(path: impl AsRef<Path>) -> io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
         Ok(Self {
             dev: meta.dev(),
             ino: meta.ino(),
         })
+    }
+
+    /// No socket can be bound on this target yet, so there is no node to identify.
+    #[cfg(windows)]
+    pub fn of(_path: impl AsRef<Path>) -> io::Result<Self> {
+        Err(unsupported())
     }
 
     /// Whether `path` still names exactly this node.
@@ -52,6 +75,7 @@ impl SocketIdentity {
 /// — but only if the path still names the node this inbox created.
 pub struct PeerInbox {
     path: PathBuf,
+    #[cfg(unix)]
     listener: UnixListener,
     identity: SocketIdentity,
 }
@@ -63,6 +87,7 @@ impl PeerInbox {
     /// any non-socket node is left untouched and the bind fails with `AddrInUse` (#340). Unlinking
     /// blind is what let a reused `--messaging-socket-path` or a recycled pid take over — or
     /// delete — a live session's inbox.
+    #[cfg(unix)]
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -97,6 +122,13 @@ impl PeerInbox {
         })
     }
 
+    /// Nothing can be bound on this target yet: refuse with a named error rather than pretend an
+    /// inbox exists.
+    #[cfg(windows)]
+    pub fn bind(_path: impl AsRef<Path>) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
     /// The identity of the socket node this inbox created — the handle a caller keeps to unlink
     /// it later without risking another session's socket at the same path.
     #[must_use]
@@ -118,6 +150,7 @@ impl PeerInbox {
 
     /// Accept one connection (blocking). Embedders that drive their own accept loop use this with
     /// [`PeerInbox::handle_stream`]; [`PeerInbox::serve`] wraps both.
+    #[cfg(unix)]
     pub fn accept(&self) -> io::Result<UnixStream> {
         self.listener.accept().map(|(stream, _)| stream)
     }
@@ -126,6 +159,7 @@ impl PeerInbox {
     ///
     /// `on_message` is called for each [`Frame::Message`] and its return value is written back as
     /// the reply (the default being [`Frame::delivered`]).
+    #[cfg(unix)]
     pub fn serve<F>(self, on_message: F) -> JoinHandle<()>
     where
         F: Fn(Frame) -> Frame + Send + 'static,
@@ -147,6 +181,7 @@ impl PeerInbox {
     ///
     /// The connecting process must have this session's uid (`SO_PEERCRED`); any other connection
     /// is closed without a reply (#340).
+    #[cfg(unix)]
     pub fn handle_stream<F>(stream: UnixStream, on_message: &F) -> io::Result<()>
     where
         F: Fn(Frame) -> Frame,
@@ -156,6 +191,7 @@ impl PeerInbox {
 
     /// [`PeerInbox::handle_stream`] with the expected uid injected, so the refusal arm can be
     /// exercised without a second uid on the host.
+    #[cfg(unix)]
     fn handle_stream_from<F>(
         stream: UnixStream,
         expected_uid: u32,
@@ -185,6 +221,7 @@ impl PeerInbox {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PeerInbox {
     fn drop(&mut self) {
         // Unlink only the node this inbox created: if another session has bound a fresh socket at
@@ -199,15 +236,24 @@ impl Drop for PeerInbox {
 ///
 /// `geteuid(2)` is the portable spelling (#357 S3): the `/proc/self` read this used to do is
 /// Linux-only, and its `u32::MAX` fallback made every uid comparison fail closed on macOS.
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Windows has no uid, and no inbox can be bound there yet (#365), so the only honest value is a
+/// constant — used solely to name the per-user socket directory if that transport lands.
+#[cfg(windows)]
+fn current_uid() -> u32 {
+    0
 }
 
 /// Whether a process is still listening on the socket at `path`.
 ///
 /// A socket file left by a dead session refuses the connection; anything else (including an
 /// error we cannot classify) is treated as live, because refusing to replace it is the safe side.
+#[cfg(unix)]
 fn is_live(path: &Path) -> bool {
     match UnixStream::connect(path) {
         Ok(_) => true,
@@ -225,6 +271,7 @@ fn is_live(path: &Path) -> bool {
 /// `SO_PEERCRED`; macOS spells it `getpeereid(2)` (#357 S3) — the darwin arm performs the SAME
 /// check, it is not a no-op. On any other target the transport is unauthenticated by
 /// construction (the peer gate is Linux-only until that platform is ported, `m6-peer-gate.md` §6).
+#[cfg(unix)]
 fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {

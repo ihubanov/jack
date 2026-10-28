@@ -167,13 +167,20 @@ static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Restore `ECHO`/`ICANON` and leave the alternate screen, using **async-signal-safe** calls only
-/// (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler.
-fn restore_line_settings() {
+/// Restore `ECHO`/`ICANON` and leave the alternate screen. Unix uses **async-signal-safe** calls
+/// only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has no
+/// signal context, so `sage_node`'s console-control handler calls this from its own thread.
+pub(crate) fn restore_line_settings() {
     use std::sync::atomic::Ordering;
     if !SAVED_SET.load(Ordering::SeqCst) {
         return;
     }
+    // Leave the alternate screen and show the cursor (#200). Mouse reporting (#343) is switched
+    // back off first, so a signal-restored tty is left exactly as the enter found it.
+    let seq = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+    // Unix puts the line settings back with `tcsetattr` and writes the sequence with the raw
+    // `write(2)` — both async-signal-safe, which is the whole reason this is not `println!`.
+    #[cfg(unix)]
     unsafe {
         let mut tio: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
@@ -181,14 +188,19 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        // Leave the alternate screen and show the cursor (#200). Mouse reporting (#343) is switched
-        // back off first, so a signal-restored tty is left exactly as the enter found it.
-        let seq = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
             seq.len(),
         );
+    }
+    // Windows runs this from the console-control thread, not a real signal context, so the
+    // crossterm restore (which cannot be made async-signal-safe) is what gives the line settings
+    // and the screen back.
+    #[cfg(windows)]
+    {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), seq);
     }
 }
 
@@ -198,6 +210,7 @@ fn restore_line_settings() {
 /// exit status still reflects the signal. This handler must NOT re-raise itself — it would kill the
 /// process before the teardown ran, leaking the node Jack started (the bug for a SIGTERMed TUI
 /// jack). `restore_line_settings` stays here because it is async-signal-safe and must be immediate.
+#[cfg(unix)]
 extern "C" fn restore_on_signal(sig: libc::c_int) {
     restore_line_settings();
     crate::sage_node::record_fatal_signal(sig);
@@ -214,6 +227,9 @@ impl Screen {
         use crossterm::event::EnableBracketedPaste;
         use crossterm::terminal::EnterAlternateScreen;
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
+        // Unix only: Windows has no termios, and its Ctrl+C path is the console-control handler
+        // `sage_node` already arms (the raw-mode restore there goes through crossterm).
+        #[cfg(unix)]
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {

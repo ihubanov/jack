@@ -53,9 +53,21 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Is the path a listening AF_UNIX socket? Unix asks the file type; Windows cannot bind one yet
+/// (#365), so nothing there can be a socket.
+#[cfg(unix)]
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(windows)]
+fn is_socket(_path: &Path) -> bool {
+    false
+}
 
 /// The `ttl_ms` a refresh sends by default (the spec's worked example, `pane-protocol.md:43`).
 pub const DEFAULT_TTL_MS: u64 = 120_000;
@@ -192,9 +204,10 @@ impl PaneRegistration {
         if stream.sock.to_str().is_none() {
             return Err(Error::SocketNotUtf8(stream.sock.clone()));
         }
-        match std::fs::symlink_metadata(&stream.sock) {
-            Ok(meta) if meta.file_type().is_socket() => Ok(()),
-            _ => Err(Error::SocketNotListening(stream.sock.clone())),
+        if is_socket(&stream.sock) {
+            Ok(())
+        } else {
+            Err(Error::SocketNotListening(stream.sock.clone()))
         }
     }
 

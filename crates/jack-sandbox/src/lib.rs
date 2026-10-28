@@ -259,16 +259,23 @@ pub struct NoopSandbox;
 /// The generic sentence is right on Linux-without-the-feature, but on macOS it understates the
 /// gap: the host HAS a confinement primitive (Seatbelt) and **Jack implements no backend for
 /// it**, so a reader must be able to tell "unconfined because our code has no backend" from
-/// "unconfined because the OS offers nothing" (#357 S3). This is the honest report for that
-/// step; a Seatbelt backend is a separate change, and nothing in the product spawn path
-/// consumes [`Sandbox`] today, so this text is the whole of Jack's macOS posture statement.
+/// "unconfined because the OS offers nothing" (#357 S3). Windows is in the same position
+/// (#365): AppContainer, restricted tokens and job objects all exist, and Jack implements none
+/// of them — the Linux backend is not target-gated onto it wholesale. This is the honest report
+/// for that step; a backend is a separate change, and nothing in the product spawn path
+/// consumes [`Sandbox`] today, so this text is the whole of Jack's macOS/Windows posture.
 fn confines_nothing_reason() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "macOS: Jack has no Seatbelt backend, so every child process runs with NO OS sandbox \
          (the client-level egress denylist still applies)"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        "Windows: Jack has no AppContainer/job-object backend, so every child process runs with \
+         NO OS sandbox (the client-level egress denylist still applies)"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "no confinement backend on this host"
     }
@@ -374,9 +381,32 @@ mod tests {
         );
     }
 
+    /// #365: Windows is the macOS case again — the OS HAS confinement primitives (AppContainer,
+    /// job objects) and Jack implements none of them, so the generic sentence would be a false
+    /// statement about the platform.
+    #[cfg(windows)]
+    #[test]
+    fn windows_report_names_the_missing_backend_and_the_egress_guard() {
+        let Availability::Unsupported { reason } = NoopSandbox.availability() else {
+            panic!("NoopSandbox must report Unsupported");
+        };
+        assert!(
+            reason.starts_with("Windows:"),
+            "the Windows reason must name the host it describes: {reason}"
+        );
+        assert!(
+            reason.contains("AppContainer"),
+            "the Windows reason must name the missing backend: {reason}"
+        );
+        assert!(
+            reason.contains("egress"),
+            "the Windows reason must name the guard that still applies: {reason}"
+        );
+    }
+
     /// The Linux arm keeps the generic sentence byte for byte (#357 S3 scoped the change to the
-    /// host that has a primitive Jack does not use).
-    #[cfg(not(target_os = "macos"))]
+    /// hosts that have a primitive Jack does not use; #365 added Windows to that set).
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn report_outside_macos_stays_generic() {
         let Availability::Unsupported { reason } = NoopSandbox.availability() else {

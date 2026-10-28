@@ -556,12 +556,26 @@ fn run_one_with_timeout(
 fn empty_output() -> std::process::Output {
     // Only reached if `wait_with_output` errors after a successful `try_wait`; return an empty
     // output so the outcome stays Ok-with-empty-stdout rather than panicking.
-    use std::os::unix::process::ExitStatusExt;
     std::process::Output {
-        status: std::process::ExitStatus::from_raw(0),
+        status: zero_exit_status(),
         stdout: Vec::new(),
         stderr: Vec::new(),
     }
+}
+
+/// The zero exit status [`empty_output`] reports. `ExitStatusExt::from_raw` is the only
+/// constructor, and it lives in a different module per platform (`unix` takes an `i32`, `windows`
+/// a `u32`) — so the arm is per-platform while the value is 0 on both.
+#[cfg(unix)]
+fn zero_exit_status() -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::ExitStatus::from_raw(0)
+}
+
+#[cfg(windows)]
+fn zero_exit_status() -> std::process::ExitStatus {
+    use std::os::windows::process::ExitStatusExt;
+    std::process::ExitStatus::from_raw(0)
 }
 
 #[cfg(test)]

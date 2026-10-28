@@ -99,7 +99,7 @@ pub fn pid_is_running(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         // `pid_t` is signed: a value above `i32::MAX` would be a NEGATIVE argument, and `kill`
         // reads a negative pid as a process GROUP (-1 = every process). Refuse rather than ask
@@ -110,6 +110,25 @@ pub fn pid_is_running(pid: u32) -> bool {
         // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    // Windows asks the kernel for a handle instead: `OpenProcess` + `GetExitCodeProcess`, the
+    // same pair `jack-cli`'s node-liveness probe uses (#365).
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // A pid that cannot be opened is gone OR not ours to inspect; either way it is not a live
+        // process this session may address.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, std::ptr::from_mut(&mut code)) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && code == STILL_ACTIVE as u32
     }
 }
 

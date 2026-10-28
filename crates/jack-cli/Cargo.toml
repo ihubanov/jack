@@ -82,6 +82,17 @@ async-trait.workspace = true
 # the observed exit behavior (the M6 gate teardown asserts the socket is gone).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
 
+# Windows process management (#365): `/proc` has no Windows equivalent, so node liveness is
+# `OpenProcess` + `GetExitCodeProcess`, the recycled-pid discriminator is `GetProcessTimes`, and a
+# stop is `TerminateProcess`. Console Ctrl+C/Break/Close arrive through `SetConsoleCtrlHandler`.
+# Target-scoped: none of this is compiled on unix.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe
 # takes a different code path and would prove nothing about what the operator sees. Test-only.

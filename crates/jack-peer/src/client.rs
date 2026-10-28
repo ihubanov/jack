@@ -6,10 +6,21 @@
 //! frame; there is **no handshake**.
 
 use crate::frame::Frame;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 use std::io;
+
+/// The transport does not exist on this target yet: an explicit refusal, never a silent no-op.
+#[cfg(windows)]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the peer transport is an AF_UNIX socket: not available on this platform yet (#365)",
+    )
+}
 
 /// The socket path of a wire address: `uds:/path` → `/path`; a bare path is returned unchanged.
 #[must_use]
@@ -21,11 +32,13 @@ pub fn socket_path(addr: &str) -> &str {
 ///
 /// The reply is one newline-terminated frame (`pong` for a `ping`; a `receipt` for a message or an
 /// unknown frame). Taking the `UnixStream` by value keeps the call self-contained.
+#[cfg(unix)]
 pub fn exchange(stream: UnixStream, frame: &Frame) -> io::Result<Frame> {
     exchange_raw(stream, &frame.to_wire())
 }
 
 /// Write raw bytes (a pre-encoded frame line) and read back the reply frame.
+#[cfg(unix)]
 pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
     let mut writer = stream.try_clone()?;
     writer.write_all(bytes)?;
@@ -50,14 +63,30 @@ pub fn send_message(
     text: impl Into<String>,
     reply_to: impl Into<String>,
 ) -> io::Result<Frame> {
-    let stream = UnixStream::connect(socket_path(addr))?;
-    exchange(stream, &Frame::message(from, text, reply_to))
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(socket_path(addr))?;
+        exchange(stream, &Frame::message(from, text, reply_to))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, from, text, reply_to);
+        Err(unsupported())
+    }
 }
 
 /// Connect to `addr`, write a frame, and read the reply.
 pub fn send(addr: &str, frame: &Frame) -> io::Result<Frame> {
-    let stream = UnixStream::connect(socket_path(addr))?;
-    exchange(stream, frame)
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(socket_path(addr))?;
+        exchange(stream, frame)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, frame);
+        Err(unsupported())
+    }
 }
 
 #[cfg(test)]
