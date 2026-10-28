@@ -44,10 +44,18 @@ pub fn embed_config_with(get: impl Fn(&[&str]) -> Option<String>) -> Option<Embe
     Some(EmbedConfig { url, model })
 }
 
-/// Cosine similarity of two vectors, `0.0` on a length-0 or zero-norm case (never NaN).
+/// Cosine similarity of two vectors, `0.0` on a length-0, zero-norm, or **dimension-mismatch** case
+/// (never NaN).
+///
+/// A mismatched pair is *incomparable*, not partially comparable: scoring the shared prefix would
+/// return a confident-looking number for two different embedding spaces (the same model name
+/// served by a different backend or GGUF), so it scores the no-signal value instead.
 #[must_use]
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let n = a.len().min(b.len());
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let n = a.len();
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for i in 0..n {
         let x = f64::from(a[i]);
@@ -129,6 +137,14 @@ mod tests {
         assert!((cosine(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-9);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
         assert_eq!(cosine(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn cosine_is_zero_on_a_dimension_mismatch_not_a_prefix_score() {
+        // The shared prefix here is identical, so a min(len) comparison scored this 1.0 — two
+        // different embedding spaces read as a perfect match.
+        assert_eq!(cosine(&[1.0, 0.0], &[1.0, 0.0, 0.0]), 0.0);
+        assert_eq!(cosine(&[0.0, 1.0, 0.0], &[0.0, 1.0]), 0.0);
     }
 
     #[test]
