@@ -118,7 +118,8 @@ pub use thread_judge::{
     REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS, SUFFICIENCY_TIMEOUT_MS,
 };
 pub use vector::{
-    add_chunk, open_vector_store, search, search_scoped, size, Chunk, QueryVector, VectorStore,
+    add_chunk, open_vector_store, search, search_scoped, size, unnamespaced_rows, Chunk,
+    QueryVector, VectorStore,
 };
 pub use virtualize::{
     annotate_and_rank, chunk_candidate, combine_recall, fold_history, kept_tail_tokens,

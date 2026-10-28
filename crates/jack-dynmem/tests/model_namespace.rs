@@ -9,10 +9,19 @@
 //! The fixture maps the SAME text to the SAME vector under both models on purpose: if the store
 //! forgot the namespace, both chunks would score identically and surface together, so the
 //! assertions below would go RED. A test that cannot fail on a broken namespace proves nothing.
+//!
+//! Three arms, all required:
+//! 1. a query in model M **hits** rows written under M;
+//! 2. a query in model M **misses** rows written under another model;
+//! 3. a **legacy** store written with no namespace field still answers a scoped query — its rows
+//!    are wildcards, never invisible, never backfilled. Arm 3 is the migration arm: arms 1-2 alone
+//!    can be greened by a naive "scope everything to the empty namespace" bug.
 
 use std::path::PathBuf;
 
-use jack_dynmem::{add_chunk, open_vector_store, search, size, Chunk, QueryVector};
+use jack_dynmem::{
+    add_chunk, open_vector_store, search, size, unnamespaced_rows, Chunk, QueryVector,
+};
 use serde_json::Value;
 
 const MODEL_A: &str = "gte-Qwen2-1.5B-instruct";
@@ -242,15 +251,36 @@ fn a_vector_without_a_model_is_refused() {
 
     let err = add_chunk(&mut store, orphan).expect_err("a vector with no model must be refused");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // A BLANK model is "no namespace" too — a vector under it is just as unattributable.
+    let mut blank = vector_chunk(
+        "blank",
+        "a blank model names no model",
+        "",
+        vec![1.0, 0.0, 0.0],
+    );
+    blank.model = Some(String::new());
+    let err = add_chunk(&mut store, blank).expect_err("a vector with a blank model is refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
     assert_eq!(
         size(&store),
         0,
         "nothing may be persisted from a refused write"
     );
+
+    // A blank namespace on a row with NO vector is normalized to NULL (one representation).
+    let mut blank_note = text_chunk("note", "text only, blank namespace");
+    blank_note.model = Some(String::new());
+    add_chunk(&mut store, blank_note).expect("a text-only row is accepted");
+    assert!(
+        store.chunks[0].model.is_none(),
+        "a blank namespace is stored as NULL, not as a model named \"\""
+    );
 }
 
-/// A chunk the sparse tier wrote (no embedder ran) belongs to no model's space; it stays
-/// recallable in every namespace on its text. The sparse signal is model-independent.
+/// A chunk the sparse tier wrote (no embedder ran) has no namespace; it stays recallable in every
+/// model's query on its text. The sparse signal is model-independent.
 #[test]
 fn a_text_only_chunk_is_visible_in_every_namespace() {
     let fx = fixture();
@@ -271,6 +301,11 @@ fn a_text_only_chunk_is_visible_in_every_namespace() {
         text_chunk("note", "shared passage keyword note"),
     )
     .expect("write the text-only chunk");
+    assert_eq!(
+        unnamespaced_rows(&store),
+        1,
+        "the text-only row has no namespace"
+    );
 
     for model in [MODEL_A, MODEL_B] {
         let hits = search(
@@ -285,49 +320,92 @@ fn a_text_only_chunk_is_visible_in_every_namespace() {
         let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
         assert!(
             ids.contains(&"note"),
-            "a text-only chunk has no vector to be incomparable, so it must stay eligible in \
-             {model}: {ids:?}"
+            "a NULL-namespace row is a wildcard, so it must stay eligible in {model}: {ids:?}"
         );
     }
 }
 
-/// A pre-#227 line (a vector with no recorded model) still LOADS fail-open but is never
-/// dense-scored against a named model — unknown provenance must not corrupt a query. Its text
-/// stays recallable on the degraded (no-embedding) path.
+/// **Arm 3 — the migration arm.** A store written BEFORE the namespace field existed still answers
+/// a scoped query: its rows are wildcards, visible to every model, and are never backfilled to the
+/// configured model (that relabel is the corruption #227 stops). Without this arm the first run
+/// after this ships reads as "recall broke" — the same silent-corruption class, reversed.
 #[test]
-fn a_legacy_vector_with_no_model_is_never_dense_scored() {
-    let dir = tmpdir("legacy");
+fn a_legacy_null_namespace_store_still_answers_a_scoped_query() {
+    let dir = tmpdir("legacy-wildcard");
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let line = r#"{"id":"old","text":"shared passage legacy","vec":[1.0,0.0,0.0]}"#;
-    std::fs::write(dir.join("chunks.jsonl"), format!("{line}\n")).expect("write legacy line");
+    let lines = concat!(
+        r#"{"id":"old-1","text":"shared passage legacy one","vec":[1.0,0.0,0.0]}"#,
+        "\n",
+        r#"{"id":"old-2","text":"shared passage legacy two","vec":[0.0,1.0,0.0]}"#,
+        "\n",
+    );
+    std::fs::write(dir.join("chunks.jsonl"), lines).expect("write legacy lines");
 
     let store = open_vector_store(&dir);
-    assert_eq!(store.chunks.len(), 1, "an old line still loads fail-open");
-    assert!(
-        store.chunks[0].model.is_none(),
-        "an old line carries no producing model"
+    assert_eq!(store.chunks.len(), 2, "old lines still load fail-open");
+    assert_eq!(
+        unnamespaced_rows(&store),
+        2,
+        "both legacy rows are reported as having no namespace"
     );
 
     let q = [1.0f32, 0.0, 0.0];
-    let dense = search(
+    for model in [MODEL_A, MODEL_B] {
+        let hits = search(
+            &store,
+            Some(QueryVector { vec: &q, model }),
+            "shared passage",
+            5,
+        );
+        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "a legacy row is a wildcard in {model}'s scoped query, never invisible: {ids:?}"
+        );
+        assert!(ids.contains(&"old-1") && ids.contains(&"old-2"));
+    }
+
+    // The degraded (no-embedding) path is unchanged — it returns them too.
+    assert_eq!(search(&store, None, "shared passage", 5).len(), 2);
+}
+
+/// A legacy row's vector is **never** dense-scored: it is recalled on its text only. This is the
+/// discriminator — the legacy vector is exactly the query vector, so scoring it would put it first.
+#[test]
+fn a_legacy_rows_vector_is_never_dense_scored() {
+    let dir = tmpdir("legacy-dense");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // The legacy row is written FIRST (candidate index 0) with the QUERY's own vector but text that
+    // does not match; the namespaced row matches on text with an orthogonal vector.
+    let lines = format!(
+        "{}\n{}\n",
+        r#"{"id":"wild","text":"unrelated filler zzz","vec":[1.0,0.0,0.0]}"#,
+        format!(
+            r#"{{"id":"own","text":"shared passage","vec":[0.0,1.0,0.0],"model":"{MODEL_A}"}}"#
+        ),
+    );
+    std::fs::write(dir.join("chunks.jsonl"), lines).expect("write lines");
+
+    let store = open_vector_store(&dir);
+    assert_eq!(unnamespaced_rows(&store), 1);
+
+    let q = [1.0f32, 0.0, 0.0];
+    let hits = search(
         &store,
         Some(QueryVector {
             vec: &q,
             model: MODEL_A,
         }),
         "shared passage",
-        5,
+        2,
     );
-    assert!(
-        dense.is_empty(),
-        "an unattributable vector must never be dense-scored against a named model: {dense:?}"
-    );
-
-    let degraded = search(&store, None, "shared passage", 5);
-    let ids: Vec<&str> = degraded.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+    // If the legacy row's vector were scored it would take the dense rank 0, tie the text-strong
+    // row on RRF, and (being first) sort ahead of it — so this order fails on that bug.
     assert_eq!(
         ids,
-        vec!["old"],
-        "the degraded (no-embedding) path still recalls on text: {ids:?}"
+        vec!["own", "wild"],
+        "a wildcard's vector must not be scored; it may only rank on its text: {ids:?}"
     );
 }
