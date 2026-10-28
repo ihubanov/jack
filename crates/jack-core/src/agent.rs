@@ -2183,7 +2183,10 @@ impl Agent {
                 .await
             {
                 Ok(turn) => return Ok(turn),
-                Err(ModelCallFailure { error: err, emitted }) => {
+                Err(ModelCallFailure {
+                    error: err,
+                    emitted,
+                }) => {
                     // #372: an idle-stream abort re-asks the same request. That is invisible only
                     // while nothing has been rendered; after text or thinking has been shown a
                     // retry would emit the start of the reply twice, so the abort stands and the
