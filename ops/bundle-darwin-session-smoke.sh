@@ -407,11 +407,16 @@ run_session() {
     # the time this loop ends; a captured pid/port is direct proof of a Jack-started node, which
     # a transient `-f` is not.
     local seen_node=0 timed_out=0
+    # The three clocks a "port never appeared" red needs (spec, on 116993): when the sentinel was
+    # seen, when the LAST sample was taken, and when the turn exited (the answered `sage_recall`
+    # completed by then). Without them the same red is read as undecidable a second time.
+    local sent_at="" first_hit_at="" last_sample_at="" turn_end_at=""
     local t0=$SECONDS
     while kill -0 "$turn_pid" 2>/dev/null; do
         if [ "$seen_node" = 0 ] && [ -f "$sentinel" ]; then
             seen_node=1
-            say "node      sentinel appeared: $sentinel"
+            sent_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            say "node      sentinel appeared at $sent_at: $sentinel"
             if cp "$sentinel" "$sb/node-sentinel.captured" 2>/dev/null; then
                 sed 's/^/node      sentinel: /' "$sb/node-sentinel.captured" >&2 || true
             fi
@@ -430,12 +435,14 @@ run_session() {
                 k=$((k + 1))
                 local snap="$sb/listen.sample.$k"
                 listen_ports >"$snap"
+                last_sample_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
                 if grep -qx "$node_port" "$snap"; then
                     first_hit=$k
-                    say "listen    sample $k: port $node_port PRESENT ($(wc -l <"$snap" | tr -d ' ') listening)"
+                    first_hit_at=$last_sample_at
+                    say "listen    sample $k at $last_sample_at: port $node_port PRESENT ($(wc -l <"$snap" | tr -d ' ') listening)"
                     break
                 fi
-                say "listen    sample $k: port $node_port absent ($(wc -l <"$snap" | tr -d ' ') listening)"
+                say "listen    sample $k at $last_sample_at: port $node_port absent ($(wc -l <"$snap" | tr -d ' ') listening)"
                 sleep 0.1
             done
             if find "$sb" -maxdepth 1 -name 'listen.sample.*' | grep -q .; then
@@ -443,7 +450,7 @@ run_session() {
             else
                 : >"$sb/listen.during"
             fi
-            say "listen    port ${node_port:-?} sampled during the turn ($k sample(s), first hit ${first_hit:-none}, $(wc -l <"$sb/listen.during" | tr -d ' ') distinct listening)"
+            say "listen    port ${node_port:-?} sampled during the turn ($k sample(s), first hit ${first_hit:-none} at ${first_hit_at:-none}, last at ${last_sample_at:-none}, $(wc -l <"$sb/listen.during" | tr -d ' ') distinct listening)"
         fi
         if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
             kill -9 "$turn_pid" 2>/dev/null || true
@@ -454,6 +461,7 @@ run_session() {
     done
     local turn_rc=0
     wait "$turn_pid" 2>/dev/null || turn_rc=$?
+    turn_end_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     kill "$model_pid" 2>/dev/null || true
 
     if [ "$timed_out" = 1 ]; then
@@ -518,7 +526,13 @@ run_session() {
         # Say how hard we looked. "Never in LISTEN" off ONE snapshot is a claim the snapshot cannot
         # support (116993: the same turn answered `sage_recall` on this port); name the sample count
         # so a red is decidable without a second cycle.
-        die "port $node_port (Jack's recorded addr) was never in LISTEN across ${k:-0} sample(s) taken while the turn ran — if ${k:-0} is small the turn ended before the node bound, which is a timing red, not a sentinel disagreement"
+        #
+        # And name the WINDOW. Three clocks place the samples against the two events that bound
+        # them: the sentinel was seen at $sent, the last sample was taken at $last, the turn (and
+        # so the answered recall) ended at $end. On 116993 those numbers exhibit the 4.7s the
+        # sampler never covered; without them the next reader repeats the same "undecidable" call.
+        say "window    sentinel seen ${sent_at:-?} | last sample ${last_sample_at:-?} (${k:-0} taken, first hit ${first_hit_at:-none}) | turn exit ${turn_end_at:-?}"
+        die "port $node_port (Jack's recorded addr) was never in LISTEN across the UNION of ${k:-0} sample(s) taken while the turn ran — if ${k:-0} is small or the window above is short, the turn ended before the node bound, which is a timing red, not a sentinel disagreement"
     fi
     say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
 
