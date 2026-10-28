@@ -46,10 +46,6 @@ const ROW_WRAP: usize = 96;
 /// JSON result is truncated, not allowed to swallow the pane.
 const ROW_SHOW: usize = ROW_WRAP * 2;
 
-/// How many characters a header's result phrase keeps before the rest is elided (#358). The header
-/// is a single row by contract, so the phrase is budgeted rather than allowed to wrap.
-const RESULT_SUMMARY_MAX: usize = 48;
-
 /// The tool families the transcript renders distinctly (T-23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -861,8 +857,10 @@ pub fn card_header(
 /// The `· N lines` volume stays — it is the #319 contract the `tui-parity` U6 arm pins — so this
 /// is deliberately **additive**. Kinds whose first result row *is* their decisiveness in one phrase
 /// (`Grep`'s match count, `Glob`'s file count, `Edit`/`Write`'s `edited <path>`) contribute it; a
-/// `Bash` contributes its last output line, elided. A `Read` returns `None`: its volume is its
-/// result, and inventing a phrase there would restate the line count in words.
+/// `Bash` contributes the counts of a recognised test-runner summary and **nothing else**. Raw
+/// output never reaches the header: the collapsed card's contract (#319/#336) is that the body is
+/// not drawn in the chat pane, so echoing even an elided line leaks it. A `Read` returns `None`:
+/// its volume is its result, and inventing a phrase there would restate the line count in words.
 #[must_use]
 pub fn card_result_summary(tool: Option<&str>, outcome: &ToolOutcome) -> Option<String> {
     let ToolOutcome::Ok { content, data } = outcome else {
@@ -875,35 +873,35 @@ pub fn card_result_summary(tool: Option<&str>, outcome: &ToolOutcome) -> Option<
             let first = rows.first()?;
             strip_row_prefix(&first.text).to_string()
         }
-        ToolKind::Bash => {
-            let last = content.lines().rev().find(|line| !line.trim().is_empty())?;
-            elide(last.trim(), RESULT_SUMMARY_MAX)
-        }
+        ToolKind::Bash => bash_test_summary(content)?,
         _ => return None,
     };
     let phrase = phrase.trim().to_string();
     (!phrase.is_empty()).then_some(phrase)
 }
 
-/// The short **failure** phrase on a red card's header (#358).
+/// The one typed shape a `Bash` result is recognised by (#358): a test-runner summary line,
+/// `test result: ok. 18 passed; 0 failed; …` → `18 passed`. Any other output contributes no
+/// phrase — see [`card_result_summary`] for why raw text must never reach the header.
 ///
-/// `ToolOutcome::Error` carries only `Exit code N`, so the reason lives in the live output the sink
-/// captured. The most decisive line wins — a `failed` line, else an `error`-prefixed one, else the
-/// last non-empty row — and is elided so the header stays one row.
-#[must_use]
-pub fn error_result_summary(live: &[String]) -> Option<String> {
-    let pick = live
-        .iter()
+/// A red card needs no phrase at all: `ToolOutcome::Error` carries only `Exit code N`, and that
+/// typed verdict is already the header's result.
+fn bash_test_summary(content: &str) -> Option<String> {
+    let line = content
+        .lines()
         .rev()
-        .find(|line| line.to_ascii_lowercase().contains("failed"))
-        .or_else(|| {
-            live.iter()
-                .rev()
-                .find(|line| line.trim_start().starts_with("error"))
-        })
-        .or_else(|| live.iter().rev().find(|line| !line.trim().is_empty()))?;
-    let phrase = elide(pick.trim(), RESULT_SUMMARY_MAX);
-    (!phrase.is_empty()).then_some(phrase)
+        .find(|line| line.trim_start().starts_with("test result:"))?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let count_before = |label: &str| -> Option<u32> {
+        words
+            .windows(2)
+            .find(|pair| pair[1].trim_end_matches(';') == label)
+            .and_then(|pair| pair[0].parse().ok())
+    };
+    match count_before("failed") {
+        Some(failed) if failed > 0 => Some(format!("{failed} failed")),
+        _ => count_before("passed").map(|passed| format!("{passed} passed")),
+    }
 }
 
 /// The one-line hint under a collapsed tool block (#336): how many output lines are hidden and the
@@ -1631,7 +1629,7 @@ mod tests {
         };
         assert_eq!(
             card_result_summary(Some("Bash"), &bash).as_deref(),
-            Some("test result: ok. 18 passed; 0 failed")
+            Some("18 passed")
         );
 
         let read = ToolOutcome::Ok {
@@ -1650,33 +1648,40 @@ mod tests {
         );
     }
 
-    /// #358: a red card's phrase is the most decisive failure line in the live output — a `failed`
-    /// line before an `error`-prefixed one before the last row — and it is elided so the header
-    /// stays one row.
+    /// #358: a `Bash` header phrase comes only from a recognised test-runner summary. Raw output —
+    /// including the exact fixtures the #319/#336 contract tests use — contributes NOTHING, so "the
+    /// arm returned empty" and "the arm is right" stay distinguishable observations.
     #[test]
-    fn an_error_result_summary_prefers_the_failure_line() {
-        let live = vec![
-            "running 3 tests".to_string(),
-            "test a ... ok".to_string(),
-            "test b ... FAILED".to_string(),
-        ];
+    fn a_bash_result_summary_never_echoes_raw_output() {
+        for raw in [
+            "hidden_third\n",
+            "passed_line_61\n",
+            "{\"rows\":\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"}\n",
+        ] {
+            let ok = ToolOutcome::Ok {
+                content: raw.into(),
+                data: None,
+            };
+            assert_eq!(card_result_summary(Some("Bash"), &ok), None, "raw: {raw}");
+        }
+
+        let passing = ToolOutcome::Ok {
+            content: "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored".into(),
+            data: None,
+        };
         assert_eq!(
-            error_result_summary(&live).as_deref(),
-            Some("test b ... FAILED")
+            card_result_summary(Some("Bash"), &passing).as_deref(),
+            Some("3 passed")
         );
 
-        let errored = vec!["compiling".to_string(), "error: no such file".to_string()];
+        let failing = ToolOutcome::Ok {
+            content: "test result: FAILED. 1 passed; 2 failed; 0 ignored".into(),
+            data: None,
+        };
         assert_eq!(
-            error_result_summary(&errored).as_deref(),
-            Some("error: no such file")
+            card_result_summary(Some("Bash"), &failing).as_deref(),
+            Some("2 failed")
         );
-
-        assert_eq!(error_result_summary(&[]), None);
-
-        let long = vec!["x".repeat(80)];
-        let got = error_result_summary(&long).expect("one long row still yields a phrase");
-        assert_eq!(got.chars().count(), RESULT_SUMMARY_MAX + 1);
-        assert!(got.ends_with('\u{2026}'), "elided: {got}");
     }
 
     /// #336: a failure's first error lines are what stays visible while collapsed. The live output

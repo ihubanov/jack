@@ -2211,14 +2211,14 @@ impl<B: Backend> TuiUi<B> {
         };
         let total_lines = tool_render::card_line_count(outcome);
         // #358: the visible one-liner names what the call RETURNED as well as how much of it
-        // there was. `Error` carries only `Exit code N`, so its phrase is read off the live
-        // output the sink captured.
+        // there was. Only a `ToolOutcome::Ok` can carry a phrase, and only a typed one: a failure's
+        // result is the `✘ exit N` the header already shows, and raw output must never reach the
+        // header — the collapsed card's contract is that the body is not drawn in the chat pane.
         let result = match outcome {
             crate::ToolOutcome::Ok { .. } => {
                 tool_render::card_result_summary(tool.as_deref(), outcome)
             }
-            crate::ToolOutcome::Error { .. } => tool_render::error_result_summary(&body),
-            crate::ToolOutcome::Denied { .. } => None,
+            crate::ToolOutcome::Error { .. } | crate::ToolOutcome::Denied { .. } => None,
         };
         let (header_text, tone) = tool_render::card_header(
             &card.summary,
