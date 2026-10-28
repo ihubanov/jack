@@ -157,7 +157,9 @@ not the line numbers, are the durable anchor:
 3. **The signal that advertises readiness is `AgentFrame::Ready`, written at
    `crates/jack-herdr/src/server.rs:210 @ 4e903b89`**, on the connection thread: `serve_connection`
    subscribes at `:198`, snapshots the high-water mark at `:201-207`, and then writes
-   `producer.ready(high_water, from_seq.is_some())`. At that moment `seq = 0`, and it will stay 0.
+   `producer.ready(high_water, from_seq.is_some())`. `ready` carries the **high-water mark**, which
+   is **0 on a fresh launch** — that is not a constant `0`: on a catch-up connection
+   (`from_seq.is_some()`) it is non-zero by §6. On this path it is 0, and it stays 0.
 
 ## What never arrives
 
@@ -174,29 +176,40 @@ Nothing calls `Producer::publish` on the producer the launch advertises.
   caller can reach the producer to feed it even if it wanted to.
 - jack-cli contains no bridge: the only herdr code there is the `jack herdr register` verb.
 
-Client-side, the result is exactly the reported symptom — `hello` → `ready{seq:0}` → the
-`for frame in rx` loop at `server.rs:221` blocks for the session's lifetime.
+Client-side, the result is exactly the reported symptom — `hello` → `ready` (high-water mark 0 on
+this path) → the `for frame in rx` loop at `server.rs:221` blocks for the session's lifetime.
 
-## Why this is not a one-liner, and why no new spec page is written yet
+## The arms: one is spec-mandated, the other needs an operator ruling
 
-The issue's two allowed arms are not symmetric, and neither is a launch-path edit:
+The issue offers two arms as if they were symmetric. They are not, and only one is a lane choice.
 
-- **Keep the handle and publish an event** requires constructing the bridge on the session path.
-  The bridge lives in `jack-tui` behind the `herdr` feature (off by default), while the launch runs
-  in `jack-cli` before any UI exists; a `-p` session has no `UiEvent` stream to bridge at all. That
-  is a cross-crate change plus a product decision about what a non-interactive session publishes.
-- **Do not advertise the stream** is small in code but flips a pinned behaviour and a passing test:
-  `a_launch_binds_a_producer_and_advertises_both_schemes_in_one_call`
-  (`herdr_launch.rs:254 @ 4e903b89`) asserts one `pane report-metadata` carrying all **eight**
-  tokens, `stream_proto`/`stream_sock`/`stream_fmt` among them, and asserts `sock.exists()`.
+- **The one allowed arm: publish.** Serving is Jack's own obligation, stated as such in the spec —
+  `docs/spec/herdr/pane-protocol.md` **§1 `:21-25`**: "*Jack must **serve** it (a crown jewel,
+  plan §3/§7-M6) for herdr-web to render a Jack pane*"; and **§2 `:46-50`** makes
+  `stream_proto`/`stream_sock`/`stream_fmt` each **Required: yes**. So a Jack pane that advertises
+  the three tokens has promised a stream it must feed. The authority here is the spec page, not
+  `herdr_launch.rs:254` — a test is evidence about what the code currently does, never about what
+  the product must do.
+- **The other arm: withdraw the mandate.** "Do not advertise the stream" is therefore **not a lane
+  choice**. It is small in code (it flips
+  `a_launch_binds_a_producer_and_advertises_both_schemes_in_one_call`, `herdr_launch.rs:254`,
+  which asserts one `pane report-metadata` carrying all **eight** tokens and `sock.exists()`), but
+  taking it means withdrawing the §1 obligation and rewriting §2. That is **AWAITING OPERATOR**.
 
-**Why no page is warranted yet, stated explicitly rather than left implied:** the protocol itself is
-already pinned — `docs/spec/herdr/pane-protocol.md` §2 fixes the three required tokens, §6 fixes
-`ready`-then-`frame`, and §9 already declares that the observed CLI serves none of this. What is
-missing is not a *description* of the protocol but a decision about **Jack's obligation when it
-advertises**: serve the stream, or stop advertising it. A page written before that decision would
-have to describe both behaviours at once. The decision is the issue's, the fix is the owning lane's,
-and this fragment records the measured state it must start from.
+**The design constraint that makes "publish" non-trivial — the datum a future implementer will trip
+on.** `main.rs:1465 @ 4e903b89` (`let _herdr = herdr_launch::attach(&plan.id);`) sits **before**
+both the `stream-json`/held branch (`:1468`) and the interactive path. The advertisement therefore
+exists in *every* session mode, including modes that have no `UiEvent` stream to bridge at all. That
+is why the bridge cannot live at the UI seam the way `HerdrPublisher` does: it has to sit at the
+**message/turn boundary**, which is a different seam and a cross-crate change (the bridge is in
+`jack-tui` behind the `herdr` feature; the launch is in `jack-cli`).
+
+**Why no page is written yet, stated explicitly rather than left implied:** the protocol itself is
+already pinned — §1 the mandate, §2 the three required tokens, §6 `ready`-then-`frame`, §9 the
+observed CLI's declared non-implementation. What is missing is not a *description* of the protocol
+but the **bridge decision at the message/turn boundary** described above. A page written before it
+would describe a seam that does not exist yet. The code fix belongs to the owning lane; this
+fragment records the measured state it must start from.
 
 **The gate lesson.** The existing test asserts the readiness advertisement by **presence** —
 `sock.exists()`, `report.contains("stream_sock")` — and never connects a client. A readiness marker
