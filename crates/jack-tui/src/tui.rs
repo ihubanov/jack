@@ -5403,6 +5403,14 @@ mod tests {
             !done.contains("stop background agents"),
             "no live agent, no stop hint — the key is not advertised when there is nothing to stop: \n{done}"
         );
+        // #370: the tree is the CURRENT turn's liveness cue, so a finished row does not survive
+        // into the next turn — that is what kept an hours-old child beside every later spawn.
+        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
+        let next = frame(&ui);
+        assert!(
+            !next.contains("\u{21e2} agents:"),
+            "a finished agent row outlived its turn (#370): \n{next}"
+        );
     }
 
     /// §6.1 markdown: an inline link `[label](url)` renders as its **label** (underlined); when the
