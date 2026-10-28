@@ -1667,6 +1667,52 @@ bundle-smoke-macos:
     - bash ops/bundle-smoke-darwin.sh --self-test
     - bash ops/bundle-smoke-darwin.sh "$ART"
 
+# #357 S3: the darwin TEST census. Step 1 built and ran the artifact, but nothing in the matrix
+# ever ran `jack-cli`/`jack-peer` tests on darwin, so every `/proc`-dependent item in
+# `docs/spec/platform/darwin-liveness.md` §1 is COMPILE-checked only — ABSENT, not passed
+# (spec's §3 item 8, written that way on purpose). This job produces the measurement instead of
+# leaving the gap to prose: which inventoried arms pass on darwin and which panic.
+#
+# Deliberately NOT a gate yet. `allow_failure: true` and a red is EVIDENCE for S3, not a lane
+# block; the artifact is the log. When S3 lands and this job holds a green streak on main, the
+# allow_failure comes off and it becomes the gate that keeps darwin honest.
+#
+# `--lib` is scoping, not laziness: the pty suites under `tests/` are a different harness with
+# waits that are unbounded on this platform (#254), and runner 6 is a single machine behind a
+# live queue. `timeout` is the runner's protection — a hung darwin test must not eat the only Mac.
+# The exit status is PROPAGATED: a red here is a visible yellow, never a silent green.
+test-macos-census:
+  extends: .macos-job
+  stage: test
+  needs: []
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes: *rust-inputs
+    # An MR only pays for this when it touches the `/proc` set — or the CI file itself, so that a
+    # change to THIS job is exercised by the MR that makes it rather than by main after the fact.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: ["crates/jack-peer/**/*", "crates/jack-cli/src/sage_node.rs", "crates/jack-dynmem/**/*", ".gitlab-ci.yml"]
+  script:
+    - sw_vers
+    - uname -m
+    - 'rustc --version || true'
+    - 'python3 --version || true'
+    - |
+      set +e
+      timeout 1200 cargo test -p jack-peer -p jack-cli --lib --no-fail-fast 2>&1 | tee macos-test.log
+      rc=$?
+      echo "test-macos-census: cargo test rc=$rc (124 means the timeout fired — that is itself a finding, not a pass)"
+      echo "--- per-suite result lines:"
+      grep -E '^test result:' macos-test.log || echo "UNMEASURED: no 'test result:' line — the suite never produced a verdict"
+      echo "--- failing arms:"
+      grep -E '^test .* FAILED|panicked at' macos-test.log | head -40 || echo "(none)"
+      exit $rc
+  artifacts:
+    when: always
+    paths: [macos-test.log]
+    expire_in: 2 weeks
+
 build:
   extends: .cargo-job
   stage: build
