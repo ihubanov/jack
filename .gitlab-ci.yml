@@ -1506,7 +1506,7 @@ tui-parity:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1585,6 +1585,87 @@ hunch-zipapp:
   artifacts:
     paths: [hunch.pyz]
     expire_in: 1 week
+
+# --- macOS / Apple Silicon (#357) — the operator's Mac mini, tag `macos-arm64` -----------------
+# Runner 6 (`fdef-mac-mini`, GitLab Runner 18.11, SHELL executor, darwin/arm64) runs on a machine
+# with its own rustup and no container. Two overrides are deliberate, not stylistic:
+#   * `before_script: []` — the default block exports CARGO_HOME into $CI_PROJECT_DIR and Linux
+#     proxy credentials. On a shell runner that shadows the operator's rustup home, so `cargo`
+#     could resolve to nothing; the runner's own toolchain is the toolchain here.
+#   * an EMPTY cache path list — the default cache is the ~2.4 GB Linux `target/` archive. It is
+#     useless for a darwin build and downloading it would dominate the job.
+# Step 1 of #357 is a BUILD + INSTALL/RUN proof and nothing more (no turn, no SAGE session yet).
+# It ships `jack` + a darwin `sage-gui` and NOT the Hunch judge: install.sh refuses an interpreter
+# older than 3.10 BY DESIGN (#269 A2), and macOS's system python3 is 3.9, so the judge joins the
+# darwin bundle in the change that establishes python3 >= 3.10 on the runner (tracked on #357).
+# `ops/bundle-smoke-darwin.sh` asserts that exact shape and fails if a judge appears.
+.macos-job:
+  tags: [macos-arm64]
+  before_script: []
+  cache: { key: "macos-build", paths: [] }
+
+# sage-gui is pure Go and upstream builds it with CGO_ENABLED=0, so the DARWIN node is a plain
+# cross-build on the ordinary golang image — no Go toolchain is needed on the operator's machine.
+# The pin check here is STRING-level (the tag and full sha the `-ldflags -X` embeds) because a
+# Linux host cannot EXECUTE a Mach-O; the executable check is `bundle-smoke-macos` on the target.
+sage-node-darwin:
+  # Not interruptible for the same reason as `sage-node`: `build-macos` NEEDS it, and a job that is
+  # never created or is canceled takes the whole darwin chain with it (ci-needs-coherence).
+  interruptible: false
+  needs: []
+  cache: { key: "sage-node-darwin", paths: [] }
+  image: golang:1.26-bookworm
+  stage: build
+  rules: *release-inputs
+  script:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    - GOOS=darwin GOARCH=arm64 bash ops/sage-vendor.sh sage-gui-darwin --cross
+  artifacts:
+    paths: [sage-gui-darwin]
+    expire_in: 1 week
+
+# The darwin artifact. `--target aarch64-apple-darwin` is the HOST triple named explicitly: the
+# artifact NAME follows the target (ops/release.sh), and the build stays native arm64 — no
+# cross-compiler and no clang sysroot, which is the whole reason this runs on the Mac itself.
+build-macos:
+  extends: .macos-job
+  stage: build
+  needs: [sage-node-darwin]
+  # A canceled build is not evidence, and `bundle-smoke-macos` needs this job (ci-needs-coherence).
+  interruptible: false
+  rules: *release-inputs
+  script:
+    # The runner report is evidence, not decoration: every row below is read against THESE
+    # toolchain versions, and measuring them costs nothing.
+    - sw_vers
+    - uname -m
+    - 'rustc --version || true'
+    - 'cargo --version || true'
+    - 'python3 --version || true'
+    - 'rustup target list --installed || true'
+    - command -v shasum && command -v tar && command -v file
+    # --no-hunch is a SHAPE decision with a stated reason (see .macos-job); --require-sage-bundle
+    # still makes a node-less artifact a FAILURE, so the darwin bundle can never be brainless.
+    - bash ops/release.sh --out dist --target aarch64-apple-darwin --sage-gui sage-gui-darwin --require-sage-bundle --no-hunch
+  artifacts:
+    paths: [dist/jack-*-macos-arm64.tar.gz, dist/*.sha256]
+    expire_in: 1 week
+
+# The target-host acceptance: the artifact installs with ITS OWN installer under `env -i`, both
+# binaries are asserted to be Mach-O arm64, and the installed sage-gui is EXECUTED against the
+# shipped pin check. `--self-test` FIRST, so a green cannot come from an assertion that never ran.
+bundle-smoke-macos:
+  extends: .macos-job
+  stage: build
+  needs: [build-macos]
+  interruptible: false
+  rules: *release-inputs
+  script:
+    - ART=$(ls dist/jack-*-macos-arm64.tar.gz 2>/dev/null | head -1)
+    - 'echo "bundle-smoke-macos artifact ${ART:-<none>}"'
+    - 'test -f "$ART" || { echo "UNMEASURED: no dist/jack-*-macos-arm64.tar.gz — build-macos produced no artifact"; exit 1; }'
+    - bash ops/bundle-smoke-darwin.sh --self-test
+    - bash ops/bundle-smoke-darwin.sh "$ART"
 
 build:
   extends: .cargo-job

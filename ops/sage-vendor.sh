@@ -12,6 +12,12 @@
 #                                                   #   SAGE_UPSTREAM unless SAGE_SRC_DIR is set)
 #   SAGE_SRC_DIR=/path/checkout ops/sage-vendor.sh <dest>
 #   ops/sage-vendor.sh <dest> --from /path/sage-gui # use a prebuilt binary (verified vs the pin)
+#   GOOS=darwin GOARCH=arm64 ops/sage-vendor.sh <dest> --cross
+#                                                   # build for ANOTHER platform (#357): verify the
+#                                                   #   pin by the tag+sha strings `-ldflags -X`
+#                                                   #   embeds, because this host cannot EXECUTE a
+#                                                   #   foreign binary. The executable check runs on
+#                                                   #   the target (bundle smoke on the mac runner).
 #   ops/sage-vendor.sh --self-test
 #
 # The result is ALWAYS verified by ops/sage-pin-check.sh. A mismatch is fatal: no drifting node is
@@ -26,6 +32,24 @@ read_pin() { sed -n "s/^$1=//p" "$LOCK" | head -1; }
 verify() {
     JACK_SAGE_BIN="$1" bash "$ROOT/ops/sage-pin-check.sh" ||
         { echo "FAIL: $1 does not match the pin in $LOCK"; exit 1; }
+}
+
+# verify_strings <bin> — the CROSS-build check (#357). The pin check EXECUTES the binary, which a
+# Linux builder cannot do with a Mach-O, so a cross build would either skip verification (silent
+# weakening) or fail on "Exec format error" (indistinguishable from drift). This reads the two
+# strings `-ldflags -X main.version/main.commit` EMBED instead. It is STRONGER than nothing and
+# WEAKER than executing: it proves the built artifact carries the pinned identity, not that it
+# runs. The executable proof is the bundle smoke on the target platform, which this prints.
+verify_strings() {
+    local bin="$1" tag sha
+    tag="$(read_pin SAGE_TAG)"
+    sha="$(read_pin SAGE_SHA)"
+    grep -aq -- "$tag" "$bin" ||
+        { echo "FAIL: $bin does not embed the pinned tag $tag" >&2; exit 1; }
+    grep -aq -- "$sha" "$bin" ||
+        { echo "FAIL: $bin does not embed the pinned commit $sha" >&2; exit 1; }
+    echo "sage-vendor: $bin embeds pin $tag ($sha) — STRING-level check (cross build);" >&2
+    echo "             the executable check belongs to the target platform's bundle smoke (#357)." >&2
 }
 
 build_from_source() {
@@ -84,14 +108,22 @@ fi
 DEST="${1:-}"
 [ -n "$DEST" ] || { echo "usage: ops/sage-vendor.sh <dest> [--from <binary>] | --self-test" >&2; exit 2; }
 FROM=""
+CROSS=0
 shift
 while [ $# -gt 0 ]; do
     case "$1" in
         --from) FROM="$2"; shift 2 ;;
         --from=*) FROM="${1#*=}"; shift ;;
+        --cross) CROSS=1; shift ;;
         *) echo "sage-vendor: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
+if [ "$CROSS" = 1 ]; then
+    [ -z "$FROM" ] || { echo "FAIL: --cross builds from source; it cannot verify a --from binary" >&2; exit 2; }
+    [ -n "${GOOS:-}" ] && [ -n "${GOARCH:-}" ] ||
+        { echo "FAIL: --cross needs GOOS and GOARCH in the environment (e.g. GOOS=darwin GOARCH=arm64)" >&2; exit 2; }
+    echo "sage-vendor: cross build GOOS=$GOOS GOARCH=$GOARCH (executable verification deferred to the target)"
+fi
 
 mkdir -p "$(dirname "$DEST")"
 # ABSOLUTE dest. build_from_source runs `go build -o "$dest"` INSIDE the clone dir, so a relative
@@ -104,5 +136,9 @@ if [ -n "$FROM" ]; then
 else
     build_from_source "$DEST"
 fi
-verify "$DEST"
+if [ "$CROSS" = 1 ]; then
+    verify_strings "$DEST"
+else
+    verify "$DEST"
+fi
 echo "sage-vendor: staged pinned sage-gui at $DEST"

@@ -36,7 +36,8 @@
 # where <workspace.version> is read from `[workspace.package]` in the root Cargo.toml — NEVER a
 # literal. (#139: the old `v0.1.0-g<sha>` ignored a workspace bump, so a bump moved 5 crates and
 # still shipped `jack-v0.1.0-…`.) `--print-version` prints the resolved version and exits, no build.
-# Output:  <out>/jack-<version>-linux-x64.tar.gz  and  ...tar.gz.sha256
+# Output:  <out>/jack-<version>-<artifact-slug>.tar.gz  and  ...tar.gz.sha256, where the slug
+# follows the TARGET: `linux-x64` (default), `linux-arm64`, `macos-arm64`, `macos-x64` (#357).
 #
 # The packaging itself reproduces no reference behavior (plan §6.2/§13): Jack's own
 # artifact contract, pinned by docs/release/packaging.md.
@@ -115,8 +116,17 @@ if [ "${PRINT_VERSION:-0}" = 1 ]; then
     printf '%s\n' "$VERSION"; exit 0
 fi
 
-HOST_TRIPLE=linux-x64
-NAME="jack-${VERSION}-${HOST_TRIPLE}.tar.gz"
+# The artifact NAME follows the TARGET, never the builder's OS (#357). A darwin build produced on
+# the mac runner (or cross-built) is `jack-<v>-macos-arm64.tar.gz`; naming it linux-x64 because
+# this script was written on Linux would publish a Mach-O under an ELF's name.
+case "$TRIPLE" in
+    x86_64-*-linux-*)  ARTIFACT_SLUG=linux-x64 ;;
+    aarch64-*-linux-*) ARTIFACT_SLUG=linux-arm64 ;;
+    aarch64-*-darwin)  ARTIFACT_SLUG=macos-arm64 ;;
+    x86_64-*-darwin)   ARTIFACT_SLUG=macos-x64 ;;
+    *)                 ARTIFACT_SLUG="$TRIPLE" ;;
+esac
+NAME="jack-${VERSION}-${ARTIFACT_SLUG}.tar.gz"
 BINARY="target/${TRIPLE}/release/jack"
 
 # --- build (static) -------------------------------------------------------------------
@@ -133,13 +143,20 @@ case "$TRIPLE" in
             echo "release: C cross-compiler -> musl-gcc"
         fi
         ;;
+    *-apple-darwin)
+        # Apple's toolchain does not produce a static Mach-O against libSystem, and macOS REFUSES
+        # to run one. +crt-static is a Linux glibc flag; passing it here would at best be a no-op
+        # and at worst emit a binary the platform cannot load, so the darwin arm sets nothing and
+        # the linkage gate below states the platform contract instead of pretending to verify it.
+        echo "release: darwin target — dynamic against libSystem (Apple requirement); no static-link flag"
+        ;;
     *)      RUSTFLAGS_EXTRA="-C target-feature=+crt-static" ;;
 esac
 # $CARGO may carry a toolchain selector (e.g. `CARGO="cargo +1.96.1"`); word-split on purpose
 # so the local fleet can build the >=1.88 dependency tree while CI's 1.98 uses the default.
 # shellcheck disable=SC2086
 CARGO_CMD=${CARGO:-cargo}
-echo "release: building $TRIPLE (static)$([ -n "$RUSTFLAGS_EXTRA" ] && echo " via $RUSTFLAGS_EXTRA")"
+echo "release: building $TRIPLE (artifact $ARTIFACT_SLUG)$([ -n "$RUSTFLAGS_EXTRA" ] && echo " via $RUSTFLAGS_EXTRA")"
 RUSTFLAGS="${RUSTFLAGS:-} ${RUSTFLAGS_EXTRA}" \
     CARGO_INCREMENTAL=0 \
     $CARGO_CMD build "${BUILD_FLAGS[@]}"
@@ -157,19 +174,30 @@ fi
 # string scan would reject a valid artifact. `ldd` is the correct discriminator: a dynamic
 # binary prints `name => path` lines, a static one prints "statically linked" / "not a
 # dynamic executable" and nothing else.
-if command -v readelf >/dev/null 2>&1; then
-    if readelf -l "$BINARY" 2>/dev/null | grep -q 'INTERP'; then
-        echo "release: ERROR: $BINARY has a dynamic interpreter (PT_INTERP) — not static" >&2
-        exit 1
-    fi
-elif command -v ldd >/dev/null 2>&1; then
-    if ldd "$BINARY" 2>&1 | grep -q '=>'; then
-        echo "release: ERROR: $BINARY is dynamically linked (ldd shows dependencies)" >&2
-        exit 1
-    fi
-else
-    echo "release: WARNING: neither readelf nor ldd present — static linkage unverified" >&2
-fi
+case "$TRIPLE" in
+    *-apple-darwin)
+        # There is no PT_INTERP to gate: every macOS executable is dynamically linked against
+        # libSystem, and `ldd` does not exist. State the platform contract so this arm can never
+        # be read as the Linux "static linkage unverified" warning; the Mach-O shape is asserted
+        # by the bundle smoke, on the target (#357).
+        echo "release: darwin target — Mach-O against libSystem by design; the PT_INTERP/static gate does not apply"
+        ;;
+    *)
+        if command -v readelf >/dev/null 2>&1; then
+            if readelf -l "$BINARY" 2>/dev/null | grep -q 'INTERP'; then
+                echo "release: ERROR: $BINARY has a dynamic interpreter (PT_INTERP) — not static" >&2
+                exit 1
+            fi
+        elif command -v ldd >/dev/null 2>&1; then
+            if ldd "$BINARY" 2>&1 | grep -q '=>'; then
+                echo "release: ERROR: $BINARY is dynamically linked (ldd shows dependencies)" >&2
+                exit 1
+            fi
+        else
+            echo "release: WARNING: neither readelf nor ldd present — static linkage unverified" >&2
+        fi
+        ;;
+esac
 
 # The shipped (musl) artifact must be SELF-CONTAINED, not merely interpreter-less: a
 # glibc-static binary passes the PT_INTERP gate yet still references libnss_* / ld-linux.
@@ -302,8 +330,23 @@ fi
 
 mkdir -p "$OUT"
 tar -czf "$OUT/$NAME" -C "$STAGE" .
+
+# sha256sum is GNU coreutils; macOS ships `shasum` and no `sha256sum` (#357). Both emit the SAME
+# "<hex>  <name>" line, which `sha256sum -c` and `shasum -a 256 -c` both consume, so the digest
+# file stays portable whichever builder produced it. No digest tool at all is a FAILURE, not a
+# skipped step: a published artifact without one is exactly what install.sh's network path needs.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        echo "release: ERROR: neither sha256sum nor shasum present — cannot checksum $1" >&2
+        return 1
+    fi
+}
 if [ "$DO_SHA" = 1 ]; then
-    ( cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256" )
+    ( cd "$OUT" && sha256_of "$NAME" > "$NAME.sha256" )
 fi
 
 echo "release: artifact  $OUT/$NAME"
