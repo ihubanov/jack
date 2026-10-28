@@ -117,7 +117,9 @@ pub use thread_judge::{
     topic_key, HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS,
     REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS, SUFFICIENCY_TIMEOUT_MS,
 };
-pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
+pub use vector::{
+    add_chunk, open_vector_store, search, search_scoped, size, Chunk, QueryVector, VectorStore,
+};
 pub use virtualize::{
     annotate_and_rank, chunk_candidate, combine_recall, fold_history, kept_tail_tokens,
     last_user_text, live_ask_index, live_step_start, qexpand_enabled, qexpand_enabled_from,

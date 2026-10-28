@@ -1,9 +1,18 @@
 //! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
 //!
-//! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,meta}` per
-//! line) and load into memory; brute-force cosine is milliseconds at transcript scale. It is
+//! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
+//! per line) and load into memory; brute-force cosine is milliseconds at transcript scale. It is
 //! **embedding-agnostic**: callers pass the query vector in, so it needs no network and is fully
 //! unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never thrown.
+//!
+//! # Vectors are namespaced by the model that produced them (#227)
+//!
+//! Two embedders' vectors are not comparable — cosine between an fp16 model's output and another
+//! model's output is noise, so a mixed store corrupts recall *silently*. Every stored vector
+//! therefore records its producing model ([`Chunk::model`]), and a dense query names its own model
+//! ([`QueryVector`]); a chunk produced by a different model is excluded from that query's candidate
+//! pool outright. A chunk with no vector was produced by no model, so it stays eligible in every
+//! namespace and the sparse (token-overlap) tier keeps working across all of them.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -26,9 +35,31 @@ pub struct Chunk {
     pub text: String,
     /// The embedding.
     pub vec: Vec<f32>,
+    /// The **model that produced `vec`** — the vector's namespace (#227).
+    ///
+    /// Recorded with the vector because a vector cannot be compared with one from another model,
+    /// and config alone cannot say which model wrote an existing line. `None` means the chunk
+    /// carries no vector (the sparse-only production path) or the line predates this field; such a
+    /// chunk is never dense-scored, it only ever ranks on its text. Absent on old lines, so the
+    /// store still opens fail-open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Optional caller metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+}
+
+/// A query embedding **together with the model that produced it** — one value, so a dense query
+/// cannot be posed without naming its vector's namespace (#227).
+///
+/// A [`Chunk`] is dense-eligible for this query only when its [`Chunk::model`] equals
+/// [`QueryVector::model`]; a vector from any other model is excluded, never merely down-ranked.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryVector<'a> {
+    /// The query embedding.
+    pub vec: &'a [f32],
+    /// The model that produced `vec` — the one namespace this query may draw vectors from.
+    pub model: &'a str,
 }
 
 /// An open store: its directory, its JSONL file, and the chunks loaded into memory.
@@ -67,12 +98,24 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 
 /// Append one chunk to memory and disk (durable + recallable next turn). Dedupes by id.
 ///
-/// Returns the write result so a caller can decide; the in-memory push happens regardless, so a
-/// read-only store still recalls for the current session. Fail-open callers ignore the error.
+/// Returns the write result so a caller can decide; the in-memory push happens regardless **of an
+/// I/O error**, so a read-only store still recalls for the current session. Fail-open callers
+/// ignore the error. (A *refused* chunk, below, is not pushed at all.)
+///
+/// **#227:** a vector whose producing model is unrecorded is refused rather than persisted — an
+/// unattributable vector is exactly the silent corruption this store must not accept. A chunk
+/// with no vector (the sparse-only path) is unaffected.
 ///
 /// # Errors
-/// Propagates any I/O error from appending to the JSONL file.
+/// Propagates any I/O error from appending to the JSONL file, and returns
+/// [`std::io::ErrorKind::InvalidInput`] for a non-empty [`Chunk::vec`] with no [`Chunk::model`].
 pub fn add_chunk(store: &mut VectorStore, chunk: Chunk) -> std::io::Result<()> {
+    if !chunk.vec.is_empty() && chunk.model.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#227: refusing to persist a vector with no producing model",
+        ));
+    }
     if store.chunks.iter().any(|c| c.id == chunk.id) {
         return Ok(());
     }
@@ -93,22 +136,26 @@ pub fn size(store: &VectorStore) -> usize {
     store.chunks.len()
 }
 
-/// Hybrid top-`k` search: `cosine(query_vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
+/// Hybrid top-`k` search: `cosine(query.vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
 /// fused by RRF. Returns the top chunks, best first. An empty store → empty.
 ///
-/// When `query_vec` is `None` (the embedding could not be produced — config absent, endpoint
+/// When `query` is `None` (the embedding could not be produced — config absent, endpoint
 /// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather
 /// than returning nothing: the embedding tier fails open, it never fails the turn.
+///
+/// When `query` is `Some`, only chunks produced by **that** model are dense-eligible (#227): a
+/// vector from another model never contributes a rank. A chunk with no vector has no model, so it
+/// stays eligible and ranks on its text alone.
 #[must_use]
 pub fn search<'a>(
     store: &'a VectorStore,
-    query_vec: Option<&[f32]>,
+    query: Option<QueryVector<'_>>,
     query_text: &str,
     k: usize,
 ) -> Vec<&'a Chunk> {
     // The store-wide default is exactly the scoped search with an always-true predicate, so the two
     // paths share one implementation.
-    search_scoped(store, query_vec, query_text, k, |_| true)
+    search_scoped(store, query, query_text, k, |_| true)
 }
 
 /// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
@@ -118,10 +165,12 @@ pub fn search<'a>(
 /// the BM25 index — `df`, `n`, `avgdl`, hence IDF and length normalisation — is built over the
 /// WHOLE store, and only the *candidate* set is narrowed before ranking. A session-filtered corpus
 /// must never compute degenerate/zero IDF; the filter is for *ranking*, not for the statistics.
+/// The model namespace (#227) narrows the same candidate set, for the same reason: a foreign
+/// model's vector must never be scored, but it stays part of the corpus's own statistics.
 #[must_use]
 pub fn search_scoped<'a>(
     store: &'a VectorStore,
-    query_vec: Option<&[f32]>,
+    query: Option<QueryVector<'_>>,
     query_text: &str,
     k: usize,
     eligible: impl Fn(&Chunk) -> bool,
@@ -134,18 +183,20 @@ pub fn search_scoped<'a>(
     let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
     let sparse_all = bm25_scores(query_text, &build_index(&texts), BM25_K1, BM25_B);
     // Candidate pool: only eligible chunks are rankable — and only they can ever be returned.
+    // The model namespace (#227) is part of eligibility: a vector from another model is not a
+    // candidate at all, so it can neither score nor surface through the fusion.
     let candidates: Vec<usize> = (0..chunks.len())
-        .filter(|&i| eligible(&chunks[i]))
+        .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
         .collect();
     if candidates.is_empty() {
         return Vec::new();
     }
     let sparse: Vec<f64> = candidates.iter().map(|&i| sparse_all[i]).collect();
-    let order = match query_vec {
-        Some(qv) => {
+    let order = match query {
+        Some(QueryVector { vec, .. }) => {
             let dense: Vec<f64> = candidates
                 .iter()
-                .map(|&i| cosine(qv, &chunks[i].vec))
+                .map(|&i| cosine(vec, &chunks[i].vec))
                 .collect();
             rrf_fuse_scores(&dense, &sparse, RRF_K0)
         }
@@ -162,6 +213,25 @@ pub fn search_scoped<'a>(
         .collect()
 }
 
+/// Whether `chunk` may enter a candidate pool for `query` (#227).
+///
+/// A dense query is namespaced to the model that produced its vector: a chunk produced by a
+/// **different** model is excluded outright, never merely down-weighted — cosine across models is
+/// noise, so it must never contribute a rank. A chunk with **no** vector was produced by no model,
+/// is comparable with nothing, and stays eligible in every namespace (the sparse tier is
+/// model-independent); that is what keeps a sparse-only store recallable once a model is named.
+fn in_namespace(chunk: &Chunk, query: Option<QueryVector<'_>>) -> bool {
+    match query {
+        // No dense comparison is performed, so every eligible chunk may rank on its text.
+        None => true,
+        // Nothing to compare: the chunk carries no vector.
+        Some(_) if chunk.vec.is_empty() => true,
+        // Dense-eligible only under the model that produced the vector. A legacy vector with an
+        // unknown producer (`model: None`) never matches a named model.
+        Some(q) => chunk.model.as_deref() == Some(q.model),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,11 +243,21 @@ mod tests {
         d
     }
 
+    /// The fixture embedder these unit tests write through (#227).
+    const TEST_MODEL: &str = "test-embed-model";
+
     fn mk(id: &str, text: &str, vec: Vec<f32>) -> Chunk {
+        // A vector is written with its producing model, exactly as `add_chunk` requires.
+        let model = if vec.is_empty() {
+            None
+        } else {
+            Some(TEST_MODEL.to_string())
+        };
         Chunk {
             id: id.into(),
             text: text.into(),
             vec,
+            model,
             meta: None,
         }
     }
@@ -217,7 +297,15 @@ mod tests {
         add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
         add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
         let q = [1.0f32, 0.0];
-        let hits = search(&s, Some(&q), "convention tabs", 3);
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "convention tabs",
+            3,
+        );
         assert_eq!(hits.len(), 3);
         // both a dense-strong and a sparse-strong chunk outrank the noise chunk.
         assert_eq!(hits[2].id, "noise", "weak-on-both must be last");
@@ -281,6 +369,7 @@ mod tests {
             id: id.into(),
             text: text.into(),
             vec: Vec::new(),
+            model: None,
             meta: Some(json!({ "sessionId": session })),
         }
     }
