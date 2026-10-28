@@ -478,8 +478,12 @@ Two field readings worth quoting, because both are easy to misread:
 three shas: `112693` 235.219 s, `113092` 235.824 s, `113245` 235.019 s (this one with `queued_duration=316.27 s`).
 A complete census can also finish much faster: `116078` @`96858c972f` terminalised in **130.626 s** with every
 summary, the verdict line and the runner's own exit line present, because its tree is green on six suites and
-spends 93.09 s in `wipe`, not in the 60 s setup deadline. A `failed` row with `allow_failure=true` always
-invites "was it cut off?", and **duration cannot answer that** — only the trace can. Count the
+spends 93.09 s in `wipe`, not in the 60 s setup deadline. Its seven arms are one divergence and six greens:
+the single `wipe` red is the ETXTBSY assertion at `sage_wipe_empties.rs:689:10`, and that tree predates
+`!834` — `an_open_write_handle_does_not_stop_the_spawn_on_darwin` is absent (`grep -c` = 0 at `96858c97`) — so
+this row says nothing about whether `!834`'s darwin arm passes, only that the divergence is still red there.
+A `failed` row with `allow_failure=true` always invites "was it cut off?", and **duration cannot answer
+that** — only the trace can. Count the
 `=== CENSUS-SUMMARY` lines (one per arm the tree defines), read the `=== CENSUS-VERDICT` line, and require the
 runner's exit line. A truncated trace is missing one of those three, whatever its duration.
 
