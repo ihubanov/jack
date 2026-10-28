@@ -4902,16 +4902,21 @@ mod tests {
             ui.thinking_blocks.lock().unwrap().is_empty(),
             "absorbed thoughts leave the standalone block table (no double draw)"
         );
-        // Expanding the run draws the reasoning back between the calls.
+        // Expanding the run draws the reasoning back between the calls. The inline view is the
+        // summary plus result rows by contract (#358), so it carries the absorbed reasoning and
+        // never the per-call headers; the headers are asserted in the `ctrl+o` full view below.
         assert!(ui.toggle_block(BlockRef::Run(0)));
         let expanded = frame(&ui);
-        assert!(
-            expanded.contains("echo THOUGHT_CALL_1") && expanded.contains("echo THOUGHT_CALL_3"),
-            "the inline expansion shows the calls: \n{expanded}"
+        assert_eq!(
+            expanded.matches("\u{25b8} thought").count(),
+            2,
+            "the inline expansion draws one absorbed reasoning row per interleaved thought: \n{expanded}"
         );
+        ui.toggle_transcript_screen();
+        let full = frame(&ui);
         assert!(
-            expanded.contains("thought"),
-            "the inline expansion draws the absorbed reasoning: \n{expanded}"
+            full.contains("echo THOUGHT_CALL_1") && full.contains("echo THOUGHT_CALL_3"),
+            "the ctrl+o full view shows the calls the run absorbed: \n{full}"
         );
     }
 
