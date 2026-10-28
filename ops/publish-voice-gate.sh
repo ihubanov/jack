@@ -28,6 +28,16 @@
 # `path:line` in BOTH modes: a commit's tree is a tree, so an allowlisted wire line is excused in
 # history as it is in the export. A commit MESSAGE hit is never excusable (it has no path:line).
 #
+# ORPHANED PINS ARE RED (#276). A key whose exact path:line exists in the tree but no longer carries
+# a denylist token excuses NOTHING — the constant it was written for was removed, and the pin is now
+# a standing excuse for whatever denylisted token lands on that line next. The gate reports such a
+# key as ORPHANED and REDs. A key whose FILE or LINE is absent from the tree being judged is skipped
+# (it cannot be judged — the self-test drives synthetic trees, and --history is a per-commit view,
+# never the publish surface). The check is the HIT, not the free-text reason: the reason is prose and
+# cannot be matched mechanically (an honest reason like "Test: expected egress-refusal message text"
+# shares no word with its pinned string, and a pin may legitimately carry a token other than the one
+# its prose names). "The pinned line still carries a denylist hit" is the sound, exact invariant.
+#
 # GENERATED FILES ARE NEVER ALLOWLISTABLE (#314). Before any scan, every key is RESOLVED (lexically:
 # `./` dropped, `..` popped) and the gate refuses — RED, exit 1 — when the resolved path has a
 # `/generated/` component or when the named file's own header declares it generated. The allowlist
@@ -214,6 +224,36 @@ judge() {  # $1 = tree|history ; stdin: hits ; stdout: hits whose path:line is N
     }
   '
   rm -f "$keyf"
+}
+
+# #276 ORPHANED PINS. An allowlist key exists for exactly one purpose: to excuse a denylist hit at
+# its exact path:line. When that line carries NO denylist token, the entry excuses nothing — a stale
+# pin left behind by a refactor, and a standing excuse for whatever token may land there next. Emit
+# "<path:line><TAB><reason>" for each orphan so the report names the entry, not just the key.
+#
+# Only a PRESENT line is judged: a key whose file or line is absent from THIS tree cannot be judged
+# (the self-test's synthetic trees do not carry every pinned file; --history is per-commit, never the
+# publish surface) and is skipped. A real export always carries every allowlisted file, so a missing
+# one is a genuine stale key the human sees as a skip; the arm does not guess from absence.
+orphan_pins() {  # $1 = tree ; stdout: one orphaned entry per line
+  local tree="$1" raw key path ln reason content
+  [ -f "$ALLOW" ] || return 0
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    raw="${raw%$'\r'}"
+    case "$raw" in ''|\#*) continue ;; esac
+    key="$(printf '%s' "$raw" | awk '{print $1}')"
+    [ -n "$key" ] || continue
+    reason="${raw#"$key"}"; reason="${reason#"${reason%%[![:space:]]*}"}"
+    path="${key%:*}"; ln="${key##*:}"
+    case "$ln" in ''|*[!0-9]*) continue ;; esac    # not a path:line key
+    [ -f "$tree/$path" ] || continue                # file not in this tree: cannot judge
+    content="$(sed -n "${ln}p" "$tree/$path" 2>/dev/null)"
+    [ -n "$content" ] || continue                   # line beyond EOF: cannot judge
+    if printf '%s\n' "$content" | grep -iE -- "$DENY" >/dev/null 2>&1; then
+      continue                                      # a live hit: a real excuse
+    fi
+    printf '%s\t%s\n' "$key" "$reason"
+  done < "$ALLOW"
 }
 
 do_self_test() {
@@ -447,8 +487,27 @@ do_self_test() {
   if out="$(run "$fg")"; then ok "restored allowlist after the planted keys -> GREEN"
   else bad "clean-after-plant: expected GREEN, got: $out"; fi
 
+  # --- #276 orphan-pin arm. A key pinned to a PRESENT line that carries NO denylist token excuses
+  # nothing: it is a stale standing excuse. The arm must RED it. The CONTROL is the SAME tree GREEN
+  # before the pin is planted — the key is the sole difference, so the RED can only come from the
+  # orphan arm and never from a hit (a pre-#276 gate would GREEN it, since judge never consults a
+  # key when there is no hit). ---
+  local or="$tmp/orphan"; mkdir -p "$or/crates/jack-provider/src"
+  printf 'pub fn harmless() {}\n' > "$or/crates/jack-provider/src/wire.rs"      # line 1: NO token
+  if out="$(run "$or")"; then
+    ok "orphan control: tree whose pin points at a present, tokenless line -> GREEN before planting"
+  else bad "orphan control: expected GREEN before the orphan pin was planted, got: $out"; fi
+  printf 'crates/jack-provider/src/wire.rs:1\tPLANTED-ORPHAN-KEY (self-test) — this line carries no denylist token\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$or")"; then
+    bad "orphan-pin: expected RED for a pin that excuses nothing (no hit at wire.rs:1), got GREEN"
+  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+    ok "a pin at a present line with NO denylist token -> RED (PLANTED-ORPHAN-KEY; the arm fires)"
+  else bad "orphan-pin: RED for the WRONG reason: $out"; fi
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: an allowlist key resolving into /generated/ RED, a key that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: an allowlist key resolving into /generated/ RED, a key that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276: a pin at a present line with NO denylist token REDs as ORPHANED (planted control), and the same tree is GREEN before the plant."
   exit 0
 }
 
@@ -472,6 +531,7 @@ case "${1:-}" in
     exit 2 ;;
 esac
 
+orphans=""
 if [ "$MODE" = history ]; then
   hits="$(scan_history "$HISTORY" "$REV")"
 else
@@ -483,19 +543,34 @@ else
   fi
   [ -d "$TREE" ] || refuse "not a directory: $TREE"
   hits="$(scan_tree "$TREE")"
+  # #276: an allowlist key that no longer excuses a hit is a stale standing excuse — judge it too.
+  orphans="$(orphan_pins "$TREE")"
 fi
 
 if [ "$MODE" = list ]; then
   [ -n "$hits" ] && printf '%s\n' "$hits" || echo "(no denylist hits)"
+  if has_hits "$orphans"; then
+    echo "publish-voice-gate: $(printf '%s\n' "$orphans" | grep -c .) ORPHANED allowlist pin(s) — pinned line carries no denylist token (excuses nothing):" >&2
+    printf '  %s\n' "$orphans" >&2
+  fi
   exit 0
 fi
 
 survivors="$(printf '%s\n' "$hits" | judge "$MODE")"
+red=0
 if has_hits "$survivors"; then
   n="$(printf '%s\n' "$survivors" | grep -c .)"
   echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
   printf '  %s\n' "$survivors" >&2
   echo "  (allowlist: $ALLOW — exact path:line only)" >&2
-  exit 1
+  red=1
 fi
+if has_hits "$orphans"; then
+  n="$(printf '%s\n' "$orphans" | grep -c .)"
+  echo "publish-voice-gate RED: $n ORPHANED allowlist pin(s) — the pinned line carries no denylist token, so the entry excuses nothing (a standing excuse). Delete it, or re-anchor it to the line that now carries the token:" >&2
+  printf '  %s\n' "$orphans" >&2
+  echo "  (allowlist: $ALLOW — exact path:line only)" >&2
+  red=1
+fi
+if [ "$red" -ne 0 ]; then exit 1; fi
 echo "publish-voice-gate GREEN: no unlisted vendor name or reimplementation wording in the publish surface."
