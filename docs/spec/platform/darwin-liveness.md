@@ -9,7 +9,7 @@ of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. §
 the harness-port head `114373` @ `47380b40`, and its merged tree on main `115007` @ `061b97b3` (whole-tree
 identity) — where the arc reads 13 → 5 → 1 on main, the last red being the declared ETXTBSY divergence, not a
 `/proc` red. §3.4 also carries the rung's reproductions at main's next tips, `115051` @`737b9c6e` and
-`115679` @`2181e5fe`; the **terminal** rung `115327` @`a4d3f0cf` (`!834`'s head, base `737b9c6e`) is the first
+`115679` @`2181e5fe`; the **terminal** rung `115327` @`a4d3f0cf` (`!834`'s head *at run time*, base `737b9c6e`) is the first
 `all-suites-green (fail=0 unmeasured=0)` census — but it is green because the ETXTBSY divergence became an
 **assertion**, not because darwin changed; and the census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f`
 and `115635` @`5d1235e5` — green, but a platform-neutral lib arm whose 12 tests predate `!836`, not a darwin
@@ -671,7 +671,7 @@ main-branch row it licenses are below, and they are a separate job at a separate
 The ladder, each column its own anchor. Each cell is `rc` · `passed`/`failed` (from the suite's
 `test result:` line) with the suite time where the 60 s deadlines make it evidence:
 
-| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` | `115679` @`2181e5fe` main, +`!836` | `115327` @`a4d3f0cf` `!834` head | `115635` @`5d1235e5` `!837` head |
+| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` | `115679` @`2181e5fe` main, +`!836` | `115327` @`a4d3f0cf` `!834` head (run-time) | `115635` @`5d1235e5` `!837` head |
 |---|---|---|---|---|---|---|---|---|
 | `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
 | `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
@@ -755,6 +755,11 @@ census as job **`115327`** (`ref=refs/merge-requests/834/head`, `status=success`
 `a4d3f0cf`'s base is `737b9c6e`, which predates `!837`'s `sandbox` arm, so this row says nothing about
 sandboxing. Every suite's *total* is its value at `737b9c6e` (peer 18, core 11, clilib 74, later 2, signal 2,
 setup 2, wipe 6) and every one prints a real `test result:` line — the run is measured, not an empty pass.
+
+**`!834`'s head has since moved, and this row describes `a4d3f0cf` only.** At `14:31:27Z` the MR head read
+`8e02f023`, whose census row `115939` was `pending` at `14:30:58Z` (pipeline `7196`). A queued row is not a
+measurement and moves no cell here; read every `!834`-head cite on this page as the **run-time** head named
+beside it, never as "the current head".
 
 **What the green says, exactly.** `a4d3f0cf` (a) gates the Linux arm
 `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` behind
@@ -895,7 +900,8 @@ declaration — that is a ruling for the S3 lane, not this page.
   each at its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325`, `1e6613c9`,
   `737b9c6e` and `2181e5fe` for the main runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair;
   `b145aead87` for the post-merge control; `47380b40` for the harness-port head and `061b97b3` for the same
-  tree merged on main; `a4d3f0cf` for the `!834` head and `5d1235e5` for the `!837` head) and its own job.
+  tree merged on main; `a4d3f0cf` for the `!834` head at run time and `5d1235e5` for the `!837` head) and its
+  own job.
   Read every cite at the anchor named in its own section.
 - §3.1–§3.4 measure **one macOS runner image on one day**. They do not establish that the reds
   reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
