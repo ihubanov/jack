@@ -599,6 +599,27 @@ mod resident_stats_tests {
         assert!(line.contains("budget_kib=4096"), "{line}");
         assert!(line.contains("rss_kb="), "{line}");
     }
+
+    /// #357 A5 on Linux: the `rss_kb=` column must be a *measurement*. The arm above only pins the
+    /// literal, which reads the same whether the value is a number or `na`, so it cannot witness the
+    /// source at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rss_kb_is_measured_from_proc_self_status() {
+        assert!(rss_kb().is_some(), "/proc/self/status VmRSS must parse");
+    }
+
+    /// #357 A5 where no RSS source exists: assert the *declaration of absence* rather than leaving
+    /// it silent. This reds the day a platform gains a source, forcing the census cell to be
+    /// revisited instead of going quietly obsolete. ABSENT (declared) — not "measured present".
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn rss_kb_declares_absence_where_no_source_exists() {
+        assert!(
+            rss_kb().is_none(),
+            "this platform has no RSS source — declared, not silent"
+        );
+    }
 }
 
 #[cfg(test)]
