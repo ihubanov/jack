@@ -65,4 +65,7 @@ The registry fetch itself was exercised against the **real** registry once, with
 - **Static means musl.** A `x86_64-unknown-linux-gnu` + `crt-static` build still references
   `libnss_files.so.2` and dlopen/ld-linux machinery, so it is not *portably* static; only a
   `--target …-musl` build makes the clean-container gate meaningful (see #99).
-- No cross-compile matrix, no OS matrix, no code signing / attestation.
+- No cross-compile matrix, and no code signing / attestation. An OS matrix is **partial**: on
+  every `*release-inputs` pipeline a `macos-arm64` runner builds and smoke-tests
+  `jack-<tag>-macos-arm64.tar.gz` (`build-macos`, `bundle-smoke-macos`), while `publish` still
+  uploads linux-x64 alone.

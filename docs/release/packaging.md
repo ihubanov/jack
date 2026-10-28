@@ -146,8 +146,13 @@ The gate consumes exactly:
   they target GitHub Releases, while the plan's CI row pins the GitLab generic package
   (`jack-<tag>-linux-x64.tar.gz`). `install.sh` is the chosen installer. Held until a spec
   pins `cargo-dist`.
-- macOS/Windows artifacts, aarch64, and code signing are out of scope for M8 (plan §6.3
-  targets Linux first).
+- macOS artifacts are **built but not published**: on every `*release-inputs` pipeline
+  `build-macos` (on the `macos-arm64` runner, `--target aarch64-apple-darwin`) builds
+  `jack-<tag>-macos-arm64.tar.gz`, and `bundle-smoke-macos` installs it under `env -i` and
+  executes the bundled `sage-gui` against the shipped pin check. Nothing uploads them —
+  `publish` ships only `jack-*-linux-x64`, so the registry carries linux-x64 alone and the
+  shipped route in §1 is unchanged. Windows artifacts and code signing remain out of scope for
+  M8 (plan §6.3 targets Linux first).
 
 
 ## Publication — consume the EXPORT, do not mirror this repo
