@@ -45,10 +45,16 @@ pub fn denied_names(disallowed: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
+// The items below are consumed by the two launch paths only — the `-p`/held turn
+// (`live-transport`) and the interactive runner (`tui`) — so they carry the same
+// `any(feature = …)` gate `main.rs` puts on those modules. The default build's one toolsel
+// consumer is `--dump-tools`, whose removal half needs just `denied_names`; without the gate
+// `cargo clippy` reds the default target with `-D dead-code`.
 /// The tool names `JACK_PERM_DENY` denies (comma-separated, blanks dropped).
 ///
 /// Deliberately the same split the permission engine uses to build its `Deny` rules, so a name
 /// cannot be denied to the engine and unknown to the dispatch gate.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 #[must_use]
 pub fn env_deny_names() -> Vec<String> {
     std::env::var("JACK_PERM_DENY")
@@ -63,6 +69,7 @@ pub fn env_deny_names() -> Vec<String> {
 /// The refusal text a `JACK_PERM_DENY` rule carries. ONE definition: the engine's `Deny` reason
 /// and the dispatch gate's answer must be byte-identical, or the same denial reads differently
 /// depending on whether a tool reached the engine.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 #[must_use]
 pub fn env_deny_reason(name: &str) -> String {
     format!("Permission to use {name} has been denied (JACK_PERM_DENY).")
@@ -74,13 +81,17 @@ pub fn env_deny_reason(name: &str) -> String {
 /// advertised and dispatch refuses the call with the rule's reason).
 ///
 /// The two are one value so every consumer — the advertised surface, the deferred pool, and the
-/// dispatch gate — reads the same decision instead of recomputing half of it (#348).
+/// dispatch gate — reads the same decision instead of recomputing half of it (#348). Gated to the
+/// two launch paths (`live-transport`, `tui`), the only consumers of the runtime decision; the
+/// default build's `--dump-tools` needs `denied_names` alone.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeniedTools {
     removed: BTreeSet<String>,
     env_denied: BTreeSet<String>,
 }
 
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 impl DeniedTools {
     /// Resolve from the launch's `--disallowed-tools` values and the session's mode.
     ///
@@ -140,7 +151,7 @@ impl DeniedTools {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "live-transport", feature = "tui")))]
 mod tests {
     use super::*;
 
