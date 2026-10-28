@@ -1,17 +1,25 @@
 # Darwin liveness: the `/proc` dependency inventory
 
 **Area:** `area::spec` (cross-cutting platform) · **Issue:** #357 (step 3, "`/proc`-free process checks")
-**Status:** measured inventory at `a718fda6`; §2 is PROPOSAL; §3.1 now carries a **first executed darwin
-census** at `19398e59` (census-branch head, not yet on main). **Nature:** a reading of Jack's **own** source,
-not reference behaviour — no reference fixture is owed.
+**Status:** measured inventory at `a718fda6`; §2 is PROPOSAL. §3.1 carries the first executed darwin census at
+`19398e59` (census-branch head, measured before it landed). The census job itself is **on main** since the !821
+merge `239be6ba`, and §3.2 records main's **pre-fix control** row — the same 13 reds as §3.1. **Nature:** a reading of Jack's
+**own** source, not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
 earlier rev). `a718fda6` is main's merge commit for !819 (parents `6c4e9f05` + `74150254`). This page is
 observation at that rev; §2 is **PROPOSAL**, not observed behaviour.
 
-Post-anchor main has advanced to `008513c7` (6 commits). The delta touches four paths
+Post-anchor main advanced to `008513c7` (6 commits): that delta touched four paths
 (`crates/jack-core/src/agent.rs`, `crates/jack-core/src/read_ledger.rs`, two provenance pages) and **none of
-them is in the `/proc` set below**, so every §1 row is also true at `008513c7`. Cites stay pinned at `a718fda6`.
+them is in the `/proc` set below**, so every §1 row was also true at `008513c7`. Main then moved to
+`6ca23e2b` (merges of `jack-core/348-disallowed-tools` and `work/308-race-free-port-test`), and that delta
+**does** touch a `/proc`-set file — `crates/jack-cli/src/sage_node.rs` — but only inside `mod tests`
+(`:1421–1465`: the `#308` port-selection test, which lost its post-selection free-ness re-probe and was
+renamed). The `/proc` helpers are byte-identical at `6ca23e2b` (`fn is_alive` :303, `fn proc_starttime`
+:310), so every §1 row is also true there; only the unit-test line numbers below `:1465` move (+4). Cites stay
+pinned at `a718fda6`; the `:1500`s cites in §3.1 are pinned at `19398e59`. Re-anchor, never reuse numbers
+across revs.
 
 ## §0 Method and non-findings
 
@@ -182,24 +190,35 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
 7. **Stale comments updated in the same MR** — otherwise the tree still asserts Linux:
    `sage_node.rs:31`, `:302`, `:307`, `:956`; `registry.rs:88–92`; `peer.rs:194–195`; `inbox.rs:198–199`;
    `dynmem.rs:446–447`. A code change that leaves "the cheap liveness probe (Linux)" in place fails this item.
-8. **A darwin row that RUNS the tests.** Status: **SUPPLIED on the census branch at `19398e59`** (job
-   `112720`, §3.1) — the row exists and executes all four integration targets plus the `jack-cli` bin unit
-   suite on `macos-arm64`. **It is not yet on main** (the job lives in MR !821, Draft), so items 2–7 remain
-   **UNOBSERVED on main** until that MR lands and a `macos-arm64` row runs from `main`. A green `build-macos`
-   still cannot close S3 by itself.
+8. **A darwin row that RUNS the tests.** Status: **SUPPLIED, and on main.** The row is `test-macos-census`
+   (`.gitlab-ci.yml:1691` at `239be6ba`: `stage: test`, `needs: []`, `allow_failure: true`) and it executes
+   the `jack-peer` lib, the `jack-core` dynmem filter, the `jack-cli` **bin** unit suite, and all four
+   integration targets on `macos-arm64`. It first ran from the census branch (`19398e59`, job `112720`,
+   §3.1) and landed on main with the !821 merge `239be6ba`, whose post-merge pipeline `7101` produced the
+   first **main-run** row (§3.2). That row reproduces the **same 13 reds** as §3.1, so items 2–7 are still
+   open on main — it is main's pre-fix control, not a green. A green `build-macos` still cannot close S3: it
+   executes no test binary.
 
 ## §3.1 First executed darwin census — measured at `19398e59`
 
-**Anchor: this section is measured at `19398e59`** (census-branch head of MR !821), *not* at `a718fda6`. Every
-`file:line` below is a cite at `19398e59`. Run: job **`112720`** `test-macos-census`, pipeline **`7086`**,
+**Anchor: this section is measured at `19398e59`** (census-branch head of MR !821, which has since merged as
+`239be6ba`), *not* at `a718fda6`. Every `file:line` below is a cite at `19398e59` — and that rev predates the
+`#308` rename noted at the end of this section, so do not reuse these numbers at main. Run: job **`112720`** `test-macos-census`, pipeline **`7086`**,
 runner `fdef-mac-mini` (`macos-arm64`), `status=failed`, `allow_failure=true`, `duration=261.49 s`,
 `finished_at=2026-10-28T09:28:47.764Z`, rustc 1.99.1 / Python 3.9.6 (`/usr/bin/python3`).
 
 **Read rule — `fail=` is a flag, never a count.** The verdict line is
-`=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===`. `fail=1` means *at least one* suite reported
-test failures; **six** suites did. Count reds only from the per-suite `test result:` lines. `unmeasured=<n>`
-*is* a count, and it is the number of suites that emitted no `test result:` line at all (a compile error, a
-missing tool, or a hang) — those are UNMEASURED, never green and never red.
+`=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===`. `fail=1` is set on exactly one branch: a suite
+printed a `test result:` line **and** its cargo exited non-zero (`.gitlab-ci.yml:1745–1748` at `239be6ba`).
+So it means "at least one suite that actually ran tests did not pass", never "one test failed"; **six** suites
+did here. Count reds only from the per-suite `test result:` lines. `unmeasured=<n>` *is* a count, and it is
+the number of suites that emitted no `test result:` line at all (a compile error, a missing tool, or a hang) —
+those are UNMEASURED, never green and never red.
+
+**Read rule — `some-suite-red` outranks `unmeasured`.** The verdict word is assigned in a fixed order:
+`FAIL` is tested before `UNMEASURED` (`.gitlab-ci.yml:1771–1773` at `239be6ba`). A run with both shows
+`some-suite-red`, and the unmeasured count survives only in the tuple `(fail=N unmeasured=M)`. Do not read the
+verdict word as "no suite was unmeasured".
 
 **Read rule — red with zero `test result:` lines is a COMPILE error.** A census run that is red while
 emitting no `test result:` line at all never ran a test binary; it is evidence about the build (a compile
@@ -209,16 +228,41 @@ error, in practice), not about behaviour. Do not read it as an assertion failure
 (as the `112720` row shows), so pipeline colour can never witness the darwin verdict in either direction:
 a failing or skipped census row still leaves the pipeline green. The census row id and its `test result:`
 / `=== CENSUS-SUMMARY` / `=== CENSUS-VERDICT` lines are the only evidence; a green pipeline next to an
-absent census row means nothing. If a pipeline contains no `test-macos-census` row for the rev under test
-— pipeline `7090`, a `main` push, has none — the §1/§3 census arms are **unmeasured**, and that absence is
-checkable through the API without spending a run. That same pipeline did run two `macos-arm64` rows green,
+absent census row means nothing. If a pipeline contains no `test-macos-census` row for the rev under test,
+the §1/§3 census arms are **unmeasured**, and that absence is checkable through the API without spending a
+run. Two such pipelines exist for real: `7090`, a `main` push from **before** !821 added the job, and any
+`main` pipeline whose merge touched no `*rust-inputs` — since `239be6ba` the main rule is branch **and**
+`changes: *rust-inputs` (`.gitlab-ci.yml:1696–1698`), so a docs-only main push legitimately carries no row
+and measures nothing about darwin. An MR pipeline carries the row only when the MR touches the `/proc` set or
+`.gitlab-ci.yml` (`:1699–1713`), so a docs-only MR pipeline carries none — `7099` did, and its successors do.
+The witness is absence-of-row, never absence-of-run. That same pipeline did run two `macos-arm64` rows green,
 `build-macos` (`112840`) and `bundle-smoke-macos` (`112841`), which is precisely why green darwin rows are
 not census evidence: both measure the build and the bundle, neither executes a test binary, and the arms
-S3 is written against are test arms. A census row that is canceled, including one canceled
-at creation with `started_at=null`, is not a measurement. A job named `sage-node-darwin` is not that row:
-it is a Linux `golang` cross-build of `sage-gui` on the `rust` runner tag (job `112839` in `7090`, green),
-so its green measures the Go cross-build, not darwin behaviour. The only executed census recorded on this
-page is `112720`; its canceled predecessors are not evidence.
+S3 is written against are test arms.
+
+**Guard — absence of the row is itself the measurement.** If no pipeline for the rev under test contains a
+`test-macos-census` row, the darwin arms are **UNMEASURED regardless of what else that pipeline did**, however
+green the rest of its haystack; the absence is checkable through the API without spending a run. The row id and
+its `test result:` / `=== CENSUS-VERDICT` lines are the only evidence, and a green pipeline next to an absent
+row means nothing (the `allow_failure: true` fence above is why).
+
+A census row that is canceled, including one canceled at creation with `started_at=null`, is not a
+measurement. One canceled predecessor is worth naming because its trace still contains measured lines: job
+`112498`, pipeline `7078` (`canceled`, `merge_request_event`) @ `2ffef6b7`, `status=canceled`,
+`allow_failure=true`, `duration=1035.607834 s`, `started_at=2026-10-28T08:52:27.245Z`,
+`finished_at=2026-10-28T09:09:42.853Z`, `failure_reason=None`, `tag_list=[macos-arm64]`. Its trace measured
+**four `jack-peer` arms** (`registry.rs:205`, `registry.rs:233`, `inbox.rs:376`, `inbox.rs:436`) before the
+cancel — four arms trace-measured at `2ffef6b7`; the row is canceled, therefore **not a measurement**.
+
+A job named `sage-node-darwin` is not that row: it is a Linux `rust`-tagged `GOOS=darwin GOARCH=arm64`
+cross-build of `sage-gui`, so its green measures the Go cross-build, not darwin behaviour. Job `112839` on
+pipeline `7090` @ `477f2afa` is a terminal `success` (`duration=233.745856 s`,
+`started_at=2026-10-28T09:36:18.470Z`, `finished_at=2026-10-28T09:40:12.216Z`) even though **that pipeline is
+`canceled`** — a later main push superseded it after the job had already finished and uploaded its artifact.
+The job ran; it is still not darwin test evidence.
+
+The executed censuses recorded on this page are `112720` (§3.1, census branch) and `113092` (§3.2, main);
+`112498` is recorded above only as the four arms its canceled trace measured.
 
 | suite | rc | `test result:` | failing tests (file:line) |
 |---|---|---|---|
@@ -278,14 +322,60 @@ never prints the value, and `rss_kb()` reads `/proc/self/status`, so a green dyn
 measured**. A5 stays ABSENT until a `macos-arm64` arm asserts `rss_kb().is_some()` (R-A5, core lane).
 
 **The `#308` ephemeral-port flake did not fire.** `sage_node::tests::selected_ports_are_free_distinct_and_dynamic`
-(`sage_node.rs:1430`) ran inside the bin suite and **passed** on darwin at `19398e59`.
+(`sage_node.rs:1430` at `19398e59`) ran inside the bin suite and **passed** on darwin at `19398e59`. That test
+has since been **renamed** by the `#308` merge (`6ca23e2b`) to
+`sage_node::tests::selected_ports_are_distinct_and_dynamic` (`:1441` at `6ca23e2b`), and the free-ness re-probe
+was deleted. So this darwin pass measures the pre-`#308` shape: the renamed test has not run on a darwin row, and
+a cite to the old name at any rev at or after `6ca23e2b` names a test that no longer exists.
+
+## §3.2 First main-run darwin census — measured at `239be6ba`
+
+**Anchor: this section is measured at `239be6ba`** (main's merge commit for !821), *not* at `a718fda6` or
+`19398e59`. Every figure below is a field read from the job API or a line read from its trace at this sha. Run:
+job **`113092`** `test-macos-census`, pipeline **`7101`** (`ref: main`, pipeline `status=success`), runner
+`fdef-mac-mini` (`macos-arm64`), job `status=failed`, `allow_failure=true`, `duration=235.824312 s`,
+`started_at=2026-10-28T10:00:08.390Z`, `finished_at=2026-10-28T10:04:04.214Z`, `failure_reason=script_failure`.
+Verdict line: `=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===`.
+
+**This is main's pre-fix CONTROL, not a regression and not a green.** It reproduces §3.1's red set exactly:
+**seven suites measured, six red and `core` green, 13 failing tests, `unmeasured=0`** — every suite compiled
+and ran on a `main` tree. The fix !821 carries is what must move this number; this page records the number it
+must move.
+
+| suite | rc | `test result:` | failing tests (names — rev-stable) |
+|---|---|---|---|
+| peer | 101 | 14 passed, 4 failed | `registry::tests::liveness_is_pid_based`, `registry::tests::list_peers_keeps_a_running_pid_and_drops_a_dead_one`, `inbox::tests::bind_replaces_a_stale_socket`, `inbox::tests::a_connection_from_another_uid_is_refused` |
+| core | 0 | 10 passed, 0 failed (231 filtered) | — |
+| clilib | 101 | 71 passed, 3 failed | `sage_node::tests::this_process_is_alive_and_an_unused_pid_is_not`, `sage_node::tests::a_mismatched_start_time_is_not_the_same_process`, `sage_node::tests::live_attachers_drops_dead_claims_and_keeps_live_ones` |
+| later | 101 | 1 passed, 1 failed (60.04 s) | `later_session_joins_the_same_identity_and_board_without_setup_rerun` |
+| signal | 101 | 0 passed, 2 failed (25.22 s) | `sigkill_leaves_the_node_for_the_next_attacher`, `sigterm_runs_the_teardown` |
+| setup | 101 | 1 passed, 1 failed (60.12 s) | `fresh_setup_completes_with_zero_questions` |
+| wipe | 101 | 4 passed, 2 failed (61.98 s) | `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, `wipe_empties_the_brain_and_a_board_read_returns_nothing` |
+
+Three readings this row fixes, each measured rather than inferred:
+
+- **The `signal` suite was measured at `19398e59` too.** §3.1's table already carries
+  `signal | 101 | 0 passed; 2 failed (25.22 s)`, and job `112720`'s trace prints all seven
+  `=== CENSUS-SUMMARY` lines (`peer … wipe`). So this row does **not** move a suite count from six to seven.
+  The stable axes across both runs are **7 measured / 6 red / 13 failing / `unmeasured=0`**.
+- **A `clilib` pass count is not portable across revs.** It reads `71 passed; 3 failed` here vs
+  `68 passed; 3 failed` at `19398e59`, with the same three red names. Quote pass counts per run.
+- **The `(124/137 = 1200s HANG bound fired; 127 = cargo missing)` suffix is a static legend**, printed on
+  every `=== CENSUS-SUMMARY` line including `core rc=0`. It is not a count of 124 or 137 suites; do not quote
+  it as one.
+
+Every red here falls in the same four root-cause families as §3.1 (F1 `/proc` liveness, F2 uid /
+`SO_PEERCRED` — the already-declared darwin limit, F3 spawn-and-wait deadlines, F4 the ETXTBSY contract).
+This row does not re-open or re-classify them; it establishes that main's tree produces the same set.
 
 ## §4 What this page does not establish
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
-  arms in §2 are proposals. §3.1 is the exception: it is an executed `macos-arm64` census, at a different
-  anchor (`19398e59`) and a different status (census-branch head, not main). Read every cite at the anchor
-  named in its own section.
+  arms in §2 are proposals. The exceptions are §3.1 and §3.2: executed `macos-arm64` censuses, each at its own
+  anchor (`19398e59` for the census-branch run, `239be6ba` for the main run) and its own job. Read every cite at
+  the anchor named in its own section.
+- §3.1 and §3.2 measure **one macOS runner image on one day**. They do not establish that the reds reproduce,
+  and they do not establish anything about `macos-x86_64` or any other Apple host.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
