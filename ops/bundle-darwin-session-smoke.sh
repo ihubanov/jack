@@ -465,6 +465,14 @@ run_session() {
         # sentinel file was written. Those are separate bootstrap steps, so this path must leave
         # the evidence that tells them apart: does the config home exist, is it empty, and what
         # did the turn itself write to stderr?
+        #
+        # A third shape is an AMBIENT node: `sage_node.rs` falls back to its compiled-in address
+        # (`JACK_NODE_ADDR`, 127.0.0.1:8097; :71) when no sentinel exists, so a node already
+        # listening there would answer the recall and leave no sentinel of Jack's. Say whether
+        # that port was LISTENing before the turn, so this red is decidable in one run.
+        if [ -f "$sb/listen.before" ] && grep -qx '8097' "$sb/listen.before"; then
+            say "node      FALLBACK: port 8097 (sage_node.rs JACK_NODE_ADDR) was LISTENING before the turn — the recall may have been answered by an AMBIENT node, not Jack's own"
+        fi
         say "node      no sentinel observed at $sentinel while the turn ran — evidence follows"
         ls -la "$home/.jack" >&2 2>/dev/null || say "node      $home/.jack does not exist"
         ls -la "$home/.jack/sage" >&2 2>/dev/null || say "node      $home/.jack/sage does not exist"
