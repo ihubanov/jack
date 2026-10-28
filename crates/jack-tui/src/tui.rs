@@ -24,7 +24,7 @@
 use crate::highlight::Kind;
 use crate::permission_dialog::PermissionDialog;
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
-use crate::status::{Row, TurnMetrics};
+use crate::status::{Row, TurnMetrics, WaitingOn};
 use crate::theme::{Theme, Token};
 use crate::tool_render::{self, Tone};
 use crate::{ComposerKey, InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
@@ -884,6 +884,21 @@ impl<B: Backend> TuiUi<B> {
     pub fn set_working(&self, working: Option<(u64, TurnMetrics)>) {
         *self.working.lock().unwrap() = working;
         self.draw();
+    }
+
+    /// #373: the sub-agent the lead is waiting on, if any — the most recently spawned child that
+    /// has not finished, with the tool count its `AgentToolCall` events have raised. `None` once
+    /// every child has reported, so the wait segment disappears with the wait it described.
+    fn waiting_on(&self) -> Option<WaitingOn> {
+        let agents = self.agent_rows.lock().unwrap();
+        agents
+            .iter()
+            .rev()
+            .find(|agent| agent.finished.is_none())
+            .map(|agent| WaitingOn {
+                name: agent.kind.clone(),
+                tools: agent.tools,
+            })
     }
 
     /// Milliseconds since the live turn started, on the same clock `draw` refreshes `elapsed_ms`
@@ -3124,7 +3139,11 @@ impl<B: Backend> TuiUi<B> {
                         // the renderer cannot derive from its own rows would be fabricated. The
                         // activity tree (#371) is the observable listing today.
                         let interrupt = self.keymap.lock().unwrap().interrupt_hint();
+                        // #373: a sub-agent running for this turn IS observable — its spawn and
+                        // every tool call arrive as `AgentStarted`/`AgentToolCall` — so the row
+                        // names the child and its live count. A wait with no child has none.
                         Row::working(turn, metrics, interrupt.as_deref())
+                            .with_waiting(self.waiting_on())
                     }
                     None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
                 };
@@ -5498,6 +5517,50 @@ mod tests {
             at_finish, later,
             "a finished agent row kept ageing instead of holding the duration it took (#370):\n\
              at finish: {at_finish}\n1.1s later: {later}"
+        );
+    }
+
+    /// #373: while a sub-agent runs, the STATUS ROW (not just the activity tree) names it and its
+    /// tool count, and the count advances as the child calls tools — so a healthy wait is visibly
+    /// alive on the very line the operator watches. The assertions read the rendered frame.
+    #[tokio::test]
+    async fn the_status_row_names_the_running_subagent_and_its_tool_count() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "agent1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let started = frame(&ui);
+        assert!(
+            started.contains("waiting on Explore \u{b7} 0 tools"),
+            "the row names the child before its first call: \n{started}"
+        );
+        for (call, tools) in [("c1", 1usize), ("c2", 2)] {
+            ui.emit(UiEvent::AgentToolCall {
+                agent_id: "agent1".into(),
+                call_id: call.into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "src/agent.rs"}),
+            })
+            .await;
+            let grown = frame(&ui);
+            assert!(
+                grown.contains(&format!("waiting on Explore \u{b7} {tools} tools")),
+                "the count advances with the child's tool calls: \n{grown}"
+            );
+        }
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "agent1".into(),
+            ok: true,
+        })
+        .await;
+        let done = frame(&ui);
+        assert!(
+            !done.contains("waiting on"),
+            "the wait segment goes when the child finishes: \n{done}"
         );
     }
 

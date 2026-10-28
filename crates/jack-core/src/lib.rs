@@ -49,6 +49,8 @@ pub mod memory;
 // goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
 mod mutex;
 pub mod prompt;
+// #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
+mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
 mod read_ledger;
 pub mod session;
