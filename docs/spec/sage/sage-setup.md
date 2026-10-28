@@ -167,6 +167,13 @@ old "distinct identities" shape was **DECLARED-CONTRADICTED** against #238 and i
 !547). The shipped design is therefore correct, and "distinct per-agent identities" is **non-coverage**
 of Jack — not an obligation owed by #147. #238 stays closed and unchanged.
 
+**Platform scope (2026-10-28, #357).** Assertion 1's shipped test is measured GREEN on linux and
+**RED on darwin** at `crates/jack-cli/tests/sage_setup.rs:192:5` — setup *completes*, but the
+`node_alive_seen` check fails because its liveness probe reads `/proc/{node_pid}` (`:145`), a path
+darwin does not have. The darwin cure is owned by #357 S2/S5; the measurement and its CI job ids are
+declared in `docs/provenance/sage/259-zero-question-setup-test.md`. Nothing above is weakened: this
+scopes a measurement, it does not relax the contract.
+
 ---
 
 ## 6. Non-coverage
