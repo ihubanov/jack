@@ -663,16 +663,16 @@ main-branch row it licenses are below, and they are a separate job at a separate
 The ladder, each column its own anchor. Each cell is `rc` · `passed`/`failed` (from the suite's
 `test result:` line) with the suite time where the 60 s deadlines make it evidence:
 
-| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main |
-|---|---|---|---|---|
-| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
-| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
-| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
-| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s |
-| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s |
-| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s |
-| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s |
-| **reds** | **13** | **5** | **1** | **1** |
+| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` |
+|---|---|---|---|---|---|
+| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
+| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
+| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
+| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s | 0 · 2/0 · 3.78 s |
+| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s | 0 · 2/0 · 5.18 s |
+| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s | 0 · 2/0 · 2.87 s |
+| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s | 101 · 5/1 · 77.10 s |
+| **reds** | **13** | **5** | **1** | **1** | **1** |
 
 **The arc is 13 red → 5 red → 1 red, and the merged main tree reproduces the 1.** The three `/proc`-derived suites flip their `rc` from 101 to 0, and
 `later` drops 60.17 s → 2.08 s because the 60 s deadline no longer fires. Every suite keeps its **total**
@@ -695,6 +695,21 @@ so the tested tree **is** the merged tree. The post-merge `push` pipeline `7166`
 detached HEAD (ref is main)`. Verdict `=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===` at
 `13:22:21.828Z`, `ERROR: Job failed: exit status 1` at `13:22:25.340Z` — seven `=== CENSUS-SUMMARY` lines, a
 complete run, with the same single red at the same panic site.
+
+**The 1-red rung reproduces at main's next tip, and that reproduction is a negative finding.** `main` advanced
+one merge to `737b9c6e` (two parents `061b97b3` + `3685426b`; `Merge branch 'jack-core/227-model-namespaced-vectors'
+into 'main'`; merged `13:27:15.716Z`) — a core-side change with no darwin arm in it. Its `push` pipeline `7167`
+ran the census as job **`115051`**: `ref=main`, `status=failed`, `allow_failure=true`,
+`tag_list=['macos-arm64']`, `duration=125.453284 s`, `created_at=13:27:21.284Z`,
+`finished_at=13:29:41.518Z`; seven `=== CENSUS-SUMMARY` lines, verdict
+`some-suite-red (fail=1 unmeasured=0)` at `13:29:37.660Z`, `ERROR: Job failed: exit status 1` four seconds
+later. Every suite holds its count, and `core` prints **`test result: ok. 11 passed; 0 failed; … 231 filtered
+out`** — the same line `115007` printed — so the change to `crates/jack-core` neither added nor moved a
+measured cell in the core arm. Read this column as a **reproduction with a control built in**, not as a second
+cure: the rung is 1 red before !827 and 1 red after it, and the one red is the same test at the same panic
+site (`sage_wipe_empties.rs:689:10`). Its `wipe` suite time is 77.10 s against 42.54 s at `061b97b3` for that
+identical single failure — **suite time is not a discriminator here**; the failure's identity is its panic
+site and its name, not its duration.
 
 **Read `fail=1` as a label, not a count — it is an assignment** (`.gitlab-ci.yml:1747`,
 `[ "$rc" -eq 0 ] || FAIL=1`, against the real counter `UNMEASURED=$((UNMEASURED+1))` at `:1750`, merged into
