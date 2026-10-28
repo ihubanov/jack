@@ -1,0 +1,281 @@
+name: windows
+
+# #365 — the Windows row of the Jack port.
+#
+# GitHub Actions is the only Windows host this project has: the GitLab fleet is Linux plus one
+# self-hosted macOS mini, and there is no Windows machine on it. The two images below are the two
+# Windows generations GitHub publishes and the two the contract names — `windows-2022` is the
+# Windows 10 (21H2) code base, `windows-2025` is Windows 11 (24H2). There is no desktop image and
+# no older Windows anywhere in the fleet, so this matrix IS the Windows coverage.
+#
+# Scope, per the operator's #365 note and the supervisor's reading of it: build, install, and a
+# turn — and the turn runs ONLY against the stub model in this directory, never a real endpoint
+# (the operator's endpoint is not reachable from GitHub, and a real model on a public runner is
+# not something to invent). The real LLM and embedder stay out until the first Windows user.
+#
+# These arms have never executed before this file existed. There is no `rust-toolchain.toml` in
+# the tree, so the toolchain is pinned here instead (see RUST_TOOLCHAIN): an image's default
+# stable drifts, and the workspace declares `rust-version = "1.86"`.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'install.ps1'
+      - 'sage-version.lock'
+      - 'ops/**'
+      - '.github/**'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# #367: a superseded run is a measurement nobody will read. Cancel it.
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned here, not in rust-toolchain.toml: the workspace's `rust-version` is 1.86 and the GitLab
+  # msrv-floor job pins the same. An unpinned row would measure whatever the image shipped today.
+  RUST_TOOLCHAIN: "1.86.0"
+
+jobs:
+  windows:
+    name: windows-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain (pinned) and what actually ran
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+          rustup default $env:RUST_TOOLCHAIN
+          # Record, do not assume: the line below is the witness for "which rustc built this".
+          rustup show
+          rustc -Vv
+          cargo -V
+
+      - name: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.os }}-cargo-
+
+      # Stage 1 — BUILD. `--all-features` on purpose: the two features that break a naive Windows
+      # port are exactly the ones the default build never compiles (`tui` -> crossterm, and
+      # `live-transport` -> reqwest/rustls), and a default-only build would green while shipping a
+      # binary that cannot run a session.
+      - name: build (workspace, all features)
+        shell: pwsh
+        run: cargo build --release --workspace --all-features
+
+      - name: build sage-gui (the bundled SAGE node)
+        shell: pwsh
+        run: |
+          go version
+          $rev = (Select-String -Path sage-version.lock -Pattern '^SAGE_SHA=([0-9a-f]{40})').Matches[0].Groups[1].Value
+          Write-Host "sage-gui  pin $rev (read from sage-version.lock, not typed here)"
+          git clone --filter=blob:none https://github.com/l33tdawg/sage C:\sage-src
+          git -C C:\sage-src checkout $rev
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          New-Item -ItemType Directory -Force C:\out | Out-Null
+          Push-Location C:\sage-src
+          try { go build -o C:\out\sage-gui.exe ./cmd/sage-gui } finally { Pop-Location }
+          if (-not (Test-Path C:\out\sage-gui.exe)) { throw "sage-gui.exe was not produced" }
+          Get-Item C:\out\sage-gui.exe | Format-List Name, Length
+
+      - name: stage the release artifact (zip + digest)
+        shell: pwsh
+        run: |
+          $stage = "dist\jack-windows-x86_64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\jack.exe $stage\
+          Copy-Item C:\out\sage-gui.exe $stage\
+          Copy-Item sage-version.lock $stage\
+          New-Item -ItemType Directory -Force "$stage\ops" | Out-Null
+          Copy-Item ops\sage-pin-check.sh "$stage\ops\"
+          $zip = "dist\jack-windows-x86_64.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "$zip.sha256" "$h  jack-windows-x86_64.zip" -Encoding ascii
+          Get-ChildItem dist -Recurse -File | Format-Table FullName, Length
+
+      # Stage 2 — INSTALL, on BOTH PowerShell generations the installer claims (5.1 and 7).
+      # `install.ps1` is !857's file; if it is not in this tree the arm has NOT run, and saying so
+      # is the only honest outcome — a skip would read as green.
+      - name: install.ps1 on Windows PowerShell 5.1
+        shell: pwsh
+        run: |
+          if (-not (Test-Path install.ps1)) {
+            throw "UNMEASURED: install.ps1 is not in this tree (its MR has not landed) — the Windows install arm did not run"
+          }
+          $zip = (Resolve-Path dist\jack-windows-x86_64.zip).Path
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source $zip -Prefix "$env:LOCALAPPDATA\jack51"
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 FAILED on Windows PowerShell 5.1 (exit $LASTEXITCODE)" }
+
+      - name: install.ps1 on PowerShell 7
+        shell: pwsh
+        run: |
+          if (-not (Test-Path install.ps1)) {
+            throw "UNMEASURED: install.ps1 is not in this tree (its MR has not landed) — the Windows install arm did not run"
+          }
+          $zip = (Resolve-Path dist\jack-windows-x86_64.zip).Path
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source $zip -Prefix "$env:LOCALAPPDATA\jack7"
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 FAILED on PowerShell 7 (exit $LASTEXITCODE)" }
+
+      # The refusal arm. A digest check that only ever sees a GOOD digest is not a check: corrupt it
+      # and require a non-zero exit AND no installed binary. Served over loopback because the
+      # installer only verifies the sibling .sha256 of a DOWNLOADED artifact.
+      - name: install.ps1 refuses a planted bad digest
+        shell: pwsh
+        run: |
+          $zipName = "jack-windows-x86_64.zip"
+          $port = 8731
+          $srv = Start-Process -FilePath python -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", "dist") -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try { Invoke-WebRequest -Uri "http://127.0.0.1:$port/$zipName" -Method Head -UseBasicParsing -TimeoutSec 1 | Out-Null; $ready = $true; break } catch { Start-Sleep -Milliseconds 200 }
+            }
+            if (-not $ready) { throw "the loopback artifact server never came up" }
+            # Corrupt ONLY the published digest — the zip itself stays valid, so a pass here would
+            # mean the installer ignored the .sha256 rather than that it compared and agreed.
+            Set-Content "dist\$zipName.sha256" ("0" * 64 + "  $zipName") -Encoding ascii
+            $bad = Join-Path $env:LOCALAPPDATA "jack-bad"
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source "http://127.0.0.1:$port/$zipName" -Prefix $bad 2>&1
+            $rc = $LASTEXITCODE
+            $text = ($out | Out-String)
+            Write-Host $text
+            if ($rc -eq 0) { throw "install.ps1 EXITED 0 on a bad digest — the checksum arm is not a check" }
+            if ($text -notmatch "checksum verification failed") { throw "install.ps1 failed (exit $rc) but not on the checksum — wrong refusal" }
+            if (Test-Path (Join-Path $bad "bin\jack.exe")) { throw "a bad-digest install still left a binary at $bad — refusing after installing is not refusing" }
+            Write-Host "PASS: bad digest refused (exit $rc), nothing installed"
+          } finally {
+            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      # Stage 3 — the installed binary runs.
+      - name: installed jack.exe runs
+        shell: pwsh
+        run: |
+          foreach ($p in @("jack51", "jack7")) {
+            $bin = Join-Path $env:LOCALAPPDATA "$p\bin\jack.exe"
+            if (-not (Test-Path $bin)) { throw "UNMEASURED: no jack.exe at $bin" }
+            & $bin --version
+            if ($LASTEXITCODE -ne 0) { throw "jack.exe --version FAILED for $p (exit $LASTEXITCODE)" }
+          }
+
+      # Stages 4 + 5 — Jack starts its OWN node, and one turn completes against the stub model.
+      # The sentinel is written by the spawning parent BEFORE the node binds (core, #357), so it is
+      # a claim about intent, not readiness: this step captures it while the turn runs and ties it
+      # to the node's own recorded address, exactly as the darwin session smoke does.
+      - name: turn against the stub model (node + recall)
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:LOCALAPPDATA "jack51\bin\jack.exe"
+          if (-not (Test-Path $bin)) { throw "UNMEASURED: install arm left no binary to run" }
+          $stubLog = Join-Path $PWD "stub.log"
+          $stubPort = Join-Path $PWD "stub.port"
+          $stub = Start-Process -FilePath python -ArgumentList @(".github\model_stub.py", "--port", "0", "--port-file", $stubPort, "--log", $stubLog) -PassThru -WindowStyle Hidden
+          try {
+            $i = 0
+            while (-not (Test-Path $stubPort) -or (Get-Item $stubPort).Length -eq 0) {
+              Start-Sleep -Milliseconds 100
+              $i++
+              if ($i -gt 150) { throw "the model stub never published a port — the harness never stood its backend up, so this turn asserts nothing" }
+            }
+            $port = (Get-Content $stubPort).Trim()
+            Write-Host "stub      model endpoint http://127.0.0.1:$port"
+            $env:JACK_BASE_URL = "http://127.0.0.1:$port"
+            $env:JACK_MODEL = "smoke-model"
+            $env:JACK_API_KEY = "smoke"
+            $env:JACK_SAGE_BIN = (Resolve-Path "dist\jack-windows-x86_64\sage-gui.exe").Path
+
+            $work = Join-Path $env:RUNNER_TEMP "turn"
+            New-Item -ItemType Directory -Force $work | Out-Null
+            Push-Location $work
+            try {
+              # #188: a fresh directory is refused until trust is recorded. Name it rather than
+              # let the turn die on a harness-shaped refusal.
+              & $bin --trust-workspace | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "could not record workspace trust in $work (exit $LASTEXITCODE)" }
+
+              $sentinel = Join-Path $env:USERPROFILE ".jack\sage\jack-node.json"
+              $captured = Join-Path $env:RUNNER_TEMP "node-sentinel.captured"
+              $turn = Start-Process -FilePath $bin -ArgumentList @("-p", "Recall anything you know about the bundle session smoke.", "--output-format", "json") -PassThru -NoNewWindow -RedirectStandardOutput "turn.json" -RedirectStandardError "turn.err"
+
+              $seen = $false
+              $deadline = (Get-Date).AddSeconds(180)
+              while ((Get-Date) -lt $deadline) {
+                if (Test-Path $sentinel) {
+                  Copy-Item $sentinel $captured -Force
+                  $seen = $true
+                  Write-Host "node      sentinel: $(Get-Content $captured -Raw)"
+                  break
+                }
+                if ($turn.HasExited) { break }
+                Start-Sleep -Milliseconds 100
+              }
+              if (-not $turn.HasExited) { $turn.WaitForExit(180000) | Out-Null }
+
+              if (Test-Path "turn.err") { Get-Content "turn.err" }
+              if (-not $seen) { throw "Jack's node sentinel never appeared at $sentinel while the turn ran — the turn ran without starting its own node" }
+              if ($turn.ExitCode -ne 0) { throw "the shipped jack turn FAILED (exit $($turn.ExitCode))" }
+
+              # Stage 4: the node's own artifacts, asserted as files (never as "ready").
+              foreach ($artifact in @(
+                  (Join-Path $env:USERPROFILE ".jack\sage\agent.key"),
+                  (Join-Path $env:USERPROFILE ".jack\sage\agents\jack\agent.key"))) {
+                if (-not (Test-Path $artifact)) { throw "missing node artifact: $artifact" }
+                Write-Host "node      artifact present: $artifact"
+              }
+
+              # Stage 5: the stub saw a request AND answered one. Zero exit with an unread stub is
+              # a turn that never reached a model, so both points are required.
+              if (-not (Test-Path $stubLog)) { throw "the stub log is absent — no request reached the model stub" }
+              $log = Get-Content $stubLog -Raw
+              if ($log -notmatch "request received") { throw "the stub log has no 'request received' line — the turn never reached the model" }
+              if ($log -notmatch "answered") { throw "the stub log has no 'answered' line — the model never replied, so the turn's exit 0 means nothing" }
+              $transcript = Get-Content "turn.json" -Raw
+              if ($transcript -notmatch "sage_recall") { throw "the transcript carries no dispatched sage_recall — the recall arm did not run" }
+              Write-Host "PASS: node started, recall dispatched, stub answered"
+              Write-Host $transcript
+            } finally { Pop-Location }
+          } finally {
+            Stop-Process -Id $stub.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.os }}-diagnostics
+          path: |
+            stub.log
+            stub.port
+            **/turn.json
+            **/turn.err
+          if-no-files-found: ignore
+          retention-days: 14
