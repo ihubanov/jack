@@ -4414,24 +4414,31 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let mut agents = self.agent_rows.lock().unwrap();
                 // A repeated lifecycle event for a child already in the tree changes nothing.
                 if !agents.iter().any(|a| a.agent_id == agent_id) {
-                    if let Some(row) = agents
-                        .iter_mut()
-                        .rev()
-                        .find(|a| !a.spawned && a.finished.is_none())
-                    {
+                    // Which provisional row is this child's? The task description the lead sent is
+                    // the same string the child announces, so match on it first — that keeps two
+                    // dispatches racing in one message from swapping rows. Otherwise take the
+                    // newest waiting row, which is the common single-dispatch case.
+                    let want = truncate_label(&label);
+                    let waiting = |a: &AgentRow| !a.spawned && a.finished.is_none();
+                    let adopt = agents
+                        .iter()
+                        .rposition(|a| waiting(a) && a.label == want)
+                        .or_else(|| agents.iter().rposition(waiting));
+                    if let Some(index) = adopt {
                         // #370: adopt the provisional dispatch row instead of appending a second
                         // one. The spawn id is the identity every later child event carries, and
                         // the child's own start is the clock the row should show.
+                        let row = &mut agents[index];
                         row.agent_id = agent_id;
                         row.kind = kind;
-                        row.label = truncate_label(&label);
+                        row.label = want;
                         row.started = Instant::now();
                         row.spawned = true;
                     } else {
                         agents.push(AgentRow {
                             agent_id,
                             kind,
-                            label: truncate_label(&label),
+                            label: want,
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
