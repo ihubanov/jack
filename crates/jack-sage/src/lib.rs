@@ -48,6 +48,11 @@
 
 #![deny(missing_docs)]
 
+// Embed-tier selection for the local embedding server (#227 / #357 S4): GPU → CPU → remote,
+// probed with a fixed 1536-dim request, every rejection named. Selection logic only; wiring it
+// into the live recall path is a follow-up so this slice cannot churn the recall envelope.
+pub mod embed_tier;
+
 mod client;
 mod hooks;
 mod http;
