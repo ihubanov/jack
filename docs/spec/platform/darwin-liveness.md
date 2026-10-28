@@ -451,9 +451,16 @@ blob-identical at both shas, so these are the same measurement run twice: it lic
 not "the reds survive changes to their own files".
 
 **This is not the S3 gate.** Both rows are on `refs/merge-requests/825/head`, not on a main-branch
-pipeline, and the MR is unmerged. The gate remains §3 item 8's: a `test-macos-census` row on a main
-pipeline at the merge sha. A red 13 → 5 does not flip the "no darwin green" declaration; it measures how
-much of the fix has landed.
+pipeline, and the MR is unmerged. A red 13 → 5 does not flip the "no darwin green" declaration; it
+measures how much of the fix has landed.
+
+**The gate is narrower than "a census row exists on main", and the distinction is load-bearing.** Such a
+row already exists: `113092` at `239be6ba` (§3.2) is the first `test-macos-census` row on a main-branch
+pipeline. So the question is not whether main has ever run the census — it has — but whether the row on
+**`!825`'s merge commit** still shows this 13 → 5 shape. That row must sit on the pipeline whose `ref` and
+`sha` *are* the merge commit, and it must be graded off `/jobs/:id`, never off a pipeline listing. A reader
+who takes `113092` as the gate witness is reading the pre-fix census: same numbers, wrong sha, and it would
+license a "the fix landed" claim on a tree that never contained the fix.
 
 ## §4 What this page does not establish
 
@@ -465,7 +472,8 @@ much of the fix has landed.
   reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
   `macos-x86_64` or any other Apple host.
 - §3.3 is a **pre-merge branch** measurement. It does not stand in for the S3 gate, which needs a
-  `test-macos-census` row on a main-branch pipeline at the S3 merge sha.
+  `test-macos-census` row on the pipeline whose `sha` **is** `!825`'s merge commit — not merely on any
+  main-branch pipeline, since `113092` at `239be6ba` already occupies that weaker reading.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
