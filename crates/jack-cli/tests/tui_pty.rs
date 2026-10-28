@@ -2281,15 +2281,34 @@ fn pane_bounds(sess: &Session) -> (usize, usize) {
     (1, composer - 2)
 }
 
+/// True iff grid row `row` is blank.
+fn row_is_blank(sess: &Session, row: usize) -> bool {
+    sess.grid_rows()
+        .get(row)
+        .is_some_and(|line| line.trim().is_empty())
+}
+
 /// The topmost SELROW of a COMPLETE pane frame: every pane row holds the next consecutive
-/// `SELROW_n`. A pty read can land mid-paint — the top rows already at the new scroll offset, the
-/// bottom rows still at the old one — and a row position read from that mix measures the paint
-/// order, not the scroll. Gates that grade a scroll await this shape rather than a fixed sleep.
+/// `SELROW_n`, except that the pane's FINAL row may be the one blank separator line `tui.rs`
+/// pushes after the answer (`AssistantTextDone`). That blank is part of the settled frame — a
+/// pane pinned to the live tail ends on it — so demanding a SELROW there makes the frame
+/// impossible to satisfy. A pty read can land mid-paint — the top rows already at the new scroll
+/// offset, the bottom rows still at the old one — and a row position read from that mix measures
+/// the paint order, not the scroll; a tear still fails, because its labels are not consecutive.
+/// Gates that grade a scroll await this shape rather than a fixed sleep.
 fn selrow_frame_top(sess: &Session) -> Option<usize> {
     let (top, bottom) = pane_bounds(sess);
     let height = bottom.checked_sub(top)? + 1;
-    (0..=SEL_ROWS.checked_sub(height)?).find(|n| {
-        (0..height).all(|k| {
+    let text_rows = if row_is_blank(sess, bottom) {
+        height.checked_sub(1)?
+    } else {
+        height
+    };
+    if text_rows == 0 {
+        return None;
+    }
+    (0..=SEL_ROWS.checked_sub(text_rows)?).find(|n| {
+        (0..text_rows).all(|k| {
             let label = format!("SELROW_{:02}", n + k);
             row_of(sess, &label) == Some(top + k)
         })
@@ -2361,6 +2380,25 @@ fn submit_sel_turn(sess: &Session) {
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SELROW_59")),
         "the tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // The tail renders BEFORE the turn is over, and the frame is re-laid twice afterwards: the
+    // spinner row leaves the status line when the turn finishes, and `AssistantTextDone` pushes
+    // the one blank line that ends the exchange. A row read on either pre-final frame names its
+    // NEIGHBOUR once the shift lands — the retest copied `SELROW_26` for an anchor read as
+    // `SELROW_25`, and gate66 saw two six-line wheel moves as five. Both settles are observable,
+    // so await them instead of sleeping, and let the gates read the frame the turn leaves behind.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s
+            .composer_row_index()
+            .is_some_and(|composer| row_is_blank(s, composer.saturating_sub(2)))),
+        "the answer's trailing separator row never landed — the pane is still one line from \
+         settled:\n{}",
         sess.grid_text()
     );
 }
