@@ -289,7 +289,13 @@ fn in_namespace(chunk: &Chunk, query: Option<QueryVector<'_>>) -> bool {
 /// corruption #227 exists to prevent.
 #[must_use]
 fn dense_comparable(chunk: &Chunk, query: QueryVector<'_>) -> bool {
+    // #227 namespaces by model; the dimension is the second half of the same rule. A vector of a
+    // different length is from a different embedding space even under the same model name (a
+    // backend or GGUF swapped behind an unchanged `JACK_EMBED_MODEL`), so it is excluded rather
+    // than prefix-scored.
     namespace_of(chunk) == Some(query.model)
+        && !chunk.vec.is_empty()
+        && chunk.vec.len() == query.vec.len()
 }
 
 #[cfg(test)]
@@ -475,6 +481,27 @@ mod tests {
             "a foreign namespace is not a candidate"
         );
         assert!(!dense_comparable(&foreign, q));
+    }
+
+    /// #227's rule is *same embedding space*, not merely same model name: a vector of another
+    /// length under the SAME model (a backend or GGUF swapped behind an unchanged
+    /// `JACK_EMBED_MODEL`, which is what a Metal tier does) is still incomparable.
+    #[test]
+    fn a_same_model_vector_of_another_dimension_is_not_dense_comparable() {
+        let qv = [1.0f32, 0.0];
+        let q = QueryVector {
+            vec: &qv,
+            model: TEST_MODEL,
+        };
+
+        let same_dim = mk("same", "x", vec![0.0, 1.0]);
+        assert!(dense_comparable(&same_dim, q));
+
+        let other_dim = mk("other", "x", vec![1.0, 0.0, 0.0]);
+        assert!(
+            !dense_comparable(&other_dim, q),
+            "a 3-dim vector under the same model must not be prefix-scored"
+        );
     }
 
     /// #227: a blank model is stored as NULL, and `unnamespaced_rows` counts both.
