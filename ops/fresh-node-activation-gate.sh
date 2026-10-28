@@ -32,15 +32,18 @@
 # Usage:
 #   bash ops/fresh-node-activation-gate.sh --jack path/to/jack [--sage-bin path/to/sage-gui]
 #        [--bound 1200] [--turns 3] [--turn-bound 120] [--keep]
+#   bash ops/fresh-node-activation-gate.sh --self-test    # grades the grader; needs no jack, no node
 #
 # Entry points (tokens; the CI job greps these and nothing else):
 #   PASS: fresh-node activation gate green — <summary>
 #   FRESH-NODE: A HOLD ok — ...
 #   FRESH-NODE: B ACTIVATION ok — ...
+#   SELF-TEST ok — <n> checks graded ...        (--self-test only; never carries the PASS token)
 # and on red, one of:
 #   FRESH-NODE: A HOLD FAIL — <why, with the node's own last state>
 #   FRESH-NODE: B ACTIVATION FAIL — <why, with the node's own last state>
 #   FRESH-NODE: REFUSED — <why the row could not be measured here>
+#   SELF-TEST FAIL — <n> of <m> check(s) failed
 set -uo pipefail
 
 PROG="fresh-node-activation-gate"
@@ -49,87 +52,12 @@ tok() { printf '%s\n' "$*" >&2; }
 die() { tok "FRESH-NODE: $1 FAIL — $2"; exit "${3:-1}"; }
 refuse() { tok "FRESH-NODE: REFUSED — $1"; exit 4; }
 
-JACK=""
-SAGE_BIN="${JACK_SAGE_BIN:-}"
-BOUND=1200
-TURNS=3
-TURN_BOUND=120
-KEEP=0
-PHRASE="fresh-node activation gate $(date -u +%Y%m%dT%H%M%SZ)"
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --jack)        JACK="${2:-}"; shift 2 ;;
-        --sage-bin)    SAGE_BIN="${2:-}"; shift 2 ;;
-        --bound)       BOUND="${2:-}"; shift 2 ;;
-        --turns)       TURNS="${2:-}"; shift 2 ;;
-        --turn-bound)  TURN_BOUND="${2:-}"; shift 2 ;;
-        --keep)        KEEP=1; shift ;;
-        -h|--help)     sed -n '2,40p' "$0"; exit 0 ;;
-        *) refuse "unknown argument: $1" ;;
-    esac
-done
-
-# --- 0. preflight --------------------------------------------------------------------------
-[ -n "$JACK" ] || refuse "no --jack <path> given (this row grades a BUILT binary, never a source tree)"
-[ -x "$JACK" ] || refuse "not an executable file: $JACK"
-command -v python3 >/dev/null 2>&1 || refuse "no python3 — the node's own state cannot be read (this row does not infer liveness from a clock)"
-
-if [ -z "$SAGE_BIN" ]; then
-    SAGE_BIN="$(dirname "$JACK")/sage-gui"
-fi
-[ -x "$SAGE_BIN" ] || refuse "no sage-gui next to jack and no --sage-bin/JACK_SAGE_BIN: $SAGE_BIN (Jack must be able to start its OWN node; an ambient node would make this row prove nothing)"
-
-# A listening JACK_NODE_ADDR fallback is the one ambient-node shape that can make a "recall
-# answered" true without Jack's own node ever starting (#364 diagnosis, hypothesis H3). Refuse
-# before measuring rather than after a green.
-if (exec 3<>/dev/tcp/127.0.0.1/8097) 2>/dev/null; then
-    refuse "something is already listening on 127.0.0.1:8097 (the JACK_NODE_ADDR fallback) — a reply on this host could come from an ambient brain, so neither arm would be decidable"
-fi
-
-SB="$(mktemp -d "${TMPDIR:-/tmp}/fresh-node-gate.XXXXXX")" || refuse "cannot create a scratch directory"
-HOME_DIR="$SB/home"
-JACK_CONFIG_DIR="$HOME_DIR/.jack"
-SAGE_HOME="$JACK_CONFIG_DIR/sage"
-SENTINEL="$SAGE_HOME/jack-node.json"
-mkdir -p "$JACK_CONFIG_DIR" || refuse "cannot create $JACK_CONFIG_DIR"
-chmod 700 "$JACK_CONFIG_DIR"   # SAGE refuses a group/other-writable data root
-TMPDIR_SB="$SB/tmp"; mkdir -p "$TMPDIR_SB"
-
-NODE_PID=""
-cleanup() {
-    # Best-effort, and never a verdict: a node left behind is the teardown's business, not this row's.
-    if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null; then
-        kill -TERM "$NODE_PID" 2>/dev/null || true
-    fi
-    if [ "$KEEP" = 1 ]; then
-        say "kept    scratch $SB"
-    else
-        rm -rf "$SB"
-    fi
-}
-trap cleanup EXIT
-
-say "jack    $JACK"
-say "sage    $SAGE_BIN"
-say "home    $HOME_DIR (fresh; sentinel $SENTINEL must not pre-exist)"
-say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each"
-[ -e "$SENTINEL" ] && refuse "a sentinel already exists at $SENTINEL — this home is not fresh, so the start path is not the one #364 is about"
-
-# Everything runs in a scrubbed env: no inherited JACK_SAGE_URL/JACK_NODE_* can point the client at
-# a node this row did not start.
-run_jack() {
-    env -i \
-        HOME="$HOME_DIR" JACK_CONFIG_DIR="$JACK_CONFIG_DIR" TMPDIR="$TMPDIR_SB" \
-        PATH="$(dirname "$JACK"):/usr/bin:/bin:/usr/sbin:/sbin" \
-        JACK_SAGE_BIN="$SAGE_BIN" \
-        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" "$JACK" "$@"
-}
-
+# --- node-state probe + classifiers (defined early so --self-test can grade them without a node) ---
 # The node's OWN state: sentinel on disk, `GET /ready` (vendored_agent verdict) and `GET /status`
 # (CometBFT height). Prints one JSON line; `sentinel:false` means unobservable, never "ready".
+# An explicit path argument exists only for --self-test; the run always uses $SENTINEL.
 probe_node() {
-    python3 - "$SENTINEL" <<'PY'
+    python3 - "${1:-${SENTINEL:-}}" <<'PY'
 import json, os, sys, urllib.request
 sent = sys.argv[1]
 out = {"sentinel": False, "pid": None, "alive": False, "state": None,
@@ -189,6 +117,225 @@ pfield() {
 # `waiting` covers both "waiting_for_app_v24" and "checking" (sage_node's own classification).
 is_waiting() { case "${1:-}" in waiting_for_app_v24|checking) return 0 ;; *) return 1 ;; esac; }
 is_ready()   { [ "${1:-}" = ready ]; }
+
+# --- self-test: grades the GRADER, and never prints the activation PASS token ---------------
+# Promotion precondition for removing `allow_failure:` on the CI row. This mode feeds the probe and
+# the classifiers SYNTHETIC node state and prints EVERY parsed field it graded, so a reader can see
+# which arm produced each verdict. It deliberately never emits the activation PASS token: a self-test
+# that printed the green token could let the row go green without measuring a node. The one network
+# use is a loopback HTTP server, so the probe's real /ready + /status fetch path is exercised as-is.
+self_test() {
+    local fails=0 total=0
+    local st; st="$(mktemp -d "${TMPDIR:-/tmp}/fresh-node-selftest.XXXXXX")" || { say "SELF-TEST FAIL — cannot create scratch dir"; return 1; }
+    local fake_pid="" FAKE_PORT="" p="" h=""
+
+    selftest_cleanup() {
+        [ -n "$fake_pid" ] && kill "$fake_pid" 2>/dev/null
+        rm -rf "$st"
+    }
+
+    # expect <label> <actual> <want>
+    expect() {
+        total=$((total + 1))
+        if [ "$2" = "$3" ]; then
+            say "  self-test ok   $1 = $2"
+        else
+            say "  self-test FAIL $1 = '$2' (want '$3')"
+            fails=$((fails + 1))
+        fi
+    }
+    yn() { if "$@" >/dev/null 2>&1; then printf 'yes'; else printf 'no'; fi; }
+
+    # start_fake <ready-json> <status-json> — a loopback server so the probe's HTTP path is real.
+    start_fake() {
+        printf '%s' "$1" > "$st/fake-ready.json"
+        printf '%s' "$2" > "$st/fake-status.json"
+        cat > "$st/fake_node.py" <<'PY'
+import json, sys, http.server
+ready = json.load(open(sys.argv[1])); stat = json.load(open(sys.argv[2]))
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ready if self.path == "/ready" else (stat if self.path == "/status" else {})
+        b = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+sys.stdout.write(str(srv.server_address[1]) + "\n"); sys.stdout.flush()
+srv.serve_forever()
+PY
+        : > "$st/port"
+        python3 "$st/fake_node.py" "$st/fake-ready.json" "$st/fake-status.json" \
+            > "$st/port" 2>"$st/port.err" &
+        fake_pid=$!
+        local n=0
+        while [ ! -s "$st/port" ] && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done
+        FAKE_PORT="$(head -n1 "$st/port" 2>/dev/null)"
+    }
+    stop_fake() { [ -n "$fake_pid" ] && kill "$fake_pid" 2>/dev/null; fake_pid=""; }
+
+    # 1. no sentinel at all.
+    p="$(probe_node "$st/absent.json")"
+    say "  probe[absent] sentinel-shape: $p"
+    expect "absent sentinel -> sentinel" "$(pfield "$p" sentinel)" "False"
+
+    # 2. malformed sentinel.
+    printf 'not json' > "$st/bad.json"
+    p="$(probe_node "$st/bad.json")"
+    say "  probe[malformed] sentinel-shape: $p"
+    expect "malformed sentinel -> sentinel" "$(pfield "$p" sentinel)" "False"
+
+    # 3. sentinel naming a DEAD pid.
+    printf '{"pid":999999,"attachers":[]}' > "$st/dead.json"
+    p="$(probe_node "$st/dead.json")"
+    say "  probe[dead-pid] sentinel-shape: $p"
+    expect "dead pid -> sentinel"  "$(pfield "$p" sentinel)"  "True"
+    expect "dead pid -> alive"     "$(pfield "$p" alive)"     "False"
+    expect "dead pid -> attachers" "$(pfield "$p" attachers)" "0"
+
+    # 4. live pid + attachers (this shell is alive).
+    printf '{"pid":%d,"attachers":["a","b"]}' "$$" > "$st/live.json"
+    p="$(probe_node "$st/live.json")"
+    say "  probe[live-pid] sentinel-shape: $p"
+    expect "live pid -> alive"     "$(pfield "$p" alive)"     "True"
+    expect "live pid -> attachers" "$(pfield "$p" attachers)" "2"
+
+    # 5. /ready=ready + /status height 42, through a real loopback HTTP fetch.
+    start_fake '{"vendored_agent":{"required":"app-v24","state":"ready"}}' \
+               '{"result":{"sync_info":{"latest_block_height":"42"}}}'
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/ready.json"
+    p="$(probe_node "$st/ready.json")"
+    say "  probe[ready@42] parsed: $p"
+    expect "ready -> /ready.required" "$(pfield "$p" required)" "app-v24"
+    expect "ready -> /ready.state"    "$(pfield "$p" state)"    "ready"
+    expect "ready -> /status.height"  "$(pfield "$p" height)"   "42"
+    h="$(pfield "$p" height)"
+    say "  height-compare: height=$h -> guarded=yes >0=$([ "$h" -gt 0 ] && echo yes || echo no)"
+    expect "height 42 -> >0"              "$([ -n "$h" ] && [ "$h" -gt 0 ] && echo yes || echo no)" "yes"
+    expect "state ready -> is_ready"      "$(yn is_ready ready)"      "yes"
+    expect "state ready -> is_waiting"    "$(yn is_waiting ready)"    "no"
+
+    # 6. pre-activation state + height 0.
+    stop_fake
+    start_fake '{"vendored_agent":{"required":"app-v24","state":"waiting_for_app_v24"}}' \
+               '{"result":{"sync_info":{"latest_block_height":"0"}}}'
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/waiting.json"
+    p="$(probe_node "$st/waiting.json")"
+    say "  probe[waiting@0] parsed: $p"
+    expect "waiting -> /ready.state"   "$(pfield "$p" state)"  "waiting_for_app_v24"
+    expect "waiting -> /status.height" "$(pfield "$p" height)" "0"
+    h="$(pfield "$p" height)"
+    say "  height-compare: height=$h -> guarded=yes >0=$([ "$h" -gt 0 ] && echo yes || echo no)"
+    expect "height 0 -> >0"                  "$([ -n "$h" ] && [ "$h" -gt 0 ] && echo yes || echo no)" "no"
+    expect "is_waiting(waiting_for_app_v24)" "$(yn is_waiting waiting_for_app_v24)" "yes"
+    expect "is_waiting(checking)"            "$(yn is_waiting checking)"            "yes"
+    expect "state waiting -> is_ready"       "$(yn is_ready waiting_for_app_v24)" "no"
+
+    # 7. /status carries a non-numeric height -> treated as absent, never as 0.
+    stop_fake
+    start_fake '{"vendored_agent":{"required":"app-v24","state":"ready"}}' \
+               '{"result":{"sync_info":{"latest_block_height":"abc"}}}'
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/badheight.json"
+    p="$(probe_node "$st/badheight.json")"
+    say "  probe[ready@abc] parsed: $p"
+    expect "non-numeric height -> height" "$(pfield "$p" height)" ""
+
+    stop_fake
+    selftest_cleanup
+    if [ "$fails" -ne 0 ]; then
+        say "SELF-TEST FAIL — $fails of $total check(s) failed"
+        return 1
+    fi
+    say "SELF-TEST ok — $total checks graded the probe + classifiers against synthetic node state (no jack, loopback HTTP only)"
+    return 0
+}
+
+JACK=""
+SAGE_BIN="${JACK_SAGE_BIN:-}"
+BOUND=1200
+TURNS=3
+TURN_BOUND=120
+KEEP=0
+SELF_TEST=0
+PHRASE="fresh-node activation gate $(date -u +%Y%m%dT%H%M%SZ)"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --jack)        JACK="${2:-}"; shift 2 ;;
+        --sage-bin)    SAGE_BIN="${2:-}"; shift 2 ;;
+        --bound)       BOUND="${2:-}"; shift 2 ;;
+        --turns)       TURNS="${2:-}"; shift 2 ;;
+        --turn-bound)  TURN_BOUND="${2:-}"; shift 2 ;;
+        --keep)        KEEP=1; shift ;;
+        --self-test)   SELF_TEST=1; shift ;;
+        -h|--help)     sed -n '2,46p' "$0"; exit 0 ;;
+        *) refuse "unknown argument: $1" ;;
+    esac
+done
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    self_test
+    exit $?
+fi
+
+# --- 0. preflight --------------------------------------------------------------------------
+[ -n "$JACK" ] || refuse "no --jack <path> given (this row grades a BUILT binary, never a source tree)"
+[ -x "$JACK" ] || refuse "not an executable file: $JACK"
+command -v python3 >/dev/null 2>&1 || refuse "no python3 — the node's own state cannot be read (this row does not infer liveness from a clock)"
+
+if [ -z "$SAGE_BIN" ]; then
+    SAGE_BIN="$(dirname "$JACK")/sage-gui"
+fi
+[ -x "$SAGE_BIN" ] || refuse "no sage-gui next to jack and no --sage-bin/JACK_SAGE_BIN: $SAGE_BIN (Jack must be able to start its OWN node; an ambient node would make this row prove nothing)"
+
+# A listening JACK_NODE_ADDR fallback is the one ambient-node shape that can make a "recall
+# answered" true without Jack's own node ever starting (#364 diagnosis, hypothesis H3). Refuse
+# before measuring rather than after a green.
+if (exec 3<>/dev/tcp/127.0.0.1/8097) 2>/dev/null; then
+    refuse "something is already listening on 127.0.0.1:8097 (the JACK_NODE_ADDR fallback) — a reply on this host could come from an ambient brain, so neither arm would be decidable"
+fi
+
+SB="$(mktemp -d "${TMPDIR:-/tmp}/fresh-node-gate.XXXXXX")" || refuse "cannot create a scratch directory"
+HOME_DIR="$SB/home"
+JACK_CONFIG_DIR="$HOME_DIR/.jack"
+SAGE_HOME="$JACK_CONFIG_DIR/sage"
+SENTINEL="$SAGE_HOME/jack-node.json"
+mkdir -p "$JACK_CONFIG_DIR" || refuse "cannot create $JACK_CONFIG_DIR"
+chmod 700 "$JACK_CONFIG_DIR"   # SAGE refuses a group/other-writable data root
+TMPDIR_SB="$SB/tmp"; mkdir -p "$TMPDIR_SB"
+
+NODE_PID=""
+cleanup() {
+    # Best-effort, and never a verdict: a node left behind is the teardown's business, not this row's.
+    if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null; then
+        kill -TERM "$NODE_PID" 2>/dev/null || true
+    fi
+    if [ "$KEEP" = 1 ]; then
+        say "kept    scratch $SB"
+    else
+        rm -rf "$SB"
+    fi
+}
+trap cleanup EXIT
+
+say "jack    $JACK"
+say "sage    $SAGE_BIN"
+say "home    $HOME_DIR (fresh; sentinel $SENTINEL must not pre-exist)"
+say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each"
+[ -e "$SENTINEL" ] && refuse "a sentinel already exists at $SENTINEL — this home is not fresh, so the start path is not the one #364 is about"
+
+# Everything runs in a scrubbed env: no inherited JACK_SAGE_URL/JACK_NODE_* can point the client at
+# a node this row did not start.
+run_jack() {
+    env -i \
+        HOME="$HOME_DIR" JACK_CONFIG_DIR="$JACK_CONFIG_DIR" TMPDIR="$TMPDIR_SB" \
+        PATH="$(dirname "$JACK"):/usr/bin:/bin:/usr/sbin:/sbin" \
+        JACK_SAGE_BIN="$SAGE_BIN" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" "$JACK" "$@"
+}
 
 # --- 1. short runs: the shared exit path under test ------------------------------------------
 # Each run is a SEPARATE process that starts or attaches the node, calls one SAGE tool, and exits
