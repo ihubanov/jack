@@ -2708,7 +2708,7 @@ fn press_and_drag(sess: &Session, row: usize) {
     tick(60);
 }
 
-/// GATE 71 (#363a) — the release copies the text AND clears the highlight.
+/// GATE 72 (#363a) — the release copies the text AND clears the highlight.
 ///
 /// **Path:** `MouseHint::Up` → `selection_finish`, which now TAKES the selection (clearing it),
 /// copies a span only when its two endpoints differ, and redraws — so the `REVERSED` cells the
@@ -2717,7 +2717,7 @@ fn press_and_drag(sess: &Session, row: usize) {
 /// issue reports is a release on a PINNED view. The tint is read from the pty grid's reverse-video
 /// bits — the screen-level witness a real terminal shows, not a peek at renderer state.
 #[test]
-fn gate71_a_release_copies_the_selection_and_clears_the_highlight() {
+fn gate72_a_release_copies_the_selection_and_clears_the_highlight() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
@@ -2750,7 +2750,7 @@ fn gate71_a_release_copies_the_selection_and_clears_the_highlight() {
     );
 }
 
-/// GATE 72 (#363b) — after the release the wheel only scrolls: it moves the view, writes no
+/// GATE 73 (#363b) — after the release the wheel only scrolls: it moves the view, writes no
 /// clipboard, and revives no highlight.
 ///
 /// **Path:** with no selection open, `MouseHint::ScrollUp` takes the `scroll_up(3)` arm. #343's
@@ -2758,7 +2758,7 @@ fn gate71_a_release_copies_the_selection_and_clears_the_highlight() {
 /// tint came back — the operator's "the leftover selection reacts to the wheel". The reverse-video
 /// arm catches a leak that a text-only grid cannot see.
 #[test]
-fn gate72_a_wheel_after_the_release_scrolls_and_copies_nothing() {
+fn gate73_a_wheel_after_the_release_scrolls_and_copies_nothing() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
@@ -2803,14 +2803,14 @@ fn gate72_a_wheel_after_the_release_scrolls_and_copies_nothing() {
     );
 }
 
-/// GATE 73 (#363c) — a click without a drag copies nothing and selects nothing.
+/// GATE 74 (#363c) — a click without a drag copies nothing and selects nothing.
 ///
 /// Press and release on the SAME cell: the selection never grew a span, so the release clears it
 /// without an OSC 52 write and without a `copied N chars` hint. Ordering witness: a typed `x` must
 /// echo into the composer AFTER the release, so "no copy" is measured on a stream that has
 /// provably drained the Up, not on a sleep.
 #[test]
-fn gate73_a_plain_click_copies_nothing() {
+fn gate74_a_plain_click_copies_nothing() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
@@ -2844,14 +2844,14 @@ fn gate73_a_plain_click_copies_nothing() {
     );
 }
 
-/// GATE 74 (#363d) — `Esc` mid-drag cancels: the highlight goes while the button is STILL held,
+/// GATE 75 (#363d) — `Esc` mid-drag cancels: the highlight goes while the button is STILL held,
 /// and the later release copies nothing.
 ///
 /// **Path:** the key reader intercepts `Esc` before the composer/table paths and asks the renderer
 /// to cancel (`cancel_selection` → `selection.take()` + redraw). The physical release then finds
 /// no selection, so `selection_finish` has nothing to copy.
 #[test]
-fn gate74_esc_mid_drag_cancels_the_selection() {
+fn gate75_esc_mid_drag_cancels_the_selection() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
