@@ -156,7 +156,11 @@ impl PeerInbox {
 
     /// [`PeerInbox::handle_stream`] with the expected uid injected, so the refusal arm can be
     /// exercised without a second uid on the host.
-    fn handle_stream_from<F>(stream: UnixStream, expected_uid: u32, on_message: &F) -> io::Result<()>
+    fn handle_stream_from<F>(
+        stream: UnixStream,
+        expected_uid: u32,
+        on_message: &F,
+    ) -> io::Result<()>
     where
         F: Fn(Frame) -> Frame,
     {
@@ -365,7 +369,10 @@ mod tests {
         let path = tmp_socket("stale");
         // A listener that dies leaves its socket file behind with nobody listening on it.
         drop(UnixListener::bind(&path).unwrap());
-        assert!(path.exists(), "the dead listener's socket file is still there");
+        assert!(
+            path.exists(),
+            "the dead listener's socket file is still there"
+        );
         let inbox = PeerInbox::bind(&path).expect("a stale socket owned by this uid is reused");
         assert_eq!(inbox.path(), path.as_path());
     }
@@ -410,11 +417,9 @@ mod tests {
         let listener = inbox.listener.try_clone().unwrap();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            PeerInbox::handle_stream_from(
-                stream,
-                current_uid().wrapping_add(1),
-                &|_f: Frame| Frame::delivered(),
-            )
+            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {
+                Frame::delivered()
+            })
         });
 
         let mut stream = UnixStream::connect(&path).unwrap();
