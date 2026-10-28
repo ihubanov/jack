@@ -280,6 +280,13 @@ pub enum ProviderError {
 /// `jack-core`'s retry classifier (the consumer) use this one constant, so the two cannot drift.
 pub const STATUS_LESS_GATEWAY_PAGE: &str = "status-less gateway error page:";
 
+/// #372: the stable marker the live transport puts on an **idle-stream abort** — a stream that
+/// started, then sent no bytes for the idle deadline. The transport's sentence carries this
+/// marker and `jack-core`'s retry classifier reads it, so the producer and consumer cannot drift
+/// (the same discipline as [`STATUS_LESS_GATEWAY_PAGE`]). A retry re-asks the same request, so it
+/// is safe only while nothing has been rendered yet.
+pub const IDLE_STREAM_MARKER: &str = "stopped responding mid-stream";
+
 /// #297: whether a response body looks like an HTML document rather than a wire body. The body is
 /// trimmed first: a proxy page may open with whitespace or a leading newline.
 pub(crate) fn looks_like_html(body: &str) -> bool {

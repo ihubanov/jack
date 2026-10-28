@@ -27,15 +27,17 @@
 //! ## The request deadline (#206)
 //!
 //! A model call can never be allowed to hang forever. The deadline has **two phases**, resolved
-//! from one knob (`JACK_MODEL_TIMEOUT_SECS`, else `600` s — sized above the tail latency, plan
-//! §15.4/§17):
+//! from one knob (`JACK_MODEL_TIMEOUT_SECS`, when set, overrides both):
 //!
 //! 1. **never started** — from sending the request to the first response byte. An upstream that
 //!    accepts the connection and never answers the model call fires this, returning
 //!    [`ProviderError::Timeout`](crate::ProviderError::Timeout) in Jack's own voice ("the model
-//!    did not respond in N s"). This is the operator's observed hang.
+//!    did not respond in N s"). This is the operator's observed hang. Unset, the default is
+//!    `600` s — sized above the tail latency, plan §15.4/§17.
 //! 2. **mid-stream stall** — the longest silence allowed *between* body chunks once the response
 //!    has started; tokens that arrive and then freeze are named as such, not confused with (1).
+//!    Unset, the default is `90` s (#372): a stream that stops mid-reply must be abandoned long
+//!    before the ten-minute never-started budget.
 //!
 //! Neither path is a silent stall, and neither reads as an ordinary end-of-turn.
 
@@ -47,9 +49,10 @@ use std::time::Duration;
 use crate::wire::{AnthropicWire, Transport, WireRequest};
 use crate::ProviderError;
 
-/// The env knob for the model-request deadline (#206): `JACK_MODEL_TIMEOUT_SECS`. One knob governs
-/// both phases of the deadline (see [`RequestTimeouts`]). Jack's own name — read through
-/// [`jack_config::env_first_set`], never a vendor-shared one.
+/// The env knob for the model-request deadline (#206): `JACK_MODEL_TIMEOUT_SECS`. When set it
+/// overrides **both** phases of the deadline; unset, each phase keeps its own default (see
+/// [`RequestTimeouts`]). Jack's own name — read through [`jack_config::env_first_set`], never a
+/// vendor-shared one.
 pub const MODEL_TIMEOUT_KEYS: &[&str] = &["JACK_MODEL_TIMEOUT_SECS"];
 
 /// The default request deadline, in seconds: `600`. This matches the observed client's own request
@@ -58,6 +61,13 @@ pub const MODEL_TIMEOUT_KEYS: &[&str] = &["JACK_MODEL_TIMEOUT_SECS"];
 /// median) — long enough not to cut a slow-but-alive call, finite so an accepted-and-silent socket
 /// can never freeze a session forever (the operator's #206 hang).
 pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 600;
+
+/// #372: the default **mid-stream stall** deadline, in seconds: `90`. Distinct from the
+/// never-started default ([`DEFAULT_MODEL_TIMEOUT_SECS`], `600` s) because the two failures are
+/// different: a call that never started may still be a slow model warming up, but a stream that
+/// has already produced bytes and then goes silent for a minute and a half is wedged. The
+/// operator's live case froze at `↓ 2.6k tokens` for 8m52s; this deadline is what notices it.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 90;
 
 /// The two phases of the model-request deadline (#206). They are deliberately distinct: a turn
 /// that **never started** (the gateway accepted the connection and sent no response) is not the
@@ -73,16 +83,22 @@ pub struct RequestTimeouts {
 }
 
 impl RequestTimeouts {
-    /// Resolve from the process environment via [`jack_config::env_first_set`], else the default.
-    /// Both phases take the same value. A value that is unset, empty, unparseable, or `0` keeps the
-    /// default — a bad value can never *disable* the deadline (the whole point of #206).
+    /// Resolve from the process environment via [`jack_config::env_first_set`]. A value that is
+    /// set, non-empty, parseable and non-zero overrides **both** phases; otherwise the phases keep
+    /// their own defaults — `600` s for the first byte, `90` s for a mid-stream stall (#372). A
+    /// bad value can never *disable* the deadline (the whole point of #206).
     #[must_use]
     pub fn from_env() -> Self {
-        let secs = jack_config::env_first_set(MODEL_TIMEOUT_KEYS)
+        match jack_config::env_first_set(MODEL_TIMEOUT_KEYS)
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MODEL_TIMEOUT_SECS);
-        Self::from_secs(secs)
+        {
+            Some(secs) => Self::from_secs(secs),
+            None => Self {
+                first_byte: Duration::from_secs(DEFAULT_MODEL_TIMEOUT_SECS),
+                stall: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+            },
+        }
     }
 
     /// Both phases at `secs` seconds.
@@ -111,8 +127,9 @@ fn model_never_responded(deadline: Duration) -> String {
 fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
     let s = deadline.as_secs();
     format!(
-        "the model stopped responding mid-stream — {produced} bytes received, then no data for \
-         {s}s; Jack gave up on the stalled stream (request deadline JACK_MODEL_TIMEOUT_SECS={s})"
+        "the model {} — {produced} bytes received, then no data for {s}s; Jack gave up on the \
+         stalled stream (request deadline JACK_MODEL_TIMEOUT_SECS={s})",
+        crate::IDLE_STREAM_MARKER
     )
 }
 
@@ -162,7 +179,8 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     /// Build a transport with a default `reqwest` client (rustls) and the deadline resolved from
-    /// `JACK_MODEL_TIMEOUT_SECS` (else [`DEFAULT_MODEL_TIMEOUT_SECS`]).
+    /// `JACK_MODEL_TIMEOUT_SECS` (else the per-phase defaults, [`DEFAULT_MODEL_TIMEOUT_SECS`] and
+    /// [`DEFAULT_IDLE_TIMEOUT_SECS`]).
     ///
     /// # Errors
     ///
@@ -806,24 +824,21 @@ mod tests {
         );
     }
 
-    /// A server that sends response headers and ONE SSE frame, then stalls mid-body. Sent as an
-    /// over-declared `Content-Length` so the client keeps waiting for the rest — a real stall.
-    fn serve_start_then_stall() -> String {
+    /// A server that sends response headers and a few SSE frames, then stalls mid-body. Sent as
+    /// an over-declared `Content-Length` so the client keeps waiting for the rest — a real stall.
+    fn serve_frames_then_stall(frames: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut request = [0u8; 8192];
             let _ = sock.read(&mut request);
-            // One valid `message_start` frame, then stop. Content-Length says more is coming.
-            let frame = "event: message_start\n\
-                         data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall\",\"role\":\"assistant\"}}\n\n";
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                frame.len() + 4096
+                frames.len() + 4096
             );
             let _ = sock.write_all(head.as_bytes());
-            let _ = sock.write_all(frame.as_bytes());
+            let _ = sock.write_all(frames.as_bytes());
             let _ = sock.flush();
             std::thread::sleep(std::time::Duration::from_secs(30));
             drop(sock);
@@ -831,9 +846,19 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// ONE `message_start` frame, then silence — the original #206 started-then-stalled shape.
+    const START_FRAME: &str = "event: message_start\n\
+        data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall\",\"role\":\"assistant\"}}\n\n";
+
+    /// A `message_start` plus an SSE comment (a keep-alive byte that is not an event), then
+    /// silence: several chunks arrived, no assistant text among them.
+    const START_AND_COMMENT: &str = "event: message_start\n\
+        data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall\",\"role\":\"assistant\"}}\n\n\
+        : keep-alive\n\n";
+
     #[test]
     fn a_stream_that_starts_then_stalls_is_a_distinct_failure() {
-        let base_url = serve_start_then_stall();
+        let base_url = serve_frames_then_stall(START_FRAME);
         let wire = AnthropicWire::with_transport(
             base_url,
             Box::new(ReqwestTransport::with_timeouts(RequestTimeouts::from_secs(1)).unwrap()),
@@ -866,7 +891,7 @@ mod tests {
         let err = err.expect("a stalled stream must surface an error, not a clean EOF");
         let msg = err.to_string();
         assert!(
-            msg.contains("stopped responding mid-stream"),
+            msg.contains(crate::IDLE_STREAM_MARKER),
             "a started-then-stalled stream must be named as such; got: {msg}"
         );
         assert!(
@@ -876,6 +901,54 @@ mod tests {
         assert_eq!(
             frames, 1,
             "the message_start frame should have arrived first"
+        );
+    }
+
+    /// #372: the **idle** phase fires on its own, shorter deadline. The first-byte deadline is 5 s
+    /// here and the stall is injected at 200 ms, so an early return can only be the stall — the
+    /// watchdog is what fired, not the request merely ending. The abort carries the shared marker
+    /// `jack-core` keys its retry on.
+    #[test]
+    fn an_idle_stream_aborts_at_the_injected_stall_deadline() {
+        let base_url = serve_frames_then_stall(START_AND_COMMENT);
+        let wire = AnthropicWire::with_transport(
+            base_url,
+            Box::new(
+                ReqwestTransport::with_timeouts(RequestTimeouts {
+                    first_byte: Duration::from_secs(5),
+                    stall: Duration::from_millis(200),
+                })
+                .unwrap(),
+            ),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = rt.block_on(async {
+            let mut stream = wire
+                .stream(probe_request())
+                .expect("the first byte arrived, so the stream STARTS");
+            let mut last_err = None;
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                if let Err(e) = frame {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+            last_err
+        });
+        let elapsed = started.elapsed();
+        let err = err.expect("an idle stream must surface an error, not a clean EOF");
+        assert!(
+            err.to_string().contains(crate::IDLE_STREAM_MARKER),
+            "the idle abort must name itself; got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the 200 ms stall deadline, not the 5 s first-byte deadline, must return the call; \
+             took {elapsed:?}"
         );
     }
 
@@ -891,5 +964,11 @@ mod tests {
         );
         // Sized above the tail latency — never a sub-minute deadline (plan §15.4/§17).
         const { assert!(DEFAULT_MODEL_TIMEOUT_SECS >= 600) };
+        // #372: the idle default is its own, much shorter budget, and the two never collapse.
+        const { assert!(DEFAULT_IDLE_TIMEOUT_SECS == 90) };
+        assert!(
+            DEFAULT_IDLE_TIMEOUT_SECS < DEFAULT_MODEL_TIMEOUT_SECS,
+            "a mid-stream stall must be abandoned sooner than a call that never started"
+        );
     }
 }

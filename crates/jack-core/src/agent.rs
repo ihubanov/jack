@@ -2100,7 +2100,7 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         model: &str,
         attempt: u32,
-    ) -> Result<jack_provider::AssistantTurn, ProviderError> {
+    ) -> Result<jack_provider::AssistantTurn, ModelCallFailure> {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
         self.record_transcript(messages);
@@ -2126,7 +2126,15 @@ impl Agent {
         if let Some(obs) = observer {
             obs.model_call_start();
         }
-        drive(self.provider.stream_attempt(request, attempt)?, observer).await
+        // #372: a setup failure emitted nothing, so it is always safe to retry.
+        let stream = self
+            .provider
+            .stream_attempt(request, attempt)
+            .map_err(|error| ModelCallFailure {
+                error,
+                emitted: false,
+            })?;
+        drive(stream, observer).await
     }
 
     /// One model call with **bounded same-model retry** on transient gateway failures (#290,
@@ -2143,6 +2151,12 @@ impl Agent {
     /// Deterministic failures (other protocol errors, egress refusals, client-construction
     /// errors) are never retried: a retry would only delay the same answer.
     ///
+    /// #372: an **idle-stream abort** ([`is_idle_stream_abort`]) is retried on the same ladder
+    /// **only while nothing has been rendered**. Before the first assistant token a retry is
+    /// invisible and correct; once text or thinking has reached the observer a retry would emit
+    /// the beginning of the reply a second time, so the abort stands and the caller renders the
+    /// one error line.
+    ///
     /// The sleep is a plain thread sleep deliberately: jack-core is runtime-agnostic (the crate
     /// carries no `tokio` dependency). It runs on the turn's own thread, on an error path, and
     /// only between attempts — the waits are what let a multi-minute outage pass (the #297
@@ -2157,6 +2171,9 @@ impl Agent {
         model: &str,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let mut attempt = 0u32;
+        // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
+        // must not spew a notice for every attempt.
+        let mut idle_noticed = false;
         loop {
             attempt += 1;
             match self
@@ -2166,7 +2183,36 @@ impl Agent {
                 .await
             {
                 Ok(turn) => return Ok(turn),
-                Err(err) => {
+                Err(ModelCallFailure { error: err, emitted }) => {
+                    // #372: an idle-stream abort re-asks the same request. That is invisible only
+                    // while nothing has been rendered; after text or thinking has been shown a
+                    // retry would emit the start of the reply twice, so the abort stands and the
+                    // caller renders the one error line.
+                    if is_idle_stream_abort(&err) {
+                        if emitted {
+                            return Err(err);
+                        }
+                        const IDLE_LABEL: &str = "stream went silent";
+                        if attempt >= TRANSIENT_ATTEMPTS {
+                            return Err(ProviderError::RetriesExhausted(format!(
+                                "model call failed: {IDLE_LABEL} after {attempt} attempts",
+                            )));
+                        }
+                        if !idle_noticed {
+                            idle_noticed = true;
+                            if let Some(obs) = observer {
+                                obs.model_retry(IDLE_LABEL, attempt + 1, TRANSIENT_ATTEMPTS);
+                            }
+                            jack_provider::debug::log(&format!(
+                                "model retry attempt {}/{} cause {IDLE_LABEL}",
+                                attempt + 1,
+                                TRANSIENT_ATTEMPTS
+                            ));
+                        }
+                        // `attempt` is the count of failures so far, so the first wait is the base.
+                        (self.retry_sleep)(transient_backoff_ms(attempt) + jitter_ms());
+                        continue;
+                    }
                     if !is_transient_error(&err) {
                         return Err(err);
                     }
@@ -3515,6 +3561,20 @@ fn jitter_ms() -> u64 {
         .map_or(0, |d| u64::from(d.subsec_nanos()) % 100)
 }
 
+/// Whether a provider error is the live transport's **idle-stream abort** (#372) — the stream
+/// started, then sent no bytes for the idle deadline. The transport's sentence carries the shared
+/// [`jack_provider::IDLE_STREAM_MARKER`], so the producer and this classifier cannot drift.
+///
+/// This is classified separately from [`is_transient_error`] because the retry is safe only while
+/// nothing has been rendered: a cut connection is retried unconditionally today, but a stall that
+/// arrives mid-reply must not re-emit the half of the reply the user already saw.
+fn is_idle_stream_abort(err: &ProviderError) -> bool {
+    matches!(
+        err,
+        ProviderError::Transport(msg) if msg.contains(jack_provider::IDLE_STREAM_MARKER)
+    )
+}
+
 /// Whether a provider error is **transient** and worth a same-model retry (#290, #297).
 ///
 /// The live transport reports a non-2xx response as
@@ -3633,6 +3693,15 @@ impl ToolRunner for NoToolRunner {
     }
 }
 
+/// A model call that failed (#372), carrying whether any assistant-visible content had already
+/// been handed to the observer. A retry re-asks the same request from scratch, so it is safe
+/// **only** when this is `false`: re-requesting after text or thinking was shown would emit the
+/// beginning of the reply twice on screen.
+struct ModelCallFailure {
+    error: ProviderError,
+    emitted: bool,
+}
+
 /// Drain a turn's event stream into an assembled turn, surfacing any mid-stream error.
 ///
 /// #229: when an observer is supplied it is handed each streamed text chunk the instant the frame
@@ -3641,7 +3710,7 @@ impl ToolRunner for NoToolRunner {
 async fn drive(
     mut stream: EventStream,
     observer: Option<&dyn TurnObserver>,
-) -> Result<jack_provider::AssistantTurn, ProviderError> {
+) -> Result<jack_provider::AssistantTurn, ModelCallFailure> {
     let mut assembler = TurnAssembler::new();
     let mut saw_text = false;
     // #T-24: thinking is display-only. The provider emits no content-block stop, so the close of
@@ -3675,7 +3744,14 @@ async fn drive(
                 }
                 assembler.push(&event);
             }
-            Err(err) => return Err(err),
+            // #372: report whether anything the user could see had already been rendered, so the
+            // caller can decide whether a retry would duplicate output.
+            Err(error) => {
+                return Err(ModelCallFailure {
+                    error,
+                    emitted: saw_text || saw_thinking,
+                })
+            }
         }
     }
     if let Some(obs) = observer {
@@ -5659,6 +5735,134 @@ mod tests {
             "WITNESS #290 B control: dead port not retried; requests={} err=\"{err}\"",
             stub.requests().len()
         ));
+    }
+
+    /// Records the model-retry notices — the one visible line per logical call (#372).
+    #[derive(Default)]
+    struct RetryObserver(std::sync::Mutex<Vec<String>>);
+
+    impl TurnObserver for RetryObserver {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
+            self.0.lock_ok().push(format!("{detail} {attempt}/{max}"));
+        }
+    }
+
+    /// #372: the exact error shape the live transport produces for an idle-stream abort — a
+    /// `Transport` whose sentence carries the shared marker.
+    fn idle_stall_error() -> ProviderError {
+        ProviderError::Transport(format!(
+            "the model {} — 120 bytes received, then no data for 1s; Jack gave up on the stalled \
+             stream (request deadline JACK_MODEL_TIMEOUT_SECS=1)",
+            jack_provider::IDLE_STREAM_MARKER
+        ))
+    }
+
+    fn user_says(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    /// #372 (the gate): a stream that STARTS with bytes but no assistant text, then goes silent,
+    /// is retried. Nothing was rendered, so the retry is invisible; the second request completes
+    /// the turn and exactly one visible retry line is emitted.
+    #[tokio::test]
+    async fn an_idle_stream_before_any_text_retries_once_and_completes() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![
+                    Ok(Event::MessageStart {
+                        id: "msg_stall".into(),
+                        role: Role::Assistant,
+                    }),
+                    Ok(Event::Usage {
+                        input_tokens: 42,
+                        output_tokens: 0,
+                    }),
+                    Err(idle_stall_error()),
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered reply".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let observer = RetryObserver::default();
+
+        let result = agent
+            .run_with(vec![user_says("hi")], Some(&observer))
+            .await
+            .expect("the retry completes the turn");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the idle stall must be retried exactly once"
+        );
+        assert_eq!(
+            observer.0.lock_ok().len(),
+            1,
+            "exactly one visible retry line, no spew"
+        );
+        assert!(
+            assistant_text(&result.messages).contains("recovered reply"),
+            "the completed turn's text must land: {:?}",
+            assistant_text(&result.messages)
+        );
+    }
+
+    /// #372 (the design rule): once assistant text has been rendered, a mid-reply stall must NOT
+    /// retry — re-asking would emit the beginning of the reply twice. The abort stands and the
+    /// caller renders the one error line.
+    #[tokio::test]
+    async fn a_mid_reply_idle_stall_aborts_without_retrying() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![
+            Ok(Event::TextDelta {
+                text: "half a reply".into(),
+            }),
+            Err(idle_stall_error()),
+        ]));
+        let agent = retrying_agent(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let observer = RetryObserver::default();
+
+        let err = agent
+            .run_with(vec![user_says("hi")], Some(&observer))
+            .await
+            .unwrap_err();
+
+        assert!(is_idle_stream_abort(&err), "got {err:?}");
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "a mid-reply stall must not re-ask the request"
+        );
+        assert!(
+            observer.0.lock_ok().is_empty(),
+            "no retry line when there is no retry"
+        );
     }
 
     /// The process-wide `--debug` sink. The install is **first-wins** (the seam's own contract),
