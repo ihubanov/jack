@@ -107,6 +107,23 @@ bounded() {
     return "$rc"
 }
 
+# listen_ports — the ports in LISTEN state, one per line, sorted. macOS ships `lsof` in /usr/sbin,
+# which MIN_PATH does not carry, so the binary is resolved rather than assumed on PATH. An empty
+# result is MEANINGFUL here (a quiet runner), so a missing `lsof` must be refused by the caller and
+# never read as "nothing is listening".
+LSOF_BIN="$(command -v lsof 2>/dev/null || true)"
+[ -n "$LSOF_BIN" ] || LSOF_BIN=/usr/sbin/lsof
+listen_ports() {
+    "$LSOF_BIN" -nP -iTCP -sTCP:LISTEN 2>/dev/null |
+        awk 'NR > 1 { print $9 }' | sed 's/.*://' | grep -E '^[0-9]+$' | sort -u || true
+}
+
+# node_port_from_sentinel <captured sentinel> — the REST port from the `addr` Jack recorded. The
+# sentinel is written by `sage_node.rs` as compact JSON: {"pid":…,"addr":"127.0.0.1:<port>",…}.
+node_port_from_sentinel() {
+    sed -n 's/.*"addr"[[:space:]]*:[[:space:]]*"[^"]*:\([0-9][0-9]*\)".*/\1/p' "$1" | head -1
+}
+
 # host_guard — the assertions below are claims about THIS platform, so a run elsewhere is a usage
 # error, never a verdict.
 host_guard() {
@@ -324,7 +341,7 @@ run_session() {
     start_arm 2
     write_model_stub "$stub/model_stub.py"
 
-    local rounds="$sb/model.rounds" port_file="$sb/model.port" model_url sentinel
+    local rounds="$sb/model.rounds" port_file="$sb/model.port" model_url sentinel node_port=
     : >"$rounds"
     python3 "$stub/model_stub.py" "$port_file" "$rounds" >"$sb/model.log" 2>&1 &
     local model_pid=$!
@@ -354,6 +371,17 @@ run_session() {
         refuse "could not record workspace trust for $work (rc=$trust_rc) — the #188 gate, so the turn cannot be run here"
     fi
     say "trust     $work recorded"
+
+    # ---- listener witness, pre-turn ---------------------------------------------------------
+    # A recall answered by an AMBIENT node would green the session arm while Jack started nothing
+    # (`sage_node.rs` has a fallback address, `JACK_NODE_ADDR`). So the port Jack records in its own
+    # sentinel must be ABSENT from the listener set sampled before the turn and PRESENT in the set
+    # sampled while it runs. Without the pre-turn set, "the recall was answered" is not "Jack's node
+    # answered", and the session arm degenerates into the transcript arm.
+    [ -x "$LSOF_BIN" ] ||
+        refuse "no lsof at $LSOF_BIN — the listener witnesses cannot be taken, so the node that answered cannot be shown to be Jack's own"
+    listen_ports >"$sb/listen.before"
+    say "listen    $(wc -l <"$sb/listen.before" | tr -d ' ') port(s) listening before the turn"
 
     say "session   one jack turn through the shipped binary (starts Jack's own node)"
     local out="$sb/turn.json"
@@ -387,6 +415,16 @@ run_session() {
             if cp "$sentinel" "$sb/node-sentinel.captured" 2>/dev/null; then
                 sed 's/^/node      sentinel: /' "$sb/node-sentinel.captured" >&2 || true
             fi
+            node_port=$(node_port_from_sentinel "$sb/node-sentinel.captured")
+            # The sentinel is written after the node picks its ports; give `lsof` the same short
+            # grace before sampling, so the during-snapshot is not taken ahead of the bind.
+            local k=0
+            while [ "$k" -lt 20 ] && [ -n "$node_port" ] && ! listen_ports | grep -qx "$node_port"; do
+                k=$((k + 1))
+                sleep 0.1
+            done
+            listen_ports >"$sb/listen.during"
+            say "listen    port ${node_port:-?} sampled during the turn ($(wc -l <"$sb/listen.during" | tr -d ' ') listening)"
         fi
         if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
             kill -9 "$turn_pid" 2>/dev/null || true
@@ -418,7 +456,11 @@ run_session() {
     say "turn      exit 0; transcript $out"
     classify_transcript "$out" || die "the turn's transcript did not carry a dispatched, answered sage_recall (findings above)"
 
-    if [ "$seen_node" = 0 ]; then
+    # The gate reads the CAPTURED COPY, never the live path. Teardown removes the live sentinel when
+    # the last attacher exits, so a `-f "$sentinel"` test after the turn could never pass; this
+    # asserts "we observed it at least once", which teardown cannot beat. The teardown arm below is
+    # the one place that reads the live path, and it does so on purpose: its claim IS the removal.
+    if [ "$seen_node" = 0 ] || [ ! -s "$sb/node-sentinel.captured" ]; then
         # The answered recall above says A Jack-owned node served the call; it does NOT say the
         # sentinel file was written. Those are separate bootstrap steps, so this path must leave
         # the evidence that tells them apart: does the config home exist, is it empty, and what
@@ -432,6 +474,19 @@ run_session() {
         fi
         die "Jack's node sentinel never appeared at $sentinel — the turn ran without starting its own node"
     fi
+
+    # ---- the answering node is Jack's OWN: tie it to a port, not to a file that existed ----------
+    [ -n "$node_port" ] ||
+        die "the captured sentinel records no addr, so the answering node cannot be tied to a port ($sb/node-sentinel.captured)"
+    if grep -qx "$node_port" "$sb/listen.before"; then
+        sed 's/^/  before: /' "$sb/listen.before" >&2 || true
+        die "port $node_port (Jack's recorded addr) was ALREADY listening before the turn — the recall may have been answered by an ambient node, not Jack's own"
+    fi
+    if ! grep -qx "$node_port" "$sb/listen.during"; then
+        sed 's/^/  during: /' "$sb/listen.during" >&2 || true
+        die "port $node_port (Jack's recorded addr) was never in LISTEN while the turn ran — the sentinel and the listener disagree"
+    fi
+    say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
 
     # Teardown: the LAST attacher's exit stops the node and removes the sentinel. Give the detach a
     # short bounded grace (the process may be mid-exit), then assert the removal rather than assume it.
