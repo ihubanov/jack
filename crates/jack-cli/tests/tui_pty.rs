@@ -2345,7 +2345,7 @@ fn submit_sel_turn(sess: &Session) {
     );
 }
 
-/// GATE 47 (#351a) — a selection belongs to the TEXT, not the screen: scroll ten rows while the
+/// GATE 64 (#351a) — a selection belongs to the TEXT, not the screen: scroll ten rows while the
 /// button is held and the copied span is unchanged, because the endpoints keep naming transcript
 /// content.
 ///
@@ -2353,7 +2353,7 @@ fn submit_sel_turn(sess: &Session) {
 /// moving end at whatever content is under it now, which is correct, but would make this gate
 /// measure the pointer rather than the anchor.
 #[test]
-fn gate47_a_selection_stays_on_its_text_across_a_scroll() {
+fn gate64_a_selection_stays_on_its_text_across_a_scroll() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
@@ -2384,13 +2384,13 @@ fn gate47_a_selection_stays_on_its_text_across_a_scroll() {
     );
 }
 
-/// GATE 48 (#351b) — a drag held past the pane's bottom edge scrolls the view and the copy spans
+/// GATE 65 (#351b) — a drag held past the pane's bottom edge scrolls the view and the copy spans
 /// more than one screen.
 ///
 /// The view is pinned mid-history first, so there IS newer content below the pane to scroll into;
 /// 40 drag events walk it to the tail while the moving end stays on the bottom edge.
 #[test]
-fn gate48_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
+fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
@@ -2432,11 +2432,11 @@ fn gate48_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
     );
 }
 
-/// GATE 49 (#351c) — the wheel during a held drag EXTENDS the selection: it scrolls the pinned
+/// GATE 66 (#351c) — the wheel during a held drag EXTENDS the selection: it scrolls the pinned
 /// view and the moving end rides the edge, so the copy gains lines that were above the pane when
 /// the drag began.
 #[test]
-fn gate49_wheel_during_a_drag_extends_the_selection() {
+fn gate66_wheel_during_a_drag_extends_the_selection() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
