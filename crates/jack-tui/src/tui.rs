@@ -293,6 +293,13 @@ struct ToolMember {
     failed: bool,
     /// How long the call took, summed for the run's `12.4s`.
     elapsed: Duration,
+    /// Reasoning that arrived between this call and the one before it (#358).
+    ///
+    /// A single collapsed `▸ thought` row used to end adjacency, so a turn of eight calls with a
+    /// thought between each drew eight summary rows instead of one — the operator's complaint
+    /// (done-when (a): *one* summary row). The run absorbs those blocks: collapsed it stays one
+    /// row, and expanding it draws the thoughts back in their place.
+    pre: Vec<ThinkingBlock>,
 }
 
 /// A **run** of consecutive tool calls between two pieces of Jack's prose (#358) — the transcript's
@@ -2231,13 +2238,14 @@ impl<B: Backend> TuiUi<B> {
                 style(Tone::Plain),
             )));
         }
-        let member = ToolMember {
+        let mut member = ToolMember {
             header,
             body: body_rows,
             error_preview: preview_rows,
             name: tool.clone().unwrap_or_default(),
             failed: matches!(outcome, crate::ToolOutcome::Error { .. }),
             elapsed,
+            pre: Vec::new(),
         };
         // The pager carries the same body, so `ctrl+g` shows the identical output.
         let pager = CardPager {
@@ -2252,40 +2260,118 @@ impl<B: Backend> TuiUi<B> {
         // #358: consecutive calls between two pieces of prose become ONE run with one summary row.
         // A run starts where the previous one ended and nothing has been drawn since — any prose,
         // notice or error ends adjacency, which is exactly what "between two pieces of Jack prose"
-        // means. The splice is at the tail, so no later anchor moves.
+        // means. Committed reasoning does NOT end it: a thought between two calls is absorbed into
+        // the run, because done-when (a) asks for one summary row for a turn of calls *and*
+        // reasoning. The splice is at the tail, so no later anchor moves.
+        // Lock order matches `splice_block`: reasoning, then runs, then the transcript, then anchors.
+        let mut thoughts = self.thinking_blocks.lock().unwrap();
         let mut runs = self.tool_runs.lock().unwrap();
+        let mut thinking_start = self.thinking_start.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
+        let mut assistant_start = self.assistant_start.lock().unwrap();
         let tail = t.len();
-        if let Some(run) = runs.last_mut().filter(|run| run.start + run.len == tail) {
+        let last = runs.len().checked_sub(1);
+        let merge = last.and_then(|i| {
+            let end = runs[i].start + runs[i].len;
+            (end <= tail).then_some((i, end))
+        });
+        // The rows a merge would swallow: exactly the committed thinking blocks that cover
+        // `end..tail`. A row no block covers — prose, a notice, an error preview — ends adjacency.
+        let covered = merge.and_then(|(i, end)| {
+            thinking_covering(&thoughts, end..tail).map(|indices| (i, indices))
+        });
+        if let Some((i, indices)) = covered {
+            // Remove last-first so the earlier indices stay valid, then restore arrival order.
+            let mut absorbed: Vec<ThinkingBlock> =
+                indices.iter().rev().map(|k| thoughts.remove(*k)).collect();
+            absorbed.reverse();
+            member.pre = absorbed;
+            let run = &mut runs[i];
             run.members.push(member);
             run.collapsed = run_collapsed(&run.members, &theme);
             run.inline = run_inline(&run.members, &theme);
-            run.full = run_full(&run.members);
+            run.full = run_full(&run.members, &theme);
             let next = if run.expanded {
                 run.inline.clone()
             } else {
                 run.collapsed.clone()
             };
-            t.splice(run.start..tail, next.iter().cloned());
+            let start = run.start;
+            drop(t.splice(start..tail, next.iter().cloned()));
             run.len = next.len();
+            // The span `start..tail` held the run PLUS any absorbed thinking rows; only anchors
+            // below it move.
+            let delta = next.len() as isize - (tail - start) as isize;
+            if delta != 0 {
+                for block in thoughts.iter_mut() {
+                    if block.start >= tail {
+                        block.start = (block.start as isize + delta).max(0) as usize;
+                    }
+                }
+                if *assistant_start >= tail {
+                    *assistant_start = (*assistant_start as isize + delta).max(0) as usize;
+                }
+                if *thinking_start >= tail {
+                    *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+                }
+            }
         } else {
+            // A thought that arrived BEFORE the first call of a turn belongs to the same reasoning
+            // run (#358): folding only the between-call ones leaves a stray `▸ thought` pill above
+            // the summary — the column the operator complained about. Absorb the contiguous blocks
+            // that end exactly at this call and start the run where the earliest one began.
+            let mut leading = Vec::new();
+            let mut cursor = tail;
+            for k in (0..thoughts.len()).rev() {
+                let end = thoughts[k].start + thoughts[k].len;
+                if end > cursor {
+                    continue;
+                }
+                if end < cursor {
+                    break;
+                }
+                leading.push(k);
+                cursor = thoughts[k].start;
+            }
+            leading.reverse();
+            if !leading.is_empty() {
+                member.pre = leading.iter().rev().map(|k| thoughts.remove(*k)).collect();
+                member.pre.reverse();
+            }
             let members = vec![member];
             let collapsed = run_collapsed(&members, &theme);
-            let start = tail;
+            let start = cursor;
             let len = collapsed.len();
-            t.extend(collapsed.iter().cloned());
+            drop(t.splice(start..tail, collapsed.iter().cloned()));
+            let delta = len as isize - (tail - start) as isize;
+            if delta != 0 {
+                for block in thoughts.iter_mut() {
+                    if block.start >= tail {
+                        block.start = (block.start as isize + delta).max(0) as usize;
+                    }
+                }
+                if *assistant_start >= tail {
+                    *assistant_start = (*assistant_start as isize + delta).max(0) as usize;
+                }
+                if *thinking_start >= tail {
+                    *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+                }
+            }
             runs.push(ToolRun {
                 start,
                 len,
                 collapsed,
                 inline: run_inline(&members, &theme),
-                full: run_full(&members),
+                full: run_full(&members, &theme),
                 expanded: false,
                 members,
             });
         }
-        drop(runs);
+        drop(assistant_start);
         drop(t);
+        drop(thinking_start);
+        drop(runs);
+        drop(thoughts);
         self.bump_transcript();
     }
 
@@ -3716,6 +3802,32 @@ fn tone_style(tone: Tone, theme: &Theme) -> Style {
     }))
 }
 
+/// The committed thinking blocks that cover `gap` **exactly**, in arrival order (#358).
+///
+/// A new call joins the previous run across reasoning, but only across reasoning: `None` means some
+/// row in the gap — prose, a notice, an error preview, or part of a block that starts above the gap
+/// — is not a thought, so adjacency ends and a new run starts. An empty gap is `Some(vec![])`, which
+/// is the ordinary adjacent-call case.
+fn thinking_covering(blocks: &[ThinkingBlock], gap: std::ops::Range<usize>) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut at = gap.start;
+    for (i, block) in blocks.iter().enumerate() {
+        if at >= gap.end {
+            break;
+        }
+        let end = block.start + block.len;
+        if end <= at {
+            continue; // entirely above the gap
+        }
+        if block.start > at {
+            return None; // a row the blocks do not cover
+        }
+        at = end;
+        indices.push(i);
+    }
+    (at >= gap.end).then_some(indices)
+}
+
 /// The **collapsed** rows of a tool run (#358): a single summary row, plus the first error lines
 /// of every failed member — the #336 rule that a failure explains itself without expanding.
 fn run_collapsed(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
@@ -3744,6 +3856,18 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let head = out.len();
     let mut hidden = 0usize;
     for member in members {
+        // Absorbed reasoning comes back first: the call it preceded, in arrival order (#358).
+        // The block was sealed to a one-line `▸ thought` pill while the run was collapsed;
+        // expanding the run is what lifts that, so the reasoning is drawn as text (#358).
+        for block in &member.pre {
+            for row in thinking_lines(&block.text, false, theme, block.elapsed) {
+                if out.len() - head < INLINE_CAP {
+                    out.push(row);
+                } else {
+                    hidden += 1;
+                }
+            }
+        }
         for row in member.error_preview.iter().chain(member.body.iter()) {
             if out.len() - head < INLINE_CAP {
                 out.push(row.clone());
@@ -3763,9 +3887,13 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
 
 /// The **full** detail of a run (#358): every member's header and every result row. The `ctrl+o`
 /// transcript view splices this in, so that view is never capped.
-fn run_full(members: &[ToolMember]) -> Vec<Line<'static>> {
+fn run_full(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for member in members {
+        for block in &member.pre {
+            // Same rule as the inline view: an expanded run shows the reasoning, not its pill.
+            out.extend(thinking_lines(&block.text, false, theme, block.elapsed));
+        }
         out.push(member.header.clone());
         out.extend(member.body.iter().cloned());
     }
@@ -4744,6 +4872,107 @@ mod tests {
             text.matches('\u{256d}').count(),
             1,
             "one fixed-height card fits the capped pane: \n{text}"
+        );
+    }
+
+    /// #358 done-when (a): a turn of calls **with reasoning between them** is still ONE summary
+    /// row. A committed thought used to end adjacency, so eight calls drew eight rows; the run now
+    /// absorbs the thoughts, and expanding it draws them back in their own place.
+    #[tokio::test]
+    async fn thinking_between_calls_does_not_split_the_run() {
+        let ui = TuiUi::new(TestBackend::new(100, 40));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Reasoning BEFORE the first call is the same run's reasoning: folding only the
+        // between-call blocks leaves this one as a stray pill above the summary (#358).
+        ui.emit(UiEvent::ThinkingDelta {
+            turn: 1,
+            text: "PONDERED_FIRST\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
+        for n in 1..=3 {
+            let call = format!("mt{n}");
+            ui.emit(UiEvent::ToolCallRequested {
+                turn: 1,
+                call_id: call.clone(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": format!("echo THOUGHT_CALL_{n}")}),
+            })
+            .await;
+            ui.emit(UiEvent::ToolCallFinished {
+                call_id: call,
+                outcome: crate::ToolOutcome::Ok {
+                    content: "THOUGHT_OUT\n".into(),
+                    data: None,
+                },
+            })
+            .await;
+            if n < 3 {
+                ui.emit(UiEvent::ThinkingDelta {
+                    turn: 1,
+                    text: "PONDERED_BETWEEN\n".into(),
+                })
+                .await;
+                ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
+            }
+        }
+        let text = frame(&ui);
+        assert_eq!(
+            text.matches("3 commands").count(),
+            1,
+            "reasoning between calls must NOT split the run (#358): \n{text}"
+        );
+        assert!(
+            !text.contains("echo THOUGHT_CALL_1") && !text.contains("echo THOUGHT_CALL_3"),
+            "the collapsed run hides its per-call headers: \n{text}"
+        );
+        assert!(
+            !text.contains("PONDERED_BETWEEN") && !text.contains("PONDERED_FIRST"),
+            "absorbed reasoning is hidden while the run is collapsed: \n{text}"
+        );
+        assert_eq!(
+            text.matches("\u{25b8} thought").count(),
+            0,
+            "no thought pill survives outside the run, not even a leading one: \n{text}"
+        );
+        {
+            let runs = ui.tool_runs.lock().unwrap();
+            assert_eq!(runs.len(), 1, "one run, not one per thought: {runs:?}");
+            assert_eq!(runs[0].members.len(), 3);
+            assert_eq!(
+                runs[0].members[0].pre.len(),
+                1,
+                "the thought before the first call leads the run"
+            );
+            assert_eq!(
+                runs[0].members[1].pre.len(),
+                1,
+                "each thought lands on the call it preceded"
+            );
+        }
+        assert!(
+            ui.thinking_blocks.lock().unwrap().is_empty(),
+            "absorbed thoughts leave the standalone block table (no double draw)"
+        );
+        // Expanding the run draws the reasoning back between the calls. The inline view is the
+        // summary plus result rows by contract (#358), so it carries the absorbed reasoning and
+        // never the per-call headers; the headers are asserted in the `ctrl+o` full view below.
+        assert!(ui.toggle_block(BlockRef::Run(0)));
+        let expanded = frame(&ui);
+        assert!(
+            expanded.contains("PONDERED_FIRST") && expanded.contains("PONDERED_BETWEEN"),
+            "the inline expansion draws the absorbed reasoning as text: \n{expanded}"
+        );
+        assert_eq!(
+            expanded.matches("\u{25b8} thought").count(),
+            0,
+            "an expanded run shows the reasoning itself, never its pill (#358): \n{expanded}"
+        );
+        ui.toggle_transcript_screen();
+        let full = frame(&ui);
+        assert!(
+            full.contains("echo THOUGHT_CALL_1") && full.contains("echo THOUGHT_CALL_3"),
+            "the ctrl+o full view shows the calls the run absorbed: \n{full}"
         );
     }
 
