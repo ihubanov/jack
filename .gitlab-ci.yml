@@ -1679,7 +1679,12 @@ bundle-smoke-macos:
 #
 # `--lib` is scoping, not laziness: the pty suites under `tests/` are a different harness with
 # waits that are unbounded on this platform (#254), and runner 6 is a single machine behind a
-# live queue. `timeout` is the runner's protection — a hung darwin test must not eat the only Mac.
+# live queue.
+# The bound is a WATCHDOG SUBSHELL, not `timeout`: macOS ships no `timeout` binary and the first
+# run of this job proved it (`bash: line 206: timeout: command not found`, rc=127, job 112471).
+# The run printed UNMEASURED rather than a false green, which is the guard working — but a bound
+# must not depend on a command the platform does not have. `kill -9` on the test child is what
+# keeps a hung darwin test from eating the only Mac.
 # The exit status is PROPAGATED: a red here is a visible yellow, never a silent green.
 test-macos-census:
   extends: .macos-job
@@ -1697,16 +1702,23 @@ test-macos-census:
     - sw_vers
     - uname -m
     - 'rustc --version || true'
+    - 'cargo --version || echo "NO CARGO ON PATH — the census cannot run, and that is the finding"'
     - 'python3 --version || true'
     - |
       set +e
-      timeout 1200 cargo test -p jack-peer -p jack-cli --lib --no-fail-fast 2>&1 | tee macos-test.log
-      rc=$?
-      echo "test-macos-census: cargo test rc=$rc (124 means the timeout fired — that is itself a finding, not a pass)"
+      cargo test -p jack-peer -p jack-cli --lib --no-fail-fast > macos-test.log 2>&1 &
+      test_pid=$!
+      ( sleep 1200; kill -9 "$test_pid" 2>/dev/null ) &
+      watchdog_pid=$!
+      wait "$test_pid"; rc=$?
+      kill "$watchdog_pid" 2>/dev/null
+      echo "test-macos-census: cargo test rc=$rc (137 = the 1200s watchdog fired: a HANG, not a pass; 127 = cargo missing)"
       echo "--- per-suite result lines:"
       grep -E '^test result:' macos-test.log || echo "UNMEASURED: no 'test result:' line — the suite never produced a verdict"
       echo "--- failing arms:"
       grep -E '^test .* FAILED|panicked at' macos-test.log | head -40 || echo "(none)"
+      echo "--- log tail:"
+      tail -n 40 macos-test.log
       exit $rc
   artifacts:
     when: always
