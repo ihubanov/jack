@@ -10,12 +10,15 @@
 //! forgot the namespace, both chunks would score identically and surface together, so the
 //! assertions below would go RED. A test that cannot fail on a broken namespace proves nothing.
 //!
-//! Three arms, all required:
+//! Four arms, all required:
 //! 1. a query in model M **hits** rows written under M;
-//! 2. a query in model M **misses** rows written under another model;
+//! 2. a query in model M **misses** rows written under another model (in a store that also has a
+//!    same-model row, so the arm is not vacuous);
 //! 3. a **legacy** store written with no namespace field still answers a scoped query — its rows
-//!    are wildcards, never invisible, never backfilled. Arm 3 is the migration arm: arms 1-2 alone
-//!    can be greened by a naive "scope everything to the empty namespace" bug.
+//!    are wildcards, never invisible, never backfilled (the migration arm);
+//! 4. a row with an **explicit, non-NULL** namespace M2 **misses** a query in M — the negative
+//!    control a permissive `namespace = M OR NULL OR everything` predicate cannot pass, in a
+//!    store of its own so no same-model row can mask a match-all bug.
 
 use std::path::PathBuf;
 
@@ -143,8 +146,67 @@ fn a_query_never_hits_another_models_vector() {
     );
 }
 
-/// Control for the test above: the exclusion is the NAMESPACE, not `k` or the fusion returning a
-/// single hit — two chunks in ONE namespace are both returned.
+/// **Arm 4 — the negative control a permissive predicate cannot pass.** This store was written
+/// AFTER the namespace field existed and holds exactly ONE row, explicitly scoped to another
+/// model. Its text AND its vector match a query in M perfectly, so the only reason to return it is
+/// a predicate that also admits foreign namespaces (`namespace = M OR NULL OR everything`).
+///
+/// Distinct from arm 2 by construction: arm 2's store also holds a same-model row, so it proves
+/// *selection*; this store has no same-model row, so an empty result is the only correct answer and
+/// "return everything" cannot look right.
+#[test]
+fn an_explicit_foreign_namespace_row_misses_a_scoped_query() {
+    let dir = tmpdir("foreign-only");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let q = [1.0f32, 0.0, 0.0];
+    let row = serde_json::json!({
+        "id": "other", "text": "shared passage", "vec": [1.0, 0.0, 0.0], "model": MODEL_B
+    });
+    std::fs::write(dir.join("chunks.jsonl"), format!("{row}\n")).expect("write row");
+
+    let store = open_vector_store(&dir);
+    assert_eq!(
+        unnamespaced_rows(&store),
+        0,
+        "the row carries an EXPLICIT namespace, so it is not a legacy wildcard"
+    );
+    assert_eq!(store.chunks.len(), 1);
+
+    let miss = search(
+        &store,
+        Some(QueryVector {
+            vec: &q,
+            model: MODEL_A,
+        }),
+        "shared passage",
+        5,
+    );
+    assert!(
+        miss.is_empty(),
+        "a row explicitly scoped to {MODEL_B} must MISS {MODEL_A}'s query even though its text \
+         and vector match — a match-all predicate returns it here: {miss:?}"
+    );
+
+    // The same row IS found under its own model: the miss above is scoping, not absence.
+    let hit = search(
+        &store,
+        Some(QueryVector {
+            vec: &q,
+            model: MODEL_B,
+        }),
+        "shared passage",
+        5,
+    );
+    let ids: Vec<&str> = hit.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["other"],
+        "the row is present and matchable under {MODEL_B}"
+    );
+}
+
+/// Control for the same-model/cross-model pair: the exclusion is the NAMESPACE, not `k` or the
+/// fusion returning a single hit — two chunks in ONE namespace are both returned.
 #[test]
 fn both_chunks_of_one_namespace_rank_together() {
     let fx = fixture();
