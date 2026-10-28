@@ -7446,6 +7446,8 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     let prose = text_turn_body("G70_PROSE");
     let solo = tool_use_turn_body("g70_solo", "Bash", "{\"command\":\"echo G70_SOLO\"}");
     let think = thinking_turn_body("G70_REASONING", "G70_ANSWER");
+    // ONE body per request and a text body ENDS the turn, so the sequence needs TWO prompts: the
+    // first turn's prose is also what breaks the runs, leaving the solo call in a run of its own.
     let base = serve_seq(vec![tool_a, tool_b, prose, solo, think]);
     let sess = Session::start(&base, &temp_home());
     await_or_block!(
@@ -7459,18 +7461,39 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains("G70_ANSWER") && g.contains("2 commands") && g.contains("thought")
+            g.contains("G70_PROSE") && g.contains("2 commands")
         }),
-        "the turn never collapsed into pills (#358):\n{}",
+        "the first turn never collapsed its run (#358):\n{}",
+        sess.grid_text()
+    );
+    // Second prompt — consumes the remaining two bodies.
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer did not come back for the second prompt:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"again");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G70_ANSWER")),
+        "the second turn never completed (#358):\n{}",
         sess.grid_text()
     );
     let collapsed = sess.grid_text();
-    for hidden in ["G70_ALPHA", "echo G70_SOLO", "G70_REASONING"] {
+    // The aggregate pill hides per-call headers, so `G70_ALPHA` can only be its RESULT row; the
+    // solo call is a ONE-member run and its collapsed row IS its `$` header, so the command is
+    // visible by design — only its result row is hidden.
+    for hidden in ["G70_ALPHA", "G70_REASONING"] {
         assert!(
             !collapsed.contains(hidden),
             "a collapsed block streamed {hidden} (#358):\n{collapsed}"
         );
     }
+    assert!(
+        collapsed.contains("echo G70_SOLO"),
+        "a solo run's collapsed row is its own header (#358):\n{collapsed}"
+    );
 
     // CLICK the aggregate pill: only that run opens. The reasoning pill and the solo call stay
     // folded, which is what makes this a per-row gate rather than a second Ctrl+O gate.
@@ -7494,8 +7517,14 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
         "the inline form must not bring back per-call headers (#358):\n{clicked}"
     );
     assert!(
-        !clicked.contains("G70_SOLO") && !clicked.contains("G70_REASONING"),
-        "the click expanded a block it did not name (#358):\n{clicked}"
+        !clicked.contains("G70_REASONING"),
+        "the click expanded the reasoning block it did not name (#358):\n{clicked}"
+    );
+    assert!(
+        !clicked
+            .lines()
+            .any(|line| line.contains('\u{23bf}') && line.contains("G70_SOLO")),
+        "the click expanded the solo run it did not name (#358):\n{clicked}"
     );
 
     // A second click on the same row collapses it again. The row is re-found rather than reused:
@@ -7512,6 +7541,16 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     await_or_block!(
         sess.wait_until(|s| !s.grid_text().contains("G70_ALPHA")),
         "a second click did not collapse the run (#358):\n{}",
+        sess.grid_text()
+    );
+
+    // A click PARKS focus on the block it hit (that is what the row-toggle does), so clear it
+    // before grading the keyboard walk — otherwise the first `Tab` would start from `Run(0)` and
+    // the marker assertion below could pass on a marker the click, not the key, put there.
+    sess.send(&[0x1b]); // Esc — BlockKey::Clear
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("\u{25b6} 2 commands")),
+        "Esc did not clear the focus marker (#358):\n{}",
         sess.grid_text()
     );
 
