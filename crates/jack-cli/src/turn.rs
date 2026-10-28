@@ -996,12 +996,24 @@ async fn prepare(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #255/#348: the launch's effective mode is decided ONCE — it governs the permission engine
+    // below AND whether `JACK_PERM_DENY` contributes anything to the deny gate.
+    let mode = resolve_mode(permission_mode, skip_permissions);
+    // #348: ONE deny decision, shared by the advertised surface, the deferred pool, and dispatch.
+    // Before this, `--disallowed-tools` only edited the `ToolSet`: the two launchers live outside
+    // it, bridged MCP tools are called without the engine, and `find_tools` is registered after
+    // the removal — so the flag was inert for all four.
+    let denied = crate::toolsel::DeniedTools::resolve(
+        disallowed_tools,
+        mode == PermissionMode::BypassPermissions,
+    );
     // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
     // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
-    set.disallow(&crate::toolsel::denied_names(disallowed_tools));
+    set.disallow(denied.removed());
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
-    let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
+    let mut tools: Vec<ToolDefinition> =
+        crate::surface::advertised_tool_definitions(&set, denied.removed());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
@@ -1034,26 +1046,31 @@ async fn prepare(
         crate::builtin_mcp::Setting::Default => {
             let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
             builtin_defs = lazy.defs().to_vec();
-            tools.extend(builtin_defs.iter().cloned());
             builtin_mcp = Some(lazy);
         }
     }
+    // #348: a removed tool must be neither advertised nor POOLED — the deferred pool is built
+    // from this list, so an unfiltered pool would let `find_tools` re-register exactly what the
+    // launch removed.
+    crate::surface::without_removed(&mut mcp_defs, denied.removed());
+    crate::surface::without_removed(&mut builtin_defs, denied.removed());
+    tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
     // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.
     let selector = crate::deferred::arm(&mut set, &tools);
-    tools = crate::surface::advertised_tool_definitions(&set);
+    // `arm` registers `find_tools` AFTER the removal ran; re-apply it so
+    // `--disallowed-tools find_tools` is not silently undone (#348).
+    set.disallow(denied.removed());
+    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
     tools.extend(mcp_defs);
     tools.extend(builtin_defs);
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
 
-    // #255: the launch's permission mode is the behavioural control — resolved from
-    // `--permission-mode` (reconciled with `--no-guardrails`) and carried into the engine.
-    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(
-        resolve_mode(permission_mode, skip_permissions),
-        allowed_tools,
-    ));
+    // #255: the launch's permission mode is the behavioural control — resolved above, once,
+    // because the deny gate's bypass rule must agree with the engine's.
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(mode, allowed_tools));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
@@ -1196,6 +1213,9 @@ async fn prepare(
         Some(dynmem.clone()),
         Box::new(runner),
     );
+    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
+    // `find_tools` call is refused before any by-name intercept can run it.
+    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), runner));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1661,6 +1681,60 @@ pub(crate) fn route_read_payload(data: Option<Value>) -> (Option<Value>, Option<
     }
 }
 
+/// Refuses a denied tool call BEFORE any by-name intercept can run it (#348).
+///
+/// The `--disallowed-tools` removal only edits the `ToolSet`, and three call paths never read it:
+/// `AgentToolRunner` and `SendMessageRunner` intercept their own names ahead of the gated runtime,
+/// bridged MCP tools are called without consulting the permission engine, and `find_tools` is
+/// registered after the removal. This gate sits OUTSIDE every one of them, so one removal decision
+/// reaches a launcher, an MCP tool, and a re-registered loader alike.
+///
+/// It is placed outside deliberately: a-launcher refusal must be `is_error: true` and must NOT
+/// count as a hand-off (`dispatch::is_handoff_tool` only stands the directive down on success),
+/// which is exactly what a refused call at this seam produces.
+pub(crate) struct DenyRunner {
+    denied: crate::toolsel::DeniedTools,
+    /// The LIVE bypass toggle (`shift+tab`, interactive only): while set, `JACK_PERM_DENY` is
+    /// inert — the most permissive mode bypasses every permission rule — but a tool the launch
+    /// REMOVED stays removed, because a surface edit cannot be undone by a permission mode.
+    live_bypass: Option<Arc<AtomicBool>>,
+    inner: Box<dyn ToolRunner>,
+}
+
+impl DenyRunner {
+    pub(crate) fn new(denied: crate::toolsel::DeniedTools, inner: Box<dyn ToolRunner>) -> Self {
+        Self {
+            denied,
+            live_bypass: None,
+            inner,
+        }
+    }
+
+    pub(crate) fn with_live_bypass(mut self, bypass: Arc<AtomicBool>) -> Self {
+        self.live_bypass = Some(bypass);
+        self
+    }
+}
+
+#[async_trait]
+impl ToolRunner for DenyRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        let ignore_env = self
+            .live_bypass
+            .as_ref()
+            .is_some_and(|bypass| bypass.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(reason) = self.denied.refusal(tool, ignore_env) {
+            return ToolOutput {
+                content: reason,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        }
+        self.inner.run(call_id, tool, input).await
+    }
+}
+
 /// A [`ToolRunner`] that dispatches a bridged MCP tool by its `mcp__…` name, and falls through
 /// to the built-in permission-gated runtime otherwise.
 struct McpRunner {
@@ -1819,15 +1893,14 @@ fn engine_from_env_with_latch(
             plan_approved,
         };
     }
-    let mut rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    // #348: the names AND the refusal text come from `toolsel`, so the dispatch gate (which never
+    // sees this engine when it intercepts a launcher or an MCP call) answers byte-identically.
+    let mut rules: Vec<PermissionRule> = crate::toolsel::env_deny_names()
+        .into_iter()
         .map(|name| PermissionRule {
-            tool: name.to_string(),
+            tool: name.clone(),
             action: Decision::Deny {
-                reason: format!("Permission to use {name} has been denied (JACK_PERM_DENY)."),
+                reason: crate::toolsel::env_deny_reason(&name),
             },
             note: None,
         })
@@ -3221,5 +3294,126 @@ mod hook_event_tests {
         let fired = emitter.fired.lock().unwrap();
         let names: Vec<&str> = fired.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["UserPromptSubmit"]);
+    }
+}
+
+#[cfg(test)]
+mod deny_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    /// An inner runner that records every call it receives, so a test can tell a refusal at the
+    /// gate from a refusal deeper in the chain (or from a call that actually ran).
+    struct Recording(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl ToolRunner for Recording {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            self.0.lock().unwrap().push(tool.to_string());
+            ToolOutput {
+                content: format!("ran {tool}"),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    fn denied(removed: &[&str], env_denied: &[&str]) -> crate::toolsel::DeniedTools {
+        fn set(xs: &[&str]) -> BTreeSet<String> {
+            xs.iter().map(|x| (*x).to_string()).collect()
+        }
+        crate::toolsel::DeniedTools::from_parts(set(removed), set(env_denied))
+    }
+
+    /// #348 acceptance: the four names the flag was inert for are each refused BEFORE any inner
+    /// runner — including an MCP name with no registration anywhere, which is the case the
+    /// "consult the runner" shape cannot cover. `Agent`/`SendMessage` are intercepted by name
+    /// deeper in the chain and `find_tools`/the MCP bridge are reached without the gated runtime;
+    /// the gate sits outside all of them, so none of them can swallow the decision.
+    #[tokio::test]
+    async fn a_removed_tool_is_refused_before_any_intercept_and_never_reaches_inner() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = DenyRunner::new(
+            denied(
+                &[
+                    "Agent",
+                    "SendMessage",
+                    "find_tools",
+                    "mcp__does_not_exist__tool",
+                ],
+                &[],
+            ),
+            Box::new(Recording(seen.clone())),
+        );
+        for tool in [
+            "Agent",
+            "SendMessage",
+            "find_tools",
+            "mcp__does_not_exist__tool",
+        ] {
+            let out = gate.run("call-1", tool, &json!({})).await;
+            assert!(out.is_error, "{tool} must be refused");
+            assert_eq!(
+                out.content,
+                format!("No such tool available: {tool}"),
+                "a removed tool answers exactly like an unregistered one"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no refused call may reach the inner runner: {seen:?}"
+        );
+    }
+
+    /// Control arm: an allowed name still reaches the inner runner, so the assertions above are
+    /// not satisfied by a gate that refuses everything.
+    #[tokio::test]
+    async fn an_allowed_tool_still_reaches_the_inner_runner() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = DenyRunner::new(denied(&["Agent"], &[]), Box::new(Recording(seen.clone())));
+        let out = gate.run("call-2", "Bash", &json!({})).await;
+        assert!(!out.is_error);
+        assert_eq!(out.content, "ran Bash");
+        assert_eq!(*seen.lock().unwrap(), vec!["Bash".to_string()]);
+    }
+
+    /// `JACK_PERM_DENY` is a permission rule, not a removal: the tool stays advertised and the
+    /// refusal carries the engine's own text, so one denial never reads two ways.
+    #[tokio::test]
+    async fn an_env_denied_tool_is_refused_with_the_engine_text() {
+        let gate = DenyRunner::new(
+            denied(&[], &["SendMessage", "mcp__squire__x"]),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
+        );
+        for tool in ["SendMessage", "mcp__squire__x"] {
+            let out = gate.run("call-3", tool, &json!({})).await;
+            assert!(out.is_error);
+            assert_eq!(out.content, crate::toolsel::env_deny_reason(tool));
+        }
+    }
+
+    /// The interactive LIVE bypass (`shift+tab`) makes `JACK_PERM_DENY` inert mid-session but
+    /// cannot un-remove a tool the launch already dropped.
+    #[tokio::test]
+    async fn live_bypass_silences_the_env_half_but_not_a_removal() {
+        let bypass = Arc::new(AtomicBool::new(false));
+        let gate = DenyRunner::new(
+            denied(&["Agent"], &["SendMessage"]),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
+        )
+        .with_live_bypass(bypass.clone());
+
+        assert!(gate.run("c", "SendMessage", &json!({})).await.is_error);
+        bypass.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !gate.run("c", "SendMessage", &json!({})).await.is_error,
+            "live bypass makes the permission half inert"
+        );
+        assert!(
+            gate.run("c", "Agent", &json!({})).await.is_error,
+            "a launch removal survives the live bypass"
+        );
     }
 }

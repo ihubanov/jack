@@ -580,16 +580,39 @@ mod tests {
         );
     }
 
+    /// #348: `arm` registers `find_tools` AFTER the launch removal ran, so the flag is silently
+    /// undone unless the caller re-applies it. This pins both halves: the hazard is real (the set
+    /// carries the loader right after arming) and the re-apply removes it from set and request.
+    #[test]
+    fn a_removed_find_tools_is_reapplied_after_arming() {
+        let mut set = jack_tools::default_set_with_history(None);
+        let removed: BTreeSet<String> = ["find_tools".to_string()].into_iter().collect();
+        let mut catalogue = crate::surface::advertised_tool_definitions(&set, &removed);
+        let _selector = arm_with(&mut set, &catalogue, None);
+        assert!(
+            set.get("find_tools").is_some(),
+            "fail-before witness: arming re-registers the removed loader"
+        );
+        set.disallow(&removed);
+        catalogue = crate::surface::advertised_tool_definitions(&set, &removed);
+        assert!(
+            !catalogue.iter().any(|def| def.name == "find_tools"),
+            "the removal survives the arming re-registration"
+        );
+        assert!(set.get("find_tools").is_none());
+    }
+
     /// #310 / D3: the bytes the model is prompted with are the eager core plus exactly the
     /// tools loaded this turn — never a pooled tool's full description before it is loaded.
     #[tokio::test]
     async fn the_advertised_prompt_is_the_eager_core_plus_only_the_loaded_tools() {
         let mut set = jack_tools::default_set_with_history(None);
-        let catalogue_before_arm = crate::surface::advertised_tool_definitions(&set);
+        let catalogue_before_arm =
+            crate::surface::advertised_tool_definitions(&set, &BTreeSet::new());
         let selector = arm_with(&mut set, &catalogue_before_arm, None);
         // The same re-advertise `turn::prepare` does after arming, so `find_tools` is on the
         // list the request actually carries.
-        let catalogue = crate::surface::advertised_tool_definitions(&set);
+        let catalogue = crate::surface::advertised_tool_definitions(&set, &BTreeSet::new());
         let eager: BTreeSet<&str> = jack_tools::EAGER_CORE.iter().copied().collect();
 
         let bytes = |defs: &[&ToolDefinition]| -> usize {

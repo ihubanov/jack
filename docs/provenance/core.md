@@ -1079,6 +1079,34 @@ the sent requests, which is the same seam the #333 arm uses. (5) **`Read` outsid
 unchanged.** The live repro fell back to `Bash cat` because the scope gate refused the report paths;
 that gate is deliberate (`docs/spec/core/cli-surface.md` §3) and is not widened here.
 
+# Provenance — core — #348: a denied tool is absent from the request and refused at dispatch
+
+Observation-backed provenance for the #348 fix. Evidence rev is **`63966455`**, the code commit on
+this branch; every cite below is written as `path:LINE @ 63966455` and resolves at that rev. Base:
+`origin/main` **`008513c7`**, this branch's merge-base. The merge sha is **pending** (the MR is not
+merged).
+
+Observed behaviour, from the issue's own field report (self-review `research/jack-self-review`
+`_reports/s3-*.md`, indexed 2026-10-28): `--disallowed-tools Agent` and `JACK_PERM_DENY=Agent` had
+**no effect** — the tool stayed advertised in the request and its call still ran. The same held for
+`SendMessage`, for every bridged MCP/Squire tool, and for `find_tools`. The mechanism is Jack's own
+design (three by-name intercepts plus a post-removal registration); no reference execution produced
+a row here.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-28 | **A denied tool is absent from the request AND refused at dispatch, for `Agent`, `SendMessage`, an MCP tool and `find_tools`.** ONE decision value carries both halves: `toolsel::DeniedTools` (`crates/jack-cli/src/toolsel.rs:89 @ 63966455`) splits the *removal* half (`--disallowed-tools`: absent from the surface, answered exactly like an unregistered name) from the *permission* half (`JACK_PERM_DENY`: stays advertised, refused with the engine's own text — `env_deny_reason`, `crates/jack-cli/src/toolsel.rs:74 @ 63966455`), and `refusal` (`crates/jack-cli/src/toolsel.rs:143 @ 63966455`) is the single answer for a denied call. The surface takes the removal set in `advertised_tool_definitions` (`crates/jack-cli/src/surface.rs:50 @ 63966455`), so the launchers outside the `ToolSet` obey it; `turn::prepare` resolves the value once (`crates/jack-cli/src/turn.rs:1006 @ 63966455`) and the interactive launch mirrors it (`crates/jack-cli/src/interactive.rs:466 @ 63966455`). Dispatch routes through `DenyRunner` — OUTERMOST, ahead of every by-name intercept (`crates/jack-cli/src/turn.rs:1218 @ 63966455`, impl `:1720`) — which answers a denied call `is_error: true` without reaching the inner runner. The deferred pool is filtered before arming (`surface::without_removed`, `crates/jack-cli/src/surface.rs:78 @ 63966455`; call sites `crates/jack-cli/src/turn.rs:1055-1056 @ 63966455`) and the removal is RE-APPLIED after `deferred::arm` registers `find_tools` (`crates/jack-cli/src/turn.rs:1065 @ 63966455`; `--dump-tools` likewise `crates/jack-cli/src/dump.rs:776 @ 63966455`), so the loader cannot re-register what the flag dropped. The permission-mode bypass silences only the permission half: the interactive LIVE toggle makes `JACK_PERM_DENY` inert mid-session but cannot un-remove a launch removal (`live_bypass`, `crates/jack-cli/src/turn.rs:1707 @ 63966455`). The engine's `Deny` rules are built from the same names/text (`crates/jack-cli/src/turn.rs:1898 @ 63966455`), so one denial never reads two ways. | Dispatch seam `a_removed_tool_is_refused_before_any_intercept_and_never_reaches_inner` (`crates/jack-cli/src/turn.rs:3336 @ 63966455`): all four names are refused with the unregistered-name text and the inner `Recording` runner is asserted EMPTY. Control arm `an_allowed_tool_still_reaches_the_inner_runner` (`:3373`): an allowed name still runs, so the gate cannot pass by refusing everything. `an_env_denied_tool_is_refused_with_the_engine_text` (`:3385`): the permission half answers `env_deny_reason`. `live_bypass_silences_the_env_half_but_not_a_removal` (`:3400`): the toggle flips the env arm to allowed while `Agent` stays refused. Surface set-equality `the_removal_drops_exactly_the_named_launchers` (`crates/jack-cli/src/surface.rs:124 @ 63966455`): `before − named == after` over the advertised list, plus `removing_one_launcher_keeps_the_other` (`:147`) and the tui surface (`:175`). Pool filter `the_pool_filter_drops_exactly_the_removed_bridged_tools` (`crates/jack-cli/src/surface.rs:159 @ 63966455`). Arm/re-apply hazard `a_removed_find_tools_is_reapplied_after_arming` (`crates/jack-cli/src/deferred.rs:587 @ 63966455`): it first WITNESSES that arming re-registers the loader (the fail-before), then that the re-apply removes it from the set and the request. `toolsel` unit arms: two-source split (`the_two_deny_sources_keep_their_own_outcomes`), scoped `Bash(git:*)` entries are not removals, and the bypass split. Execution evidence **pending** at this rev: the branch pipeline measures the union, and this row is updated by the MR report when it terminals. | `docs/spec/core/cli-surface.md` §3 (permission modes: bypass short-circuits every rule; the removal is a surface edit, not a rule) | — (no reference behaviour reproduced; Jack design) |
+
+**Non-coverage / declared limits.** (1) The gate refuses by NAME. A tool registered under a new
+name after launch is not in the set and is not refused; the removal is a launch-time surface edit,
+which is what the flag's contract says. (2) `JACK_PERM_DENY` names are read once at launch (and
+once per `-p` turn) — a mid-session env change is not observed; the interactive live toggle is the
+supported way to widen mid-session, and it is deliberately one-way for the environment half only.
+(3) Scoped entries (`Bash(git:*)`) stay permission rules, not removals, because the reference's
+removal is name-granular; the scoped form is exercised by the existing permission engine. (4) The
+`DenyRunner` result carries no MCP-shaped blocks/transcript, so a refused call is a plain error
+tool result — the same shape the unregistered-name refusal already produced.
+
 # Provenance — core — #349 an output-style name cannot leave `output-styles/`
 
 **Provenance class: `observed` (of Jack's own binary).** Every cite below is written

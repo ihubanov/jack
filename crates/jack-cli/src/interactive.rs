@@ -460,13 +460,20 @@ pub async fn run_interactive(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #348: one deny decision for this session, shared by the advertised surface, the deferred
+    // pool, and the dispatch gate. The launch's bypass value only silences `JACK_PERM_DENY`; the
+    // removal half of `--disallowed-tools` applies in every mode (`DeniedTools::resolve`).
+    let denied = crate::toolsel::DeniedTools::resolve(
+        disallowed_tools,
+        skip_permissions || permission_mode == Some("bypassPermissions"),
+    );
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
-    set.disallow(&crate::toolsel::denied_names(disallowed_tools));
+    set.disallow(denied.removed());
     // #216: the interactive surface is the shared `set + Agent` list (no `SendMessage` — this path
     // wires no runner for it), built in `surface` so the builtin loop lives in exactly one place.
     // The `Agent` runner is wired to the real dispatcher below.
-    let mut tools = crate::surface::advertised_tool_definitions_interactive(&set);
+    let mut tools = crate::surface::advertised_tool_definitions_interactive(&set, denied.removed());
     // #247: the policy engine, wrapped so a `Decision::Ask` escalates to the open TUI instead of
     // failing closed. The ask channel is serviced by the driver loop below (`ask_rx`).
     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
@@ -540,15 +547,20 @@ pub async fn run_interactive(
         crate::builtin_mcp::Setting::Default => {
             let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
             builtin_defs = lazy.defs().to_vec();
-            tools.extend(builtin_defs.iter().cloned());
             builtin_mcp = Some(lazy);
         }
     }
+    // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
+    crate::surface::without_removed(&mut mcp_defs, denied.removed());
+    crate::surface::without_removed(&mut builtin_defs, denied.removed());
+    tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
     let selector = crate::deferred::arm(&mut set, &tools);
-    tools = crate::surface::advertised_tool_definitions_interactive(&set);
+    // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
+    set.disallow(denied.removed());
+    tools = crate::surface::advertised_tool_definitions_interactive(&set, denied.removed());
     tools.extend(mcp_defs);
     tools.extend(builtin_defs);
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
@@ -733,6 +745,15 @@ pub async fn run_interactive(
             live_output: Arc::clone(&live_output),
         }),
     );
+    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent` or MCP call is refused before
+    // the by-name intercept can run it. The live `shift+tab` bypass makes `JACK_PERM_DENY` inert
+    // mid-session; a removal made at launch stays removed.
+    let runner: Box<dyn jack_core::ToolRunner> = {
+        let inner = runner;
+        Box::new(
+            crate::turn::DenyRunner::new(denied.clone(), inner).with_live_bypass(bypass.clone()),
+        )
+    };
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
     // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
     let agent = Agent::new(
