@@ -7181,13 +7181,15 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
 /// the geometry — one pill, no per-call headers.
 #[test]
 fn gate67_prompt_runs_collapse_to_one_pill() {
-    // Three consecutive Bash calls with no prose between them: one run.
-    let body =
-        |cmd: &str| tool_use_turn_body("t1", "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"));
+    // Three consecutive Bash calls with no prose between them: one run. Each carries its own
+    // call id — the renderer keys cards by call id, so reusing one would merge the calls.
+    let body = |id: &str, cmd: &str| {
+        tool_use_turn_body(id, "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"))
+    };
     let base = serve_seq(vec![
-        body("PILL_A"),
-        body("PILL_B"),
-        body("PILL_C"),
+        body("pill_a", "PILL_A"),
+        body("pill_b", "PILL_B"),
+        body("pill_c", "PILL_C"),
         text_turn_body("PILL_ANSWER"),
     ]);
     let sess = Session::start(&base, &temp_home());
@@ -7322,9 +7324,12 @@ fn gate68_prompt_fold_is_reading_ordered() {
 #[test]
 fn gate69_ctrl_o_expands_everything_once() {
     let a = "GREASON_GLOBAL";
-    let tool_body = tool_use_turn_body("t1", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
+    // TWO calls, so the collapsed form is the aggregate pill and the expanded form is the per-call
+    // headers: with one call those two forms are identical and the gate would be vacuous.
+    let tool_a = tool_use_turn_body("g_a", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
+    let tool_b = tool_use_turn_body("g_b", "Bash", "{\"command\":\"echo GLOBAL_TOOL_2\"}");
     let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
-    let base = serve_seq(vec![tool_body, think_body]);
+    let base = serve_seq(vec![tool_a, tool_b, think_body]);
     let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -7339,15 +7344,21 @@ fn gate69_ctrl_o_expands_everything_once() {
         "the turn never completed (#358):\n{}",
         sess.grid_text()
     );
-    // Both surfaces are collapsed: a thought pill and a single-call header, no raw reasoning.
+    // Both surfaces are collapsed: the aggregate run pill and the thought pill, no raw reasoning
+    // and no per-call command headers.
     assert!(
         sess.grid_text().contains("thought"),
         "the reasoning fold is missing its pill (#358):\n{}",
         sess.grid_text()
     );
     assert!(
-        !sess.grid_text().contains(a),
-        "the reasoning text streamed expanded (#358):\n{}",
+        sess.grid_text().contains("2 commands"),
+        "the two-call run did not collapse to one aggregate pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(a) && !sess.grid_text().contains("echo GLOBAL_TOOL"),
+        "a collapsed surface streamed its raw content (#358):\n{}",
         sess.grid_text()
     );
 
