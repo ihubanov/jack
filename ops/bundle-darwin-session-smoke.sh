@@ -371,19 +371,29 @@ run_session() {
     # The watchdog AND the node witness in one loop: the sentinel must APPEAR while the turn runs
     # (the first attach started the node), and the loop is also the bound, so no `timeout` binary
     # is required on this host.
-    local elapsed=0 seen_node=0 timed_out=0
+    #
+    # Cadence is 0.1s, not 1s. The sentinel's whole life is the turn, and teardown removes it at
+    # exit: job 115488 measured the whole turn at ~1.06s, so a 1s sample can fall either side of a
+    # node that started AND was torn down between samples — that reads as "no own node" when a
+    # node did start. The content is captured the moment it appears, because the file is gone by
+    # the time this loop ends; a captured pid/port is direct proof of a Jack-started node, which
+    # a transient `-f` is not.
+    local seen_node=0 timed_out=0
+    local t0=$SECONDS
     while kill -0 "$turn_pid" 2>/dev/null; do
         if [ "$seen_node" = 0 ] && [ -f "$sentinel" ]; then
             seen_node=1
             say "node      sentinel appeared: $sentinel"
+            if cp "$sentinel" "$sb/node-sentinel.captured" 2>/dev/null; then
+                sed 's/^/node      sentinel: /' "$sb/node-sentinel.captured" >&2 || true
+            fi
         fi
-        elapsed=$((elapsed + 1))
-        if [ "$elapsed" -ge "$TURN_BOUND" ]; then
+        if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
             kill -9 "$turn_pid" 2>/dev/null || true
             timed_out=1
             break
         fi
-        sleep 1
+        sleep 0.1
     done
     local turn_rc=0
     wait "$turn_pid" 2>/dev/null || turn_rc=$?
@@ -409,6 +419,17 @@ run_session() {
     classify_transcript "$out" || die "the turn's transcript did not carry a dispatched, answered sage_recall (findings above)"
 
     if [ "$seen_node" = 0 ]; then
+        # The answered recall above says A Jack-owned node served the call; it does NOT say the
+        # sentinel file was written. Those are separate bootstrap steps, so this path must leave
+        # the evidence that tells them apart: does the config home exist, is it empty, and what
+        # did the turn itself write to stderr?
+        say "node      no sentinel observed at $sentinel while the turn ran — evidence follows"
+        ls -la "$home/.jack" >&2 2>/dev/null || say "node      $home/.jack does not exist"
+        ls -la "$home/.jack/sage" >&2 2>/dev/null || say "node      $home/.jack/sage does not exist"
+        sed 's/^/  /' "$out.err" >&2 || true
+        if [ -s "$rounds" ]; then sed 's/^/  rounds: /' "$rounds" >&2
+        else say "stubs     model round log is EMPTY — no request reached the model stub"
+        fi
         die "Jack's node sentinel never appeared at $sentinel — the turn ran without starting its own node"
     fi
 
