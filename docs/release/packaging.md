@@ -149,7 +149,11 @@ The gate consumes exactly:
 - macOS artifacts are **built but not published**: on every `*release-inputs` pipeline
   `build-macos` (on the `macos-arm64` runner, `--target aarch64-apple-darwin`) builds
   `jack-<tag>-macos-arm64.tar.gz`, and `bundle-smoke-macos` installs it under `env -i` and
-  executes the bundled `sage-gui` against the shipped pin check. Nothing uploads them —
+  executes the bundled `sage-gui` against the shipped pin check. Witnessed on a **main** push at
+  `25ee401b` (pipeline 7058): `build-macos` job 111963 and `bundle-smoke-macos` job 111964, both
+  `success`, so this paragraph is a measurement rather than a plan — the current tip has no
+  darwin row because its increment was docs-only (`docs/provenance/ci/357-macos-built-not-published.md`).
+  Nothing uploads them —
   `publish` ships only `jack-*-linux-x64`, so the registry carries linux-x64 alone and the
   shipped route in §1 is unchanged. Windows artifacts and code signing remain out of scope for
   M8 (plan §6.3 targets Linux first).
