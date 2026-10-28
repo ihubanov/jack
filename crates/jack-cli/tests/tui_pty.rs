@@ -2396,8 +2396,10 @@ fn submit_sel_turn(sess: &Session) {
     // spinner row leaves the status line when the turn finishes, and `AssistantTextDone` pushes
     // the one blank line that ends the exchange. A row read on either pre-final frame names its
     // NEIGHBOUR once the shift lands — the retest copied `SELROW_26` for an anchor read as
-    // `SELROW_25`, and gate66 saw two six-line wheel moves as five. Both settles are observable,
-    // so await them instead of sleeping, and let the gates read the frame the turn leaves behind.
+    // `SELROW_25`, and gate66 saw two six-line wheel moves as five. These gates find their press
+    // row by TEXT and press one frame later, so a read taken on the settling frame lands on the
+    // row ABOVE the one the press actually hits (#351/#358). Both settles are observable, so await
+    // them instead of sleeping, and let the gates read the frame the turn leaves behind.
     await_or_block!(
         sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
         "the turn never went idle:\n{}",
