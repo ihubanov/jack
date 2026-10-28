@@ -3385,7 +3385,7 @@ mod deny_tests {
     async fn an_env_denied_tool_is_refused_with_the_engine_text() {
         let gate = DenyRunner::new(
             denied(&[], &["SendMessage", "mcp__squire__x"]),
-            Box::new(Recording(std::sync::Mutex::new(Vec::new()))),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
         );
         for tool in ["SendMessage", "mcp__squire__x"] {
             let out = gate.run("call-3", tool, &json!({})).await;
@@ -3401,7 +3401,7 @@ mod deny_tests {
         let bypass = Arc::new(AtomicBool::new(false));
         let gate = DenyRunner::new(
             denied(&["Agent"], &["SendMessage"]),
-            Box::new(Recording(std::sync::Mutex::new(Vec::new()))),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
         )
         .with_live_bypass(bypass.clone());
 
