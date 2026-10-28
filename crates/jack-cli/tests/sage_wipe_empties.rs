@@ -732,6 +732,16 @@ fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
 /// observation this arm pins, and the reason the ETXTBSY hazard the rename helper defends against
 /// is a Linux-only hazard: this control is vacuous on darwin, and the arm says so out loud instead
 /// of deleting the Linux contract or forcing it green.
+///
+/// Two race controls in this file stay **non-witnessing on darwin**, stated here rather than left
+/// implicit: `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` and
+/// `installing_the_executable_in_process_never_poisons_a_concurrent_spawn` (lines `:508`/`:587`
+/// at this revision) both assert `busy == 0` over 200 execs, and neither is `#[cfg]`-gated, so
+/// both still run here. On darwin the cause each control is about — an open-for-write handle
+/// reaching the inode — cannot raise `ETXTBSY` at all, so their zero is true by absence of the
+/// cause, not by the fix holding under a live race. They still execute the reinstall path; they
+/// just stop being witnesses of that race on this platform. A darwin arm that witnesses it some
+/// other way is a separate item, not this one.
 #[cfg(target_os = "macos")]
 #[test]
 fn an_open_write_handle_does_not_stop_the_spawn_on_darwin() {
