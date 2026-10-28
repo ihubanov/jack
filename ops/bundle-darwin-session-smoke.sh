@@ -1,0 +1,622 @@
+#!/usr/bin/env bash
+# macOS bundle SESSION smoke (#357, final step) — one agent turn through the installed darwin
+# artifact, which starts Jack's OWN SAGE node and answers a `sage_recall` call through it.
+#
+# Why this exists, and why it is not `ops/bundle-smoke-darwin.sh` widened:
+#   * `bundle-smoke-darwin.sh` proves the ARTIFACT (Mach-O, installs from itself, `--version`,
+#     the shipped pin check). It never runs a turn, so it cannot see the three things the
+#     operator's acceptance names: a turn, Jack's own node, and recall.
+#   * `ops/bundle-session-smoke.sh` proves all three on Linux, but it is host-bound: it reads
+#     `/proc/net/tcp` for its 8791 preflight (no procfs on darwin) and bounds every shipped-binary
+#     invocation with coreutils `timeout` (absent on macOS — job 112471, rc=127). It also asserts
+#     the hunch/judge shape, and the darwin artifact is deliberately judge-less (install.sh refuses
+#     python3 < 3.10, and macOS system python3 is 3.9 — #269 A2).
+#
+# What this asserts, in the order a failure would surface:
+#   1. SHAPE — the artifact is the step-1 darwin bundle (jack + sage-gui + lock + pin check; no
+#      hunch.pyz, no bundle.lock), installs under `env -i` with its OWN installer, and both binaries
+#      are Mach-O arm64.
+#   2. SESSION — the installed `jack --print` runs ONE turn against a loopback model stub that asks
+#      for `sage_recall`. During that turn Jack's node sentinel appears under its own config home
+#      (the node was started by the first attach), the `sage_recall` tool call is DISPATCHED, and
+#      its result is not a transport error (an empty brain answering "no memories matched" is a
+#      PASS — a payload-shape assertion would red on a good install). After the last attacher
+#      exits, the sentinel is gone: the node was torn down with the turn, not leaked.
+#
+# The judge is absent BY DESIGN and its absence is not a hole here: every judge failure returns
+# `None` and the turn path treats that as "don't act" (jack-dynmem/src/judge.rs:18-20). This smoke
+# asserts the turn, not a judge verdict.
+#
+# Hermetic: every run gets a fresh HOME/config/TMPDIR under one mktemp sandbox; nothing reads or
+# writes the caller's Jack state. The node's port is whatever Jack allocates (recorded in its own
+# sentinel), so no port is hardcoded and nothing on the runner's 8791 is touched.
+#
+# Usage:
+#   ops/bundle-darwin-session-smoke.sh <artifact.tar.gz> [--keep]
+#   ops/bundle-darwin-session-smoke.sh --self-test      # fabricated shapes; no bundle, no run
+# Env: JACK_BUNDLE_ARTIFACT instead of the positional argument.
+# Exit: 0 PASS, 1 FAIL (named arm), 2 usage, 3 PREFLIGHT REFUSED, 4 ARM REFUSED.
+#
+# Token vocabulary is shared with ops/bundle-session-smoke.sh so one CI classifier serves both:
+#   SMOKE PREFLIGHT REFUSED <reason>   before any arm — environment/invocation, no verdict (rc 3)
+#   SMOKE ARM <n> FAIL <text>          arm n ran and its assertion did not hold — PRODUCT (rc 1)
+#   SMOKE ARM <n> REFUSED <reason>     arm n never ran — host declined it (rc 4)
+#   SMOKE ARM <n> PASS                 per-arm progress
+#   SMOKE PASS                         terminal success
+
+set -euo pipefail
+
+PROG=bundle-darwin-session-smoke
+say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+
+TOKEN_LOG="${SMOKE_TOKEN_LOG:-${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log}"
+tok() {
+    local line="SMOKE $*"
+    { printf '%s\n' "$line" >>"$TOKEN_LOG"; } 2>/dev/null || true
+    printf '%s\n' "$line" >&2
+}
+if ! : >"$TOKEN_LOG" 2>/dev/null; then
+    printf 'SMOKE PREFLIGHT REFUSED token log not writable: %s\n' "$TOKEN_LOG" >&2
+    exit 3
+fi
+
+ARM=0
+start_arm() { ARM=$1; }
+pass_arm() { tok "ARM $ARM PASS"; }
+die() { tok "ARM $ARM FAIL $1"; exit "${2:-1}"; }
+pre_refuse() { tok "PREFLIGHT REFUSED $1"; exit "${2:-3}"; }
+refuse() { tok "ARM $ARM REFUSED $1"; exit "${2:-4}"; }
+
+usage() { sed -n '/^set -euo pipefail$/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# sh/tar/install/mktemp/file/python3 live in these. Stated, never inherited: the smoke runs the
+# product under `env -i`, and an inherited PATH would make a green depend on the runner's shell.
+MIN_PATH="/usr/local/bin:/usr/bin:/bin"
+
+# ---------------------------------------------------------------------------------------------
+# portable helpers
+# ---------------------------------------------------------------------------------------------
+
+# bounded <secs> <cmd...> — a portable `timeout` for hosts that ship none. The watchdog polls once
+# a second and exits when the child dies, so it never orphans a `sleep` that would hold the job open
+# after cargo/jack already returned (the failure mode measured in job 112498). On expiry it kills
+# the child with -9 and returns 137, the same code a `timeout --kill` run reports.
+bounded() {
+    local bound="$1"
+    shift
+    "$@" &
+    local child=$! wd
+    (
+        i=0
+        while kill -0 "$child" 2>/dev/null; do
+            i=$((i + 1))
+            if [ "$i" -ge "$bound" ]; then
+                kill -9 "$child" 2>/dev/null
+                exit 1
+            fi
+            sleep 1
+        done
+    ) &
+    wd=$!
+    # ONE wait, captured: a second `wait` on the same pid would re-report a cached status, and a
+    # bare `wait` under `set -e` would abort the arm that was about to report its own result.
+    local rc=0
+    wait "$child" || rc=$?
+    kill "$wd" 2>/dev/null || true
+    wait "$wd" 2>/dev/null || true
+    return "$rc"
+}
+
+# listen_ports — the ports in LISTEN state, one per line, sorted. macOS ships `lsof` in /usr/sbin,
+# which MIN_PATH does not carry, so the binary is resolved rather than assumed on PATH. An empty
+# result is MEANINGFUL here (a quiet runner), so a missing `lsof` must be refused by the caller and
+# never read as "nothing is listening".
+LSOF_BIN="$(command -v lsof 2>/dev/null || true)"
+[ -n "$LSOF_BIN" ] || LSOF_BIN=/usr/sbin/lsof
+listen_ports() {
+    "$LSOF_BIN" -nP -iTCP -sTCP:LISTEN 2>/dev/null |
+        awk 'NR > 1 { print $9 }' | sed 's/.*://' | grep -E '^[0-9]+$' | sort -u || true
+}
+
+# node_port_from_sentinel <captured sentinel> — the REST port from the `addr` Jack recorded. The
+# sentinel is written by `sage_node.rs` as compact JSON: {"pid":…,"addr":"127.0.0.1:<port>",…}.
+node_port_from_sentinel() {
+    sed -n 's/.*"addr"[[:space:]]*:[[:space:]]*"[^"]*:\([0-9][0-9]*\)".*/\1/p' "$1" | head -1
+}
+
+# host_guard — the assertions below are claims about THIS platform, so a run elsewhere is a usage
+# error, never a verdict.
+host_guard() {
+    [ "$(uname -s)" = Darwin ] ||
+        pre_refuse "this smoke asserts macOS behaviour and must run on the macos-arm64 runner (uname -s = $(uname -s))" 2
+    [ "$(uname -m)" = arm64 ] ||
+        pre_refuse "runner is $(uname -m); the artifact under test is arm64" 2
+    command -v file >/dev/null 2>&1 ||
+        pre_refuse "no 'file' on this host — the Mach-O assertion cannot run" 2
+    command -v python3 >/dev/null 2>&1 ||
+        pre_refuse "no python3 on this host — the model stub and the transcript classifier cannot run (the PRODUCT does not need it; the harness does)" 2
+}
+
+# require_members <unpacked-dir> — the step-1 darwin member set, asserted in BOTH directions.
+require_members() {
+    local d="$1" f
+    [ -f "$d/install.sh" ] || die "artifact carries no install.sh — not a bundle artifact"
+    for f in jack sage-gui sage-version.lock ops/sage-pin-check.sh; do
+        [ -e "$d/$f" ] || die "artifact is missing $f — not the #357 darwin bundle"
+    done
+    for f in hunch.pyz bundle.lock; do
+        if [ -e "$d/$f" ]; then
+            die "artifact carries $f, but this smoke asserts the JUDGE-LESS darwin shape; widen these assertions in the change that adds the judge (#357)"
+        fi
+    done
+    return 0
+}
+
+# assert_macho <bin> <label>
+assert_macho() {
+    local bin="$1" what="$2" out
+    out="$(file "$bin")"
+    case "$out" in
+        *Mach-O*arm64*) say "shape     $what: Mach-O arm64" ;;
+        *) die "$what is not a Mach-O arm64 image: $out" ;;
+    esac
+}
+
+# classify_transcript <transcript.json> — exit 0 iff the turn dispatched `sage_recall` AND the
+# result came back without a transport error. Prints one line per finding. Python 3.9-safe on
+# purpose: the runner's system interpreter is 3.9 and this file must not need the 3.10 the bundled
+# judge would.
+classify_transcript() {
+    python3 - "$1" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    doc = json.load(open(path, encoding="utf-8"))
+except Exception as exc:  # noqa: BLE001 - an unreadable transcript is a FINDING, not a crash
+    print("transcript unreadable: %s" % exc)
+    raise SystemExit(1)
+
+uses = {}
+results = {}
+for msg in doc.get("messages", []):
+    for part in msg.get("content", []):
+        use = part.get("ToolUse")
+        if use:
+            uses[use.get("id")] = use.get("name")
+            print("tool call: %s (%s)" % (use.get("name"), use.get("id")))
+        res = part.get("ToolResult")
+        if res:
+            results[res.get("tool_use_id")] = res
+            text = json.dumps(res.get("content"))
+            print("tool result (%s): is_error=%s %s" % (
+                res.get("tool_use_id"), res.get("is_error"), text[:300]))
+
+recall_ids = [i for i, n in uses.items() if n == "sage_recall"]
+if not recall_ids:
+    print("no sage_recall tool call in the transcript (calls: %s)" % sorted(uses.values()))
+    raise SystemExit(1)
+
+bad = []
+for tid in recall_ids:
+    res = results.get(tid)
+    if res is None:
+        bad.append("no result for %s" % tid)
+        continue
+    if res.get("is_error"):
+        bad.append("result for %s is an ERROR" % tid)
+    text = json.dumps(res.get("content")).lower()
+    if "transport error" in text:
+        bad.append("result for %s carries a SAGE transport error" % tid)
+
+if bad:
+    for b in bad:
+        print("FAIL: %s" % b)
+    raise SystemExit(1)
+print("sage_recall dispatched and answered by a live node")
+PY
+}
+
+# ---------------------------------------------------------------------------------------------
+# the model stub — one tool step, then text. Written from the script so the artifact under test is
+# the only input and the stub cannot drift from the classifier beside it.
+# ---------------------------------------------------------------------------------------------
+write_model_stub() {
+    local dest="$1"
+    cat >"$dest" <<'PY'
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file, rounds_file = sys.argv[1], sys.argv[2]
+rounds = 0
+
+
+def sse(events):
+    return "".join("event: %s\ndata: %s\n\n" % (n, json.dumps(d)) for n, d in events)
+
+
+def tool_turn():
+    return sse([
+        ("message_start", {"type": "message_start", "message": {"id": "msg-1", "type": "message",
+            "role": "assistant", "content": [], "model": "smoke-model", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_recall", "name": "sage_recall",
+                              "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta",
+                      "partial_json": json.dumps({"query": "bundle session smoke"})}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+
+def text_turn():
+    return sse([
+        ("message_start", {"type": "message_start", "message": {"id": "msg-2", "type": "message",
+            "role": "assistant", "content": [], "model": "smoke-model", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "smoke turn complete"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 1, "output_tokens": 3}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_a):
+        pass
+
+    def do_POST(self):  # noqa: N802
+        global rounds
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        rounds += 1
+        try:
+            msgs = json.loads(body or b"{}").get("messages") or []
+        except ValueError:
+            msgs = []
+        # Stateless per REQUEST: the turn's first request asks for the recall tool, its follow-up
+        # answers text. One single-step turn, so no arm depends on a multi-step sequence.
+        payload = text_turn() if any(m.get("role") == "assistant" for m in msgs) else tool_turn()
+        raw = payload.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.wfile.flush()
+        with open(rounds_file, "a", encoding="utf-8") as fh:
+            fh.write("ROUND %d SENT %d\n" % (rounds, len(raw)))
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+}
+
+# ---------------------------------------------------------------------------------------------
+# the live arm
+# ---------------------------------------------------------------------------------------------
+TURN_BOUND=300
+
+# run_session <artifact> <sandbox-root>
+run_session() {
+    local art="$1" sb="$2"
+    local home="$sb/home" prefix="$sb/prefix" tdsb="$sb/tmp" unpack="$sb/artifact"
+    local work="$sb/work" stub="$sb/stub"
+    mkdir -p "$home" "$tdsb" "$unpack" "$work" "$stub"
+
+    # ---- arm 1: shape + install -------------------------------------------------------------
+    start_arm 1
+    tar -xzf "$art" -C "$unpack" || die "unpack failed: $art"
+    require_members "$unpack"
+    say "unpacked  jack, sage-gui, sage-version.lock, ops/sage-pin-check.sh (no judge — darwin shape)"
+
+    env -i HOME="$home" PATH="$MIN_PATH" TMPDIR="$tdsb" \
+        sh "$unpack/install.sh" --prefix "$prefix" ||
+        die "install.sh FAILED from the artifact alone (see its message above for the component)"
+    say "installed via the artifact's own install.sh"
+    [ -x "$prefix/bin/jack" ] || die "missing component: $prefix/bin/jack"
+    [ -x "$prefix/bin/sage-gui" ] || die "missing component: $prefix/bin/sage-gui"
+    assert_macho "$prefix/bin/jack" jack
+    assert_macho "$prefix/bin/sage-gui" sage-gui
+    pass_arm
+
+    # ---- arm 2: one turn, Jack's own node, recall -------------------------------------------
+    start_arm 2
+    write_model_stub "$stub/model_stub.py"
+
+    local rounds="$sb/model.rounds" port_file="$sb/model.port" model_url sentinel node_port=
+    : >"$rounds"
+    python3 "$stub/model_stub.py" "$port_file" "$rounds" >"$sb/model.log" 2>&1 &
+    local model_pid=$!
+    local i=0
+    while [ ! -s "$port_file" ]; do
+        i=$((i + 1))
+        if [ "$i" -ge 50 ] || ! kill -0 "$model_pid" 2>/dev/null; then
+            sed 's/^/  /' "$sb/model.log" >&2 || true
+            refuse "the model stub never published a port — the harness could not stand its backend up, so this turn asserts nothing"
+        fi
+        sleep 0.1
+    done
+    model_url="http://127.0.0.1:$(cat "$port_file")"
+    say "stub      model endpoint $model_url"
+
+    sentinel="$home/.jack/sage/jack-node.json"
+
+    # #188: the trust gate refuses a non-TTY run in a fresh directory BY DESIGN. Record trust first,
+    # with the SAME config home the turn will use, so the turn is not refused for a harness reason.
+    local trust_rc=0
+    bounded 120 env -i HOME="$home" JACK_CONFIG_DIR="$home/.jack" TMPDIR="$tdsb" \
+        PATH="$prefix/bin:$MIN_PATH" \
+        sh -c 'cd "$1" && "$2" --trust-workspace' _ "$work" "$prefix/bin/jack" \
+        >"$sb/trust.log" 2>&1 || trust_rc=$?
+    if [ "$trust_rc" -ne 0 ]; then
+        sed 's/^/  /' "$sb/trust.log" >&2 || true
+        refuse "could not record workspace trust for $work (rc=$trust_rc) — the #188 gate, so the turn cannot be run here"
+    fi
+    say "trust     $work recorded"
+
+    # ---- listener witness, pre-turn ---------------------------------------------------------
+    # A recall answered by an AMBIENT node would green the session arm while Jack started nothing
+    # (`sage_node.rs` has a fallback address, `JACK_NODE_ADDR`). So the port Jack records in its own
+    # sentinel must be ABSENT from the listener set sampled before the turn and PRESENT in the set
+    # sampled while it runs. Without the pre-turn set, "the recall was answered" is not "Jack's node
+    # answered", and the session arm degenerates into the transcript arm.
+    [ -x "$LSOF_BIN" ] ||
+        refuse "no lsof at $LSOF_BIN — the listener witnesses cannot be taken, so the node that answered cannot be shown to be Jack's own"
+    listen_ports >"$sb/listen.before"
+    say "listen    $(wc -l <"$sb/listen.before" | tr -d ' ') port(s) listening before the turn"
+
+    say "session   one jack turn through the shipped binary (starts Jack's own node)"
+    local out="$sb/turn.json"
+    (
+        cd "$work" && exec env -i \
+            HOME="$home" JACK_CONFIG_DIR="$home/.jack" TMPDIR="$tdsb" \
+            PATH="$prefix/bin:$MIN_PATH" \
+            JACK_BASE_URL="$model_url" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
+            JACK_SAGE_BIN="$prefix/bin/sage-gui" \
+            "$prefix/bin/jack" --print --output-format json \
+            "Recall anything you know about the bundle session smoke."
+    ) >"$out" 2>"$out.err" &
+    local turn_pid=$!
+
+    # The watchdog AND the node witness in one loop: the sentinel must APPEAR while the turn runs
+    # (the first attach started the node), and the loop is also the bound, so no `timeout` binary
+    # is required on this host.
+    #
+    # Cadence is 0.1s, not 1s. The sentinel's whole life is the turn, and teardown removes it at
+    # exit: job 115488 measured the whole turn at ~1.06s, so a 1s sample can fall either side of a
+    # node that started AND was torn down between samples — that reads as "no own node" when a
+    # node did start. The content is captured the moment it appears, because the file is gone by
+    # the time this loop ends; a captured pid/port is direct proof of a Jack-started node, which
+    # a transient `-f` is not.
+    local seen_node=0 timed_out=0
+    local t0=$SECONDS
+    while kill -0 "$turn_pid" 2>/dev/null; do
+        if [ "$seen_node" = 0 ] && [ -f "$sentinel" ]; then
+            seen_node=1
+            say "node      sentinel appeared: $sentinel"
+            if cp "$sentinel" "$sb/node-sentinel.captured" 2>/dev/null; then
+                sed 's/^/node      sentinel: /' "$sb/node-sentinel.captured" >&2 || true
+            fi
+            node_port=$(node_port_from_sentinel "$sb/node-sentinel.captured")
+            # The sentinel is written after the node picks its ports; give `lsof` the same short
+            # grace before sampling, so the during-snapshot is not taken ahead of the bind.
+            local k=0
+            while [ "$k" -lt 20 ] && [ -n "$node_port" ] && ! listen_ports | grep -qx "$node_port"; do
+                k=$((k + 1))
+                sleep 0.1
+            done
+            listen_ports >"$sb/listen.during"
+            say "listen    port ${node_port:-?} sampled during the turn ($(wc -l <"$sb/listen.during" | tr -d ' ') listening)"
+        fi
+        if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
+            kill -9 "$turn_pid" 2>/dev/null || true
+            timed_out=1
+            break
+        fi
+        sleep 0.1
+    done
+    local turn_rc=0
+    wait "$turn_pid" 2>/dev/null || turn_rc=$?
+    kill "$model_pid" 2>/dev/null || true
+
+    if [ "$timed_out" = 1 ]; then
+        sed 's/^/  /' "$out.err" >&2 || true
+        die "the shipped jack turn did not return within ${TURN_BOUND}s (killed; stderr above)"
+    fi
+    if [ "$turn_rc" -ge 128 ]; then
+        sed 's/^/  /' "$out.err" >&2 || true
+        refuse "the turn was killed by signal $((turn_rc - 128)) — external teardown, so it never made its assertion"
+    fi
+    if [ "$turn_rc" -ne 0 ]; then
+        sed 's/^/  /' "$out.err" >&2 || true
+        if [ -s "$rounds" ]; then sed 's/^/  rounds: /' "$rounds" >&2
+        else say "stubs     model round log is EMPTY — no request reached the model stub"
+        fi
+        die "the shipped jack turn FAILED (rc=$turn_rc; its stderr is above)"
+    fi
+
+    say "turn      exit 0; transcript $out"
+    classify_transcript "$out" || die "the turn's transcript did not carry a dispatched, answered sage_recall (findings above)"
+
+    # The gate reads the CAPTURED COPY, never the live path. Teardown removes the live sentinel when
+    # the last attacher exits, so a `-f "$sentinel"` test after the turn could never pass; this
+    # asserts "we observed it at least once", which teardown cannot beat. The teardown arm below is
+    # the one place that reads the live path, and it does so on purpose: its claim IS the removal.
+    if [ "$seen_node" = 0 ] || [ ! -s "$sb/node-sentinel.captured" ]; then
+        # The answered recall above says A Jack-owned node served the call; it does NOT say the
+        # sentinel file was written. Those are separate bootstrap steps, so this path must leave
+        # the evidence that tells them apart: does the config home exist, is it empty, and what
+        # did the turn itself write to stderr?
+        #
+        # A third shape is an AMBIENT node: `sage_node.rs` falls back to its compiled-in address
+        # (`JACK_NODE_ADDR`, 127.0.0.1:8097; :71) when no sentinel exists, so a node already
+        # listening there would answer the recall and leave no sentinel of Jack's. Say whether
+        # that port was LISTENing before the turn, so this red is decidable in one run.
+        if [ -f "$sb/listen.before" ] && grep -qx '8097' "$sb/listen.before"; then
+            say "node      FALLBACK: port 8097 (sage_node.rs JACK_NODE_ADDR) was LISTENING before the turn — the recall may have been answered by an AMBIENT node, not Jack's own"
+        fi
+        say "node      no sentinel observed at $sentinel while the turn ran — evidence follows"
+        ls -la "$home/.jack" >&2 2>/dev/null || say "node      $home/.jack does not exist"
+        ls -la "$home/.jack/sage" >&2 2>/dev/null || say "node      $home/.jack/sage does not exist"
+        sed 's/^/  /' "$out.err" >&2 || true
+        if [ -s "$rounds" ]; then sed 's/^/  rounds: /' "$rounds" >&2
+        else say "stubs     model round log is EMPTY — no request reached the model stub"
+        fi
+        die "Jack's node sentinel never appeared at $sentinel — the turn ran without starting its own node"
+    fi
+
+    # ---- the answering node is Jack's OWN: tie it to a port, not to a file that existed ----------
+    [ -n "$node_port" ] ||
+        die "the captured sentinel records no addr, so the answering node cannot be tied to a port ($sb/node-sentinel.captured)"
+    if grep -qx "$node_port" "$sb/listen.before"; then
+        sed 's/^/  before: /' "$sb/listen.before" >&2 || true
+        die "port $node_port (Jack's recorded addr) was ALREADY listening before the turn — the recall may have been answered by an ambient node, not Jack's own"
+    fi
+    if ! grep -qx "$node_port" "$sb/listen.during"; then
+        sed 's/^/  during: /' "$sb/listen.during" >&2 || true
+        die "port $node_port (Jack's recorded addr) was never in LISTEN while the turn ran — the sentinel and the listener disagree"
+    fi
+    say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
+
+    # Teardown: the LAST attacher's exit stops the node and removes the sentinel. Give the detach a
+    # short bounded grace (the process may be mid-exit), then assert the removal rather than assume it.
+    local gone=0 g=0
+    while [ "$g" -lt 15 ]; do
+        if [ ! -f "$sentinel" ]; then
+            gone=1
+            break
+        fi
+        g=$((g + 1))
+        sleep 1
+    done
+    [ "$gone" = 1 ] ||
+        die "the node sentinel survived ${g}s after the last attacher exited — the node leaked ($sentinel)"
+    say "node      torn down with the last attacher (sentinel removed)"
+    pass_arm
+
+    say "PASS: the darwin artifact installs, runs a turn, starts its own node, and recall works"
+    tok "PASS"
+}
+
+# ---------------------------------------------------------------------------------------------
+# self-test — prove the gates can go RED. No bundle, no turn, no darwin.
+# ---------------------------------------------------------------------------------------------
+self_test() {
+    local fails=0
+    ST_TMP="$(mktemp -d)"
+    trap 'rm -rf "${ST_TMP:-}"' EXIT
+    mkdir -p "$ST_TMP/missing" "$ST_TMP/full"
+    printf '#!/bin/sh\necho stub install\n' >"$ST_TMP/missing/install.sh"
+    chmod +x "$ST_TMP/missing/install.sh"
+    cp "$ST_TMP/missing/install.sh" "$ST_TMP/full/install.sh"
+    printf 'stub\n' >"$ST_TMP/full/hunch.pyz"
+
+    local tmp="$ST_TMP"
+    if ( require_members "$tmp/missing" ) >/dev/null 2>&1; then
+        echo "FAIL: an incomplete member set was accepted"; fails=$((fails + 1))
+    else
+        echo "ok:   RED — incomplete member set refused"
+    fi
+    if ( require_members "$tmp/full" ) >/dev/null 2>&1; then
+        echo "FAIL: a judge-bearing artifact was accepted by the darwin assertions"; fails=$((fails + 1))
+    else
+        echo "ok:   RED — judge-bearing shape refused"
+    fi
+
+    # Classifier fixtures: the assertion that can silently never run is the one worth a control.
+    cat >"$ST_TMP/good.json" <<'JSON'
+{"messages":[{"content":[{"ToolUse":{"id":"t1","name":"sage_recall","input":{"query":"q"}}}]},
+             {"content":[{"ToolResult":{"tool_use_id":"t1","is_error":false,
+                                        "content":"no memories matched this query"}}]}]}
+JSON
+    cat >"$ST_TMP/notool.json" <<'JSON'
+{"messages":[{"content":[{"ToolUse":{"id":"t1","name":"sage_backlog","input":{}}}]},
+             {"content":[{"ToolResult":{"tool_use_id":"t1","is_error":false,"content":"[]"}}]}]}
+JSON
+    cat >"$ST_TMP/err.json" <<'JSON'
+{"messages":[{"content":[{"ToolUse":{"id":"t1","name":"sage_recall","input":{"query":"q"}}}]},
+             {"content":[{"ToolResult":{"tool_use_id":"t1","is_error":true,
+                                        "content":"SAGE transport error: connection refused"}}]}]}
+JSON
+    cat >"$ST_TMP/none.json" <<'JSON'
+{"messages":[{"content":[{"ToolUse":{"id":"t1","name":"sage_recall","input":{"query":"q"}}}]}]}
+JSON
+
+    if ( classify_transcript "$tmp/good.json" ) >/dev/null 2>&1; then
+        echo "ok:   GREEN — an answered sage_recall is accepted (empty brain is not a failure)"
+    else
+        echo "FAIL: a healthy transcript was rejected"; fails=$((fails + 1))
+    fi
+    if ( classify_transcript "$tmp/notool.json" ) >/dev/null 2>&1; then
+        echo "FAIL: a transcript WITHOUT sage_recall was accepted"; fails=$((fails + 1))
+    else
+        echo "ok:   RED — missing sage_recall refused"
+    fi
+    if ( classify_transcript "$tmp/err.json" ) >/dev/null 2>&1; then
+        echo "FAIL: a transport-error result was accepted"; fails=$((fails + 1))
+    else
+        echo "ok:   RED — transport error refused"
+    fi
+    if ( classify_transcript "$tmp/none.json" ) >/dev/null 2>&1; then
+        echo "FAIL: a tool call with NO result was accepted"; fails=$((fails + 1))
+    else
+        echo "ok:   RED — unanswered tool call refused"
+    fi
+
+    if [ "$fails" -eq 0 ]; then
+        echo "SELF-TEST PASS: member set (both directions) and every transcript gate are load-bearing"
+        return 0
+    fi
+    echo "SELF-TEST FAIL: $fails case(s)"
+    return 1
+}
+
+ART="${JACK_BUNDLE_ARTIFACT:-}"
+KEEP=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --self-test) self_test; exit $? ;;
+        --keep)      KEEP=1; shift ;;
+        -h | --help) usage; exit 0 ;;
+        -*)          pre_refuse "usage error: unknown option '$1'" 2 ;;
+        *)           [ -z "$ART" ] || pre_refuse "usage error: more than one artifact given" 2
+                     ART=$1; shift ;;
+    esac
+done
+[ -n "$ART" ] || { usage; pre_refuse "no artifact given (usage: <artifact.tar.gz>)"; }
+[ -f "$ART" ] || pre_refuse "artifact not found: $ART — this smoke installs a REAL tarball, it builds nothing" 2
+
+host_guard
+
+SB="$(mktemp -d "${TMPDIR:-/tmp}/jack-bundle-darwin-session.XXXXXX")"
+cleanup() {
+    # Best-effort teardown so a red arm cannot leave a node running on the operator's machine.
+    if [ -x "${SB:-}/prefix/bin/jack" ] && [ -f "${SB:-}/home/.jack/sage/jack-node.json" ]; then
+        env -i HOME="$SB/home" JACK_CONFIG_DIR="$SB/home/.jack" PATH="$SB/prefix/bin:$MIN_PATH" \
+            TMPDIR="$SB/tmp" "$SB/prefix/bin/jack" sage stop >/dev/null 2>&1 || true
+    fi
+    if [ "$KEEP" = 1 ]; then say "sandbox kept at $SB"; else rm -rf "$SB"; fi
+}
+trap cleanup EXIT
+
+say "artifact  $ART"
+say "host      $(uname -s) $(uname -m)"
+run_session "$ART" "$SB"
