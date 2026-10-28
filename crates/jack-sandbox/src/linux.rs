@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use landlock::{
-    Access, AccessFs, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
-    RulesetCreatedAttr, ABI,
+    Access, AccessFs, BitFlags, PathBeneath, PathFd, PathFdError, Ruleset, RulesetAttr,
+    RulesetCreated, RulesetCreatedAttr, ABI,
 };
 use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
@@ -137,8 +137,11 @@ impl Sandbox for LinuxSandbox {
     fn mechanisms(&self) -> Mechanisms {
         Mechanisms {
             namespaces: probe_user_namespaces(),
-            landlock: match landlock_abi_version() {
-                Some(_) => Mechanism::Active,
+            // Name the level actually ACHIEVED (the crate's clamp of the kernel's ABI), never the
+            // assumed one: V1 omits Truncate/Refer, so the caller must be able to see an older,
+            // partially-enforcing level rather than a bare "active".
+            landlock: match effective_landlock_abi() {
+                Some(abi) => Mechanism::active(Some(format!("ABI V{abi}"))),
                 None => Mechanism::Inactive {
                     reason: "Landlock ABI unavailable (kernel < 5.13, or Landlock disabled)".into(),
                 },
@@ -269,17 +272,31 @@ fn make_mounts_private() -> io::Result<()> {
     }
 }
 
+/// The newest Landlock ABI this crate knows (and the running kernel enforces, clamped to it).
+///
+/// The ruleset is built for *this* level, not a pinned [`ABI::V1`]: V1 omits `Refer` (V2) and
+/// `Truncate` (V3), so a write-denied path would still be referable/truncatable — a green
+/// sandbox status over an unenforced boundary. A kernel below the crate's newest simply yields
+/// that older level (best effort); `None` means Landlock is unavailable.
+fn effective_landlock_abi() -> Option<ABI> {
+    // `ABI::from` clamps a newer kernel's level to the newest ABI this crate version knows.
+    landlock_abi_version().map(|v| ABI::from(v.min(i32::MAX as i64) as i32))
+}
+
 /// Build and self-restrict a Landlock ruleset for the given roots.
 ///
 /// Establishing the ruleset also sets `no_new_privs`, which the subsequent seccomp filter
 /// requires — so Landlock must run first.
 fn apply_landlock(read_roots: &[PathBuf], write_roots: &[PathBuf]) -> io::Result<()> {
-    let abi = ABI::V1;
+    // The newest ABI the running kernel supports (clamped to this crate's newest), never a
+    // pinned V1 — those rights include `Truncate`/`Refer` wherever the kernel provides them.
+    let abi = effective_landlock_abi()
+        .ok_or_else(|| io::Error::other("landlock ABI unavailable on this kernel"))?;
     let read_access = AccessFs::from_read(abi);
     let all_access = AccessFs::from_all(abi);
 
     let mut created = Ruleset::default()
-        .handle_access(AccessFs::from_all(abi))
+        .handle_access(all_access)
         .map_err(io_err)?
         .create()
         .map_err(io_err)?;
@@ -296,12 +313,13 @@ fn apply_landlock(read_roots: &[PathBuf], write_roots: &[PathBuf]) -> io::Result
     Ok(())
 }
 
-/// Add a `PathBeneath` rule, skipping a root that does not exist on this host.
+/// Add a `PathBeneath` rule, skipping **only** a root that does not exist on this host.
 ///
-/// Missing system roots (`/lib64`, `/etc/ld.so.preload`, …) are normal; skipping them keeps
-/// the ruleset valid. A missing *spec* root silently narrows confinement — noted for M2. A
-/// root that exists but cannot carry the requested access set (e.g. a file given directory
-/// rights) is a hard error rather than a silent skip.
+/// Missing system roots (`/lib64`, `/etc/ld.so.preload`, …) are normal, so `ENOENT` is skipped.
+/// Every other open failure (`EACCES`, `ELOOP`, `ENOTDIR`, …) is a hard error: a root that
+/// exists but cannot be opened would otherwise vanish from the ruleset silently, leaving a
+/// boundary that is not there. A root that carries the requested rights only partially (e.g. a
+/// file given directory rights) is still narrowed by `PathBeneath`, not skipped.
 fn add_beneath(
     created: RulesetCreated,
     root: &Path,
@@ -311,7 +329,21 @@ fn add_beneath(
         Ok(fd) => created
             .add_rule(PathBeneath::new(fd, access))
             .map_err(io_err),
-        Err(_) => Ok(created),
+        // Only ENOENT means "nothing to bind". Any other errno is a real boundary failure and
+        // must propagate, so a rule that silently did not exist can never read as a green run.
+        Err(PathFdError::OpenCall { source, .. })
+            if source.raw_os_error() == Some(libc::ENOENT) =>
+        {
+            Ok(created)
+        }
+        Err(PathFdError::OpenCall { source, .. }) => Err(io::Error::new(
+            source.kind(),
+            format!("landlock: cannot open root {}: {source}", root.display()),
+        )),
+        Err(e) => Err(io::Error::other(format!(
+            "landlock: cannot open root {}: {e}",
+            root.display()
+        ))),
     }
 }
 
@@ -464,7 +496,7 @@ fn probe_user_namespaces() -> Mechanism {
     let mut status: libc::c_int = 0;
     unsafe { libc::waitpid(pid, &mut status, 0) };
     if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-        Mechanism::Active
+        Mechanism::active(None)
     } else {
         let code = if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
@@ -497,7 +529,7 @@ fn probe_seccomp() -> Mechanism {
             ),
         }
     } else {
-        Mechanism::Active
+        Mechanism::active(None)
     }
 }
 
@@ -526,12 +558,100 @@ mod tests {
         LinuxSandbox.availability().is_available()
     }
 
+    /// A real (created, **not** applied) ruleset for exercising `add_beneath`. `create()` only
+    /// makes the ruleset fd; `restrict_self()` — which would confine this test process — is only
+    /// reached from the forked child in `apply_landlock`.
+    fn fresh_ruleset(abi: ABI) -> RulesetCreated {
+        Ruleset::default()
+            .handle_access(AccessFs::from_all(abi))
+            .unwrap()
+            .create()
+            .unwrap()
+    }
+
     #[test]
     fn backend_reports_availability() {
         let sb = LinuxSandbox;
         assert_eq!(sb.name(), "linux-landlock");
         // On a modern Linux CI host this should be Available; if not, the escape test is skipped.
         eprintln!("linux-sandbox availability: {:?}", sb.availability());
+    }
+
+    /// #353: the ruleset must be built for the kernel's newest ABI, not a pinned V1. V1 omits
+    /// `Refer` (V2) and `Truncate` (V3), so a write-denied path would stay referable/truncatable.
+    #[test]
+    fn effective_abi_tracks_the_kernel_and_is_not_pinned_to_v1() {
+        let Some(kernel) = landlock_abi_version() else {
+            eprintln!("skipping: Landlock unavailable on this host");
+            assert!(effective_landlock_abi().is_none());
+            return;
+        };
+        let effective = effective_landlock_abi().expect("a probed kernel ABI maps to a level");
+        let expected = ABI::from(kernel.min(i32::MAX as i64) as i32);
+        assert_eq!(effective, expected);
+        // The pre-fix code pinned ABI::V1; on any newer kernel this reds if the pin returns.
+        if kernel > 1 {
+            assert!(
+                effective >= ABI::V2,
+                "effective ABI V{effective} for kernel ABI {kernel}; V1 would omit Refer/Truncate"
+            );
+        }
+    }
+
+    /// #353: the mechanism report must name the level actually achieved, not a bare "active".
+    #[test]
+    fn mechanisms_name_the_achieved_landlock_abi() {
+        if !landlock_supported() {
+            eprintln!("skipping: Landlock unavailable on this host");
+            return;
+        }
+        let m = LinuxSandbox.mechanisms();
+        let detail = m
+            .landlock
+            .detail()
+            .unwrap_or_else(|| panic!("active landlock must name its ABI: {m:?}"));
+        let expected = format!("ABI V{}", effective_landlock_abi().unwrap());
+        assert_eq!(detail, expected.as_str());
+    }
+
+    /// #353: only `ENOENT` may skip a root. A root that exists but cannot be opened
+    /// (`ENOTDIR`, `ELOOP`, …) must hard-fail — the pre-fix `Err(_) => Ok` rule silently
+    /// dropped it, leaving a boundary that was not there.
+    #[test]
+    fn add_beneath_skips_only_a_missing_root() {
+        if !landlock_supported() {
+            eprintln!("skipping: Landlock unavailable on this host");
+            return;
+        }
+        let dir = unique_dir("jack-sbx-errno");
+        fs::create_dir_all(&dir).unwrap();
+        // ENOTDIR: a regular file used as a directory component.
+        let file = dir.join("file");
+        fs::write(&file, "x").unwrap();
+        let notdir = file.join("child");
+        // ELOOP: a self-referential symlink.
+        let loopdir = dir.join("loop");
+        std::os::unix::fs::symlink(&loopdir, &loopdir).unwrap();
+
+        let abi = effective_landlock_abi().unwrap();
+        let access = AccessFs::from_read(abi);
+
+        // POSITIVE CONTROL: a root that does not exist is skipped, not fatal (missing /lib64, …).
+        let missing = dir.join("absent");
+        assert!(
+            add_beneath(fresh_ruleset(abi), &missing, access).is_ok(),
+            "ENOENT must be skipped"
+        );
+
+        // HARD FAILURES: the path exists (or resolves) but cannot be opened.
+        for (name, path) in [("ENOTDIR", &notdir), ("ELOOP", &loopdir)] {
+            assert!(
+                add_beneath(fresh_ruleset(abi), path, access).is_err(),
+                "{name}: a non-ENOENT open error must hard-fail, not be silently skipped"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The spike's acceptance: a confined shell cannot read a file outside its declared roots,

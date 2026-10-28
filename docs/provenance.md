@@ -40,6 +40,7 @@ hand-written index over those rollups.
 | `plugins` | [`provenance/plugins.md`](provenance/plugins.md) |
 | `provider` | [`provenance/provider.md`](provenance/provider.md) |
 | `sage` | [`provenance/sage.md`](provenance/sage.md) |
+| `sandbox` | [`provenance/sandbox.md`](provenance/sandbox.md) |
 | `session` | [`provenance/session.md`](provenance/session.md) |
 | `tools` | [`provenance/tools.md`](provenance/tools.md) |
 | `tui` | [`provenance/tui.md`](provenance/tui.md) |
