@@ -510,6 +510,10 @@ run_session() {
         die "port $node_port (Jack's recorded addr) was ALREADY listening before the turn — the recall may have been answered by an ambient node, not Jack's own"
     fi
     if ! grep -qx "$node_port" "$sb/listen.during"; then
+        # Dump BOTH sets. The pre-turn set is what separates "an ambient node was already
+        # listening" from "Jack's node had not bound yet"; on 116993 only the during set was
+        # printed, and the ambient quartet was recoverable only by hand from the job trace.
+        sed 's/^/  before: /' "$sb/listen.before" >&2 || true
         sed 's/^/  during: /' "$sb/listen.during" >&2 || true
         # Say how hard we looked. "Never in LISTEN" off ONE snapshot is a claim the snapshot cannot
         # support (116993: the same turn answered `sage_recall` on this port); name the sample count
