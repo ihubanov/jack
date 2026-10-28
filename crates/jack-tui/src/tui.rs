@@ -30,10 +30,11 @@ use crate::tool_render::{self, Tone};
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui::Terminal;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -301,20 +302,39 @@ struct ThinkingBlock {
     text: String,
 }
 
-/// A transcript selection in **view-local** cells (#343): row 0 is the transcript pane's top
-/// visible row and column 0 its left edge. Local coordinates are what the drawn rows expose, so a
-/// selection maps to exactly the text the user saw — including a line the pane soft-wrapped.
+/// A selection endpoint in **transcript** coordinates (#351): the logical transcript line, the
+/// soft-wrap row inside it, and the column inside that wrapped row. Transcript coordinates are what
+/// makes a selection survive a scroll: the anchor names content, not a screen row, so the tinted
+/// range moves with the text and the copy can read a span that is no longer on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SelectionPoint {
+    /// Index into the transcript's logical lines.
+    line: usize,
+    /// The wrapped row within that line (0 = the line's first row).
+    wrap: u16,
+    /// Column within the wrapped row.
+    col: u16,
+}
+
+/// A transcript selection (#343, anchored by #351): two endpoints in transcript coordinates. The
+/// order they were dragged in is irrelevant; consumers sort them by [`SelectionPoint`]'s derived
+/// order, which is reading order.
 #[derive(Debug, Clone, Copy)]
 struct Selection {
     /// Where the drag began.
-    anchor: (u16, u16),
+    anchor: SelectionPoint,
     /// The moving end of the drag.
-    focus: (u16, u16),
+    focus: SelectionPoint,
 }
 
 /// One visible transcript row as last drawn (#343): one cell symbol per terminal column, plus
-/// whether the row continues the previous row's logical line (a soft wrap).
+/// whether the row continues the previous row's logical line (a soft wrap) and where the row sits
+/// in the transcript (#351), so a screen position can be mapped back to content.
 struct SelectionRow {
+    /// The transcript line this row was drawn from (#351).
+    line: usize,
+    /// The wrapped row inside that line: 0 is the line's own first row (#351).
+    wrap: u16,
     /// One entry per pane column. An empty symbol (the continuation cell of a wide glyph) is kept
     /// as [`CELL_CONTINUATION`] so a column index still addresses the same cell.
     cells: Vec<char>,
@@ -796,8 +816,23 @@ impl<B: Backend> TuiUi<B> {
     /// jump-to-live pill returns to the live tail.
     pub fn on_mouse(&self, hint: MouseHint) {
         match hint {
-            MouseHint::ScrollUp => self.scroll_up(3),
-            MouseHint::ScrollDown => self.scroll_down(3),
+            // #351: while a drag is held the wheel EXTENDS the selection instead of discarding
+            // it — it scrolls the pinned view and drags the moving end along the edge it moved
+            // toward, the same gesture as dragging past the pane edge.
+            MouseHint::ScrollUp => {
+                if self.selection.lock().unwrap().is_some() {
+                    self.selection_scroll(-3, true);
+                } else {
+                    self.scroll_up(3);
+                }
+            }
+            MouseHint::ScrollDown => {
+                if self.selection.lock().unwrap().is_some() {
+                    self.selection_scroll(3, false);
+                } else {
+                    self.scroll_down(3);
+                }
+            }
             MouseHint::Down(col, row) => {
                 if let Some(pill) = self.pill_rect() {
                     if row == pill.y && col >= pill.x && col < pill.x + pill.width {
@@ -805,7 +840,7 @@ impl<B: Backend> TuiUi<B> {
                         return;
                     }
                 }
-                if self.clamp_to_view(col, row).is_some() {
+                if self.view_point(col, row).is_some() {
                     self.selection_start(col, row);
                 } else {
                     self.click_composer(col);
@@ -923,25 +958,56 @@ impl<B: Backend> TuiUi<B> {
         })
     }
 
-    /// Map an absolute terminal cell to a local `(row, column)` inside the transcript pane, or
-    /// `None` when the cell is outside it (the composer, the status row, the header).
-    fn clamp_to_view(&self, col: u16, row: u16) -> Option<(u16, u16)> {
+    /// Map an absolute terminal cell to a [`SelectionPoint`] inside the transcript pane, or `None`
+    /// when the cell is outside it (the composer, the status row, the header).
+    fn view_point(&self, col: u16, row: u16) -> Option<SelectionPoint> {
         let view = self.selection_view.lock().unwrap();
         let v = view.as_ref()?;
         if v.rows.is_empty() || row < v.area.y || row >= v.area.y + v.area.height {
             return None;
         }
-        let r = (row - v.area.y).min(v.rows.len() as u16 - 1);
-        let c = col
+        let r = (row - v.area.y).min(v.rows.len() as u16 - 1) as usize;
+        let col = col
             .saturating_sub(v.area.x)
             .min(v.area.width.saturating_sub(1));
-        Some((r, c))
+        let row = &v.rows[r];
+        Some(SelectionPoint {
+            line: row.line,
+            wrap: row.wrap,
+            col,
+        })
+    }
+
+    /// The pane's first or last drawn row as a [`SelectionPoint`] (#351) — where a drag that runs
+    /// past the pane edge, or a wheel turned mid-drag, parks the moving end while the view scrolls.
+    fn view_edge_point(&self, top: bool, col: u16) -> Option<SelectionPoint> {
+        let view = self.selection_view.lock().unwrap();
+        let v = view.as_ref()?;
+        let row = if top { v.rows.first()? } else { v.rows.last()? };
+        Some(SelectionPoint {
+            line: row.line,
+            wrap: row.wrap,
+            col: col.min(v.area.width.saturating_sub(1)),
+        })
+    }
+
+    /// Move the pinned offset by `delta` rows (#351) without ever going live — a selection keeps
+    /// the view pinned even when it is dragged or wheeled back to the newest row, because going
+    /// live would clear it. Returns whether the frame moved.
+    fn scroll_pinned(&self, delta: isize) -> bool {
+        let (tail, _) = self.tail_bounds();
+        let mut off = self.scroll_offset.lock().unwrap();
+        let cur = off.unwrap_or(tail);
+        let next = (cur as isize + delta).clamp(0, tail as isize) as usize;
+        let moved = next != cur;
+        *off = Some(next);
+        moved
     }
 
     /// Begin a selection at an absolute terminal cell (#343). Starting it **pins the view** at its
     /// current offset, so output arriving mid-drag cannot move the text under the pointer.
     fn selection_start(&self, col: u16, row: u16) {
-        let Some(at) = self.clamp_to_view(col, row) else {
+        let Some(at) = self.view_point(col, row) else {
             return;
         };
         // Pin BEFORE publishing the selection, so the very next frame already holds position.
@@ -957,39 +1023,73 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
-    /// Extend the open selection to an absolute terminal cell (#343).
+    /// Extend the open selection to an absolute terminal cell (#343, auto-scroll #351). A drag
+    /// past the pane's top or bottom edge scrolls the view one row that way and parks the moving
+    /// end on the exposed row, so repeated drag events reach past a single screen. Because the
+    /// endpoints are transcript coordinates, the part of the range already scrolled out stays
+    /// selected — the tint follows the text, and the copy reads the whole span.
     fn selection_extend(&self, col: u16, row: u16) {
         if self.selection.lock().unwrap().is_none() {
             return;
         }
-        let Some(at) = self.clamp_to_view(col, row) else {
+        let Some(area) = self.selection_view.lock().unwrap().as_ref().map(|v| v.area) else {
             return;
         };
-        if let Some(sel) = self.selection.lock().unwrap().as_mut() {
-            sel.focus = at;
+        if area.height == 0 {
+            return;
         }
+        let edge = if row < area.y {
+            Some(true)
+        } else if row >= area.y + area.height {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(top) = edge {
+            self.scroll_pinned(if top { -1 } else { 1 });
+            self.draw();
+        }
+        let point = match edge {
+            Some(top) => self.view_edge_point(top, col),
+            None => self.view_point(col, row),
+        };
+        if let Some(at) = point {
+            if let Some(sel) = self.selection.lock().unwrap().as_mut() {
+                sel.focus = at;
+            }
+            self.draw();
+        }
+    }
+
+    /// Wheel mid-drag (#351): scroll the pinned view and drag the moving end along the edge the
+    /// wheel moved toward, exactly like a pointer held past that edge.
+    fn selection_scroll(&self, rows: isize, top: bool) {
+        self.scroll_pinned(rows);
         self.draw();
+        let col = self
+            .selection
+            .lock()
+            .unwrap()
+            .map_or(0, |sel| sel.focus.col);
+        if let Some(at) = self.view_edge_point(top, col) {
+            if let Some(sel) = self.selection.lock().unwrap().as_mut() {
+                sel.focus = at;
+            }
+            self.draw();
+        }
     }
 
     /// Finish the open selection (#343): copy the selected text (OSC 52, plus a clipboard tool
     /// when one is present) and show the `copied N chars` hint. The view stays pinned if output
     /// arrived during the drag; otherwise it resumes following the tail.
     fn selection_finish(&self, col: u16, row: u16) {
-        if let Some(at) = self.clamp_to_view(col, row) {
+        if let Some(at) = self.view_point(col, row) {
             if let Some(sel) = self.selection.lock().unwrap().as_mut() {
                 sel.focus = at;
             }
         }
         let sel = *self.selection.lock().unwrap();
-        let text = match sel {
-            Some(s) => {
-                let view = self.selection_view.lock().unwrap();
-                view.as_ref()
-                    .map(|v| selection_text(v, s))
-                    .unwrap_or_default()
-            }
-            None => String::new(),
-        };
+        let text = sel.map_or_else(String::new, |s| self.selection_text(s));
         if !text.is_empty() {
             self.copy_to_clipboard(&text);
             let chars = text.chars().count();
@@ -1012,6 +1112,81 @@ impl<B: Backend> TuiUi<B> {
             self.go_live();
         }
         self.draw();
+    }
+
+    /// The text a selection covers (#343), read from the **transcript** rather than the visible
+    /// frame (#351): a range whose top or bottom has scrolled out is still copied whole. The
+    /// selected lines are re-rendered at the pane's width with the same wrap the pane draws, then
+    /// joined as the screen writes them — a soft-wrapped line stays one line.
+    fn selection_text(&self, sel: Selection) -> String {
+        let Some(width) = self
+            .selection_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|v| v.area.width)
+        else {
+            return String::new();
+        };
+        if width == 0 {
+            return String::new();
+        }
+        // `heights` takes the transcript lock itself, so it must run before we hold it.
+        let heights = self.heights(width);
+        let (a, b) = ordered_selection(sel);
+        let source: Vec<Line<'static>> = {
+            let transcript = self.transcript.lock().unwrap();
+            let last = b.line.min(transcript.len().saturating_sub(1));
+            if transcript.is_empty() || a.line > last {
+                return String::new();
+            }
+            transcript[a.line..=last].to_vec()
+        };
+        let theme = self.theme.lock().unwrap().clone();
+        let lines: Vec<Line<'static>> = source
+            .into_iter()
+            .map(|line| decorate_row(line, width, &theme))
+            .collect();
+        let height: usize = (a.line..a.line + lines.len())
+            .map(|i| heights.get(i).copied().unwrap_or(1) as usize)
+            .sum();
+        if height == 0 {
+            return String::new();
+        }
+        let area = Rect::new(0, 0, width, u16::try_from(height).unwrap_or(u16::MAX));
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(area, &mut buf);
+        // Walk the re-rendered rows back into (line, wrap) coordinates so the endpoints — which
+        // name content, not screen rows — address the same cells the pane drew.
+        let mut rows: Vec<SelectionRow> = Vec::with_capacity(height);
+        let mut line = a.line;
+        let mut wrap: u16 = 0;
+        let mut left = heights.get(line).copied().unwrap_or(1).max(1);
+        for y in 0..area.height {
+            let mut cells = Vec::with_capacity(width as usize);
+            for x in 0..width {
+                match buf[(x, y)].symbol().chars().next() {
+                    Some(ch) => cells.push(ch),
+                    None => cells.push(CELL_CONTINUATION),
+                }
+            }
+            rows.push(SelectionRow {
+                line,
+                wrap,
+                cells,
+                continuation: wrap > 0,
+            });
+            wrap += 1;
+            left -= 1;
+            if left == 0 {
+                line += 1;
+                wrap = 0;
+                left = heights.get(line).copied().unwrap_or(1).max(1);
+            }
+        }
+        join_rows(&rows, &a, &b)
     }
 
     /// Copy `text` to the user's clipboard (#343): emit OSC 52 to the terminal, and — when a
@@ -2233,6 +2408,8 @@ impl<B: Backend> TuiUi<B> {
                             }
                         }
                         rows.push(SelectionRow {
+                            line: cursor,
+                            wrap: (k + skip) as u16,
                             cells,
                             continuation: k + skip > 0,
                         });
@@ -2242,16 +2419,24 @@ impl<B: Backend> TuiUi<B> {
                 }
                 if let Some(sel) = sel.filter(|_| !rows.is_empty()) {
                     let (a, b) = ordered_selection(sel);
-                    let last = b.0.min(rows.len().saturating_sub(1) as u16);
-                    for r in a.0..=last {
-                        let from = if r == a.0 { a.1 } else { 0 };
-                        let to = if r == b.0 {
-                            b.1.saturating_add(1).min(inner.width)
+                    for (r, row) in rows.iter().enumerate() {
+                        if (row.line, row.wrap) < (a.line, a.wrap)
+                            || (row.line, row.wrap) > (b.line, b.wrap)
+                        {
+                            continue;
+                        }
+                        let from = if (row.line, row.wrap) == (a.line, a.wrap) {
+                            a.col
+                        } else {
+                            0
+                        };
+                        let to = if (row.line, row.wrap) == (b.line, b.wrap) {
+                            b.col.saturating_add(1).min(inner.width)
                         } else {
                             inner.width
                         };
                         for c in from..to {
-                            if let Some(cell) = buf.cell_mut((inner.x + c, inner.y + r)) {
+                            if let Some(cell) = buf.cell_mut((inner.x + c, inner.y + r as u16)) {
                                 cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
                             }
                         }
@@ -2606,35 +2791,60 @@ fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16)
 const PILL_LABEL: &str = "\u{2193} back to live \u{b7} ctrl+End";
 
 /// A selection's endpoints in reading order — top-left first — so every consumer (copy, tint)
-/// agrees which corner is the start.
-fn ordered_selection(sel: Selection) -> ((u16, u16), (u16, u16)) {
-    if (sel.anchor.0, sel.anchor.1) <= (sel.focus.0, sel.focus.1) {
+/// agrees which corner is the start. [`SelectionPoint`]'s derived order is exactly reading order.
+fn ordered_selection(sel: Selection) -> (SelectionPoint, SelectionPoint) {
+    if sel.anchor <= sel.focus {
         (sel.anchor, sel.focus)
     } else {
         (sel.focus, sel.anchor)
     }
 }
 
-/// The text a selection covers (#343): the cells the user dragged over, joined as the screen was
-/// written — a soft-wrapped line stays **one** line, and a wrap at whitespace keeps its word
-/// separator. Only rows in [`SelectionView`] are considered, and that view is the transcript pane
-/// alone, so the composer and the status/footer row can never leak into a copy.
-fn selection_text(view: &SelectionView, sel: Selection) -> String {
-    if view.rows.is_empty() {
-        return String::new();
+/// The rows a selection covers, mapped onto the rows drawn for it: the first at or after the
+/// anchor, the last at or before the focus (#351). Endpoints are transcript coordinates, so a
+/// caller holding only the visible window clamps to the nearest drawn row in reading order instead
+/// of losing the selection.
+fn selected_row_span(
+    rows: &[SelectionRow],
+    a: SelectionPoint,
+    b: SelectionPoint,
+) -> Option<(usize, usize)> {
+    if rows.is_empty() {
+        return None;
     }
-    let (a, b) = ordered_selection(sel);
-    let last = b.0.min(view.rows.len().saturating_sub(1) as u16);
+    let first = rows
+        .iter()
+        .position(|row| (row.line, row.wrap) >= (a.line, a.wrap))
+        .unwrap_or(rows.len() - 1);
+    let last = rows
+        .iter()
+        .rposition(|row| (row.line, row.wrap) <= (b.line, b.wrap))
+        .unwrap_or(0);
+    Some((first, last.max(first)))
+}
+
+/// The text a row span covers (#343): the cells between the endpoints, joined as the screen was
+/// written — a soft-wrapped line stays **one** line, and a wrap at whitespace keeps its word
+/// separator. Rows come from the transcript pane (or a re-render of the selected lines), so the
+/// composer and the status/footer row can never leak into a copy.
+fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> String {
+    let Some((first, last)) = selected_row_span(rows, *a, *b) else {
+        return String::new();
+    };
     let mut out = String::new();
     // Whether the previous row's selected piece ran to the pane's right edge. A wrap there broke a
     // word (no separator to restore); a wrap short of it broke at whitespace, which the display
     // consumed, so a single space is put back.
     let mut prev_reached_edge = false;
-    for (i, r) in (a.0..=last).enumerate() {
-        let row = &view.rows[r as usize];
-        let start = if r == a.0 { a.1 as usize } else { 0 };
-        let end = if r == b.0 {
-            (b.1 as usize + 1).min(row.cells.len())
+    for (i, r) in (first..=last).enumerate() {
+        let row = &rows[r];
+        let start = if (row.line, row.wrap) == (a.line, a.wrap) {
+            a.col as usize
+        } else {
+            0
+        };
+        let end = if (row.line, row.wrap) == (b.line, b.wrap) {
+            (b.col as usize + 1).min(row.cells.len())
         } else {
             row.cells.len()
         };
@@ -3666,57 +3876,93 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
-    /// #343: a screen-wrapped line is copied as ONE line, a wrap at whitespace keeps its word
-    /// separator, and only cells inside the transcript view are ever returned.
+    /// #343/#351: a screen-wrapped line is copied as ONE line, a wrap at whitespace keeps its word
+    /// separator, and the endpoints name content — `(line, wrap, column)` — not screen rows.
     #[test]
-    fn selection_text_joins_a_soft_wrap_and_trims_padding() {
-        fn row(text: &str, width: usize, continuation: bool) -> SelectionRow {
+    fn join_rows_joins_a_soft_wrap_and_trims_padding() {
+        fn row(line: usize, wrap: u16, text: &str, width: usize) -> SelectionRow {
             let mut cells: Vec<char> = text.chars().collect();
             cells.resize(width, ' ');
             SelectionRow {
+                line,
+                wrap,
                 cells,
-                continuation,
+                continuation: wrap > 0,
             }
         }
-        let view = SelectionView {
-            area: Rect::new(0, 0, 10, 3),
-            rows: vec![
-                row("\u{2502} ALPHABET", 10, false), // text runs to the right edge -> mid-word
-                row("GAMMA", 10, true),
-                row("next", 10, false),
-            ],
-        };
+        let point = |line: usize, wrap: u16, col: u16| SelectionPoint { line, wrap, col };
+        let rows = vec![
+            row(0, 0, "\u{2502} ALPHABET", 10), // text runs to the right edge -> mid-word
+            row(0, 1, "GAMMA", 10),
+            row(1, 0, "next", 10),
+        ];
         // Select "ALPHABETGAMMA" alone: the wrap does not become a newline.
-        let one = selection_text(
-            &view,
-            Selection {
-                anchor: (0, 2),
-                focus: (1, 4),
-            },
-        );
+        let one = join_rows(&rows, &point(0, 0, 2), &point(0, 1, 4));
         assert_eq!(one, "ALPHABETGAMMA");
         // A vertical selection keeps a newline between logical lines; nothing outside the view.
-        let all = selection_text(
-            &view,
-            Selection {
-                anchor: (0, 0),
-                focus: (2, 3),
-            },
-        );
+        let all = join_rows(&rows, &point(0, 0, 0), &point(1, 0, 3));
         assert_eq!(all, "\u{2502} ALPHABETGAMMA\nnext");
         // A row whose text stops early broke at whitespace: the separator is restored.
-        let words = SelectionView {
-            area: Rect::new(0, 0, 10, 2),
-            rows: vec![row("foo", 10, false), row("bar", 10, true)],
-        };
-        let joined = selection_text(
-            &words,
-            Selection {
-                anchor: (0, 0),
-                focus: (1, 2),
-            },
-        );
+        let words = vec![row(0, 0, "foo", 10), row(0, 1, "bar", 10)];
+        let joined = join_rows(&words, &point(0, 0, 0), &point(0, 1, 2));
         assert_eq!(joined, "foo bar");
+    }
+
+    /// #351: the selection names transcript content, so scrolling the view does not change what is
+    /// selected — the copy is byte-identical before and after, and rows the view no longer draws
+    /// are still part of it.
+    #[test]
+    fn selection_survives_a_scroll_and_copies_from_the_transcript() {
+        let ui = TuiUi::new(TestBackend::new(40, 12));
+        for n in 0..40 {
+            ui.push_line(format!("ROW_{n:02}"));
+        }
+        ui.draw();
+        let area = ui
+            .selection_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the transcript pane must be drawn")
+            .area;
+        let bottom = area.y + area.height - 1;
+        // The live tail shows the last `area.height` one-row lines, so the top visible line is
+        // derived rather than assumed (the 40x12 frame leaves a 7-row pane, not 8).
+        let top_line = 40 - area.height as usize;
+        // Drag from the pane's bottom-right (the live tail) up to its top-left: both endpoints
+        // then sit on the first or last cell of their row, so the copy takes those rows whole.
+        ui.on_mouse(MouseHint::Down(area.x + area.width - 1, bottom));
+        ui.on_mouse(MouseHint::Drag(area.x, area.y));
+        let before = ui
+            .selection
+            .lock()
+            .unwrap()
+            .expect("a drag must open a selection");
+        let text_before = ui.selection_text(before);
+        let top = format!("ROW_{top_line:02}");
+        assert!(
+            text_before.contains(&top) && text_before.contains("ROW_39"),
+            "the drag must select the visible span: {text_before:?}"
+        );
+        // Scroll ten rows away from the tail: the endpoints must still name the same text.
+        for _ in 0..10 {
+            ui.scroll_up(1);
+        }
+        let after = ui
+            .selection
+            .lock()
+            .unwrap()
+            .expect("scrolling must not drop the selection");
+        assert_eq!(
+            (after.anchor, after.focus),
+            (before.anchor, before.focus),
+            "a scroll moved the selection off its text"
+        );
+        assert_eq!(
+            ui.selection_text(after),
+            text_before,
+            "the copied text changed when the view scrolled under a fixed selection"
+        );
     }
 
     #[tokio::test]
