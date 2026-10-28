@@ -195,12 +195,13 @@ impl Drop for PeerInbox {
     }
 }
 
-/// This process's uid, read from `/proc/self` (owned by the effective uid) rather than pulling in
-/// `libc` for `geteuid`.
+/// This process's effective uid.
+///
+/// `geteuid(2)` is the portable spelling (#357 S3): the `/proc/self` read this used to do is
+/// Linux-only, and its `u32::MAX` fallback made every uid comparison fail closed on macOS.
 fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .unwrap_or(u32::MAX)
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Whether a process is still listening on the socket at `path`.
@@ -219,9 +220,11 @@ fn is_live(path: &Path) -> bool {
 
 /// Reject a connection whose kernel-reported uid is not `expected_uid` (#340).
 ///
-/// `SO_PEERCRED` is the only credential a unix-socket server gets: without this check any
-/// same-host uid could send frames attributed to a teammate. On targets without the option the
-/// transport is unauthenticated by construction (the peer gate is Linux-only, `m6-peer-gate.md` §6).
+/// The kernel-reported peer credential is the only one a unix-socket server gets: without this
+/// check any same-host uid could send frames attributed to a teammate. Linux spells the query
+/// `SO_PEERCRED`; macOS spells it `getpeereid(2)` (#357 S3) — the darwin arm performs the SAME
+/// check, it is not a no-op. On any other target the transport is unauthenticated by
+/// construction (the peer gate is Linux-only until that platform is ported, `m6-peer-gate.md` §6).
 fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -255,7 +258,24 @@ fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
             ));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: `euid`/`egid` are valid out-pointers and the fd is a live connected unix socket
+        // owned by `stream`.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if euid != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("peer uid {euid} is not this session's uid {expected_uid}"),
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (stream, expected_uid);
     }

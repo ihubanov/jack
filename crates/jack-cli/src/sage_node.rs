@@ -28,8 +28,9 @@
 //!   its process `starttime`) in the sentinel's `attachers` list.
 //! - **On exit, the LAST live attacher stops the node and removes the sentinel** ([`detach_on_exit`],
 //!   called once from `main`), reaping the child it started with `kill` + `wait` (#218 item 3).
-//! - **A dead attacher's claim AGES OUT.** Liveness is `pid` **plus** `starttime` (`/proc/<pid>/stat`
-//!   field 22), so a RECYCLED pid never counts and a Jack that was **SIGKILLed** — which runs no
+//! - **A dead attacher's claim AGES OUT.** Liveness is `pid` **plus** `starttime` (Linux
+//!   `/proc/<pid>/stat` field 22; macOS the Mach process start time, #357 S3), so a RECYCLED pid
+//!   never counts and a Jack that was **SIGKILLed** — which runs no
 //!   exit hook — cannot pin the node forever: its stale claim is ignored by the next attacher and by
 //!   [`stop`] (`jack sage stop`), the explicit escape hatch.
 //!
@@ -299,19 +300,75 @@ pub(crate) fn await_signal_shutdown() {
 
 // --- Process identity: pid AND start time, so a recycled pid is never mistaken for the original. ---
 
-/// `/proc/<pid>` exists — the cheap liveness probe (Linux).
+/// `/proc/<pid>` exists — the cheap liveness probe on a host with procfs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_alive(pid: u64) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// `kill(pid, 0)` — the cheap liveness probe without procfs (#357 S3, macOS). Nothing is
+/// delivered: success means the pid exists and this uid may signal it, `EPERM` means it exists
+/// under another uid, and anything else is `ESRCH`, "no such process".
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_alive(pid: u64) -> bool {
+    // `pid_t` is signed: a value above `i32::MAX` would be a NEGATIVE argument, and `kill` reads
+    // a negative pid as a process GROUP (-1 = every process). Refuse rather than ask the wrong
+    // question — the same guard `jack_peer::registry::pid_is_running` applies.
+    if pid > i32::MAX as u64 {
+        return false;
+    }
+    // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// The `starttime` field (22) of `/proc/<pid>/stat`, or `None` if it cannot be read. The field is
 /// counted from the first token AFTER the parenthesised `comm`, which may itself contain spaces and
 /// parentheses — hence the split on the LAST `)` rather than a whitespace split from the front.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn proc_starttime(pid: u64) -> Option<u64> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after = raw.rsplit_once(')')?.1;
     // After `)`: token 0 = state (field 3), so field 22 (starttime) is token index 19.
     after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Without procfs ask Mach: `PROC_PIDTBSDINFO` carries `pbi_start_tvsec` / `pbi_start_tvusec`,
+/// the time the process started as seconds and microseconds since boot. That is the same
+/// recycled-pid discriminator `/proc`'s `starttime` gives (#218 item 4) — the *unit* differs, but
+/// a recorded value is only ever compared with one this host wrote (`process_matches`).
+///
+/// Both fields are folded into one microsecond value: seconds alone would let a pid recycled
+/// within the same second read as the original, which is the exact confusion the field exists to
+/// prevent.
+#[cfg(target_os = "macos")]
+fn proc_starttime(pid: u64) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers, so a zeroed value is a valid
+    // out-parameter; `proc_pidinfo` writes at most `size_of` bytes and returns how many it wrote.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    if rc != size {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// Neither procfs nor the Mach process info is available on this target, so no start time can be
+/// read: recording `None` keeps `process_matches`'s liveness-only fallback, exactly the shape the
+/// `/proc` read this replaced produced when the file was absent.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn proc_starttime(_pid: u64) -> Option<u64> {
+    None
 }
 
 /// Is `pid` alive **and**, when a `starttime` was recorded, still the SAME process that recorded
@@ -952,8 +1009,8 @@ fn take_child() -> Option<Child> {
 }
 
 /// Stop `pid`: SIGTERM, wait up to ~3s, then SIGKILL, waiting for it to disappear. When `child` is
-/// this process's own handle it is `wait`ed so it is reaped; otherwise disappearance is polled via
-/// `/proc`.
+/// this process's own handle it is `wait`ed so it is reaped; otherwise disappearance is polled with
+/// [`is_alive`] (procfs on Linux, `kill(pid, 0)` elsewhere — #357 S3).
 fn stop_pid(pid: u64, mut child: Option<Child>) {
     let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     match child.as_mut() {
