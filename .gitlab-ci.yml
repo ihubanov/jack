@@ -1723,11 +1723,12 @@ test-macos-census:
     - |
       set +e
       FAIL=0
+      UNMEASURED=0
       # run <label> <cargo args...>: bounded per suite, one log each, no child left behind.
       run() {
         label=$1; shift
         echo "=== CENSUS-SUITE $label ==="
-        cargo "$@" > "$label.log" 2>&1 &
+        cargo test "$@" > "$label.log" 2>&1 &
         pid=$!
         ( i=0
           while kill -0 "$pid" 2>/dev/null; do
@@ -1737,10 +1738,19 @@ test-macos-census:
         wait "$pid"; rc=$?
         kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
         echo "=== CENSUS-SUMMARY $label rc=$rc (124/137 = 1200s HANG bound fired; 127 = cargo missing) ==="
-        grep -E '^test result:' "$label.log" || echo "UNMEASURED: $label produced no 'test result:' line"
+        # A suite that produced no 'test result:' line measured NOTHING — a cargo usage
+        # rejection, a missing tool, or a hang is UNMEASURED, never a test failure. Only a suite
+        # that actually reported results can be graded red. (#357: `cargo -p …` with no
+        # subcommand exited 1 in ~25 ms, and the old verdict called it "some-suite-red".)
+        if grep -qE '^test result:' "$label.log"; then
+          grep -E '^test result:' "$label.log"
+          [ "$rc" -eq 0 ] || FAIL=1
+        else
+          echo "UNMEASURED: $label produced no 'test result:' line (rc=$rc)"
+          UNMEASURED=$((UNMEASURED+1))
+        fi
         grep -E '^test .* FAILED|panicked at' "$label.log" | head -20
         tail -n 10 "$label.log"
-        [ "$rc" -eq 0 ] || FAIL=1
       }
       run peer   -p jack-peer --lib --no-fail-fast
       run core   -p jack-core --lib dynmem --no-fail-fast
@@ -1752,9 +1762,13 @@ test-macos-census:
         run wipe   -p jack-cli --test sage_wipe_empties --no-fail-fast
       else
         echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup / sage_wipe_empties did not run"
+        UNMEASURED=$((UNMEASURED+4))
       fi
-      echo "=== CENSUS-VERDICT $([ "$FAIL" -eq 0 ] && echo all-suites-rc0 || echo some-suite-red) ==="
-      exit $FAIL
+      if [ "$FAIL" -ne 0 ]; then verdict=some-suite-red
+      elif [ "$UNMEASURED" -ne 0 ]; then verdict=unmeasured
+      else verdict=all-suites-green; fi
+      echo "=== CENSUS-VERDICT $verdict (fail=$FAIL unmeasured=$UNMEASURED) ==="
+      [ "$verdict" = all-suites-green ] || exit 1
   artifacts:
     when: always
     paths: ["*.log"]
