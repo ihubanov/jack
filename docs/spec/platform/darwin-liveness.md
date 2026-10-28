@@ -199,8 +199,10 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
    §3.1) and landed with the !821 merge `239be6ba`; the first row to run from a main-branch pipeline is
    `113092` in pipeline `7101` (§3.2), with a determinism reproduction `113245` @ `6714d325` (§3.2). Those
    rows reproduce the **same 13 reds** as §3.1, so at `239be6ba` items 2–7 are uncured: that main tree
-   yields the same reds. It is the pre-fix control, not a green. A green `build-macos` still cannot close S3 either: it
-   executes no test binary.
+   yields the same reds. It is the pre-fix control, not a green. The post-`!825` control at
+   `b145aead87` (`114273`, §3.3) reads **5 reds** — the same five harness rows — which moves item 6 but does
+   not close it: item 6 wants those four integration targets **passing** on darwin, and they still fail on
+   their own `/proc` probes. A green `build-macos` still cannot close S3 either: it executes no test binary.
 
 ## §3.1 First executed darwin census — measured at `19398e59`
 
@@ -264,8 +266,10 @@ pipeline `7090` @ `477f2afa` is a terminal `success` (`duration=233.745856 s`,
 `canceled`** — a later main push superseded it after the job had already finished and uploaded its artifact.
 The job ran; it is still not darwin test evidence.
 
-The executed censuses recorded on this page are `112720` (§3.1, census branch) and `113092` (§3.2, main);
-`112498` is recorded above only as the four arms its canceled trace measured.
+The executed censuses recorded on this page are `112720` (§3.1, census branch); `113092`, `113245` and
+`114119` (§3.2, three main shas, all 13 red); the post-fix branch pair `113511` and `113742` (§3.3, 5 red);
+and the post-merge control `114273` @ `b145aead87` (§3.3, 5 red). `112498` is recorded above only as the
+four arms its canceled trace measured, and `114219` only as the void attempt superseded by `114273`.
 
 | suite | rc | `test result:` | failing tests (file:line) |
 |---|---|---|---|
@@ -414,6 +418,15 @@ mirror of the `6714d325` case above: there the job graded and the pipeline was c
 here a supersession overwrote a graded job's status 0.4 s after it exited. In both directions, a pipeline's
 fate and a row's measurement are two clocks.
 
+**Phase label, so this row is never read as current main: `1e6613c9` is the last pre-`!825` main tree, and
+`114119` is its census.** Its post-phase partner is `114273` @ `b145aead87` (§3.3), whose first parent is
+this very sha — 13 red → 5 red across that one merge. Read the thirteen above as "before the fix", never as
+"what main runs now". This row's `wipe` cell matters for the same reason: it reads 4 passed / 2 failed, and
+the second of those (`wipe_empties_the_brain_and_a_board_read_returns_nothing`) is a **product-side** red
+that `!825` cured, not the declared ETXTBSY divergence. Only
+`an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` is that divergence, and it is the only
+`wipe` red left at `b145aead87`.
+
 Two field readings worth quoting, because both are easy to misread:
 
 - **The platform witness is the tag, not the name.** `tag_list=['macos-arm64']` is what establishes this ran
@@ -430,12 +443,14 @@ Two field readings worth quoting, because both are easy to misread:
 with `allow_failure=true` always invites "was it cut off?"; the reproducible duration, against a 1200 s hang
 bound that never fires, answers it: the census completes, then exits non-zero on the verdict.
 
-## §3.3 Post-fix branch census — 8 of 13 cured, 5 still red (not the gate)
+## §3.3 Post-fix branch census and the post-merge control — 8 of 13 cured, 5 still red (not the gate)
 
-**Anchor: this section is measured at `eaec8325` and `a5bce9d0`**, two successive heads of MR `!825`
-(`refs/merge-requests/825/head`), read at `2026-10-28T11:22Z`. Two `test-macos-census` rows, both
-`status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`, verdict `some-suite-red (fail=1
-unmeasured=0)` — 7 suites measured, every one printing a `test result:` line:
+**Anchor: this section is measured at `eaec8325` and `a5bce9d0`** — two successive heads of MR `!825`
+(`refs/merge-requests/825/head`), read at `2026-10-28T11:22Z` — **and at `b145aead87`**, `!825`'s merge
+commit, for the control row near the end of the section. Each row declares its own sha; do not carry one
+row's anchor onto another. The two branch rows are both `status=failed`, `allow_failure=true`,
+`tag_list=['macos-arm64']`, verdict `some-suite-red (fail=1 unmeasured=0)` — 7 suites measured, every one
+printing a `test result:` line:
 
 | job | sha | pipeline | duration | `started_at` → `finished_at` |
 |---|---|---|---|---|
@@ -494,9 +509,10 @@ of them code or CI. Every red-bearing source file and the census script in `.git
 blob-identical at both shas, so these are the same measurement run twice: it licenses "5 reds reproduce",
 not "the reds survive changes to their own files".
 
-**This is not the S3 gate.** Both rows were taken on `refs/merge-requests/825/head` while `!825` was
-unmerged, so neither sits on a main-branch pipeline. A red 13 → 5 does not flip the "no darwin green"
-declaration; it measures how much of the fix has landed.
+**These two branch rows are not the S3 gate.** Both were taken on `refs/merge-requests/825/head` while
+`!825` was unmerged, so neither sits on a main-branch pipeline. A red 13 → 5 does not flip the "no darwin
+green" declaration; it measures how much of the fix has landed. (The post-merge control below does sit on a
+main-branch pipeline, and it does not flip the declaration either — the reason is given with the row.)
 
 **The gate is narrower than "a census row exists on main", and the distinction is load-bearing.** Such a
 row already exists: `113092` at `239be6ba` (§3.2) is the first `test-macos-census` row on a main-branch
@@ -507,17 +523,60 @@ never off a pipeline listing. A reader who takes `113092` as that row's witness 
 census: same numbers, wrong sha, and it would license a "the fix landed" claim on a tree that never
 contained the fix.
 
-**The row on the merge sha is a CONTROL, not the cure's witness — and no such row has graded yet.** `!825`
-merged as `b145aead87` (2026-10-28T12:16:31Z; parents `1e6613c9` + `a5bce9d0`), so the `test-macos-census`
-row on the pipeline whose `sha` **is** `b145aead87` measures the **product pair on a main tree with the
-harness port still unlanded** — the four `/proc` harness files above are not on main, and no merge can put
-them there. Its result therefore cannot say the cure works: it says whether the pair moved the failure point
-while the harness gap stayed put. That row's first attempt (`114219`, pipeline `7143`) was **canceled
-mid-run** at `132.6 s` — main advanced and took the pipeline down — and carries no verdict; a second
-`test-macos-census` job in that pipeline, `114273`, is queued. Neither has graded. **No census of the
-post-`!825` main tree has graded, and this page asserts no result for one.** If `114273` runs, grade it as
-its own `/jobs/:id` and trace — never as "pipeline `7143` measured", because that pipeline's own outcome is
-`canceled` and says nothing about the row.
+**The row on the merge sha is a CONTROL, not the cure's witness — and it has now graded: 13 red → 5 red
+across exactly one merge.** `!825` merged as `b145aead87` (2026-10-28T12:16:31Z; parents `1e6613c9` +
+`a5bce9d0`), so the `test-macos-census` row on the pipeline whose `sha` **is** `b145aead87` measures the
+**product pair on a main tree with the harness port still unlanded** — the four `/proc` harness files above
+are not on main, and no merge can put them there. That row is job **`114273`**, pipeline **`7143`**
+(`ref: main`, `sha: b145aead871d67ed7af03d11dcf6af8cd787b4e`, pipeline `status=canceled`),
+`status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`, `duration=137.954898 s`,
+`created_at=2026-10-28T12:26:28.385Z`, `started_at=12:28:17.635Z`, `finished_at=12:30:35.589Z`,
+`failure_reason=script_failure`. The job object's own `sha` field is `null`; the sha witness is the trace's
+checkout line, `Checking out b145aead as detached HEAD (ref is main)`. Verdict
+`=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===` at `12:30:31.313Z`, then
+`ERROR: Job failed: exit status 1` at `12:30:35.200Z` — seven `=== CENSUS-SUMMARY` lines and a complete run,
+not a truncation.
+
+Its first attempt in the same pipeline, `114219`, is a void row and stays one: `status=canceled`,
+`duration=132.621006 s`, `started_at=12:24:14.714Z`, `finished_at=12:26:27.335Z`, `failure_reason=None`, no
+verdict line. `114273` was created one second later as its retry and graded.
+
+| suite | rc | `test result:` | failing test — panic site (the same site at `eaec8325`, `a5bce9d0` and `b145aead87`; the `was` counts are the `1e6613c9` values) |
+|---|---|---|---|
+| peer | 0 | 18 passed, 0 failed | — (was 14/4) |
+| core | 0 | 11 passed, 0 failed (231 filtered) | — |
+| clilib | 0 | 74 passed, 0 failed | — (was 71/3) |
+| later | 101 | 1 passed, 1 failed (60.17 s) | `later_session_joins_the_same_identity_and_board_without_setup_rerun` — `sage_later_agent.rs:397:13` |
+| signal | 101 | 0 passed, 2 failed (1.05 s) | `sigkill_leaves_the_node_for_the_next_attacher` — `sage_node_signal.rs:253:5`; `sigterm_runs_the_teardown` — `sage_node_signal.rs:177:5` |
+| setup | 101 | 1 passed, 1 failed (2.59 s) | `fresh_setup_completes_with_zero_questions` — `sage_setup.rs:192:5` |
+| wipe | 101 | 5 passed, 1 failed (42.15 s) | `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` — `sage_wipe_empties.rs:689:10` (was 4/2) |
+
+**The two rows bracket exactly one merge, and that is what makes this a control rather than a comparison.**
+The pre-fix partner is not a lookalike: `b145aead87`'s first parent **is** `1e6613c9`, the sha §3.2's third
+main row (`114119`) measured on pipeline `7139`. So `114119` (13 red) → `114273` (5 red) is a pair with
+**one commit in the interval**, and `git diff --stat 1e6613c9 b145aead87` is exactly `!825`'s seven files
+(+142/−23). Nothing else is in the interval, so the eight that moved red→green moved **because of those
+seven files**; the five that stayed red sit in the four harness files `!825` did not touch (the harness
+table earlier in this section). **The set is `peer` 4 · `clilib` 3 · `later` 1 · `signal` 2 · `setup` 1 ·
+`wipe` 2 = 13; the eight cured are `peer` 4 + `clilib` 3 + `wipe`'s second red.** Do not write "`wipe` was
+always the declared divergence": `wipe` went 4/2 → 5/1, and
+`wipe_empties_the_brain_and_a_board_read_returns_nothing` was a product-side red `!825` cured. Only
+`an_open_write_handle_…` is the divergence, before and after.
+
+The five survivors are the same five failures, at the same panic sites and in the same time band as the
+`a5bce9d0` row above (`later` 60.17 s vs 60.16 s, `signal` 1.05 s vs 1.12 s, `setup` 2.59 s vs 2.57 s,
+`wipe` 42.15 s vs 41.43 s). So merging the product pair onto main **changed nothing that remained**: the
+harness gap survived the merge with the same panic sites and the same times. This row grades the control; it
+does not say the cure works, and it does not flip the "no darwin green" declaration.
+
+**Grade it on the five red names, never on suite totals** — this row is exactly the case §3.3's grading key
+warns about. `core` reads **11/0** here (its `1e6613c9` value, from !823's darwin-arm `dynmem` test),
+not `239be6ba`'s 10/0. A grader demanding identical per-suite counts would reject a correct row; one
+accepting `core` 11/0 with *different* reds would accept a wrong one.
+
+Grade the row off `/jobs/114273` and its trace, never as "pipeline `7143` measured": that pipeline's own
+outcome is `canceled`, and it says nothing about the row in either direction — the same two-clocks reading
+§3.2 makes of `114119`.
 
 The S3 gate proper is a `test-macos-census` row on the **harness-port MR's head**, which does not exist at
 this writing; it is not pre-written here against a guessed sha.
@@ -539,14 +598,17 @@ is the match — a grader requiring identical per-suite counts would reject a co
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
   arms in §2 are proposals. The exceptions are §3.1, §3.2 and §3.3: executed `macos-arm64` censuses, each at
-  its own anchor (`19398e59` for the census-branch run, `239be6ba` for the main run, `eaec8325`/`a5bce9d0` for
-  the post-fix branch pair) and its own job. Read every cite at the anchor named in its own section.
+  its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325` and `1e6613c9` for the main
+  runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair; `b145aead87` for the post-merge control) and its
+  own job. Read every cite at the anchor named in its own section.
 - §3.1, §3.2 and §3.3 measure **one macOS runner image on one day**. They do not establish that the reds
   reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
   `macos-x86_64` or any other Apple host.
-- §3.3 is a **pre-merge branch** measurement. It does not stand in for the S3 gate, which needs a
-  `test-macos-census` row on the pipeline whose `sha` **is** `!825`'s merge commit — not merely on any
-  main-branch pipeline, since `113092` at `239be6ba` already occupies that weaker reading.
+- §3.3 is a **pre-merge branch** measurement, and §3.3's `b145aead87` row is a **control**, not the gate:
+  it measures the product pair on a main tree whose harness port is still unlanded, so its 5 reds are the
+  expected result, not a regression and not the cure's witness. The S3 gate is a `test-macos-census` row on
+  the **harness-port MR's head**, plus the §3 item-8 row that must green it; a main-branch row alone does
+  not close S3, whether it is `113092` at `239be6ba` or `114273` at `b145aead87`.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
