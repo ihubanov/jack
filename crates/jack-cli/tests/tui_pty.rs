@@ -2281,6 +2281,21 @@ fn pane_bounds(sess: &Session) -> (usize, usize) {
     (1, composer - 2)
 }
 
+/// The topmost SELROW of a COMPLETE pane frame: every pane row holds the next consecutive
+/// `SELROW_n`. A pty read can land mid-paint — the top rows already at the new scroll offset, the
+/// bottom rows still at the old one — and a row position read from that mix measures the paint
+/// order, not the scroll. Gates that grade a scroll await this shape rather than a fixed sleep.
+fn selrow_frame_top(sess: &Session) -> Option<usize> {
+    let (top, bottom) = pane_bounds(sess);
+    let height = bottom.checked_sub(top)? + 1;
+    (0..=SEL_ROWS.checked_sub(height)?).find(|n| {
+        (0..height).all(|k| {
+            let label = format!("SELROW_{:02}", n + k);
+            row_of(sess, &label) == Some(top + k)
+        })
+    })
+}
+
 /// The last OSC 52 clipboard payload Jack emitted, base64-decoded (#343's copy path, #351's
 /// observable for what was actually selected).
 fn last_copy(sess: &Session) -> Option<String> {
@@ -2464,30 +2479,42 @@ fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
 /// three lines per event. That is deliberately a different path from bare arrow bytes, which are
 /// `KeyCode::Up` → `ScrollCmd::LineUp` → `scroll_up(1)` (gate64). Two wheel events move six lines.
 ///
-/// The press column must be TEXT (`sgr` columns are 1-based, so `2` is the first text cell). At
-/// column 1 the pointer lands on the pane's left BORDER cell, `join_rows` trims the final row to
-/// `b.col + 1`, and the anchor line comes back as a bare `│` with its text outside the span.
+/// **Both columns are part of the measurement, and they are not symmetric.** A pane row is drawn
+/// `│ SELROW_nn`: grid column 0 is the border, 1 the padding cell, 2 the first text cell, while
+/// [`sgr`] takes 1-based SGR columns, so grid column *c* is SGR column *c + 1*. After the wheel the
+/// ANCHOR is the selection's bottom end and `join_rows` trims the last row at its column, so the
+/// press must sit PAST the label or the anchor line copies as `│ ` trimmed to a bare border. The
+/// DRAG becomes the top end after the scroll and its row keeps its head, so the drag must sit ON the
+/// label's first text cell or the revealed row copies as an empty prefix.
 #[test]
 fn gate66_wheel_during_a_drag_extends_the_selection() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
-    let top_before = (0..SEL_ROWS)
-        .find_map(|n| row_of(&sess, &format!("SELROW_{n:02}")).map(|_| n))
-        .expect("a SELROW must be on screen before the wheel");
+    await_or_block!(
+        sess.wait_until(|s| selrow_frame_top(s).is_some()),
+        "the pane never held one complete SELROW frame before the wheel:\n{}",
+        sess.grid_text()
+    );
+    let top_before = selrow_frame_top(&sess).expect("the frame was just awaited");
     assert!(
         top_before >= WHEEL_LINES,
         "the pane top is only {top_before} rows from SELROW_00 — the wheel would reveal nothing"
     );
     let start = row_of(&sess, "SELROW_30").expect("SELROW_30 must be on screen at the live tail");
-    sess.send(&sgr(0, 2, start, false)); // press on TEXT, never the border cell
+    sess.send(&sgr(0, 41, start, false)); // grid col 40: past the label — the bottom end
     tick(60);
-    sess.send(&sgr(32, 20, start + 1, false)); // a two-line selection to begin with
+    sess.send(&sgr(32, 3, start + 1, false)); // grid col 2: the label's first text cell
     tick(60);
     for _ in 0..2 {
         sess.send(&sgr(64, 10, start + 1, false));
         tick(40);
     }
+    await_or_block!(
+        sess.wait_until(|s| selrow_frame_top(s).is_some_and(|n| n < top_before)),
+        "the wheel never moved the pinned view — this gate would be vacuous:\n{}",
+        sess.grid_text()
+    );
     let moved = row_of(&sess, "SELROW_30").expect("SELROW_30 must still be drawn");
     assert_eq!(
         moved,
