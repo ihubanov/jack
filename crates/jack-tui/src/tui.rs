@@ -5413,6 +5413,56 @@ mod tests {
         );
     }
 
+    /// #370 — the other half of the bug: a FINISHED child reports the time it took, not how long
+    /// ago it started. The `jack-cli` pty gate reads rows while they are still running, so on its
+    /// own it cannot see a missing finish stamp: a finished row would keep ageing a second a second.
+    #[tokio::test]
+    async fn a_finished_agent_row_stops_counting() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Two children, so the finished one keeps its own row: a tree whose every agent has
+        // finished collapses to the one-line summary and would hide the frozen figure.
+        for (call_id, agent_id, brief) in [
+            ("toolu-quick", "spawn-quick", "quick one"),
+            ("toolu-slow", "spawn-slow", "slow one"),
+        ] {
+            ui.emit(UiEvent::ToolCallRequested {
+                turn: 1,
+                call_id: call_id.into(),
+                name: "Agent".into(),
+                input: serde_json::json!({ "subagent_type": "Explore", "description": brief }),
+            })
+            .await;
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: agent_id.into(),
+                kind: "Explore".into(),
+                label: brief.into(),
+            })
+            .await;
+        }
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-quick".into(),
+            ok: true,
+        })
+        .await;
+
+        let row_of = |frame: &str| {
+            frame
+                .lines()
+                .find(|line| line.contains("quick one"))
+                .unwrap_or_else(|| panic!("the finished child lost its row:\n{frame}"))
+                .to_string()
+        };
+        let at_finish = row_of(&frame(&ui));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let later = row_of(&frame(&ui));
+        assert_eq!(
+            at_finish, later,
+            "a finished agent row kept ageing instead of holding the duration it took (#370):\n\
+             at finish: {at_finish}\n1.1s later: {later}"
+        );
+    }
+
     /// §6.1 markdown: an inline link `[label](url)` renders as its **label** (underlined); when the
     /// target differs from the label the URL is appended dim in parentheses, so the transcript keeps
     /// where the link points (a terminal cannot click). A `[` that opens no well-formed link, and a
