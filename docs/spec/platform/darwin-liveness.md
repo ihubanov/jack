@@ -2,9 +2,10 @@
 
 **Area:** `area::spec` (cross-cutting platform) · **Issue:** #357 (step 3, "`/proc`-free process checks")
 **Status:** measured inventory at `a718fda6`; §2 is PROPOSAL. §3.1 carries the first executed darwin census at
-`19398e59` (census-branch head, measured before it landed). The census job itself is **on main** since the !821
-merge `239be6ba`, and §3.2 records main's **pre-fix control** row — the same 13 reds as §3.1. **Nature:** a reading of Jack's
-**own** source, not reference behaviour — no reference fixture is owed.
+`19398e59` (census-branch head, measured before it landed). §3.2 records the **pre-fix control** rows: the first
+`test-macos-census` row on a main-branch pipeline is `113092` @ `239be6ba`, and it is red — the same 13 reds as
+§3.1 — with a determinism reproduction at `113245` @ `6714d325`. **Nature:** a reading of Jack's **own** source,
+not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
 earlier rev). `a718fda6` is main's merge commit for !819 (parents `6c4e9f05` + `74150254`). This page is
@@ -190,13 +191,14 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
 7. **Stale comments updated in the same MR** — otherwise the tree still asserts Linux:
    `sage_node.rs:31`, `:302`, `:307`, `:956`; `registry.rs:88–92`; `peer.rs:194–195`; `inbox.rs:198–199`;
    `dynmem.rs:446–447`. A code change that leaves "the cheap liveness probe (Linux)" in place fails this item.
-8. **A darwin row that RUNS the tests.** Status: **SUPPLIED, and on main.** The row is `test-macos-census`
+8. **A darwin row that RUNS the tests.** Status: **SUPPLIED.** The row is `test-macos-census`
    (`.gitlab-ci.yml:1691` at `239be6ba`: `stage: test`, `needs: []`, `allow_failure: true`) and it executes
    the `jack-peer` lib, the `jack-core` dynmem filter, the `jack-cli` **bin** unit suite, and all four
    integration targets on `macos-arm64`. It first ran from the census branch (`19398e59`, job `112720`,
-   §3.1) and landed on main with the !821 merge `239be6ba`, whose post-merge pipeline `7101` produced the
-   first **main-run** row (§3.2). That row reproduces the **same 13 reds** as §3.1, so items 2–7 are still
-   open on main — it is main's pre-fix control, not a green. A green `build-macos` still cannot close S3: it
+   §3.1) and landed with the !821 merge `239be6ba`; the first row to run from a main-branch pipeline is
+   `113092` in pipeline `7101` (§3.2), with a determinism reproduction `113245` in pipeline `7110`. Those
+   rows reproduce the **same 13 reds** as §3.1, so items 2–7 are still open: a main tree yields the same
+   reds. It is the pre-fix control, not a green. A green `build-macos` still cannot close S3 either: it
    executes no test binary.
 
 ## §3.1 First executed darwin census — measured at `19398e59`
@@ -367,6 +369,35 @@ Three readings this row fixes, each measured rather than inferred:
 Every red here falls in the same four root-cause families as §3.1 (F1 `/proc` liveness, F2 uid /
 `SO_PEERCRED` — the already-declared darwin limit, F3 spawn-and-wait deadlines, F4 the ETXTBSY contract).
 This row does not re-open or re-classify them; it establishes that main's tree produces the same set.
+
+**Reproduction at `6714d325` — and what it actually proves.** A second main-branch row, job **`113245`**,
+pipeline **`7110`** (`ref: main`, `source: push`, sha `6714d325`), `status=failed`, `allow_failure=true`,
+`duration=235.018936 s`, `started_at=2026-10-28T10:51:10.208Z`, `finished_at=2026-10-28T10:55:05.227Z`,
+`failure_reason=script_failure`, `tag_list=['macos-arm64']`, verdict `some-suite-red (fail=1
+unmeasured=0)`. Its per-suite counts and its 13 test names are **identical** to the table above (`peer` 14/4,
+`core` 10/0, `clilib` 71/3, `later` 1/1, `signal` 0/2, `setup` 1/1, `wipe` 4/2).
+
+The honest strength of that: the two rows are `10` commits apart on `main`, but **every red-bearing file is
+blob-identical** at both shas — `crates/jack-peer/src/registry.rs`, `crates/jack-peer/src/inbox.rs`,
+`crates/jack-cli/src/sage_node.rs`, `crates/jack-core/src/dynmem.rs` are all `SAME`. The only change in the
+census-target trees between them is `crates/jack-cli/tests/tui_pty.rs` (+332 lines, the `#351` selection
+gates), which no census suite runs. So this is a **determinism** witness — the same code measured twice, on
+two independent machine runs, yields the same red set — **not** a robustness witness that the reds survive
+changes to their own files. Say the former, not the latter.
+
+Two field readings worth quoting, because both are easy to misread:
+
+- **The platform witness is the tag, not the name.** `tag_list=['macos-arm64']` is what establishes this ran
+  on Apple silicon; the job *name* `test-macos-census` would carry no such evidence on its own (cf. the
+  `sage-node-darwin` job, which runs a `GOOS=darwin` cross-build on a Linux runner).
+- **A pipeline's colour cannot witness this row.** `allow_failure: true` means the row is red while its
+  pipeline may be green, and vice versa. Here pipeline `7110` was still `running` when this row had already
+  terminalised `failed`. Grade darwin from the job trace, never from pipeline status.
+
+**The ~235 s is the census's own runtime.** Three terminal runs, three pipelines, three shas: `112693`
+235.219 s, `113092` 235.824 s, `113245` 235.019 s (this one with `queued_duration=316.27 s`). A `failed` row
+with `allow_failure=true` always invites "was it cut off?"; the reproducible duration, against a 1200 s hang
+bound that never fires, answers it: the census completes, then exits non-zero on the verdict.
 
 ## §4 What this page does not establish
 
