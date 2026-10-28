@@ -790,7 +790,10 @@ there is no `ERROR: Job failed` line. `wipe`'s six are the same six by name, inc
 `sandbox` arm, so the row says nothing about sandboxing, and the **eight-arm union** (`!834` ∪ `!837`) is still
 **UNMEASURED**. The row that closes it is **defined by content, not by merge order**: the first census on a tree
 carrying both `!834`'s `an_open_write_handle_does_not_stop_the_spawn_on_darwin` and `!837`'s eighth `sandbox`
-arm. The distinction is load-bearing because both are armed and racing: if `!837` lands first, the main push
+arm. **It must also be a row on a `push` pipeline at a merge commit, not an MR-pipeline row** — every MR head
+in this race is cut at `737b9c6e`, so an MR row can carry at most one side of the union and cannot witness it
+(`116180` @`cf7962ee` is the worked case: seven arms, `wipe 5/1`, neither `!834`'s nor `!837`'s head in its
+history). The distinction is load-bearing because both are armed and racing: if `!837` lands first, the main push
 after it carries eight arms and still reads `wipe` 5/1 — a tree that looks like the union row and is not it.
 The condition is cheap to check because the path sets are disjoint (`!834`: `sage_wipe_empties.rs` + two
 provenance pages; `!837`: `.gitlab-ci.yml` only), so a **plain merge** of either side produces the union tree —
