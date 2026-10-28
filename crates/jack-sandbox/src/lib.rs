@@ -254,6 +254,26 @@ pub trait Sandbox: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopSandbox;
 
+/// The reason a backend that confines nothing reports on THIS host.
+///
+/// The generic sentence is right on Linux-without-the-feature, but on macOS it understates the
+/// gap: the host HAS a confinement primitive (Seatbelt) and **Jack implements no backend for
+/// it**, so a reader must be able to tell "unconfined because our code has no backend" from
+/// "unconfined because the OS offers nothing" (#357 S3). This is the honest report for that
+/// step; a Seatbelt backend is a separate change, and nothing in the product spawn path
+/// consumes [`Sandbox`] today, so this text is the whole of Jack's macOS posture statement.
+fn confines_nothing_reason() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS: Jack has no Seatbelt backend, so every child process runs with NO OS sandbox \
+         (the client-level egress denylist still applies)"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "no confinement backend on this host"
+    }
+}
+
 impl Sandbox for NoopSandbox {
     fn name(&self) -> &str {
         "noop"
@@ -261,7 +281,7 @@ impl Sandbox for NoopSandbox {
 
     fn availability(&self) -> Availability {
         Availability::Unsupported {
-            reason: "no confinement backend on this host".into(),
+            reason: confines_nothing_reason().into(),
         }
     }
 
@@ -325,6 +345,44 @@ mod tests {
         let back: SandboxSpec =
             serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
         assert_eq!(back, spec);
+    }
+
+    /// #357 S3: on macOS the report must say WHICH of the two gaps this is. The host has
+    /// Seatbelt; Jack has no backend for it — and the egress denylist is the one thing that still
+    /// applies. A generic "no confinement backend on this host" would let a reader believe the
+    /// platform offers nothing, which is false.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_report_names_seatbelt_and_the_surviving_egress_guard() {
+        let sb = NoopSandbox;
+        match sb.availability() {
+            Availability::Unsupported { reason } => {
+                assert!(
+                    reason.contains("Seatbelt"),
+                    "the macOS reason must name the missing backend: {reason}"
+                );
+                assert!(
+                    reason.contains("egress"),
+                    "the macOS reason must name the guard that still applies: {reason}"
+                );
+            }
+            Availability::Available => panic!("macOS must never report OS confinement available"),
+        }
+        assert!(
+            !sb.mechanisms().all_active(),
+            "a backend that confines nothing must not report active mechanisms"
+        );
+    }
+
+    /// The Linux arm keeps the generic sentence byte for byte (#357 S3 scoped the change to the
+    /// host that has a primitive Jack does not use).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn report_outside_macos_stays_generic() {
+        let Availability::Unsupported { reason } = NoopSandbox.availability() else {
+            panic!("NoopSandbox must report Unsupported");
+        };
+        assert_eq!(reason, "no confinement backend on this host");
     }
 
     #[test]
