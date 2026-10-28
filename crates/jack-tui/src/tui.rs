@@ -3890,7 +3890,9 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     for member in members {
         // Absorbed reasoning comes back first: the call it preceded, in arrival order (#358).
         // The block was sealed to a one-line `▸ thought` pill while the run was collapsed;
-        // expanding the run is what lifts that, so the reasoning is drawn as text (#358).
+        // expanding the run is what lifts that, so the reasoning is drawn as text (#358). It is
+        // drawn unconditionally because absorption REMOVES the block from `thinking_blocks` — a
+        // pill here would have no `BlockRef` to toggle and its text would be unreachable.
         for block in &member.pre {
             for row in thinking_lines(&block.text, false, theme, block.elapsed) {
                 if out.len() - head < INLINE_CAP {
@@ -3923,7 +3925,8 @@ fn run_full(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for member in members {
         for block in &member.pre {
-            // Same rule as the inline view: an expanded run shows the reasoning, not its pill.
+            // Same rule as the inline view: an expanded run shows the reasoning, not its pill
+            // (an absorbed block is not in `thinking_blocks`, so no toggle could lift it).
             out.extend(thinking_lines(&block.text, false, theme, block.elapsed));
         }
         out.push(member.header.clone());
