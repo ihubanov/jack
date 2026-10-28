@@ -4318,6 +4318,24 @@ mod tests {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
 
+    /// #358: the reasoning fold is ONE line when collapsed — the duration, not a row per `⋯` — and
+    /// the whole text when expanded. This is the seam the pty gates grade in the grid.
+    #[test]
+    fn thinking_fold_is_one_line_when_collapsed() {
+        let theme = Theme::dark();
+        let text = "first thought\nsecond thought\nthird thought";
+        let collapsed = thinking_lines(text, true, &theme, Some(std::time::Duration::from_secs(42)));
+        assert_eq!(collapsed.len(), 1, "a collapsed thought must be one row (#358)");
+        let rendered: String = collapsed[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered, format!("  {THINK_GLYPH} thought 42s"));
+        let expanded = thinking_lines(text, false, &theme, Some(std::time::Duration::from_secs(42)));
+        assert_eq!(expanded.len(), 3, "expanding must show every reasoning line (#358)");
+    }
+
     /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
     #[test]
     fn base64_encode_matches_the_rfc4648_vectors() {

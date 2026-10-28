@@ -1666,9 +1666,12 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
         header.contains("\u{2714} ok"),
         "the tool call's card never completed (#186):\n{grid}"
     );
+    // #358 moved the expand key out of every collapsed row and into the footer, once. The header
+    // still names the hidden line count (`· 1 lines`, the #319 contract).
     assert!(
-        grid.contains("1 lines") && grid.contains("to expand"),
-        "the collapsed block did not name the hidden line count and the expand key (#336):\n{grid}"
+        header.contains("1 lines") && grid.contains("expand"),
+        "the collapsed block did not name the hidden line count, or the footer did not advertise \
+         the expand key (#336/#358):\n{grid}"
     );
     // 3. The view is anchored to the TAIL: the head of this over-tall turn is scrolled off, so the
     //    end — not the beginning — is what the user sees. (Before the fix the pane was top-anchored
@@ -4788,8 +4791,10 @@ fn gate47_disable_slash_commands_refuses_interactive_builtins() {
     sess.quit();
 }
 
-/// GATE 48 (T-24) — streamed **reasoning** renders as its own block above the answer, and `Ctrl-R`
-/// collapses that block to one summary row and expands it again.
+/// GATE 48 (T-24, reshaped by #358) — streamed **reasoning** arrives COLLAPSED as one dim
+/// `▸ thought …s` row above the answer, and `Ctrl-R` expands that block in place and collapses it
+/// again. (#358 made collapsed the default; before it the block streamed one `⋯` row per line and
+/// Ctrl-R collapsed it. Same key, same splice, inverted default.)
 ///
 /// This drives the WHOLE path through the shipped binary: the mock gateway streams a `thinking`
 /// content block before the text block, jack-core's `TurnObserver::thinking_delta`/`thinking_done`
@@ -4815,13 +4820,34 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    // The reasoning rows and the answer are all drawn, in that order.
+    // #358: reasoning arrives COLLAPSED — one dim `▸ thought …` row above the answer, not a row
+    // per `⋯` line. The answer is what the operator reads first.
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains(REASON_A) && g.contains(REASON_B) && g.contains(REPLY)
+            g.contains(REPLY) && g.contains("thought") && !g.contains(REASON_A)
         }),
-        "the streamed reasoning and the answer were not both rendered:\n{}",
+        "reasoning did not arrive as one summary row above the answer (#358):\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let summary = rows.iter().position(|l| l.contains("thought")).unwrap();
+    let reply = rows.iter().position(|l| l.contains(REPLY)).unwrap();
+    assert!(
+        summary < reply,
+        "the reasoning summary must sit above the answer (summary={summary}, answer={reply}):\n{}",
+        sess.grid_text()
+    );
+
+    // Ctrl-R expands the committed block in place: the text rows appear, in arrival order, still
+    // above the answer.
+    sess.send(&[0x12]); // Ctrl+R
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains(REASON_A) && g.contains(REASON_B)
+        }),
+        "ctrl+r did not expand the committed thinking block (T-24):\n{}",
         sess.grid_text()
     );
     let rows = sess.grid_rows();
@@ -4833,34 +4859,26 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
         "reasoning must render in arrival order, above the answer (a={a}, b={b}, answer={reply}):\n{}",
         sess.grid_text()
     );
+    assert_eq!(
+        sess.grid_text().matches(REASON_A).count(),
+        1,
+        "the expanded block was drawn twice — the splice re-appended it:\n{}",
+        sess.grid_text()
+    );
 
-    // Ctrl-R collapses the committed block in place: the text rows become one summary row.
+    // Ctrl-R again collapses it, in place and exactly once.
     sess.send(&[0x12]); // Ctrl+R
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains("thinking (2 lines hidden)") && !g.contains(REASON_A)
+            g.contains("thought") && !g.contains(REASON_A)
         }),
-        "ctrl+r did not collapse the thinking block (T-24):\n{}",
+        "ctrl+r did not collapse the thinking block again (T-24):\n{}",
         sess.grid_text()
     );
     assert!(
         sess.grid_text().contains(REPLY),
         "the answer must survive the reasoning collapse:\n{}",
-        sess.grid_text()
-    );
-
-    // Ctrl-R again expands it, in place and exactly once.
-    sess.send(&[0x12]); // Ctrl+R
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(REASON_A)),
-        "ctrl+r did not expand the thinking block again (T-24):\n{}",
-        sess.grid_text()
-    );
-    assert_eq!(
-        sess.grid_text().matches(REASON_A).count(),
-        1,
-        "the expanded block was drawn twice — the splice re-appended it:\n{}",
         sess.grid_text()
     );
     sess.quit();
@@ -7080,9 +7098,10 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         grid.contains("$ for i in 1 2 3") && grid.contains("\u{2714} ok"),
         "the finished call's header is missing (#336):\n{grid}"
     );
+    // #358: the expand key lives in the footer once, not on every collapsed row.
     assert!(
-        grid.contains("to expand"),
-        "the collapsed block never hinted how to expand (#336):\n{grid}"
+        grid.contains("expand"),
+        "the footer never advertised the expand key (#336/#358):\n{grid}"
     );
     assert!(
         !grid.contains('\u{256d}'),
@@ -7118,8 +7137,8 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         "closing the full-detail view did not re-collapse the output (#336):\n{collapsed}"
     );
     assert!(
-        collapsed.contains("$ for i in 1 2 3") && collapsed.contains("to expand"),
-        "the collapsed header + hint did not come back (#336):\n{collapsed}"
+        collapsed.contains("$ for i in 1 2 3") && collapsed.contains("expand"),
+        "the collapsed header + footer hint did not come back (#336/#358):\n{collapsed}"
     );
 
     // 4. A FAILED tool keeps its first error lines visible while collapsed; only the remainder is
@@ -7145,10 +7164,228 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         !failed.contains("BOOM_ERR_LINE_3"),
         "only the first error lines stay visible; the remainder is behind the hint (#336):\n{failed}"
     );
+    // #358: the failed block no longer carries its own hint — the footer expand key is the one
+    // place, and the block's preview lines are the visible evidence.
     assert!(
-        failed.contains("to expand"),
-        "the failed block's hint is missing (#336):\n{failed}"
+        failed.contains("expand"),
+        "the footer's expand key is missing (#336/#358):\n{failed}"
     );
+}
+
+/// GATE 61 (#358) — a RUN of finished tool calls collapses to ONE dim summary row under a single
+/// `▸ tools` header on the prompt screen; Ctrl+O expands the run in place and closing it collapses
+/// it again. Only the running call stays expanded.
+///
+/// The summary row's shape and tone are graded at the renderer seam
+/// (`tool_render::tests::run_summary_aggregates_by_verb_in_first_seen_order`); the pty grid carries
+/// the geometry — one pill, no per-call headers.
+#[test]
+fn tui_gate61_prompt_runs_collapse_to_one_pill() {
+    // Three consecutive Bash calls with no prose between them: one run.
+    let body = |cmd: &str| {
+        tool_use_turn_body(
+            "t1",
+            "Bash",
+            &format!("{{\"command\":\"echo {cmd}\"}}"),
+        )
+    };
+    let base = serve_seq(vec![
+        body("PILL_A"),
+        body("PILL_B"),
+        body("PILL_C"),
+        text_turn_body("PILL_ANSWER"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PILL_ANSWER")),
+        "the run of tool calls never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    let pills = sess
+        .grid_rows()
+        .into_iter()
+        .filter(|l| l.contains("3 commands"))
+        .count();
+    assert_eq!(
+        pills, 1,
+        "three finished commands must collapse to ONE summary row (#358):\n{grid}"
+    );
+    assert!(
+        !grid.contains("PILL_A") && !grid.contains("PILL_B") && !grid.contains("PILL_C"),
+        "the finished run's per-call headers stayed on the prompt screen (#358):\n{grid}"
+    );
+
+    // Ctrl+O opens the full-detail transcript; the run expands IN PLACE into its per-call headers.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "the full-detail view did not open (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("PILL_A") && sess.grid_text().contains("PILL_C"),
+        "the full-detail view did not expand the run (#358):\n{}",
+        sess.grid_text()
+    );
+    // The expanded run no longer draws its collapsed pill.
+    assert!(
+        !sess.grid_text().contains("3 commands"),
+        "the collapsed pill was left in the transcript while expanded (#358):\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(&[0x0f]); // Ctrl+O — back to the collapsed prompt screen
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.composer_row_index().is_some() && s.grid_text().contains("3 commands")
+        }),
+        "closing the full-detail view did not re-collapse the run to its pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("echo PILL_A"),
+        "the per-call headers came back after the full-detail view closed (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 62 (#358) — the reasoning fold is READING-ORDERED: a `▸ thought` pill keeps its arrival
+/// slot when later output opens BELOW it. The pill's `anchor` is the row count at publication, so a
+/// conversation rebuild that grows the parent block must not stack the pill onto the last row.
+///
+/// The visible physics: 2×2 rows before the answer, 1 row after — so a preserving rebuild draws the
+/// thought pill and the answer, and nothing else; a stacking rebuild draws the pill where the
+/// answer ends and the answer above it.
+#[test]
+fn tui_gate62_prompt_fold_is_reading_ordered() {
+    let a = "RO_REASONING_ALPHA this reasoning arrives before the answer";
+    let b = "RO_REASONING_BETA this reasoning arrives in the second turn";
+    let base = serve_seq(vec![
+        thinking_turn_body(a, "RO_ANSWER_A"),
+        thinking_turn_body(b, "RO_ANSWER_B"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // Turn 1: one thought pill + one answer.
+    sess.send(b"one");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RO_ANSWER_A")),
+        "turn 1 never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    // Turn 2: the new answer must land BELOW the existing thought pill, not above it.
+    sess.send(b"two");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RO_ANSWER_B")),
+        "turn 2 never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let thought = rows
+        .iter()
+        .position(|l| l.contains("thought"))
+        .expect("the thought pill vanished (#358)");
+    let a_row = rows
+        .iter()
+        .position(|l| l.contains("RO_ANSWER_A"))
+        .expect("turn 1's answer vanished (#358)");
+    let b_row = rows
+        .iter()
+        .position(|l| l.contains("RO_ANSWER_B"))
+        .expect("turn 2's answer vanished (#358)");
+    assert!(
+        thought < a_row && a_row < b_row,
+        "the fold is not reading-ordered: thought={thought} answer_a={a_row} answer_b={b_row} (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 63 (#358) — `Ctrl+O` is a GLOBAL "expand everything": one press opens (a) the committed
+/// reasoning block and (b) the finished tool run, and a second press collapses BOTH. The local
+/// toggle (`Ctrl+R`) keeps working on the transcript, not the prompt fold — that asymmetry is the
+/// convention: the prompt fold is opt-in per run.
+#[test]
+fn tui_gate63_ctrl_o_expands_everything_once() {
+    let a = "GLOBAL_REASONING_TEXT arrives before the answer";
+    let tool_body = tool_use_turn_body("t1", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
+    let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
+    let base = serve_seq(vec![tool_body, think_body]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"both");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("GLOBAL_ANSWER")),
+        "the turn never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    // Both surfaces are collapsed: a thought pill and a single-call header, no raw reasoning.
+    assert!(
+        sess.grid_text().contains("thought"),
+        "the reasoning fold is missing its pill (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(a),
+        "the reasoning text streamed expanded (#358):\n{}",
+        sess.grid_text()
+    );
+
+    // ONE Ctrl+O opens both.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("ctrl+o to close") && g.contains(a) && g.contains("echo GLOBAL_TOOL")
+        }),
+        "Ctrl+O did not expand BOTH the reasoning and the tool run (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(sess.grid_text().contains("GLOBAL_ANSWER"));
+    // ONE Ctrl+O collapses both again.
+    sess.send(&[0x0f]);
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            s.composer_row_index().is_some()
+                && !g.contains("ctrl+o to close")
+                && g.contains("thought")
+                && !g.contains(&a)
+        }),
+        "a second Ctrl+O did not re-collapse everything (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("echo GLOBAL_TOOL"),
+        "the tool run stayed expanded after closing the full-detail view (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }
 
 /// The 1-based column of `needle` inside a grid row, in **characters** (a terminal column), not

@@ -1002,6 +1002,45 @@ mod tests {
         rows.iter().map(|r| r.text.as_str()).collect()
     }
 
+    /// #358: a run's summary row aggregates PURE kinds by verb, in first-seen order — one line for
+    /// the whole run, never a row per call. Three commands + one read must not claim five rows.
+    #[test]
+    fn run_summary_aggregates_by_verb_in_first_seen_order() {
+        let d = std::time::Duration::from_millis(250);
+        let (text, tone) = run_summary(&[
+            ("Read".into(), d, false),
+            ("Bash".into(), d, false),
+            ("Bash".into(), d, false),
+            ("Bash".into(), d, false),
+        ]);
+        assert_eq!(text, "\u{25b8} 1 read \u{b7} 3 commands  \u{2714} ok 1.0s");
+        assert_eq!(tone, Tone::Dim);
+    }
+
+    /// #358: a failed member turns the whole run's pill into an error with the failure count — the
+    /// operator sees *that* something failed without expanding the run.
+    #[test]
+    fn run_summary_names_failures() {
+        let d = std::time::Duration::from_secs(1);
+        let (text, tone) = run_summary(&[
+            ("Grep".into(), d, false),
+            ("Bash".into(), d, true),
+            ("Edit".into(), d, true),
+        ]);
+        assert_eq!(text, "\u{25b8} 1 search \u{b7} 1 command \u{b7} 1 edit \u{b7} 2 failed  \u{2718} 3.0s");
+        assert_eq!(tone, Tone::Error);
+    }
+
+    /// #358: the pluraliser survives the sibilant verbs (`search` → `searches`), so the pill never
+    /// reads `2 searchs`.
+    #[test]
+    fn run_plural_handles_sibilants() {
+        assert_eq!(run_plural("edit", 1), "1 edit");
+        assert_eq!(run_plural("read", 6), "6 reads");
+        assert_eq!(run_plural("search", 2), "2 searches");
+        assert_eq!(run_plural("command", 3), "3 commands");
+    }
+
     /// The acceptance seam: two kinds with the same raw content must not render the same shape.
     #[test]
     fn bash_and_grep_dispatch_to_distinct_shapes() {
