@@ -420,7 +420,7 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         cmd
     });
     // Observe the live node + this jack's claim WHILE setup runs (teardown removes the sentinel).
-    let fresh_live = |pid: u64, n: usize| n >= 1 && Path::new(&format!("/proc/{pid}")).exists();
+    let fresh_live = |pid: u64, n: usize| n >= 1 && common::pid_alive(pid);
     let _ = wait_sentinel(&dir, fresh_live, "the first run to start its node");
     let fresh_out = collect(fresh);
     assert_eq!(

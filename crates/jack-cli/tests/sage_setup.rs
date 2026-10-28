@@ -142,7 +142,7 @@ fn fresh_setup_completes_with_zero_questions() {
     loop {
         if let Some((node_pid, attached)) = sentinel_state(&dir, jack_pid) {
             sentinel_seen = true;
-            node_alive_seen |= Path::new(&format!("/proc/{node_pid}")).exists();
+            node_alive_seen |= common::pid_alive(node_pid);
             attacher_seen |= attached;
         }
         if let Ok(bytes) = std::fs::read(companion_key(&dir)) {

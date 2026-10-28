@@ -122,15 +122,19 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
     }
 }
 
+/// A pid is alive — procfs where the host has it, `kill(pid, 0)` where it does not (#357 S3,
+/// macOS). Delegates to the shared probe so the harness asks the same question the product's
+/// `is_alive` does.
 fn alive(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    common::pid_alive(pid)
 }
 
 /// Poll until `pid` is gone, or the deadline passes. Returns whether it is gone.
 ///
 /// Only correct for a pid that is NOT our `Child` (e.g. the node, whose real parent is jack): an
-/// exited-but-UNREAPED child is a zombie that still owns a `/proc/<pid>` entry, so this would call
-/// it alive for the whole window. Use [`wait_child_exit`] to test a direct child's exit.
+/// exited-but-UNREAPED child is a zombie that still reads as alive (a `/proc/<pid>` entry where
+/// procfs exists; a successful `kill(pid, 0)` everywhere), so this would call it alive for the
+/// whole window. Use [`wait_child_exit`] to test a direct child's exit.
 fn wait_gone(pid: u64, secs: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -146,7 +150,8 @@ fn wait_gone(pid: u64, secs: u64) -> bool {
 /// exited.
 ///
 /// [`wait_gone`] cannot be used for this: a child that exited but has not been reaped is a zombie
-/// that still has a `/proc/<pid>` entry, so it would read as "alive" for the entire deadline —
+/// that still reads as alive (a `/proc/<pid>` entry on Linux, a successful `kill(pid, 0)` on
+/// Darwin), so it would read as "alive" for the entire deadline —
 /// failing the test against a jack that exited perfectly. `try_wait` reaps on exit, so a `false`
 /// here means jack genuinely did not exit.
 fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
