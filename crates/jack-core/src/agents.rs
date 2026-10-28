@@ -1691,7 +1691,7 @@ fn end_reason(result: &RunResult) -> String {
         .outcome
         .failure_detail(result.turns)
         .unwrap_or_else(|| match result.outcome {
-            TurnOutcome::Aborted => "it was aborted".into(),
+            TurnOutcome::Aborted => "it was cancelled".into(),
             _ => "it finished its turn without writing text".into(),
         })
 }

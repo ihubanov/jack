@@ -808,7 +808,7 @@ pub async fn run_interactive(
     .with_auto_dispatch(dispatch_settings)
     // §10.2 (#303 S3): arm the turn-end verification gate and its judge (gate off by default).
     .with_verify_gate(verify_settings)
-    .with_task_registry(tasks);
+    .with_task_registry(tasks.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice printed before the screen is the only warning, and
     // the turn path stays byte-identical.
@@ -1408,8 +1408,9 @@ pub async fn run_interactive(
                                 // have in flight. This is the ACK point: once the loop breaks, the
                                 // turn is abandoned — a late tool round is dropped by `abandoned`
                                 // below, a cancelled child's run ends `Aborted` (so §13 memory
-                                // capture records nothing), and the registry may only settle the
-                                // entry as `Cancelled`, never `Completed`.
+                                // capture records nothing), the registry may only settle the entry
+                                // as `Cancelled`, never `Completed`, and the child's report prose
+                                // says `cancelled`.
                                 cancel_foreground_tasks(&tasks);
                                 break None
                             }
