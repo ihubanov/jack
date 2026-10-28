@@ -432,11 +432,15 @@ pub fn chunk_candidate<'a>(id: &'a str, text: &'a str) -> Option<(&'a str, &'a s
 ///
 /// Keying by session id alone is WRONG: Agent-tool sub-agents and agent-type hooks run in the same
 /// process under the **same session id** (found live in the operator's harness !187). Every
-/// cache entry and every store write must be attributable to the thread that produced it, and the
-/// fold must **refuse a non-main thread by construction**. A [`ThreadKey`] therefore carries the
-/// session id *and* the agent id: [`ThreadKey::main`] is the user-facing thread, and
-/// [`ThreadKey::sub_agent`] is a child that shares the session id but must never touch the main
-/// thread's caches, pins or store rows.
+/// cache entry and every store write must be attributable to the thread that produced it. A
+/// [`ThreadKey`] therefore carries the session id *and* the agent id: [`ThreadKey::main`] is the
+/// user-facing thread, and [`ThreadKey::sub_agent`] is a child that shares the session id but has
+/// its **own** cache entries.
+///
+/// #346: a sub-agent thread folds and caches under its own key — a long sub-agent run must not
+/// outgrow the provider's window. What stays main-only is every seam that would write the user's
+/// **store**, the **pins/done ledger**, or the shared mid-turn memo: those are session-scoped
+/// state, not per-thread request shaping.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ThreadKey {
     session_id: String,
@@ -454,7 +458,8 @@ impl ThreadKey {
     }
 
     /// A sub-agent (or agent-type hook) thread that shares the session id but carries its own agent
-    /// id. Such a thread must never write the main thread's caches, pins or store rows.
+    /// id. Its fold caches are namespaced under this key, so it can never see or clobber the main
+    /// thread's; its pins, store rows and mid-turn memo stay main-only by the wiring above this.
     #[must_use]
     pub fn sub_agent(session_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
         Self {
@@ -463,7 +468,9 @@ impl ThreadKey {
         }
     }
 
-    /// Whether this is the main thread — the only thread the fold and a store write may act on.
+    /// Whether this is the main (user-facing) thread — the thread the session-scoped seams act on:
+    /// store writes, the pin/done tier, and the shared mid-turn memo. Request **shaping** (the fold)
+    /// runs for every thread, under that thread's own key (#346).
     #[must_use]
     pub fn is_main(&self) -> bool {
         self.agent_id.is_none()
@@ -527,8 +534,10 @@ pub trait HistoryItem {
 /// - `cues` holds the last resolved cue, the fallback that survives a fold which leaves no
 ///   text-bearing user message in the tail.
 ///
-/// Every mutator and accessor **refuses a non-main thread**: a write returns `false` and stores
-/// nothing, a read returns `None`.
+/// #346: isolation is by **namespacing**, not by refusing. Every entry is keyed by the full
+/// [`ThreadKey`], so a sub-agent's prefix, cue, fold counter and rendered pin ids live under its
+/// own agent id and can be neither read nor clobbered by another thread. Every accessor therefore
+/// accepts any key; a missing entry is `None` / `0` / empty, exactly as for a fresh thread.
 #[derive(Debug, Clone)]
 pub struct FoldCache<T> {
     prefixes: HashMap<ThreadKey, T>,
@@ -558,89 +567,58 @@ impl<T> FoldCache<T> {
         }
     }
 
-    /// How many folds `thread` has performed so far. Refuses a non-main thread (`0`).
+    /// How many folds `thread` has performed so far (`0` for a thread that never folded).
     #[must_use]
     pub fn folds(&self, thread: &ThreadKey) -> usize {
-        if !thread.is_main() {
-            return 0;
-        }
         self.folds.get(thread).copied().unwrap_or(0)
     }
 
-    /// Record one performed fold for `thread`. Refuses a non-main thread: nothing is written and
-    /// `false` is returned.
+    /// Record one performed fold for `thread`. Returns `true` once the entry is stored.
     pub fn note_fold(&mut self, thread: &ThreadKey) -> bool {
-        if !thread.is_main() {
-            return false;
-        }
         *self.folds.entry(thread.clone()).or_insert(0) += 1;
         true
     }
 
-    /// The stable prefix stored for `thread`, or `None`. Refuses (returns `None`) for a non-main
-    /// thread by construction.
+    /// The stable prefix stored for `thread`, or `None` when that thread has none.
     #[must_use]
     pub fn stable_prefix(&self, thread: &ThreadKey) -> Option<&T> {
-        if !thread.is_main() {
-            return None;
-        }
         self.prefixes.get(thread)
     }
 
-    /// Store the stable prefix for `thread`. Refuses a non-main thread: nothing is written and
-    /// `false` is returned.
+    /// Store the stable prefix for `thread`. Returns `true` once the entry is stored.
     pub fn set_stable_prefix(&mut self, thread: &ThreadKey, prefix: T) -> bool {
-        if !thread.is_main() {
-            return false;
-        }
         self.prefixes.insert(thread.clone(), prefix);
         true
     }
 
     /// The pin-item ids rendered into the stable prefix for `thread`, or `None` when no prefix was
-    /// built. Refuses a non-main thread.
+    /// built.
     #[must_use]
     pub fn rendered_pin_ids(&self, thread: &ThreadKey) -> Option<&[String]> {
-        if !thread.is_main() {
-            return None;
-        }
         self.pin_ids.get(thread).map(Vec::as_slice)
     }
 
-    /// Record the pin-item ids rendered into the stable prefix for `thread` (#303 S4). Refuses a
-    /// non-main thread: nothing is written and `false` is returned.
+    /// Record the pin-item ids rendered into the stable prefix for `thread` (#303 S4). Returns
+    /// `true` once the entry is stored.
     pub fn set_rendered_pin_ids(&mut self, thread: &ThreadKey, ids: Vec<String>) -> bool {
-        if !thread.is_main() {
-            return false;
-        }
         self.pin_ids.insert(thread.clone(), ids);
         true
     }
 
-    /// The cached cue for `thread`, or `None`. Refuses a non-main thread.
+    /// The cached cue for `thread`, or `None` when that thread has none.
     #[must_use]
     pub fn cue(&self, thread: &ThreadKey) -> Option<&str> {
-        if !thread.is_main() {
-            return None;
-        }
         self.cues.get(thread).map(String::as_str)
     }
 
-    /// Store the cue for `thread`. Refuses a non-main thread: nothing is written and `false` is
-    /// returned.
+    /// Store the cue for `thread`. Returns `true` once the entry is stored.
     pub fn set_cue(&mut self, thread: &ThreadKey, cue: impl Into<String>) -> bool {
-        if !thread.is_main() {
-            return false;
-        }
         self.cues.insert(thread.clone(), cue.into());
         true
     }
 
-    /// Drop all cached state for `thread` (e.g. on `/clear`). Refuses a non-main thread.
+    /// Drop all cached state for `thread` (e.g. on `/clear`) — and only that thread's.
     pub fn clear(&mut self, thread: &ThreadKey) {
-        if !thread.is_main() {
-            return;
-        }
         self.prefixes.remove(thread);
         self.cues.remove(thread);
         self.folds.remove(thread);
@@ -929,14 +907,6 @@ pub fn kept_tail_tokens<T: HistoryItem + Clone>(
     tail.iter().map(estimate).sum()
 }
 
-/// Why the fold refused to act on a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FoldRefusal {
-    /// The fold was asked to act on a thread that is not the main thread. By construction a
-    /// sub-agent / agent-type hook must never fold or record under the shared session id.
-    NonMainThread,
-}
-
 /// The outcome of a fold attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FoldOutcome<T> {
@@ -951,12 +921,6 @@ pub enum FoldOutcome<T> {
         /// The recent turns kept verbatim, led by the live ask (#337).
         tail: Vec<T>,
     },
-    /// The fold refused to act. The caller still owns its history and must send it unchanged
-    /// (fail-open).
-    Refused {
-        /// Why.
-        reason: FoldRefusal,
-    },
 }
 
 /// Compose the fold: given the history, its token count, the budget/tail knobs, an optional freshly
@@ -965,8 +929,8 @@ pub enum FoldOutcome<T> {
 ///
 /// The contract:
 ///
-/// - **Refuse a non-main thread** ([`FoldOutcome::Refused`]): a sub-agent shares the session id and
-///   must never fold or touch the caches.
+/// - **Every thread folds under its own key** (#346). A sub-agent shares the session id but has its
+///   own caches, cue and fold counter, so its request is bounded by the same rule as the lead's.
 /// - **Byte-identical below the budget** — [`should_virtualize`] gates the fold.
 /// - **Cue survival** — [`resolve_cue`] runs first (fresh user text, else the cache), so a second
 ///   fold over a tool-only tail still resolves its cue.
@@ -988,11 +952,6 @@ pub fn fold_history<T: HistoryItem + Clone>(
     prefix: Option<T>,
     cache: &mut FoldCache<T>,
 ) -> FoldOutcome<T> {
-    if !thread.is_main() {
-        return FoldOutcome::Refused {
-            reason: FoldRefusal::NonMainThread,
-        };
-    }
     if !should_virtualize(history_tokens, limits.budget) {
         return FoldOutcome::Unchanged(history.to_vec());
     }
@@ -2183,11 +2142,16 @@ mod tests {
     }
 
     #[test]
-    fn fold_refuses_a_non_main_thread_by_construction() {
+    fn fold_folds_a_non_main_thread_under_its_own_key() {
         let sub = ThreadKey::sub_agent("sess-1", "agent-7");
         assert!(!sub.is_main());
         let mut cache: FoldCache<TItem> = FoldCache::new();
-        let h = [TItem::UserText("hi"), TItem::AssistantText("hello")];
+        let h = [
+            TItem::UserText("hi"),
+            TItem::AssistantText("hello"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
         let out = fold_history(
             &sub,
             &h,
@@ -2197,34 +2161,50 @@ mod tests {
             Some(TItem::AssistantText("attach")),
             &mut cache,
         );
+        // #346: the sub-agent thread folds, exactly as the lead would on the same history —
+        // `older` replaced by the attachment, the in-flight step kept whole, the ask pinned.
         assert_eq!(
             out,
-            FoldOutcome::Refused {
-                reason: FoldRefusal::NonMainThread
+            FoldOutcome::Folded {
+                prefix: TItem::AssistantText("attach"),
+                tail: vec![
+                    TItem::UserText("hi"),
+                    TItem::ToolUse("t1"),
+                    TItem::ToolResult("t1"),
+                ],
             }
         );
-        // None of the caches were touched.
-        assert!(cache.stable_prefix(&sub).is_none());
-        assert!(cache.cue(&sub).is_none());
+        // The caches were written — under the SUB key, and nowhere else.
+        assert_eq!(
+            cache.stable_prefix(&sub),
+            Some(&TItem::AssistantText("attach"))
+        );
+        assert_eq!(cache.folds(&sub), 1);
+        assert!(cache.stable_prefix(&main_thread()).is_none());
+        assert_eq!(cache.folds(&main_thread()), 0);
     }
 
     #[test]
-    fn fold_cache_refuses_a_non_main_thread() {
+    fn fold_cache_namespaces_a_non_main_thread() {
         let main = main_thread();
         let sub = ThreadKey::sub_agent("sess-1", "agent-7");
         let mut cache: FoldCache<TItem> = FoldCache::new();
         assert!(cache.set_stable_prefix(&main, TItem::AssistantText("m")));
         assert!(cache.set_cue(&main, "m-cue"));
         assert!(
-            !cache.set_stable_prefix(&sub, TItem::AssistantText("s")),
-            "a sub-agent write is refused"
+            cache.set_stable_prefix(&sub, TItem::AssistantText("s")),
+            "a sub-agent write is accepted, namespaced under its own key"
         );
-        assert!(!cache.set_cue(&sub, "s-cue"));
-        assert!(cache.stable_prefix(&sub).is_none());
-        assert!(cache.cue(&sub).is_none());
-        // ... and the main thread's entries survive the refused writes.
-        assert!(cache.stable_prefix(&main).is_some());
+        assert!(cache.set_cue(&sub, "s-cue"));
+        // Each thread reads its own entry, never the other's.
+        assert_eq!(cache.stable_prefix(&sub), Some(&TItem::AssistantText("s")));
+        assert_eq!(cache.cue(&sub), Some("s-cue"));
+        assert_eq!(cache.stable_prefix(&main), Some(&TItem::AssistantText("m")));
         assert_eq!(cache.cue(&main), Some("m-cue"));
+        // Clearing the sub-agent's entries leaves the main thread's untouched.
+        cache.clear(&sub);
+        assert!(cache.stable_prefix(&sub).is_none());
+        assert_eq!(cache.stable_prefix(&main), Some(&TItem::AssistantText("m")));
     }
 
     #[test]

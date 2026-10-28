@@ -149,9 +149,10 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
     }
 }
 
-/// A sub-agent sharing the session id is refused: it never folds and never touches the caches.
+/// #346: a sub-agent sharing the session id **folds** on the real message type, under its own
+/// key — the old refusal is gone, and the main thread's cache is untouched by construction.
 #[test]
-fn sub_agent_thread_is_refused_on_real_messages() {
+fn sub_agent_thread_folds_under_its_own_key_on_real_messages() {
     let main = ThreadKey::main("sess-real");
     let sub = ThreadKey::sub_agent("sess-real", "agent-1");
     let mut cache: FoldCache<Message> = FoldCache::new();
@@ -160,31 +161,49 @@ fn sub_agent_thread_is_refused_on_real_messages() {
     assert!(cache.set_cue(&main, "the main cue"));
     assert!(cache.set_stable_prefix(&main, assistant_text("main-prefix")));
 
+    // A long sub-agent run: past the budget with real `older` to replace.
     let h = vec![
         user_text("sub-agent task prompt"),
         assistant_text("working"),
+        assistant_tool_use("s1"),
+        user_tool_result("s1"),
+        assistant_tool_use("s2"),
+        user_tool_result("s2"),
     ];
     let out = fold_history(
         &sub,
         &h,
         DEFAULT_BUDGET + 1,
-        FoldLimits::default(),
+        fold_limits(),
         |m| m.content.len(),
         Some(assistant_text("sub-prefix")),
         &mut cache,
     );
-    assert!(matches!(
-        out,
-        FoldOutcome::Refused {
-            reason: jack_dynmem::FoldRefusal::NonMainThread
-        }
-    ));
-    // The main thread's state is untouched by the refused sub-agent.
+    let (prefix, tail) = match out {
+        FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+        other => panic!("a sub-agent thread must fold, got {other:?}"),
+    };
+    assert_eq!(prefix, assistant_text("sub-prefix"));
+    // #337 applies to the child too: its task prompt leads the kept tail.
+    assert!(
+        matches!(
+            &tail.first().expect("a fold returns a non-empty tail").content[..],
+            [ContentBlock::Text { text }] if text.as_str() == "sub-agent task prompt"
+        ),
+        "the folded tail must begin with the sub-agent's task prompt: {tail:?}"
+    );
+    // The sub-agent's caches were written — under its OWN key only.
+    assert_eq!(cache.cue(&sub), Some("sub-agent task prompt"));
+    assert_eq!(
+        cache.stable_prefix(&sub),
+        Some(&assistant_text("sub-prefix"))
+    );
+    assert_eq!(cache.folds(&sub), 1);
+    // ... and the main thread's state is untouched by construction (namespaced keys).
     assert_eq!(cache.cue(&main), Some("the main cue"));
     assert_eq!(
         cache.stable_prefix(&main),
         Some(&assistant_text("main-prefix"))
     );
-    assert!(cache.cue(&sub).is_none());
-    assert!(cache.stable_prefix(&sub).is_none());
+    assert_eq!(cache.folds(&main), 0);
 }

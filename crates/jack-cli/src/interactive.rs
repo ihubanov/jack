@@ -693,6 +693,9 @@ pub async fn run_interactive(
     // output into the live card. The turn loop installs the channel it creates for the turn and
     // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
     let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
+    // #346: one store handle for the session — the lead arms the write seam, each spawned child
+    // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
+    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -719,6 +722,8 @@ pub async fn run_interactive(
         Some(Arc::new(AgentTreeObserver {
             tx: Arc::clone(&live_output),
         })),
+        // #346: the same handle the lead arms below — children fold against this session's store.
+        Some(dynmem.clone()),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -742,7 +747,7 @@ pub async fn run_interactive(
     .with_queued_prompts(queued_prompts.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
     // the fold recalls what this session has written (#235). Fail-open until memory exists.
-    .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+    .with_dynmem_store(dynmem)
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.

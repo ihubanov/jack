@@ -94,16 +94,18 @@ pub struct AgentConfig {
     /// (the default) disables the fold entirely.
     pub session_id: Option<String>,
     /// The agent id when this agent runs as a **sub-agent** on a thread that shares its session id
-    /// with the lead (#220). `None` is the user-facing **main** thread. A non-main thread never
-    /// folds and never touches the main thread's caches — [`jack_dynmem::ThreadKey::is_main`] is
-    /// the guard, so a sub-agent can never pin its task prompt as the user's or clobber the cache.
+    /// with the lead (#220). `None` is the user-facing **main** thread. The id namespaces that
+    /// thread's fold caches ([`jack_dynmem::ThreadKey::sub_agent`]), so its fold is bounded like
+    /// the lead's while the session-scoped seams — the store write, the pin/done tier and the
+    /// mid-turn memo — stay main-only ([`jack_dynmem::ThreadKey::is_main`] is that guard).
     pub agent_id: Option<String>,
     /// The **recall scope** the dynmem fold reads under (#220 slice 4; ledger #228 row 21, the read
     /// half). [`crate::dynmem::ScopeMode::Session`] (the default) restricts recall to this session's
     /// chunks (plus live ids), so two sessions sharing one cwd/store never recall each other;
     /// [`crate::dynmem::ScopeMode::Project`] is the deployment opt-out that recalls the whole store.
-    /// The CLI sets this from `JACK_DYNMEM_SCOPE`. Only a main thread reaches recall, so the scope
-    /// can never be driven by a sub-agent (invariant 1).
+    /// The CLI sets this from `JACK_DYNMEM_SCOPE`. Only a main thread **writes** under it; a
+    /// sub-agent armed with [`Self::with_dynmem_recall`] reads the same session scope, never the
+    /// store's write seam (invariant 1).
     pub dynmem_scope: crate::dynmem::ScopeMode,
     /// Auto-fallback model (#167, `--fallback-model <model>`): when set, a model call that fails
     /// with an **overload** provider error ([`is_overload_error`]) is retried ONCE against this
@@ -1125,10 +1127,21 @@ impl Agent {
     /// survive every fold.
     ///
     /// The thread is taken from [`AgentConfig::session_id`] / [`AgentConfig::agent_id`]; a sub-agent
-    /// (shared session id, its own agent id) is refused by construction, and no session id means the
-    /// fold is inert.
+    /// (shared session id, its own agent id) folds and caches under **its own** key (#346), and no
+    /// session id means the fold is inert.
     pub fn with_dynmem(mut self, recall: Box<dyn jack_dynmem::RecallDeps + Send + Sync>) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// #346: arm the fold's **recall source only** — the sub-agent counterpart of
+    /// [`Self::with_dynmem_store`]. A child may fold its own request history (a long sub-agent run
+    /// must not outgrow the provider's window), but it never writes the user's store: `sink` stays
+    /// unarmed, exactly as [`Self::with_dynmem`] leaves it. The source shares the lead's
+    /// [`crate::dynmem::DynmemStore`] memory (the store is `Arc`-backed), so a chunk the session
+    /// wrote is recallable by a child spawned after it.
+    pub fn with_dynmem_recall(mut self, store: crate::dynmem::DynmemStore) -> Self {
+        self.recall = Some(store.recall_deps(self.recall_scope()));
         self
     }
 
@@ -2192,19 +2205,26 @@ impl Agent {
         })
     }
 
-    /// The **main** thread this agent may fold/cache under, or `None` for a sub-agent (a non-main
-    /// thread is refused by construction — [`jack_dynmem::ThreadKey::is_main`]).
+    /// The **main** thread — the only thread the session-scoped seams act on (store writes, the
+    /// pin/done tier, the shared mid-turn memo). `None` for a sub-agent. The fold itself is **not**
+    /// one of these seams (#346): it runs for every thread, under that thread's key.
     fn main_thread(&self) -> Option<jack_dynmem::ThreadKey> {
         let thread = self.thread_key()?;
         thread.is_main().then_some(thread)
     }
 
     /// Shape the history fed to the provider (#220), then inject the read side on **every** request
-    /// (#201). The fold keeps its own fail-open preconditions (armed, main thread, above budget, a
-    /// cue, a non-empty attachment); the memory block appended below is deliberately **not** one of
-    /// them — pins, standing and the done ledger are injected below the budget too.
+    /// (#201). The fold keeps its own fail-open preconditions (armed, above budget, a cue, a
+    /// non-empty attachment); the memory block appended below is deliberately **not** one of them —
+    /// pins, standing and the done ledger are injected below the budget too.
+    ///
+    /// #346: the **fold runs on every thread**, a sub-agent included — a long sub-agent run must
+    /// not outgrow the provider's window. The seams below it stay main-only: the store write, the
+    /// pin/done tier, the mid-turn memo and its prefix-id baseline are **session**-scoped state, and
+    /// a child writing them would clobber the lead's. Isolation is by key (the fold caches are
+    /// keyed by [`jack_dynmem::ThreadKey`]), never by disabling the fold.
     fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
-        let Some(thread) = self.main_thread() else {
+        let Some(thread) = self.thread_key() else {
             return messages.to_vec();
         };
         // #201: the cue is resolved on every request — below the fold budget too — because the
@@ -2217,12 +2237,17 @@ impl Agent {
         // against exactly what that prefix carries. Then refresh the associative memo on a material
         // cue change, and only then append — the prefix bytes set here are never touched again.
         let (mut out, folded) = self.shape_request(messages, &thread, &cue);
-        self.mid_turn_recall(messages, &cue);
-        self.append_memory_blocks(&thread, &cue, &mut out);
+        // #346: the standing/pins/done block and the mid-turn recall belong to the MAIN thread
+        // only; a sub-agent thread gets an isolated fold and no carrying of the parent's memory.
+        if thread.is_main() {
+            self.mid_turn_recall(messages, &cue);
+            self.append_memory_blocks(&thread, &cue, &mut out);
+        }
         // #339: a folded request no longer carries the oldest tool rounds verbatim, and a read
         // whose trace is gone becomes "I never read that" to the model. The ledger is rebuilt from
         // the LIVE transcript on every request, so it is refreshed after each read and each write,
-        // and it is appended here — after the fold — so the fold can never elide it.
+        // and it is appended here — after the fold — so the fold can never elide it. A sub-agent
+        // thread folds too (#346), so the ledger is not main-thread-only.
         let ledger = if folded {
             crate::read_ledger::ledger_message(messages)
         } else {
@@ -2244,10 +2269,10 @@ impl Agent {
     }
 
     /// #220: the fold half of request assembly. Returns the transcript unchanged unless the fold is
-    /// armed, the thread is main, the history is above budget, a cue resolves, and recall yields a
+    /// armed, the history is above budget, a cue resolves, and recall yields a
     /// non-empty attachment — any miss keeps the full history (fail-open, invariant 3). The `bool`
     /// is whether the fold actually engaged; #339 uses it to add the read ledger only where reads
-    /// can have been elided.
+    /// can have been elided. The thread is the caller's key: main or sub-agent (#346).
     fn shape_request(
         &self,
         messages: &[Message],
@@ -2255,13 +2280,13 @@ impl Agent {
         cue: &str,
     ) -> (Vec<Message>, bool) {
         let Some(recall) = self.recall.as_ref() else {
-            self.set_prefix_ids(Vec::new());
+            self.set_prefix_ids(thread, Vec::new());
             return (messages.to_vec(), false);
         };
         let tokens = history_tokens(messages);
         let limits = jack_dynmem::FoldLimits::default();
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
-            self.set_prefix_ids(Vec::new());
+            self.set_prefix_ids(thread, Vec::new());
             return (messages.to_vec(), false);
         }
         let mut cache = self.fold_cache.lock_ok();
@@ -2331,12 +2356,16 @@ impl Agent {
             // the store recall; with one, pins and the done-ledger are prepended (strictly
             // additive — they can never remove a recall hit, and a de-dupe by id keeps both tiers
             // from doubling an item).
+            //
+            // #346: the tier is **session** state — the lead's pins and done ledger — and `inject`
+            // advances the groups read cursor, so a sub-agent thread must not touch it. Its
+            // attachment is the store recall alone; its own task prompt is the cue.
             // #303 S4: the rendered pin set is snapshotted in the **same lock scope** as `inject` —
             // "the tier's pin set at prefix build" must be one instant. A pin landing between a
             // render lock and a second snapshot lock would be recorded as already-rendered while
             // being absent from the prefix, so `append_pin_delta` would filter it out for the rest
             // of the session (the prefix is rebuilt only on a re-fold).
-            let (merged, pin_ids) = match self.thread_state.as_ref() {
+            let (merged, pin_ids) = match self.thread_state.as_ref().filter(|_| thread.is_main()) {
                 Some(state) => {
                     let mut st = state.lock_ok();
                     // #221 slice 8: the tier's own groups-aware entry point — identical to
@@ -2428,18 +2457,22 @@ impl Agent {
                 // #201: record what this prefix carries. `None` means the cached prefix was reused
                 // — the ids recorded when it was built are still the right delta baseline.
                 if let Some(ids) = prefix_ids {
-                    self.set_prefix_ids(ids);
+                    self.set_prefix_ids(thread, ids);
                 }
                 // #225: the fold + recall records go to the FILE sink (never stderr — the TUI owns
                 // the terminal), and each fold gets one fire-and-forget sufficiency judgement.
+                // #346: the records are labelled with the thread class, so a sub-agent fold is not
+                // read as a lead fold; the sufficiency judge stays main-only (a model call per
+                // child fold would be a new cost with no acceptance behind it).
                 if let Some(path) = self.dynmem_debug.as_deref() {
                     let sid = thread.session_id();
+                    let label = if thread.is_main() { "main" } else { "sub" };
                     let older = messages.len().saturating_sub(tail.len());
                     jack_dynmem::emit(
                         Some(path),
                         &jack_dynmem::fold_line(
                             sid,
-                            "main",
+                            label,
                             cache.folds(thread),
                             older,
                             tail.len(),
@@ -2451,12 +2484,14 @@ impl Agent {
                         jack_dynmem::emit(
                             Some(path),
                             &jack_dynmem::recalled_line(
-                                sid, "main", total, pins, done, inject, qexpand,
+                                sid, label, total, pins, done, inject, qexpand,
                             ),
                         );
                     }
                 }
-                self.judge_sufficiency(thread, cue, &prefix);
+                if thread.is_main() {
+                    self.judge_sufficiency(thread, cue, &prefix);
+                }
                 let mut out = Vec::with_capacity(tail.len() + 2);
                 out.push(prefix);
                 out.extend(tail);
@@ -2484,10 +2519,10 @@ impl Agent {
                 // `request_messages`, after everything the fold decided.
                 (out, true)
             }
-            // Unchanged / Refused: send the full history (fail-open). There is no prefix, so the
+            // Unchanged: send the full history (fail-open). There is no prefix, so the
             // per-request block carries the whole memory rather than a delta.
             _ => {
-                self.set_prefix_ids(Vec::new());
+                self.set_prefix_ids(thread, Vec::new());
                 (messages.to_vec(), false)
             }
         }
@@ -2495,7 +2530,13 @@ impl Agent {
 
     /// #201: record the ids the cached stable prefix carries, so the per-request memory block is
     /// the delta against it and never a duplicate.
-    fn set_prefix_ids(&self, ids: Vec<String>) {
+    ///
+    /// Main-thread only (#346): the mid-turn memo is **session**-scoped, so a sub-agent folding its
+    /// own request must not rewrite the lead's delta baseline.
+    fn set_prefix_ids(&self, thread: &jack_dynmem::ThreadKey, ids: Vec<String>) {
+        if !thread.is_main() {
+            return;
+        }
         let mut st = self.mid_turn.lock_ok();
         st.prefix_ids = ids.into_iter().collect();
     }
@@ -2765,12 +2806,13 @@ impl Agent {
     }
 
     /// #220 end-of-iteration seam: refresh the per-thread cue cache from the live transcript. No-op
-    /// when the fold is not armed or this is a sub-agent thread.
+    /// when the fold is not armed. Runs for **every** thread (#346) — the cache is keyed, so a
+    /// sub-agent's cue is its own.
     fn record_cue(&self, messages: &[Message]) {
         if self.recall.is_none() {
             return;
         }
-        let Some(thread) = self.main_thread() else {
+        let Some(thread) = self.thread_key() else {
             return;
         };
         let mut cache = self.fold_cache.lock_ok();
@@ -7680,12 +7722,16 @@ mod tests {
         }
     }
 
-    /// #220 — the thread guard, measured on the live loop: an agent whose config marks it a
-    /// **sub-agent** (a session id AND an agent id) never folds, even with recall armed — its
-    /// request is the full transcript, byte-identical to an unwired run. This is the property the
-    /// issue calls out: a sub-agent must not fold or touch the main thread's caches.
+    /// #346 — the sub-agent fold, measured on the live loop. An agent whose config marks it a
+    /// **sub-agent** (a session id AND an agent id) folds its request under its own key, so a long
+    /// child run is bounded by the **same** rule as the lead's: past the budget, the request is the
+    /// recalled attachment plus a capped tail, never the whole growing transcript.
+    ///
+    /// Fail-capable: restore the `!thread.is_main()` refusal (in `main_thread` or
+    /// `fold_history`) and the `<recalled-memory>` assertion below goes red — the child would send
+    /// its full history again.
     #[tokio::test]
-    async fn a_subagent_thread_never_folds_even_with_recall_armed() {
+    async fn a_subagent_thread_folds_to_the_same_bound_as_the_lead() {
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -7711,13 +7757,16 @@ mod tests {
             }
         }
 
-        const TURNS: u32 = 2;
-        let big = "x".repeat(80_000); // one fat result blows well past the budget (non-vacuous)
+        const READS: u32 = 12;
+        const BODY: &str = "SUB-REPORT-9a1";
+        // ~1,500 estimated tokens per read: twelve of them take the transcript well past the
+        // 16,000-token budget, so the fold has real `older` to replace.
+        let big = format!("{BODY} {}", "x".repeat(6_000));
         let mut provider = StubProvider::new(Quirks::VANILLA);
-        for turn in 0..TURNS {
+        for read in 0..READS {
             provider = provider.with_script(vec![
                 Event::ToolCallDelta {
-                    id: format!("c{turn}"),
+                    id: format!("c{read}"),
                     name: Some("read_file".into()),
                     arguments_json: "{}".into(),
                 },
@@ -7726,13 +7775,21 @@ mod tests {
                 },
             ]);
         }
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "sub-agent summary".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
         let provider = SharedStub::new(provider);
 
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
-                max_turns: Some(TURNS),
+                max_turns: Some(READS + 1),
                 session_id: Some("sess-shared".into()),
                 agent_id: Some("agent-7".into()),
                 ..Default::default()
@@ -7744,42 +7801,77 @@ mod tests {
         )
         .with_dynmem(Box::new(FixedRecall));
 
-        agent
+        let result = agent
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: "sub-agent task".into(),
+                    text: "read the twelve reports and write one summary".into(),
                 }],
                 is_meta: false,
             }])
             .await
-            .unwrap();
+            .expect("stub turn runs");
 
-        // No request was folded: every sent message count equals the live transcript's.
+        assert!(
+            history_tokens(&result.messages) > jack_dynmem::DEFAULT_BUDGET,
+            "the child's turn must outgrow the fold budget, or the bound below is vacuous"
+        );
+        let transcript_tokens = history_tokens(&result.messages);
+
         let requests = provider.requests();
-        assert!(!requests.is_empty());
-        let last = requests.last().unwrap();
-        assert!(
-            !last
-                .messages
+        assert_eq!(requests.len(), (READS + 1) as usize);
+        let body_count = |req: &jack_provider::Request| -> usize {
+            req.messages
                 .iter()
-                .any(|m| m.content.iter().any(|b| match b {
-                    ContentBlock::Text { text } => text.contains("<recalled-memory>"),
-                    _ => false,
-                })),
-            "a sub-agent thread must never fold (the fold would insert the attachment)"
-        );
-        // The sub-agent's request carries the full history it was given, unfolded: turn 2 sees the
-        // initial user turn plus turn 1's assistant + tool result, and the transcript is by then
-        // well past the budget (so a main thread WOULD have folded here — see the gate above).
-        assert_eq!(
-            last.messages.len(),
-            1 + (TURNS as usize - 1) * 2,
-            "a non-main thread sends its history unchanged"
-        );
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.matches(BODY).count(),
+                    ContentBlock::ToolResult { content, .. } => {
+                        content.to_string().matches(BODY).count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+        let last = requests.last().expect("at least one request");
+        // (1) The child's request is FOLDED: the recalled attachment is present.
         assert!(
-            history_tokens(&last.messages) > jack_dynmem::DEFAULT_BUDGET,
-            "the sub-agent's history is past the budget, so 'no fold' is the guard, not a small history"
+            last.messages.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            }),
+            "a sub-agent thread must fold — otherwise its request is the whole growing transcript"
+        );
+        // (2) The fold must not bound the child by **evicting its instruction**. The task prompt is
+        // the child's live ask — the same #337 pin the lead gets, on a thread-agnostic path — so it
+        // must still ride the folded request verbatim. A bound that satisfies (1) and (3) while
+        // dropping the ask is worse than no fold at all: the child would have no task left.
+        assert!(
+            last.messages.iter().any(|m| {
+                m.is_user_turn()
+                    && !m.is_meta
+                    && m.user_text().trim() == "read the twelve reports and write one summary"
+            }),
+            "the folded sub-agent request must still carry its task prompt verbatim"
+        );
+        // (3) ...and it is BOUNDED: back under the budget the transcript crossed. The tail cap
+        // bounds the in-flight window; the fold is what keeps this from tracking the transcript.
+        let request_tokens = history_tokens(&last.messages);
+        assert!(
+            request_tokens <= jack_dynmem::DEFAULT_BUDGET,
+            "the folded sub-agent request must stay under the fold budget: got {request_tokens} \
+             tokens for a {transcript_tokens}-token transcript"
+        );
+        // (4) Anti-vacuity: the fold really released settled reads. If every request carried every
+        // read so far, nothing folded and (3) would be measuring a small tail, not a bound.
+        assert!(
+            requests
+                .iter()
+                .enumerate()
+                .any(|(k, req)| k > 1 && body_count(req) < k),
+            "the sub-agent's fold must release settled reads; every request carrying every read \
+             so far means the cap was never applied"
         );
     }
 

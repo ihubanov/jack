@@ -193,6 +193,11 @@ struct ChildFactory {
     /// environment **by construction**: there is no call site at which an empty block could be
     /// passed.
     facts: jack_core::prompt::Facts,
+    /// #346: the session's dynmem store, for the child's **fold recall only**. A long sub-agent run
+    /// must not outgrow the provider's window, so the child folds like the lead — under its own
+    /// thread key and with the store armed as a reader. `None` (no store armed) leaves the child
+    /// fold inert, the same fail-open as the lead.
+    dynmem: Option<jack_core::dynmem::DynmemStore>,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -243,9 +248,10 @@ impl ChildAgentFactory for ChildFactory {
         if let Some(model) = &spec.model {
             config.model = model.clone();
         }
-        // #220 thread guard: the child shares the lead's session id but is NOT the main thread — give
-        // it its own agent id so the dynmem fold refuses it by construction (it must never fold, or
-        // clobber the main thread's cue/prefix caches, with its own task prompt as the "cue").
+        // #220 thread key: the child shares the lead's session id but is NOT the main thread — its
+        // own agent id namespaces every fold-cache entry it writes, so it can neither see nor
+        // clobber the lead's cue/prefix. #346: the fold itself runs for the child too (it never
+        // writes the store or the pin tier, which stay keyed to the main thread).
         config.agent_id = Some(format!(
             "subagent-{}",
             SUBAGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -264,8 +270,14 @@ impl ChildAgentFactory for ChildFactory {
             spec.subagent_type.as_deref(),
             &environment_block,
         ));
-        Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
-            .with_tools(definitions, Box::new(runner))
+        let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
+            .with_tools(definitions, Box::new(runner));
+        // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
+        // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
+        match self.dynmem.clone() {
+            Some(store) => agent.with_dynmem_recall(store),
+            None => agent,
+        }
     }
 }
 
@@ -306,6 +318,9 @@ pub fn agent_tool_runner(
     // #319: the spawn observer behind the live sub-agent tree. `None` (headless `-p`) observes
     // nothing; the interactive host passes one that forwards into the turn's UI channel.
     observer: Option<Arc<dyn jack_core::TurnObserver>>,
+    // #346: the session's dynmem store — a **clone of the lead's handle**, so the child's fold
+    // recalls what this session already wrote. `None` leaves every child fold inert (fail-open).
+    dynmem: Option<jack_core::dynmem::DynmemStore>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -316,6 +331,7 @@ pub fn agent_tool_runner(
         allowed_roots,
         trust,
         facts,
+        dynmem,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -364,6 +380,8 @@ mod tests {
             allowed_roots: vec![],
             trust: WorkspaceTrust::Untrusted,
             facts,
+            // #346: no store in these wiring tests — the child fold stays inert (fail-open).
+            dynmem: None,
         }
     }
 
@@ -447,6 +465,8 @@ mod tests {
             allowed_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
+            // #346: the read-only-write gate is about tools, not the fold — no store armed.
+            dynmem: None,
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),

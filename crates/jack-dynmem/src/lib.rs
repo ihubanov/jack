@@ -123,7 +123,7 @@ pub use virtualize::{
     last_user_text, live_ask_index, live_step_start, qexpand_enabled, qexpand_enabled_from,
     recall_for_request, recall_for_request_anchored, resolve_cue, should_virtualize, split_tail,
     split_tail_safe, tail_overflows, tail_token_count, trim_tail_to_cap, FoldCache, FoldLimits,
-    FoldOutcome, FoldRefusal, HistoryItem, NoRecall, RecallDeps, RecallOptions, RecallSource,
-    RecalledItem, ThreadKey, WithDecisions, DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_DECISIONS_K,
-    DEFAULT_TAIL, DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
+    FoldOutcome, HistoryItem, NoRecall, RecallDeps, RecallOptions, RecallSource, RecalledItem,
+    ThreadKey, WithDecisions, DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL,
+    DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
 };
