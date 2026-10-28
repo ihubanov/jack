@@ -334,7 +334,26 @@ mod tests {
         json!({ "data": [{ "embedding": vector }] }).to_string()
     }
 
+    /// The `Content-Length` of a request head, or `0` when absent/unparsable.
+    fn content_length(head: &[u8]) -> usize {
+        let head = String::from_utf8_lossy(head);
+        for line in head.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
     /// Serve exactly one HTTP response with `body`, and return the URL to POST to.
+    ///
+    /// The stub must consume the *whole* request before closing. Closing a socket that still
+    /// has unread bytes in its receive buffer makes the kernel send RST, and the client then
+    /// discards the reply it already buffered (`Connection reset by peer`, os error 104). So we
+    /// read until the header terminator **and** the declared body are in, write the answer, then
+    /// half-close and drain to EOF — zero unread bytes at close ⇒ FIN, never RST.
     fn serve_once(body: String) -> String {
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -344,10 +363,44 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf);
-                let _ = sock.write_all(response.as_bytes());
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
+            // Drain the request: headers (up to `\r\n\r\n`) then the declared body.
+            let mut request = Vec::new();
+            let mut scratch = [0u8; 4096];
+            let mut head_end = None;
+            let mut body_len = 0usize;
+            while request.len() < 64 * 1024 {
+                match sock.read(&mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&scratch[..n]),
+                }
+                if head_end.is_none() {
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(pos + 4);
+                        body_len = content_length(&request[..pos]);
+                    }
+                }
+                if let Some(end) = head_end {
+                    if request.len() >= end + body_len {
+                        break;
+                    }
+                }
+            }
+
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+            // Half-close, then read to EOF so the close is a FIN with nothing left unread.
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            loop {
+                match sock.read(&mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
         });
         format!("http://127.0.0.1:{}/v1/embeddings", addr.port())
