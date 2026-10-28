@@ -68,4 +68,6 @@ The registry fetch itself was exercised against the **real** registry once, with
 - No cross-compile matrix, and no code signing / attestation. An OS matrix is **partial**: on
   every `*release-inputs` pipeline a `macos-arm64` runner builds and smoke-tests
   `jack-<tag>-macos-arm64.tar.gz` (`build-macos`, `bundle-smoke-macos`), while `publish` still
-  uploads linux-x64 alone.
+  uploads linux-x64 alone. Witnessed on a **main** push at `25ee401b`: jobs 111963 / 111964
+  (pipeline 7058). The tip `6c4e9f05` has no darwin row — its increment was docs-only, so the
+  witness rev is `25ee401b`, not "main" (`docs/provenance/ci/357-macos-built-not-published.md`).
