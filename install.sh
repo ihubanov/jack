@@ -2,15 +2,22 @@
 # Jack installer — installs the static `jack` binary from a single release artifact.
 #
 # Two ways in, one script:
-#   1. From inside an unpacked release tarball (`jack-<version>-linux-x64.tar.gz`):
+#   1. From inside an unpacked release tarball (`jack-<version>-<slug>.tar.gz`):
 #      the binary sits next to this script, so it is installed directly — fully offline,
 #      no network, no toolchain. This is the path the M8 clean-container gate (#97) uses.
 #   2. From the network (`curl -fsSL .../install.sh | sh`): pass `--version`/`$JACK_VERSION`
-#      and the script fetches `jack-<version>-linux-x64.tar.gz` from the GitLab generic
+#      and the script fetches `jack-<version>-<slug>.tar.gz` from the GitLab generic
 #      package registry, verifies its `.sha256` if published, unpacks, and installs.
 #
-# The artifact is a statically-linked Linux x86-64 binary (no libc, no interpreter, no
-# Rust toolchain on the host). Installing is a copy; running needs nothing else.
+# `<slug>` follows the HOST, and uses the same names `ops/release.sh` gives the artifacts:
+#   linux-x64 (Linux x86-64) · linux-arm64 (Linux arm64) · macos-arm64 (Apple silicon) ·
+#   macos-x64 (Intel Macintosh)
+# The artifact is a statically-linked native binary (no libc, no interpreter, no Rust
+# toolchain on the host). Installing is a copy; running needs nothing else.
+#
+# Portability (#357 S3): the script is POSIX sh and runs unchanged on macOS. It avoids GNU
+# spellings — `sha256sum` has a BSD counterpart here (`shasum -a 256`), and nothing needs
+# `sed -i`, `stat -c`, `readlink -f`, or `date -d`.
 #
 # Full bundle (#269 / #272): a `bundle.lock` beside this script marks the artifact as the
 # complete stack — `jack` + `sage-gui` + a prebuilt `hunch.pyz` judge + the shipped
@@ -34,7 +41,6 @@
 set -eu
 
 PROG=jack
-HOST_TRIPLE=linux-x64
 DEFAULT_BASE_URL="https://<gitlab-host>/api/v4/projects/13/packages/generic/jack"
 
 PREFIX="${PREFIX:-${HOME:-/root}/.local}"
@@ -43,9 +49,42 @@ FROM=""
 BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
 TMP=""
 BINARY=""
+PRINT_SLUG=0
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "$PROG install: $*"; exit 1; }
+
+# host_slug — the artifact slug for THIS host, using the SAME names `ops/release.sh` gives the
+# artifacts: linux-x64 / linux-arm64 / macos-arm64 / macos-x64. Consulted only on the network
+# path; an offline install (sibling binary, `--from PATH`) never needs it.
+host_slug() {
+    _os=$(uname -s 2>/dev/null || echo unknown)
+    _arch=$(uname -m 2>/dev/null || echo unknown)
+    case "$_os:$_arch" in
+        Linux:x86_64|Linux:amd64)  printf 'linux-x64' ;;
+        Linux:aarch64|Linux:arm64) printf 'linux-arm64' ;;
+        Darwin:arm64)              printf 'macos-arm64' ;;
+        Darwin:x86_64)             printf 'macos-x64' ;;
+        *) die "no release artifact for this host ($_os/$_arch) — pass --from with a local tarball" ;;
+    esac
+}
+
+# verify_sha256 <tarball> — verify a sibling `.sha256`. A release publishes `<hex>  <name>`,
+# which both tools read: GNU has `sha256sum -c`, macOS/BSD has `shasum -a 256 -c` (#357 S3).
+# Returns non-zero when neither exists, so a host that CANNOT check never reports "verified".
+verify_sha256() {
+    _tar=$1
+    _dir=$(dirname -- "$_tar")
+    _base=$(basename -- "$_tar")
+    if command -v sha256sum >/dev/null 2>&1; then
+        ( cd "$_dir" && sha256sum -c "$_base.sha256" >/dev/null 2>&1 )
+    elif command -v shasum >/dev/null 2>&1; then
+        ( cd "$_dir" && shasum -a 256 -c "$_base.sha256" >/dev/null 2>&1 )
+    else
+        say "$PROG install: neither sha256sum nor shasum is on PATH — cannot verify $_base"
+        return 1
+    fi
+}
 
 # require_base_url — called only on the network path, where BASE_URL is actually consulted.
 # The built-in default was redacted for publication (#106), so an offline install (sibling
@@ -69,6 +108,7 @@ Usage: install.sh [options]
   --version V      release version/tag to download (or set JACK_VERSION)
   --from PATH|URL  install from a local artifact/tarball or a URL
   --base-url URL   generic-package base URL (or set JACK_BASE_URL)
+  --print-slug     print the artifact slug this host maps to, then exit (no install)
   -h, --help       show this help
 
 Inside an unpacked release tarball the sibling $PROG binary is used with no network.
@@ -81,8 +121,7 @@ unpack() {
     TAR=$1
     [ -f "$TAR" ] || die "artifact not found: $TAR"
     if [ -f "$TAR.sha256" ]; then
-        ( cd "$(dirname -- "$TAR")" && sha256sum -c "$(basename -- "$TAR").sha256" >/dev/null 2>&1 ) \
-            || die "checksum verification failed for $TAR"
+        verify_sha256 "$TAR" || die "checksum verification failed for $TAR"
         say "$PROG install: checksum OK"
     else
         say "$PROG install: no .sha256 alongside artifact — skipping checksum"
@@ -123,10 +162,17 @@ while [ $# -gt 0 ]; do
         --from=*)    FROM=${1#*=}; shift ;;
         --base-url)  [ $# -ge 2 ] || die "--base-url needs a URL"; BASE_URL=$2; shift 2 ;;
         --base-url=*) BASE_URL=${1#*=}; shift ;;
+        --print-slug) PRINT_SLUG=1; shift ;;
         -h|--help)   usage 0 ;;
         *)           die "unknown argument '$1' (try --help)" ;;
     esac
 done
+
+# --print-slug: the host→artifact mapping is what the network path depends on, so it must be
+# MEASURABLE on the target host (ops/bundle-smoke-darwin.sh asserts `macos-arm64` on the Mac).
+if [ "$PRINT_SLUG" = 1 ]; then
+    host_slug; printf '\n'; exit 0
+fi
 
 # Locate this script's directory (empty when piped to a shell: $0 may be "sh"/absent).
 SRCDIR=""
@@ -164,7 +210,8 @@ elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/$PROG" ] && [ ! -d "$SRCDIR/$PROG" ]; the
 elif [ -n "$VERSION" ]; then
     require_base_url
     TMP=$(mktemp -d)
-    ART="jack-${VERSION}-${HOST_TRIPLE}.tar.gz"
+    HOST_SLUG=$(host_slug)
+    ART="jack-${VERSION}-${HOST_SLUG}.tar.gz"
     URL="${BASE_URL%/}/${VERSION}/${ART}"
     say "$PROG install: downloading $URL"
     fetch "$URL" "$TMP/$ART" || die "download failed: $URL"
