@@ -7455,12 +7455,16 @@ mod tests {
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 13, "8 reads + 4 writes + the final answer");
+        // The ledger is the ACCOUNT of a folded body, not the body: it quotes the range's first
+        // line, so counting it would make "the body is gone" unfalsifiable. Measure the transcript
+        // the model was sent, ledger excluded.
         let marks = |req: &jack_provider::Request, file: &str| -> usize {
             let needle = format!("BODY-{file} ");
             req.messages
                 .iter()
                 .flat_map(|m| &m.content)
                 .map(|b| match b {
+                    ContentBlock::Text { text } if text.contains("<read-ledger>") => 0,
                     ContentBlock::Text { text } => text.matches(&needle).count(),
                     ContentBlock::ToolResult { content, .. } => {
                         content.to_string().matches(&needle).count()
@@ -7702,6 +7706,23 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        // The same request with the appended ledger removed. Every chunk body carries its own 90-x
+        // rows and the ledger quotes the folded range's first line, so a body-absence claim has to
+        // be measured on the transcript alone — otherwise it proves nothing about the fold.
+        let body_text = |req: &jack_provider::Request| -> String {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } if !text.contains("<read-ledger>") => {
+                        Some(text.clone())
+                    }
+                    ContentBlock::ToolResult { content, .. } => Some(content.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         // Request 6 decides the write (six reads behind it); request 7 is the one AFTER the write,
         // where the live run said "I have NOT read 1-350".
         for at in [6usize, 7] {
@@ -7729,10 +7750,11 @@ mod tests {
                 text.contains("This ledger is authoritative"),
                 "request {at} must make the ledger the record for process self-reports"
             );
-            // The summary quotes the folded range's first line, but never the 90-character body
-            // rows: the chunk's text is gone and only the ledger's account of it remains.
+            // The summary quotes the folded range's first line, so the marker survives in the
+            // ledger by design; the BODY must not. Scope the claim to the transcript: `CHUNK-1`
+            // is written only on chunk 1's first line, never on any other chunk's.
             assert!(
-                !text.contains(&"x".repeat(90)),
+                !body_text(&requests[at]).contains("CHUNK-1 "),
                 "request {at} must have folded the first chunk's body — otherwise the ledger is \
                  not what preserves the read fact"
             );

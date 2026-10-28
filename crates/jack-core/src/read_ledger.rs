@@ -202,9 +202,6 @@ fn path_of(input: &Value) -> Option<String> {
 }
 
 fn coverage_of(input: &Value, result: Option<&str>) -> Coverage {
-    if let Some(range) = result.and_then(numbered_range) {
-        return Coverage::Range(range.0, range.1);
-    }
     let offset = input
         .get("offset")
         .and_then(Value::as_u64)
@@ -213,11 +210,20 @@ fn coverage_of(input: &Value, result: Option<&str>) -> Coverage {
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
+    // The REQUESTED window is a read's identity. The same request must compare equal on a second
+    // read even when the file grew or shrank in between, or the re-read is reported as two
+    // unrelated ranges and the multiplicity the model needs is lost. The result's own numbering
+    // only states the span of a read that asked for no window at all.
     match (offset, limit) {
-        (Some(start), Some(limit)) if limit > 0 => Coverage::Range(start, start + limit - 1),
+        (start, Some(limit)) if limit > 0 => {
+            let start = start.unwrap_or(1);
+            Coverage::Range(start, start + limit - 1)
+        }
         (Some(start), _) => Coverage::From(start),
-        // An unnumbered result with no window is a whole-file read.
-        (None, _) => Coverage::Whole,
+        (None, _) => match result.and_then(numbered_range) {
+            Some((first, last)) => Coverage::Range(first, last),
+            None => Coverage::Whole,
+        },
     }
 }
 
@@ -387,7 +393,7 @@ fn declaration(line: &str) -> Option<String> {
         if name.is_empty() {
             return None;
         }
-        return Some(format!("{}{name}", keyword.trim_end_matches(' ')));
+        return Some(format!("{} {name}", keyword.trim_end_matches(' ')));
     }
     None
 }
