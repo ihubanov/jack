@@ -157,10 +157,22 @@ impl SessionPeer {
         // Serve for the process lifetime. The returned handle is dropped: the thread detaches and
         // keeps the listener (and its socket file) alive; `cleanup` removes the name on exit.
         // Only `message` frames reach `on_message` (the inbox answers ping/unknown itself).
+        //
+        // Unix only, matching the `PeerInbox::serve` it calls: the inbox is an AF_UNIX socket, so
+        // on any other target `PeerInbox::bind` above has already refused with `Unsupported`
+        // (#365) and there is no listener to serve. Gating the CALL — rather than adding a
+        // Windows `serve` that returns without serving — is what keeps that refusal honest: a
+        // stub would report a served inbox on a host where none can exist.
+        #[cfg(unix)]
         inbox.serve(move |frame| {
             on_message(frame);
             Frame::delivered()
         });
+        // No serve call consumes the callback on the refusing targets. The `?` above returns
+        // before this point at runtime; this keeps the parameter used so `-D warnings` stays
+        // clean.
+        #[cfg(not(unix))]
+        let _ = on_message;
 
         Ok(self)
     }
