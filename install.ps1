@@ -178,6 +178,9 @@ try {
 
     if ($Source -match '^https?://') {
         try { Fetch "$Source.sha256" "$zip.sha256" } catch { }   # optional
+    } elseif (Test-Path -LiteralPath "$Source.sha256") {
+        # A LOCAL artifact carries its digest beside it; copy it so the SAME verifier runs.
+        Copy-Item -LiteralPath "$Source.sha256" -Destination "$zip.sha256" -Force
     }
     Verify-Checksum $zip
 
