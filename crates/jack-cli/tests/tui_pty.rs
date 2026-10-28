@@ -719,12 +719,18 @@ fn serve_streaming_reply(parts: [String; 3]) -> String {
 }
 
 /// A minimal ANSI grid: enough to render ratatui's output — absolute cursor positioning (CUP),
-/// SGR (ignored), line/display erase, and the alternate-screen switch. It emulates a terminal,
-/// so "residue in the rendered grid" is a property of this grid, not of the raw byte offsets.
+/// SGR (only the REVERSE attribute is tracked, #363), line/display erase, and the alternate-screen
+/// switch. It emulates a terminal, so "residue in the rendered grid" is a property of this grid,
+/// not of the raw byte offsets.
 struct Grid {
     w: usize,
     h: usize,
     cells: Vec<char>,
+    /// Per-cell reverse-video bit (#363): the mouse selection is drawn as `REVERSED` cells, so the
+    /// tints visible *now* are readable from the grid instead of from renderer state. 1 = reverse.
+    attrs: Vec<u8>,
+    /// The SGR state the byte stream is currently in; applied to each cell as it is written.
+    rev: bool,
     row: usize,
     col: usize,
     /// Bytes of a control sequence that was split across two `feed` calls — carried so the tail of
@@ -738,6 +744,8 @@ impl Grid {
             w: COLS as usize,
             h: ROWS as usize,
             cells: vec![' '; COLS as usize * ROWS as usize],
+            attrs: vec![0; COLS as usize * ROWS as usize],
+            rev: false,
             row: 0,
             col: 0,
             hold: Vec::new(),
@@ -746,15 +754,27 @@ impl Grid {
 
     fn clear(&mut self) {
         self.cells.iter_mut().for_each(|c| *c = ' ');
+        self.attrs.iter_mut().for_each(|a| *a = 0);
         self.row = 0;
         self.col = 0;
     }
 
     fn put(&mut self, ch: char) {
         if self.row < self.h && self.col < self.w {
-            self.cells[self.row * self.w + self.col] = ch;
+            let at = self.row * self.w + self.col;
+            self.cells[at] = ch;
+            self.attrs[at] = u8::from(self.rev);
         }
         self.col += 1;
+    }
+
+    /// The 0-based rows that hold at least one reverse-video cell (#363) — where the selection's
+    /// tint is right now. A pty cannot read the renderer's selection, but a real terminal shows the
+    /// tint, so this is the screen-level witness that a highlight is present or gone.
+    fn reversed_rows(&self) -> Vec<usize> {
+        (0..self.h)
+            .filter(|y| (0..self.w).any(|x| self.attrs[y * self.w + x] != 0))
+            .collect()
     }
 
     fn text(&self) -> String {
@@ -820,10 +840,36 @@ impl Grid {
                                 let from = if m == 2 { 0 } else { self.col };
                                 for x in from..self.w {
                                     self.cells[self.row * self.w + x] = ' ';
+                                    self.attrs[self.row * self.w + x] = 0;
                                 }
                             }
                         }
                         b'J' if params.first().copied().unwrap_or(0) == 2 => self.clear(),
+                        // #363: SGR — only the REVERSE attribute matters (the mouse selection is
+                        // drawn as reversed cells). Extended colours are skipped as a group so a
+                        // colour index of 7 (`38;5;7`) is never read as the reverse attribute.
+                        b'm' => {
+                            let mut k = 0;
+                            while k < params.len() {
+                                match params[k] {
+                                    0 => self.rev = false,
+                                    7 => self.rev = true,
+                                    27 => self.rev = false,
+                                    38 | 48 => {
+                                        // The introducer and its operands are consumed together:
+                                        // `38;5;<index>` (3 params) or `38;2;<r>;<g>;<b>` (5).
+                                        match params.get(k + 1).copied().unwrap_or(0) {
+                                            5 => k += 3,
+                                            2 => k += 5,
+                                            _ => k += 1,
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                        }
                         // Enter the alternate screen: a fresh surface. On leave we keep the content
                         // (the test reads the TUI's final grid, not the shell's restored one).
                         b'h' if private && params.contains(&1049) => self.clear(),
@@ -1071,6 +1117,12 @@ impl Session {
     /// The grid as a vector of rows (line order preserved, so before/after can be compared).
     fn grid_rows(&self) -> Vec<String> {
         self.grid_text().lines().map(str::to_string).collect()
+    }
+
+    /// The 0-based grid rows currently holding reverse-video cells (#363) — the selection's tint
+    /// as the screen shows it. Empty means no highlight is drawn anywhere.
+    fn reversed_rows(&self) -> Vec<usize> {
+        self.grid.lock().unwrap().reversed_rows()
     }
 
     /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn — the BOTTOM-most row
@@ -2354,6 +2406,16 @@ fn selrow_frame_top(sess: &Session) -> Option<usize> {
     })
 }
 
+/// How many OSC 52 clipboard writes reached the pty so far (#363) — "the wheel after a release
+/// copies nothing" needs a count, not just the last payload.
+fn copy_count(sess: &Session) -> usize {
+    const NEEDLE: &[u8] = b"\x1b]52;c;";
+    sess.raw_bytes()
+        .windows(NEEDLE.len())
+        .filter(|w| *w == NEEDLE)
+        .count()
+}
+
 /// The last OSC 52 clipboard payload Jack emitted, base64-decoded (#343's copy path, #351's
 /// observable for what was actually selected).
 fn last_copy(sess: &Session) -> Option<String> {
@@ -2622,6 +2684,208 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
     assert!(
         copied.contains(&revealed),
         "the copy must reach the history only the wheel revealed ({revealed}): {copied:?}"
+    );
+}
+
+// ---- #363: a selection lives only while the left button is held -----------------------------
+
+/// The topmost visible SELROW's label and its 0-based grid row.
+fn any_selrow(sess: &Session) -> (String, usize) {
+    (0..SEL_ROWS)
+        .find_map(|n| {
+            let label = format!("SELROW_{n:02}");
+            row_of(sess, &label).map(|r| (label, r))
+        })
+        .expect("at least one SELROW must be on screen before the drag")
+}
+
+/// Press at the pane's left edge on `row` and drag nineteen cells right, leaving the button DOWN —
+/// the held-drag shape the #363 gates inspect. Callers send the release (or `Esc`) themselves.
+fn press_and_drag(sess: &Session, row: usize) {
+    sess.send(&sgr(0, 1, row, false));
+    tick(60);
+    sess.send(&sgr(32, 20, row, false)); // button 32 = left held
+    tick(60);
+}
+
+/// GATE 71 (#363a) — the release copies the text AND clears the highlight.
+///
+/// **Path:** `MouseHint::Up` → `selection_finish`, which now TAKES the selection (clearing it),
+/// copies a span only when its two endpoints differ, and redraws — so the `REVERSED` cells the
+/// drag painted are gone once the button comes up. The view is scrolled back first on purpose: a
+/// release at the live tail already went live under #343, so the residual-highlight case this
+/// issue reports is a release on a PINNED view. The tint is read from the pty grid's reverse-video
+/// bits — the screen-level witness a real terminal shows, not a peek at renderer state.
+#[test]
+fn gate71_a_release_copies_the_selection_and_clears_the_highlight() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    for _ in 0..12 {
+        sess.send(b"\x1b[A");
+        tick(25);
+    }
+    await_or_block!(
+        sess.wait_until(|s| selrow_frame_top(s).is_some()),
+        "the pane never settled into a complete SELROW frame after the scroll:\n{}",
+        sess.grid_text()
+    );
+    let (label, row) = any_selrow(&sess);
+    press_and_drag(&sess, row);
+    assert!(
+        sess.reversed_rows().contains(&row),
+        "the held drag drew no highlight on its row — the tint witness is broken:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&sgr(0, 10, ROWS as usize - 1, true)); // release on the status row
+    let copied = await_copy(&sess);
+    assert!(
+        copied.contains(&label),
+        "the release copied no text from the dragged row ({label}): {copied:?}"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.reversed_rows().is_empty()),
+        "the highlight survived the release — a finished selection must be cleared (#363):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 72 (#363b) — after the release the wheel only scrolls: it moves the view, writes no
+/// clipboard, and revives no highlight.
+///
+/// **Path:** with no selection open, `MouseHint::ScrollUp` takes the `scroll_up(3)` arm. #343's
+/// build left the finished selection in place, so the same wheel took `selection_scroll` and the
+/// tint came back — the operator's "the leftover selection reacts to the wheel". The reverse-video
+/// arm catches a leak that a text-only grid cannot see.
+#[test]
+fn gate72_a_wheel_after_the_release_scrolls_and_copies_nothing() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    for _ in 0..12 {
+        sess.send(b"\x1b[A");
+        tick(25);
+    }
+    await_or_block!(
+        sess.wait_until(|s| selrow_frame_top(s).is_some()),
+        "the pane never settled into a complete SELROW frame after the scroll:\n{}",
+        sess.grid_text()
+    );
+    let (label, row) = any_selrow(&sess);
+    press_and_drag(&sess, row);
+    sess.send(&sgr(0, 10, ROWS as usize - 1, true));
+    await_copy(&sess);
+    assert_eq!(
+        copy_count(&sess),
+        1,
+        "the drag's copy must be the only clipboard write so far:\n{}",
+        sess.grid_text()
+    );
+    let before = row_of(&sess, &label).expect("the anchored row must still be drawn");
+    for _ in 0..2 {
+        sess.send(&sgr(64, 10, row, false)); // wheel up, no button held
+        tick(40);
+    }
+    await_or_block!(
+        sess.wait_until(|s| row_of(s, &label) == Some(before + WHEEL_LINES)),
+        "two wheel events after the release must scroll the view three lines each (#363b):\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        copy_count(&sess),
+        1,
+        "the wheel after the release wrote the clipboard again (#363)"
+    );
+    assert!(
+        sess.reversed_rows().is_empty(),
+        "the wheel after the release brought a highlight back — the finished selection leaked:\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 73 (#363c) — a click without a drag copies nothing and selects nothing.
+///
+/// Press and release on the SAME cell: the selection never grew a span, so the release clears it
+/// without an OSC 52 write and without a `copied N chars` hint. Ordering witness: a typed `x` must
+/// echo into the composer AFTER the release, so "no copy" is measured on a stream that has
+/// provably drained the Up, not on a sleep.
+#[test]
+fn gate73_a_plain_click_copies_nothing() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    let (_, row) = any_selrow(&sess);
+    sess.send(&sgr(0, 5, row, false));
+    tick(60);
+    sess.send(&sgr(0, 5, row, true));
+    tick(60);
+    // The composer is empty after the submit, so `x` echoes — proof the input loop drained the
+    // click before this point.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the click never drained — the composer did not echo the ordering witness:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        copy_count(&sess),
+        0,
+        "a plain click wrote the clipboard (#363)"
+    );
+    assert!(
+        !sess.grid_text().contains("copied "),
+        "a plain click showed the copy hint (#363):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.reversed_rows().is_empty(),
+        "a plain click left a highlight behind (#363):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 74 (#363d) — `Esc` mid-drag cancels: the highlight goes while the button is STILL held,
+/// and the later release copies nothing.
+///
+/// **Path:** the key reader intercepts `Esc` before the composer/table paths and asks the renderer
+/// to cancel (`cancel_selection` → `selection.take()` + redraw). The physical release then finds
+/// no selection, so `selection_finish` has nothing to copy.
+#[test]
+fn gate74_esc_mid_drag_cancels_the_selection() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    let (_, row) = any_selrow(&sess);
+    press_and_drag(&sess, row);
+    assert!(
+        sess.reversed_rows().contains(&row),
+        "the held drag drew no highlight on its row — the tint witness is broken:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b"); // Esc, button still down
+    tick(80);
+    await_or_block!(
+        sess.wait_until(|s| s.reversed_rows().is_empty()),
+        "Esc did not clear the held selection (#363):\n{}",
+        sess.grid_text()
+    );
+    sess.send(&sgr(0, 10, ROWS as usize - 1, true)); // the release that must not copy
+    tick(60);
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the cancelled drag's release never drained — the composer did not echo:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        copy_count(&sess),
+        0,
+        "Esc-then-release still wrote the clipboard (#363)"
+    );
+    assert!(
+        !sess.grid_text().contains("copied "),
+        "a cancelled drag showed the copy hint (#363):\n{}",
+        sess.grid_text()
     );
 }
 
