@@ -2252,6 +2252,227 @@ fn gate17_mouse_reporting_is_the_selection_mode_set() {
     );
 }
 
+// ---- #351: selection anchored to transcript content, drag auto-scroll, wheel-mid-drag ----------
+
+/// One SGR mouse report as xterm sends it (the set gate17 pins): button 0 = left, 32 = left drag,
+/// 64/65 = wheel up/down; `release` emits the `m` terminator. Coordinates are 1-based, so the
+/// caller passes a 0-based grid row.
+fn sgr(button: u8, col: u16, row0: usize, release: bool) -> Vec<u8> {
+    format!(
+        "\x1b[<{button};{col};{}{}",
+        row0 + 1,
+        if release { 'm' } else { 'M' }
+    )
+    .into_bytes()
+}
+
+/// The first grid row containing `needle`, 0-based.
+fn row_of(sess: &Session, needle: &str) -> Option<usize> {
+    sess.grid_rows().iter().position(|row| row.contains(needle))
+}
+
+/// The transcript pane's 0-based first and last grid rows. Row 0 is the header (the banner is gone
+/// once a turn has landed) and the composer's upper rule sits directly under the pane, so the pane
+/// ends two rows above the composer row; a finished turn leaves the #319 activity pane empty.
+fn pane_bounds(sess: &Session) -> (usize, usize) {
+    let composer = sess
+        .composer_row_index()
+        .expect("the composer row must be drawn");
+    (1, composer - 2)
+}
+
+/// The last OSC 52 clipboard payload Jack emitted, base64-decoded (#343's copy path, #351's
+/// observable for what was actually selected).
+fn last_copy(sess: &Session) -> Option<String> {
+    const NEEDLE: &[u8] = b"\x1b]52;c;";
+    let raw = sess.raw_bytes();
+    let at = raw.windows(NEEDLE.len()).rposition(|w| w == NEEDLE)?;
+    let start = at + NEEDLE.len();
+    let end = start + raw[start..].iter().position(|b| *b == 0x07)?;
+    base64_decode(std::str::from_utf8(&raw[start..end]).ok()?)
+}
+
+/// Standard-alphabet Base64 (OSC 52's payload encoding), enough for the copy gates.
+fn base64_decode(text: &str) -> Option<String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let value = TABLE.iter().position(|c| *c == byte)? as u32;
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Drain the alt-screen scroll and let the child render, without a fixed long sleep.
+fn tick(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Wait for the copied payload after a release, then return it.
+fn await_copy(sess: &Session) -> String {
+    await_or_block!(
+        sess.wait_until(|s| last_copy(s).is_some()),
+        "no OSC 52 copy reached the pty after the drag ended (#351):\n{}",
+        sess.grid_text()
+    );
+    last_copy(sess).expect("last_copy was just observed")
+}
+
+const SEL_ROWS: usize = 60;
+
+fn sel_reply() -> String {
+    (0..SEL_ROWS).map(|n| format!("SELROW_{n:02}\n")).collect()
+}
+
+fn submit_sel_turn(sess: &Session) {
+    sess.send(b"go");
+    tick(80);
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SELROW_59")),
+        "the tail never rendered:\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 47 (#351a) — a selection belongs to the TEXT, not the screen: scroll ten rows while the
+/// button is held and the copied span is unchanged, because the endpoints keep naming transcript
+/// content.
+///
+/// The release lands on the STATUS row, outside the pane: a pointer still over the pane re-aims the
+/// moving end at whatever content is under it now, which is correct, but would make this gate
+/// measure the pointer rather than the anchor.
+#[test]
+fn gate47_a_selection_stays_on_its_text_across_a_scroll() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    let row = row_of(&sess, "SELROW_55").expect("SELROW_55 must be on screen before the drag");
+    sess.send(&sgr(0, 1, row, false)); // press at the row's left edge
+    tick(60);
+    sess.send(&sgr(32, ASSISTANT_LABEL.len() as u16 + 10, row, false)); // drag across the row
+    tick(60);
+    // Ten one-line scrolls with the button still held (the arrow bytes a terminal emits for a
+    // wheel in the alternate screen — the same path gate16 pins).
+    for _ in 0..10 {
+        sess.send(b"\x1b[A");
+        tick(25);
+    }
+    let moved = row_of(&sess, "SELROW_55").expect("the row must still be drawn");
+    assert_ne!(
+        moved,
+        row,
+        "the view did not scroll — this gate would be vacuous:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&sgr(0, 10, ROWS as usize - 1, true)); // release on the status row
+    let copied = await_copy(&sess);
+    assert_eq!(
+        copied.trim_end(),
+        format!("{ASSISTANT_LABEL}SELROW_55"),
+        "the selection followed the screen instead of the text after a 10-line scroll"
+    );
+}
+
+/// GATE 48 (#351b) — a drag held past the pane's bottom edge scrolls the view and the copy spans
+/// more than one screen.
+///
+/// The view is pinned mid-history first, so there IS newer content below the pane to scroll into;
+/// 40 drag events walk it to the tail while the moving end stays on the bottom edge.
+#[test]
+fn gate48_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    // Pin the view 25 rows back from the tail.
+    for _ in 0..25 {
+        sess.send(b"\x1b[A");
+        tick(20);
+    }
+    await_or_block!(
+        sess.wait_until(
+            |s| s.grid_text().contains("SELROW_20") && !s.grid_text().contains("SELROW_59")
+        ),
+        "the view did not scroll back far enough to leave newer content below it:\n{}",
+        sess.grid_text()
+    );
+    let (_, bottom) = pane_bounds(&sess);
+    let anchor = row_of(&sess, "SELROW_20").expect("SELROW_20 must be visible after the scroll");
+    sess.send(&sgr(0, 1, anchor, false));
+    tick(60);
+    // Hold the pointer BELOW the pane: every drag event scrolls one row and extends into it.
+    for _ in 0..40 {
+        sess.send(&sgr(32, 5, bottom + 3, false));
+        tick(25);
+    }
+    sess.send(&sgr(0, 5, ROWS as usize - 1, true));
+    let copied = await_copy(&sess);
+    let lines = copied.lines().count();
+    assert!(
+        lines > 35,
+        "the drag did not select beyond one screen ({lines} lines): {copied:?}"
+    );
+    assert!(
+        copied.contains("SELROW_20"),
+        "the anchor's line is missing from the copy: {copied:?}"
+    );
+    assert!(
+        copied.contains("SELROW_58") || copied.contains("SELROW_59"),
+        "the drag never reached the newly exposed tail rows: {copied:?}"
+    );
+}
+
+/// GATE 49 (#351c) — the wheel during a held drag EXTENDS the selection: it scrolls the pinned
+/// view and the moving end rides the edge, so the copy gains lines that were above the pane when
+/// the drag began.
+#[test]
+fn gate49_wheel_during_a_drag_extends_the_selection() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&sel_reply());
+    submit_sel_turn(&sess);
+    let start = row_of(&sess, "SELROW_30").expect("SELROW_30 must be on screen at the live tail");
+    sess.send(&sgr(0, 1, start, false));
+    tick(60);
+    sess.send(&sgr(32, 20, start + 1, false)); // a two-line selection to begin with
+    tick(60);
+    // Two wheel-ups while the button is held: six rows of history, focus on the new top row.
+    for _ in 0..2 {
+        sess.send(&sgr(64, 10, start + 1, false));
+        tick(40);
+    }
+    let moved = row_of(&sess, "SELROW_30").expect("SELROW_30 must still be drawn");
+    assert!(
+        moved > start,
+        "the wheel did not scroll the view during the drag:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&sgr(0, 10, ROWS as usize - 1, true));
+    let copied = await_copy(&sess);
+    assert!(
+        copied.lines().count() >= 8,
+        "the wheel did not extend the selection ({:?}): {copied:?}",
+        copied.lines().count()
+    );
+    assert!(
+        copied.contains("SELROW_30"),
+        "the anchored line is missing from the copy: {copied:?}"
+    );
+    assert!(
+        copied.contains("SELROW_19"),
+        "the copy must reach the history only the wheel revealed: {copied:?}"
+    );
+}
+
 /// GATE 18 (#149) — a continued session renders its history.
 ///
 /// A `--continue` session used to start with an EMPTY transcript: the history was loaded into the
