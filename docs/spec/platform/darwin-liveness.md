@@ -4,7 +4,8 @@
 **Status:** measured inventory at `a718fda6`; §2 is PROPOSAL. §3.1 carries the first executed darwin census at
 `19398e59` (census-branch head, measured before it landed). §3.2 records the **pre-fix control** rows: the first
 `test-macos-census` row on a main-branch pipeline is `113092` @ `239be6ba`, and it is red — the same 13 reds as
-§3.1 — with a determinism reproduction at `113245` @ `6714d325`. **Nature:** a reading of Jack's **own** source,
+§3.1 — with a determinism reproduction at `113245` @ `6714d325`. §3.3 records the post-fix **branch** census: 8
+of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -196,7 +197,7 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
    the `jack-peer` lib, the `jack-core` dynmem filter, the `jack-cli` **bin** unit suite, and all four
    integration targets on `macos-arm64`. It first ran from the census branch (`19398e59`, job `112720`,
    §3.1) and landed with the !821 merge `239be6ba`; the first row to run from a main-branch pipeline is
-   `113092` in pipeline `7101` (§3.2), with a determinism reproduction `113245` in pipeline `7110`. Those
+   `113092` in pipeline `7101` (§3.2), with a determinism reproduction `113245` @ `6714d325` (§3.2). Those
    rows reproduce the **same 13 reds** as §3.1, so items 2–7 are still open: a main tree yields the same
    reds. It is the pre-fix control, not a green. A green `build-macos` still cannot close S3 either: it
    executes no test binary.
@@ -377,6 +378,11 @@ pipeline **`7110`** (`ref: main`, `source: push`, sha `6714d325`), `status=faile
 unmeasured=0)`. Its per-suite counts and its 13 test names are **identical** to the table above (`peer` 14/4,
 `core` 10/0, `clilib` 71/3, `later` 1/1, `signal` 0/2, `setup` 1/1, `wipe` 4/2).
 
+The **job row** is the evidence here, not the pipeline: pipeline `7110` later terminated `canceled`
+(`finished_at=2026-10-28T11:17:37.024Z`), 22 minutes after this row had already terminalised `failed` on its
+own clock. A canceled pipeline's later-stage rows are `skipped`, i.e. unmeasured — they carry no verdict for
+`6714d325`, so nothing about the pipeline's own fate enters this row.
+
 The honest strength of that: the two rows are `10` commits apart on `main`, but **every red-bearing file is
 blob-identical** at both shas — `crates/jack-peer/src/registry.rs`, `crates/jack-peer/src/inbox.rs`,
 `crates/jack-cli/src/sage_node.rs`, `crates/jack-core/src/dynmem.rs` are all `SAME`. The only change in the
@@ -391,22 +397,75 @@ Two field readings worth quoting, because both are easy to misread:
   on Apple silicon; the job *name* `test-macos-census` would carry no such evidence on its own (cf. the
   `sage-node-darwin` job, which runs a `GOOS=darwin` cross-build on a Linux runner).
 - **A pipeline's colour cannot witness this row.** `allow_failure: true` means the row is red while its
-  pipeline may be green, and vice versa. Here pipeline `7110` was still `running` when this row had already
-  terminalised `failed`. Grade darwin from the job trace, never from pipeline status.
+  pipeline may be green, and vice versa. Here the row terminalised `failed` at `10:55:05.227Z` while pipeline
+  `7110` was still `running`; the pipeline then ended `canceled` at `11:17:37.024Z`, 22 minutes later — a
+  status that grades nothing about this row in either direction. Grade darwin from the job trace, never from
+  pipeline status.
 
 **The ~235 s is the census's own runtime.** Three terminal runs, three pipelines, three shas: `112693`
 235.219 s, `113092` 235.824 s, `113245` 235.019 s (this one with `queued_duration=316.27 s`). A `failed` row
 with `allow_failure=true` always invites "was it cut off?"; the reproducible duration, against a 1200 s hang
 bound that never fires, answers it: the census completes, then exits non-zero on the verdict.
 
+## §3.3 Post-fix branch census — 8 of 13 cured, 5 still red (not the gate)
+
+**Anchor: this section is measured at `eaec8325` and `a5bce9d0`**, two successive heads of MR `!825`
+(`refs/merge-requests/825/head`), read at `2026-10-28T11:22Z`. Two `test-macos-census` rows, both
+`status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`, verdict `some-suite-red (fail=1
+unmeasured=0)` — 7 suites measured, every one printing a `test result:` line:
+
+| job | sha | pipeline | duration | `started_at` → `finished_at` |
+|---|---|---|---|---|
+| `113511` | `eaec8325` | `7119` | 133.129937 s | `11:10:16.469Z` → `11:12:29.599Z` |
+| `113742` | `a5bce9d0` | `7126` | 131.738827 s | `11:19:19.010Z` → `11:21:30.749Z` |
+
+Both rows carry the **same five reds**, with the same per-suite counts: `peer` 18/0 (was 14/4), `core`
+10/0, `clilib` 74/0 (was 71/3), `later` 1/1, `signal` 0/2, `setup` 1/1, `wipe` 5/1 (was 4/2).
+Against the 13 at `239be6ba` (§3.2) the fix cures **8**: all four `peer` reds (both `/proc` liveness
+pairs, `bind_replaces_a_stale_socket`, `a_connection_from_another_uid_is_refused`), all three `clilib`
+`sage_node` reds, and `wipe_empties_the_brain_and_a_board_read_returns_nothing`. Each suite keeps its
+**total** (`peer` 18, `clilib` 74, `wipe` 6): the fix moved assertions from red to green; it neither
+added nor removed tests.
+
+**The five survivors are not all the same failures they were.** The four integration test files are
+blob-identical at `239be6ba` and `eaec8325` (`sage_setup.rs` `b7b66b97`, `sage_node_signal.rs`
+`9abc9b8e`, `sage_later_agent.rs` `be92a479`, `sage_wipe_empties.rs` `98cb0b7f`) — and identical again
+at `19398e59`, where the `:160` and `:119` sites were measured — so panic lines are comparable across
+the rows:
+
+| suite | at `239be6ba` | at `eaec8325`/`a5bce9d0` | reading |
+|---|---|---|---|
+| `later` | `:397:13`, 60.04 s | `:397:13`, 60.16 s | **unchanged** — still the 60 s wait for the node |
+| `signal` | both tests `:119:13`, 25.22 s | `sigterm` `:177:5`, `sigkill` `:253:5`, 1.12 s | same names, **different failures** — no longer waiting for an attacher |
+| `setup` | `:160:13`, 60.12 s | `:192:5`, 2.57 s | same name, **different failure** — setup now completes and fails the zero-questions assertion instead of the 60 s `SETUP_DEADLINE` |
+| `wipe` | ETXTBSY `:689:10`, 61.98 s | ETXTBSY `:689:10`, 41.43 s | **same failure and same site**; the other `wipe` red (`:217:13`) is cured, and the suite lost ~20 s with it |
+
+So "5 red" undercounts the movement: two of the five are **re-symptomed**, and their shorter suite
+times are the evidence. A row that quotes only the name set would call `setup` "still failing after the
+fix" when it is now failing at the assertion the test exists to make.
+
+**The honest strength is the determinism witness, not a robustness one.** `eaec8325` → `a5bce9d0` moves
+three files — `docs/provenance/peer.md`, its fragment, and the `ops/publish-voice-allow.txt` pin — none
+of them code or CI. Every red-bearing source file and the census script in `.gitlab-ci.yml` are
+blob-identical at both shas, so these are the same measurement run twice: it licenses "5 reds reproduce",
+not "the reds survive changes to their own files".
+
+**This is not the S3 gate.** Both rows are on `refs/merge-requests/825/head`, not on a main-branch
+pipeline, and the MR is unmerged. The gate remains §3 item 8's: a `test-macos-census` row on a main
+pipeline at the merge sha. A red 13 → 5 does not flip the "no darwin green" declaration; it measures how
+much of the fix has landed.
+
 ## §4 What this page does not establish
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
-  arms in §2 are proposals. The exceptions are §3.1 and §3.2: executed `macos-arm64` censuses, each at its own
-  anchor (`19398e59` for the census-branch run, `239be6ba` for the main run) and its own job. Read every cite at
-  the anchor named in its own section.
-- §3.1 and §3.2 measure **one macOS runner image on one day**. They do not establish that the reds reproduce,
-  and they do not establish anything about `macos-x86_64` or any other Apple host.
+  arms in §2 are proposals. The exceptions are §3.1, §3.2 and §3.3: executed `macos-arm64` censuses, each at
+  its own anchor (`19398e59` for the census-branch run, `239be6ba` for the main run, `eaec8325`/`a5bce9d0` for
+  the post-fix branch pair) and its own job. Read every cite at the anchor named in its own section.
+- §3.1, §3.2 and §3.3 measure **one macOS runner image on one day**. They do not establish that the reds
+  reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
+  `macos-x86_64` or any other Apple host.
+- §3.3 is a **pre-merge branch** measurement. It does not stand in for the S3 gate, which needs a
+  `test-macos-census` row on a main-branch pipeline at the S3 merge sha.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
