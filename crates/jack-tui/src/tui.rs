@@ -2210,8 +2210,23 @@ impl<B: Backend> TuiUi<B> {
             _ => tool_render::card_body(tool.as_deref(), outcome),
         };
         let total_lines = tool_render::card_line_count(outcome);
-        let (header_text, tone) =
-            tool_render::card_header(&card.summary, outcome, elapsed, total_lines);
+        // #358: the visible one-liner names what the call RETURNED as well as how much of it
+        // there was. `Error` carries only `Exit code N`, so its phrase is read off the live
+        // output the sink captured.
+        let result = match outcome {
+            crate::ToolOutcome::Ok { .. } => {
+                tool_render::card_result_summary(tool.as_deref(), outcome)
+            }
+            crate::ToolOutcome::Error { .. } => tool_render::error_result_summary(&body),
+            crate::ToolOutcome::Denied { .. } => None,
+        };
+        let (header_text, tone) = tool_render::card_header(
+            &card.summary,
+            outcome,
+            elapsed,
+            total_lines,
+            result.as_deref(),
+        );
         let header = Line::from(Span::styled(header_text, style(tone)));
         // A failure keeps its first error lines visible while collapsed (#336).
         let error_preview = match outcome {

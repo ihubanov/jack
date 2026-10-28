@@ -46,6 +46,10 @@ const ROW_WRAP: usize = 96;
 /// JSON result is truncated, not allowed to swallow the pane.
 const ROW_SHOW: usize = ROW_WRAP * 2;
 
+/// How many characters a header's result phrase keeps before the rest is elided (#358). The header
+/// is a single row by contract, so the phrase is budgeted rather than allowed to wrap.
+const RESULT_SUMMARY_MAX: usize = 48;
+
 /// The tool families the transcript renders distinctly (T-23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -809,22 +813,32 @@ pub fn card_summary(name: &str, input: &Value) -> String {
 /// The collapsed **header** line a finished card leaves in the transcript (#319, #336).
 ///
 /// The pair is `(text, tone)`: success is green, a denial is a warning, and **only a real failure
-/// is red**. The header carries the call summary, the verdict/duration and the output's line count
-/// — the `· N lines` tail the #319 contract pins (the `tui-parity` U6 capture asserts it on the
-/// call row). The [`card_hint`] row beneath it repeats the hidden count with the expand key (#336),
-/// so the collapsed block is a header plus a one-line affordance; expansion adds the body only.
+/// is red**. The header carries the call summary, the verdict/duration, the `result` phrase and the
+/// output's line count — the `· N lines` tail the #319 contract pins (the `tui-parity` U6 capture
+/// asserts it on the call row). The phrase is **additive** (#358): it rides between the verdict and
+/// that tail, so a header with no phrase is byte-for-byte the #319 shape. The [`card_hint`] row
+/// beneath it repeats the hidden count with the expand key (#336), so the collapsed block is a
+/// header plus a one-line affordance; expansion adds the body only.
 #[must_use]
 pub fn card_header(
     summary: &str,
     outcome: &ToolOutcome,
     elapsed: Duration,
     lines: usize,
+    result: Option<&str>,
 ) -> (String, Tone) {
     let head = summary;
     let secs = elapsed.as_secs_f64();
+    // #358: the result phrase rides between the verdict and the pinned `· N lines` volume, so the
+    // one visible line says what the call *returned* as well as how much of it there was. Absent a
+    // phrase the header is byte-for-byte the #319 shape.
+    let mid = match result {
+        Some(text) if !text.is_empty() => format!(" \u{b7} {text}"),
+        _ => String::new(),
+    };
     match outcome {
         ToolOutcome::Ok { .. } => (
-            format!("{head}  \u{2714} ok {secs:.1}s \u{b7} {lines} lines"),
+            format!("{head}  \u{2714} ok {secs:.1}s{mid} \u{b7} {lines} lines"),
             Tone::Success,
         ),
         ToolOutcome::Error { message } => {
@@ -832,13 +846,64 @@ pub fn card_header(
                 .strip_prefix("Exit code ")
                 .and_then(|rest| rest.trim().parse::<i32>().ok());
             let tail = match exit {
-                Some(code) => format!("\u{2718} exit {code} \u{b7} {lines} lines"),
-                None => format!("\u{2718} error \u{b7} {lines} lines"),
+                Some(code) => format!("\u{2718} exit {code}{mid} \u{b7} {lines} lines"),
+                None => format!("\u{2718} error{mid} \u{b7} {lines} lines"),
             };
             (format!("{head}  {tail}"), Tone::Error)
         }
         ToolOutcome::Denied { .. } => (format!("{head}  \u{2298} denied"), Tone::Warning),
     }
+}
+
+/// The short **result** phrase a finished card's header carries (#358): what the call returned,
+/// not how much of it there was.
+///
+/// The `· N lines` volume stays — it is the #319 contract the `tui-parity` U6 arm pins — so this
+/// is deliberately **additive**. Kinds whose first result row *is* their decisiveness in one phrase
+/// (`Grep`'s match count, `Glob`'s file count, `Edit`/`Write`'s `edited <path>`) contribute it; a
+/// `Bash` contributes its last output line, elided. A `Read` returns `None`: its volume is its
+/// result, and inventing a phrase there would restate the line count in words.
+#[must_use]
+pub fn card_result_summary(tool: Option<&str>, outcome: &ToolOutcome) -> Option<String> {
+    let ToolOutcome::Ok { content, data } = outcome else {
+        return None;
+    };
+    let kind = ToolKind::from_name(tool);
+    let phrase = match kind {
+        ToolKind::Grep | ToolKind::Glob | ToolKind::Edit | ToolKind::Write => {
+            let rows = ok_rows(kind, content, data.as_ref());
+            let first = rows.first()?;
+            strip_row_prefix(&first.text).to_string()
+        }
+        ToolKind::Bash => {
+            let last = content.lines().rev().find(|line| !line.trim().is_empty())?;
+            elide(last.trim(), RESULT_SUMMARY_MAX)
+        }
+        _ => return None,
+    };
+    let phrase = phrase.trim().to_string();
+    (!phrase.is_empty()).then_some(phrase)
+}
+
+/// The short **failure** phrase on a red card's header (#358).
+///
+/// `ToolOutcome::Error` carries only `Exit code N`, so the reason lives in the live output the sink
+/// captured. The most decisive line wins — a `failed` line, else an `error`-prefixed one, else the
+/// last non-empty row — and is elided so the header stays one row.
+#[must_use]
+pub fn error_result_summary(live: &[String]) -> Option<String> {
+    let pick = live
+        .iter()
+        .rev()
+        .find(|line| line.to_ascii_lowercase().contains("failed"))
+        .or_else(|| {
+            live.iter()
+                .rev()
+                .find(|line| line.trim_start().starts_with("error"))
+        })
+        .or_else(|| live.iter().rev().find(|line| !line.trim().is_empty()))?;
+    let phrase = elide(pick.trim(), RESULT_SUMMARY_MAX);
+    (!phrase.is_empty()).then_some(phrase)
 }
 
 /// The one-line hint under a collapsed tool block (#336): how many output lines are hidden and the
@@ -1460,7 +1525,7 @@ mod tests {
             content: "a\nb\nc".into(),
             data: None,
         };
-        let (header, tone) = card_header("$ run", &ok, Duration::from_millis(1500), 3);
+        let (header, tone) = card_header("$ run", &ok, Duration::from_millis(1500), 3, None);
         assert_eq!(header, "$ run  \u{2714} ok 1.5s \u{b7} 3 lines");
         assert_eq!(tone, Tone::Success);
         assert_eq!(card_hint(3, "^O"), "\u{2026} +3 lines (^O to expand)");
@@ -1472,9 +1537,146 @@ mod tests {
             },
             Duration::ZERO,
             1,
+            None,
         );
         assert_eq!(failed, "$ false  \u{2718} exit 7 \u{b7} 1 lines");
         assert_eq!(failed_tone, Tone::Error);
+    }
+
+    /// #358: a result phrase rides BETWEEN the verdict and the pinned `· N lines` volume, so the
+    /// header gains its result without losing the tail the `tui-parity` U6 arm pins. The `" line"`
+    /// substring the live U6 assertion requires survives in every arm below.
+    #[test]
+    fn a_card_header_carries_its_result_before_the_pinned_line_count() {
+        let ok = ToolOutcome::Ok {
+            content: "a\nb\nc".into(),
+            data: None,
+        };
+        let (header, tone) = card_header(
+            "\u{00bb} grep fn run",
+            &ok,
+            Duration::from_millis(200),
+            3,
+            Some("3 matches across 2 files"),
+        );
+        assert_eq!(
+            header,
+            "\u{00bb} grep fn run  \u{2714} ok 0.2s \u{b7} 3 matches across 2 files \u{b7} 3 lines"
+        );
+        assert_eq!(tone, Tone::Success);
+
+        let (red, _) = card_header(
+            "$ cargo test",
+            &ToolOutcome::Error {
+                message: "Exit code 101".into(),
+            },
+            Duration::ZERO,
+            118,
+            Some("2 failures"),
+        );
+        assert_eq!(
+            red,
+            "$ cargo test  \u{2718} exit 101 \u{b7} 2 failures \u{b7} 118 lines"
+        );
+
+        // A denial never grows the phrase: it carries no result volume at all.
+        let (denied, tone) = card_header(
+            "$ rm",
+            &ToolOutcome::Denied {
+                reason: "nope".into(),
+            },
+            Duration::ZERO,
+            0,
+            Some("3 matches"),
+        );
+        assert_eq!(denied, "$ rm  \u{2298} denied");
+        assert_eq!(tone, Tone::Warning);
+    }
+
+    /// #358: the result phrase is the kind's own decisive row, and a kind with no single decisive
+    /// phrase contributes NONE — so a `Read` header stays the #319 volume shape rather than
+    /// restating its line count in words.
+    #[test]
+    fn a_card_result_summary_names_the_kinds_decisive_row() {
+        let grep = ToolOutcome::Ok {
+            content: "a.rs:12:fn run\nb.rs:9:fn run".into(),
+            data: None,
+        };
+        assert_eq!(
+            card_result_summary(Some("Grep"), &grep).as_deref(),
+            Some("2 matching lines")
+        );
+
+        let glob = ToolOutcome::Ok {
+            content: "a.rs\nb.rs".into(),
+            data: None,
+        };
+        assert_eq!(
+            card_result_summary(Some("Glob"), &glob).as_deref(),
+            Some("2 files found")
+        );
+
+        let write = ToolOutcome::Ok {
+            content: "File created successfully at: /tmp/x.rs".into(),
+            data: None,
+        };
+        assert_eq!(
+            card_result_summary(Some("Write"), &write).as_deref(),
+            Some("created /tmp/x.rs")
+        );
+
+        let bash = ToolOutcome::Ok {
+            content: "building\ntest result: ok. 18 passed; 0 failed".into(),
+            data: None,
+        };
+        assert_eq!(
+            card_result_summary(Some("Bash"), &bash).as_deref(),
+            Some("test result: ok. 18 passed; 0 failed")
+        );
+
+        let read = ToolOutcome::Ok {
+            content: "one\ntwo".into(),
+            data: None,
+        };
+        assert_eq!(card_result_summary(Some("Read"), &read), None);
+        assert_eq!(
+            card_result_summary(
+                Some("Grep"),
+                &ToolOutcome::Denied {
+                    reason: "nope".into()
+                }
+            ),
+            None
+        );
+    }
+
+    /// #358: a red card's phrase is the most decisive failure line in the live output — a `failed`
+    /// line before an `error`-prefixed one before the last row — and it is elided so the header
+    /// stays one row.
+    #[test]
+    fn an_error_result_summary_prefers_the_failure_line() {
+        let live = vec![
+            "running 3 tests".to_string(),
+            "test a ... ok".to_string(),
+            "test b ... FAILED".to_string(),
+        ];
+        assert_eq!(
+            error_result_summary(&live).as_deref(),
+            Some("test b ... FAILED")
+        );
+
+        let errored = vec!["compiling".to_string(), "error: no such file".to_string()];
+        assert_eq!(
+            error_result_summary(&errored).as_deref(),
+            Some("error: no such file")
+        );
+
+        assert_eq!(error_result_summary(&[]), None);
+
+        let long = vec!["x".repeat(80)];
+        let got = error_result_summary(&long).expect("one long row still yields a phrase");
+        assert_eq!(got.chars().count(), RESULT_SUMMARY_MAX + 1);
+        assert!(got.ends_with('\u{2026}'), "elided: {got}");
     }
 
     /// #336: a failure's first error lines are what stays visible while collapsed. The live output
