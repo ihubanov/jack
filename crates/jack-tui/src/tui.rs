@@ -3857,8 +3857,10 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let mut hidden = 0usize;
     for member in members {
         // Absorbed reasoning comes back first: the call it preceded, in arrival order (#358).
+        // The block was sealed to a one-line `▸ thought` pill while the run was collapsed;
+        // expanding the run is what lifts that, so the reasoning is drawn as text (#358).
         for block in &member.pre {
-            for row in thinking_lines(&block.text, block.collapsed, theme, block.elapsed) {
+            for row in thinking_lines(&block.text, false, theme, block.elapsed) {
                 if out.len() - head < INLINE_CAP {
                     out.push(row);
                 } else {
@@ -3889,12 +3891,8 @@ fn run_full(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for member in members {
         for block in &member.pre {
-            out.extend(thinking_lines(
-                &block.text,
-                block.collapsed,
-                theme,
-                block.elapsed,
-            ));
+            // Same rule as the inline view: an expanded run shows the reasoning, not its pill.
+            out.extend(thinking_lines(&block.text, false, theme, block.elapsed));
         }
         out.push(member.header.clone());
         out.extend(member.body.iter().cloned());
@@ -4961,10 +4959,14 @@ mod tests {
         // never the per-call headers; the headers are asserted in the `ctrl+o` full view below.
         assert!(ui.toggle_block(BlockRef::Run(0)));
         let expanded = frame(&ui);
+        assert!(
+            expanded.contains("PONDERED_FIRST") && expanded.contains("PONDERED_BETWEEN"),
+            "the inline expansion draws the absorbed reasoning as text: \n{expanded}"
+        );
         assert_eq!(
             expanded.matches("\u{25b8} thought").count(),
-            3,
-            "the inline expansion draws one absorbed reasoning row per thought: \n{expanded}"
+            0,
+            "an expanded run shows the reasoning itself, never its pill (#358): \n{expanded}"
         );
         ui.toggle_transcript_screen();
         let full = frame(&ui);
