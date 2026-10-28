@@ -728,8 +728,11 @@ reference at all (`git grep -c macos -- 'crates/jack-sandbox/**'` = 0, read at `
 "linux-sandbox"))]` at `lib.rs:275` (**at `3f6f502f`; it is `:256` at this page's `a718fda6` anchor** — the
 `/proc`-set files did not move, this crate's `lib.rs` did) and correctly do not compile on darwin; and
 `tests/escape_suite.rs` (the M2 escape gate against `LinuxSandbox`) is a `--test` target that `--lib` never
-builds. This closes a **harness** hole and leaves the darwin sandbox finding **UNMEASURED** — there is no
-macOS backend for it to measure.
+builds. This closes a **harness** hole and leaves the darwin sandbox finding **UNMEASURED**: `3f6f502f`
+carries main `737b9c6e` plus `!837` only, so its `jack-sandbox` test set is main's — 12 tests, none
+darwin-gated. The `#[cfg(target_os = "macos")]` Seatbelt arm arrives with **`!836`**, and the first census row
+at or after `!836`'s merge is the cell that measures it. Until such a row exists, no cell on this page says
+anything about a macOS sandbox backend.
 
 **Read `fail=1` as a label, not a count — it is an assignment** (`.gitlab-ci.yml:1747`,
 `[ "$rc" -eq 0 ] || FAIL=1`, against the real counter `UNMEASURED=$((UNMEASURED+1))` at `:1750`, merged into
