@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jack_core::UdsTransport;
 use jack_peer::registry::{entry_path, write_entry};
-use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry};
+use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry, SocketIdentity};
 
 use std::io;
 
@@ -74,11 +74,15 @@ impl UdsTransport for SessionUdsTransport {
 /// A held session's bound peer inbox plus the registry entry that points at it.
 ///
 /// The socket is served on a background thread for the process lifetime; [`SessionPeer::cleanup`]
-/// unlinks both the socket and the registry entry on exit.
+/// unlinks both the socket and the registry entry on exit — the socket only while the path still
+/// names the node this session created (#340).
 #[derive(Clone)]
 pub struct SessionPeer {
     socket_path: PathBuf,
     registry_path: PathBuf,
+    /// The socket node this session bound, shared with every clone: the signal path arms a clone
+    /// BEFORE `bind` (#329), so the inode has to be published through a cell all clones see.
+    socket_identity: Arc<OnceLock<SocketIdentity>>,
 }
 
 impl SessionPeer {
@@ -100,36 +104,40 @@ impl SessionPeer {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid)),
             registry_path: entry_path(config_home, pid),
+            socket_identity: Arc::new(OnceLock::new()),
         }
     }
 
-    /// Bind the inbox at `<socket-dir>/<pid>.sock`, start serving it, and write
+    /// Bind the inbox at [`SessionPeer::paths`]'s socket path, start serving it, and write
     /// `<config-home>/sessions/<pid>.json`.
+    ///
+    /// Consuming `self` is what keeps the #329 ordering safe: the signal arm is cloned from the
+    /// SAME value before `bind`, and the bound node's identity is published into the cell both
+    /// clones share, so a Ctrl-C after the socket exists still unlinks it.
     ///
     /// `session_id` is the session UUID (`RegistryEntry.sessionId`); `cwd` is the launch working
     /// directory; `name` is the session's `--name` identity (#142), or `None` when not given.
-    /// `socket_path` is the `--messaging-socket-path` override (#168), or `None` for Jack's own
-    /// per-uid `/tmp/jack-<uid>/<pid>.sock` (#153 class 3).
     ///
     /// `on_message` is called for every inbound `message` frame after the transport ack — the
     /// observed receive path acknowledges `delivered` **and** journals the frame as a
     /// `<peer-message …>` user record. The ack is written regardless, so a journaling failure is
     /// reported by `on_message` (to stderr) rather than silently masquerading as a lost peer.
     pub fn bind(
+        mut self,
         config_home: &Path,
         session_id: &str,
         cwd: &Path,
         name: Option<String>,
-        socket_path: Option<&Path>,
         on_message: impl Fn(Frame) + Send + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
-        // #168 S6: `--messaging-socket-path` overrides the default per-uid socket path. The path is
-        // taken as given (it is not validated); `PeerInbox::bind` creates its parent.
-        let socket_path = socket_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid));
+        // The path (#168 `--messaging-socket-path`, or the per-uid default) was resolved by
+        // `paths`; `PeerInbox::bind` creates its parent and refuses to clobber a live inbox.
+        let socket_path = self.socket_path.clone();
         let inbox = PeerInbox::bind(&socket_path)?;
+        // Publish the bound node's identity first: `cleanup` only unlinks while the path still
+        // names THIS node, and a peer that can see the socket must already have an owner (#340).
+        let _ = self.socket_identity.set(inbox.identity());
 
         let entry = RegistryEntry {
             pid,
@@ -145,7 +153,7 @@ impl SessionPeer {
             name,
             agent_id: None,
         };
-        let registry_path = write_entry(config_home, &entry)?;
+        self.registry_path = write_entry(config_home, &entry)?;
 
         // Serve for the process lifetime. The returned handle is dropped: the thread detaches and
         // keeps the listener (and its socket file) alive; `cleanup` removes the name on exit.
@@ -155,10 +163,7 @@ impl SessionPeer {
             Frame::delivered()
         });
 
-        Ok(Self {
-            socket_path,
-            registry_path,
-        })
+        Ok(self)
     }
 
     /// This session's bound inbox socket path.
@@ -168,8 +173,18 @@ impl SessionPeer {
     }
 
     /// Unlink the socket and the registry entry (the observed exit behavior).
+    ///
+    /// The socket is unlinked only while the path still names the node this session bound: if
+    /// another session has since taken the path over, its socket must survive (#340). Armed
+    /// before `bind` (#329), the cell is empty and there is no node to own yet.
     pub fn cleanup(&self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        if self
+            .socket_identity
+            .get()
+            .is_some_and(|identity| identity.still_at(&self.socket_path))
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
         let _ = std::fs::remove_file(&self.registry_path);
     }
 }
@@ -200,6 +215,33 @@ mod tests {
 
     fn scratch_socket(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("jack-cli-peer-{tag}-{}.sock", std::process::id()))
+    }
+
+    /// #340: the signal path holds a CLONE armed before `bind`, and `cleanup` is called on that
+    /// clone — the identity has to travel through both. Once another session has taken the path
+    /// over, cleanup must leave the new socket alone.
+    #[test]
+    fn cleanup_keeps_a_socket_another_session_bound_at_the_same_path() {
+        let home = std::env::temp_dir().join(format!("jack-cli-peer-home-{}", std::process::id()));
+        let socket = scratch_socket("cleanup-takeover");
+        let peer = SessionPeer::paths(&home, Some(&socket))
+            .bind(&home, "session-340", Path::new("/"), None, |_f| {})
+            .unwrap();
+        // The armed signal clone is what exits; the bound value is only one of the clones.
+        let armed = peer.clone();
+        assert!(socket.exists(), "bind created the socket");
+
+        // Takeover: our node is removed and another session binds the same path.
+        std::fs::remove_file(&socket).unwrap();
+        let other = PeerInbox::bind(&socket).unwrap();
+
+        armed.cleanup();
+        std::os::unix::net::UnixStream::connect(&socket)
+            .expect("cleanup must not unlink a socket this session did not create");
+
+        drop(other);
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

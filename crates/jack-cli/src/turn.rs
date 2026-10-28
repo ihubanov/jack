@@ -549,16 +549,15 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // unlinks it". Armed after the bind, a Ctrl-C in the startup window was still owned by the
     // `sage_node` re-raise path — the process then died of SIGINT and left the socket + its
     // discovery entry behind (measured: p6809 `feature-live-transport` 105609, wait status 2).
-    spawn_peer_cleanup(crate::peer::SessionPeer::paths(
-        &prep.config_home,
-        messaging_socket_path,
-    ));
-    let peer = match crate::peer::SessionPeer::bind(
+    let peer = crate::peer::SessionPeer::paths(&prep.config_home, messaging_socket_path);
+    spawn_peer_cleanup(peer.clone());
+    // `bind` consumes this same value: the identity of the socket it creates lands in the cell the
+    // armed cleanup clone shares (#340), so the #329 guarantee survives.
+    let peer = match peer.bind(
         &prep.config_home,
         &prep.session_id,
         &prep.cwd,
         name.map(str::to_string),
-        messaging_socket_path,
         move |frame| {
             let jack_peer::Frame::Message {
                 from,
