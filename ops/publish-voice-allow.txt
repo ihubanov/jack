@@ -85,7 +85,7 @@ crates/jack-cli/tests/cli.rs:310	Test fixture: writes a plugin root's manifest d
 # node accepts (the maintainers' recipe on issue #335), not our product naming: renaming it changes
 # which domain the node enrols Jack's key under, so the value cannot live anywhere else. It is ONE
 # written occurrence — the unit test compares the built env against this constant, never the literal.
-crates/jack-cli/src/sage_node.rs:399	`VENDORED_AGENT_HOME_DOMAIN` — the peer-required `beast-sage.v2.agents` bootstrap domain (#335)
+crates/jack-cli/src/sage_node.rs:456	`VENDORED_AGENT_HOME_DOMAIN` — the peer-required `beast-sage.v2.agents` bootstrap domain (#335); re-anchored from :399 when the #357 S3 liveness/start-time arms added lines above it
 # ---------------------------------------------------------------------------------------------
 # jack-core — the #303 S1 enforcement gate refuses "doing it here" tools. An MCP server id is an
 # EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not
