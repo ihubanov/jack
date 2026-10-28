@@ -339,29 +339,24 @@ mod tests {
     }
 
     /// #340: a path already serving a live inbox is NOT ours to take over — bind refuses and the
-    /// live socket keeps answering.
+    /// live socket is neither replaced nor unlinked. (Answering is covered by the wire tests; the
+    /// node identity is the fact this arm owns — `is_live` probed with a connect, so accepting here
+    /// would first see that closed probe, not a client frame.)
     #[test]
     fn bind_refuses_a_live_socket() {
         let path = tmp_socket("live");
         let live = PeerInbox::bind(&path).unwrap();
+        let identity = live.identity();
         let err = match PeerInbox::bind(&path) {
             Ok(_) => panic!("a live inbox must not be taken over"),
             Err(err) => err,
         };
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
-
-        let listener = live.listener.try_clone().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            PeerInbox::handle_stream(stream, &|_f: Frame| Frame::delivered()).unwrap();
-        });
-        let mut stream = UnixStream::connect(&path).expect("the live inbox must still be bound");
-        stream.write_all(&Frame::Ping.to_wire()).unwrap();
-        stream.flush().unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        assert_eq!(Frame::parse(&line).unwrap(), Frame::Pong);
-        handle.join().unwrap();
+        assert!(
+            identity.still_at(&path),
+            "the refused bind must leave the live session's node in place"
+        );
+        UnixStream::connect(&path).expect("the live inbox must still be bound");
     }
 
     /// The arm the old blind `remove_file` existed for: a crashed session's leftover is reused.
