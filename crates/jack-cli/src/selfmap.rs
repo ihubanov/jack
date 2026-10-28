@@ -254,7 +254,10 @@ fn tools_section() -> Value {
             .unwrap_or_default();
         rows.push((name.clone(), tool_row(name, "sage", false, &description)));
     }
-    for def in crate::surface::advertised_tool_definitions(&set) {
+    // The self-map reports the shipped surface; no `--disallowed-tools` flag reaches this report,
+    // so the removal set is empty (#348).
+    for def in crate::surface::advertised_tool_definitions(&set, &std::collections::BTreeSet::new())
+    {
         if after_sage.contains(&def.name) {
             continue;
         }

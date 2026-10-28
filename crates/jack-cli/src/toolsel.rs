@@ -44,3 +44,155 @@ pub fn denied_names(disallowed: &[String]) -> BTreeSet<String> {
         .filter(|name| !name.contains('('))
         .collect()
 }
+
+/// The tool names `JACK_PERM_DENY` denies (comma-separated, blanks dropped).
+///
+/// Deliberately the same split the permission engine uses to build its `Deny` rules, so a name
+/// cannot be denied to the engine and unknown to the dispatch gate.
+#[must_use]
+pub fn env_deny_names() -> Vec<String> {
+    std::env::var("JACK_PERM_DENY")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The refusal text a `JACK_PERM_DENY` rule carries. ONE definition: the engine's `Deny` reason
+/// and the dispatch gate's answer must be byte-identical, or the same denial reads differently
+/// depending on whether a tool reached the engine.
+#[must_use]
+pub fn env_deny_reason(name: &str) -> String {
+    format!("Permission to use {name} has been denied (JACK_PERM_DENY).")
+}
+
+/// The session's prohibited tools, split by SOURCE because the two sources are observably
+/// different: `--disallowed-tools` **removes** a tool (absent from the request, dispatch answers
+/// exactly like an unregistered name), while `JACK_PERM_DENY` is a permission rule (the tool stays
+/// advertised and dispatch refuses the call with the rule's reason).
+///
+/// The two are one value so every consumer — the advertised surface, the deferred pool, and the
+/// dispatch gate — reads the same decision instead of recomputing half of it (#348).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeniedTools {
+    removed: BTreeSet<String>,
+    env_denied: BTreeSet<String>,
+}
+
+impl DeniedTools {
+    /// Resolve from the launch's `--disallowed-tools` values and the session's mode.
+    ///
+    /// `bypass` is the most permissive mode, which short-circuits EVERY permission rule
+    /// (`docs/spec/core/cli-surface.md` §3), so `JACK_PERM_DENY` contributes nothing there.
+    /// The removal half is a *surface* edit rather than a permission, so it still applies: the
+    /// reference drops the tool from the request in every mode.
+    #[must_use]
+    pub fn resolve(disallowed: &[String], bypass: bool) -> Self {
+        let env_denied = if bypass {
+            BTreeSet::new()
+        } else {
+            env_deny_names().into_iter().collect()
+        };
+        Self {
+            removed: denied_names(disallowed),
+            env_denied,
+        }
+    }
+
+    /// Resolve from already-split parts — the seam tests drive without touching the process
+    /// environment (`std::env::set_var` is process-global and racy under the parallel harness).
+    #[cfg(test)]
+    #[must_use]
+    pub fn from_parts(removed: BTreeSet<String>, env_denied: BTreeSet<String>) -> Self {
+        Self {
+            removed,
+            env_denied,
+        }
+    }
+
+    /// The tools `--disallowed-tools` removes: absent from the advertised surface and the
+    /// deferred pool, so no loader can re-register one.
+    #[must_use]
+    pub fn removed(&self) -> &BTreeSet<String> {
+        &self.removed
+    }
+
+    /// The observed outcome for a denied call, or `None` when the tool may run.
+    ///
+    /// `ignore_env` drops the permission-rule half: the interactive LIVE bypass toggle
+    /// (`shift+tab`) makes `JACK_PERM_DENY` inert mid-session, but cannot un-remove a tool the
+    /// launch already dropped.
+    ///
+    /// A removed tool answers exactly like an unregistered one (`No such tool available: <name>`)
+    /// because removal IS unavailability; an env-denied tool answers with the engine's own rule
+    /// text, so one denial never reads two ways.
+    #[must_use]
+    pub fn refusal(&self, name: &str, ignore_env: bool) -> Option<String> {
+        if self.removed.contains(name) {
+            return Some(format!("No such tool available: {name}"));
+        }
+        if !ignore_env && self.env_denied.contains(name) {
+            return Some(env_deny_reason(name));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn the_two_deny_sources_keep_their_own_outcomes() {
+        let denied = DeniedTools::from_parts(names(&["Agent"]), names(&["SendMessage"]));
+        assert_eq!(
+            denied.refusal("Agent", false).as_deref(),
+            Some("No such tool available: Agent"),
+            "a removal answers like an unregistered tool"
+        );
+        assert_eq!(
+            denied.refusal("SendMessage", false).as_deref(),
+            Some(env_deny_reason("SendMessage").as_str()),
+            "a permission rule answers with the engine's own text"
+        );
+        assert_eq!(denied.refusal("Bash", false), None);
+    }
+
+    #[test]
+    fn a_removed_tool_is_absent_from_the_removal_list_and_nothing_else() {
+        let denied = DeniedTools::from_parts(names(&["find_tools", "Bash"]), names(&["Write"]));
+        assert_eq!(denied.removed(), &names(&["find_tools", "Bash"]));
+        // The permission half is NOT part of the removal list: the tool stays advertised.
+        assert!(!denied.removed().contains("Write"));
+    }
+
+    #[test]
+    fn bypass_silences_the_env_rule_but_not_the_removal() {
+        let by_launch = DeniedTools::resolve(&["Agent".to_string()], true);
+        assert!(by_launch.removed().contains("Agent"));
+        assert_eq!(
+            by_launch.refusal("Agent", true).as_deref(),
+            Some("No such tool available: Agent")
+        );
+    }
+
+    #[test]
+    fn ignore_env_is_the_live_bypass_half() {
+        let denied = DeniedTools::from_parts(BTreeSet::new(), names(&["mcp__x__y"]));
+        assert!(denied.refusal("mcp__x__y", false).is_some());
+        assert_eq!(denied.refusal("mcp__x__y", true), None);
+    }
+
+    #[test]
+    fn scoped_entries_are_not_removals_but_env_names_are_denials() {
+        let denied = DeniedTools::resolve(&["Bash(git:*)".to_string()], false);
+        assert!(!denied.removed().contains("Bash(git:*)"));
+        assert!(!denied.removed().contains("Bash"));
+    }
+}
