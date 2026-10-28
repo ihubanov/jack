@@ -423,11 +423,19 @@ mod tests {
         });
 
         let mut stream = UnixStream::connect(&path).unwrap();
-        stream.write_all(&Frame::Ping.to_wire()).unwrap();
-        stream.flush().unwrap();
-        // Refused before any frame is read: EOF, never a pong.
+        // The refusal closes the socket before reading, so it races this write: if the close lands
+        // first, `write_all` gets EPIPE; if the write lands first, the close discards the queued
+        // bytes and the read below gets ECONNRESET rather than EOF. Both shapes ARE the refusal —
+        // the only outcome that must never happen is an answer.
+        let wrote = stream.write_all(&Frame::Ping.to_wire());
+        let _ = stream.flush();
         let mut line = String::new();
-        assert_eq!(BufReader::new(stream).read_line(&mut line).unwrap(), 0);
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("a refused peer must not be answered: write={wrote:?} read={other:?}"),
+        }
+        assert!(line.is_empty(), "a refused peer got a reply: {line:?}");
 
         let err = handle
             .join()
