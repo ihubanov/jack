@@ -662,7 +662,10 @@ fn parse_ready(body: &serde_json::Value) -> SetupState {
 /// `latest_block_height` out of a CometBFT `GET /status` body. CometBFT encodes it as a STRING;
 /// accept a number too so a future encoder change is not read as "no height".
 fn parse_height(body: &serde_json::Value) -> Option<u64> {
-    let h = body.get("result")?.get("sync_info")?.get("latest_block_height")?;
+    let h = body
+        .get("result")?
+        .get("sync_info")?
+        .get("latest_block_height")?;
     h.as_u64()
         .or_else(|| h.as_str().and_then(|s| s.parse().ok()))
         .filter(|n| *n > 0)
@@ -698,10 +701,15 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
     }
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n")?;
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         dechunk(body)
     } else {
-        body.trim_start_matches('\r').trim_start_matches('\n').to_string()
+        body.trim_start_matches('\r')
+            .trim_start_matches('\n')
+            .to_string()
     };
     serde_json::from_str(body.trim()).ok()
 }
@@ -741,11 +749,7 @@ pub(crate) fn setup_progress(home: &Path) -> Option<SetupProgress> {
         .and_then(|p| p.get("cmt_rpc"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|port| {
-            http_get_json(
-                &format!("127.0.0.1:{port}"),
-                "/status",
-                SETUP_PROBE_TIMEOUT,
-            )
+            http_get_json(&format!("127.0.0.1:{port}"), "/status", SETUP_PROBE_TIMEOUT)
         })
         .as_ref()
         .and_then(parse_height);
@@ -2066,7 +2070,10 @@ mod tests {
     /// defect was that "still starting" was silent and read as an ordinary empty brain.
     #[test]
     fn the_first_setup_window_is_bounded_and_names_the_wait() {
-        assert_eq!(STARTUP_GRACE_MSG, "SAGE is still starting (one-time, ~16 min)");
+        assert_eq!(
+            STARTUP_GRACE_MSG,
+            "SAGE is still starting (one-time, ~16 min)"
+        );
         assert!(setup_window_open(1_000, 1_000));
         assert!(setup_window_open(1_000, 1_000 + SETUP_CAP_SECS - 1));
         assert!(!setup_window_open(1_000, 1_000 + SETUP_CAP_SECS));

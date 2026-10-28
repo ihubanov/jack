@@ -556,8 +556,7 @@ impl SageSurface {
         if !crate::sage_node::startup_grace_active() {
             return None;
         }
-        matches!(err, SageError::Rejected { .. })
-            .then(crate::sage_node::startup_grace_message)
+        matches!(err, SageError::Rejected { .. }).then(crate::sage_node::startup_grace_message)
     }
 
     /// The surface used for a live session / the record tool: live when configured, staging
