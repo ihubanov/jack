@@ -487,6 +487,15 @@ that** — only the trace can. Count the
 `=== CENSUS-SUMMARY` lines (one per arm the tree defines), read the `=== CENSUS-VERDICT` line, and require the
 runner's exit line. A truncated trace is missing one of those three, whatever its duration.
 
+The same three checks also keep a **branch** row apart from a **main** row. `116127` @`8af8970f` and `116180`
+@`cf7962ee` — two heads of the same bundle branch — each terminalised `failed` in **77.99 s** and **77.96 s**,
+seven arms, `wipe rc=101`, the same `sage_wipe_empties.rs:689:10` panic as every pre-`!834` tree, verdict
+`some-suite-red (fail=1 unmeasured=0)`. Read as a pair they are the shortest complete *reds* on this page, so a
+short duration is not a sign of truncation any more than a long one (the 235 s rows above) is a sign of
+completeness. Both trees are cut at `737b9c6e` (`merge-base(cf7962ee, main) = 737b9c6e`) and neither `!834`'s
+nor `!837`'s head is a descendant of either, so **no census on that branch can witness the eight-arm union
+until it rebases** — its `sandbox` cell is `—` and its `wipe` cell is `5/1` by construction, not by finding.
+
 ## §3.3 Post-fix branch census and the post-merge control — 8 of 13 cured, 5 still red (not the gate)
 
 **Anchor: this section is measured at `eaec8325` and `a5bce9d0`** — two successive heads of MR `!825`
