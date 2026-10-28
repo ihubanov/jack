@@ -25,6 +25,22 @@ renamed). The `/proc` helpers are byte-identical at `6ca23e2b` (`fn is_alive` :3
 pinned at `a718fda6`; the `:1500`s cites in §3.1 are pinned at `19398e59`. Re-anchor, never reuse numbers
 across revs.
 
+**Main then carried the product-side S3 cure, and that is a semantic change, not a line shift.** At
+`2c8471c9` — main's `!828` merge, whose first parent `b145aead87` is the `!825` merge — `crates/jack-cli/src/
+sage_node.rs` (1624 lines) has a three-way split that does not exist at `239be6ba`, where the file has
+**zero** `macos` cfg lines: `fn is_alive` is `#[cfg(any(linux, android))]` `/proc/<pid>` at **:305** and
+`#[cfg(not(…))]` `kill(pid, 0)` (with the `pid > i32::MAX` refusal) at **:313**; `fn proc_starttime` is
+`/proc/<pid>/stat` at **:329**, `#[cfg(target_os = "macos")]` `PROC_PIDTBSDINFO` at **:345**, and a
+`#[cfg(not(any(linux, android, macos)))]` fallback at **:370**. So the `:303` / `:310` cites above are true
+at `a718fda6`, `6ca23e2b` **and** `239be6ba`, and **stale at `2c8471c9`** — re-anchor there, never reuse.
+
+**The test harness did not move with the product, and that split is what today's main measures.** At
+`2c8471c9` the harness files still probe the filesystem: `sage_node_signal.rs` is blob-identical at
+`a5bce9d0` and `2c8471c9` (`9abc9b8e`; `alive()` at :125, `/proc` at :126, precondition asserts at
+:177/:253) and `sage_setup.rs` still writes `node_alive_seen` from `/proc/<node_pid>` at :145 (read at
+:193). So current main carries **ported product, unported harness**; !831's premise stands at `2c8471c9`,
+and none of §1's production rows may be quoted as current without that split.
+
 ## §0 Method and non-findings
 
 Search set: `git grep -n '/proc' a718fda6 -- 'crates/**'` → **32 matching lines, 10 files**. Because a helper
@@ -351,6 +367,14 @@ Verdict line: `=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===`.
 and ran on a `main` tree. The fix !821 carries is what must move this number; this page records the number it
 must move.
 
+**It is also a pre-product-cure census, and that limit must be stated with the row.** `239be6ba` carries the
+`!821` patch but not the collateral `!825` product port; the `macos` split in `sage_node.rs` lands later and
+is on main at `2c8471c9` (anchor paragraph above). So `113092` measures **unported product and unported
+harness**. A census on any pipeline at or after `2c8471c9` measures **ported product with unported harness** —
+a different question, and the older row must not stand in for the newer. Its expected shape is §3.3's
+`b145aead87` control, which already sat on that product state; write that as the expectation such a row
+would test, not as a measured result.
+
 | suite | rc | `test result:` | failing tests (names — rev-stable) |
 |---|---|---|---|
 | peer | 101 | 14 passed, 4 failed | `registry::tests::liveness_is_pid_based`, `registry::tests::list_peers_keeps_a_running_pid_and_drops_a_dead_one`, `inbox::tests::bind_replaces_a_stale_socket`, `inbox::tests::a_connection_from_another_uid_is_refused` |
@@ -528,8 +552,9 @@ contained the fix.
 **The row on the merge sha is a CONTROL, not the cure's witness — and it has now graded: 13 red → 5 red
 across exactly one merge.** `!825` merged as `b145aead87` (2026-10-28T12:16:31Z; parents `1e6613c9` +
 `a5bce9d0`), so the `test-macos-census` row on the pipeline whose `sha` **is** `b145aead87` measures the
-**product pair on a main tree with the harness port still unlanded** — the four `/proc` harness files above
-are not on main, and no merge can put them there. That row is job **`114273`**, pipeline **`7143`**
+**product pair on a main tree with the harness port still unlanded** — the four harness files above are on
+main **unported** (they still read `/proc` at `2c8471c9`; see the anchor paragraph), and no merge of the
+product pair can change them. That row is job **`114273`**, pipeline **`7143`**
 (`ref: main`, `sha: b145aead871d67ed7af03d11dcf6af8cd787b4e`, pipeline `status=canceled`),
 `status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`, `duration=137.954898 s`,
 `created_at=2026-10-28T12:26:28.385Z`, `started_at=12:28:17.635Z`, `finished_at=12:30:35.589Z`,
