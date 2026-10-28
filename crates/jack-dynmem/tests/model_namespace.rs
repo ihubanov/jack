@@ -253,13 +253,12 @@ fn a_vector_without_a_model_is_refused() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
     // A BLANK model is "no namespace" too — a vector under it is just as unattributable.
-    let mut blank = vector_chunk(
+    let blank = vector_chunk(
         "blank",
         "a blank model names no model",
         "",
         vec![1.0, 0.0, 0.0],
     );
-    blank.model = Some(String::new());
     let err = add_chunk(&mut store, blank).expect_err("a vector with a blank model is refused");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
@@ -333,13 +332,14 @@ fn a_text_only_chunk_is_visible_in_every_namespace() {
 fn a_legacy_null_namespace_store_still_answers_a_scoped_query() {
     let dir = tmpdir("legacy-wildcard");
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let lines = concat!(
-        r#"{"id":"old-1","text":"shared passage legacy one","vec":[1.0,0.0,0.0]}"#,
-        "\n",
-        r#"{"id":"old-2","text":"shared passage legacy two","vec":[0.0,1.0,0.0]}"#,
-        "\n",
-    );
-    std::fs::write(dir.join("chunks.jsonl"), lines).expect("write legacy lines");
+    let old_1 = serde_json::json!({
+        "id": "old-1", "text": "shared passage legacy one", "vec": [1.0, 0.0, 0.0]
+    });
+    let old_2 = serde_json::json!({
+        "id": "old-2", "text": "shared passage legacy two", "vec": [0.0, 1.0, 0.0]
+    });
+    std::fs::write(dir.join("chunks.jsonl"), format!("{old_1}\n{old_2}\n"))
+        .expect("write legacy lines");
 
     let store = open_vector_store(&dir);
     assert_eq!(store.chunks.len(), 2, "old lines still load fail-open");
@@ -378,14 +378,14 @@ fn a_legacy_rows_vector_is_never_dense_scored() {
     std::fs::create_dir_all(&dir).expect("mkdir");
     // The legacy row is written FIRST (candidate index 0) with the QUERY's own vector but text that
     // does not match; the namespaced row matches on text with an orthogonal vector.
-    let lines = format!(
-        "{}\n{}\n",
-        r#"{"id":"wild","text":"unrelated filler zzz","vec":[1.0,0.0,0.0]}"#,
-        format!(
-            r#"{{"id":"own","text":"shared passage","vec":[0.0,1.0,0.0],"model":"{MODEL_A}"}}"#
-        ),
-    );
-    std::fs::write(dir.join("chunks.jsonl"), lines).expect("write lines");
+    // Written as raw JSON lines: a legacy row has no `model` key at all.
+    let wild = serde_json::json!({
+        "id": "wild", "text": "unrelated filler zzz", "vec": [1.0, 0.0, 0.0]
+    });
+    let own = serde_json::json!({
+        "id": "own", "text": "shared passage", "vec": [0.0, 1.0, 0.0], "model": MODEL_A
+    });
+    std::fs::write(dir.join("chunks.jsonl"), format!("{wild}\n{own}\n")).expect("write lines");
 
     let store = open_vector_store(&dir);
     assert_eq!(unnamespaced_rows(&store), 1);
