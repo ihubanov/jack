@@ -201,6 +201,22 @@ test failures; **six** suites did. Count reds only from the per-suite `test resu
 *is* a count, and it is the number of suites that emitted no `test result:` line at all (a compile error, a
 missing tool, or a hang) — those are UNMEASURED, never green and never red.
 
+**Read rule — red with zero `test result:` lines is a COMPILE error.** A census run that is red while
+emitting no `test result:` line at all never ran a test binary; it is evidence about the build (a compile
+error, in practice), not about behaviour. Do not read it as an assertion failure or as a suite red.
+
+**Fence — a green pipeline is not darwin evidence.** `test-macos-census` carries `allow_failure: true`
+(as the `112720` row shows), so pipeline colour can never witness the darwin verdict in either direction:
+a failing or skipped census row still leaves the pipeline green. The census row id and its `test result:`
+/ `=== CENSUS-SUMMARY` / `=== CENSUS-VERDICT` lines are the only evidence; a green pipeline next to an
+absent census row means nothing. If a pipeline contains no `test-macos-census` row for the rev under test
+— pipeline `7090`, a `main` push, has none — the darwin arms are **unmeasured**, and that absence is
+checkable through the API without spending a run. A census row that is canceled, including one canceled
+at creation with `started_at=null`, is not a measurement. A job named `sage-node-darwin` is not that row:
+it is a Linux `golang` cross-build of `sage-gui` on the `rust` runner tag (job `112839` in `7090`, green),
+so its green measures the Go cross-build, not darwin behaviour. The only executed census recorded on this
+page is `112720`; its canceled predecessors are not evidence.
+
 | suite | rc | `test result:` | failing tests (file:line) |
 |---|---|---|---|
 | peer | 101 | 14 passed, 4 failed (0.01 s) | `registry.rs:205`, `registry.rs:233`, `inbox.rs:376`, `inbox.rs:436` |
