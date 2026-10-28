@@ -1656,6 +1656,13 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     //    block #319/#336 leaves in the transcript: a header naming the command and its outcome,
     //    then a hint naming the hidden line count and the expand key. The result BODY is the
     //    full-detail view's by design and never enters the chat text.
+    //    #358 moved the expand key to the IDLE footer, so the spinner owns that row until the turn
+    //    ends — wait for the hint itself before reading the frame, or the read races the spinner.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("expand")),
+        "the idle footer never advertised the expand key (#336/#358):\n{}",
+        sess.grid_text()
+    );
     let grid = sess.grid_text();
     let header = sess
         .grid_rows()
@@ -5135,15 +5142,11 @@ fn gate52_tool_results_render_per_kind() {
     );
     let grid = sess.grid_text();
 
-    // Each kind keeps its OWN badge row: the plan names its argument shape, Bash spells the
-    // command — one generic renderer would draw both the same way.
+    // #358: on the prompt screen the two finished calls fold into ONE run pill that names both
+    // kinds; the per-kind badges are graded in the full-detail view below.
     assert!(
-        grid.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
-        "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{grid}"
-    );
-    assert!(
-        grid.contains("$ echo PERKIND_BASH_ZZZ"),
-        "the Bash badge did not carry its command (T-23):\n{grid}"
+        grid.contains("1 command") && grid.contains("1 plan"),
+        "the run pill did not name both kinds (#358):\n{grid}"
     );
 
     // Neither kind's body mixes into the chat text (#319 folds it behind the badge), and the plan
@@ -5161,6 +5164,25 @@ fn gate52_tool_results_render_per_kind() {
         "the plan rendered its JSON envelope instead of a checklist (T-23):\n{grid}"
     );
 
+    // Ctrl+O (#358) opens the full-detail view, where each kind again keeps its OWN badge row:
+    // the plan names its argument shape, Bash spells the command — one generic renderer would draw
+    // both the same way.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "the full-detail view did not open (#358):\n{}",
+        sess.grid_text()
+    );
+    let full = sess.grid_text();
+    assert!(
+        full.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
+        "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{full}"
+    );
+    assert!(
+        full.contains("$ echo PERKIND_BASH_ZZZ"),
+        "the Bash badge did not carry its command (T-23):\n{full}"
+    );
+
     // The two kinds' badges keep call order: Bash ran first, the plan second.
     let rows = sess.grid_rows();
     let bash_row = rows
@@ -5173,7 +5195,15 @@ fn gate52_tool_results_render_per_kind() {
         .expect("the plan badge row");
     assert!(
         bash_row < plan_row,
-        "the badges rendered out of call order (T-23):\n{grid}"
+        "the badges rendered out of call order (T-23):\n{full}"
+    );
+    // Back to the prompt screen: `ctrl+g` is a prompt-screen pager and must not be left under an
+    // open full-detail view.
+    sess.send(&[0x0f]); // Ctrl+O — close
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "closing the full-detail view did not return the composer (#358):\n{}",
+        sess.grid_text()
     );
 
     // `ctrl+g` opens the last finished card — the plan — in its own kind's shape: a checklist, not
@@ -7088,8 +7118,11 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     );
 
     // 2. Once it finishes, the call collapses to a header + hint; the body leaves the chat pane.
+    // The answer row lands before the turn is idle; the footer hint is the idle signal (#358).
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("CRD_ANSWER_OK")),
+        sess.wait_until(|s| {
+            s.grid_text().contains("CRD_ANSWER_OK") && s.grid_text().contains("expand")
+        }),
         "the turn never completed (#336); grid:\n{}",
         sess.grid_text()
     );
@@ -7147,7 +7180,9 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("CRD_ANSWER_FAIL")),
+        sess.wait_until(|s| {
+            s.grid_text().contains("CRD_ANSWER_FAIL") && s.grid_text().contains("expand")
+        }),
         "the failing turn never completed (#336):\n{}",
         sess.grid_text()
     );
@@ -7187,9 +7222,9 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         tool_use_turn_body(id, "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"))
     };
     let base = serve_seq(vec![
-        body("pill_a", "PILL_A"),
-        body("pill_b", "PILL_B"),
-        body("pill_c", "PILL_C"),
+        body("pill_a", "PILCMD_A"),
+        body("pill_b", "PILCMD_B"),
+        body("pill_c", "PILCMD_C"),
         text_turn_body("PILL_ANSWER"),
     ]);
     let sess = Session::start(&base, &temp_home());
@@ -7218,7 +7253,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         "three finished commands must collapse to ONE summary row (#358):\n{grid}"
     );
     assert!(
-        !grid.contains("PILL_A") && !grid.contains("PILL_B") && !grid.contains("PILL_C"),
+        !grid.contains("PILCMD_A") && !grid.contains("PILCMD_B") && !grid.contains("PILCMD_C"),
         "the finished run's per-call headers stayed on the prompt screen (#358):\n{grid}"
     );
 
@@ -7230,7 +7265,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         sess.grid_text()
     );
     assert!(
-        sess.grid_text().contains("PILL_A") && sess.grid_text().contains("PILL_C"),
+        sess.grid_text().contains("PILCMD_A") && sess.grid_text().contains("PILCMD_C"),
         "the full-detail view did not expand the run (#358):\n{}",
         sess.grid_text()
     );
@@ -7250,7 +7285,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         sess.grid_text()
     );
     assert!(
-        !sess.grid_text().contains("echo PILL_A"),
+        !sess.grid_text().contains("echo PILCMD_A"),
         "the per-call headers came back after the full-detail view closed (#358):\n{}",
         sess.grid_text()
     );

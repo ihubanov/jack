@@ -2479,24 +2479,40 @@ impl<B: Backend> TuiUi<B> {
         *self.status.lock().unwrap() = status.into();
     }
 
-    /// The transcript rows as the **full-detail** view draws them (#336): every finished tool
-    /// block's collapsed footprint (`start`/`len`) is replaced by its expanded rows. The stored
-    /// transcript is never mutated, so closing the view restores the collapsed shape and the
-    /// session log is untouched.
+    /// The transcript rows as the **full-detail** view draws them (#336, #358): every finished tool
+    /// block's collapsed footprint (`start`/`len`) is replaced by its expanded rows, and every
+    /// reasoning block by its full text. The stored transcript is never mutated, so closing the
+    /// view restores the collapsed shape and the session log is untouched.
     fn expanded_transcript(&self, transcript: &[Line<'static>]) -> Vec<Line<'static>> {
+        let theme = self.theme.lock().unwrap().clone();
+        // Lock order matches `splice_block`: reasoning, then runs, then the transcript (passed in).
+        let thoughts = self.thinking_blocks.lock().unwrap();
         let runs = self.tool_runs.lock().unwrap();
-        if runs.is_empty() {
+        if runs.is_empty() && thoughts.is_empty() {
             return transcript.to_vec();
         }
+        // Both collapsible tables splice their FULL form: a run every member's header and body, a
+        // reasoning block its complete text. Merged by start row, because a turn interleaves them.
+        let mut pieces: Vec<(usize, usize, Vec<Line<'static>>)> = Vec::new();
+        for block in thoughts.iter() {
+            pieces.push((
+                block.start,
+                block.start + block.len,
+                thinking_lines(&block.text, false, &theme, block.elapsed),
+            ));
+        }
+        for run in runs.iter() {
+            pieces.push((run.start, run.start + run.len, run.full.clone()));
+        }
+        pieces.sort_by_key(|(start, _, _)| *start);
         let mut out: Vec<Line<'static>> = Vec::with_capacity(transcript.len());
         let mut cursor = 0usize;
-        for run in runs.iter() {
-            let end = run.start + run.len;
-            if run.start < cursor || end > transcript.len() {
+        for (start, end, rows) in pieces {
+            if start < cursor || end > transcript.len() {
                 continue;
             }
-            out.extend(transcript[cursor..run.start].iter().cloned());
-            out.extend(run.full.iter().cloned());
+            out.extend(transcript[cursor..start].iter().cloned());
+            out.extend(rows);
             cursor = end;
         }
         out.extend(transcript[cursor..].iter().cloned());
