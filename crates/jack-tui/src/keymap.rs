@@ -497,6 +497,15 @@ impl Keymap {
             "/ cmds".to_string(),
             "\u{21e5} complete".to_string(),
         ];
+        // #358: the expand key is advertised ONCE here, not on every collapsed transcript row.
+        // Read from the live table like the rest (T-50), so a rebound key is never mis-advertised.
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::ToggleTranscript)
+        {
+            parts.push(format!("{} expand", key.label()));
+        }
         if let Some((key, _)) = self
             .composer
             .iter()

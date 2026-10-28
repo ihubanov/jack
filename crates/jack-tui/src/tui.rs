@@ -105,6 +105,22 @@ pub enum MouseHint {
     Up(u16, u16),
 }
 
+/// A keyboard request against the collapsible transcript blocks (#358): `Tab` / `shift+Tab` move
+/// the focus marker, `Enter` toggles the block it sits on. The caller decides when these keys mean
+/// this — the composer must be empty and the completion dropdown closed — so typing and Tab
+/// completion keep their own meanings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKey {
+    /// Move the focus marker to the next collapsible block.
+    FocusNext,
+    /// Move the focus marker to the previous collapsible block.
+    FocusPrev,
+    /// Expand or collapse the focused block.
+    Toggle,
+    /// Drop the focus marker.
+    Clear,
+}
+
 /// A **key-driven** scroll request (#202/operator; the wheel now also arrives as a mouse event,
 /// #343). Keys remain the primary engine: the bare arrows scroll while the composer is empty and
 /// shift+arrows always do, so a terminal without mouse reporting still scrolls.
@@ -262,19 +278,56 @@ struct CardPager {
     lines: Vec<String>,
 }
 
-/// One finished tool call's collapsed footprint in the transcript, plus the rows it expands to
-/// (#336). The transcript always stores the **collapsed** form (header + any visible error lines +
-/// the expand hint); the full-screen transcript view swaps in `expanded` on the fly, so collapsing
-/// is display-only and the persisted session log keeps the whole output.
+/// One finished tool call inside a [`ToolRun`] (#358).
 #[derive(Debug, Clone)]
-struct ToolOutputBlock {
-    /// First transcript row of the collapsed block.
-    start: usize,
-    /// Rows the collapsed block currently occupies.
-    len: usize,
-    /// The expanded form: the same header, then every body row.
-    expanded: Vec<Line<'static>>,
+struct ToolMember {
+    /// The call's own header row (`$ cargo test  ✔ ok 0.4s · 3 lines`).
+    header: Line<'static>,
+    /// The result rows, each behind the `⎿` lead-in — the call's expanded detail.
+    body: Vec<Line<'static>>,
+    /// The first error lines that stay visible while the run is collapsed (#336).
+    error_preview: Vec<Line<'static>>,
+    /// The tool's name (`Read`, `Bash`, …) — the run summary counts verbs by it.
+    name: String,
+    /// Whether the call failed — the summary's `· 1 failed`.
+    failed: bool,
+    /// How long the call took, summed for the run's `12.4s`.
+    elapsed: Duration,
 }
+
+/// A **run** of consecutive tool calls between two pieces of Jack's prose (#358) — the transcript's
+/// one collapsible unit for tool activity.
+///
+/// The operator's problem was density: eight calls between two sentences drew sixteen rows and the
+/// conversation drowned. A run of one keeps the call's own header (the #319/#336 shape, which the
+/// `tui-parity` U6 arm measures); a run of several draws ONE summary row —
+/// `▸ 6 reads · 2 searches · 1 edit  ✔ 12.4s` — with failures called out on it.
+///
+/// As with a thinking block (T-24), the transcript is a flat `Vec<Line>`: the rows for the form in
+/// force are spliced in place, so no block is ever drawn twice and the persisted session log is
+/// untouched by a collapse.
+#[derive(Debug, Clone)]
+struct ToolRun {
+    /// First transcript row of the run.
+    start: usize,
+    /// Rows the run currently occupies in the transcript.
+    len: usize,
+    /// The calls in order.
+    members: Vec<ToolMember>,
+    /// Collapsed: one summary row, plus any failed member's first error lines.
+    collapsed: Vec<Line<'static>>,
+    /// Expanded inline: the summary row and the first [`INLINE_CAP`] result rows.
+    inline: Vec<Line<'static>>,
+    /// The full detail — every member's header and body. The `ctrl+o` view splices this in.
+    full: Vec<Line<'static>>,
+    /// Whether the transcript currently holds the expanded (inline) form.
+    expanded: bool,
+}
+
+/// A row-count budget for an **inline** expansion (#358): enough to read a file head or a diff
+/// hunk, not enough to bury the conversation. The rest is a `… +M lines` row, and `ctrl+g` still
+/// opens the last call's whole output in the pager.
+const INLINE_CAP: usize = 12;
 
 /// A sub-agent label for the tree: one line, at most 40 cells, with an ellipsis when clipped.
 fn truncate_label(label: &str) -> String {
@@ -300,7 +353,31 @@ struct ThinkingBlock {
     len: usize,
     /// The block's source text, re-rendered on a toggle.
     text: String,
+    /// How long the model spent reasoning — the collapsed row's `▸ thought 42s` (#358).
+    elapsed: Option<Duration>,
+    /// Whether THIS block is drawn collapsed (#358). Defaults to the session preference at commit
+    /// time; a click or Tab+Enter flips only this block, while `ctrl+r` sets them all.
+    collapsed: bool,
 }
+
+/// Which collapsible block a click or a focus step addresses (#358): an index into `tool_runs` or
+/// into `thinking_blocks`. Both tables are append-only, so an index stays valid for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRef {
+    /// A run of finished tool calls.
+    Run(usize),
+    /// One reasoning block.
+    Think(usize),
+}
+
+/// The collapsed-row bullet of a tool run (#358) — one glyph, so swapping it for [`FOCUS_GLYPH`] on
+/// the focused row cannot re-wrap the line.
+const RUN_GLYPH: char = '\u{25b8}';
+/// The collapsed-row bullet of a reasoning block (#358).
+const THINK_GLYPH: char = '\u{25b8}';
+/// The bullet the focused block wears (#358): same width as every other bullet, so the focus
+/// marker never changes a row's wrapped height.
+const FOCUS_GLYPH: char = '\u{25b6}';
 
 /// A selection endpoint in **transcript** coordinates (#351): the logical transcript line, the
 /// soft-wrap row inside it, and the column inside that wrapped row. Transcript coordinates are what
@@ -393,9 +470,16 @@ pub struct TuiUi<B: Backend> {
     tool_cards: Mutex<Vec<ToolCard>>,
     /// Full outputs of finished cards, keyed by `call_id`, so `ctrl+g` can open any of them.
     finished_cards: Mutex<HashMap<String, CardPager>>,
-    /// Finished tool blocks in transcript order, with the rows each expands to (#336). The
-    /// transcript stores the collapsed form; the full-screen transcript view expands these in place.
-    tool_blocks: Mutex<Vec<ToolOutputBlock>>,
+    /// Finished tool **runs** in transcript order (#336, #358): consecutive calls between two
+    /// pieces of prose, each with the rows it expands to. The transcript stores the form in force;
+    /// the `ctrl+o` view splices every run's full detail in place.
+    tool_runs: Mutex<Vec<ToolRun>>,
+    /// When the live reasoning block's first delta arrived (#358), so its collapsed row can name
+    /// how long the model thought. Cleared when the block is sealed.
+    thinking_started: Mutex<Option<Instant>>,
+    /// The collapsible block the keyboard focus marker sits on (#358), if any. Set by `Tab`,
+    /// `shift+Tab` and a click; `Enter` toggles the block it names.
+    focus: Mutex<Option<BlockRef>>,
     /// The most recently finished card id — what `ctrl+g` opens.
     last_finished_card: Mutex<Option<String>>,
     /// The card currently open in the expand pager, if any (#319).
@@ -540,7 +624,9 @@ impl<B: Backend> TuiUi<B> {
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
             finished_cards: Mutex::new(HashMap::new()),
-            tool_blocks: Mutex::new(Vec::new()),
+            tool_runs: Mutex::new(Vec::new()),
+            thinking_started: Mutex::new(None),
+            focus: Mutex::new(None),
             last_finished_card: Mutex::new(None),
             card_pager: Mutex::new(None),
             card_pager_scroll: Mutex::new(0),
@@ -568,7 +654,7 @@ impl<B: Backend> TuiUi<B> {
             thinking_start: Mutex::new(0),
             thinking_len: Mutex::new(0),
             thinking_blocks: Mutex::new(Vec::new()),
-            thinking_collapsed: Mutex::new(false),
+            thinking_collapsed: Mutex::new(true),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
             seen_version: Mutex::new(0),
@@ -840,7 +926,15 @@ impl<B: Backend> TuiUi<B> {
                         return;
                     }
                 }
-                if self.view_point(col, row).is_some() {
+                if let Some(point) = self.view_point(col, row) {
+                    // #358: a click on a collapsible row toggles THAT block — it is a control, not
+                    // text to drag-select, so the press is consumed here rather than starting a
+                    // selection. The click also parks the keyboard focus on the block it toggled.
+                    if let Some(block) = self.block_at(point.line) {
+                        *self.focus.lock().unwrap() = Some(block);
+                        self.toggle_block(block);
+                        return;
+                    }
                     self.selection_start(col, row);
                 } else {
                     self.click_composer(col);
@@ -1645,7 +1739,12 @@ impl<B: Backend> TuiUi<B> {
             return;
         }
         let collapsed = *self.thinking_collapsed.lock().unwrap();
-        let lines = thinking_lines(text, collapsed, &self.theme.lock().unwrap());
+        let elapsed = self
+            .thinking_started
+            .lock()
+            .unwrap()
+            .map(|started| started.elapsed());
+        let lines = thinking_lines(text, collapsed, &self.theme.lock().unwrap(), elapsed);
         let start = *self.thinking_start.lock().unwrap();
         let n = lines.len();
         let mut t = self.transcript.lock().unwrap();
@@ -1670,10 +1769,20 @@ impl<B: Backend> TuiUi<B> {
         }
         let start = *self.thinking_start.lock().unwrap();
         let len = *self.thinking_len.lock().unwrap();
-        self.thinking_blocks
+        let elapsed = self
+            .thinking_started
             .lock()
             .unwrap()
-            .push(ThinkingBlock { start, len, text });
+            .take()
+            .map(|started| started.elapsed());
+        let collapsed = *self.thinking_collapsed.lock().unwrap();
+        self.thinking_blocks.lock().unwrap().push(ThinkingBlock {
+            start,
+            len,
+            text,
+            elapsed,
+            collapsed,
+        });
         // Read the length first: `assistant_start` then `transcript` in one expression would nest
         // the two locks in the opposite order to `rerender_committed_thinking` (transcript →
         // assistant_start), and the key reader and the turn loop run on different threads.
@@ -1686,9 +1795,15 @@ impl<B: Backend> TuiUi<B> {
     /// Rewrites the live block (if reasoning is still streaming) and every committed block in place;
     /// the transcript's flat rows are spliced, so no thinking block is ever drawn twice.
     pub fn toggle_thinking(&self) {
-        {
+        let now_collapsed = {
             let mut collapsed = self.thinking_collapsed.lock().unwrap();
             *collapsed = !*collapsed;
+            *collapsed
+        };
+        // #358: `ctrl+r` is the GLOBAL reasoning switch, the same way `ctrl+o` is for tools — it
+        // sets every committed block to the new preference, overriding any per-block click.
+        for block in self.thinking_blocks.lock().unwrap().iter_mut() {
+            block.collapsed = now_collapsed;
         }
         // A block that is still streaming keeps its partial-tail clip (the T-18 rule): the summary
         // counts the rows the block actually holds, so an unclipped rewrite would claim a line that
@@ -1706,25 +1821,228 @@ impl<B: Backend> TuiUi<B> {
         *self.thinking_collapsed.lock().unwrap()
     }
 
+    /// Every collapsible block as `(first transcript row, ref)`, in reading order (#358).
+    fn block_anchors(&self) -> Vec<(usize, BlockRef)> {
+        let mut out: Vec<(usize, BlockRef)> = self
+            .thinking_blocks
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, block)| (block.start, BlockRef::Think(i)))
+            .collect();
+        out.extend(
+            self.tool_runs
+                .lock()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, run)| (run.start, BlockRef::Run(i))),
+        );
+        out.sort_by_key(|(start, _)| *start);
+        out
+    }
+
+    /// The collapsible block whose rows contain transcript line `row` (#358) — what a click on the
+    /// pane resolves through
+    fn block_at(&self, row: usize) -> Option<BlockRef> {
+        let thoughts = self.thinking_blocks.lock().unwrap();
+        if let Some((i, _)) = thoughts
+            .iter()
+            .enumerate()
+            .find(|(_, block)| row >= block.start && row < block.start + block.len)
+        {
+            return Some(BlockRef::Think(i));
+        }
+        drop(thoughts);
+        let runs = self.tool_runs.lock().unwrap();
+        runs.iter()
+            .enumerate()
+            .find(|(_, run)| row >= run.start && row < run.start + run.len)
+            .map(|(i, _)| BlockRef::Run(i))
+    }
+
+    /// A block's first transcript row (#358) — where the focus marker is drawn.
+    fn block_start(&self, which: BlockRef) -> Option<usize> {
+        match which {
+            BlockRef::Run(i) => self.tool_runs.lock().unwrap().get(i).map(|run| run.start),
+            BlockRef::Think(i) => self
+                .thinking_blocks
+                .lock()
+                .unwrap()
+                .get(i)
+                .map(|block| block.start),
+        }
+    }
+
+    /// Expand or collapse ONE block (#358) — the effect behind a click on its row, or `Enter` on a
+    /// focused block. Returns `false` when `which` does not exist.
+    pub fn toggle_block(&self, which: BlockRef) -> bool {
+        match which {
+            BlockRef::Run(i) => self.toggle_run(i),
+            BlockRef::Think(i) => self.toggle_think(i),
+        }
+    }
+
+    /// Splice one block's rows in place and move every anchor below it (#358). The caller holds no
+    /// locks. A selection is dropped: its endpoints are transcript line indices, and the rows below
+    /// the splice move, so keeping it would silently re-point at different text.
+    fn splice_block(&self, start: usize, old_len: usize, rows: &[Line<'static>]) {
+        // Lock order matches `rerender_committed_thinking`: blocks, then the transcript, then the
+        // anchors. Never the reverse.
+        let mut thoughts = self.thinking_blocks.lock().unwrap();
+        let mut runs = self.tool_runs.lock().unwrap();
+        let mut thinking_start = self.thinking_start.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let mut assistant_start = self.assistant_start.lock().unwrap();
+        let end = (start + old_len).min(t.len());
+        if start > end {
+            return;
+        }
+        drop(t.splice(start..end, rows.iter().cloned()));
+        let delta = rows.len() as isize - (end - start) as isize;
+        if delta != 0 {
+            for block in thoughts.iter_mut() {
+                if block.start >= end {
+                    block.start = (block.start as isize + delta) as usize;
+                }
+            }
+            for run in runs.iter_mut() {
+                if run.start >= end {
+                    run.start = (run.start as isize + delta) as usize;
+                }
+            }
+            if *assistant_start >= end {
+                *assistant_start = (*assistant_start as isize + delta).max(0) as usize;
+            }
+            if *thinking_start >= end {
+                *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+            }
+        }
+        drop(assistant_start);
+        drop(t);
+        drop(thinking_start);
+        drop(runs);
+        drop(thoughts);
+        *self.selection.lock().unwrap() = None;
+        self.bump_transcript();
+    }
+
+    /// Toggle one tool run between its collapsed and inline-expanded form (#358).
+    fn toggle_run(&self, i: usize) -> bool {
+        let (start, old_len, expanded, rows) = {
+            let runs = self.tool_runs.lock().unwrap();
+            let Some(run) = runs.get(i) else {
+                return false;
+            };
+            let rows = if run.expanded {
+                run.collapsed.clone()
+            } else {
+                run.inline.clone()
+            };
+            (run.start, run.len, run.expanded, rows)
+        };
+        self.splice_block(start, old_len, &rows);
+        if let Some(run) = self.tool_runs.lock().unwrap().get_mut(i) {
+            run.len = rows.len();
+            run.expanded = !expanded;
+        }
+        self.bump_transcript();
+        self.draw();
+        true
+    }
+
+    /// Toggle one reasoning block between its dim summary row and its full text (#358).
+    fn toggle_think(&self, i: usize) -> bool {
+        let theme = self.theme.lock().unwrap().clone();
+        let (start, old_len, collapsed, rows) = {
+            let blocks = self.thinking_blocks.lock().unwrap();
+            let Some(block) = blocks.get(i) else {
+                return false;
+            };
+            let rows = thinking_lines(&block.text, !block.collapsed, &theme, block.elapsed);
+            (block.start, block.len, block.collapsed, rows)
+        };
+        self.splice_block(start, old_len, &rows);
+        if let Some(block) = self.thinking_blocks.lock().unwrap().get_mut(i) {
+            block.len = rows.len();
+            block.collapsed = !collapsed;
+        }
+        self.bump_transcript();
+        self.draw();
+        true
+    }
+
+    /// The focused block, if any (#358).
+    #[must_use]
+    pub fn focused_block(&self) -> Option<BlockRef> {
+        *self.focus.lock().unwrap()
+    }
+
+    /// Handle `Tab` / `shift+Tab` / `Enter` against the collapsible blocks (#358). Returns whether
+    /// the key was consumed; the caller decides when the composer is empty and the dropdown closed.
+    pub fn block_key(&self, key: BlockKey) -> bool {
+        let anchors = self.block_anchors();
+        match key {
+            BlockKey::Clear => {
+                let had = self.focus.lock().unwrap().take().is_some();
+                if had {
+                    self.draw();
+                }
+                had
+            }
+            BlockKey::FocusNext | BlockKey::FocusPrev => {
+                if anchors.is_empty() {
+                    return false;
+                }
+                let current = *self.focus.lock().unwrap();
+                let at = current.and_then(|c| anchors.iter().position(|(_, b)| *b == c));
+                let next = match (at, key) {
+                    // `shift+tab` only WALKS an open focus; it never opens one. That is what keeps
+                    // `shift+tab mode` (T-40) working until the operator `tab`s into focus mode.
+                    (None, BlockKey::FocusPrev) => return false,
+                    (None, _) => 0,
+                    (Some(i), BlockKey::FocusNext) => (i + 1) % anchors.len(),
+                    (Some(i), _) => (i + anchors.len() - 1) % anchors.len(),
+                };
+                *self.focus.lock().unwrap() = Some(anchors[next].1);
+                self.draw();
+                true
+            }
+            BlockKey::Toggle => {
+                let Some(focused) = *self.focus.lock().unwrap() else {
+                    return false;
+                };
+                self.toggle_block(focused)
+            }
+        }
+    }
+
     /// Re-render every committed thinking block at the current collapse setting (**T-24**).
     ///
     /// Walks the blocks **last first**, so a splice only ever shifts rows of blocks that have
     /// already been rewritten; after each splice the later blocks' `start` (and the assistant
     /// block's anchor, when it sits below) move by the same delta.
     fn rerender_committed_thinking(&self) {
-        let collapsed = *self.thinking_collapsed.lock().unwrap();
         let theme = self.theme.lock().unwrap().clone();
         let mut blocks = self.thinking_blocks.lock().unwrap();
         if blocks.is_empty() {
             return;
         }
+        // Finished tool runs sit below the reasoning they followed; a thinking splice changes the
+        // row count above them, so their recorded anchors move by the same delta (#336). Taken
+        // BEFORE the transcript, the order [`TuiUi::toggle_block`] uses — two threads holding these
+        // in opposite orders is a deadlock, not a slowdown.
+        let mut tool_runs = self.tool_runs.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
-        // Finished tool blocks sit below the reasoning they followed; a thinking splice changes the
-        // row count above them, so their recorded anchors move by the same delta (#336).
-        let mut tool_blocks = self.tool_blocks.lock().unwrap();
         for i in (0..blocks.len()).rev() {
-            let new_lines = thinking_lines(&blocks[i].text, collapsed, &theme);
+            let new_lines = thinking_lines(
+                &blocks[i].text,
+                blocks[i].collapsed,
+                &theme,
+                blocks[i].elapsed,
+            );
             let start = blocks[i].start;
             let old_len = blocks[i].len;
             let end = (start + old_len).min(t.len());
@@ -1743,16 +2061,16 @@ impl<B: Backend> TuiUi<B> {
                 if *assistant_start > start {
                     *assistant_start = (*assistant_start as isize + delta) as usize;
                 }
-                for tool in tool_blocks.iter_mut() {
-                    if tool.start >= end {
-                        tool.start = (tool.start as isize + delta) as usize;
+                for run in tool_runs.iter_mut() {
+                    if run.start >= end {
+                        run.start = (run.start as isize + delta) as usize;
                     }
                 }
             }
         }
         drop(assistant_start);
         drop(t);
-        drop(tool_blocks);
+        drop(tool_runs);
         drop(blocks);
         self.bump_transcript();
     }
@@ -1833,14 +2151,16 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
-    /// Collapse a finished card to its header + hint (#319, #336) and keep the full output for the
+    /// Collapse a finished card into its run (#319, #336, #358) and keep the full output for the
     /// expand pager and the full-screen transcript view. Only a failure is red; success is green
     /// and a denial is a warning.
     ///
-    /// The transcript receives the **collapsed** rows only: a header line, the first error lines of
-    /// a failure (#336 — the reason stays visible without expanding), and a `… +N lines (key to
-    /// expand)` hint. The expanded rows are recorded in [`ToolOutputBlock`] and spliced in by the
-    /// full-screen transcript view, so collapse never truncates what is persisted.
+    /// The transcript receives the run's **collapsed** rows: one summary row — the call's own
+    /// header when it stands alone, an aggregate (`▸ 6 reads · 2 searches · 1 edit  ✔ 12.4s`) when
+    /// it follows another call with no prose between — plus the first error lines of a failure
+    /// (#336 — the reason stays visible without expanding). The expanded rows are recorded in
+    /// [`ToolRun`] and spliced in on a click, `tab`+`enter`, or the `ctrl+o` view, so collapse
+    /// never truncates what is persisted.
     fn card_finish(&self, call_id: &str, outcome: &crate::ToolOutcome) {
         let card = {
             let mut cards = self.tool_cards.lock().unwrap();
@@ -1893,54 +2213,32 @@ impl<B: Backend> TuiUi<B> {
             }
             _ => Vec::new(),
         };
-        // The hint names the output lines that are not drawn. A success keeps the #319 figure (the
-        // result content's line count, which the kind's diff view can exceed); a failure counts the
-        // live output minus the preview lines that stay visible.
-        let hidden = match outcome {
-            crate::ToolOutcome::Error { .. } => body.len().saturating_sub(error_preview.len()),
-            _ => total_lines,
-        };
-        let expand_key = self
-            .keymap
-            .lock()
-            .unwrap()
-            .composer_binding(crate::keymap::ComposerKey::ToggleTranscript)
-            .map(|key| key.label())
-            .unwrap_or_else(|| "ctrl+o".to_string());
-        let mut collapsed: Vec<Line<'static>> = vec![header.clone()];
+        // #358: the per-row `… +N lines (key to expand)` hint is retired — the expand key is
+        // advertised ONCE in the footer ([`Keymap::composer_hints`]), so a column of collapsed
+        // blocks no longer repeats it. The hidden count still rides the header's `· N lines` tail
+        // (the #319 contract the `tui-parity` U6 arm measures).
+        let mut preview_rows: Vec<Line<'static>> = Vec::new();
         for line in &error_preview {
-            collapsed.push(Line::from(Span::styled(
+            preview_rows.push(Line::from(Span::styled(
                 format!("{}{line}", tool_render::TOOL_RESULT),
                 style(Tone::Error),
             )));
         }
-        if hidden > 0 {
-            let hint = tool_render::card_hint(hidden, &expand_key);
-            collapsed.push(Line::from(Span::styled(
-                format!("{}{hint}", tool_render::TOOL_RESULT),
-                style(Tone::Dim),
-            )));
-        }
-        // The expanded form the full-screen transcript view swaps in: the same header, then every
-        // body row. It never enters the chat transcript unless that view is open.
-        let mut expanded: Vec<Line<'static>> = vec![header];
+        let mut body_rows: Vec<Line<'static>> = Vec::new();
         for line in &body {
-            expanded.push(Line::from(Span::styled(
+            body_rows.push(Line::from(Span::styled(
                 format!("{}{line}", tool_render::TOOL_RESULT),
                 style(Tone::Plain),
             )));
         }
-        let start = self.transcript.lock().unwrap().len();
-        for line in &collapsed {
-            self.push_styled(line.spans.clone());
-        }
-        let len = collapsed.len();
-        let block = ToolOutputBlock {
-            start,
-            len,
-            expanded,
+        let member = ToolMember {
+            header,
+            body: body_rows,
+            error_preview: preview_rows,
+            name: tool.clone().unwrap_or_default(),
+            failed: matches!(outcome, crate::ToolOutcome::Error { .. }),
+            elapsed,
         };
-        self.tool_blocks.lock().unwrap().push(block);
         // The pager carries the same body, so `ctrl+g` shows the identical output.
         let pager = CardPager {
             title: card.summary.clone(),
@@ -1951,6 +2249,44 @@ impl<B: Backend> TuiUi<B> {
             .unwrap()
             .insert(call_id.to_string(), pager);
         *self.last_finished_card.lock().unwrap() = Some(call_id.to_string());
+        // #358: consecutive calls between two pieces of prose become ONE run with one summary row.
+        // A run starts where the previous one ended and nothing has been drawn since — any prose,
+        // notice or error ends adjacency, which is exactly what "between two pieces of Jack prose"
+        // means. The splice is at the tail, so no later anchor moves.
+        let mut runs = self.tool_runs.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let tail = t.len();
+        if let Some(run) = runs.last_mut().filter(|run| run.start + run.len == tail) {
+            run.members.push(member);
+            run.collapsed = run_collapsed(&run.members, &theme);
+            run.inline = run_inline(&run.members, &theme);
+            run.full = run_full(&run.members);
+            let next = if run.expanded {
+                run.inline.clone()
+            } else {
+                run.collapsed.clone()
+            };
+            t.splice(run.start..tail, next.iter().cloned());
+            run.len = next.len();
+        } else {
+            let members = vec![member];
+            let collapsed = run_collapsed(&members, &theme);
+            let start = tail;
+            let len = collapsed.len();
+            t.extend(collapsed.iter().cloned());
+            runs.push(ToolRun {
+                start,
+                len,
+                collapsed,
+                inline: run_inline(&members, &theme),
+                full: run_full(&members),
+                expanded: false,
+                members,
+            });
+        }
+        drop(runs);
+        drop(t);
+        self.bump_transcript();
     }
 
     /// Open or close the expand pager for the **last finished** card (#319). The transcript pager
@@ -2148,19 +2484,19 @@ impl<B: Backend> TuiUi<B> {
     /// transcript is never mutated, so closing the view restores the collapsed shape and the
     /// session log is untouched.
     fn expanded_transcript(&self, transcript: &[Line<'static>]) -> Vec<Line<'static>> {
-        let blocks = self.tool_blocks.lock().unwrap();
-        if blocks.is_empty() {
+        let runs = self.tool_runs.lock().unwrap();
+        if runs.is_empty() {
             return transcript.to_vec();
         }
         let mut out: Vec<Line<'static>> = Vec::with_capacity(transcript.len());
         let mut cursor = 0usize;
-        for block in blocks.iter() {
-            let end = block.start + block.len;
-            if block.start < cursor || end > transcript.len() {
+        for run in runs.iter() {
+            let end = run.start + run.len;
+            if run.start < cursor || end > transcript.len() {
                 continue;
             }
-            out.extend(transcript[cursor..block.start].iter().cloned());
-            out.extend(block.expanded.iter().cloned());
+            out.extend(transcript[cursor..run.start].iter().cloned());
+            out.extend(run.full.iter().cloned());
             cursor = end;
         }
         out.extend(transcript[cursor..].iter().cloned());
@@ -2377,9 +2713,25 @@ impl<B: Backend> TuiUi<B> {
             let (start, end, inner_scroll) = viewport_window(&heights, inner.height, back);
             let end = end.min(transcript.len());
             let start = start.min(end);
+            // #358: the keyboard focus marker sits on a collapsible block's first row. The glyph it
+            // swaps in is the same width as the bullet it replaces, so the row's wrapped height —
+            // measured above — does not change when focus moves.
+            let focus_start = self
+                .focus
+                .lock()
+                .unwrap()
+                .and_then(|focused| self.block_start(focused));
             let window: Vec<Line<'static>> = transcript[start..end]
                 .iter()
-                .map(|line| decorate_row(line.clone(), inner.width, &theme))
+                .enumerate()
+                .map(|(offset, line)| {
+                    let row = decorate_row(line.clone(), inner.width, &theme);
+                    if focus_start == Some(start + offset) {
+                        mark_focus_row(row)
+                    } else {
+                        row
+                    }
+                })
                 .collect();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
             f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
@@ -3299,13 +3651,112 @@ fn clip_streaming_tail(text: &str) -> &str {
 /// Render one thinking block (**T-24**): dimmed, indented, one row per physical line — or a single
 /// summary row when collapsed. Reasoning is deliberately **not** markdown-rendered: it is context,
 /// not an answer, and tokenising it would let a stray ``` or `|` restyle the transcript.
-fn thinking_lines(text: &str, collapsed: bool, theme: &Theme) -> Vec<Line<'static>> {
+/// Stamp the keyboard focus marker on a collapsible block's row (#358): the row's own bullet is
+/// swapped for [`FOCUS_GLYPH`] and the line is bolded. The bullet is one cell in every form
+/// (`»`, `▸`, `⋯`), so this never changes a row's width or wrapped height.
+fn mark_focus_row(mut line: Line<'static>) -> Line<'static> {
+    for span in line.spans.iter_mut() {
+        let at = span
+            .content
+            .char_indices()
+            .find(|&(_, c)| matches!(c, '\u{00bb}' | '\u{25b8}' | '\u{22ef}' | '\u{25b6}'))
+            .map(|(i, c)| (i, c.len_utf8()));
+        if let Some((i, len)) = at {
+            let mut text = String::with_capacity(span.content.len());
+            text.push_str(&span.content[..i]);
+            text.push(FOCUS_GLYPH);
+            text.push_str(&span.content[i + len..]);
+            span.content = text.into();
+            break;
+        }
+    }
+    line.style = line.style.add_modifier(Modifier::BOLD);
+    line
+}
+
+/// A [`Tone`]'s palette entry — the one mapping every tool/run row goes through (#358 lifted it
+/// out of `card_finish` so the run builders can style their own rows).
+fn tone_style(tone: Tone, theme: &Theme) -> Style {
+    Style::default().fg(theme.resolve(match tone {
+        Tone::Plain => Token::StatusText,
+        Tone::Dim => Token::DimDetail,
+        Tone::Success => Token::Success,
+        Tone::Warning => Token::Warning,
+        Tone::Error => Token::Error,
+        Tone::Accent => Token::SpeakerJack,
+    }))
+}
+
+/// The **collapsed** rows of a tool run (#358): a single summary row, plus the first error lines
+/// of every failed member — the #336 rule that a failure explains itself without expanding.
+fn run_collapsed(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
+    let summary = if members.len() == 1 {
+        members[0].header.clone()
+    } else {
+        let digests: Vec<(String, Duration, bool)> = members
+            .iter()
+            .map(|m| (m.name.clone(), m.elapsed, m.failed))
+            .collect();
+        let (text, tone) = tool_render::run_summary(&digests);
+        Line::from(Span::styled(text, tone_style(tone, theme)))
+    };
+    let mut out = vec![summary];
+    for member in members.iter().filter(|m| m.failed) {
+        out.extend(member.error_preview.iter().cloned());
+    }
+    out
+}
+
+/// The **inline** expansion of a run (#358): the summary row and at most [`INLINE_CAP`] result
+/// rows, then a `… +M lines` remainder row. Enough to read a diff hunk or a file head; the rest
+/// stays one `ctrl+g` away and never buries the conversation.
+fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = run_collapsed(members, theme);
+    let head = out.len();
+    let mut hidden = 0usize;
+    for member in members {
+        for row in member.error_preview.iter().chain(member.body.iter()) {
+            if out.len() - head < INLINE_CAP {
+                out.push(row.clone());
+            } else {
+                hidden += 1;
+            }
+        }
+    }
+    if hidden > 0 {
+        out.push(Line::from(Span::styled(
+            format!("  \u{2026} +{hidden} lines"),
+            tone_style(Tone::Dim, theme),
+        )));
+    }
+    out
+}
+
+/// The **full** detail of a run (#358): every member's header and every result row. The `ctrl+o`
+/// transcript view splices this in, so that view is never capped.
+fn run_full(members: &[ToolMember]) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for member in members {
+        out.push(member.header.clone());
+        out.extend(member.body.iter().cloned());
+    }
+    out
+}
+
+fn thinking_lines(
+    text: &str,
+    collapsed: bool,
+    theme: &Theme,
+    elapsed: Option<Duration>,
+) -> Vec<Line<'static>> {
     let style = Style::default().fg(theme.resolve(Token::DimDetail));
     if collapsed {
-        let n = text.lines().count().max(1);
-        let plural = if n == 1 { "" } else { "s" };
+        // #358: one dim line, not a row per `⋯`. The duration is what the operator asked for
+        // (`▸ thought 42s`); the line count it replaced is no longer interesting, and the whole
+        // block is one click or `tab`+`enter` away.
+        let secs = elapsed.map_or(0.0, |e| e.as_secs_f64());
         return vec![Line::from(Span::styled(
-            format!("{THINKING_PREFIX}thinking ({n} line{plural} hidden)"),
+            format!("  {THINK_GLYPH} thought {secs:.0}s"),
             style,
         ))];
     }
@@ -3615,6 +4066,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 };
                 if opening {
                     self.seal_assistant_block();
+                    // #358: the block's clock starts with its first token, so the collapsed row
+                    // can say `▸ thought 42s` once the reasoning is sealed.
+                    *self.thinking_started.lock().unwrap() = Some(Instant::now());
                     // Read the tail first, then move the anchor: never hold `thinking_start`
                     // while waiting on the transcript (the key reader locks both).
                     let tail = self.transcript.lock().unwrap().len();
