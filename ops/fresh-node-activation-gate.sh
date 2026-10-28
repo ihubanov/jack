@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Fresh-node activation gate (#364 acceptance).
+#
+# THE BUG THIS ROW GRADES: a fresh SAGE home used only through short `jack` processes never reached
+# app-v24 activation, because every short run's exit path stopped the node it had just started — so
+# each run restarted the pending-plan climb from a few blocks and the chain never got there. The
+# issue's own wording is "a fresh node used only via short `jack -p` turns"; the DEFECT however sits
+# in `detach_on_exit()`, which is the SINGLE shared exit path (one `-p` turn, one `--invoke-tool`
+# run, one refused subcommand that attached). This row drives that shared path directly with
+# `--invoke-tool remember_fact` — no model gateway, no stub server — so the only thing under test is
+# the node lifecycle, which is what #364 is about.
+#
+# Three things are measured, each from the NODE'S OWN state (its sentinel + `GET /ready` +
+# `GET /status`), never from a wall clock:
+#
+#   A HOLD        after a short run exits while the node still says it is waiting for app-v24, the
+#                 sentinel must still name the SAME live pid — the node outlived its last attacher.
+#   B ACTIVATION  the node's own verdict must become `vendored_agent.state == "ready"` with a
+#                 non-zero `latest_block_height`, and a fact stored after that must NOT be refused by
+#                 the first-time-setup grace, and must come back from a recall.
+#
+# A run that never sees the waiting state (a chain that activated instantly) REFUSES rather than
+# passing: the hold arm would be vacuous, and a vacuous green is worse than a refusal.
+#
+# This is deliberately NOT a wall-clock verdict. No line says "we waited N minutes". The failure
+# word carries the node's last own state and height, because "it timed out" is not an observation.
+#
+# The default --bound (1200s) sits inside `sage_node::SETUP_CAP_SECS` (1800s) on purpose: the hold is
+# only armed while that window is open, so a bound at or past the cap would grade a lockout rather
+# than an activation. The real climb is ~16 min, so 1200s leaves margin for a slow runner.
+#
+# Usage:
+#   bash ops/fresh-node-activation-gate.sh --jack path/to/jack [--sage-bin path/to/sage-gui]
+#        [--bound 1200] [--turns 3] [--turn-bound 120] [--keep]
+#
+# Entry points (tokens; the CI job greps these and nothing else):
+#   PASS: fresh-node activation gate green — <summary>
+#   FRESH-NODE: A HOLD ok — ...
+#   FRESH-NODE: B ACTIVATION ok — ...
+# and on red, one of:
+#   FRESH-NODE: A HOLD FAIL — <why, with the node's own last state>
+#   FRESH-NODE: B ACTIVATION FAIL — <why, with the node's own last state>
+#   FRESH-NODE: REFUSED — <why the row could not be measured here>
+set -uo pipefail
+
+PROG="fresh-node-activation-gate"
+say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+tok() { printf '%s\n' "$*" >&2; }
+die() { tok "FRESH-NODE: $1 FAIL — $2"; exit "${3:-1}"; }
+refuse() { tok "FRESH-NODE: REFUSED — $1"; exit 4; }
+
+JACK=""
+SAGE_BIN="${JACK_SAGE_BIN:-}"
+BOUND=1200
+TURNS=3
+TURN_BOUND=120
+KEEP=0
+PHRASE="fresh-node activation gate $(date -u +%Y%m%dT%H%M%SZ)"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --jack)        JACK="${2:-}"; shift 2 ;;
+        --sage-bin)    SAGE_BIN="${2:-}"; shift 2 ;;
+        --bound)       BOUND="${2:-}"; shift 2 ;;
+        --turns)       TURNS="${2:-}"; shift 2 ;;
+        --turn-bound)  TURN_BOUND="${2:-}"; shift 2 ;;
+        --keep)        KEEP=1; shift ;;
+        -h|--help)     sed -n '2,40p' "$0"; exit 0 ;;
+        *) refuse "unknown argument: $1" ;;
+    esac
+done
+
+# --- 0. preflight --------------------------------------------------------------------------
+[ -n "$JACK" ] || refuse "no --jack <path> given (this row grades a BUILT binary, never a source tree)"
+[ -x "$JACK" ] || refuse "not an executable file: $JACK"
+command -v python3 >/dev/null 2>&1 || refuse "no python3 — the node's own state cannot be read (this row does not infer liveness from a clock)"
+
+if [ -z "$SAGE_BIN" ]; then
+    SAGE_BIN="$(dirname "$JACK")/sage-gui"
+fi
+[ -x "$SAGE_BIN" ] || refuse "no sage-gui next to jack and no --sage-bin/JACK_SAGE_BIN: $SAGE_BIN (Jack must be able to start its OWN node; an ambient node would make this row prove nothing)"
+
+# A listening JACK_NODE_ADDR fallback is the one ambient-node shape that can make a "recall
+# answered" true without Jack's own node ever starting (#364 diagnosis, hypothesis H3). Refuse
+# before measuring rather than after a green.
+if (exec 3<>/dev/tcp/127.0.0.1/8097) 2>/dev/null; then
+    refuse "something is already listening on 127.0.0.1:8097 (the JACK_NODE_ADDR fallback) — a reply on this host could come from an ambient brain, so neither arm would be decidable"
+fi
+
+SB="$(mktemp -d "${TMPDIR:-/tmp}/fresh-node-gate.XXXXXX")" || refuse "cannot create a scratch directory"
+HOME_DIR="$SB/home"
+JACK_CONFIG_DIR="$HOME_DIR/.jack"
+SAGE_HOME="$JACK_CONFIG_DIR/sage"
+SENTINEL="$SAGE_HOME/jack-node.json"
+mkdir -p "$JACK_CONFIG_DIR" || refuse "cannot create $JACK_CONFIG_DIR"
+chmod 700 "$JACK_CONFIG_DIR"   # SAGE refuses a group/other-writable data root
+TMPDIR_SB="$SB/tmp"; mkdir -p "$TMPDIR_SB"
+
+NODE_PID=""
+cleanup() {
+    # Best-effort, and never a verdict: a node left behind is the teardown's business, not this row's.
+    if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null; then
+        kill -TERM "$NODE_PID" 2>/dev/null || true
+    fi
+    if [ "$KEEP" = 1 ]; then
+        say "kept    scratch $SB"
+    else
+        rm -rf "$SB"
+    fi
+}
+trap cleanup EXIT
+
+say "jack    $JACK"
+say "sage    $SAGE_BIN"
+say "home    $HOME_DIR (fresh; sentinel $SENTINEL must not pre-exist)"
+say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each"
+[ -e "$SENTINEL" ] && refuse "a sentinel already exists at $SENTINEL — this home is not fresh, so the start path is not the one #364 is about"
+
+# Everything runs in a scrubbed env: no inherited JACK_SAGE_URL/JACK_NODE_* can point the client at
+# a node this row did not start.
+run_jack() {
+    env -i \
+        HOME="$HOME_DIR" JACK_CONFIG_DIR="$JACK_CONFIG_DIR" TMPDIR="$TMPDIR_SB" \
+        PATH="$(dirname "$JACK"):/usr/bin:/bin:/usr/sbin:/sbin" \
+        JACK_SAGE_BIN="$SAGE_BIN" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" "$JACK" "$@"
+}
+
+# The node's OWN state: sentinel on disk, `GET /ready` (vendored_agent verdict) and `GET /status`
+# (CometBFT height). Prints one JSON line; `sentinel:false` means unobservable, never "ready".
+probe_node() {
+    python3 - "$SENTINEL" <<'PY'
+import json, os, sys, urllib.request
+sent = sys.argv[1]
+out = {"sentinel": False, "pid": None, "alive": False, "state": None,
+       "required": None, "height": None, "attachers": None}
+try:
+    with open(sent) as fh:
+        doc = json.load(fh)
+except Exception:
+    print(json.dumps(out)); raise SystemExit(0)
+
+out["sentinel"] = True
+pid = doc.get("pid")
+out["pid"] = pid
+if isinstance(pid, int):
+    try:
+        os.kill(pid, 0); out["alive"] = True
+    except ProcessLookupError:
+        out["alive"] = False
+    except PermissionError:
+        out["alive"] = True   # exists, just not ours to signal
+att = doc.get("attachers")
+out["attachers"] = len(att) if isinstance(att, list) else None
+
+def get(url):
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+addr = doc.get("addr")
+body = get("http://%s/ready" % addr) if isinstance(addr, str) else None
+if body is not None:
+    v = body.get("vendored_agent") or {}
+    out["required"] = v.get("required")
+    out["state"] = v.get("state")
+
+port = (doc.get("ports") or {}).get("cmt_rpc")
+status = get("http://127.0.0.1:%d/status" % port) if isinstance(port, int) else None
+if status is not None:
+    sync = ((status.get("result") or {}).get("sync_info") or {})
+    h = sync.get("latest_block_height")
+    try:
+        out["height"] = int(h)
+    except (TypeError, ValueError):
+        pass
+print(json.dumps(out))
+PY
+}
+
+# Field out of a probe line; empty string when absent.
+pfield() {
+    python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' \
+        "$1" "$2"
+}
+
+# `waiting` covers both "waiting_for_app_v24" and "checking" (sage_node's own classification).
+is_waiting() { case "${1:-}" in waiting_for_app_v24|checking) return 0 ;; *) return 1 ;; esac; }
+is_ready()   { [ "${1:-}" = ready ]; }
+
+# --- 1. short runs: the shared exit path under test ------------------------------------------
+# Each run is a SEPARATE process that starts or attaches the node, calls one SAGE tool, and exits
+# through `detach_on_exit()`. That is the exact lifecycle #364 reports.
+say "runs    exercising the start→attach→tool→detach exit path in $TURNS separate processes"
+HOLD_OK=0
+HOLD_WITNESS=""
+i=1
+while [ "$i" -le "$TURNS" ]; do
+    out="$SB/run$i.out"; err="$SB/run$i.err"
+    run_jack --invoke-tool remember_fact --input "{\"fact\":\"$PHRASE (run $i)\"}" \
+        >"$out" 2>"$err" &
+    turn_pid=$!
+
+    # Snapshot the node WHILE the run holds it, so a post-exit pid can be compared to a pre-exit one.
+    pid_during=""; state_during=""
+    tries=0
+    while kill -0 "$turn_pid" 2>/dev/null && [ "$tries" -lt 60 ]; do
+        p="$(probe_node)"
+        if [ "$(pfield "$p" sentinel)" = "True" ]; then
+            pid_during="$(pfield "$p" pid)"; state_during="$(pfield "$p" state)"
+            [ -n "$pid_during" ] && [ -n "$state_during" ] && break
+        fi
+        tries=$((tries + 1)); sleep 1
+    done
+
+    wait "$turn_pid"; rc=$?
+    case "$rc" in
+        124|137) die "A HOLD" "short run $i did not finish within ${TURN_BOUND}s (timeout rc=$rc) — the tool call path is hung, so the exit path under test never ran (stderr: $(head -c 400 "$err" 2>/dev/null))" ;;
+    esac
+    [ "$rc" -ne 0 ] && die "A HOLD" "short run $i exited $rc against Jack's own node — the node did not come up (state during run: '${state_during:-unobservable}'; stderr: $(head -c 400 "$err" 2>/dev/null))"
+
+    # The verdict the exit path made its decision on, read AFTER the process is gone.
+    p="$(probe_node)"
+    pid_after="$(pfield "$p" pid)"; alive_after="$(pfield "$p" alive)"
+    state_after="$(pfield "$p" state)"; height_after="$(pfield "$p" height)"
+    [ -n "$pid_after" ] && NODE_PID="$pid_after"
+
+    say "run $i   rc=0  during: pid=${pid_during:-?} state=${state_during:-?}  after exit: sentinel=$(pfield "$p" sentinel) pid=${pid_after:-?} alive=${alive_after} state=${state_after:-?} height=${height_after:-?}"
+
+    # The hold is only exercised on an exit made while the node still reports it is waiting.
+    if is_waiting "$state_during" || is_waiting "$state_after"; then
+        if [ "$(pfield "$p" sentinel)" != "True" ]; then
+            die "A HOLD" "run $i exited while the node reported '${state_after:-$state_during}' (pre-activation), and the sentinel was GONE afterwards — the node did not outlive its last attacher, which is #364's defect verbatim"
+        fi
+        if [ "$alive_after" != "True" ]; then
+            die "A HOLD" "run $i exited pre-activation and the sentinel names pid $pid_after, which is NOT alive — the sentinel is stale, so there is no node climbing to activation"
+        fi
+        if [ -n "$pid_during" ] && [ "$pid_during" != "$pid_after" ]; then
+            die "A HOLD" "run $i exited pre-activation and the pid CHANGED across the exit ($pid_during → $pid_after) — the node was restarted, so the climb did not continue"
+        fi
+        HOLD_OK=1
+        HOLD_WITNESS="run $i exited at state='${state_after:-$state_during}' height=${height_after:-?}, sentinel live with the SAME pid $pid_after"
+    fi
+    i=$((i + 1))
+done
+
+if [ "$HOLD_OK" -ne 1 ]; then
+    refuse "no short run exited while the node still reported it was waiting (last state '${state_after:-unobservable}') — the hold arm would be vacuous here, so this row cannot certify #364 on this host"
+fi
+tok "FRESH-NODE: A HOLD ok — $HOLD_WITNESS"
+
+# --- 2. wait for the node's OWN verdict to become ready --------------------------------------
+say "wait    polling the node's own /ready until it reports vendored_agent.state=ready (bound ${BOUND}s; the verdict is the node's, not the clock's)"
+deadline=$((SECONDS + BOUND))
+last_state=""; last_height=""
+while [ "$SECONDS" -lt "$deadline" ]; do
+    p="$(probe_node)"
+    last_state="$(pfield "$p" state)"; last_height="$(pfield "$p" height)"
+    if is_ready "$last_state"; then
+        break
+    fi
+    case "$last_state" in
+        blocked)
+            die "B ACTIVATION" "the node's own verdict is 'blocked' at height ${last_height:-?} — a blocked setup never becomes ready, so waiting longer cannot help" ;;
+    esac
+    sleep 5
+done
+
+if [ "$(pfield "$(probe_node)" sentinel)" != "True" ]; then
+    die "B ACTIVATION" "the sentinel disappeared while waiting for activation — nothing was left climbing (last observed state '${last_state:-unobservable}' height ${last_height:-?})"
+fi
+if ! is_ready "$last_state"; then
+    die "B ACTIVATION" "the node still reports '${last_state:-unobservable}' at height ${last_height:-?} after ${BOUND}s — it did not reach app-v24 activation (this is the node's own state, not a timeout verdict)"
+fi
+height="$(pfield "$(probe_node)" height)"
+[ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
+say "ready   vendored_agent.state=ready at block $height"
+
+# --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
+out="$SB/store.out"; err="$SB/store.err"
+run_jack --invoke-tool remember_fact --input "{\"fact\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "remember_fact did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null))"
+# `--invoke-tool` exits 0 for ANY completed call (#46), so the tool's own `status` is what decides —
+# a rc of 0 with status "error" is a refusal, not a store.
+python3 - "$out" <<'PY' || die "B ACTIVATION" "remember_fact did not return a successful store after the node reported ready (tool output above) — a node that says ready but refuses the write is the silent drop #364 reports"
+import json, sys
+raw = open(sys.argv[1]).read()
+try:
+    doc = json.loads(raw)
+except Exception:
+    print("  (tool output is not JSON, cannot be graded as a store)")
+    raise SystemExit(1)
+status = doc.get("status")
+note = doc.get("content") or ""
+grace = "NOT YET STORED" in note
+print("  store: status=%s grace_refusal=%s note=%r" % (status, grace, note[:200]))
+raise SystemExit(0 if (status == "ok" and not grace) else 1)
+PY
+
+rec="$SB/recall.out"; rerr="$SB/recall.err"
+run_jack --sage-recall "$PHRASE" --json >"$rec" 2>"$rerr"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "the recall after a successful store was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
+# `--sage-recall --json` prints {status, sentinel, content[, recall_mode, semantic_degraded]} — the
+# records live in the RENDERED `content` (that shape is pinned in `recall_json`), so the hit test is
+# on `content`, not on a records array that does not exist.
+python3 - "$rec" "$PHRASE" <<'PY' || die "B ACTIVATION" "the stored fact did not come back from recall (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+phrase = sys.argv[2]
+status = doc.get("status") or ""
+content = doc.get("content") or ""
+hit = phrase in content
+print("  recall: status=%s sentinel=%s phrase_present=%s\n%s"
+      % (status, doc.get("sentinel"), hit, "\n".join("    " + ln for ln in content.splitlines()[:8])))
+raise SystemExit(0 if (status == "records" and hit) else 1)
+PY
+
+tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact stored (no grace refusal) and recall returned it"
+tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a fact stored after activation came back from recall"
