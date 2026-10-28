@@ -2316,11 +2316,47 @@ impl<B: Backend> TuiUi<B> {
                 }
             }
         } else {
+            // A thought that arrived BEFORE the first call of a turn belongs to the same reasoning
+            // run (#358): folding only the between-call ones leaves a stray `▸ thought` pill above
+            // the summary — the column the operator complained about. Absorb the contiguous blocks
+            // that end exactly at this call and start the run where the earliest one began.
+            let mut leading = Vec::new();
+            let mut cursor = tail;
+            for k in (0..thoughts.len()).rev() {
+                let end = thoughts[k].start + thoughts[k].len;
+                if end > cursor {
+                    continue;
+                }
+                if end < cursor {
+                    break;
+                }
+                leading.push(k);
+                cursor = thoughts[k].start;
+            }
+            leading.reverse();
+            if !leading.is_empty() {
+                member.pre = leading.iter().rev().map(|k| thoughts.remove(*k)).collect();
+                member.pre.reverse();
+            }
             let members = vec![member];
             let collapsed = run_collapsed(&members, &theme);
-            let start = tail;
+            let start = cursor;
             let len = collapsed.len();
-            t.extend(collapsed.iter().cloned());
+            drop(t.splice(start..tail, collapsed.iter().cloned()));
+            let delta = len as isize - (tail - start) as isize;
+            if delta != 0 {
+                for block in thoughts.iter_mut() {
+                    if block.start >= tail {
+                        block.start = (block.start as isize + delta).max(0) as usize;
+                    }
+                }
+                if *assistant_start >= tail {
+                    *assistant_start = (*assistant_start as isize + delta).max(0) as usize;
+                }
+                if *thinking_start >= tail {
+                    *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+                }
+            }
             runs.push(ToolRun {
                 start,
                 len,
@@ -4848,6 +4884,14 @@ mod tests {
     async fn thinking_between_calls_does_not_split_the_run() {
         let ui = TuiUi::new(TestBackend::new(100, 40));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Reasoning BEFORE the first call is the same run's reasoning: folding only the
+        // between-call blocks leaves this one as a stray pill above the summary (#358).
+        ui.emit(UiEvent::ThinkingDelta {
+            turn: 1,
+            text: "PONDERED_FIRST\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
         for n in 1..=3 {
             let call = format!("mt{n}");
             ui.emit(UiEvent::ToolCallRequested {
@@ -4885,13 +4929,23 @@ mod tests {
             "the collapsed run hides its per-call headers: \n{text}"
         );
         assert!(
-            !text.contains("PONDERED_BETWEEN"),
+            !text.contains("PONDERED_BETWEEN") && !text.contains("PONDERED_FIRST"),
             "absorbed reasoning is hidden while the run is collapsed: \n{text}"
+        );
+        assert_eq!(
+            text.matches("\u{25b8} thought").count(),
+            0,
+            "no thought pill survives outside the run, not even a leading one: \n{text}"
         );
         {
             let runs = ui.tool_runs.lock().unwrap();
             assert_eq!(runs.len(), 1, "one run, not one per thought: {runs:?}");
             assert_eq!(runs[0].members.len(), 3);
+            assert_eq!(
+                runs[0].members[0].pre.len(),
+                1,
+                "the thought before the first call leads the run"
+            );
             assert_eq!(
                 runs[0].members[1].pre.len(),
                 1,
@@ -4909,8 +4963,8 @@ mod tests {
         let expanded = frame(&ui);
         assert_eq!(
             expanded.matches("\u{25b8} thought").count(),
-            2,
-            "the inline expansion draws one absorbed reasoning row per interleaved thought: \n{expanded}"
+            3,
+            "the inline expansion draws one absorbed reasoning row per thought: \n{expanded}"
         );
         ui.toggle_transcript_screen();
         let full = frame(&ui);
