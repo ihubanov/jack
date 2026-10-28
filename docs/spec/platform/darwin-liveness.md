@@ -198,8 +198,8 @@ S3 is done when **all of §1 is either replaced or explicitly, visibly degraded*
    integration targets on `macos-arm64`. It first ran from the census branch (`19398e59`, job `112720`,
    §3.1) and landed with the !821 merge `239be6ba`; the first row to run from a main-branch pipeline is
    `113092` in pipeline `7101` (§3.2), with a determinism reproduction `113245` @ `6714d325` (§3.2). Those
-   rows reproduce the **same 13 reds** as §3.1, so items 2–7 are still open: a main tree yields the same
-   reds. It is the pre-fix control, not a green. A green `build-macos` still cannot close S3 either: it
+   rows reproduce the **same 13 reds** as §3.1, so at `239be6ba` items 2–7 are uncured: that main tree
+   yields the same reds. It is the pre-fix control, not a green. A green `build-macos` still cannot close S3 either: it
    executes no test binary.
 
 ## §3.1 First executed darwin census — measured at `19398e59`
@@ -437,12 +437,14 @@ the rows:
 |---|---|---|---|
 | `later` | `:397:13`, 60.04 s | `:397:13`, 60.16 s | **unchanged** — still the 60 s wait for the node |
 | `signal` | both tests `:119:13`, 25.22 s | `sigterm` `:177:5`, `sigkill` `:253:5`, 1.12 s | same names, **different failures** — no longer waiting for an attacher |
-| `setup` | `:160:13`, 60.12 s | `:192:5`, 2.57 s | same name, **different failure** — setup now completes and fails the zero-questions assertion instead of the 60 s `SETUP_DEADLINE` |
+| `setup` | `:160:13`, 60.12 s | `:192:5`, 2.57 s | same name, **different failure** — the 60 s `SETUP_DEADLINE` panic is gone: setup exited `0` with empty stdin held open, so the exit-status assertion at `:180` and the sentinel assertion at `:187` both passed before execution reached `:192`, which is the node-liveness precondition (`node_alive_seen`, whose only writer is the `:145` `/proc/{node_pid}` probe); the assertions after it were never evaluated |
 | `wipe` | ETXTBSY `:689:10`, 61.98 s | ETXTBSY `:689:10`, 41.43 s | **same failure and same site**; the other `wipe` red (`:217:13`) is cured, and the suite lost ~20 s with it |
 
 So "5 red" undercounts the movement: two of the five are **re-symptomed**, and their shorter suite
 times are the evidence. A row that quotes only the name set would call `setup` "still failing after the
-fix" when it is now failing at the assertion the test exists to make.
+fix" when it has moved from a deadline panic to a `/proc` liveness precondition — a different finding
+that merely shares the test name, and not a regression of the zero-question contract the test exists to
+assert.
 
 **Four of the five survivors read `/proc` — the harness port, not the product.** At `a5bce9d0` each of
 them panics at a site whose only input is a `/proc` path probe, so the red is a precondition failing on
@@ -469,9 +471,9 @@ of them code or CI. Every red-bearing source file and the census script in `.git
 blob-identical at both shas, so these are the same measurement run twice: it licenses "5 reds reproduce",
 not "the reds survive changes to their own files".
 
-**This is not the S3 gate.** Both rows are on `refs/merge-requests/825/head`, not on a main-branch
-pipeline, and the MR is unmerged. A red 13 → 5 does not flip the "no darwin green" declaration; it
-measures how much of the fix has landed.
+**This is not the S3 gate.** Both rows were taken on `refs/merge-requests/825/head` while `!825` was
+unmerged, so neither sits on a main-branch pipeline. A red 13 → 5 does not flip the "no darwin green"
+declaration; it measures how much of the fix has landed.
 
 **The gate is narrower than "a census row exists on main", and the distinction is load-bearing.** Such a
 row already exists: `113092` at `239be6ba` (§3.2) is the first `test-macos-census` row on a main-branch
