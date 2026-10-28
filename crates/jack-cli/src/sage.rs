@@ -520,7 +520,7 @@ impl SageSurface {
             if crate::sage_node::startup_grace_active()
                 && !matches!(&outcome, Ok(jack_sage::Enrollment::Registered))
             {
-                eprintln!("warning: {}", crate::sage_node::STARTUP_GRACE_MSG);
+                eprintln!("warning: {}", crate::sage_node::startup_grace_message());
                 return;
             }
             match outcome {
@@ -547,19 +547,17 @@ impl SageSurface {
         Self::wrap(CliTransport::new(TransportMode::Broken(err)))
     }
 
-    /// #335: during a fresh node's pre-activation window an authorisation rejection is really
-    /// "the companion is not admitted yet", not a permanent Root/permission defect. Rewrite it to
-    /// the one-time wait message so the tools do not send the model hunting for a Root remedy.
+    /// #335/#364: during a fresh node's pre-activation window a refusal is really "the companion
+    /// is not admitted yet", not a permanent Root/permission defect. Rewrite ANY rejection while
+    /// the NODE reports it is still waiting — not just 401/403, because the write gate answers 400
+    /// with a body naming app-v24 — so the tools do not send the model hunting for a Root remedy.
+    /// The message carries the live block height so the wait is measurable, not open-ended.
     fn startup_grace_error(err: &SageError) -> Option<String> {
         if !crate::sage_node::startup_grace_active() {
             return None;
         }
-        let rejected_for_auth = matches!(
-            err,
-            SageError::Rejected { detail, .. }
-                if detail.starts_with("HTTP 401") || detail.starts_with("HTTP 403")
-        );
-        rejected_for_auth.then(|| crate::sage_node::STARTUP_GRACE_MSG.to_string())
+        matches!(err, SageError::Rejected { .. })
+            .then(crate::sage_node::startup_grace_message)
     }
 
     /// The surface used for a live session / the record tool: live when configured, staging
@@ -599,7 +597,21 @@ impl SageSurface {
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
-                Outcome::ok_with_data(staged.note.clone(), data)
+                // #364: while first-time setup is pending the node will REFUSE the turn-end
+                // commit (measured in the pinned node: `internal/abci/appv24_memory_lifecycle.go`
+                // rejects companion writes until app-v24). Say so in the tool result itself — the
+                // generic "staged" note reads as "it will land", which is exactly the silent drop
+                // the issue reports.
+                let note = if crate::sage_node::startup_grace_active() {
+                    format!(
+                        "NOT YET STORED and it will NOT be queued: {}. This fact is dropped at \
+                         turn end unless first-time setup finished in this same turn.",
+                        crate::sage_node::startup_grace_message()
+                    )
+                } else {
+                    staged.note.clone()
+                };
+                Outcome::ok_with_data(note, data)
             }
             Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
         }
@@ -1089,7 +1101,11 @@ impl MemorySink for SageMemorySink {
                     committed,
                     dropped: 0,
                 })
-                .map_err(|err| err.to_string())
+                // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
+                // the node's own reason and the live height; the core receipt then says "NOT
+                // stored" and `-p` prints it (see `HookTurnObserver::notice`). Never leave a
+                // dropped fact unexplained.
+                .map_err(|err| commit_failure_reason(&err.to_string()))
         } else {
             // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged, and
             // the drop count is what the harness makes visible (#303 M2).
@@ -1098,6 +1114,23 @@ impl MemorySink for SageMemorySink {
                 dropped: self.surface.drop_staged(),
             })
         }
+    }
+}
+
+/// #364: why a turn-end memory commit failed, in words that name the real cause. While the node
+/// reports first-time setup, the pinned node refuses companion writes until app-v24 activates
+/// (`internal/abci/appv24_memory_lifecycle.go`), so the transport string is a symptom of a wait —
+/// saying that, with the live block height, is what stops "memory silently stays empty".
+#[cfg(feature = "live-transport")]
+fn commit_failure_reason(err: &str) -> String {
+    if crate::sage_node::startup_grace_active() {
+        format!(
+            "{} — the node refused the write, so the facts staged this turn were NOT stored. \
+             Re-state them once first-time setup completes.",
+            crate::sage_node::startup_grace_message()
+        )
+    } else {
+        err.to_string()
     }
 }
 

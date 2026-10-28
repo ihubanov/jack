@@ -1492,6 +1492,15 @@ impl Agent {
                     // session — can tell "stored" from "dropped" from "failed" without guessing.
                     if let Some(text) = commit.receipt(verified, capture.last_failure().as_deref())
                     {
+                        // #364: the receipt is a meta message, and `-p` prints only the final
+                        // assistant text — so nothing landed was INVISIBLE to the user on the
+                        // short-turn path that creates fresh nodes. The success case already has
+                        // its own notice; this one covers "staged, then NOT stored" and the drop.
+                        if commit.committed == 0 {
+                            if let Some(observer) = observer {
+                                observer.notice(&text);
+                            }
+                        }
                         run.messages.push(Message {
                             role: Role::User,
                             content: vec![ContentBlock::Text { text }],

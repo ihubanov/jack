@@ -357,6 +357,12 @@ pub async fn run_interactive(
     if let Some(notice) = crate::sage::startup_notice() {
         eprintln!("{notice}");
     }
+    // #364: a fresh node's first ~16 min is spent climbing to app-v24, and memory writes are
+    // refused until it lands. Say so WITH the node's block height, on the same ordinary screen —
+    // a user whose first facts vanish must not have to guess why.
+    if let Some(progress) = crate::sage_node::first_setup_notice() {
+        eprintln!("{progress}");
+    }
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
