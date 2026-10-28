@@ -314,7 +314,7 @@ fn is_alive(pid: u64) -> bool {
     // `pid_t` is signed: a value above `i32::MAX` would be a NEGATIVE argument, and `kill` reads
     // a negative pid as a process GROUP (-1 = every process). Refuse rather than ask the wrong
     // question — the same guard `jack_peer::registry::pid_is_running` applies.
-    if pid > i64::from(i32::MAX) {
+    if pid > i32::MAX as u64 {
         return false;
     }
     // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
