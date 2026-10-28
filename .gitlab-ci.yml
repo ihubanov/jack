@@ -1754,7 +1754,11 @@ test-macos-census:
       }
       run peer   -p jack-peer --lib --no-fail-fast
       run core   -p jack-core --lib dynmem --no-fail-fast
-      run clilib -p jack-cli --lib --no-fail-fast
+      # jack-cli is a BIN crate: `cargo test -p jack-cli --lib` exits 101 with
+      # `error: no library targets found`, so this arm printed no `test result:` line and
+      # reported UNMEASURED on every run. The unit suite is `--bin jack` — the same target
+      # the Linux `test` row covers — named explicitly so both measure the same tests.
+      run clilib -p jack-cli --bin jack --no-fail-fast
       if python3 -c 'pass' >/dev/null 2>&1; then
         run later  -p jack-cli --test sage_later_agent --no-fail-fast
         run signal -p jack-cli --test sage_node_signal --no-fail-fast
