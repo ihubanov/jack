@@ -105,6 +105,7 @@ jobs:
           if ($rc -eq 0) { throw "install.ps1 accepted a planted bad digest - the checksum arm is vacuous" }
           if ($log -notmatch "checksum verification failed") { throw "install.ps1 refused for the wrong reason - expected the checksum refusal, got exit $rc" }
           Write-Host "PLANTED CONTROL: bad digest refused ($rc)"
+          if ($rc -eq 0) { Write-Error "PLANTED CONTROL FAILED: bad digest was ACCEPTED"; exit 1 }
           exit 0
 
       - name: smoke (one turn against the stub model; node arm only when bundled)
