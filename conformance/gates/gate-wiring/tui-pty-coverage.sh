@@ -33,7 +33,7 @@ esac
 SUITE="${TUI_PTY_SUITE:-crates/jack-cli/tests/tui_pty.rs}"
 # Bump this in the SAME change that adds a gate. The failure below prints the measured count and
 # the ordinal range, so the next addition cannot be a silent one.
-EXPECTED_GATES=63
+EXPECTED_GATES=66
 
 # Ordinals of the gate fns in a suite file, summarised as `gate1..gate57 (57 fns)`. Gaps and
 # duplicates are named too: a renumber that drops gate17 is as invisible as a deletion.

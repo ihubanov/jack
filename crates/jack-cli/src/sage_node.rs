@@ -1421,13 +1421,24 @@ mod tests {
         bind_addr(a).expect("fallback parses").port()
     }
 
-    /// #195 GATE (new shape): every port Jack hands `sage-gui` was **verified free at selection
-    /// time**, the four are **mutually distinct**, and **none falls back to a hardcoded value**
-    /// while the dynamic path is active. The old assertion — *"Jack's port is its own"* —
-    /// held for REST and broke for CometBFT; a port chosen because it was observed free cannot be
-    /// one something else holds, by construction.
+    /// #195 GATE (new shape): the four ports Jack hands `sage-gui` are **mutually distinct** and
+    /// **none falls back to a hardcoded value** while the dynamic path is active. The old
+    /// assertion — *"Jack's port is its own"* — held for REST and broke for CometBFT, which is
+    /// why distinctness and non-fallback are asserted here rather than "some port is mine".
+    ///
+    /// #308: this test used to re-probe every selected port with `port_is_free` after
+    /// `select_ports()` returned, asserting "must be free at selection time". That predicate is
+    /// not re-verifiable, so the test raced ITSELF, not the network. `pick_port` verifies
+    /// freeness while it HOLDS the decision, then closes the probe socket so `sage-gui` can bind
+    /// it; by the time this test looks, the port has been released, and cargo runs unit tests as
+    /// threads in one process — so the negative control in this module can be handed that exact
+    /// ephemeral port and the probe fails. The red named a real mechanism but an impossible
+    /// assertion. Freeness still has a deterministic witness, which is that control: it holds a
+    /// listener and asserts `!port_is_free(held_port)`, plus a refused dynamic pick reported by
+    /// name. Closing the select→bind gap for real needs fd passing (or SO_REUSEPORT), which is
+    /// the caller's problem and out of scope here.
     #[test]
-    fn selected_ports_are_free_distinct_and_dynamic() {
+    fn selected_ports_are_distinct_and_dynamic() {
         for k in [
             "JACK_NODE_ADDR",
             "JACK_TLS_ADDR",
@@ -1438,19 +1449,12 @@ mod tests {
         }
         let p = select_ports().expect("selection succeeds on a normal host");
         let all = p.all();
-        // 1. every port was verified free at selection time.
-        for (name, port) in all {
-            assert!(
-                port_is_free(port),
-                "{name} {port} must be free at selection time"
-            );
-        }
-        // 2. the four are mutually distinct.
+        // 1. the four are mutually distinct.
         let mut ports: Vec<u16> = all.iter().map(|(_, p)| *p).collect();
         ports.sort_unstable();
         ports.dedup();
         assert_eq!(ports.len(), 4, "the four selected ports must be distinct");
-        // 3. none is the hardcoded fallback while the dynamic path is active.
+        // 2. none is the hardcoded fallback while the dynamic path is active.
         for (name, port) in all {
             assert_ne!(
                 port,

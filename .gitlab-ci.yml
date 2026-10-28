@@ -1667,6 +1667,117 @@ bundle-smoke-macos:
     - bash ops/bundle-smoke-darwin.sh --self-test
     - bash ops/bundle-smoke-darwin.sh "$ART"
 
+# #357 S3: the darwin TEST census. Step 1 built and ran the artifact, but nothing in the matrix
+# ever ran `jack-cli`/`jack-peer` tests on darwin, so every `/proc`-dependent item in
+# `docs/spec/platform/darwin-liveness.md` §1 is COMPILE-checked only — ABSENT, not passed
+# (spec's §3 item 8, written that way on purpose). This job produces the measurement instead of
+# leaving the gap to prose: which inventoried arms pass on darwin and which panic.
+#
+# Deliberately NOT a gate yet. `allow_failure: true` and a red is EVIDENCE for S3, not a lane
+# block; the artifact is the log. When S3 lands and this job holds a green streak on main, the
+# allow_failure comes off and it becomes the gate that keeps darwin honest.
+#
+# `--lib` scopes out the pty suites under `tests/` (a different harness, unbounded waits on this
+# platform, #254) but it is NOT enough: three integration files spawn a stand-in node by pid and are
+# where the `/proc` reads are actually exercised. They are named explicitly; every other `tests/`
+# target is excluded on purpose. `-p jack-core --lib dynmem` covers the resident-stats arm — note it
+# has NO failing arm yet (`dynmem.rs:600` only asserts the literal `rss_kb=`), so a green there is
+# NOT an A5 measurement: #357 A5 stays ABSENT until jack-core adds a real arm (#308).
+# The bound is a POLLING watchdog: macOS ships no `timeout` (job 112471, rc=127) and the obvious
+# `( sleep N; kill )` is WRONG — killing the subshell leaves an orphaned `sleep` holding the job open
+# ~20 min after cargo already exited (job 112498). This loop exits when the child dies, so nothing
+# outlives it, and it only `kill -9`s while the child is still alive (never a recycled pid).
+# The exit status is PROPAGATED: a red here is a visible yellow, never a silent green.
+test-macos-census:
+  extends: .macos-job
+  stage: test
+  needs: []
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes: *rust-inputs
+    # An MR only pays for this when it touches a target this job runs — the `/proc` set
+    # (`git grep -l /proc crates/`) UNION the python3 stand-in scripts
+    # (`git grep -l '#!/usr/bin/env python3' crates/jack-cli/tests`, which is FOUR files, not three) —
+    # or the CI file itself, so the MR that changes THIS job exercises it rather than main after the fact.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - "crates/jack-peer/**/*"
+        - "crates/jack-cli/src/sage_node.rs"
+        - "crates/jack-cli/src/peer.rs"
+        - "crates/jack-cli/tests/sage_later_agent.rs"
+        - "crates/jack-cli/tests/sage_node_signal.rs"
+        - "crates/jack-cli/tests/sage_setup.rs"
+        - "crates/jack-cli/tests/sage_wipe_empties.rs"
+        - "crates/jack-core/src/dynmem.rs"
+        - ".gitlab-ci.yml"
+  script:
+    - sw_vers
+    - uname -m
+    - 'rustc --version || true'
+    - 'cargo --version || echo "NO CARGO ON PATH — the census cannot run, and that is the finding"'
+    # The stand-in nodes pin PATH=/usr/bin:/bin, so `#!/usr/bin/env python3` resolves only there —
+    # print what actually exists rather than inferring it from a version string.
+    - 'ls -l /usr/bin/python3 /bin/python3 2>&1 || true'
+    - 'python3 --version || echo "NO PYTHON3 — the four integration targets will be UNMEASURED"'
+    - |
+      set +e
+      FAIL=0
+      UNMEASURED=0
+      # run <label> <cargo args...>: bounded per suite, one log each, no child left behind.
+      run() {
+        label=$1; shift
+        echo "=== CENSUS-SUITE $label ==="
+        cargo test "$@" > "$label.log" 2>&1 &
+        pid=$!
+        ( i=0
+          while kill -0 "$pid" 2>/dev/null; do
+            if [ "$i" -ge 240 ]; then kill -9 "$pid" 2>/dev/null; break; fi
+            sleep 5; i=$((i+1))
+          done ) & wd=$!
+        wait "$pid"; rc=$?
+        kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+        echo "=== CENSUS-SUMMARY $label rc=$rc (124/137 = 1200s HANG bound fired; 127 = cargo missing) ==="
+        # A suite that produced no 'test result:' line measured NOTHING — a cargo usage
+        # rejection, a missing tool, or a hang is UNMEASURED, never a test failure. Only a suite
+        # that actually reported results can be graded red. (#357: `cargo -p …` with no
+        # subcommand exited 1 in ~25 ms, and the old verdict called it "some-suite-red".)
+        if grep -qE '^test result:' "$label.log"; then
+          grep -E '^test result:' "$label.log"
+          [ "$rc" -eq 0 ] || FAIL=1
+        else
+          echo "UNMEASURED: $label produced no 'test result:' line (rc=$rc)"
+          UNMEASURED=$((UNMEASURED+1))
+        fi
+        grep -E '^test .* FAILED|panicked at' "$label.log" | head -20
+        tail -n 10 "$label.log"
+      }
+      run peer   -p jack-peer --lib --no-fail-fast
+      run core   -p jack-core --lib dynmem --no-fail-fast
+      # jack-cli is a BIN crate: `cargo test -p jack-cli --lib` exits 101 with
+      # `error: no library targets found`, so this arm printed no `test result:` line and
+      # reported UNMEASURED on every run. The unit suite is `--bin jack` — the same target
+      # the Linux `test` row covers — named explicitly so both measure the same tests.
+      run clilib -p jack-cli --bin jack --no-fail-fast
+      if python3 -c 'pass' >/dev/null 2>&1; then
+        run later  -p jack-cli --test sage_later_agent --no-fail-fast
+        run signal -p jack-cli --test sage_node_signal --no-fail-fast
+        run setup  -p jack-cli --test sage_setup --no-fail-fast
+        run wipe   -p jack-cli --test sage_wipe_empties --no-fail-fast
+      else
+        echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup / sage_wipe_empties did not run"
+        UNMEASURED=$((UNMEASURED+4))
+      fi
+      if [ "$FAIL" -ne 0 ]; then verdict=some-suite-red
+      elif [ "$UNMEASURED" -ne 0 ]; then verdict=unmeasured
+      else verdict=all-suites-green; fi
+      echo "=== CENSUS-VERDICT $verdict (fail=$FAIL unmeasured=$UNMEASURED) ==="
+      [ "$verdict" = all-suites-green ] || exit 1
+  artifacts:
+    when: always
+    paths: ["*.log"]
+    expire_in: 2 weeks
+
 build:
   extends: .cargo-job
   stage: build
