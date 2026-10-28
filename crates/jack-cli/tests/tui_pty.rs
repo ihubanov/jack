@@ -7182,13 +7182,8 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
 #[test]
 fn tui_gate61_prompt_runs_collapse_to_one_pill() {
     // Three consecutive Bash calls with no prose between them: one run.
-    let body = |cmd: &str| {
-        tool_use_turn_body(
-            "t1",
-            "Bash",
-            &format!("{{\"command\":\"echo {cmd}\"}}"),
-        )
-    };
+    let body =
+        |cmd: &str| tool_use_turn_body("t1", "Bash", &format!("{{\"command\":\"echo {cmd}\"}}"));
     let base = serve_seq(vec![
         body("PILL_A"),
         body("PILL_B"),
@@ -7269,8 +7264,8 @@ fn tui_gate61_prompt_runs_collapse_to_one_pill() {
 /// answer ends and the answer above it.
 #[test]
 fn tui_gate62_prompt_fold_is_reading_ordered() {
-    let a = "RO_REASONING_ALPHA this reasoning arrives before the answer";
-    let b = "RO_REASONING_BETA this reasoning arrives in the second turn";
+    let a = "GREASON_A";
+    let b = "GREASON_B";
     let base = serve_seq(vec![
         thinking_turn_body(a, "RO_ANSWER_A"),
         thinking_turn_body(b, "RO_ANSWER_B"),
@@ -7326,7 +7321,7 @@ fn tui_gate62_prompt_fold_is_reading_ordered() {
 /// convention: the prompt fold is opt-in per run.
 #[test]
 fn tui_gate63_ctrl_o_expands_everything_once() {
-    let a = "GLOBAL_REASONING_TEXT arrives before the answer";
+    let a = "GREASON_GLOBAL";
     let tool_body = tool_use_turn_body("t1", "Bash", "{\"command\":\"echo GLOBAL_TOOL\"}");
     let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
     let base = serve_seq(vec![tool_body, think_body]);

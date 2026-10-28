@@ -1027,7 +1027,10 @@ mod tests {
             ("Bash".into(), d, true),
             ("Edit".into(), d, true),
         ]);
-        assert_eq!(text, "\u{25b8} 1 search \u{b7} 1 command \u{b7} 1 edit \u{b7} 2 failed  \u{2718} 3.0s");
+        assert_eq!(
+            text,
+            "\u{25b8} 1 search \u{b7} 1 command \u{b7} 1 edit \u{b7} 2 failed  \u{2718} 3.0s"
+        );
         assert_eq!(tone, Tone::Error);
     }
 
