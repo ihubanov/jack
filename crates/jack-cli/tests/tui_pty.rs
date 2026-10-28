@@ -369,6 +369,35 @@ fn tool_use_turn_body(tool_id: &str, tool_name: &str, input: &str) -> String {
     )
 }
 
+/// The SSE bytes of a turn that **thinks, then calls a tool** (`stop_reason: tool_use`): block 0 is
+/// the reasoning, block 1 the `tool_use`. This is the shape every call in a real agent turn has
+/// after the first, and the one #358 done-when (a) is about — a thought between two calls must not
+/// split the run.
+fn thinking_tool_turn_body(reasoning: &str, tool_id: &str, tool_name: &str, input: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{reasoning_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{tool_name}\",\"input\":{{}}}},\"index\":1}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":1}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        reasoning_json = serde_json::to_string(reasoning).expect("reasoning is JSON-encodable"),
+        input_json = serde_json::to_string(input).expect("input is JSON-encodable"),
+    )
+}
+
 /// #290: the SSE bytes of a turn that announces `stop_reason: tool_use` but carries **no tool
 /// call** — the vLLM `no_stream_toolcalls` shape. Streamed, it makes the core recover once on the
 /// non-streaming path; when that retry is equally call-less, the loop stops with
@@ -7587,6 +7616,80 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G70_REASONING")),
         "Enter did not expand the focused reasoning block (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 71 (#358, done-when (a)) — a turn of **eight** calls with reasoning between every pair
+/// renders as the user message, ONE summary row, and Jack's answer. The thought a real agent turn
+/// emits before each call is not prose: the run absorbs it, so it neither splits the run into eight
+/// pills nor prints a column of `▸ thought` rows above them. Expanding the run draws the reasoning
+/// back into the place it came from.
+#[test]
+fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
+    let mut seq: Vec<String> = Vec::new();
+    for n in 1..=8 {
+        seq.push(thinking_tool_turn_body(
+            &format!("G71_REASONING_{n}"),
+            &format!("eight_{n}"),
+            "Bash",
+            &format!("{{\"command\":\"echo G71_CMD_{n}\"}}"),
+        ));
+    }
+    seq.push(text_turn_body("G71_ANSWER"));
+    let base = serve_seq(seq);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G71_ANSWER")),
+        "the eight-call turn never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert_eq!(
+        grid.matches("8 commands").count(),
+        1,
+        "eight calls separated by reasoning must be ONE summary row (#358):\n{grid}"
+    );
+    assert!(
+        !grid.contains("G71_CMD_1") && !grid.contains("G71_CMD_8"),
+        "the collapsed run hides its per-call headers (#358):\n{grid}"
+    );
+    assert!(
+        !grid.contains("G71_REASONING_1") && !grid.contains("G71_REASONING_8"),
+        "the absorbed reasoning must not print above the run (#358):\n{grid}"
+    );
+    assert_eq!(
+        grid.lines().filter(|l| l.contains("thought")).count(),
+        0,
+        "a column of thought pills survived the run's collapse (#358):\n{grid}"
+    );
+    assert!(
+        grid.contains("G71_ANSWER"),
+        "the answer must survive the run collapse (#358):\n{grid}"
+    );
+
+    // The single collapsible row is the run: `Tab` focuses it and `Enter` expands it — the calls
+    // come back, and so does the reasoning that separated them.
+    sess.send(b"\t");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{25b6} 8 commands")),
+        "Tab did not focus the single run row (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G71_REASONING_1")),
+        "the expanded run did not draw its absorbed reasoning (#358):\n{}",
         sess.grid_text()
     );
     sess.quit();
