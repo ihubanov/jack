@@ -106,11 +106,25 @@ fn output_style(layers: &SettingsLayers, config_home: &Path) -> (String, String)
     if name.is_empty() || name.eq_ignore_ascii_case("default") {
         return (String::new(), String::new());
     }
+    // #349: the name is joined into a path below, so it must be one plain file stem. A name with a
+    // separator, `..`, or an absolute root is not selectable — treat it as unset rather than
+    // reading some file outside `output-styles/` into the system prompt.
+    if !is_plain_style_name(&name) {
+        return (String::new(), String::new());
+    }
     // The style's own prompt body, from Jack's own `output-styles/` directory. Absent → heading only.
     let body =
         std::fs::read_to_string(config_home.join("output-styles").join(format!("{name}.md")))
             .unwrap_or_default();
     (name, body)
+}
+
+/// Whether a configured style name is a single plain path component (no separators, no `.`/`..`,
+/// not absolute) — the only shape that may be joined under `output-styles/` (#349).
+fn is_plain_style_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 /// The per-session scratchpad directory (P-17), or empty when disabled.
@@ -318,6 +332,49 @@ mod tests {
         assert_eq!(facts.output_style, "Explanatory");
         assert!(facts.scratchpad.ends_with("scratchpad"));
         assert_eq!(facts.clearing_kept, Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A style name is joined under `output-styles/`, so a name that escapes it must not be read
+    /// and must not be reported as the active style (#349). Positive control in the same test: the
+    /// plain name next to it does load its body, so the negative arm is not passing vacuously.
+    #[test]
+    fn a_style_name_that_escapes_output_styles_is_refused() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-style-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("output-styles")).unwrap();
+        std::fs::write(dir.join("output-styles").join("Plain.md"), "plain body").unwrap();
+        std::fs::write(dir.join("secret.md"), "leaked body").unwrap();
+        let cfg_for = |name: &str| {
+            let user = dir.join(format!("settings-{}.json", name.replace(['.', '/'], "_")));
+            std::fs::write(&user, format!(r#"{{"output_style":"{name}"}}"#)).unwrap();
+            SessionConfig {
+                cwd: dir.join("cwd"),
+                config_home: dir.clone(),
+                layers: SettingsLayers {
+                    managed: PathBuf::from("/nonexistent/managed.json"),
+                    user,
+                    project: PathBuf::from("/nonexistent/project.json"),
+                    local: PathBuf::from("/nonexistent/local.json"),
+                },
+                model: "jack-1".into(),
+                extra_dirs: vec![],
+                connected_mcp: vec![],
+            }
+        };
+
+        let (plain_name, plain_body) = output_style(&cfg_for("Plain").layers, &dir);
+        assert_eq!(plain_name, "Plain");
+        assert_eq!(plain_body, "plain body");
+
+        for escape in ["../secret", "../../secret", "/etc/passwd", ".", "sub/Plain"] {
+            let facts = build_facts(&cfg_for(escape));
+            assert!(
+                facts.output_style.is_empty(),
+                "name {escape:?} must be refused, got {:?}",
+                facts.output_style
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
