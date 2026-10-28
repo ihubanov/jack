@@ -210,8 +210,11 @@ error, in practice), not about behaviour. Do not read it as an assertion failure
 a failing or skipped census row still leaves the pipeline green. The census row id and its `test result:`
 / `=== CENSUS-SUMMARY` / `=== CENSUS-VERDICT` lines are the only evidence; a green pipeline next to an
 absent census row means nothing. If a pipeline contains no `test-macos-census` row for the rev under test
-— pipeline `7090`, a `main` push, has none — the darwin arms are **unmeasured**, and that absence is
-checkable through the API without spending a run. A census row that is canceled, including one canceled
+— pipeline `7090`, a `main` push, has none — the §1/§3 census arms are **unmeasured**, and that absence is
+checkable through the API without spending a run. That same pipeline did run two `macos-arm64` rows green,
+`build-macos` (`112840`) and `bundle-smoke-macos` (`112841`), which is precisely why green darwin rows are
+not census evidence: both measure the build and the bundle, neither executes a test binary, and the arms
+S3 is written against are test arms. A census row that is canceled, including one canceled
 at creation with `started_at=null`, is not a measurement. A job named `sage-node-darwin` is not that row:
 it is a Linux `golang` cross-build of `sage-gui` on the `rust` runner tag (job `112839` in `7090`, green),
 so its green measures the Go cross-build, not darwin behaviour. The only executed census recorded on this
