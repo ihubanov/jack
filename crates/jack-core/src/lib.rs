@@ -49,6 +49,8 @@ pub mod memory;
 // goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
 mod mutex;
 pub mod prompt;
+// #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
+mod read_ledger;
 pub mod session;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.
