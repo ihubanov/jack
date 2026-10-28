@@ -247,30 +247,74 @@ pub(crate) fn install_shutdown_teardown() {
     if SHUTDOWN_ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
-    unsafe {
-        for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-            libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
-        }
-    }
+    arm_termination_handlers();
     let watcher = std::thread::spawn(|| loop {
         let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             detach_on_exit();
-            // Restore the default disposition and re-raise, so the process dies OF the signal
-            // (status 128+sig) exactly as an unhandled signal would — but only after the node is
-            // stopped and the sentinel removed.
-            unsafe {
-                libc::signal(sig, libc::SIG_DFL);
-                libc::raise(sig);
-            }
-            // Reached only if `sig` is blocked on this thread: still die, with the conventional code.
-            std::process::exit(128 + sig);
+            // Die OF the signal — but only after the node is stopped and the sentinel removed.
+            die_of_recorded_signal(sig);
         }
         std::thread::sleep(Duration::from_millis(50));
     });
     if let Ok(mut slot) = SHUTDOWN_WATCHER.lock() {
         *slot = Some(watcher);
     }
+}
+
+/// Arm the terminating-signal handlers the watcher above reacts to. The handler must only RECORD
+/// (an async-signal-safe store); every platform entry point below satisfies that.
+#[cfg(unix)]
+fn arm_termination_handlers() {
+    // SAFETY: `record_fatal_signal` only stores into an atomic, which is async-signal-safe.
+    unsafe {
+        for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+/// Windows has no `SIGTERM`/`SIGHUP`: a Ctrl+C, a Ctrl+Break, or a closing console arrives as a
+/// console control event. Register the equivalent handler and map the codes onto the unix numbers
+/// the rest of this file already uses, so the watcher and the 128+code exit stay one code path.
+#[cfg(windows)]
+fn arm_termination_handlers() {
+    // SAFETY: the handler only stores into an atomic. `SetConsoleCtrlHandler` returning FALSE
+    // means it could not be added, which leaves the pre-#239 floor (no cleanup on termination)
+    // rather than a different failure.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record_console_control), 1);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn record_console_control(ctrl_type: u32) -> i32 {
+    let sig = match ctrl_type {
+        0 => libc::SIGINT,  // CTRL_C_EVENT
+        1 => libc::SIGINT,  // CTRL_BREAK_EVENT
+        _ => libc::SIGTERM, // CTRL_CLOSE_EVENT and the logoff/shutdown events
+    };
+    record_fatal_signal(sig);
+    1 // handled
+}
+
+/// Die of the recorded termination once the teardown has finished: unix restores the default
+/// disposition and re-raises, so the exit status reflects the signal exactly as an unhandled one
+/// would. Windows has no signal to re-raise, so the conventional code is the whole of it.
+#[cfg(unix)]
+fn die_of_recorded_signal(sig: libc::c_int) {
+    // SAFETY: restoring the default disposition and raising stops the process in the kernel.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+    // Reached only if `sig` is blocked on this thread: still die, with the conventional code.
+    std::process::exit(128 + sig);
+}
+
+#[cfg(windows)]
+fn die_of_recorded_signal(sig: libc::c_int) {
+    std::process::exit(128 + sig);
 }
 
 /// #239: block this thread until the signal-watcher's teardown has FINISHED, so the process does not
@@ -309,7 +353,7 @@ fn is_alive(pid: u64) -> bool {
 /// `kill(pid, 0)` — the cheap liveness probe without procfs (#357 S3, macOS). Nothing is
 /// delivered: success means the pid exists and this uid may signal it, `EPERM` means it exists
 /// under another uid, and anything else is `ESRCH`, "no such process".
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn is_alive(pid: u64) -> bool {
     // `pid_t` is signed: a value above `i32::MAX` would be a NEGATIVE argument, and `kill` reads
     // a negative pid as a process GROUP (-1 = every process). Refuse rather than ask the wrong
@@ -320,6 +364,14 @@ fn is_alive(pid: u64) -> bool {
     // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// `OpenProcess` + `GetExitCodeProcess` — the Windows liveness probe (/proc has no equivalent).
+/// A handle that cannot be opened is a pid that is gone OR one this process may not query; only
+/// `STILL_ACTIVE` counts as alive, so the failure direction is "not ours", never "kill something".
+#[cfg(windows)]
+fn is_alive(pid: u64) -> bool {
+    win_process::open(pid, false).is_some_and(|p| win_process::alive(&p))
 }
 
 /// The `starttime` field (22) of `/proc/<pid>/stat`, or `None` if it cannot be read. The field is
@@ -363,10 +415,25 @@ fn proc_starttime(pid: u64) -> Option<u64> {
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
+/// Ask the kernel for the process creation time: `GetProcessTimes` returns a `FILETIME` counted
+/// in 100 ns intervals since 1601. Same recycled-pid discriminator `/proc`'s `starttime` gives
+/// (#218 item 4) — the epoch and unit differ, but a recorded value is only ever compared with one
+/// this host wrote ([`process_matches`]).
+#[cfg(windows)]
+fn proc_starttime(pid: u64) -> Option<u64> {
+    let p = win_process::open(pid, false)?;
+    win_process::start_time(&p)
+}
+
 /// Neither procfs nor the Mach process info is available on this target, so no start time can be
 /// read: recording `None` keeps `process_matches`'s liveness-only fallback, exactly the shape the
 /// `/proc` read this replaced produced when the file was absent.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
 fn proc_starttime(_pid: u64) -> Option<u64> {
     None
 }
@@ -497,19 +564,39 @@ pub(crate) fn startup_grace_active() -> bool {
 /// Create `dir` owner-only (0700), whatever the umask. SAGE's fresh-layout check refuses a
 /// group/other-writable data root or parent.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
-    let mut perms = std::fs::metadata(dir)?.permissions();
-    perms.set_mode(0o700);
-    std::fs::set_permissions(dir, perms)
+    set_mode(dir, 0o700)
 }
 
 /// Set `path` to `mode` (owner-only for keys/dirs this module creates).
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = std::fs::metadata(path)?.permissions();
     perms.set_mode(mode);
     std::fs::set_permissions(path, perms)
+}
+
+/// Windows has no `mode` bits. The security boundary is the ACL, and everything this module
+/// creates lives under the user's own `%APPDATA%`, which inherits a user-scoped DACL — so there
+/// is nothing to narrow here, and pretending otherwise (mapping 0700 onto an ACL) would be a
+/// different, unmeasured mechanism.
+#[cfg(windows)]
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Is the directory writable by anyone but its owner? Unix reads the mode bits; Windows has no
+/// equivalent and relies on the ACL instead (see [`set_mode`]).
+#[cfg(unix)]
+fn is_group_or_other_writable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o022 != 0
+}
+
+#[cfg(windows)]
+fn is_group_or_other_writable(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Print ONE clear #335 warning for a legacy home. Never touches the home itself.
@@ -562,7 +649,6 @@ fn ensure_client_key_in(home: &Path) -> Result<PathBuf, String> {
 /// home 0700 when it is group/other-writable (SAGE refuses otherwise), then either warns about a
 /// legacy layout or mints the companion key. Idempotent.
 fn prepare_data_root(home: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     // A pre-#335 home is left exactly as found — not even its modes are changed.
     if legacy_layout(home) {
         warn_legacy_once(home);
@@ -570,7 +656,7 @@ fn prepare_data_root(home: &Path) -> Result<(), String> {
     }
     private_dir(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let writable_cfg = config_home().filter(|cfg| {
-        std::fs::metadata(cfg).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o022 != 0)
+        std::fs::metadata(cfg).is_ok_and(|m| m.is_dir() && is_group_or_other_writable(&m))
     });
     if let Some(cfg) = writable_cfg {
         set_mode(&cfg, 0o700)
@@ -1012,7 +1098,7 @@ fn take_child() -> Option<Child> {
 /// this process's own handle it is `wait`ed so it is reaped; otherwise disappearance is polled with
 /// [`is_alive`] (procfs on Linux, `kill(pid, 0)` elsewhere — #357 S3).
 fn stop_pid(pid: u64, mut child: Option<Child>) {
-    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    terminate_gracefully(pid);
     match child.as_mut() {
         Some(c) => {
             for _ in 0..20 {
@@ -1032,13 +1118,133 @@ fn stop_pid(pid: u64, mut child: Option<Child>) {
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
-            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            terminate_forcefully(pid);
             for _ in 0..20 {
                 if !is_alive(pid) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
+        }
+    }
+}
+
+/// Ask `pid` to stop. Unix sends `SIGTERM`, which the node's own handler can act on.
+#[cfg(unix)]
+fn terminate_gracefully(pid: u64) {
+    // See `is_alive`: a pid above `i32::MAX` would be read as a process GROUP, so refuse it.
+    if pid <= i32::MAX as u64 {
+        // SAFETY: a signal to one pid; failure (already gone, not ours) is ignored below.
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+}
+
+/// Windows has no `SIGTERM` and no portable graceful equivalent for a process this one did not
+/// spawn (`GenerateConsoleCtrlEvent` only reaches a shared console group), so termination is
+/// abrupt there — the same disposition `Child::kill` has on both platforms.
+#[cfg(windows)]
+fn terminate_gracefully(pid: u64) {
+    terminate_forcefully(pid);
+}
+
+/// Stop `pid` without asking. Unix `SIGKILL`; Windows `TerminateProcess`.
+#[cfg(unix)]
+fn terminate_forcefully(pid: u64) {
+    if pid <= i32::MAX as u64 {
+        // SAFETY: a signal to one pid; failure (already gone, not ours) is ignored below.
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+#[cfg(windows)]
+fn terminate_forcefully(pid: u64) {
+    if let Some(p) = win_process::open(pid, true) {
+        win_process::terminate(&p);
+    }
+}
+
+/// The Windows process handle and the two probes `/proc` used to answer: liveness (an exit code
+/// of `STILL_ACTIVE`) and the creation time (the recycled-pid discriminator). A handle is closed
+/// on drop, so an unsuccessful probe never leaks one.
+#[cfg(windows)]
+mod win_process {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    /// An owned process handle. `OpenProcess` returns null on failure, so a `Proc` always owns a
+    /// real handle.
+    pub struct Proc(HANDLE);
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `OpenProcess` and is closed exactly once, here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Open `pid`, optionally with the right to terminate it. `None` covers both "no such process"
+    /// and "this process may not open it" — callers treat both as "not ours to touch".
+    pub fn open(pid: u64, terminate: bool) -> Option<Proc> {
+        let pid = u32::try_from(pid).ok()?;
+        let access = if terminate {
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        } else {
+            PROCESS_QUERY_LIMITED_INFORMATION
+        };
+        // SAFETY: the arguments are plain scalars; the returned handle is owned by `Proc`.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Proc(handle))
+        }
+    }
+
+    /// Whether the process is still running: `GetExitCodeProcess` reports `STILL_ACTIVE` for a
+    /// live process and its exit code once it has ended.
+    pub fn alive(p: &Proc) -> bool {
+        let mut code: u32 = 0;
+        // SAFETY: `p.0` is a live handle and `code` is a valid out-parameter.
+        let ok = unsafe { GetExitCodeProcess(p.0, std::ptr::from_mut(&mut code)) };
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+
+    /// The process creation time as 100 ns intervals since 1601, folded into one `u64`.
+    pub fn start_time(p: &Proc) -> Option<u64> {
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exited = created;
+        let mut kernel = created;
+        let mut user = created;
+        // SAFETY: `p.0` is a live handle and each of the four out-parameters is a distinct,
+        // writable `FILETIME`.
+        let ok = unsafe {
+            GetProcessTimes(
+                p.0,
+                std::ptr::from_mut(&mut created),
+                std::ptr::from_mut(&mut exited),
+                std::ptr::from_mut(&mut kernel),
+                std::ptr::from_mut(&mut user),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Terminate the process. Failure (it exited first) is not an error for a stop path.
+    pub fn terminate(p: &Proc) {
+        // SAFETY: `p.0` is a live handle opened with `PROCESS_TERMINATE`.
+        unsafe {
+            TerminateProcess(p.0, 1);
         }
     }
 }

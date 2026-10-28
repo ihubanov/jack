@@ -26,9 +26,22 @@
 use crate::hub::{frame_seq, Hub};
 use crate::{encode, AgentFrame, ClientFrame, PROTO};
 use serde_json::Value;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+
+/// The producer socket does not exist on this target yet: an explicit refusal, never a silent
+/// no-op (#365).
+#[cfg(windows)]
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the herdr producer is an AF_UNIX socket: not available on this platform yet (#365)",
+    )
+}
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -124,11 +137,13 @@ impl Producer {
 pub struct Server {
     producer: Producer,
     path: PathBuf,
+    #[cfg(unix)]
     _accept: thread::JoinHandle<()>,
 }
 
 impl Server {
     /// Bind `path` (created mode `0600`) and start accepting subscribers in a background thread.
+    #[cfg(unix)]
     pub fn bind(path: &Path, agent: &str, session: &str) -> std::io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -147,6 +162,12 @@ impl Server {
             path: path.to_path_buf(),
             _accept,
         })
+    }
+
+    /// No producer socket can be bound on this target yet (#365).
+    #[cfg(windows)]
+    pub fn bind(_path: &Path, _agent: &str, _session: &str) -> std::io::Result<Self> {
+        Err(unsupported())
     }
 
     /// The publish handle (clone it to publish from other threads).
@@ -169,6 +190,7 @@ impl Drop for Server {
 }
 
 /// Serve one connection: read `hello`, send `ready` + replay, then stream live frames (§4–§6).
+#[cfg(unix)]
 fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<()> {
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(read_half);

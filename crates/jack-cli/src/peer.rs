@@ -192,9 +192,17 @@ impl SessionPeer {
 ///
 /// `geteuid(2)` works on every unix (#357 S3). The `/proc/self` read this used to do is
 /// Linux-only and fell back to `0` elsewhere, which put every macOS session in `/tmp/jack-0`.
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Windows has no uid. The per-uid socket dir is a unix convention and the peer inbox is not
+/// available on Windows yet (#365); this only keeps the path computation total.
+#[cfg(windows)]
+fn current_uid() -> u32 {
+    0
 }
 
 /// Epoch-milliseconds (`RegistryEntry.startedAt`).
