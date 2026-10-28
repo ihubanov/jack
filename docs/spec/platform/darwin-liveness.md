@@ -5,7 +5,9 @@
 `19398e59` (census-branch head, measured before it landed). §3.2 records the **pre-fix control** rows: the first
 `test-macos-census` row on a main-branch pipeline is `113092` @ `239be6ba`, and it is red — the same 13 reds as
 §3.1 — with a determinism reproduction at `113245` @ `6714d325`. §3.3 records the post-fix **branch** census: 8
-of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. **Nature:** a reading of Jack's **own** source,
+of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. §3.4 records the **gate** row —
+the harness-port head `114373` @ `47380b40` — where the arc reads 13 → 5 → 1, the last red being the declared
+ETXTBSY divergence, not a `/proc` red. **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -551,23 +553,31 @@ verdict line. `114273` was created one second later as its retry and graded.
 | setup | 101 | 1 passed, 1 failed (2.59 s) | `fresh_setup_completes_with_zero_questions` — `sage_setup.rs:192:5` |
 | wipe | 101 | 5 passed, 1 failed (42.15 s) | `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` — `sage_wipe_empties.rs:689:10` (was 4/2) |
 
-**The two rows bracket exactly one merge, and that is what makes this a control rather than a comparison.**
+**The two rows bracket exactly one merge, and the invariant that makes this a control is the tree delta.**
 The pre-fix partner is not a lookalike: `b145aead87`'s first parent **is** `1e6613c9`, the sha §3.2's third
-main row (`114119`) measured on pipeline `7139`. So `114119` (13 red) → `114273` (5 red) is a pair with
-**one commit in the interval**, and `git diff --stat 1e6613c9 b145aead87` is exactly `!825`'s seven files
-(+142/−23). Nothing else is in the interval, so the eight that moved red→green moved **because of those
-seven files**; the five that stayed red sit in the four harness files `!825` did not touch (the harness
-table earlier in this section). **The set is `peer` 4 · `clilib` 3 · `later` 1 · `signal` 2 · `setup` 1 ·
-`wipe` 2 = 13; the eight cured are `peer` 4 + `clilib` 3 + `wipe`'s second red.** Do not write "`wipe` was
+main row (`114119`) measured on pipeline `7139`. The interval is **one commit on the first-parent line** —
+`git rev-list --count --first-parent 1e6613c9..b145aead87` = `1` — but **seven commits by plain
+`rev-list --count`**: the merge plus `!825`'s six own branch commits. So "one commit in the interval" would
+be false as written; the bracket is the tree, not the count. `git diff --stat 1e6613c9 b145aead87` is
+exactly `!825`'s seven files (+142/−23), and those seven paths are the **only** content difference between
+the two measured revs, so the eight that moved red→green moved **because of them**; the five that stayed
+red sit in the four harness files `!825` did not touch (the harness table earlier in this section). **The
+set is `peer` 4 · `clilib` 3 · `later` 1 · `signal` 2 · `setup` 1 · `wipe` 2 = 13; the eight cured are
+`peer` 4 + `clilib` 3 + `wipe`'s second red.** Do not write "`wipe` was
 always the declared divergence": `wipe` went 4/2 → 5/1, and
 `wipe_empties_the_brain_and_a_board_read_returns_nothing` was a product-side red `!825` cured. Only
 `an_open_write_handle_…` is the divergence, before and after.
 
 The five survivors are the same five failures, at the same panic sites and in the same time band as the
 `a5bce9d0` row above (`later` 60.17 s vs 60.16 s, `signal` 1.05 s vs 1.12 s, `setup` 2.59 s vs 2.57 s,
-`wipe` 42.15 s vs 41.43 s). So merging the product pair onto main **changed nothing that remained**: the
-harness gap survived the merge with the same panic sites and the same times. This row grades the control; it
-does not say the cure works, and it does not flip the "no darwin green" declaration.
+`wipe` 42.15 s vs 41.43 s). **Label that comparison as corroboration, not as the control.** `a5bce9d0` sat
+**27 files** behind `b145aead87` (`git diff --stat a5bce9d0 b145aead87` = 27 files, +1882/−208), so the
+time-match straddles main's advance; it shows only that the survivors are **insensitive to that advance**
+— worth having, but not a controlled pair, and a reader who takes it as the control has been handed a
+coincidental match. The controlled pair is `1e6613c9` → `b145aead87` above, one tree delta of seven files;
+and it is a determinism witness, not a robustness one (the rule stated earlier in this section applies
+unchanged). This row grades the control; it does not say the cure works, and it does not flip the "no
+darwin green" declaration.
 
 **Grade it on the five red names, never on suite totals** — this row is exactly the case §3.3's grading key
 warns about. `core` reads **11/0** here (its `1e6613c9` value, from !823's darwin-arm `dynmem` test),
@@ -578,8 +588,8 @@ Grade the row off `/jobs/114273` and its trace, never as "pipeline `7143` measur
 outcome is `canceled`, and it says nothing about the row in either direction — the same two-clocks reading
 §3.2 makes of `114119`.
 
-The S3 gate proper is a `test-macos-census` row on the **harness-port MR's head**, which does not exist at
-this writing; it is not pre-written here against a guessed sha.
+The S3 gate proper is a `test-macos-census` row on the **harness-port MR's head**. That row now exists and
+is graded in §3.4.
 
 What a shape match can look like is reasoned from the objects, not assumed. The merged tree is **not** the
 tested tree — `b145aead87:crates` = `f79a4d4e`, `a5bce9d0:crates` = `223157b3` — because the head sat on
@@ -594,21 +604,85 @@ suite totals. §3.2's `1e6613c9` row already measured why: `core` reads `11/0` t
 is the match — a grader requiring identical per-suite counts would reject a correct row, and one accepting
 `core` 11/0 with *different* reds would accept a wrong one.
 
+## §3.4 The harness-port head census — the S3 gate row: 13 → 5 → 1
+
+**Anchor: this section is measured at `47380b40`** (`jack-tools/357-s3-darwin-harness`, MR `!831`), read at
+`2026-10-28T12:40Z`. The `test-macos-census` row is job **`114373`**, pipeline **`7150`**
+(`ref: refs/merge-requests/831/head`): `status=failed`, `allow_failure=true`, `tag_list=['macos-arm64']`,
+`duration=77.054064 s`, `created_at=12:37:59.624Z`, `started_at=12:38:05.893Z`,
+`finished_at=12:39:22.947Z`, `failure_reason=script_failure`. The job object's own `sha` is `null`; the sha
+witness is the trace's checkout line, `Checking out 47380b40 as detached HEAD (ref is
+refs/merge-requests/831/head)`. Verdict `=== CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0) ===` at
+`12:39:18.905Z`, then `ERROR: Job failed: exit status 1` — seven `=== CENSUS-SUMMARY` lines, a complete run.
+`!831` is still **Draft** at this writing; this is a head measurement, not a merged tree.
+
+The ladder, each column its own anchor. Each cell is `rc` · `passed`/`failed` (from the suite's
+`test result:` line) with the suite time where the 60 s deadlines make it evidence:
+
+| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness port |
+|---|---|---|---|
+| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 |
+| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
+| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 |
+| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** |
+| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** |
+| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** |
+| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s |
+| **reds** | **13** | **5** | **1** |
+
+**The arc is 13 red → 5 red → 1 red.** The three `/proc`-derived suites flip their `rc` from 101 to 0, and
+`later` drops 60.17 s → 2.08 s because the 60 s deadline no longer fires. Every suite keeps its **total**
+(`later` 2, `signal` 2, `setup` 2, `wipe` 6), and every one of them reports **`0 filtered out`** — `core`'s
+231 is the workspace-wide binary filter, not a skip of its own tests — so the port moved assertions from
+red to green: it neither added nor skipped a test. `core` stays 11/0, not
+`239be6ba`'s 10/0 — §3.3's grading rule, because !823's darwin-arm `dynmem` test is in that filter.
+
+**The one remaining red is the declared divergence, unchanged and still open.** `wipe` prints `test result:
+FAILED. 5 passed; 1 failed` in 42.38 s and the single failure is
+`an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, panic at
+`crates/jack-cli/tests/sage_wipe_empties.rs:689:10` — the ETXTBSY divergence §3.1 and §3.2 already name as
+product-side, not a `/proc` red. So the harness port cures **all four** `/proc` reds and leaves the
+divergence exactly where it was.
+
+**Cause split — the five control reds were ONE gap plus one divergence, not five species.** Four of §3.3's
+five control reds were a single `/proc` harness gap (`later` at `:423`, both `signal` at `:126`, `setup` at
+`:145`), cured by routing all three files through one `common::pid_alive` helper —
+`crates/jack-cli/tests/common/mod.rs`, selected `#[cfg]` procfs vs `kill(pid, 0)`, with the
+`pid > i32::MAX as u64` refusal so a high pid cannot arrive as a negative `pid_t` — on a fix whose own
+comment says nothing is delivered: `kill(pid, 0)` only asks whether signalling is permitted. The fifth red
+was the ETXTBSY divergence, untouched. Read the "5" as **one harness defect plus one declared divergence**.
+
+**A red on `fresh_setup_completes_with_zero_questions` does not measure the zero-question contract.** At
+`a5bce9d0` and `b145aead87` that test panics at `sage_setup.rs:192` (`node_alive_seen`), a liveness
+precondition whose only writer is the `:145` `/proc/{node_pid}` probe; the assertions the test exists to
+make (`:180` exit status, `:187` sentinel) had already passed before control reached it. So on darwin a red
+there means the zero-question contract is **UNMEASURED**, never **violated** — the difference between a
+harness red and a product verdict. At `47380b40` the test passes (`setup` 2/0), the first time on darwin
+that contract is actually measured rather than shadowed by a liveness precondition.
+
+**What this section does and does not establish.** It measures the harness-port **head** on one
+`macos-arm64` runner on one day. It shows the liveness arm of S3 is cured there. It does not close the
+ETXTBSY divergence, does not measure `macos-x86_64`, and does not by itself flip the page's "no darwin
+green" declaration — that is a ruling for the S3 lane, not this page.
+
 ## §4 What this page does not establish
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
-  arms in §2 are proposals. The exceptions are §3.1, §3.2 and §3.3: executed `macos-arm64` censuses, each at
-  its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325` and `1e6613c9` for the main
-  runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair; `b145aead87` for the post-merge control) and its
-  own job. Read every cite at the anchor named in its own section.
-- §3.1, §3.2 and §3.3 measure **one macOS runner image on one day**. They do not establish that the reds
+  arms in §2 are proposals. The exceptions are §3.1, §3.2, §3.3 and §3.4: executed `macos-arm64` censuses,
+  each at its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325` and `1e6613c9` for
+  the main runs; `eaec8325`/`a5bce9d0` for the post-fix branch pair; `b145aead87` for the post-merge
+  control; `47380b40` for the harness-port head) and its own job. Read every cite at the anchor named in its
+  own section.
+- §3.1–§3.4 measure **one macOS runner image on one day**. They do not establish that the reds
   reproduce beyond the blob-identity comparisons made in each section, and they establish nothing about
   `macos-x86_64` or any other Apple host.
 - §3.3 is a **pre-merge branch** measurement, and §3.3's `b145aead87` row is a **control**, not the gate:
   it measures the product pair on a main tree whose harness port is still unlanded, so its 5 reds are the
-  expected result, not a regression and not the cure's witness. The S3 gate is a `test-macos-census` row on
-  the **harness-port MR's head**, plus the §3 item-8 row that must green it; a main-branch row alone does
-  not close S3, whether it is `113092` at `239be6ba` or `114273` at `b145aead87`.
+  expected result, not a regression and not the cure's witness. The S3 gate row is §3.4's `114373` at
+  `47380b40`, the **harness-port MR's head**, and it reads **1 red** — the declared ETXTBSY divergence, not
+  a `/proc` red. Whether that residual red closes S3, and whether the §3 item-8 row is also required, is a
+  ruling for the S3 lane; a main-branch row alone does not close S3, whether it is `113092` at `239be6ba`
+  or `114273` at `b145aead87`.
 - It does **not** settle the R-A2 / R-A5 API choice; those are `UNRESOLVED` on purpose.
 - It does **not** claim `registry.rs`'s open question (the *reference tool's* exact liveness predicate, held) is
   answered; that is a reference-behaviour question, orthogonal to the darwin port.
