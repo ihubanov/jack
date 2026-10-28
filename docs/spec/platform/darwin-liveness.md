@@ -8,7 +8,9 @@
 of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. §3.4 records the **gate** row —
 the harness-port head `114373` @ `47380b40`, and its merged tree on main `115007` @ `061b97b3` (whole-tree
 identity) — where the arc reads 13 → 5 → 1 → 1, the last red being the declared ETXTBSY divergence, not a
-`/proc` red. **Nature:** a reading of Jack's **own** source,
+`/proc` red. §3.4 also carries the rung's reproduction at main's next tip, `115051` @`737b9c6e`, and the
+census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f` — green, but a platform-neutral lib arm, not a
+darwin sandbox measurement. **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -710,6 +712,24 @@ cure: the rung is 1 red before !827 and 1 red after it, and the one red is the s
 site (`sage_wipe_empties.rs:689:10`). Its `wipe` suite time is 77.10 s against 42.54 s at `061b97b3` for that
 identical single failure — **suite time is not a discriminator here**; the failure's identity is its panic
 site and its name, not its duration.
+
+**The eighth arm exists and is green, and it is not a darwin measurement of sandboxing.** `!837`
+(`ci/357-census-sandbox`, head `3f6f502f`) adds `run sandbox -p jack-sandbox --lib --no-fail-fast` and
+`crates/jack-sandbox/**/*` to the MR `changes:` set, because before it **no job on any pipeline compiled
+that crate** — `build-macos` runs `release.sh`, a plain build. Its own MR pipeline `7169` ran the census as
+job **`115159`** (`ref=refs/merge-requests/837/head`, `status=failed`, `allow_failure=true`,
+`duration=76.008651 s`, `created_at=13:32:26.179Z`, `finished_at=13:33:49.813Z`): **eight**
+`=== CENSUS-SUMMARY` lines, with `sandbox` fourth, `rc=0`, `test result: ok. 12 passed; 0 failed; … 0
+filtered out; finished in 0.00s`. Every historical arm holds at that head — `core` 11/0 (231 filtered),
+`wipe` 5/1 at `sage_wipe_empties.rs:689:10` in 41.96 s — so the edit moves no existing cell. **But read the
+new cell as compile-and-neutral-logic, not as sandboxing on darwin.** The crate contains no `macos`
+reference at all (`git grep -c macos -- 'crates/jack-sandbox/**'` = 0, read at `3f6f502f`); the 12 are
+`egress.rs` 8 + `lib.rs` 4; `linux.rs`'s 6 sit behind `#[cfg(all(target_os = "linux", feature =
+"linux-sandbox"))]` at `lib.rs:275` (**at `3f6f502f`; it is `:256` at this page's `a718fda6` anchor** — the
+`/proc`-set files did not move, this crate's `lib.rs` did) and correctly do not compile on darwin; and
+`tests/escape_suite.rs` (the M2 escape gate against `LinuxSandbox`) is a `--test` target that `--lib` never
+builds. This closes a **harness** hole and leaves the darwin sandbox finding **UNMEASURED** — there is no
+macOS backend for it to measure.
 
 **Read `fail=1` as a label, not a count — it is an assignment** (`.gitlab-ci.yml:1747`,
 `[ "$rc" -eq 0 ] || FAIL=1`, against the real counter `UNMEASURED=$((UNMEASURED+1))` at `:1750`, merged into
