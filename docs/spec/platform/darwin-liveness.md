@@ -771,9 +771,14 @@ checkout line reads `Checking out 8e02f023 as detached HEAD (ref is refs/merge-r
 there is no `ERROR: Job failed` line. `wipe`'s six are the same six by name, including
 `an_open_write_handle_does_not_stop_the_spawn_on_darwin ... ok`. **Seven, not eight**: this tree carries no
 `sandbox` arm, so the row says nothing about sandboxing, and the **eight-arm union** (`!834` ∪ `!837`) is still
-**UNMEASURED** — the row that closes it is the first census on a tree carrying both, i.e. a post-merge main push
-or `!837` rebased onto it. Read every `!834`-head cite on this page as the **run-time** head named beside it,
-never as "the current head".
+**UNMEASURED**. The row that closes it is **defined by content, not by merge order**: the first census on a tree
+carrying both `!834`'s `an_open_write_handle_does_not_stop_the_spawn_on_darwin` and `!837`'s eighth `sandbox`
+arm. The distinction is load-bearing because both are armed and racing: if `!837` lands first, the main push
+after it carries eight arms and still reads `wipe` 5/1 — a tree that looks like the union row and is not it.
+The condition is cheap to check because the path sets are disjoint (`!834`: `sage_wipe_empties.rs` + two
+provenance pages; `!837`: `.gitlab-ci.yml` only), so a **plain merge** of either side produces the union tree —
+no rebase required. Read every `!834`-head cite on this page as the **run-time** head named beside it, never as
+"the current head".
 
 **What the green says, exactly.** `a4d3f0cf` (a) gates the Linux arm
 `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` behind
@@ -833,12 +838,15 @@ harness fix: `sandbox` fourth, `rc=0`, `test result: ok. 12 passed; 0 failed; �
 `737b9c6e`'s count rather than a post-`!836` one is a **content check, not an inference**:
 `crates/jack-sandbox/src/lib.rs` at `5d1235e5` is 12101 bytes and contains neither `confines_nothing_reason`
 nor `darwin_report_names_seatbelt_and_the_surviving_egress_guard`; the same file at `2181e5fe` is 14739 bytes
-and contains both (the same 12101 bytes as at `3f6f502f`). `!836` adds exactly one darwin-gated lib test, so
-an eight-arm census whose `sandbox` cell reads **13** is the one that measures the Seatbelt arm — and it needs
-`!837` merged **onto or after** `2181e5fe`. Neither row in hand is that cell, and no cell on this page says
-anything about a macOS sandbox backend. Read `115635` as **prediction-conditional**: `!837` is an undrafted MR
-head with MWPS armed, so a merge that rebases it onto a post-`!836` main would move this cell from 12 to 13 —
-this row is a branch head, never main state.
+and contains both (the same 12101 bytes as at `3f6f502f`). `!836` adds **two** lib tests but only one is
+darwin-gated — `report_outside_macos_stays_generic` carries `#[cfg(not(target_os = "macos"))]` — so the darwin
+count at `2181e5fe` is **13 = `egress.rs` 8 + `lib.rs` 5** (its six `#[test]`s less the non-macOS one), against
+`737b9c6e`'s **12 = 8 + 4**. An eight-arm census whose `sandbox` cell reads **13** is therefore the one that
+measures the Seatbelt arm, and the condition is again content, not merge order: the first census whose tree
+carries both `!837`'s `.gitlab-ci.yml` arm and `!836`'s `crates/jack-sandbox/src/lib.rs`. Those path sets are
+disjoint, so any `!837` merge onto a post-`2181e5fe` main yields that tree by plain merge. Neither row in hand
+is that cell, and no cell on this page says anything about a macOS sandbox backend. Read `115635` as
+**prediction-conditional** — a branch head whose base `737b9c6e` predates `!836`, never main state.
 
 **The cell's oracle is narrow even when it exists.** `darwin_report_names_seatbelt_and_the_surviving_egress_guard`
 asserts that `NoopSandbox::availability()`'s reason string contains `Seatbelt` and `egress` and that
