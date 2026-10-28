@@ -18,7 +18,6 @@
 //! Wire contract: `docs/spec/peer/peering.md` (#9) + `docs/spec/peer/peer-message-frame.md`
 //! (#83).
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -189,14 +188,13 @@ impl SessionPeer {
     }
 }
 
-/// The current process's uid, for Jack's per-uid socket dir `/tmp/jack-<uid>`.
+/// The current process's effective uid, for Jack's per-uid socket dir `/tmp/jack-<uid>`.
 ///
-/// Read from `/proc/self` (owned by the effective uid) rather than pulling in `libc`; the gate
-/// design pins Linux/unix-socket (`docs/gates/m6-peer-gate.md` §6).
+/// `geteuid(2)` works on every unix (#357 S3). The `/proc/self` read this used to do is
+/// Linux-only and fell back to `0` elsewhere, which put every macOS session in `/tmp/jack-0`.
 fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .unwrap_or(0)
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Epoch-milliseconds (`RegistryEntry.startedAt`).

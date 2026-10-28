@@ -89,9 +89,28 @@ pub fn write_entry(config_home: impl AsRef<Path>, entry: &RegistryEntry) -> io::
 /// Observed liveness signal (`peer/liveness.json`): the upstream tool lists a peer iff its *process*
 /// exists — a live socket with a dead pid is not listed. On Linux this is `/proc/<pid>`; the
 /// exact predicate the upstream tool uses is not further pinned (held).
+///
+/// Targets without procfs ask the kernel instead (#357 S3, macOS): `kill(pid, 0)` succeeds for a
+/// pid this uid may signal and fails `EPERM` for one it may not — both mean *exists*. Any other
+/// error is `ESRCH`, "no such process".
 #[must_use]
 pub fn pid_is_running(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // `pid_t` is signed: a value above `i32::MAX` would be a NEGATIVE argument, and `kill`
+        // reads a negative pid as a process GROUP (-1 = every process). Refuse rather than ask
+        // the wrong question.
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 /// A discovered peer, ready to address.
