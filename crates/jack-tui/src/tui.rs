@@ -2530,7 +2530,10 @@ impl<B: Backend> TuiUi<B> {
         // leaves no dead hint). Background children are the ones the key stops; a foreground
         // child is already ended by the turn's own Esc/Ctrl-C.
         let stop_key = if agents.iter().any(|agent| agent.finished.is_none()) {
-            self.keymap.lock().unwrap().composer_binding(ComposerKey::StopAgents)
+            self.keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::StopAgents)
         } else {
             None
         };

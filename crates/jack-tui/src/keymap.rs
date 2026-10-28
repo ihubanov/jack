@@ -657,7 +657,10 @@ mod tests {
     fn ctrl_k_stops_background_agents() {
         assert_eq!(composer_key(Key::CTRL_K), Some(ComposerKey::StopAgents));
         assert_eq!(dialog_key(Key::CTRL_K), None);
-        assert_eq!(ComposerKey::parse("stop-agents"), Some(ComposerKey::StopAgents));
+        assert_eq!(
+            ComposerKey::parse("stop-agents"),
+            Some(ComposerKey::StopAgents)
+        );
         assert_eq!(Key::parse("ctrl+k"), Some(Key::CTRL_K));
         // The stop action does not quietly take over the turn's interrupt keys.
         assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));

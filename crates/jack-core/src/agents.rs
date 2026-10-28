@@ -2316,7 +2316,10 @@ mod tests {
             // The canceller runs only once the child is inside its tool, and registration happens
             // before the run, so the one entry is there to cancel.
             let id = tasks.snapshot()[0].id.clone();
-            assert!(tasks.cancel(&id), "the registered child must be cancellable");
+            assert!(
+                tasks.cancel(&id),
+                "the registered child must be cancellable"
+            );
         };
         let (out, ()) = tokio::join!(spawner.spawn(spec), cancel);
 

@@ -291,7 +291,9 @@ impl TaskRegistry {
             entry.last_activity_at = Some(now);
         }
         let id = entry.id.clone();
-        self.cancels.lock_ok().insert(id.clone(), CancelToken::new());
+        self.cancels
+            .lock_ok()
+            .insert(id.clone(), CancelToken::new());
         // Mint the progress clock before the entry exists, so an observer built the instant
         // `register` returns always finds its own clock.
         self.clocks.lock_ok().insert(id.clone(), Arc::default());
