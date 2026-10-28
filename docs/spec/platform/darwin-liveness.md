@@ -10,8 +10,9 @@ the harness-port head `114373` @ `47380b40`, and its merged tree on main `115007
 identity) — where the arc reads 13 → 5 → 1 on main, the last red being the declared ETXTBSY divergence, not a
 `/proc` red. §3.4 also carries the rung's reproductions at main's next tips, `115051` @`737b9c6e` and
 `115679` @`2181e5fe`; the **terminal** rung `115327` @`a4d3f0cf` (`!834`'s head *at run time*, base `737b9c6e`) is the first
-`all-suites-green (fail=0 unmeasured=0)` census — but it is green because the ETXTBSY divergence became an
-**assertion**, not because darwin changed; and the census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f`
+`all-suites-green (fail=0 unmeasured=0)` census, reproduced at the moved head `115939` @`8e02f023` — but it is green
+because the ETXTBSY divergence became an **assertion**, not because darwin changed; and the census's **eighth** arm
+(`sandbox`) at `115159` @`3f6f502f`
 and `115635` @`5d1235e5` — green, but a platform-neutral lib arm whose 12 tests predate `!836`, not a darwin
 sandbox measurement. `115635` is also the **first darwin trace that carries the ETXTBSY panic message** —
 `ExitStatus(unix_wait_status(0))`, i.e. the spawn returned `Ok` and the child exited 0 — which turns §3.1's F4
@@ -756,10 +757,23 @@ census as job **`115327`** (`ref=refs/merge-requests/834/head`, `status=success`
 sandboxing. Every suite's *total* is its value at `737b9c6e` (peer 18, core 11, clilib 74, later 2, signal 2,
 setup 2, wipe 6) and every one prints a real `test result:` line — the run is measured, not an empty pass.
 
-**`!834`'s head has since moved, and this row describes `a4d3f0cf` only.** At `14:31:27Z` the MR head read
-`8e02f023`, whose census row `115939` was `pending` at `14:30:58Z` (pipeline `7196`). A queued row is not a
-measurement and moves no cell here; read every `!834`-head cite on this page as the **run-time** head named
-beside it, never as "the current head".
+**`!834`'s head moved to `8e02f023` and re-ran green, and the run is still seven suites.** `8e02f023`'s only
+parent is `a4d3f0cf`; its increment is a comment block (+10 lines in `crates/jack-cli/tests/sage_wipe_empties.rs`
+naming the two non-witnessing controls) plus one provenance row, so the executable test set is the one `115327`
+measured. Its pipeline `7196` ran the census as job **`115939`**: `ref=refs/merge-requests/834/head`,
+`status=success`, `allow_failure=true`, `failure_reason=null`, `tag_list=['macos-arm64']`,
+`duration=76.457711 s`, `created_at=14:30:23.859Z`, `started_at=14:31:23.121Z`, `finished_at=14:32:39.579Z`.
+The job object's `sha` is `null`; `commit.id` = `8e02f023f4c0cd1f2f1323d13008cfab78ef0924` and the trace's
+checkout line reads `Checking out 8e02f023 as detached HEAD (ref is refs/merge-requests/834/head)`. Seven
+`=== CENSUS-SUMMARY` lines, every one `rc=0` — `peer 18/0`, `core 11/0 (231 filtered out)`, `clilib 74/0`,
+`later 2/0` (2.09 s), `signal 2/0` (4.18 s), `setup 2/0` (2.67 s), `wipe 6/0` (42.13 s) — verdict
+`=== CENSUS-VERDICT all-suites-green (fail=0 unmeasured=0) ===` at `14:32:35.480237Z`, and the job exits 0, so
+there is no `ERROR: Job failed` line. `wipe`'s six are the same six by name, including
+`an_open_write_handle_does_not_stop_the_spawn_on_darwin ... ok`. **Seven, not eight**: this tree carries no
+`sandbox` arm, so the row says nothing about sandboxing, and the **eight-arm union** (`!834` ∪ `!837`) is still
+**UNMEASURED** — the row that closes it is the first census on a tree carrying both, i.e. a post-merge main push
+or `!837` rebased onto it. Read every `!834`-head cite on this page as the **run-time** head named beside it,
+never as "the current head".
 
 **What the green says, exactly.** `a4d3f0cf` (a) gates the Linux arm
 `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` behind
