@@ -743,14 +743,11 @@ fn generic_args(input: &Value) -> String {
     let picked = match input {
         Value::Object(map) => {
             let mut strings = map.values().filter_map(Value::as_str);
-            match strings.next() {
-                Some(first) => Some(
-                    strings
-                        .fold(first, |best, s| if s.len() > best.len() { s } else { best })
-                        .to_string(),
-                ),
-                None => None,
-            }
+            strings.next().map(|first| {
+                strings
+                    .fold(first, |best, s| if s.len() > best.len() { s } else { best })
+                    .to_string()
+            })
         }
         Value::Null => return String::new(),
         other => Some(compact(other)),
