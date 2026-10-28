@@ -94,6 +94,30 @@ run_smoke() {
         die "install.sh FAILED from the artifact alone (see its message above for the component)"
     say "installed via the artifact's own install.sh"
 
+    # #357 S3 — the two HOST-DEPENDENT installer paths, MEASURED here rather than assumed.
+    #
+    # (a) host_slug: the network path builds the artifact name from the host. A wrong mapping on a
+    #     Mac 404s the download — or fetches an ELF. Assert the exact slug this host must produce.
+    local slug
+    slug="$(env -i HOME="$home" PATH="$MIN_PATH" TMPDIR="$tdsb" \
+        sh "$unpack/install.sh" --print-slug 2>/dev/null)" ||
+        die "install.sh --print-slug failed — the host→artifact mapping cannot be measured here"
+    [ "$slug" = "macos-arm64" ] ||
+        die "install.sh maps this runner to '$slug', not macos-arm64 — the network path would fetch the wrong artifact"
+    say "mapped    install.sh host slug: $slug"
+
+    # (b) verify_sha256 with BSD tooling: install a SECOND prefix from the tarball itself, so the
+    #     sibling .sha256 is consulted. macOS has no `sha256sum`; this reds unless `shasum -a 256 -c`
+    #     verifies the release checksum on this host.
+    local prefix2="$sb/prefix-sha256"
+    [ -f "$art.sha256" ] ||
+        die "no $art.sha256 beside the artifact — the checksum path cannot be measured"
+    env -i HOME="$home" PATH="$MIN_PATH" TMPDIR="$tdsb" \
+        sh "$unpack/install.sh" --from "$art" --prefix "$prefix2" ||
+        die "install.sh --from TARBALL failed — the SHA-256 path is broken on this host (shasum)"
+    [ -x "$prefix2/bin/jack" ] || die "the checksummed install produced no $prefix2/bin/jack"
+    say "verified  install.sh --from with the sibling .sha256 (BSD shasum)"
+
     [ -x "$prefix/bin/jack" ] || die "missing component: $prefix/bin/jack"
     [ -x "$prefix/bin/sage-gui" ] || die "missing component: $prefix/bin/sage-gui"
 
