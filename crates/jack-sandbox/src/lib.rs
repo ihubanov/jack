@@ -76,7 +76,11 @@ impl Availability {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Mechanism {
     /// The mechanism engages here.
-    Active,
+    Active {
+        /// Optional runtime detail — e.g. the Landlock ABI level actually enforced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     /// The mechanism does **not** engage here, with the exact reason.
     Inactive {
         /// Why it is inactive (e.g. a blocked syscall, a missing kernel feature).
@@ -85,10 +89,16 @@ pub enum Mechanism {
 }
 
 impl Mechanism {
+    /// An active mechanism that names how it engages (e.g. the Landlock ABI level).
+    #[must_use]
+    pub fn active(detail: Option<String>) -> Self {
+        Mechanism::Active { detail }
+    }
+
     /// Whether this mechanism engages.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        matches!(self, Mechanism::Active)
+        matches!(self, Mechanism::Active { .. })
     }
 
     /// The reason this mechanism is inactive, if it is.
@@ -96,7 +106,16 @@ impl Mechanism {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Mechanism::Inactive { reason } => Some(reason),
-            Mechanism::Active => None,
+            Mechanism::Active { .. } => None,
+        }
+    }
+
+    /// The runtime detail for an active mechanism (e.g. the achieved Landlock ABI), if any.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Mechanism::Active { detail } => detail.as_deref(),
+            Mechanism::Inactive { .. } => None,
         }
     }
 }
