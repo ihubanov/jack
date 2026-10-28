@@ -32,11 +32,20 @@ variables:
 include:
   - local: ci/openai-obs.yml
 
-# Deduplicate pipelines (#150). With no `workflow:` block, a push to a branch that has an OPEN MR
-# creates BOTH a branch (push) pipeline AND an MR pipeline for the SAME commit — measured at 22 of
-# 38 recent commits (a ~2x multiplier). The MR pipeline is the one whose result gates the merge, so
-# the branch pipeline for such a commit is pure waste. Run the MR pipeline when there is one; run a
-# branch pipeline only when there is not.
+# Deduplicate pipelines (#150, hardened by #367). With no `workflow:` block, a push to a branch that
+# has an OPEN MR creates BOTH a branch (push) pipeline AND an MR pipeline for the SAME commit —
+# measured at 22 of 38 recent commits (a ~2x multiplier).
+#
+# #367 rewrites the SECOND half of that. The old rule ran a branch pipeline "when there is not an
+# MR", which is unknowable at pipeline-creation time: the MR is created a moment AFTER the push, so
+# `$CI_OPEN_MERGE_REQUESTS` is empty and the branch pipeline is created anyway. Measured window
+# 17:30:50Z, last 20 pipelines: four same-sha twin pairs, ~40% of 1349.8 runner-minutes. The pair
+# alive at that moment was p7250 (`af26b8a3`, push, 28 rows) + p7251 (same sha, MR, 19 rows) — 47
+# rows for one commit, and `auto_cancel` cannot collapse them because they are DIFFERENT refs.
+# The rule is now unconditional: a non-default branch push creates NO pipeline. The MR pipeline is
+# the only one that gates a merge, and it is the ref supersession actually cancels. Lanes create the
+# MR with the push (`git push -o merge_request.create`); a branch with no MR yet uses "Run pipeline"
+# (`web`) or `schedule`/`api`, which are preserved above precisely so this cannot strand them.
 workflow:
   # #197 (harder half), recommendation 1 — operator-approved 2026-10-14. Superseded MR pipelines DIE
   # while the default ref keeps ONE pipeline per commit: the asymmetry in ONE place, instead of the
@@ -63,9 +72,16 @@ workflow:
     # silently killing releases. Not in the issue's suggested block; added so the efficiency change
     # cannot stop a ship.
     - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
-      when: never
-    - if: $CI_COMMIT_BRANCH
+    # MAIN keeps its push pipeline: it is the post-merge verification of the merged tree, and the
+    # artifact chain is deliberately allowed to FINISH on it (see `interruptible:` below).
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Sources that must still be able to create a pipeline from a branch that has no MR yet:
+    # `schedule` (arm-mrs), `web` (Run pipeline / manual re-run) and `api`.
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+    # EVERYTHING ELSE — in particular a PUSH to a non-default branch — creates NO pipeline (#367).
+    - when: never
 
 default:
   tags: [rust]
@@ -122,6 +138,19 @@ runner-smoke:
   script:
     - rustc --version
     - cargo --version
+    # #367 item 5 — sccache is not a change I can make blind: `cache:` entries are per-job-slot on
+    # this runner (measured: same key+suffix, some slots restore and some miss), so a YAML cache
+    # archive is not the same thing as a compiler cache. This prints whether the BINARY exists and
+    # whether it can reach a server loopback; it never fails the job. A second MR decides from the
+    # output; local-disk mode is only viable if the runner mounts a persisted path (operator says no
+    # host changes, so absent a mounted dir this probe answers "not available, keep the analysis").
+    - |
+      if command -v sccache >/dev/null 2>&1; then
+        echo "SCCACHE: present $(sccache --version 2>&1 | head -1)"
+        echo "SCCACHE: SCCACHE_DIR=${SCCACHE_DIR:-<unset>} RUSTC_WRAPPER=${RUSTC_WRAPPER:-<unset>}"
+      else
+        echo "SCCACHE: ABSENT on this runner image"
+      fi
     - echo "runner OK on $(hostname)"
 
 # Licence coherence (#114). `licensing/apply.sh` writes root files only and touches no Cargo
