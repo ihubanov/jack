@@ -623,6 +623,23 @@ tested tree — `b145aead87:crates` = `f79a4d4e`, `a5bce9d0:crates` = `223157b3`
 (+142/−23), and those 7 paths meet main's 27-path advance in **zero** places. That is the claim; "the tested
 tree is the merged tree" is not, and this page does not make it.
 
+**`!828` advanced main past the control sha by exactly one docs file, and the witness has to be named twice:
+the crates tree and the file list.** `!828` merged as `2c8471c9` (2026-10-28T12:25:48.829Z); its parents are
+`b145aead87` (first, the control sha) and `597c3d6a6f33` (the MR head). The head sat **behind** main —
+`597c3d6a6f33:crates` = `45216fa3` — so a crates-identity pairing against the head or its base is
+**unachievable** on a clean merge, not merely unmeasured. Against the **first parent** the witness holds:
+`2c8471c9:crates` = `b145aead87:crates` = the crates tree `f79a4d4e`. That identity alone is satisfiable by a
+merge that changed nothing anywhere, so it is paired with the increment —
+`git diff --stat b145aead87 2c8471c9` = **one file**, `docs/spec/platform/darwin-liveness.md` (+99/−11) — and
+a "no `crates` delta" row without the file list would be indistinguishable from an empty merge.
+
+The matching post-merge pipeline is `7146` (`ref: main`, `sha: 2c8471c9`, `source: push`, `success`,
+382 s): **11 rows — ten `lint` plus one `.post` `gate-verdict`, zero test rows**. That is the `changes:` rule
+at `.gitlab-ci.yml:1696–1698` doing its job, read off the row set rather than asserted from the rule.
+`publish-surface` (`114268`) is green af=False; `m8-gate-staleness` (`114271`) is the usual INDETERMINATE
+af=True red. So main's **code** at `2c8471c9` is the code `114273` measured and the control row continues to
+describe it; what moved on main is one docs file.
+
 Because the union is not the tested tree, grade any merge-sha census on the **five red test names**, not on
 suite totals. §3.2's `1e6613c9` row already measured why: `core` reads `11/0` there against `10/0` at
 `239be6ba`, because !823's darwin-arm `dynmem` test is in that filter. So `core` 11/0 with the same five reds
