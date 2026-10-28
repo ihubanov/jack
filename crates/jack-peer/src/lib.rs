@@ -40,7 +40,7 @@ pub mod registry;
 
 pub use client::{send, send_message, socket_path};
 pub use frame::Frame;
-pub use inbox::PeerInbox;
+pub use inbox::{PeerInbox, SocketIdentity};
 pub use registry::{list_peers, render_list, Peer, RegistryEntry};
 
 /// The per-uid directory Jack binds its peer sockets under: `/tmp/jack-<uid>`. The socket is

@@ -11,35 +11,97 @@
 
 use crate::frame::Frame;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use std::io;
 
+/// The filesystem identity of a socket node: its device and inode.
+///
+/// Recorded when an inbox binds and checked again before it unlinks, so a socket that another
+/// session has since bound at the same path is never removed (#340).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketIdentity {
+    /// The identity of the node at `path` (does not follow a symlink).
+    pub fn of(path: impl AsRef<Path>) -> io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    /// Whether `path` still names exactly this node.
+    #[must_use]
+    pub fn still_at(&self, path: impl AsRef<Path>) -> bool {
+        Self::of(path).is_ok_and(|now| now == *self)
+    }
+}
+
 /// A bound peer inbox at `path`.
 ///
-/// Removes its socket file on drop (the upstream tool's socket disappears when the process exits).
+/// Removes its socket file on drop (the upstream tool's socket disappears when the process exits)
+/// — but only if the path still names the node this inbox created.
 pub struct PeerInbox {
     path: PathBuf,
     listener: UnixListener,
+    identity: SocketIdentity,
 }
 
 impl PeerInbox {
     /// Bind a new inbox socket at `path`, creating the parent directory and setting mode `0600`.
     ///
-    /// A stale socket file at `path` is removed first.
+    /// A stale socket file at `path` is replaced; a live socket, a file owned by another uid, or
+    /// any non-socket node is left untouched and the bind fails with `AddrInUse` (#340). Unlinking
+    /// blind is what let a reused `--messaging-socket-path` or a recycled pid take over — or
+    /// delete — a live session's inbox.
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A leftover file from a crashed session would make bind() fail.
-        let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                // Only a crashed session's leftover is ours to remove: it must be a socket, owned
+                // by this uid, and nobody may still be listening on it.
+                if meta.file_type().is_socket() && meta.uid() == current_uid() && !is_live(&path) {
+                    std::fs::remove_file(&path)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "{} already exists and is not a stale socket owned by this session",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self { path, listener })
+        let identity = SocketIdentity::of(&path)?;
+        Ok(Self {
+            path,
+            listener,
+            identity,
+        })
+    }
+
+    /// The identity of the socket node this inbox created — the handle a caller keeps to unlink
+    /// it later without risking another session's socket at the same path.
+    #[must_use]
+    pub fn identity(&self) -> SocketIdentity {
+        self.identity
     }
 
     /// A boxed path helper for the standard per-uid socket dir: `<base>/<pid>.sock`.
@@ -82,10 +144,27 @@ impl PeerInbox {
 
     /// Handle a single accepted connection to completion (blocking) — used by tests and embedders
     /// that drive accept themselves.
+    ///
+    /// The connecting process must have this session's uid (`SO_PEERCRED`); any other connection
+    /// is closed without a reply (#340).
     pub fn handle_stream<F>(stream: UnixStream, on_message: &F) -> io::Result<()>
     where
         F: Fn(Frame) -> Frame,
     {
+        Self::handle_stream_from(stream, current_uid(), on_message)
+    }
+
+    /// [`PeerInbox::handle_stream`] with the expected uid injected, so the refusal arm can be
+    /// exercised without a second uid on the host.
+    fn handle_stream_from<F>(
+        stream: UnixStream,
+        expected_uid: u32,
+        on_message: &F,
+    ) -> io::Result<()>
+    where
+        F: Fn(Frame) -> Frame,
+    {
+        authorize_peer(&stream, expected_uid)?;
         let mut writer = stream.try_clone()?;
         let reader = BufReader::new(stream);
         for line in reader.lines() {
@@ -108,8 +187,79 @@ impl PeerInbox {
 
 impl Drop for PeerInbox {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Unlink only the node this inbox created: if another session has bound a fresh socket at
+        // the same path since, that node's inode differs and must survive (#340).
+        if self.identity.still_at(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// This process's uid, read from `/proc/self` (owned by the effective uid) rather than pulling in
+/// `libc` for `geteuid`.
+fn current_uid() -> u32 {
+    std::fs::metadata("/proc/self")
+        .map(|meta| meta.uid())
+        .unwrap_or(u32::MAX)
+}
+
+/// Whether a process is still listening on the socket at `path`.
+///
+/// A socket file left by a dead session refuses the connection; anything else (including an
+/// error we cannot classify) is treated as live, because refusing to replace it is the safe side.
+fn is_live(path: &Path) -> bool {
+    match UnixStream::connect(path) {
+        Ok(_) => true,
+        Err(err) => !matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+        ),
+    }
+}
+
+/// Reject a connection whose kernel-reported uid is not `expected_uid` (#340).
+///
+/// `SO_PEERCRED` is the only credential a unix-socket server gets: without this check any
+/// same-host uid could send frames attributed to a teammate. On targets without the option the
+/// transport is unauthenticated by construction (the peer gate is Linux-only, `m6-peer-gate.md` §6).
+fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` is a correctly sized `ucred` out-buffer and `len` its byte length; the
+        // fd is a live connected unix socket owned by `stream`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::addr_of_mut!(cred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cred.uid != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "peer uid {} is not this session's uid {expected_uid}",
+                    cred.uid
+                ),
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stream, expected_uid);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -190,5 +340,107 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// #340: a path already serving a live inbox is NOT ours to take over — bind refuses and the
+    /// live socket is neither replaced nor unlinked. (Answering is covered by the wire tests; the
+    /// node identity is the fact this arm owns — `is_live` probed with a connect, so accepting here
+    /// would first see that closed probe, not a client frame.)
+    #[test]
+    fn bind_refuses_a_live_socket() {
+        let path = tmp_socket("live");
+        let live = PeerInbox::bind(&path).unwrap();
+        let identity = live.identity();
+        let err = match PeerInbox::bind(&path) {
+            Ok(_) => panic!("a live inbox must not be taken over"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            identity.still_at(&path),
+            "the refused bind must leave the live session's node in place"
+        );
+        UnixStream::connect(&path).expect("the live inbox must still be bound");
+    }
+
+    /// The arm the old blind `remove_file` existed for: a crashed session's leftover is reused.
+    #[test]
+    fn bind_replaces_a_stale_socket() {
+        let path = tmp_socket("stale");
+        // A listener that dies leaves its socket file behind with nobody listening on it.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(
+            path.exists(),
+            "the dead listener's socket file is still there"
+        );
+        let inbox = PeerInbox::bind(&path).expect("a stale socket owned by this uid is reused");
+        assert_eq!(inbox.path(), path.as_path());
+    }
+
+    /// Only a stale SOCKET is replaceable; another kind of node is never unlinked.
+    #[test]
+    fn bind_refuses_a_non_socket_file() {
+        let path = tmp_socket("regular");
+        std::fs::write(&path, b"not a socket").unwrap();
+        let err = match PeerInbox::bind(&path) {
+            Ok(_) => panic!("a regular file must not be clobbered"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a socket".to_vec());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// #340 takeover-by-path: another session binds the same path after ours is removed. Our
+    /// `Drop` must not unlink ITS socket — while a check that never fired would fail the control
+    /// arm at the end (the node we DID create is still removed).
+    #[test]
+    fn drop_keeps_a_socket_another_session_bound_at_the_same_path() {
+        let path = tmp_socket("takeover");
+        let first = PeerInbox::bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let second = PeerInbox::bind(&path).unwrap();
+
+        drop(first);
+        UnixStream::connect(&path).expect("the second session's socket must survive");
+
+        drop(second);
+        assert!(!path.exists(), "the owner's own drop still unlinks");
+    }
+
+    /// #340: `SO_PEERCRED` is checked. The kernel always reports this process's real uid, so the
+    /// expectation is perturbed to exercise the refusal: the peer is closed without a reply.
+    #[test]
+    fn a_connection_from_another_uid_is_refused() {
+        let path = tmp_socket("cred");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let listener = inbox.listener.try_clone().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {
+                Frame::delivered()
+            })
+        });
+
+        let mut stream = UnixStream::connect(&path).unwrap();
+        // The refusal closes the socket before reading, so it races this write: if the close lands
+        // first, `write_all` gets EPIPE; if the write lands first, the close discards the queued
+        // bytes and the read below gets ECONNRESET rather than EOF. Both shapes ARE the refusal —
+        // the only outcome that must never happen is an answer.
+        let wrote = stream.write_all(&Frame::Ping.to_wire());
+        let _ = stream.flush();
+        let mut line = String::new();
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("a refused peer must not be answered: write={wrote:?} read={other:?}"),
+        }
+        assert!(line.is_empty(), "a refused peer got a reply: {line:?}");
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("a foreign uid must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
