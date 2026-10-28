@@ -123,7 +123,8 @@ fn output_style(layers: &SettingsLayers, config_home: &Path) -> (String, String)
 /// not absolute) — the only shape that may be joined under `output-styles/` (#349).
 fn is_plain_style_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 /// The per-session scratchpad directory (P-17), or empty when disabled.
