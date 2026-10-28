@@ -416,15 +416,34 @@ run_session() {
                 sed 's/^/node      sentinel: /' "$sb/node-sentinel.captured" >&2 || true
             fi
             node_port=$(node_port_from_sentinel "$sb/node-sentinel.captured")
-            # The sentinel is written after the node picks its ports; give `lsof` the same short
-            # grace before sampling, so the during-snapshot is not taken ahead of the bind.
-            local k=0
-            while [ "$k" -lt 20 ] && [ -n "$node_port" ] && ! listen_ports | grep -qx "$node_port"; do
+            # `sage_node.rs::spawn_and_wait` writes the sentinel right after SPAWNING the child and
+            # before any `wait_ready` — so the recorded ports are the ones Jack CHOSE and verified
+            # free, and the node may not have bound them yet. Sample REPEATEDLY for as long as the
+            # turn runs and keep every sample: on 116993 one snapshot taken a moment after the
+            # sentinel appeared read "port absent" while the same turn answered `sage_recall` on
+            # that very port, and a single snapshot cannot tell "never bound" from "not yet bound".
+            # The arm asserts on the union of the samples and names the first one that carried the
+            # port, so a red is decidable from the trace alone.
+            local k=0 first_hit=""
+            while [ -n "$node_port" ] && kill -0 "$turn_pid" 2>/dev/null \
+                  && [ $((SECONDS - t0)) -lt "$TURN_BOUND" ]; do
                 k=$((k + 1))
+                local snap="$sb/listen.sample.$k"
+                listen_ports >"$snap"
+                if grep -qx "$node_port" "$snap"; then
+                    first_hit=$k
+                    say "listen    sample $k: port $node_port PRESENT ($(wc -l <"$snap" | tr -d ' ') listening)"
+                    break
+                fi
+                say "listen    sample $k: port $node_port absent ($(wc -l <"$snap" | tr -d ' ') listening)"
                 sleep 0.1
             done
-            listen_ports >"$sb/listen.during"
-            say "listen    port ${node_port:-?} sampled during the turn ($(wc -l <"$sb/listen.during" | tr -d ' ') listening)"
+            if find "$sb" -maxdepth 1 -name 'listen.sample.*' | grep -q .; then
+                cat "$sb"/listen.sample.* 2>/dev/null | sort -un >"$sb/listen.during" || :
+            else
+                : >"$sb/listen.during"
+            fi
+            say "listen    port ${node_port:-?} sampled during the turn ($k sample(s), first hit ${first_hit:-none}, $(wc -l <"$sb/listen.during" | tr -d ' ') distinct listening)"
         fi
         if [ $((SECONDS - t0)) -ge "$TURN_BOUND" ]; then
             kill -9 "$turn_pid" 2>/dev/null || true
@@ -492,7 +511,10 @@ run_session() {
     fi
     if ! grep -qx "$node_port" "$sb/listen.during"; then
         sed 's/^/  during: /' "$sb/listen.during" >&2 || true
-        die "port $node_port (Jack's recorded addr) was never in LISTEN while the turn ran — the sentinel and the listener disagree"
+        # Say how hard we looked. "Never in LISTEN" off ONE snapshot is a claim the snapshot cannot
+        # support (116993: the same turn answered `sage_recall` on this port); name the sample count
+        # so a red is decidable without a second cycle.
+        die "port $node_port (Jack's recorded addr) was never in LISTEN across ${k:-0} sample(s) taken while the turn ran — if ${k:-0} is small the turn ended before the node bound, which is a timing red, not a sentinel disagreement"
     fi
     say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
 
