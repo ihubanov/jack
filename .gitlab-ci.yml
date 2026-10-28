@@ -1677,14 +1677,16 @@ bundle-smoke-macos:
 # block; the artifact is the log. When S3 lands and this job holds a green streak on main, the
 # allow_failure comes off and it becomes the gate that keeps darwin honest.
 #
-# `--lib` is scoping, not laziness: the pty suites under `tests/` are a different harness with
-# waits that are unbounded on this platform (#254), and runner 6 is a single machine behind a
-# live queue.
-# The bound is a WATCHDOG SUBSHELL, not `timeout`: macOS ships no `timeout` binary and the first
-# run of this job proved it (`bash: line 206: timeout: command not found`, rc=127, job 112471).
-# The run printed UNMEASURED rather than a false green, which is the guard working — but a bound
-# must not depend on a command the platform does not have. `kill -9` on the test child is what
-# keeps a hung darwin test from eating the only Mac.
+# `--lib` scopes out the pty suites under `tests/` (a different harness, unbounded waits on this
+# platform, #254) but it is NOT enough: three integration files spawn a stand-in node by pid and are
+# where the `/proc` reads are actually exercised. They are named explicitly; every other `tests/`
+# target is excluded on purpose. `-p jack-core --lib dynmem` covers the resident-stats arm — note it
+# has NO failing arm yet (`dynmem.rs:600` only asserts the literal `rss_kb=`), so a green there is
+# NOT an A5 measurement: #357 A5 stays ABSENT until jack-core adds a real arm (#308).
+# The bound is a POLLING watchdog: macOS ships no `timeout` (job 112471, rc=127) and the obvious
+# `( sleep N; kill )` is WRONG — killing the subshell leaves an orphaned `sleep` holding the job open
+# ~20 min after cargo already exited (job 112498). This loop exits when the child dies, so nothing
+# outlives it, and it only `kill -9`s while the child is still alive (never a recycled pid).
 # The exit status is PROPAGATED: a red here is a visible yellow, never a silent green.
 test-macos-census:
   extends: .macos-job
@@ -1694,35 +1696,62 @@ test-macos-census:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes: *rust-inputs
-    # An MR only pays for this when it touches the `/proc` set — or the CI file itself, so that a
-    # change to THIS job is exercised by the MR that makes it rather than by main after the fact.
+    # An MR only pays for this when it touches the `/proc` set (derived with
+    # `git grep -l /proc crates/`, not recited), or the CI file itself so the MR that changes THIS
+    # job exercises it rather than main after the fact.
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes: ["crates/jack-peer/**/*", "crates/jack-cli/src/sage_node.rs", "crates/jack-dynmem/**/*", ".gitlab-ci.yml"]
+      changes:
+        - "crates/jack-peer/**/*"
+        - "crates/jack-cli/src/sage_node.rs"
+        - "crates/jack-cli/src/peer.rs"
+        - "crates/jack-cli/tests/sage_later_agent.rs"
+        - "crates/jack-cli/tests/sage_node_signal.rs"
+        - "crates/jack-cli/tests/sage_setup.rs"
+        - "crates/jack-core/src/dynmem.rs"
+        - ".gitlab-ci.yml"
   script:
     - sw_vers
     - uname -m
     - 'rustc --version || true'
     - 'cargo --version || echo "NO CARGO ON PATH — the census cannot run, and that is the finding"'
-    - 'python3 --version || true'
+    - 'python3 --version || echo "NO PYTHON3 — the three integration targets will be UNMEASURED"'
     - |
       set +e
-      cargo test -p jack-peer -p jack-cli --lib --no-fail-fast > macos-test.log 2>&1 &
-      test_pid=$!
-      ( sleep 1200; kill -9 "$test_pid" 2>/dev/null ) &
-      watchdog_pid=$!
-      wait "$test_pid"; rc=$?
-      kill "$watchdog_pid" 2>/dev/null
-      echo "test-macos-census: cargo test rc=$rc (137 = the 1200s watchdog fired: a HANG, not a pass; 127 = cargo missing)"
-      echo "--- per-suite result lines:"
-      grep -E '^test result:' macos-test.log || echo "UNMEASURED: no 'test result:' line — the suite never produced a verdict"
-      echo "--- failing arms:"
-      grep -E '^test .* FAILED|panicked at' macos-test.log | head -40 || echo "(none)"
-      echo "--- log tail:"
-      tail -n 40 macos-test.log
-      exit $rc
+      FAIL=0
+      # run <label> <cargo args...>: bounded per suite, one log each, no child left behind.
+      run() {
+        label=$1; shift
+        echo "=== CENSUS-SUITE $label ==="
+        cargo "$@" > "$label.log" 2>&1 &
+        pid=$!
+        ( i=0
+          while kill -0 "$pid" 2>/dev/null; do
+            if [ "$i" -ge 240 ]; then kill -9 "$pid" 2>/dev/null; break; fi
+            sleep 5; i=$((i+1))
+          done ) & wd=$!
+        wait "$pid"; rc=$?
+        kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+        echo "=== CENSUS-SUMMARY $label rc=$rc (124/137 = 1200s HANG bound fired; 127 = cargo missing) ==="
+        grep -E '^test result:' "$label.log" || echo "UNMEASURED: $label produced no 'test result:' line"
+        grep -E '^test .* FAILED|panicked at' "$label.log" | head -20
+        tail -n 10 "$label.log"
+        [ "$rc" -eq 0 ] || FAIL=1
+      }
+      run peer   -p jack-peer --lib --no-fail-fast
+      run core   -p jack-core --lib dynmem --no-fail-fast
+      run clilib -p jack-cli --lib --no-fail-fast
+      if python3 -c 'pass' >/dev/null 2>&1; then
+        run later  -p jack-cli --test sage_later_agent --no-fail-fast
+        run signal -p jack-cli --test sage_node_signal --no-fail-fast
+        run setup  -p jack-cli --test sage_setup --no-fail-fast
+      else
+        echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup did not run"
+      fi
+      echo "=== CENSUS-VERDICT $([ "$FAIL" -eq 0 ] && echo all-suites-rc0 || echo some-suite-red) ==="
+      exit $FAIL
   artifacts:
     when: always
-    paths: [macos-test.log]
+    paths: ["*.log"]
     expire_in: 2 weeks
 
 build:
