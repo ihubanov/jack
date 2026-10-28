@@ -444,6 +444,25 @@ So "5 red" undercounts the movement: two of the five are **re-symptomed**, and t
 times are the evidence. A row that quotes only the name set would call `setup` "still failing after the
 fix" when it is now failing at the assertion the test exists to make.
 
+**Four of the five survivors read `/proc` — the harness port, not the product.** At `a5bce9d0` each of
+them panics at a site whose only input is a `/proc` path probe, so the red is a precondition failing on
+a machine that has no `/proc`, not a behaviour the fix was meant to change:
+
+| suite | panic site | the probe the assertion reads |
+|---|---|---|
+| `later` | `sage_later_agent.rs:397:13` | `:423` `fresh_live` = `n >= 1 && Path::new("/proc/{pid}").exists()` — the predicate `wait_sentinel` polls, so it runs to `RUN_DEADLINE` (the 60 s) and panics in the loop |
+| `signal` / `sigterm` | `sage_node_signal.rs:177:5` | `:126` `alive(pid)` = `Path::new("/proc/{pid}").exists()` — the "node must be up first" precondition |
+| `signal` / `sigkill` | `sage_node_signal.rs:253:5` | the same `alive()` precondition, same message |
+| `setup` | `sage_setup.rs:192:5` | `:145` — the only writer of `node_alive_seen`, which this assertion reads, is `Path::new("/proc/{node_pid}").exists()` |
+
+`wipe` is the one exception: `sage_wipe_empties.rs` contains no `/proc` at all (no match at this rev),
+and its `:689:10` is the ETXTBSY spawn failure — a divergence of its own, not this gap. So the remaining
+S3 work is the **harness** port: the patch cured the eight product-side reds (§3.2's four `peer`, three
+`clilib` and the second `wipe`), while the four test files that measure that behaviour are
+blob-identical across all three censuses and still probe the filesystem for liveness. Whether porting
+the harness belongs to S3 is a scoping decision for #357; what this census establishes is only where
+the four remaining `/proc` reds sit.
+
 **The honest strength is the determinism witness, not a robustness one.** `eaec8325` → `a5bce9d0` moves
 three files — `docs/provenance/peer.md`, its fragment, and the `ops/publish-voice-allow.txt` pin — none
 of them code or CI. Every red-bearing source file and the census script in `.gitlab-ci.yml` are
