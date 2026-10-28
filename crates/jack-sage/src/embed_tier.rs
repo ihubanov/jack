@@ -71,7 +71,11 @@ impl Candidate {
     /// Build a candidate.
     #[must_use]
     pub fn new(tier: EmbedTier, url: impl Into<String>, model: impl Into<String>) -> Self {
-        Self { tier, url: url.into(), model: model.into() }
+        Self {
+            tier,
+            url: url.into(),
+            model: model.into(),
+        }
     }
 }
 
@@ -108,7 +112,10 @@ impl TierChoice {
     pub fn reason(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(c) = &self.chosen {
-            parts.push(format!("{}: answered a {EMBED_DIM}-dim vector", c.tier.as_str()));
+            parts.push(format!(
+                "{}: answered a {EMBED_DIM}-dim vector",
+                c.tier.as_str()
+            ));
         }
         for s in &self.skipped {
             parts.push(format!("{}: {}", s.tier.as_str(), s.reason));
@@ -145,7 +152,10 @@ pub fn select<P: EmbedProbe>(candidates: &[Candidate], probe: &P) -> TierChoice 
     for candidate in candidates {
         match probe.embedding(candidate) {
             Ok(vec) if vec.len() == EMBED_DIM => {
-                return TierChoice { chosen: Some(candidate.clone()), skipped };
+                return TierChoice {
+                    chosen: Some(candidate.clone()),
+                    skipped,
+                };
             }
             Ok(vec) => skipped.push(Skipped {
                 tier: candidate.tier,
@@ -160,7 +170,10 @@ pub fn select<P: EmbedProbe>(candidates: &[Candidate], probe: &P) -> TierChoice 
             }),
         }
     }
-    TierChoice { chosen: None, skipped }
+    TierChoice {
+        chosen: None,
+        skipped,
+    }
 }
 
 /// The real probe: one blocking `POST /v1/embeddings` per candidate.
@@ -229,13 +242,25 @@ mod tests {
     }
 
     fn gpu() -> Candidate {
-        Candidate::new(EmbedTier::Gpu, "http://127.0.0.1:1/v1/embeddings", "stub-model")
+        Candidate::new(
+            EmbedTier::Gpu,
+            "http://127.0.0.1:1/v1/embeddings",
+            "stub-model",
+        )
     }
     fn cpu() -> Candidate {
-        Candidate::new(EmbedTier::Cpu, "http://127.0.0.1:2/v1/embeddings", "stub-model")
+        Candidate::new(
+            EmbedTier::Cpu,
+            "http://127.0.0.1:2/v1/embeddings",
+            "stub-model",
+        )
     }
     fn remote() -> Candidate {
-        Candidate::new(EmbedTier::Remote, "http://127.0.0.1:3/v1/embeddings", "stub-model")
+        Candidate::new(
+            EmbedTier::Remote,
+            "http://127.0.0.1:3/v1/embeddings",
+            "stub-model",
+        )
     }
 
     #[test]
@@ -248,7 +273,11 @@ mod tests {
         assert_eq!(choice.tier(), "cpu");
         assert_eq!(choice.skipped.len(), 1);
         assert_eq!(choice.skipped[0].tier, EmbedTier::Gpu);
-        assert!(choice.skipped[0].reason.contains("768"), "{}", choice.reason());
+        assert!(
+            choice.skipped[0].reason.contains("768"),
+            "{}",
+            choice.reason()
+        );
     }
 
     #[test]
@@ -261,9 +290,16 @@ mod tests {
             ],
         };
         let choice = select(&[gpu(), cpu(), remote()], &probe);
-        assert_eq!(choice.chosen.as_ref().map(|c| c.tier), Some(EmbedTier::Remote));
+        assert_eq!(
+            choice.chosen.as_ref().map(|c| c.tier),
+            Some(EmbedTier::Remote)
+        );
         assert_eq!(choice.skipped.len(), 2);
-        assert!(choice.reason().contains("gpu: did not answer"), "{}", choice.reason());
+        assert!(
+            choice.reason().contains("gpu: did not answer"),
+            "{}",
+            choice.reason()
+        );
     }
 
     #[test]
@@ -332,6 +368,10 @@ mod tests {
         let choice = select(&[candidate], &HttpProbe);
         assert!(choice.chosen.is_none());
         assert_eq!(choice.skipped.len(), 1);
-        assert!(choice.skipped[0].reason.contains("3-dim"), "{}", choice.reason());
+        assert!(
+            choice.skipped[0].reason.contains("3-dim"),
+            "{}",
+            choice.reason()
+        );
     }
 }
