@@ -474,10 +474,14 @@ Two field readings worth quoting, because both are easy to misread:
   status that grades nothing about this row in either direction. Grade darwin from the job trace, never from
   pipeline status.
 
-**The ~235 s is the census's own runtime.** Three terminal runs, three pipelines, three shas: `112693`
-235.219 s, `113092` 235.824 s, `113245` 235.019 s (this one with `queued_duration=316.27 s`). A `failed` row
-with `allow_failure=true` always invites "was it cut off?"; the reproducible duration, against a 1200 s hang
-bound that never fires, answers it: the census completes, then exits non-zero on the verdict.
+**The ~235 s is those rows' runtime, not a terminality test.** Three terminal pre-fix red runs, three pipelines,
+three shas: `112693` 235.219 s, `113092` 235.824 s, `113245` 235.019 s (this one with `queued_duration=316.27 s`).
+A complete census can also finish much faster: `116078` @`96858c972f` terminalised in **130.626 s** with every
+summary, the verdict line and the runner's own exit line present, because its tree is green on six suites and
+spends 93.09 s in `wipe`, not in the 60 s setup deadline. A `failed` row with `allow_failure=true` always
+invites "was it cut off?", and **duration cannot answer that** — only the trace can. Count the
+`=== CENSUS-SUMMARY` lines (one per arm the tree defines), read the `=== CENSUS-VERDICT` line, and require the
+runner's exit line. A truncated trace is missing one of those three, whatever its duration.
 
 ## §3.3 Post-fix branch census and the post-merge control — 8 of 13 cured, 5 still red (not the gate)
 
