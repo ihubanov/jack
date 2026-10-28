@@ -664,6 +664,10 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
 /// this file takes [`FORK_EXEC`], and this test holds it from before the handle is opened until
 /// after the tail spawn: no stray child can copy the fd, so `drop(writer)` really is immediately
 /// followed by a clean exec — no polling, no deadline.
+///
+/// **Linux/Android only.** This whole rule is a Linux kernel semantic; darwin was measured NOT to
+/// implement it, and its own arm (below) asserts what darwin actually does instead (#357).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
     /// `ETXTBSY` from `execve` — the write fd reaching the exec.
@@ -706,6 +710,65 @@ fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
     );
 
     // Cause, not correlation: closing the writer restores the exec.
+    drop(writer);
+    let status = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("with the write handle closed the executable must spawn");
+    assert!(
+        status.success(),
+        "the executable ran but did not exit 0: {status}"
+    );
+}
+
+/// The SAME probe on darwin, asserting what darwin ACTUALLY does (#357) rather than inheriting
+/// Linux's rule: macOS has no open-for-write `ETXTBSY` — `ETXTBSY` there means the file is *being
+/// executed*, not that it is open for writing — so the spawn SUCCEEDS with the write fd held.
+///
+/// This is measured, not assumed. On the macos-arm64 census at `572524da6f` (job 114659) the Linux
+/// arm above panicked at its own `.expect_err(...)` call, and `expect_err` panics only when the
+/// spawn returned `Ok` — i.e. darwin executed the file with the handle still open. That is the
+/// observation this arm pins, and the reason the ETXTBSY hazard the rename helper defends against
+/// is a Linux-only hazard: this control is vacuous on darwin, and the arm says so out loud instead
+/// of deleting the Linux contract or forcing it green.
+///
+/// Two race controls in this file stay **non-witnessing on darwin**, stated here rather than left
+/// implicit: `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` and
+/// `installing_the_executable_in_process_never_poisons_a_concurrent_spawn` (lines `:508`/`:587`
+/// at this revision) both assert `busy == 0` over 200 execs, and neither is `#[cfg]`-gated, so
+/// both still run here. On darwin the cause each control is about — an open-for-write handle
+/// reaching the inode — cannot raise `ETXTBSY` at all, so their zero is true by absence of the
+/// cause, not by the fix holding under a live race. They still execute the reinstall path; they
+/// just stop being witnesses of that race on this platform. A darwin arm that witnesses it some
+/// other way is a separate item, not this one.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_write_handle_does_not_stop_the_spawn_on_darwin() {
+    let dir = scratch("darwin-in-place");
+    let path = dir.join("probe-bin");
+    write_executable(&path, "#!/bin/sh\nexit 0\n");
+
+    // Held until the end, exactly as in the Linux arm: every fork in this file is serialised.
+    let _exec = fork_exec();
+
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the executable for writing");
+
+    let status = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("darwin must STILL spawn a file that is open for writing (measured: job 114659)");
+    assert!(
+        status.success(),
+        "darwin spawned the open-for-writing executable but it did not exit 0: {status}"
+    );
+
+    // Same tail as the Linux arm: dropping the handle changes nothing here, which is the point —
+    // the handle was never the gate on this platform.
     drop(writer);
     let status = Command::new(&path)
         .stdout(Stdio::null())
