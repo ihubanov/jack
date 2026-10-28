@@ -67,3 +67,30 @@ pub fn write_executable_with_guard<T>(
     assert!(status.success(), "the stand-in installer failed: {status}");
     path.to_path_buf()
 }
+
+/// Is `pid` alive? The procfs probe where the host has procfs, `kill(pid, 0)` where it does not
+/// (#357 S3, macOS).
+///
+/// This mirrors the product's own probe (`crates/jack-cli/src/sage_node.rs`, `is_alive`): the
+/// harness has to measure the same liveness the binary uses, or a Darwin census grades the test
+/// helper's portability instead of the product's — which is how four suites stayed red after the
+/// product pair was already ported. Nothing is delivered: `kill(pid, 0)` succeeds when the pid
+/// exists and this uid may signal it, `EPERM` means it exists under another uid, and anything
+/// else is `ESRCH`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn pid_alive(pid: u64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// [`pid_alive`] without procfs: ask the kernel to check the pid without signalling it.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn pid_alive(pid: u64) -> bool {
+    // `pid_t` is signed: a value above `i32::MAX` would arrive as a NEGATIVE pid, which `kill`
+    // reads as a process GROUP (-1 = every process). Refuse rather than ask the wrong question.
+    if pid > i32::MAX as u64 {
+        return false;
+    }
+    // SAFETY: signal 0 performs only the existence/permission check; nothing is delivered.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
