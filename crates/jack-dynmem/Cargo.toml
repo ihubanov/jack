@@ -17,7 +17,8 @@ description = "Jack's dynamic-memory transcript tier (spec §5): the embedding c
 live-transport = ["dep:reqwest", "dep:tokio"]
 # The concrete `impl HistoryItem for jack_provider::Message` (#220). Off by default so the fold
 # core stays independent of the provider's message type; `jack-core` enables it when it wires the
-# fold. (The fold still refuses a non-main thread regardless of this feature.)
+# fold. This feature does NOT decide which threads fold: the fold runs for every thread, isolated
+# by `ThreadKey` (#346).
 provider-msg = ["dep:jack-provider"]
 
 [dependencies]

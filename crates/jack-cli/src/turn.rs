@@ -1171,6 +1171,9 @@ async fn prepare(
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.
     let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
+    // #346: one store handle for the session — the lead arms the write seam, each spawned child
+    // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
+    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -1190,6 +1193,8 @@ async fn prepare(
         tasks.clone(),
         // #319: `-p` draws no tree, so no observer is wired (it would have no renderer to feed).
         None,
+        // #346: the same handle the lead arms below — children fold against this session's store.
+        Some(dynmem.clone()),
         Box::new(runner),
     );
     let agent = Agent::new(
@@ -1205,7 +1210,7 @@ async fn prepare(
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
-    .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+    .with_dynmem_store(dynmem)
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
