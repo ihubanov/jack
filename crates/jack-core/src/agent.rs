@@ -7843,7 +7843,19 @@ mod tests {
             }),
             "a sub-agent thread must fold — otherwise its request is the whole growing transcript"
         );
-        // (2) ...and it is BOUNDED: back under the budget the transcript crossed. The tail cap
+        // (2) The fold must not bound the child by **evicting its instruction**. The task prompt is
+        // the child's live ask — the same #337 pin the lead gets, on a thread-agnostic path — so it
+        // must still ride the folded request verbatim. A bound that satisfies (1) and (3) while
+        // dropping the ask is worse than no fold at all: the child would have no task left.
+        assert!(
+            last.messages.iter().any(|m| {
+                m.is_user_turn()
+                    && !m.is_meta
+                    && m.user_text().trim() == "read the twelve reports and write one summary"
+            }),
+            "the folded sub-agent request must still carry its task prompt verbatim"
+        );
+        // (3) ...and it is BOUNDED: back under the budget the transcript crossed. The tail cap
         // bounds the in-flight window; the fold is what keeps this from tracking the transcript.
         let request_tokens = history_tokens(&last.messages);
         assert!(
@@ -7851,8 +7863,8 @@ mod tests {
             "the folded sub-agent request must stay under the fold budget: got {request_tokens} \
              tokens for a {transcript_tokens}-token transcript"
         );
-        // (3) Anti-vacuity: the fold really released settled reads. If every request carried every
-        // read so far, nothing folded and (2) would be measuring a small tail, not a bound.
+        // (4) Anti-vacuity: the fold really released settled reads. If every request carried every
+        // read so far, nothing folded and (3) would be measuring a small tail, not a bound.
         assert!(
             requests
                 .iter()
