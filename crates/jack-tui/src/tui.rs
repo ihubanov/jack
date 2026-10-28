@@ -4799,12 +4799,17 @@ mod tests {
             !text.contains("hidden_third"),
             "only the first error lines stay visible; the rest is behind the hint: \n{text}"
         );
-        // #358 retired the per-row `… +1 lines (^O to expand)` hint, and the header's `· N lines`
-        // tail is NOT a replacement: for a failed call N is the outcome's own line count (`Exit
-        // code 7` = 1), not the captured stderr's 3. So the hidden remainder is named nowhere —
-        // declared here rather than asserted, because the visibility rule above is what #336
-        // actually requires and a count that happens to match in this fixture would be a
-        // coincidence, not a contract.
+        // KNOWN GAP (issue #360): #358 retired the per-row `… +1 lines (^O to expand)` hint, and
+        // the header's `· N lines` tail is NOT a replacement. For a failed call the two numbers
+        // come from different sources at main 25ee401b: the header counts the outcome MESSAGE
+        // (`card_line_count` -> `card_output` returns `message` for `Error`), while the collapsed
+        // block's `hidden` counts `body.len() - error_preview.len()`, i.e. live stderr. Here that
+        // renders 1 (`Exit code 7`) against an actual remainder of 3, so the hidden lines are
+        // named nowhere. Declared, not asserted: the visibility rule above is what #336 requires,
+        // and a count that happens to match in some fixture would be a coincidence, not a
+        // contract. The fix belongs in #358's replacement collapsed shape (that is where the
+        // truncation now happens); re-sourcing the call row's count would change a `tui-parity`
+        // U6 pinned shape. See #360 and !816.
         assert!(
             !text.contains("to expand"),
             "a collapsed block no longer repeats the expand key (#358): \n{text}"
