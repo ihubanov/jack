@@ -7,10 +7,12 @@
 §3.1 — with a determinism reproduction at `113245` @ `6714d325`. §3.3 records the post-fix **branch** census: 8
 of the 13 cured, 5 still red at `eaec8325`/`a5bce9d0`, which is not the gate. §3.4 records the **gate** row —
 the harness-port head `114373` @ `47380b40`, and its merged tree on main `115007` @ `061b97b3` (whole-tree
-identity) — where the arc reads 13 → 5 → 1 → 1, the last red being the declared ETXTBSY divergence, not a
-`/proc` red. §3.4 also carries the rung's reproduction at main's next tip, `115051` @`737b9c6e`, and the
-census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f` — green, but a platform-neutral lib arm, not a
-darwin sandbox measurement. **Nature:** a reading of Jack's **own** source,
+identity) — where the arc reads 13 → 5 → 1 on main, the last red being the declared ETXTBSY divergence, not a
+`/proc` red. §3.4 also carries the rung's reproduction at main's next tip, `115051` @`737b9c6e`; the
+**terminal** rung `115327` @`a4d3f0cf` (`!834`'s head, base `737b9c6e`) is the first `all-suites-green
+(fail=0 unmeasured=0)` census — but it is green because the ETXTBSY divergence became an **assertion**, not
+because darwin changed; and the census's **eighth** arm (`sandbox`) at `115159` @`3f6f502f` — green, but a
+platform-neutral lib arm, not a darwin sandbox measurement. **Nature:** a reading of Jack's **own** source,
 not reference behaviour — no reference fixture is owed.
 
 **Anchor: every cite on this page is measured at `a718fda6`** (`docs/spec/platform/darwin-liveness.md` has no
@@ -649,7 +651,7 @@ suite totals. §3.2's `1e6613c9` row already measured why: `core` reads `11/0` t
 is the match — a grader requiring identical per-suite counts would reject a correct row, and one accepting
 `core` 11/0 with *different* reds would accept a wrong one.
 
-## §3.4 The harness-port census — the S3 gate row: 13 → 5 → 1, and 1 again on main
+## §3.4 The harness-port census — the S3 gate row: 13 → 5 → 1, 1 again on main, then 0 by assertion
 
 **Anchor: this section is measured at `47380b40`** (`jack-tools/357-s3-darwin-harness`, MR `!831`), read at
 `2026-10-28T12:40Z`. The `test-macos-census` row is job **`114373`**, pipeline **`7150`**
@@ -665,18 +667,22 @@ main-branch row it licenses are below, and they are a separate job at a separate
 The ladder, each column its own anchor. Each cell is `rc` · `passed`/`failed` (from the suite's
 `test result:` line) with the suite time where the 60 s deadlines make it evidence:
 
-| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` |
-|---|---|---|---|---|---|
-| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
-| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
-| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
-| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s | 0 · 2/0 · 3.78 s |
-| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s | 0 · 2/0 · 5.18 s |
-| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s | 0 · 2/0 · 2.87 s |
-| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s | 101 · 5/1 · 77.10 s |
-| **reds** | **13** | **5** | **1** | **1** | **1** |
+| suite | `114119` @`1e6613c9` pre-`!825` | `114273` @`b145aead87` control | `114373` @`47380b40` harness head | `115007` @`061b97b3` merged, main | `115051` @`737b9c6e` main, +`!827` | `115327` @`a4d3f0cf` `!834` head |
+|---|---|---|---|---|---|---|
+| `peer` | 101 · 14/4 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 | 0 · 18/0 |
+| `core` | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) | 0 · 11/0 (231 filtered) |
+| `clilib` | 101 · 71/3 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 | 0 · 74/0 |
+| `later` | 101 · 1/1 · 60.10 s | 101 · 1/1 · 60.17 s | **0 · 2/0 · 2.08 s** | 0 · 2/0 · 2.38 s | 0 · 2/0 · 3.78 s | 0 · 2/0 · 2.47 s |
+| `signal` | 101 · 0/2 · 25.23 s | 101 · 0/2 · 1.05 s | **0 · 2/0 · 4.01 s** | 0 · 2/0 · 4.47 s | 0 · 2/0 · 5.18 s | 0 · 2/0 · 4.43 s |
+| `setup` | 101 · 1/1 · 60.12 s | 101 · 1/1 · 2.59 s | **0 · 2/0 · 2.45 s** | 0 · 2/0 · 2.84 s | 0 · 2/0 · 2.87 s | 0 · 2/0 · 2.89 s |
+| `wipe` | 101 · 4/2 · 62.67 s | 101 · 5/1 · 42.15 s | 101 · 5/1 · 42.38 s | 101 · 5/1 · 42.54 s | 101 · 5/1 · 77.10 s | **0 · 6/0 · 66.93 s** ‡ |
+| **reds** | **13** | **5** | **1** | **1** | **1** | **0** |
 
-**The arc is 13 red → 5 red → 1 red, and the merged main tree reproduces the 1.** The three `/proc`-derived suites flip their `rc` from 101 to 0, and
+‡ **`wipe`'s six at `a4d3f0cf` are not the same six.** The Linux arm is `#[cfg]`-excluded on darwin and a
+darwin arm replaces it, so the total is flat while one of its members changes identity — see the terminal-rung
+paragraph below.
+
+**The arc is 13 red → 5 red → 1 red → 0, and the merged main tree reproduces the 1.** The three `/proc`-derived suites flip their `rc` from 101 to 0, and
 `later` drops 60.17 s → 2.08 s because the 60 s deadline no longer fires. Every suite keeps its **total**
 (`later` 2, `signal` 2, `setup` 2, `wipe` 6), and every one of them reports **`0 filtered out`** — `core`'s
 231 is the workspace-wide binary filter, not a skip of its own tests — so the port moved assertions from
@@ -713,6 +719,49 @@ site (`sage_wipe_empties.rs:689:10`). Its `wipe` suite time is 77.10 s against 4
 identical single failure — **suite time is not a discriminator here**; the failure's identity is its panic
 site and its name, not its duration.
 
+**The terminal rung is green, and it is green for a reason that is not a product cure.** `!834`
+(`spec/357-darwin-etxtbsy`, head `a4d3f0cf`, base `737b9c6e`) touches **tests only** — three files:
+`crates/jack-cli/tests/sage_wipe_empties.rs` (+53) and two provenance fragments. Its MR pipeline `7173` ran the
+census as job **`115327`** (`ref=refs/merge-requests/834/head`, `status=success`, `allow_failure=true`,
+`tag_list=['macos-arm64']`, `duration=105.274972 s`; the trace opens at `13:40:23.048636Z` and its
+`section_end: step_script` is `13:42:06.939007Z`). Seven `=== CENSUS-SUMMARY` lines, verdict
+`=== CENSUS-VERDICT all-suites-green (fail=0 unmeasured=0) ===` at `13:42:03.866944Z`. **Seven**, not eight:
+`a4d3f0cf`'s base is `737b9c6e`, which predates `!837`'s `sandbox` arm, so this row says nothing about
+sandboxing. Every suite's *total* is its value at `737b9c6e` (peer 18, core 11, clilib 74, later 2, signal 2,
+setup 2, wipe 6) and every one prints a real `test result:` line — the run is measured, not an empty pass.
+
+**What the green says, exactly.** `a4d3f0cf` (a) gates the Linux arm
+`an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` behind
+`#[cfg(any(target_os = "linux", target_os = "android"))]` and (b) adds
+`#[cfg(target_os = "macos")] fn an_open_write_handle_does_not_stop_the_spawn_on_darwin`, which asserts the
+spawn **succeeds** with the write handle still held. The trace confirms both directions: `test
+an_open_write_handle_does_not_stop_the_spawn_on_darwin ... ok` is present, and
+`an_open_write_handle_makes_the_spawn_fail…` is **absent as a result line** — it is not compiled on darwin. Read
+this cell as **"the census now measures what darwin does"**, never "darwin gained Linux's ETXTBSY semantics".
+The product did not change; a declared divergence became an assertion.
+
+**Name `wipe`'s six; the count alone over-reads them.** They are
+`an_open_write_handle_does_not_stop_the_spawn_on_darwin` — the **plant**, the only member that measures
+darwin's semantics — `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` (`:508`) and
+`installing_the_executable_in_process_never_poisons_a_concurrent_spawn` (`:587`), both **outside** the `cfg`,
+both still run on darwin, and both **vacuous as race controls there**: their `busy == 0` is true by absence,
+because darwin never raises `ETXTBSY`, so zero is guaranteed whether or not a write fd reaches the inode; and
+`reinstalling_the_executable_changes_the_destination_inode`,
+`wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering` and
+`wipe_empties_the_brain_and_a_board_read_returns_nothing`, which carry no ETXTBSY weight at all. So the six are
+**one measurement, a vacuous pair, and three ordinary arms** — not six load-bearing controls.
+
+**Two count deltas belong to main's advance and to `!825`, not to `!834`.** `clilib`'s *total* grew 71 → 74
+between `19398e59` (68p/3f = 71) and `239be6ba` (71p/3f = 74), which is the same +3 the §3.3 delta records;
+`!825` then flipped its three reds green with the total **flat at 74** — the same "no test added, no test
+skipped" shape as `wipe`. `core`'s 11 here and at `061b97b3` (not `239be6ba`'s 10) is `!823`'s darwin-arm
+`dynmem` test inside the workspace filter, per §3.3's grading rule. Neither +3 nor +1 is an arm this MR added.
+
+**And `115327` is a measurement, not a gate verdict.** The census row is `allow_failure=true`, and it went
+green while every sibling row in `7173` was still `pending`/`created` — no `fmt-clippy`, no `test`, no `build`
+had run. A green census licenses nothing about that MR's build or its mergeability; it is the same discipline
+as the `7155` paragraph above, read in the opposite direction.
+
 **The eighth arm exists and is green, and it is not a darwin measurement of sandboxing.** `!837`
 (`ci/357-census-sandbox`, head `3f6f502f`) adds `run sandbox -p jack-sandbox --lib --no-fail-fast` and
 `crates/jack-sandbox/**/*` to the MR `changes:` set, because before it **no job on any pipeline compiled
@@ -741,7 +790,9 @@ red suites. Counts come from the per-suite `CENSUS-SUMMARY` lines, never from th
 `(124/137 = 1200s HANG bound fired; 127 = cargo missing)` text on every summary line is the `rc` legend
 printed at `:1740`, which also appears on suites that finished in 0.01 s. Neither string is an event.
 
-**The one remaining red is the declared divergence, unchanged and still open.** `wipe` prints `test result:
+**At `114373` the one remaining red is the declared divergence, and the port leaves it exactly where it was.**
+(This paragraph is scoped to that column; the later `115327` column is green only because `!834` turned the
+divergence into an assertion — the divergence itself is not cured there either.) `wipe` prints `test result:
 FAILED. 5 passed; 1 failed` in 42.38 s and the single failure is
 `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, panic at
 `crates/jack-cli/tests/sage_wipe_empties.rs:689:10` — the ETXTBSY divergence §3.1 and §3.2 already name as
