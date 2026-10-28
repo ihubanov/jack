@@ -7,14 +7,20 @@
 //! (`#339`, main `f0e3b0af`) read `wire.rs` 1-2093 in six ranged reads, wrote the map, then said
 //! it had **not** read 1-350 and re-read 1-350 and 351-700.
 //!
-//! This module rebuilds a compact record of every read the CURRENT turn made, from the **live
+//! This module rebuilds a record of every read the CURRENT turn made, from the **live
 //! transcript** (which the fold never mutates), and renders it as one meta message. The request
 //! assembler appends it on folded requests only: below the budget nothing is elided, so there is
 //! nothing to reconstruct. Because it is derived on every request, it is refreshed after every
 //! read and after every write, and it cannot be folded — it is added after the fold has run.
 //!
-//! It names file + line ranges, which is the supervisor's option 2 on #339: a faithful summary of
-//! the turn's reads, not the read content itself.
+//! #339 follow-up (retest on `c19638af`): naming only the ranges was not enough. The model
+//! re-read the whole file in a second pass — the ledger proved *that* a range had been read but
+//! carried nothing from it, so a range whose body had been folded still looked unread. Worse, at
+//! the answer it said "no range re-read" while the transcript showed every range read twice: it
+//! cannot see its own earlier reads, so it reported memory as fact. Each ledger line therefore
+//! carries the **step** at which the range was read, the **number of times** it was read, and a
+//! deterministic **summary** of what that read contained, and the header states that the ledger —
+//! not memory — is where any report about the turn's reads must come from.
 
 use std::collections::HashMap;
 
@@ -25,6 +31,16 @@ use serde_json::Value;
 /// measured workload; the overflow line still states that they were read, so the model never gains
 /// a "never read" belief from the cap.
 const MAX_FILES: usize = 96;
+
+/// The most range lines one ledger renders. Six chunks per file is the measured shape; this bound
+/// only stops a pathological turn from turning the ledger into a second transcript.
+const MAX_RANGES: usize = 160;
+
+/// How many declarations a per-range summary names before it says "+N more".
+const MAX_SYMBOLS: usize = 5;
+
+/// How much of a range's first body line a summary quotes when it finds no declaration.
+const SUMMARY_QUOTE_CHARS: usize = 72;
 
 /// What one read covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +53,20 @@ enum Coverage {
     Range(usize, usize),
 }
 
+/// One read of one file, as the transcript shows it.
+#[derive(Debug, Clone)]
+struct ReadRecord {
+    coverage: Coverage,
+    /// The tool round (1-based) in which the read was issued.
+    step: usize,
+    /// A deterministic summary of what that read's result contained (`""` when empty).
+    summary: String,
+}
+
 #[derive(Debug, Clone)]
 struct ReadEntry {
     file: String,
-    coverages: Vec<Coverage>,
+    reads: Vec<ReadRecord>,
     written: bool,
 }
 
@@ -59,24 +85,39 @@ pub(crate) fn summary(messages: &[Message]) -> Option<String> {
     let start = jack_dynmem::live_ask_index(messages)?;
     let results = result_index(&messages[start..]);
     let mut entries: Vec<ReadEntry> = Vec::new();
+    let mut step = 0usize;
 
     for message in &messages[start..] {
+        // A step is one assistant round that issued at least one tool call. Every call in the
+        // round shares the step, which is how the model locates an earlier read in its own turn.
+        if message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        {
+            step += 1;
+        }
         for block in &message.content {
             let ContentBlock::ToolUse { id, name, input } = block else {
                 continue;
             };
-            // A failed call is not evidence of a read.
-            let result = match results.get(id.as_str()) {
-                Some((text, false)) => Some(text.as_str()),
-                _ => None,
+            // A failed call, or one whose result never came back, is not evidence of a read.
+            let Some(text) = results.get(id.as_str()).and_then(|(text, is_error)| {
+                if *is_error {
+                    None
+                } else {
+                    Some(text.as_str())
+                }
+            }) else {
+                continue;
             };
             if is_read_tool(name) {
                 let Some(file) = path_of(input) else { continue };
-                let coverage = coverage_of(input, result);
-                push(&mut entries, file, coverage);
+                let coverage = coverage_of(input, Some(text));
+                push(&mut entries, file, coverage, step, summarize(text));
             } else if is_shell_tool(name) {
                 if let Some((file, coverage)) = shell_read(input) {
-                    push(&mut entries, file, coverage);
+                    push(&mut entries, file, coverage, step, summarize(text));
                 }
             } else if is_write_tool(name) {
                 let written =
@@ -197,13 +238,24 @@ fn numbered_range(text: &str) -> Option<(usize, usize)> {
     Some((first?, last?))
 }
 
-fn push(entries: &mut Vec<ReadEntry>, file: String, coverage: Coverage) {
+fn push(
+    entries: &mut Vec<ReadEntry>,
+    file: String,
+    coverage: Coverage,
+    step: usize,
+    summary: String,
+) {
+    let record = ReadRecord {
+        coverage,
+        step,
+        summary,
+    };
     if let Some(entry) = entries.iter_mut().find(|e| e.file == file) {
-        entry.coverages.push(coverage);
+        entry.reads.push(record);
     } else {
         entries.push(ReadEntry {
             file,
-            coverages: vec![coverage],
+            reads: vec![record],
             written: false,
         });
     }
@@ -256,21 +308,154 @@ fn shell_read(input: &Value) -> Option<(String, Coverage)> {
     }
 }
 
+/// A deterministic summary of one read's result: the declarations the range carries, or the first
+/// body line when it declares nothing. It is derived from the transcript result at request time,
+/// so it is faithful to what the read actually returned — no model call, no extra state.
+fn summarize(text: &str) -> String {
+    let mut symbols: Vec<String> = Vec::new();
+    let mut first_body: Option<String> = None;
+    let mut more_symbols = 0usize;
+    for line in text.split('\n') {
+        let body = strip_line_number(line);
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if first_body.is_none() {
+            first_body = Some(trimmed.to_string());
+        }
+        if let Some(symbol) = declaration(trimmed) {
+            if symbols.contains(&symbol) {
+                continue;
+            }
+            if symbols.len() < MAX_SYMBOLS {
+                symbols.push(symbol);
+            } else {
+                more_symbols += 1;
+            }
+        }
+    }
+    if !symbols.is_empty() {
+        let mut out = format!("defines {}", symbols.join(", "));
+        if more_symbols > 0 {
+            out.push_str(&format!(" (+{more_symbols} more)"));
+        }
+        return out;
+    }
+    match first_body {
+        Some(line) => format!("starts \"{}\"", truncate_chars(&line, SUMMARY_QUOTE_CHARS)),
+        None => String::new(),
+    }
+}
+
+/// Drop the `Read` tool's `<n>\t` prefix so a summary quotes the file, not the numbering.
+fn strip_line_number(line: &str) -> &str {
+    match line.split_once('\t') {
+        Some((number, rest)) if number.trim().parse::<usize>().is_ok() => rest,
+        _ => line,
+    }
+}
+
+/// The declaration a body line introduces (`fn parse_wire`, `struct Frame`, `impl Frame`), if any.
+fn declaration(line: &str) -> Option<String> {
+    let mut rest = line.trim_start();
+    for prefix in ["pub(crate) ", "pub(super) ", "pub "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim_start();
+            break;
+        }
+    }
+    for keyword in [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "mod ",
+        "const ",
+        "static ",
+        "type ",
+        "macro_rules! ",
+    ] {
+        let Some(after) = rest.strip_prefix(keyword) else {
+            continue;
+        };
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(format!("{}{name}", keyword.trim_end_matches(' ')));
+    }
+    None
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 fn render(entries: &[ReadEntry]) -> String {
     let mut out = String::from(
         "<read-ledger>\n\
-         Reads you have already made in THIS turn. Do not read a range again just to check \
-         whether you read it — this ledger is that check:\n",
+         Record of the file reads you have ALREADY made in this turn, rebuilt from the live \
+         transcript — including reads whose text has since been folded out of the conversation. \
+         This ledger is authoritative: make any report to the user about what you have read, or \
+         whether you re-read a range, from this ledger, not from memory. Do not read a range \
+         again to check whether you already read it — this ledger is that check.\n",
     );
+    out.push_str(
+        "A line that names two steps was read twice: that range was RE-READ and you do not need \
+         to read it a third time.\n",
+    );
+    let mut rendered = 0usize;
+    let mut omitted_ranges = 0usize;
     for entry in entries.iter().take(MAX_FILES) {
         out.push_str("- ");
         out.push_str(&entry.file);
-        out.push_str(": ");
-        out.push_str(&render_coverage(&entry.coverages));
         if entry.written {
             out.push_str(" (read, then written by you)");
         }
         out.push('\n');
+        let mut groups: Vec<(Coverage, Vec<usize>, String)> = Vec::new();
+        for record in &entry.reads {
+            if let Some(group) = groups.iter_mut().find(|g| g.0 == record.coverage) {
+                group.1.push(record.step);
+                if group.2.is_empty() {
+                    group.2.clone_from(&record.summary);
+                }
+            } else {
+                groups.push((record.coverage, vec![record.step], record.summary.clone()));
+            }
+        }
+        for (coverage, steps, summary) in groups {
+            if rendered >= MAX_RANGES {
+                omitted_ranges += 1;
+                continue;
+            }
+            rendered += 1;
+            out.push_str("  - ");
+            out.push_str(&render_coverage(coverage));
+            out.push_str(": already read at ");
+            out.push_str(&render_steps(&steps));
+            if steps.len() > 1 {
+                out.push_str(&format!(
+                    " ({} reads of this range — you re-read it)",
+                    steps.len()
+                ));
+            }
+            if !summary.is_empty() {
+                out.push_str(" — summary: ");
+                out.push_str(&summary);
+            }
+            out.push('\n');
+        }
     }
     if entries.len() > MAX_FILES {
         out.push_str(&format!(
@@ -278,48 +463,35 @@ fn render(entries: &[ReadEntry]) -> String {
             entries.len() - MAX_FILES
         ));
     }
+    if omitted_ranges > 0 {
+        out.push_str(&format!(
+            "- (+{omitted_ranges} more ranges read earlier this turn)\n"
+        ));
+    }
     out.push_str("</read-ledger>");
     out
 }
 
-fn render_coverage(coverages: &[Coverage]) -> String {
-    if coverages.contains(&Coverage::Whole) {
-        return "whole file".to_string();
+fn render_coverage(coverage: Coverage) -> String {
+    match coverage {
+        Coverage::Whole => "whole file".to_string(),
+        Coverage::From(start) => format!("from line {start}"),
+        Coverage::Range(a, b) if a == b => format!("line {a}"),
+        Coverage::Range(a, b) => format!("lines {a}-{b}"),
     }
-    let mut ranges: Vec<(usize, usize)> = coverages
-        .iter()
-        .filter_map(|c| match c {
-            Coverage::Range(a, b) => Some((*a, *b)),
-            _ => None,
-        })
-        .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+}
+
+fn render_steps(steps: &[usize]) -> String {
+    match steps {
+        [one] => format!("step {one}"),
+        many => {
+            let list = many
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("steps {list}")
         }
-    }
-    let mut parts: Vec<String> = merged
-        .into_iter()
-        .map(|(a, b)| {
-            if a == b {
-                format!("line {a}")
-            } else {
-                format!("lines {a}-{b}")
-            }
-        })
-        .collect();
-    for coverage in coverages {
-        if let Coverage::From(start) = coverage {
-            parts.push(format!("from line {start}"));
-        }
-    }
-    if parts.is_empty() {
-        "read".to_string()
-    } else {
-        parts.join(", ")
     }
 }
 
@@ -362,6 +534,19 @@ mod tests {
         }
     }
 
+    fn failed(id: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_string(),
+                content: Value::String("read failed".to_string()),
+                tool_use_result: None,
+                is_error: true,
+            }],
+            is_meta: false,
+        }
+    }
+
     fn numbered(start: usize, end: usize) -> String {
         (start..=end)
             .map(|n| format!("{n}\tline {n}"))
@@ -370,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_the_ranges_of_a_multi_chunk_read_and_marks_the_write() {
+    fn names_each_range_with_its_step_and_a_summary() {
         let messages = vec![
             text(Role::User, "map wire.rs then write it", false),
             call(
@@ -378,13 +563,19 @@ mod tests {
                 "Read",
                 serde_json::json!({"file_path": "/w/wire.rs", "offset": 1, "limit": 350}),
             ),
-            result("r1", &numbered(1, 350)),
+            result(
+                "r1",
+                "1\tpub fn parse_wire(raw: &str) -> Wire {\n2\t    todo!()\n3\t}",
+            ),
             call(
                 "r2",
                 "Read",
                 serde_json::json!({"file_path": "/w/wire.rs", "offset": 351, "limit": 350}),
             ),
-            result("r2", &numbered(351, 700)),
+            result(
+                "r2",
+                "351\tpub struct Frame {\n352\t    pub id: u32,\n353\t}",
+            ),
             call(
                 "w1",
                 "Write",
@@ -392,11 +583,58 @@ mod tests {
             ),
             result("w1", "wrote 33 entries"),
         ];
-        let text = summary(&messages).expect("a turn that read has a ledger");
+        let ledger = summary(&messages).expect("a turn that read has a ledger");
         assert!(
-            text.contains("- /w/wire.rs: lines 1-700 (read, then written by you)"),
-            "{text}"
+            ledger.contains("- /w/wire.rs (read, then written by you)"),
+            "{ledger}"
         );
+        assert!(
+            ledger.contains(
+                "  - lines 1-350: already read at step 1 — summary: defines fn parse_wire"
+            ),
+            "{ledger}"
+        );
+        assert!(
+            ledger.contains(
+                "  - lines 351-700: already read at step 2 — summary: defines struct Frame"
+            ),
+            "{ledger}"
+        );
+        // The header must say the ledger, not memory, is the record.
+        assert!(ledger.contains("This ledger is authoritative"), "{ledger}");
+        assert!(ledger.contains("not from memory"), "{ledger}");
+    }
+
+    #[test]
+    fn a_range_read_twice_says_so() {
+        // The live retest: six ranged reads, a write, then the same file read again in a second
+        // pass. The answer that followed claimed "no range re-read". The ledger must carry the
+        // multiplicity, because the model cannot see the first pass after the fold.
+        let messages = vec![
+            text(Role::User, "read the whole file once", false),
+            call(
+                "r1",
+                "Read",
+                serde_json::json!({"file_path": "/w/wire.rs", "offset": 1, "limit": 400}),
+            ),
+            result("r1", "1\tpub fn first() {}"),
+            call("w1", "Write", serde_json::json!({"file_path": "/w/map.md"})),
+            result("w1", "wrote"),
+            call(
+                "r2",
+                "Read",
+                serde_json::json!({"file_path": "/w/wire.rs", "offset": 1, "limit": 400}),
+            ),
+            result("r2", "1\tpub fn first() {}"),
+        ];
+        let ledger = summary(&messages).unwrap();
+        assert!(
+            ledger.contains(
+                "lines 1-400: already read at steps 1, 3 (2 reads of this range — you re-read it)"
+            ),
+            "{ledger}"
+        );
+        assert!(ledger.contains("defines fn first"), "{ledger}");
     }
 
     #[test]
@@ -448,9 +686,35 @@ mod tests {
             ),
             result("w1", "wrote"),
         ];
-        let text = summary(&messages).unwrap();
-        assert!(text.contains("lines 1-2093"), "{text}");
-        assert!(text.contains("written by you"), "{text}");
+        let ledger = summary(&messages).unwrap();
+        for (a, b) in [
+            (1, 350),
+            (351, 700),
+            (701, 1050),
+            (1051, 1400),
+            (1401, 1750),
+            (1751, 2093),
+        ] {
+            assert!(
+                ledger.contains(&format!("lines {a}-{b}: already read at ")),
+                "range {a}-{b} missing from\n{ledger}"
+            );
+        }
+        assert!(ledger.contains("written by you"), "{ledger}");
+    }
+
+    #[test]
+    fn a_failed_read_is_not_evidence_of_a_read() {
+        let messages = vec![
+            text(Role::User, "try", false),
+            call(
+                "r1",
+                "Read",
+                serde_json::json!({"file_path": "/w/gone.rs", "offset": 1, "limit": 10}),
+            ),
+            failed("r1"),
+        ];
+        assert!(summary(&messages).is_none());
     }
 
     #[test]
@@ -468,9 +732,9 @@ mod tests {
             ),
             result("new", &numbered(1, 20)),
         ];
-        let text = summary(&messages).unwrap();
-        assert!(text.contains("/w/new.rs"), "{text}");
-        assert!(!text.contains("/w/old.rs"), "{text}");
+        let ledger = summary(&messages).unwrap();
+        assert!(ledger.contains("/w/new.rs"), "{ledger}");
+        assert!(!ledger.contains("/w/old.rs"), "{ledger}");
     }
 
     #[test]
@@ -482,17 +746,23 @@ mod tests {
                 "Bash",
                 serde_json::json!({"command": "sed -n '318,576p' docs/cli.md"}),
             ),
-            result("s1", "body"),
+            result("s1", "# Heading\nsome text"),
             call(
                 "c1",
                 "Bash",
                 serde_json::json!({"command": "cat reports/a.md"}),
             ),
-            result("c1", "one\ntwo"),
+            result("c1", "# Report\none\ntwo"),
         ];
-        let text = summary(&messages).unwrap();
-        assert!(text.contains("docs/cli.md: lines 318-576"), "{text}");
-        assert!(text.contains("reports/a.md: whole file"), "{text}");
+        let ledger = summary(&messages).unwrap();
+        assert!(
+            ledger.contains("docs/cli.md\n  - lines 318-576: already read at step 1 — summary: starts \"# Heading\""),
+            "{ledger}"
+        );
+        assert!(
+            ledger.contains("reports/a.md\n  - whole file: already read at step 2 — summary: starts \"# Report\""),
+            "{ledger}"
+        );
     }
 
     #[test]
@@ -505,7 +775,9 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_ranges_merge() {
+    fn a_partially_overlapping_re_read_keeps_both_ranges_visible() {
+        // Nothing is merged away: a range that was only partly covered before is a distinct
+        // claim, and the model must be able to see which part was new.
         let messages = vec![
             text(Role::User, "read twice", false),
             call(
@@ -521,7 +793,14 @@ mod tests {
             ),
             result("b", &numbered(300, 399)),
         ];
-        let text = summary(&messages).unwrap();
-        assert!(text.contains("lines 1-399"), "{text}");
+        let ledger = summary(&messages).unwrap();
+        assert!(
+            ledger.contains("lines 1-350: already read at step 1"),
+            "{ledger}"
+        );
+        assert!(
+            ledger.contains("lines 300-399: already read at step 2"),
+            "{ledger}"
+        );
     }
 }

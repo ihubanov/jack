@@ -7711,11 +7711,28 @@ mod tests {
                 "request {at} must carry the per-turn read ledger"
             );
             assert!(
-                text.contains("/w/wire.rs: lines 1-2093"),
-                "request {at} must name every range the turn read, got:\n{text}"
+                text.contains("lines 1-2093") || text.contains("lines 1-350"),
+                "request {at} must name the ranges the turn read, got:\n{text}"
+            );
+            // #339 follow-up: naming the range alone was not enough — the model re-read the file
+            // because a range whose body had been folded carried nothing. Each line must say the
+            // step it was read at and summarise what it contained.
+            assert!(
+                text.contains("already read at step 1"),
+                "request {at} must place the first read at its step, got:\n{text}"
             );
             assert!(
-                !text.contains("CHUNK-1 "),
+                text.contains("— summary: starts \"CHUNK-1"),
+                "request {at} must summarise the folded range's content, got:\n{text}"
+            );
+            assert!(
+                text.contains("This ledger is authoritative"),
+                "request {at} must make the ledger the record for process self-reports"
+            );
+            // The summary quotes the folded range's first line, but never the 90-character body
+            // rows: the chunk's text is gone and only the ledger's account of it remains.
+            assert!(
+                !text.contains(&"x".repeat(90)),
                 "request {at} must have folded the first chunk's body — otherwise the ledger is \
                  not what preserves the read fact"
             );
