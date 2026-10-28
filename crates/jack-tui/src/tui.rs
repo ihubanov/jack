@@ -3926,17 +3926,22 @@ mod tests {
             .expect("the transcript pane must be drawn")
             .area;
         let bottom = area.y + area.height - 1;
-        // Drag from the pane's bottom (the live tail) up to its top.
-        ui.on_mouse(MouseHint::Down(area.x, bottom));
-        ui.on_mouse(MouseHint::Drag(area.x + area.width - 1, area.y));
+        // The live tail shows the last `area.height` one-row lines, so the top visible line is
+        // derived rather than assumed (the 40x12 frame leaves a 7-row pane, not 8).
+        let top_line = 40 - area.height as usize;
+        // Drag from the pane's bottom-right (the live tail) up to its top-left: both endpoints
+        // then sit on the first or last cell of their row, so the copy takes those rows whole.
+        ui.on_mouse(MouseHint::Down(area.x + area.width - 1, bottom));
+        ui.on_mouse(MouseHint::Drag(area.x, area.y));
         let before = ui
             .selection
             .lock()
             .unwrap()
             .expect("a drag must open a selection");
         let text_before = ui.selection_text(before);
+        let top = format!("ROW_{top_line:02}");
         assert!(
-            text_before.contains("ROW_32") && text_before.contains("ROW_39"),
+            text_before.contains(&top) && text_before.contains("ROW_39"),
             "the drag must select the visible span: {text_before:?}"
         );
         // Scroll ten rows away from the tail: the endpoints must still name the same text.
