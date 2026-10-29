@@ -293,6 +293,10 @@
           "path": "crates/jack-sandbox/src/egress.rs"
         },
         {
+          "name": "JACK_EMBED_GGUF",
+          "path": "crates/jack-sage/src/embed_server.rs"
+        },
+        {
           "name": "JACK_EMBED_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -371,6 +375,10 @@
         {
           "name": "JACK_LANGUAGE",
           "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_LLAMA_SERVER_BIN",
+          "path": "crates/jack-sage/src/embed_server.rs"
         },
         {
           "name": "JACK_MODEL",

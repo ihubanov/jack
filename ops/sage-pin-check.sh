@@ -7,8 +7,8 @@
 #     JACK_SAGE_BIN=/path/to/sage-gui bash ops/sage-pin-check.sh
 #     bash ops/sage-pin-check.sh --self-test
 #
-# Honesty (the #183 lesson): a pin with no staleness check rots silently — the same
-# shape as m8-gate-staleness. So this exits NON-ZERO on drift, is INDETERMINATE
+# Honesty (the #183 lesson): a pin with no staleness check rots silently. So this
+# exits NON-ZERO on drift, is INDETERMINATE
 # (stated, exit 3) when there is no bundle to inspect, and `--self-test` proves it
 # goes RED on a mismatched bundle instead of only ever printing OK. (exit 3, not 0:
 # a caller VERIFYING a binary it just produced must not read "nothing to check" as a pass.)

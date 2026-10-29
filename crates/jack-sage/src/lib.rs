@@ -53,6 +53,12 @@
 // into the live recall path is a follow-up so this slice cannot churn the recall envelope.
 pub mod embed_tier;
 
+// The **process** half of the same tier (#227): locate the installed llama-server + GGUF,
+// spawn it on loopback with the operator's measured flags, fall back GPU → CPU by probe, and
+// kill+wait it so it cannot outlive Jack. Node-singleton wiring lives in jack-cli's
+// sage_node.rs (core's in-flight file for #364/#227) and is a follow-up to this slice.
+pub mod embed_server;
+
 mod client;
 mod hooks;
 mod http;
