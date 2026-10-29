@@ -582,6 +582,25 @@ production's cadence; it does not claim per-turn shedding, which rows 1 and 4 ru
 `rss_kb` is recorded for context and is not the assertion (allocator retention makes RSS a noisy
 quantity; the assertion is on retained payload bytes, the quantity the release controls).
 
+# Provenance — dynmem — the resident ledger covers tool-USE input bodies (#277, R1)
+
+**Jack's own design, measured on Jack.** Every row was read or run at the revision named in it.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-29 | **At `5447e0d5` the resident ledger was blind to a tool-use input body.** `block_payload_bytes` returned `0` for every block that was not a `ToolResult` (`_ => 0`), and `evict_resident_payloads` matched only `ToolResult` and `continue`d everything else. A `Write`/`Edit` body is the very next thing `input.get("content")` reads, so it was retained for the whole session, counted zero, and never evicted — a class of growth the budget was structurally unable to see: it could read green while memory grew. | Read at `5447e0d5`: `crates/jack-dynmem/src/resident.rs:120-129` (the counting match) and `:162-175` (the eviction match); the retained body is `crates/jack-tools/src/write.rs:82` (`input.get("content")`), whose schema marks it a string at `:65-75`. | — | — |
+| 2026-10-29 | **Count, eviction and `evicted_bytes` are one predicate, net of the stub.** `shrink_stub` is the only place that decides whether a stub is applied; `block_payload_bytes` measures with it, the pass applies it, and `ResidentStats::before_bytes − evicted_bytes == after_bytes` holds for every block shape. Keys, numbers and sub-threshold values are neither counted nor rewritten (a counted-but-unevictable byte would make `budget_bytes` unreachable). | Covered by `jack-dynmem::resident::tests::the_counter_equals_what_an_isolated_eviction_frees` (small result, large result, already-stubbed, `Write` with a large `content`, tool-use with only a small `file_path`): the ledger equals what an isolated eviction of that exact block frees, and the pass's books balance. | — | — |
+| 2026-10-29 | **A stub is applied only when it is strictly smaller.** The previous flat `MIN_EVICT_BYTES = 512` sat below the stub's own cost (`stub_head_bytes = 2 048` plus marker): a 512–2 150-byte payload "stubbed" to something *larger*, freed 0, and was still tagged, after which it could never be evicted again — the same count≠evict error one level down. The stub builder now refuses a non-shrinking rewrite, and the floor is derived from the default head. | Covered by `resident::tests::a_stub_that_would_grow_the_payload_is_not_applied` (a 600-byte text beside a large one under a 2 048-char head comes back byte-identical, untagged) and `a_second_pass_is_idempotent`. | — | — |
+| 2026-10-29 | **A tool-use input body is stubbed like a tool result.** The large string leaves of `input` — at any nesting depth — are rewritten to a head-plus-marker locator; every key keeps its name and its JSON type (a stubbed value stays a string), and the block keeps its id and its pairing with its `tool_result`. The wire history therefore stays schema-valid for the tool it names. | Covered by `resident::tests::a_tool_use_input_body_is_stubbed_and_its_schema_survives` (`file_path` untouched, `content` still a string, id preserved) and `a_second_pass_never_re_stubs_a_tool_use_body`. | — | — |
+| 2026-10-29 | **The bound is non-vacuous for this class.** A `Write`-heavy driver under a 2 MiB budget stays under it with the release, and the disabled control arm exceeds it — the count cannot be zero, or the control would pass vacuously. | Covered by `jack-core::dynmem::resident_growth_tests::write_bodies_are_bounded_and_the_count_is_non_vacuous`. | — | — |
+| 2026-10-29 | **The witness harness has a `write` arm and can FAIL where it used to shrug.** `read` (tool results) and `write` (tool-use bodies) both run; the verdict is the worse. A series whose payload GREW with no release is FAIL — an uncounted or unevictable class — while a flat series with no drop stays INCONCLUSIVE. | `ops/dynmem_resident_budget.py --self-test`, run at `5447e0d5`+this change: bounded-with-drop PASS, planted-growth FAIL, growth-no-release FAIL, flat no-drop INCONCLUSIVE, too-few-prompts INCONCLUSIVE, arm aggregation PASS<INCONCLUSIVE<FAIL. | — | — |
+
+**Scope of this slice / non-coverage.** The Rust rows are *asserted by* the named tests; they are
+not claimed to have run here (this machine does not build). The `read` arm's numbers shift slightly
+because the ledger is net of the stub, not gross; the drop requirement and the limit comparison are
+unchanged. The harness still runs at a REDUCED budget — it proves the mechanism and the bound, not
+the shipped 64 MiB default's value.
+
 # Provenance — dynmem — the sub-agent fold (#346)
 
 **Jack's own design, measured on Jack.** Every row here was read or run at `e6137ee6` — the

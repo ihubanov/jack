@@ -4,7 +4,8 @@
 //! recalled-memory attachment for the duration of one request and returns a *copy*. Nothing ever
 //! shrinks the **resident** conversation (`Vec<Message>`), so the live process keeps the full content
 //! of every past tool result — including a Read tool's base64 image and a document Read's binary
-//! `tool_use_result` — for the whole session. That is the leak measured on the sibling harness
+//! `tool_use_result` — and of every past tool-use **input body** (a `Write`'s `content`, an
+//! `Edit`'s replacement text) for the whole session. That is the leak measured on the sibling harness
 //! (0.9 → 1.5–2.5 GB RSS over 13.5 h, with helper children at 20–34 MB), and Jack's shape is the
 //! same: [`crate::virtualize`] doc says the fold is a copy, while `jack-cli`'s interactive loop
 //! assigns `history = result.messages` and keeps every byte.
@@ -22,14 +23,31 @@
 //!
 //! # What is released, and what is not
 //!
-//! Eviction replaces the payload of an **old** `tool_result` block with a small, honest stub that
-//! names the evicted size and says the full content is in the session transcript: the leading text
-//! ([`ResidentLimits::stub_head_bytes`]) survives so the model still sees what the result began
-//! with, an image/document block becomes a one-line text marker, and a document Read's
-//! transcript-only `tool_use_result` is dropped from memory. **Message structure is never changed**:
-//! no message is removed, roles and tool-use ids stay paired, and the last
+//! Eviction replaces the payload of an **old** block with a small, honest stub that names the
+//! evicted size and says the full content is in the session transcript. Two kinds of block carry
+//! payload, and the same oldest-first pass releases both:
+//!
+//! * a `tool_result` — the leading text ([`ResidentLimits::stub_head_bytes`]) survives so the model
+//!   still sees what the result began with, an image/document block becomes a one-line text marker,
+//!   and a document Read's transcript-only `tool_use_result` is dropped from memory;
+//! * a `tool_use` — the large **string values** inside its `input` (a `Write`'s `content`, an
+//!   `Edit`'s `old_string`/`new_string`, at any nesting depth) are rewritten the same way, keeping
+//!   their head as a locator. **Every key keeps its name and its JSON type** — a stubbed value stays
+//!   a string — so the replayed history remains schema-valid for the tool it names.
+//!
+//! **Message structure is never changed**: no message is removed, roles and the `tool_use` id →
+//! `tool_result` pairing stay intact (only a body is rewritten), and the last
 //! [`ResidentLimits::keep_recent`] messages are never touched (aligned with the fold's
 //! [`crate::virtualize::DEFAULT_TAIL`], so the release boundary and the wire's verbatim tail agree).
+//!
+//! # The measurement is the release's own unit
+//!
+//! [`block_payload_bytes`] counts exactly what the pass can free: a `tool_result`'s wire content and
+//! transcript-only binary, plus a `tool_use` input's **stubbable string values**. Keys, punctuation
+//! and non-string scalars are not counted, because the pass cannot free them. A counted byte that
+//! cannot be evicted makes `budget_bytes` unreachable and turns the bound into a permanent false
+//! red; an uncounted byte that can be evicted makes the bound blind to real growth. Count unit =
+//! evict unit.
 //!
 //! The **on-disk transcript is untouched**: the caller writes the full turn to the session file
 //! before the next turn starts, and the release only ever mutates the in-memory copy. `--resume`
@@ -46,9 +64,10 @@ use serde_json::{json, Value};
 
 use jack_provider::{ContentBlock, Message};
 
-/// Default resident **payload** budget: bytes of tool-result content (text + image/document base64 +
-/// a document Read's transcript-only binary) that one session may keep in memory. Above it, the
-/// oldest payloads are stubbed. 64 MiB bounds a heavy session without touching recent context.
+/// Default resident **payload** budget: bytes of tool payload (a `tool_result`'s text +
+/// image/document base64 + a document Read's transcript-only binary, and a `tool_use` input's
+/// stubbable string values) that one session may keep in memory. Above it, the oldest payloads are
+/// stubbed. 64 MiB bounds a heavy session without touching recent context.
 pub const DEFAULT_RESIDENT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default number of trailing messages the release never touches — matches the fold's verbatim tail
@@ -58,9 +77,13 @@ pub const DEFAULT_RESIDENT_KEEP_RECENT: usize = 16;
 /// Default number of leading **bytes** of an evicted text result kept as a locator.
 pub const DEFAULT_RESIDENT_STUB_HEAD_BYTES: usize = 2_048;
 
-/// Payloads smaller than this are not worth stubbing; the release skips them rather than churn a
-/// short result into a marker for a handful of bytes.
-pub const MIN_EVICT_BYTES: usize = 512;
+/// Payload floor: values smaller than this are not worth stubbing, and the release skips them
+/// rather than churn a short result into a marker. It is derived from the **default** stub head so
+/// a stub can never be bigger than the value it replaces (#277 R1 defect: a flat 512 floor sat
+/// below the stub's own cost, so a 512–2 150-byte payload stubbed *larger*, was tagged, and could
+/// never be evicted again). Correctness for any `ResidentLimits::stub_head_bytes` override comes
+/// from [`shrink_stub`]'s positive-shrinkage guard, not from this floor.
+pub const MIN_EVICT_BYTES: usize = DEFAULT_RESIDENT_STUB_HEAD_BYTES + 256;
 
 /// The prefix every stub carries, so a repeated release pass recognizes (and skips) it.
 pub const RESIDENT_EVICTED_TAG: &str = "[jack: elided from resident memory";
@@ -70,7 +93,8 @@ pub const RESIDENT_EVICTED_TAG: &str = "[jack: elided from resident memory";
 /// [`DEFAULT_RESIDENT_STUB_HEAD_BYTES`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResidentLimits {
-    /// Byte budget for retained tool-result payloads. `0` disables the release entirely.
+    /// Byte budget for retained tool payloads (results and tool-use input bodies). `0` disables
+    /// the release entirely.
     pub budget_bytes: usize,
     /// How many trailing messages are never touched.
     pub keep_recent: usize,
@@ -103,9 +127,9 @@ impl ResidentLimits {
 /// What one release pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResidentStats {
-    /// Retained tool-result payload bytes before the pass.
+    /// Releasable tool-payload bytes before the pass.
     pub before_bytes: usize,
-    /// Retained tool-result payload bytes after the pass.
+    /// Releasable tool-payload bytes after the pass.
     pub after_bytes: usize,
     /// How many messages had at least one payload stubbed.
     pub evicted_messages: usize,
@@ -113,41 +137,61 @@ pub struct ResidentStats {
     pub evicted_bytes: usize,
 }
 
-/// The bytes one tool result keeps in memory (its wire content plus the transcript-only
-/// `tool_use_result`). Counted **without allocating**: string lengths are summed directly, so
-/// measuring a multi-megabyte image does not copy it.
+/// The bytes one block **can still give back** to the release, measured in the release's own unit:
+/// [`stub_value`] / [`stub_input_strings`] are literally what computes it. For a `tool_result` that
+/// is what stubbing its wire content would free plus the whole transcript-only `tool_use_result`;
+/// for a `tool_use` it is the string leaves inside `input` that a stub would shrink.
+///
+/// The ledger is net of the stub, and it is the **same predicate the pass applies** (#277 R1): a
+/// byte counted here is a byte the pass frees, and a byte the pass cannot free (a key, a number, a
+/// sub-threshold value) is not counted. Gross counting would make `budget_bytes` unreachable; blind
+/// counting (the old `_ => 0`) let the budget read green while memory grew.
 #[must_use]
-pub fn block_payload_bytes(block: &ContentBlock) -> usize {
+pub fn block_payload_bytes(block: &ContentBlock, stub_head_bytes: usize) -> usize {
     match block {
         ContentBlock::ToolResult {
             content,
             tool_use_result,
             ..
-        } => value_bytes(content) + tool_use_result.as_ref().map_or(0, |v| value_bytes(v) + 16),
+        } => {
+            stub_value(content, stub_head_bytes).1
+                + tool_use_result.as_ref().map_or(0, |v| value_bytes(v) + 16)
+        }
+        // #277 R1: a `Write`/`Edit` **input body** is retained for the whole session and used to be
+        // counted as zero, so the budget could read green while memory grew.
+        ContentBlock::ToolUse { input, .. } => input_payload_bytes(input, stub_head_bytes),
         _ => 0,
     }
 }
 
-/// The bytes one message keeps in memory as tool-result payload (0 for a message with none).
+/// The releasable tool payload of one message (0 for a message with none).
 #[must_use]
-pub fn message_payload_bytes(message: &Message) -> usize {
-    message.content.iter().map(block_payload_bytes).sum()
+pub fn message_payload_bytes(message: &Message, stub_head_bytes: usize) -> usize {
+    message
+        .content
+        .iter()
+        .map(|block| block_payload_bytes(block, stub_head_bytes))
+        .sum()
 }
 
-/// The bytes a whole history keeps in memory as tool-result payload — the quantity the release
-/// bounds, and the quantity the #277 measurement records per turn.
+/// The releasable tool payload of a whole history — the quantity the release bounds, and the
+/// quantity the #277 measurement records per turn.
 #[must_use]
-pub fn retained_payload_bytes(history: &[Message]) -> usize {
-    history.iter().map(message_payload_bytes).sum()
+pub fn retained_payload_bytes(history: &[Message], stub_head_bytes: usize) -> usize {
+    history
+        .iter()
+        .map(|message| message_payload_bytes(message, stub_head_bytes))
+        .sum()
 }
 
-/// Release old tool-result payloads until the history is within `limits.budget_bytes`.
+/// Release old tool payloads until the history is within `limits.budget_bytes`.
 ///
 /// Oldest-first, never inside the last `limits.keep_recent` messages. A zero budget is a no-op
 /// (the disabled control). Message structure is preserved: blocks are rewritten in place, never
-/// removed, and tool-use / tool-result pairings are untouched.
+/// removed, and a `tool_use` keeps its id and its pairing with its `tool_result` — only its input
+/// **body** is stubbed, the same way a tool result's body is.
 pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) -> ResidentStats {
-    let before_bytes = retained_payload_bytes(history);
+    let before_bytes = retained_payload_bytes(history, limits.stub_head_bytes);
     let mut stats = ResidentStats {
         before_bytes,
         after_bytes: before_bytes,
@@ -165,27 +209,28 @@ pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) 
             if running <= limits.budget_bytes {
                 break 'outer;
             }
-            let ContentBlock::ToolResult {
-                content,
-                tool_use_result,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            let freed = {
-                let mut freed = 0usize;
-                let payload = value_bytes(content);
-                if payload >= MIN_EVICT_BYTES && !value_is_stub(content) {
-                    *content = stub_value(content, limits.stub_head_bytes);
-                    freed += payload.saturating_sub(value_bytes(content));
+            let freed = match block {
+                ContentBlock::ToolResult {
+                    content,
+                    tool_use_result,
+                    ..
+                } => {
+                    let (stubbed, mut freed) = stub_value(content, limits.stub_head_bytes);
+                    if freed > 0 {
+                        *content = stubbed;
+                    }
+                    if let Some(binary) = tool_use_result.take() {
+                        // Transcript-only (never sent): dropping it from memory costs the model
+                        // nothing, so it is released whatever its size.
+                        freed += value_bytes(&binary) + 16;
+                    }
+                    freed
                 }
-                if let Some(binary) = tool_use_result.take() {
-                    // Transcript-only (never sent): dropping it from memory costs the model nothing,
-                    // so it is released whatever its size.
-                    freed += value_bytes(&binary) + 16;
+                // The input **body** is stubbed; the block, its id and its pairing survive.
+                ContentBlock::ToolUse { input, .. } => {
+                    stub_input_strings(input, limits.stub_head_bytes)
                 }
-                freed
+                _ => 0,
             };
             if freed > 0 {
                 running = running.saturating_sub(freed);
@@ -197,8 +242,74 @@ pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) 
             }
         }
     }
-    stats.after_bytes = retained_payload_bytes(history);
+    stats.after_bytes = retained_payload_bytes(history, limits.stub_head_bytes);
     stats
+}
+
+/// The bytes a stub would free from one **string leaf**. `Some` only when the stub is strictly
+/// smaller than the text — the single predicate shared by the counter, the eviction pass and
+/// `ResidentStats`: a byte counted is a byte the pass frees, both net of the stub.
+fn shrink_stub(text: &str, head_chars: usize, original_bytes: usize) -> Option<String> {
+    if text.contains(RESIDENT_EVICTED_TAG) {
+        return None;
+    }
+    let tag = RESIDENT_EVICTED_TAG;
+    let head = stub_head(text, head_chars);
+    let elided = original_bytes.saturating_sub(head.len());
+    let stub =
+        format!("{head}\n{tag}: {elided} bytes — the full result is in the session transcript]");
+    (stub.len() < text.len()).then_some(stub)
+}
+
+/// Bytes [`shrink_stub`] would free from this string leaf right now (0 if it is already a stub).
+fn string_saving(s: &str, head_chars: usize) -> usize {
+    s.len()
+        .saturating_sub(shrink_stub(s, head_chars, s.len()).map_or(s.len(), |stub| stub.len()))
+}
+
+/// The releasable bytes of a tool-use `input`: its string leaves only. Keys, numbers and
+/// sub-threshold values are **not** counted — the pass never rewrites them, and counting a byte it
+/// cannot free would make `budget_bytes` unreachable (the #277 R1 ruling: counted ⇒ evictable).
+fn input_payload_bytes(input: &Value, head_chars: usize) -> usize {
+    match input {
+        Value::String(s) => string_saving(s, head_chars),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| input_payload_bytes(item, head_chars))
+            .sum(),
+        Value::Object(map) => map
+            .values()
+            .map(|value| input_payload_bytes(value, head_chars))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Stub the large **string leaves** of a tool-use `input`, in place. A leaf keeps its head as a
+/// locator and gains the eviction marker; it stays a `Value::String`, and the surrounding objects
+/// keep every key and every type, so the replayed tool call stays schema-valid and the block keeps
+/// its id → `tool_result` pairing. Returns the bytes freed.
+fn stub_input_strings(input: &mut Value, head_chars: usize) -> usize {
+    match input {
+        Value::String(s) => {
+            let original = s.len();
+            let Some(stub) = shrink_stub(s, head_chars, original) else {
+                return 0;
+            };
+            let freed = original - stub.len();
+            *s = stub;
+            freed
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| stub_input_strings(item, head_chars))
+            .sum(),
+        Value::Object(map) => map
+            .values_mut()
+            .map(|value| stub_input_strings(value, head_chars))
+            .sum(),
+        _ => 0,
+    }
 }
 
 /// The leading `max_chars` characters of `s`, cut on a char boundary.
@@ -210,74 +321,101 @@ fn stub_head(s: &str, max_chars: usize) -> &str {
 }
 
 /// Rewrite a tool result's wire content into a small, honest stub that keeps its leading text.
-fn stub_value(value: &Value, head_chars: usize) -> Value {
-    let tag = RESIDENT_EVICTED_TAG;
+/// Returns `(value, bytes freed)`. When the rewrite would not be strictly smaller — a short text, a
+/// tiny image, an already-stubbed block — the value comes back **unchanged** with 0, so a payload
+/// can never be tagged into permanent un-evictability by a stub that grew it (#277 R1).
+fn stub_value(value: &Value, head_chars: usize) -> (Value, usize) {
     match value {
-        Value::String(s) => Value::String(stub_text(s, head_chars, s.len())),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| stub_element(item, head_chars))
-                .collect(),
-        ),
-        other => {
-            let bytes = value_bytes(other);
-            if bytes < MIN_EVICT_BYTES || value_is_stub(other) {
-                other.clone()
+        Value::String(s) => match shrink_stub(s, head_chars, s.len()) {
+            Some(stub) => {
+                let freed = s.len() - stub.len();
+                (Value::String(stub), freed)
+            }
+            None => (value.clone(), 0),
+        },
+        Value::Array(items) => {
+            let mut freed = 0usize;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let (stubbed, saving) = stub_element(item, head_chars);
+                freed += saving;
+                out.push(stubbed);
+            }
+            if freed == 0 {
+                (value.clone(), 0)
             } else {
-                Value::String(format!(
-                    "{tag}: {bytes} bytes — the full result is in the session transcript]"
-                ))
+                (Value::Array(out), freed)
             }
         }
+        other => stub_scalar(other),
     }
 }
 
-/// One element of a tool result's content array.
-fn stub_element(item: &Value, head_chars: usize) -> Value {
-    let tag = RESIDENT_EVICTED_TAG;
+/// A non-string, non-array tool-result payload: a marker when that is strictly smaller.
+fn stub_scalar(value: &Value) -> (Value, usize) {
+    let bytes = value_bytes(value);
+    if bytes < MIN_EVICT_BYTES || value_is_stub(value) {
+        return (value.clone(), 0);
+    }
+    let marker = Value::String(format!(
+        "{RESIDENT_EVICTED_TAG}: {bytes} bytes — the full result is in the session transcript]"
+    ));
+    let freed = bytes.saturating_sub(value_bytes(&marker));
+    if freed == 0 {
+        (value.clone(), 0)
+    } else {
+        (marker, freed)
+    }
+}
+
+/// One element of a tool result's content array: `(value, bytes freed)`, unchanged when not smaller.
+fn stub_element(item: &Value, head_chars: usize) -> (Value, usize) {
     let kind = item.get("type").and_then(Value::as_str);
+    let marker = |text: String| json!({ "type": "text", "text": text });
     match kind {
         Some(k @ ("image" | "document")) => {
             let bytes = value_bytes(item);
-            json!({
-                "type": "text",
-                "text": format!(
-                    "{tag}: {k} ({bytes} bytes) — the full result is in the session transcript]"
-                ),
-            })
+            let stubbed = marker(format!(
+                "{RESIDENT_EVICTED_TAG}: {k} ({bytes} bytes) — the full result is in the session transcript]"
+            ));
+            let freed = bytes.saturating_sub(value_bytes(&stubbed));
+            if freed == 0 {
+                (item.clone(), 0)
+            } else {
+                (stubbed, freed)
+            }
         }
         Some("text") => {
             let Some(text) = item.get("text").and_then(Value::as_str) else {
-                return item.clone();
+                return (item.clone(), 0);
             };
-            if value_is_stub(item) {
-                return item.clone();
+            let Some(stub) = shrink_stub(text, head_chars, text.len()) else {
+                return (item.clone(), 0);
+            };
+            let stubbed = marker(stub);
+            let freed = value_bytes(item).saturating_sub(value_bytes(&stubbed));
+            if freed == 0 {
+                (item.clone(), 0)
+            } else {
+                (stubbed, freed)
             }
-            json!({ "type": "text", "text": stub_text(text, head_chars, text.len()) })
         }
         _ => {
             let bytes = value_bytes(item);
             if bytes < MIN_EVICT_BYTES || value_is_stub(item) {
-                item.clone()
+                return (item.clone(), 0);
+            }
+            let stubbed = marker(format!(
+                "{RESIDENT_EVICTED_TAG}: {bytes} bytes — the full result is in the session transcript]"
+            ));
+            let freed = bytes.saturating_sub(value_bytes(&stubbed));
+            if freed == 0 {
+                (item.clone(), 0)
             } else {
-                json!({
-                    "type": "text",
-                    "text": format!(
-                        "{tag}: {bytes} bytes — the full result is in the session transcript]"
-                    ),
-                })
+                (stubbed, freed)
             }
         }
     }
-}
-
-/// A text stub: the first `head_chars` characters, then a marker naming the evicted size.
-fn stub_text(text: &str, head_chars: usize, original_bytes: usize) -> String {
-    let tag = RESIDENT_EVICTED_TAG;
-    let head = stub_head(text, head_chars);
-    let elided = original_bytes.saturating_sub(head.len());
-    format!("{head}\n{tag}: {elided} bytes — the full result is in the session transcript]")
 }
 
 /// Whether this value already carries the eviction marker (so a second pass does not re-stub it).
@@ -339,6 +477,22 @@ mod tests {
                 id: id.into(),
                 name: "Read".into(),
                 input: json!({ "path": "x" }),
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// A `Write` tool call whose input carries a big `content` body — the #277 R1 payload.
+    fn write_tool_use(id: &str, body_bytes: usize) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "Write".into(),
+                input: json!({
+                    "file_path": "/tmp/out.txt",
+                    "content": "w".repeat(body_bytes),
+                }),
             }],
             is_meta: false,
         }
@@ -454,6 +608,164 @@ mod tests {
             panic!("structure preserved");
         };
         assert!(tool_use_result.is_none());
+    }
+
+    /// What the SHIPPED pass frees from exactly this block, in isolation (budget 1 byte, nothing
+    /// kept) — not a second formula that could drift from the first.
+    fn isolated_free(block: &ContentBlock) -> usize {
+        let mut history = vec![Message {
+            role: Role::Assistant,
+            content: vec![block.clone()],
+            is_meta: false,
+        }];
+        evict_resident_payloads(&mut history, limits(1, 0)).evicted_bytes
+    }
+
+    fn tool_result_block(content: Value, tool_use_result: Option<Value>) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            content,
+            tool_use_result,
+            is_error: false,
+        }
+    }
+
+    #[test]
+    fn the_counter_equals_what_an_isolated_eviction_frees() {
+        // #277 R1, point 2: one unit for count, evict and freed. A counted byte the pass cannot
+        // free would make `budget_bytes` unreachable; an uncounted byte it can free made this whole
+        // class invisible (it used to read 0 for a multi-megabyte Write body).
+        let head = 256;
+        let already_stubbed = stub_value(&json!("t".repeat(8_192)), head).0;
+        let shapes = [
+            ("small result", tool_result_block(json!("short"), None)),
+            (
+                "large result",
+                tool_result_block(
+                    Value::Array(vec![
+                        json!({ "type": "text", "text": "t".repeat(16_384) }),
+                        json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": "image/png",
+                                        "data": "A".repeat(65_536) },
+                        }),
+                    ]),
+                    Some(json!([{ "type": "pdf", "file": { "data": "A".repeat(4_096) } }])),
+                ),
+            ),
+            (
+                "already-stubbed result",
+                tool_result_block(already_stubbed, None),
+            ),
+            (
+                "Write with a large content body",
+                ContentBlock::ToolUse {
+                    id: "w".into(),
+                    name: "Write".into(),
+                    input: json!({ "file_path": "/tmp/out.txt", "content": "w".repeat(65_536) }),
+                },
+            ),
+            (
+                "tool-use with only a small file_path",
+                ContentBlock::ToolUse {
+                    id: "r".into(),
+                    name: "Read".into(),
+                    input: json!({ "file_path": "img.png" }),
+                },
+            ),
+        ];
+        for (name, block) in &shapes {
+            assert_eq!(
+                block_payload_bytes(block, head),
+                isolated_free(block),
+                "{name}: the ledger must equal the pass, not approximate it"
+            );
+            // And the pass's own books balance: what it says it freed is what the ledger lost.
+            let mut h = vec![Message {
+                role: Role::Assistant,
+                content: vec![block.clone()],
+                is_meta: false,
+            }];
+            let stats = evict_resident_payloads(&mut h, limits(1, 0));
+            assert_eq!(
+                stats.after_bytes,
+                stats.before_bytes - stats.evicted_bytes,
+                "{name}: before − freed must equal after: {stats:?}"
+            );
+        }
+        // And the class that used to be invisible is now measured.
+        let write = &shapes[3].1;
+        assert!(
+            block_payload_bytes(write, head) > 60_000,
+            "a large Write body must be counted, not zero"
+        );
+        assert_eq!(message_payload_bytes(&tool_use("s1"), head), 0);
+    }
+
+    #[test]
+    fn a_stub_that_would_grow_the_payload_is_not_applied() {
+        // #277 R1 defect: with a 2 048-char head, the stub builder kept a 600-byte text whole and
+        // appended the marker, so the "stub" was larger, freed 0, and STILL tagged the block —
+        // after which it could never be evicted. The guard is positive shrinkage, not a size floor.
+        let mut h = vec![tool_result("big", 16_384, 0), tool_result("small", 600, 0)];
+        let small_before = h[1].content[0].clone();
+        let big_head = ResidentLimits {
+            budget_bytes: 1,
+            keep_recent: 0,
+            stub_head_bytes: 2_048,
+        };
+        let stats = evict_resident_payloads(&mut h, big_head);
+        assert!(
+            stats.evicted_bytes > 0,
+            "the big payload is released: {stats:?}"
+        );
+        assert_eq!(
+            h[1].content[0], small_before,
+            "a stub that would grow the value leaves it byte-identical — never tagged"
+        );
+    }
+
+    #[test]
+    fn a_tool_use_input_body_is_stubbed_and_its_schema_survives() {
+        let mut h = vec![write_tool_use("w1", 65_536), user_text("hi")];
+        let stats = evict_resident_payloads(&mut h, limits(1_000, 0));
+        assert!(
+            stats.evicted_bytes >= 65_000,
+            "the input body must be released: {stats:?}"
+        );
+        assert_eq!(
+            stats.after_bytes, 0,
+            "nothing releasable is left: {stats:?}"
+        );
+        let ContentBlock::ToolUse { id, name, input } = &h[0].content[0] else {
+            panic!("the block itself, and its type, survive");
+        };
+        assert_eq!(id, "w1", "the id still pairs with its tool_result");
+        assert_eq!(name, "Write");
+        let content = input
+            .get("content")
+            .expect("a required key is never dropped")
+            .as_str()
+            .expect("its JSON type is still a string");
+        assert!(
+            content.starts_with("wwww"),
+            "the head survives as a locator"
+        );
+        assert!(content.contains(RESIDENT_EVICTED_TAG));
+        assert_eq!(
+            input["file_path"], "/tmp/out.txt",
+            "a short sibling key is untouched"
+        );
+    }
+
+    #[test]
+    fn a_second_pass_never_re_stubs_a_tool_use_body() {
+        let mut h = vec![write_tool_use("w1", 65_536)];
+        evict_resident_payloads(&mut h, limits(1_000, 0));
+        let once = h.clone();
+        let stats = evict_resident_payloads(&mut h, limits(1_000, 0));
+        assert_eq!(h, once, "an already-stubbed input is skipped");
+        assert_eq!(stats.evicted_bytes, 0);
     }
 
     #[test]

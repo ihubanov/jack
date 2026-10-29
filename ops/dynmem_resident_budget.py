@@ -13,6 +13,15 @@ accumulated" — it would report a bound that was never under pressure. PASS the
 least one observed DROP (`pre > post`) AND every post-drop sample under the limit. No drop is
 INCONCLUSIVE, not PASS: a harness that cannot reach the informative branch must not go green.
 
+THE GROWTH-WITH-NO-RELEASE FAIL (#277 R1).  "No drop" has a second cause that must NOT be waved
+through as inconclusive: the payload grows but nothing is ever released, because the class is not
+counted (the pre-#277 `Write`/`Edit` input body: retained, counted zero — the gate could read green
+while memory grew) or because every counted byte is unevictable. Growth with no release is FAIL.
+
+THE TWO ARMS.  `read` alternates a large text Read and a large image Read (tool-RESULT payload);
+`write` asks for a `Write` whose `content` is the payload (tool-USE input body, R1's class). Both
+run by default; the verdict is the worst arm. `--scenario read|write` runs one.
+
 WHY A REDUCED BUDGET.  The shipped budget is 64 MiB, which a CI run cannot cross in a bounded
 number of prompts. `--budget-kib` lowers it so the pass is REACHABLE here; the mechanism and the
 bound are what this witnesses, not the default's value. The line says `budget_kib=` on its face.
@@ -24,6 +33,7 @@ so at most 17 messages exist and `keep_recent` is 16 — nothing is ever evictab
 
 USAGE
   ops/dynmem-resident-budget.sh --binary ./bin/jack [--turns 12] [--budget-kib 20480]
+  ops/dynmem-resident-budget.sh --binary ./bin/jack --scenario write [--turns 10]
   ops/dynmem-resident-budget.sh --self-test      # analyzer only: proves the FAIL path can fire
 
 EXIT  0 PASS · 1 FAIL · 2 INCONCLUSIVE · 3 harness error (bad binary, no samples, stub down)
@@ -42,8 +52,12 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEXT_BYTES = 1_200_000
+WRITE_BYTES = 1_200_000
 PNG_SIDE = 600
 PREFIX = "RESIDENT-STATS"
+# A `Write` body is one message per prompt (not a tool result), so the write arm needs fewer
+# prompts to cross the same budget; 10 still clears `keep_recent=16` (~4 prompts) twice over.
+WRITE_TURNS_DEFAULT = 10
 
 
 # --------------------------------------------------------------------------- payload generation
@@ -85,11 +99,18 @@ def make_png(path: str, side: int = PNG_SIDE) -> None:
 
 # --------------------------------------------------------------------------- stub model server
 class Stub:
-    """Serves `tool_use` then `end_turn` per prompt; alternates a text Read and an image Read."""
+    """Serves `tool_use` then `end_turn` per prompt.
 
-    def __init__(self, text_path: str, png_path: str):
+    `read` alternates a large text Read and a large image Read (tool-RESULT payload); `write`
+    asks for a `Write` whose `content` is the payload (tool-USE **input body** — the class #277 R1
+    found retained-for-the-session, counted zero, never evicted).
+    """
+
+    def __init__(self, scenario: str, text_path: str, png_path: str, write_dir: str):
+        self.scenario = scenario
         self.text_path = text_path
         self.png_path = png_path
+        self.write_dir = write_dir
         self.served = 0
         self.lock = threading.Lock()
 
@@ -99,9 +120,18 @@ class Stub:
             self.served += 1
         turn = idx // 2  # two model calls per prompt: one tool turn, one text turn
         if idx % 2 == 0:
+            if self.scenario == "write":
+                # A NEW path each turn: Write's §1 read-before-write applies only to an existing file.
+                path = os.path.join(self.write_dir, f"out-{turn}.txt")
+                return _sse_tool_use(
+                    f"toolu_{idx}",
+                    path,
+                    name="Write",
+                    input_obj={"file_path": path, "content": "w" * WRITE_BYTES},
+                )
             path = self.text_path if turn % 2 == 0 else self.png_path
             return _sse_tool_use(f"toolu_{idx}", path)
-        return _sse_text("read it")
+        return _sse_text("read it" if self.scenario == "read" else "wrote it")
 
     @property
     def prompts_served(self) -> int:
@@ -134,8 +164,8 @@ def _start(model="stub-model"):
     )
 
 
-def _sse_tool_use(tool_id: str, path: str) -> bytes:
-    partial = json.dumps({"file_path": path})
+def _sse_tool_use(tool_id: str, path: str, name: str = "Read", input_obj=None) -> bytes:
+    partial = json.dumps(input_obj if input_obj is not None else {"file_path": path})
     return _sse(
         [
             _start(),
@@ -143,7 +173,12 @@ def _sse_tool_use(tool_id: str, path: str) -> bytes:
                 "content_block_start",
                 {
                     "type": "content_block_start",
-                    "content_block": {"type": "tool_use", "id": tool_id, "name": "Read", "input": {}},
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": tool_id,
+                        "name": name,
+                        "input": {},
+                    },
                     "index": 0,
                 },
             ),
@@ -253,6 +288,15 @@ def classify(rows, turns: int, limit: int):
         return "INCONCLUSIVE", {"reason": "fewer prompts observed than requested"}
     drop_at = next((i for i, r in enumerate(rows) if r["pre"] > r["post"]), None)
     if drop_at is None:
+        # #277 R1: growth with no release is a leak, not "nothing to see". It means either the
+        # class is uncounted (the budget cannot see it — the pre-ruling `Write` body) or every
+        # counted byte is unevictable. Neither may be reported as inconclusive.
+        growth = rows[-1]["pre"] - rows[0]["pre"]
+        if growth > 0:
+            return "FAIL", {
+                "reason": "retained bytes grew with no release (uncounted or unevictable payload)",
+                "growth": growth,
+            }
         return "INCONCLUSIVE", {"reason": "no drop observed: the release never had pressure"}
     post = [r["post"] for r in rows[drop_at:]]
     max_post = max(post)
@@ -261,14 +305,22 @@ def classify(rows, turns: int, limit: int):
     return "PASS", {"max_post": max_post}
 
 
-def report(rows, verdict, detail, limit, budget_kib) -> str:
+def report(rows, verdict, detail, limit, budget_kib, arm: str) -> str:
     max_delta = max((r["pre"] - r["post"]) for r in rows) if rows else 0
     max_post = detail.get("max_post", max((r["post"] for r in rows), default=0))
     return (
-        f"BOUND: max_delta={max_delta} max_post={max_post} limit={limit} "
+        f"BOUND: arm={arm} max_delta={max_delta} max_post={max_post} limit={limit} "
         f"prompts={len(rows)} budget_kib={budget_kib} {verdict}"
         + (f" ({detail['reason']})" if detail.get("reason") else "")
     )
+
+
+def worst(verdicts) -> str:
+    """The aggregate verdict over arms: FAIL beats INCONCLUSIVE beats PASS."""
+    for level in ("FAIL", "INCONCLUSIVE"):
+        if level in verdicts:
+            return level
+    return "PASS"
 
 
 # --------------------------------------------------------------------------- self-test
@@ -286,7 +338,10 @@ def self_test() -> int:
         for i in range(1, 13)
     ]
     verdict, detail = classify(bounded, 12, limit)
-    print(f"self-test bounded-with-drop   -> {verdict} ({report(bounded, verdict, detail, limit, 20480)})")
+    print(
+        f"self-test bounded-with-drop   -> {verdict} "
+        f"({report(bounded, verdict, detail, limit, 20480, 'read')})"
+    )
     ok &= verdict == "PASS"
 
     # Planted 2 MiB/turn growth that never comes back under the limit: must FAIL, not pass.
@@ -295,14 +350,34 @@ def self_test() -> int:
         for i in range(1, 13)
     ]
     verdict, detail = classify(planted, 12, limit)
-    print(f"self-test planted-growth       -> {verdict} ({report(planted, verdict, detail, limit, 20480)})")
+    print(
+        f"self-test planted-growth       -> {verdict} "
+        f"({report(planted, verdict, detail, limit, 20480, 'read')})"
+    )
     ok &= verdict == "FAIL"
 
-    # No drop at all: the vacuous-green class. Must be INCONCLUSIVE, never PASS.
+    # #277 R1: bytes accumulate and NOTHING is ever released — the uncounted/unevictable class.
+    # This must FAIL: calling it "inconclusive" is how a leak reads green.
+    unreleased = [{"pre": 700_000 * (i + 1), "post": 700_000 * (i + 1)} for i in range(12)]
+    verdict, detail = classify(unreleased, 12, limit)
+    print(
+        f"self-test growth-no-release   -> {verdict} "
+        f"({report(unreleased, verdict, detail, limit, 20480, 'write')})"
+    )
+    ok &= verdict == "FAIL"
+
+    # No drop and NO growth: the genuinely vacuous class. Must be INCONCLUSIVE, never PASS and
+    # never FAIL — this is what distinguishes it from the leak above.
     flat = [{"pre": 1000, "post": 1000} for _ in range(12)]
     verdict, detail = classify(flat, 12, limit)
     print(f"self-test no-drop              -> {verdict}")
     ok &= verdict == "INCONCLUSIVE"
+
+    # Several arms: the worst wins, and a single PASS must never mask a FAIL.
+    ok &= worst(["PASS", "PASS"]) == "PASS"
+    ok &= worst(["PASS", "INCONCLUSIVE"]) == "INCONCLUSIVE"
+    ok &= worst(["INCONCLUSIVE", "FAIL"]) == "FAIL"
+    print("self-test arm-aggregation      -> worst(PASS,PASS)=PASS worst(..,FAIL)=FAIL")
 
     short = bounded[:5]
     verdict, _ = classify(short, 12, limit)
@@ -323,8 +398,9 @@ def self_test() -> int:
 
 
 # --------------------------------------------------------------------------- the run
-def drive(binary: str, turns: int, budget_kib: int) -> int:
-    work = tempfile.mkdtemp(prefix="dynmem-resident-")
+def drive(binary: str, turns: int, budget_kib: int, scenario: str):
+    """Run one arm. Returns `(verdict, exit_code)`; FAIL > INCONCLUSIVE > PASS."""
+    work = tempfile.mkdtemp(prefix=f"dynmem-resident-{scenario}-")
     text_path = os.path.join(work, "heavy.txt")
     png_path = os.path.join(work, "big.png")
     config_home = os.path.join(work, "config")
@@ -332,7 +408,7 @@ def drive(binary: str, turns: int, budget_kib: int) -> int:
     make_text_file(text_path)
     make_png(png_path)
 
-    stub = Stub(text_path, png_path)
+    stub = Stub(scenario, text_path, png_path, work)
     server = serve(stub)
     port = server.server_address[1]
 
@@ -365,20 +441,21 @@ def drive(binary: str, turns: int, budget_kib: int) -> int:
         print(f"HARNESS-ERROR: --trust-workspace rc={trusted.returncode}")
         print("\n".join(trusted.stderr.strip().splitlines()[-12:]))
         server.shutdown()
-        return 3
+        return "ERROR", 3
 
     session = str(uuid.uuid4())
     rows = []
+    allowed = "Read" if scenario == "read" else "Write"
     try:
         for turn in range(1, turns + 1):
             args = [
                 binary,
                 "-p",
-                f"read file {turn} and report",
+                f"{scenario} file {turn} and report",
                 "--resident-stats",
                 str(budget_kib),
                 "--allowed-tools",
-                "Read",
+                allowed,
                 "--model",
                 "stub-model",
             ]
@@ -391,12 +468,12 @@ def drive(binary: str, turns: int, budget_kib: int) -> int:
                 tail = "\n".join(proc.stderr.strip().splitlines()[-12:])
                 print(f"turn={turn} HARNESS-ERROR rc={proc.returncode}")
                 print(tail)
-                return 3
+                return "ERROR", 3
             row = found[-1]
             row["turn"] = turn
             rows.append(row)
             print(
-                f"turn={turn} pre={row['pre']} post={row['post']} "
+                f"arm={scenario} turn={turn} pre={row['pre']} post={row['post']} "
                 f"rss_kb={row.get('rss_kb', 'na')} budget_kib={budget_kib}",
                 flush=True,
             )
@@ -405,18 +482,23 @@ def drive(binary: str, turns: int, budget_kib: int) -> int:
 
     limit = budget_kib * 1024
     verdict, detail = classify(rows, turns, limit)
-    print(report(rows, verdict, detail, limit, budget_kib))
+    print(report(rows, verdict, detail, limit, budget_kib, scenario))
     if stub.prompts_served < turns:
         print(f"NOTE: stub served {stub.prompts_served} prompts, expected {turns}")
     shutil.rmtree(work, ignore_errors=True)
-    return {"PASS": 0, "FAIL": 1}.get(verdict, 2)
+    return verdict, {"PASS": 0, "FAIL": 1}.get(verdict, 2)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", help="the SHIPPED jack binary under test")
-    ap.add_argument("--turns", type=int, default=12, help="prompts (one run_with each)")
+    ap.add_argument("--turns", type=int, default=None, help="prompts (one run_with each)")
     ap.add_argument("--budget-kib", type=int, default=20480, help="release budget override, KiB")
+    ap.add_argument(
+        "--scenario",
+        choices=["read", "write"],
+        help="run one arm only (default: both — the verdict is the worst)",
+    )
     ap.add_argument("--self-test", action="store_true", help="analyzer checks only, no binary")
     args = ap.parse_args()
     if args.self_test:
@@ -424,7 +506,20 @@ def main() -> int:
     if not args.binary or not os.access(args.binary, os.X_OK):
         print(f"HARNESS-ERROR: --binary is missing or not executable: {args.binary!r}")
         return 3
-    return drive(os.path.abspath(args.binary), args.turns, args.budget_kib)
+    binary = os.path.abspath(args.binary)
+    scenarios = [args.scenario] if args.scenario else ["read", "write"]
+    verdicts = []
+    rc = 0
+    for scenario in scenarios:
+        turns = args.turns or (12 if scenario == "read" else WRITE_TURNS_DEFAULT)
+        verdict, code = drive(binary, turns, args.budget_kib, scenario)
+        verdicts.append(verdict)
+        rc = max(rc, code)
+        if verdict == "ERROR":
+            return 3
+    overall = worst(verdicts)
+    print(f"BOUND-ARMS: {' '.join(f'{s}={v}' for s, v in zip(scenarios, verdicts))} {overall}")
+    return rc if rc else {"PASS": 0, "FAIL": 1}.get(overall, 2)
 
 
 if __name__ == "__main__":
