@@ -2423,9 +2423,8 @@ impl Agent {
         messages: &[Message],
         observer: Option<&dyn TurnObserver>,
     ) -> Option<ToolOutput> {
-        if self.config.agent_id.is_none() {
-            return None;
-        }
+        // A lead (`agent_id: None`) is never gated.
+        self.config.agent_id.as_ref()?;
         // A read-only child (`Explore`/`Plan`) has no edit to make and no write tool to make it
         // with: the budget's "write it now" is unactionable there, so its reads are never refused.
         if !crate::read_budget::has_write_tool(&self.tools) {
