@@ -288,13 +288,16 @@ def classify(rows, turns: int, limit: int):
         return "INCONCLUSIVE", {"reason": "fewer prompts observed than requested"}
     drop_at = next((i for i, r in enumerate(rows) if r["pre"] > r["post"]), None)
     if drop_at is None:
-        # #277 R1: growth with no release is a leak, not "nothing to see". It means either the
-        # class is uncounted (the budget cannot see it — the pre-ruling `Write` body) or every
-        # counted byte is unevictable. Neither may be reported as inconclusive.
+        # #277 R1: growth with no release is a leak, not "nothing to see". Scope, stated exactly:
+        # growth is read off `pre`, the binary's net ledger, so this branch sees COUNTED bytes that
+        # never come back. An UNCOUNTED class cannot move `pre` at all — it reads flat and lands in
+        # the INCONCLUSIVE branch below; that axis is caught by the Rust control arm
+        # (`write_bodies_are_bounded_and_the_count_is_non_vacuous`, `ResidentLimits::disabled()`),
+        # not here. Do not let this reason string claim a detector this function does not have.
         growth = rows[-1]["pre"] - rows[0]["pre"]
         if growth > 0:
             return "FAIL", {
-                "reason": "retained bytes grew with no release (uncounted or unevictable payload)",
+                "reason": "counted bytes grew with no release (counted but unevictable)",
                 "growth": growth,
             }
         return "INCONCLUSIVE", {"reason": "no drop observed: the release never had pressure"}
@@ -321,6 +324,17 @@ def worst(verdicts) -> str:
         if level in verdicts:
             return level
     return "PASS"
+
+
+def aggregate_exit(verdicts) -> int:
+    """Aggregate verdict -> process exit: 0 PASS · 1 FAIL · 2 INCONCLUSIVE.
+
+    Derived from the SAME `worst()` that prints the verdict, never from a numeric max of per-arm
+    codes: FAIL=1 < INCONCLUSIVE=2, so `max()` would report FAIL as exit 2 whenever another arm
+    was INCONCLUSIVE while still printing FAIL. Word and code must agree; a self-test row pins the
+    FAIL+INCONCLUSIVE pair because it is the only pair where the two orderings disagree.
+    """
+    return {"PASS": 0, "FAIL": 1}.get(worst(verdicts), 2)
 
 
 # --------------------------------------------------------------------------- self-test
@@ -378,6 +392,16 @@ def self_test() -> int:
     ok &= worst(["PASS", "INCONCLUSIVE"]) == "INCONCLUSIVE"
     ok &= worst(["INCONCLUSIVE", "FAIL"]) == "FAIL"
     print("self-test arm-aggregation      -> worst(PASS,PASS)=PASS worst(..,FAIL)=FAIL")
+
+    # The exit code must agree with the printed word. FAIL and INCONCLUSIVE are the ONLY pair
+    # whose numeric codes (1 < 2) order opposite to their severity (FAIL > INCONCLUSIVE), so a
+    # numeric max would report a leaking arm as exit 2 ("INCONCLUSIVE") whenever another arm
+    # was inconclusive. Pin every pair the aggregation can produce.
+    ok &= aggregate_exit(["PASS", "PASS"]) == 0
+    ok &= aggregate_exit(["PASS", "INCONCLUSIVE"]) == 2
+    ok &= aggregate_exit(["FAIL", "PASS"]) == 1
+    ok &= aggregate_exit(["FAIL", "INCONCLUSIVE"]) == 1
+    print("self-test arm-exit-code        -> (PASS,PASS)=0 (PASS,INC)=2 (FAIL,PASS)=1 (FAIL,INC)=1")
 
     short = bounded[:5]
     verdict, _ = classify(short, 12, limit)
@@ -509,17 +533,15 @@ def main() -> int:
     binary = os.path.abspath(args.binary)
     scenarios = [args.scenario] if args.scenario else ["read", "write"]
     verdicts = []
-    rc = 0
     for scenario in scenarios:
         turns = args.turns or (12 if scenario == "read" else WRITE_TURNS_DEFAULT)
-        verdict, code = drive(binary, turns, args.budget_kib, scenario)
+        verdict, _ = drive(binary, turns, args.budget_kib, scenario)
         verdicts.append(verdict)
-        rc = max(rc, code)
         if verdict == "ERROR":
             return 3
     overall = worst(verdicts)
     print(f"BOUND-ARMS: {' '.join(f'{s}={v}' for s, v in zip(scenarios, verdicts))} {overall}")
-    return rc if rc else {"PASS": 0, "FAIL": 1}.get(overall, 2)
+    return aggregate_exit(verdicts)
 
 
 if __name__ == "__main__":

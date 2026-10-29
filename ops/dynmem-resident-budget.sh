@@ -15,8 +15,13 @@
 #
 # Verdict: PASS only with at least one observed drop AND every post-drop sample under the limit.
 # No drop with NO growth is INCONCLUSIVE (genuinely vacuous), never a pass; no drop while the
-# payload GREW is FAIL — that is a leak, whether the class is uncounted or every counted byte is
-# unevictable.
+# ledger GREW is FAIL — counted bytes that were never released.
+#
+# Scope of that FAIL, exactly: growth is read off the binary's net ledger, so it can only see a
+# COUNTED class. An UNCOUNTED payload cannot move the ledger — it reads flat and lands in
+# INCONCLUSIVE here. That axis is not this harness's: the Rust control arm
+# (`write_bodies_are_bounded_and_the_count_is_non_vacuous` with `ResidentLimits::disabled()`)
+# requires uncounted growth to exceed the bound, so it cannot pass on the pre-#277 `_ => 0`.
 #
 # Named WITHOUT "gate" on purpose: this is a measurement harness, not a gate, and the meta-gate's
 # gate-wiring check keys on the FNMATCH pattern `ops/*gate*` — a false wiring RED here would be the
