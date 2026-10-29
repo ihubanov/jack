@@ -95,6 +95,12 @@ pub struct Launch<'a> {
     /// `--resident-stats <budget_kib>` (#277 witness, hidden): sample the per-run resident release
     /// on both sides and lower its budget. `None` on every ordinary launch.
     pub resident_stats: Option<usize>,
+    /// `--max-turns <n>` (#277): the OPT-IN bound on the turn loop. `None` — the shipped default
+    /// and the value every caller gets when the flag is absent — leaves the loop unbounded, as
+    /// measured on `origin/main` (`docs/provenance/core/277-unbounded-turn-bound.md`). Set, the
+    /// run stops at `n` turns with the `max_turns` outcome instead of running on until the model
+    /// (or an interrupt) ends it.
+    pub max_turns: Option<u32>,
     /// `--plugin-dir` roots (#282): session-scoped load inputs. Their `skills/` feed the skills
     /// section of the system prompt, their `hooks/hooks.json` are armed on this session's hook
     /// seam, and their other payload kinds are surfaced by the `--dump-*` family. Empty on an
@@ -213,6 +219,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         provider,
         fallback_model,
         resident_stats,
+        max_turns,
         plugin_dirs,
         ..
     } = launch;
@@ -232,6 +239,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         provider,
         fallback_model,
         resident_stats,
+        max_turns,
         plugin_dirs,
     )
     .await
@@ -494,6 +502,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         provider,
         fallback_model,
         resident_stats,
+        max_turns,
         plugin_dirs,
         ..
     } = launch;
@@ -515,6 +524,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         provider,
         fallback_model,
         resident_stats,
+        max_turns,
         plugin_dirs,
     )
     .await
@@ -956,6 +966,7 @@ async fn prepare(
     provider_name: &str,
     fallback_model: Option<&str>,
     resident_stats: Option<usize>,
+    max_turns: Option<u32>,
     plugin_dirs: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
@@ -1104,7 +1115,10 @@ async fn prepare(
     }
     let mut agent_config = AgentConfig {
         model: model.clone(),
-        max_turns: None,
+        // #277: `--max-turns` is the operator's opt-in bound; absent, the loop stays unbounded
+        // (`None`), which is the shipped default measured in
+        // `docs/provenance/core/277-unbounded-turn-bound.md`.
+        max_turns,
         resident_stats_kib: resident_stats,
         ..Default::default()
     };

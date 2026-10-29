@@ -747,6 +747,21 @@ pub fn dump_effort(effort: &str, json_out: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack --dump-max-turns [--json]` (#277).
+///
+/// The state surface `--max-turns` is read back from: absent, the loop is unbounded and this
+/// prints `unbounded`; set, it prints the bound. Hidden, test-only — it proves the flag resolves
+/// to the value the turn loop would enforce, without a live model.
+pub fn dump_max_turns(max_turns: Option<u32>, json_out: bool) -> ExitCode {
+    match (max_turns, json_out) {
+        (Some(n), true) => println!("{}", json!({ "max_turns": n })),
+        (Some(n), false) => println!("{n}"),
+        (None, true) => println!("{}", json!({ "max_turns": null })),
+        (None, false) => println!("unbounded"),
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tools [--json]` (#140).
 ///
 /// Print the **advertised model tool array**: the exact `{name, description, input_schema}`

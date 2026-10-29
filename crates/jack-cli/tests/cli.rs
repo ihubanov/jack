@@ -87,6 +87,42 @@ fn effort_missing_argument_is_the_documented_diagnostic() {
 }
 
 #[test]
+fn dump_max_turns_defaults_to_unbounded() {
+    // #277: the shipped default is NO bound. `--dump-max-turns` is the state surface the turn
+    // loop's cap is read back from; absent, it must say `unbounded`, not a number.
+    let (code, stdout, stderr) = run(&["--dump-max-turns"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "unbounded\n");
+    assert_eq!(stderr, "");
+
+    let (code, stdout, stderr) = run(&["--dump-max-turns", "--json"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "{\"max_turns\":null}\n");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn dump_max_turns_passes_the_flag_through() {
+    let (code, stdout, stderr) = run(&["--dump-max-turns", "--max-turns", "3"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "3\n");
+    assert_eq!(stderr, "");
+
+    let (code, stdout, _) = run(&["--dump-max-turns", "--max-turns", "3", "--json"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "{\"max_turns\":3}\n");
+}
+
+#[test]
+fn max_turns_missing_argument_is_the_documented_diagnostic() {
+    // Same formatter as `--effort`/`--model`: the flag name and the value name, exit 1.
+    let (code, stdout, stderr) = run(&["--max-turns"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: option '--max-turns <n>' argument missing\n");
+}
+
+#[test]
 fn dump_effort_resolves_and_defaults_to_high() {
     // #167: the state surface the provider value is read back from. Absent -> `high`; a valid
     // level passes through unchanged.
