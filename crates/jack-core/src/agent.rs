@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -4752,6 +4752,148 @@ mod tests {
         let history = read_only_history(crate::read_budget::READ_ONLY_BUDGET);
         let text = request_text(&lead.request_messages(&history));
         assert!(!text.contains("<read-budget>"), "the lead is not a child:\n{text}");
+    }
+
+    /// #373 done-when (3): **a scripted bounded-edit task completes with an edit within the
+    /// budget.** The arms above inspect one request; this drives the REAL loop end to end. The
+    /// scripted child decides each round from the request it receives: before any nudge it emits
+    /// another `Read`, the instant a request carries `<read-budget>` it writes an `Edit`, and once
+    /// the edit is in the transcript it ends the turn. With the nudge removed the child hits its
+    /// own safety stop having produced NO edit — so this fails on the mutation, not on a string.
+    #[tokio::test]
+    async fn a_scripted_bounded_edit_task_edits_within_the_budget() {
+        struct NudgeConvergingProvider;
+
+        impl Provider for NudgeConvergingProvider {
+            fn name(&self) -> &str {
+                "nudge-script"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // Counted from the request transcript, so the script has no shared state and
+                // cannot drift from what the loop actually sent.
+                let mut reads = 0usize;
+                let mut edited = false;
+                let mut nudged = false;
+                for message in &request.messages {
+                    for block in &message.content {
+                        match block {
+                            ContentBlock::ToolUse { name, .. } if name.as_str() == "Read" => {
+                                reads += 1;
+                            }
+                            ContentBlock::ToolUse { name, .. } if name.as_str() == "Edit" => {
+                                edited = true;
+                            }
+                            ContentBlock::Text { text } if text.contains("<read-budget>") => {
+                                nudged = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let frames = if edited {
+                    vec![
+                        Event::TextDelta {
+                            text: "edited the file".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else if nudged {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("edit-{reads}"),
+                            name: Some("Edit".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                } else if reads >= crate::read_budget::READ_ONLY_BUDGET + 8 {
+                    // Safety valve: a run that never receives a nudge STOPs here with no edit,
+                    // so a broken budget fails the assertion instead of looping forever.
+                    vec![
+                        Event::TextDelta {
+                            text: "gave up reading; no edit".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{reads}"),
+                            name: Some("Read".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        fn tool(name: &str) -> ToolDefinition {
+            ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        let agent = Agent::new(
+            Box::new(NudgeConvergingProvider),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-bounded".into()),
+                agent_id: Some("sub-bounded".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![tool("Read"), tool("Edit")],
+            Box::new(StubToolRunner::returning("ok")),
+        );
+
+        let ask = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "make the bounded change".into() }],
+            is_meta: false,
+        };
+        let result = agent
+            .run(vec![ask])
+            .await
+            .expect("the scripted child runs to completion");
+
+        let mut reads = 0usize;
+        let mut edited_at = None;
+        for message in &result.messages {
+            for block in &message.content {
+                if let ContentBlock::ToolUse { name, .. } = block {
+                    match name.as_str() {
+                        "Read" => reads += 1,
+                        "Edit" => edited_at = Some(reads),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            edited_at,
+            Some(crate::read_budget::READ_ONLY_BUDGET),
+            "the child must write exactly when the budget is reached, not read past it"
+        );
     }
 
     #[tokio::test]
