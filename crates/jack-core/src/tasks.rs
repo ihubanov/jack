@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::task::AtomicWaker;
 use serde_json::Value;
 
 use crate::MutexExt;
@@ -151,6 +152,69 @@ impl TaskEntry {
     }
 }
 
+/// A cancellation signal shared between a child's turn loop and whoever may stop it (#371).
+///
+/// This is the runtime-agnostic successor of the bare `Arc<AtomicBool>` #306 S2 polled at loop
+/// boundaries: the flag stays the authority ([`Self::is_cancelled`]), and the paired waker lets an
+/// **in-flight** tool call be interrupted rather than waiting for the child's next boundary. The
+/// waker is an [`AtomicWaker`] and [`Self::cancel`] is safe from any thread, so the api needs no
+/// executor of its own — the caller's runtime drives [`Self::cancelled`].
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    flag: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl CancelToken {
+    /// A fresh, un-cancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation. Idempotent; also wakes any loop parked on [`Self::cancelled`].
+    pub fn cancel(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.waker.wake();
+    }
+
+    /// Whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolve as soon as cancellation is requested — the arm a running tool call races against,
+    /// so a cancel reaches a call already in flight, not only the next loop boundary.
+    pub async fn cancelled(&self) {
+        futures_util::future::poll_fn(|cx| {
+            if self.is_cancelled() {
+                return std::task::Poll::Ready(());
+            }
+            self.0.waker.register(cx.waker());
+            // Re-check AFTER registering: a cancel that raced the registration woke nothing, but
+            // the flag is already set, so the future must not stay parked.
+            if self.is_cancelled() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 /// The lead's shared record of dispatched children.
 ///
 /// #306 S2 (note 15456 R1): the registry is the ONE wake decision point. `register`, `finish` and
@@ -161,8 +225,8 @@ impl TaskEntry {
 pub struct TaskRegistry {
     entries: Mutex<Vec<TaskEntry>>,
     /// Per-spawn cancellation tokens, kept OUT of [`TaskEntry`]: an entry is data a renderer
-    /// reads, and a live `Arc<AtomicBool>` in it would make every snapshot a shared handle.
-    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// reads, and a live [`CancelToken`] in it would make every snapshot a shared handle.
+    cancels: Mutex<HashMap<String, CancelToken>>,
     /// Per-spawn progress clocks (#306 S2), out of [`TaskEntry`] for the same reason. The child's
     /// observer captures its clock ONCE at dispatch, so the streamed hot path is a single relaxed
     /// store and takes no registry lock.
@@ -229,7 +293,7 @@ impl TaskRegistry {
         let id = entry.id.clone();
         self.cancels
             .lock_ok()
-            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+            .insert(id.clone(), CancelToken::new());
         // Mint the progress clock before the entry exists, so an observer built the instant
         // `register` returns always finds its own clock.
         self.clocks.lock_ok().insert(id.clone(), Arc::default());
@@ -371,8 +435,8 @@ impl TaskRegistry {
     pub fn cancel(&self, id: &str) -> bool {
         let cancels = self.cancels.lock_ok();
         match cancels.get(id) {
-            Some(flag) => {
-                flag.store(true, Ordering::SeqCst);
+            Some(token) => {
+                token.cancel();
                 drop(cancels);
                 self.wake();
                 true
@@ -388,9 +452,10 @@ impl TaskRegistry {
         self.clocks.lock_ok().get(id).cloned()
     }
 
-    /// The cancellation token for `id`, for an [`crate::Agent`] to poll at its loop boundaries.
+    /// The cancellation token for `id`, for an [`crate::Agent`] to poll at its loop boundaries
+    /// and to race against an in-flight tool call (#371).
     #[must_use]
-    pub fn cancellation(&self, id: &str) -> Option<Arc<AtomicBool>> {
+    pub fn cancellation(&self, id: &str) -> Option<CancelToken> {
         self.cancels.lock_ok().get(id).cloned()
     }
 
@@ -935,9 +1000,9 @@ mod tests {
         let token = registry
             .cancellation("a")
             .expect("a registered child has a token");
-        assert!(!token.load(Ordering::SeqCst));
+        assert!(!token.is_cancelled());
         assert!(registry.cancel("a"));
-        assert!(token.load(Ordering::SeqCst));
+        assert!(token.is_cancelled());
         assert!(!registry.cancel("missing"));
     }
 

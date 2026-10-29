@@ -1310,7 +1310,18 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         if let Some(observer) = &self.observer {
             observer.subagent_started(&agent_id, &spec.description, agent_type);
         }
-        let child = self.factory.build(&spec);
+        // #371: hand the child the cancellation token the registry minted at registration. Before
+        // this, `TaskRegistry::cancel` set a flag nothing on the FOREGROUND path ever polled, so an
+        // Esc that reached the lead left its children running; the background dispatcher already
+        // wired its own token, and this is the missing foreground half.
+        let cancel = match self.tasks.as_ref() {
+            Some(tasks) => tasks.cancellation(&agent_id),
+            None => None,
+        };
+        let mut child = self.factory.build(&spec);
+        if let Some(token) = &cancel {
+            child = child.with_cancel(token.clone());
+        }
         // The child's own context: a single user message carrying the task prompt, no
         // parent history.
         let messages = vec![Message {
@@ -1348,14 +1359,34 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 &last_message,
             );
         }
+        // #371: the child ended because its token fired, not because it finished its work. The
+        // entry closes `Cancelled`, and a child that produced no text says so instead of folding
+        // an empty report — the same wording the background dispatcher uses at its join.
+        let cancelled = match &cancel {
+            Some(token) => token.is_cancelled(),
+            None => false,
+        };
         match run {
             Ok(result) => {
-                self.finish_task(&agent_id, crate::tasks::TaskStatus::Completed);
-                ToolOutput {
+                self.finish_task(
+                    &agent_id,
+                    if cancelled {
+                        crate::tasks::TaskStatus::Cancelled
+                    } else {
+                        crate::tasks::TaskStatus::Completed
+                    },
+                );
+                let text = final_report(&result);
+                let content = if cancelled && text.trim().is_empty() {
+                    "subagent cancelled before it finished".to_string()
+                } else {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
                     // report, never its output at original length (#180 lead-voice ruling,
                     // `ReportFold`).
-                    content: self.report_fold.fold(&final_report(&result)),
+                    self.report_fold.fold(&text)
+                };
+                ToolOutput {
+                    content,
                     blocks: None,
                     transcript: None,
                     is_error: false,
@@ -1660,7 +1691,7 @@ fn end_reason(result: &RunResult) -> String {
         .outcome
         .failure_detail(result.turns)
         .unwrap_or_else(|| match result.outcome {
-            TurnOutcome::Aborted => "it was aborted".into(),
+            TurnOutcome::Aborted => "it was cancelled".into(),
             _ => "it finished its turn without writing text".into(),
         })
 }
@@ -2195,6 +2226,167 @@ mod tests {
         assert_eq!(recorded[0].description.as_deref(), Some("probe"));
         assert_eq!(recorded[0].status, crate::TaskStatus::Completed);
         assert_eq!(tasks.running(), 0);
+    }
+
+    /// A tool that announces it STARTED and then blocks. With a `release` token it runs to
+    /// completion; without one it never finishes on its own — the "blocks until cancelled" stub.
+    struct BlockingWrite {
+        entered: crate::tasks::CancelToken,
+        release: Option<crate::tasks::CancelToken>,
+        wrote: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for BlockingWrite {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            self.entered.cancel();
+            match &self.release {
+                Some(release) => {
+                    release.cancelled().await;
+                    self.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                None => std::future::pending::<()>().await,
+            }
+            ToolOutput {
+                content: "wrote".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    fn write_call_turn() -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "w1".into(),
+                name: Some("Write".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// #371: a foreground child's per-spawn token is ONE signal — `TaskRegistry::cancel` — and it
+    /// must reach the child's loop **and** a tool call already in flight. The tool announces
+    /// `entered` and then blocks; the canceller waits for that announcement, cancels the registered
+    /// child, and the test asserts (a) the tool never reached its write and (b) the entry closes
+    /// `Cancelled`. The negative arm releases the same tool WITHOUT cancelling and asserts it DOES
+    /// write and closes `Completed` — otherwise (a) could pass because the stub never ran.
+    #[tokio::test]
+    async fn foreground_subagent_cancel_reaches_its_in_flight_tool_call_and_writes_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // --- cancelled arm ---------------------------------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let entered = crate::tasks::CancelToken::new();
+        let wrote = std::sync::Arc::new(AtomicBool::new(false));
+        let factory = {
+            let entered = entered.clone();
+            let wrote = wrote.clone();
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingWrite {
+                        entered: entered.clone(),
+                        release: None,
+                        wrote: wrote.clone(),
+                    }),
+                )
+            }
+        };
+        let spawner = SubagentRunner::new(factory).with_task_registry(tasks.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "write the review",
+            "prompt": "keep writing the file",
+        }))
+        .unwrap();
+        let cancel = async {
+            entered.cancelled().await;
+            // The canceller runs only once the child is inside its tool, and registration happens
+            // before the run, so the one entry is there to cancel.
+            let id = tasks.snapshot()[0].id.clone();
+            assert!(
+                tasks.cancel(&id),
+                "the registered child must be cancellable"
+            );
+        };
+        let (out, ()) = tokio::join!(spawner.spawn(spec), cancel);
+
+        assert!(
+            !wrote.load(Ordering::SeqCst),
+            "the in-flight tool completed its write AFTER the cancel — #371 regression"
+        );
+        assert_eq!(
+            tasks.snapshot()[0].status,
+            crate::TaskStatus::Cancelled,
+            "a cancelled child closes Cancelled, not Completed"
+        );
+        assert!(
+            out.content.contains("cancelled"),
+            "the report must say the child was cancelled: {}",
+            out.content
+        );
+
+        // --- negative arm: release, never cancel -----------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let entered = crate::tasks::CancelToken::new();
+        let release = crate::tasks::CancelToken::new();
+        let wrote = std::sync::Arc::new(AtomicBool::new(false));
+        let factory = {
+            let entered = entered.clone();
+            let release = release.clone();
+            let wrote = wrote.clone();
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingWrite {
+                        entered: entered.clone(),
+                        release: Some(release.clone()),
+                        wrote: wrote.clone(),
+                    }),
+                )
+            }
+        };
+        let spawner = SubagentRunner::new(factory).with_task_registry(tasks.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "write the review",
+            "prompt": "keep writing the file",
+        }))
+        .unwrap();
+        let releaser = async {
+            entered.cancelled().await;
+            release.cancel();
+        };
+        let (_out, ()) = tokio::join!(spawner.spawn(spec), releaser);
+
+        assert!(
+            wrote.load(Ordering::SeqCst),
+            "control: without a cancel the in-flight tool must run to completion"
+        );
+        assert_eq!(
+            tasks.snapshot()[0].status,
+            crate::TaskStatus::Completed,
+            "control: a finished child closes Completed"
+        );
     }
 
     /// A scripted turn that spawns a **background** subagent.

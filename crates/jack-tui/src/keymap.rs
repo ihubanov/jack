@@ -27,6 +27,12 @@
 //! There is **no** longer a "held / not invented" arm: the binding exists and is pinned. Do not
 //! re-add a comment claiming these keys were unobserved next to a binding that now exists.
 //!
+//! **Jack's own, added with the feature it serves:** `Ctrl-K` stops the sub-agents deliberately
+//! left running in the background (#371). It is not a reference binding — the turn's own
+//! interrupt (`Esc`/`Ctrl-C`) never kills a *background* child by design (`AGENTIC_HARNESS_SPEC`
+//! §11.1), so that detached task needs a stop of its own. It occupies an otherwise unbound Ctrl
+//! key and cannot collide with the interrupt/exit family.
+//!
 //! ## The table and its overrides (T-49)
 //!
 //! [`Keymap`] is the **one** table: [`Keymap::defaults`] reproduces the pinned bindings above, and a
@@ -105,6 +111,8 @@ impl Key {
     pub const CTRL_T: Self = Self::ctrl_char('t');
     /// Ctrl+E — "explain" on the plain-Bash dialog footer.
     pub const CTRL_E: Self = Self::ctrl_char('e');
+    /// Ctrl+K — stop the sub-agents left running in the background (#371).
+    pub const CTRL_K: Self = Self::ctrl_char('k');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -265,6 +273,11 @@ pub enum ComposerKey {
     ToggleThinking,
     /// `Ctrl-G` — expand the last finished tool card's output in the pager (#319).
     ToggleCardPager,
+    /// `Ctrl-K` — stop the sub-agents deliberately left running in the background (#371).
+    ///
+    /// A background child is detached by design (cancelling the turn never kills it), so it needs
+    /// its own stop. `Esc`/`Ctrl-C` remain the turn's interrupt; this is a separate intent.
+    StopAgents,
 }
 
 impl ComposerKey {
@@ -281,6 +294,7 @@ impl ComposerKey {
             "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
             "toggle-card-pager" | "toggle_card_pager" => Some(Self::ToggleCardPager),
+            "stop-agents" | "stop_agents" => Some(Self::StopAgents),
             _ => None,
         }
     }
@@ -377,6 +391,7 @@ impl Keymap {
                 (Key::CTRL_O, ComposerKey::ToggleTranscript),
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
                 (Key::CTRL_G, ComposerKey::ToggleCardPager),
+                (Key::CTRL_K, ComposerKey::StopAgents),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),
@@ -633,6 +648,23 @@ mod tests {
             Some(ComposerKey::ToggleTranscript)
         );
         assert_eq!(dialog_key(Key::CTRL_O), None);
+    }
+
+    /// #371: `ctrl+k` stops the sub-agents left running in the background. It is a composer
+    /// binding only — the interrupt/exit family is untouched, and a dialog never sees it (the
+    /// context map has no entry, so a resolution can never be routed to the stop action).
+    #[test]
+    fn ctrl_k_stops_background_agents() {
+        assert_eq!(composer_key(Key::CTRL_K), Some(ComposerKey::StopAgents));
+        assert_eq!(dialog_key(Key::CTRL_K), None);
+        assert_eq!(
+            ComposerKey::parse("stop-agents"),
+            Some(ComposerKey::StopAgents)
+        );
+        assert_eq!(Key::parse("ctrl+k"), Some(Key::CTRL_K));
+        // The stop action does not quietly take over the turn's interrupt keys.
+        assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
     }
 
     /// T-24: `ctrl+r` collapses/expands the rendered thinking block on the composer, and nothing
