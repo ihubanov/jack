@@ -5163,6 +5163,124 @@ mod tests {
         );
     }
 
+    /// #378, the storm's terminal half: the same read-forever stub, with NO turn cap, is the
+    /// worst case a production child can present. It must still converge: READ_ONLY_BUDGET reads
+    /// execute, REFUSAL_LIMIT calls are then refused unexecuted, and the harness's report request
+    /// ends the exploration — the stub answers in text on the next round instead of looping.
+    #[tokio::test]
+    async fn a_read_forever_stub_converges_on_the_report_request_without_a_turn_cap() {
+        struct ReadUntilReport;
+
+        impl Provider for ReadUntilReport {
+            fn name(&self) -> &str {
+                "read-until-report"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let mut reads = 0usize;
+                let mut asked_for_report = false;
+                for message in &request.messages {
+                    for block in &message.content {
+                        if let ContentBlock::ToolUse { name, .. } = block {
+                            if name == "Read" {
+                                reads += 1;
+                            }
+                        }
+                        if let ContentBlock::Text { text } = block {
+                            // Only the harness's own request carries this line; the per-call
+                            // refusal text never does.
+                            asked_for_report |=
+                                text.contains("Reply in plain text with a short report");
+                        }
+                    }
+                }
+                let frames = if asked_for_report {
+                    vec![
+                        Event::TextDelta {
+                            text: "found the call site; cannot edit without a write budget".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{reads}"),
+                            name: Some("Read".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(ReadUntilReport),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-read-until-report".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Read"), budget_tool("Edit")],
+            Box::new(CountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the convoy converges on the report request, not on a cap");
+
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            crate::read_budget::READ_ONLY_BUDGET,
+            "reads past the budget must be refused, never executed"
+        );
+        let refused = result
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult {
+                        content,
+                        is_error: true,
+                        ..
+                    } if content.to_string().contains("Read budget spent")
+                )
+            })
+            .count();
+        assert_eq!(
+            refused,
+            crate::read_budget::REFUSAL_LIMIT,
+            "exactly the refusal limit, then the report request takes over"
+        );
+        assert_eq!(
+            result.turns as usize,
+            crate::read_budget::READ_ONLY_BUDGET + crate::read_budget::REFUSAL_LIMIT + 1,
+            "the report request lands on turn N+1 and the stub answers there — no cap involved"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the child ends by answering the report request"
+        );
+    }
+
     /// #378 done-when: the refused call is what converts exploration into work. This child reads
     /// until it is REFUSED, then writes on the very next round — no nudge it may never notice.
     #[tokio::test]
