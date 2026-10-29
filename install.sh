@@ -180,19 +180,21 @@ embed_host_slug() {
     esac
 }
 
-# llama_assets <slug> — one line per engine, GPU first: `<backend> <asset> <sha256>`.
+# llama_assets <slug> — one line per INSTALLED engine, GPU first:
+# `<backend> <asset> <sha256> <ngl>`. macOS installs one Metal binary; its manifest gets a
+# second (cpu, ngl 0) entry on the SAME path, added after the loop.
 llama_assets() {
     case "$1" in
         linux-x64)
-            printf 'vulkan %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-x64.tar.gz' 'c496f53589b3505f5082cfafbaa9298b8bd19204694e6a471ee00207cbdb8822'
-            printf 'cpu %s %s\n'    'llama-b11510-bin-ubuntu-x64.tar.gz'        '3301b0208d999f28c4ca4b9690d8d86ec9df78e9f30fd7ec791c361e0fad55fb' ;;
+            printf 'vulkan %s %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-x64.tar.gz' 'c496f53589b3505f5082cfafbaa9298b8bd19204694e6a471ee00207cbdb8822' '99'
+            printf 'cpu %s %s %s\n'    'llama-b11510-bin-ubuntu-x64.tar.gz'        '3301b0208d999f28c4ca4b9690d8d86ec9df78e9f30fd7ec791c361e0fad55fb' '0' ;;
         linux-arm64)
-            printf 'vulkan %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-arm64.tar.gz' '266316ac82583d54bb8fc011a9a8e294455684e96caaf3f684d91db7e48e0238'
-            printf 'cpu %s %s\n'    'llama-b11510-bin-ubuntu-arm64.tar.gz'        '434af7e7b53d406463efddceb3aeb78700b1dc2798e7ca1ead46037ad39c4830' ;;
+            printf 'vulkan %s %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-arm64.tar.gz' '266316ac82583d54bb8fc011a9a8e294455684e96caaf3f684d91db7e48e0238' '99'
+            printf 'cpu %s %s %s\n'    'llama-b11510-bin-ubuntu-arm64.tar.gz'        '434af7e7b53d406463efddceb3aeb78700b1dc2798e7ca1ead46037ad39c4830' '0' ;;
         macos-arm64)
-            printf 'metal %s %s\n'  'llama-b11510-bin-macos-arm64.tar.gz' '7367be3138fd39c857675cc37028e3164f1c2446f9a0ca4ce9ef7f565a2e0a4f' ;;
+            printf 'metal %s %s %s\n'  'llama-b11510-bin-macos-arm64.tar.gz' '7367be3138fd39c857675cc37028e3164f1c2446f9a0ca4ce9ef7f565a2e0a4f' '99' ;;
         macos-x64)
-            printf 'metal %s %s\n'  'llama-b11510-bin-macos-x64.tar.gz'   '02405fb8986c32cfe7f355e0228bde5f766d8b4f5389d9b26e8321deb266d81d' ;;
+            printf 'metal %s %s %s\n'  'llama-b11510-bin-macos-x64.tar.gz'   '02405fb8986c32cfe7f355e0228bde5f766d8b4f5389d9b26e8321deb266d81d' '99' ;;
         *) return 1 ;;
     esac
 }
@@ -519,21 +521,33 @@ else
     HOST_SLUG_EMBED=$(embed_host_slug)
     _engines_ok=0
     _engines_json=""
-    while read -r _backend _asset _sha; do
+    _metal_sha=""
+    while read -r _backend _asset _sha _ngl; do
         [ -n "$_backend" ] || continue
         if fetch_engine "$_backend" "$_asset" "$_sha"; then
             _engines_ok=$((_engines_ok + 1))
-            _entry=$(printf '{"backend":"%s","path":"%s","sha256":"%s"}' \
-                "$_backend" "lib/jack/llama/$LLAMA_PIN/$_backend/llama-server" "$_sha")
+            _entry=$(printf '{"backend":"%s","path":"%s","sha256":"%s","ngl":%s}' \
+                "$_backend" "../../lib/jack/llama/$LLAMA_PIN/$_backend/llama-server" "$_sha" "$_ngl")
             if [ -z "$_engines_json" ]; then
                 _engines_json=$_entry
             else
                 _engines_json="$_engines_json,$_entry"
             fi
+            [ "$_backend" = metal ] && _metal_sha=$_sha
         fi
     done <<EOF
 $(llama_assets "$HOST_SLUG_EMBED")
 EOF
+    # macOS: a second (cpu, ngl 0) entry on the SAME Metal binary, so the runtime iterates one
+    # uniform list and reports the no-offload attempt honestly as cpu.
+    case "$HOST_SLUG_EMBED" in
+        macos-*)
+            if [ -n "$_metal_sha" ]; then
+                _cpu_alias=$(printf '{"backend":"cpu","path":"%s","sha256":"%s","ngl":0}' \
+                    "../../lib/jack/llama/$LLAMA_PIN/metal/llama-server" "$_metal_sha")
+                _engines_json="$_engines_json,$_cpu_alias"
+            fi ;;
+    esac
     if [ "$_engines_ok" -gt 0 ] && fetch_gguf; then
         ETCDIR="$PREFIX/etc/jack"
         EMBED_ENGINE_FILE="$ETCDIR/embed-engine.json"
@@ -543,7 +557,7 @@ EOF
             say "$PROG install: keeping the existing local-embedder record at $EMBED_ENGINE_FILE"
         else
             _model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
-                "lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
+                "../../lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
             _record=$(printf '{"schema":1,"pin":"%s","dim":%s,"model":%s,"engines":[%s]}' \
                 "$LLAMA_PIN" "$EMBED_DIM" "$_model_json" "$_engines_json")
             if printf '%s\n' "$_record" > "$EMBED_ENGINE_FILE.tmp" &&
