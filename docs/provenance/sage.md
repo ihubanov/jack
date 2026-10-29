@@ -42,6 +42,18 @@ both come from Jack's issue record, not from the reference source tree.
 | 2026-10-28 | **Tier order is GPU → CPU → remote, remote optional/opt-in.** Jack must pick the first tier that answers a **1536-dim probe** at node start, report which tier and why, and derive `semantic_degraded` from that real state — never a silent fallback to the hash embedder. | Issue #227 note 18510 (operator's final ruling), restated in 18511 and bound in 18518; the 1536-dim width is the shared-store invariant (same model at every tier). No reference source read. | — | — |
 | 2026-10-28 | **The process half is where the flags are enforced, and it is Rust under `crates/jack-sage/src/embed_server.rs`.** It locates the installed binary + GGUF (env override, else `<exe>/../etc/jack/embed-local.json`), spawns on loopback, falls back GPU → CPU by probe, and `kill`+`wait`s every loser and the winner. Node-singleton wiring (one server per node, `JACK_EMBED_URL` export, `semantic_degraded`) is a follow-up in jack-cli's `sage_node.rs`. | This branch's source and its unit tests (argv exactness, fallback with a scripted probe and a real child, reap-on-stop); selection logic is the already-merged `crates/jack-sage/src/embed_tier.rs` (!844). No reference source read. | — | — |
 
+# Provenance — sage — #227 install the embed stand-in inside a short-lived child
+
+`crates/jack-sage/src/embed_server.rs::fake_server` wrote the `fake-llama-server` stand-in to its
+final path in place and chmod'd it there. That leaves the inode at `path` open for writing while
+the test binary's other threads fork; the forked child inherits that write fd, and its `execve` of
+the same path fails with ETXTBSY — so no tier ran at all. This row records the harness fix, not a
+product behavior change.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-29 | **The embed stand-in is installed by a short-lived `sh` child (staging file, `chmod 0755`, `mv -f` onto the destination), never by writing the destination in place.** Job **121158** (`test`, pipeline **7399**, ref `main` @ `c2d09542`, terminal `failed`, `script_failure`) prints `thread 'embed_server::tests::gpu_failure_falls_back_to_cpu_and_reaps_the_loser' (14555) panicked at crates/jack-sage/src/embed_server.rs:542:33:` followed by `CPU tier should have won: no local embedding tier answered a 1536-dim probe (gpu: could not start /tmp/jack-227-fallback-14550-1793244823465906169/fake-llama-server (gpu tier): Text file busy (os error 26); cpu: could not start …/fake-llama-server (cpu tier): Text file busy (os error 26))`. Both tiers failing with errno 26 in the same test means neither was ever executed. The installer now mirrors `crates/jack-cli/tests/common/mod.rs::write_executable`, which measured the same race and records why rename alone is insufficient (the rename installs the staging inode, so a write fd held by the installing process poisons the exec anyway). `fake_server`'s signature is unchanged and both arms still spawn a real child; no assertion was deleted, relaxed, or cfg-gated. | Read `/jobs/121158/trace` and quoted the failing test name, panic site and both errno-26 tier lines verbatim; the fix's own `test` row on this MR is the post-fix measure — **until that row is terminal the fix is UNMEASURED**. | — (harness, no spec page) | `crates/jack-sage/src/embed_server.rs` |
+
 # Provenance — sage — #259 zero-question SAGE setup (§5.1, measured)
 
 The §5.1 assertion (`docs/spec/sage/sage-setup.md` §2/§5) is now **measured against the shipped

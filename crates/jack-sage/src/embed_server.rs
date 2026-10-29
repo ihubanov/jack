@@ -581,14 +581,31 @@ mod tests {
     }
 
     /// An executable that stays alive but serves nothing, standing in for `llama-server`.
+    ///
+    /// The body is installed by a short-lived `sh` child — staging file, `chmod 0755`, `mv -f`
+    /// onto `path` — not written in place. A test binary runs its tests on parallel threads, so a
+    /// concurrent `fork()` can inherit a write fd for the inode at `path`; the child's `execve`
+    /// of that path then fails with ETXTBSY and nothing runs. Job 121158 measured exactly that:
+    /// both tiers reported `Text file busy (os error 26)`. This mirrors
+    /// `crates/jack-cli/tests/common/mod.rs:36-77` (`write_executable`), which measured the same
+    /// race and records why `rename` alone is not enough — the rename installs the staging inode,
+    /// so a write fd held by this process poisons the exec anyway. `jack-sage` cannot import that
+    /// test helper, so the shape is inlined here.
     #[cfg(unix)]
     fn fake_server(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-llama-server");
-        std::fs::write(&path, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        let staging = path.with_extension("tmp-install");
+        // Paths and body travel as positional args, never interpolated into the script.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg("#!/bin/sh\nexec /bin/sleep 30\n")
+            .arg(&path)
+            .status()
+            .expect("install the fake llama-server stand-in");
+        assert!(status.success(), "the stand-in installer failed: {status}");
         path
     }
 }
