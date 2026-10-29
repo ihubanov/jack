@@ -2446,7 +2446,24 @@ impl Agent {
         if !crate::read_budget::is_read_only_call(name, input) {
             return None;
         }
-        let reads = crate::read_budget::reads_since_edit(messages);
+        // The transcript already carries THIS round's assistant message, so counting it would
+        // charge a batched round against itself (twenty parallel reads would all be refused on a
+        // fresh turn). Count the rounds before it: a call is allowed while fewer than
+        // `READ_ONLY_BUDGET` reads precede its round, so the budget's reads run and the next
+        // round is refused.
+        let prior = match messages.split_last() {
+            Some((last, rest))
+                if last.role == Role::Assistant
+                    && last
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. })) =>
+            {
+                rest
+            }
+            _ => messages,
+        };
+        let reads = crate::read_budget::reads_since_edit(prior);
         if reads < crate::read_budget::READ_ONLY_BUDGET {
             return None;
         }
