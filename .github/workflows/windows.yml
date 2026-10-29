@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "install.ps1"
+      - "sage-version.lock"
       - ".github/**"
 
 permissions:
@@ -38,6 +39,66 @@ jobs:
       - name: toolchain (MSRV pinned in the action ref; no rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.86.0
 
+      - name: go (the SAGE node is Go; pinned upstream's go.mod wants 1.26)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      # sage-gui IS Jack's SAGE node (the name predates that: it is not a graphics GUI). It is
+      # pinned in sage-version.lock, exactly as the Linux/darwin bundles pin it, and built from
+      # that pinned source with the SAME `-ldflags -X main.version/main.commit` that
+      # ops/sage-vendor.sh uses — the binary's own `version` reports what it was built from.
+      #
+      # It is reproduced here rather than calling ops/sage-vendor.sh because the GitHub mirror is a
+      # PUBLISH-EXPORT tree: it carries sage-version.lock but NOT ops/ (the export excludes it), so
+      # the script is not present on the runner. The pin is still READ from the lock, never invented.
+      #
+      # Built BEFORE `cargo build` so a broken node fails in minutes, not after a 35-minute Rust build.
+      - name: the pinned SAGE node (sage-gui.exe, built from sage-version.lock)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lock = Get-Content "sage-version.lock" -Raw
+          function Pin([string]$k) {
+            $m = [regex]::Match($lock, "(?m)^$k=(.+)$")
+            if (-not $m.Success) { throw "sage-version.lock has no $k" }
+            return $m.Groups[1].Value.Trim()
+          }
+          $tag = Pin "SAGE_TAG"; $sha = Pin "SAGE_SHA"; $up = Pin "SAGE_UPSTREAM"
+          Write-Host "pin: $tag ($sha) from $up"
+
+          $src = Join-Path $env:RUNNER_TEMP "sage-src"
+          git clone --quiet $up $src
+          if ($LASTEXITCODE -ne 0) { throw "git clone $up failed ($LASTEXITCODE)" }
+          git -C $src checkout --quiet $sha
+          if ($LASTEXITCODE -ne 0) { throw "git checkout $sha failed ($LASTEXITCODE)" }
+          $head = (git -C $src rev-parse HEAD).Trim()
+          if ($head -ne $sha) { throw "checked out $head but sage-version.lock pins $sha" }
+
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          New-Item -ItemType Directory -Path "target\release" -Force | Out-Null
+          $out = Join-Path (Get-Location) "target\release\sage-gui.exe"
+          Push-Location $src
+          try {
+            $env:CGO_ENABLED = "0"
+            & go build -ldflags "-s -w -X main.version=$tag -X main.commit=$sha -X main.date=$date" -o $out ./cmd/sage-gui
+            if ($LASTEXITCODE -ne 0) { throw "go build ./cmd/sage-gui exited $LASTEXITCODE" }
+          } finally { Pop-Location }
+
+          # Verify the BUILT binary reports the pin — the claim ops/sage-pin-check.sh makes, run here
+          # because ops/ is not in the export. This also proves the Windows artifact EXECUTES, which a
+          # string scan cannot.
+          $ver = (& $out version 2>&1 | Out-String)
+          Write-Host "sage-gui version: $($ver.Trim())"
+          if ($ver -notmatch [regex]::Escape($tag)) { throw "sage-gui.exe does not report pinned tag $tag (got: $ver)" }
+          $short = $sha.Substring(0, 12)
+          if (($ver -notmatch [regex]::Escape($sha)) -and ($ver -notmatch [regex]::Escape($short))) {
+            throw "sage-gui.exe does not report pinned commit $sha (got: $ver)"
+          }
+          Write-Host "the built sage-gui.exe matches pin $tag ($sha)"
+
       - name: build (host msvc; no --target)
         timeout-minutes: 35
         run: cargo build --release --workspace --all-features
@@ -49,12 +110,18 @@ jobs:
           $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
           New-Item -ItemType Directory -Path stage -Force | Out-Null
           Copy-Item "target\release\jack.exe" "stage\jack.exe"
-          foreach ($opt in @("sage-gui.exe", "hunch.pyz")) {
-            if (Test-Path "target\release\$opt") {
-              Copy-Item "target\release\$opt" "stage\$opt"
-            } else {
-              Write-Host "bundle: $opt ABSENT (its Windows build is a later change) - the arm that needs it reports UNMEASURED"
-            }
+          # The pinned node is a REQUIRED bundle member: without it Jack ships brainless and the node
+          # arm is UNMEASURED. Its build step above is a required step, so a missing file here means
+          # the bundle would silently lose the node — fail instead.
+          if (-not (Test-Path "target\release\sage-gui.exe")) {
+            throw "target\release\sage-gui.exe is missing - the bundle would ship without the SAGE node"
+          }
+          Copy-Item "target\release\sage-gui.exe" "stage\sage-gui.exe"
+          # The judge is still a later change on Windows; its absence is stated, not silently passed.
+          if (Test-Path "target\release\hunch.pyz") {
+            Copy-Item "target\release\hunch.pyz" "stage\hunch.pyz"
+          } else {
+            Write-Host "bundle: hunch.pyz ABSENT (the Windows judge build is a later change) - the judge arm stays UNMEASURED"
           }
           Copy-Item "install.ps1" "stage\install.ps1"
           $zip = "jack-windows-$arch.zip"
@@ -73,6 +140,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 (PowerShell 7) exited $LASTEXITCODE" }
           if ($log -notmatch "checksum OK") { throw "the checksum arm did not run - the .sha256 sibling was not verified" }
           if ($log -notmatch "health OK") { throw "the health check did not run" }
+          if ($log -notmatch "the bundled SAGE node is installed") { throw "the bundled sage-gui.exe was not installed - the Windows bundle carries no node" }
 
       - name: install (Windows PowerShell 5.1)
         shell: powershell
@@ -84,6 +152,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 (PowerShell 5.1) exited $LASTEXITCODE" }
           if ($log -notmatch "checksum OK") { throw "the checksum arm did not run (PowerShell 5.1)" }
           if ($log -notmatch "health OK") { throw "the health check did not run (PowerShell 5.1)" }
+          if ($log -notmatch "the bundled SAGE node is installed") { throw "the bundled sage-gui.exe was not installed (PowerShell 5.1) - the Windows bundle carries no node" }
 
       # The planted control. "checksum OK" above proves the verifier ran; only a digest that is
       # WRONG proves it can refuse. Without this arm a verifier that always prints OK passes both
@@ -108,13 +177,18 @@ jobs:
           if ($rc -eq 0) { Write-Error "PLANTED CONTROL FAILED: bad digest was ACCEPTED"; exit 1 }
           exit 0
 
-      - name: smoke (one turn against the stub model; node arm only when bundled)
+      - name: smoke (one text turn, then the bundled node must answer a recall)
         shell: pwsh
         timeout-minutes: 8
         run: |
           $ErrorActionPreference = "Stop"
           $bin = Join-Path $env:LOCALAPPDATA "jack\bin\jack.exe"
           $node = Join-Path $env:LOCALAPPDATA "jack\bin\sage-gui.exe"
+          # The node is a REQUIRED bundle member now. A missing sage-gui.exe is a FAILURE, not an
+          # "UNMEASURED" that exits 0 — otherwise dropping it again would read as a green.
+          if (-not (Test-Path $node)) {
+            throw "WINDOWS SMOKE: no sage-gui.exe at $node - the node arm is UNMEASURED, which is a FAILURE (the pinned node builds for Windows)"
+          }
 
           function Invoke-Turn([string]$mode, [string]$tag) {
             $work = Join-Path $env:RUNNER_TEMP "turn-$tag"
@@ -134,7 +208,7 @@ jobs:
               $env:JACK_BASE_URL = "http://127.0.0.1:" + ((Get-Content $portFile -Raw).Trim())
               $env:JACK_MODEL = "smoke-model"
               $env:JACK_API_KEY = "smoke"
-              if (Test-Path $node) { $env:JACK_SAGE_BIN = $node }
+              $env:JACK_SAGE_BIN = $node
               Push-Location $work
               try {
                 & $bin --trust-workspace
@@ -158,11 +232,6 @@ jobs:
           if ($text.Rounds -notmatch "ROUND 1 ") { throw "LOG POINT 1 MISSING - no 'ROUND 1' reached the stub" }
           if ($text.Out -notmatch "smoke turn complete") { throw "LOG POINT 2 MISSING - the assistant text never reached jack's output" }
           Write-Host "SMOKE LOG POINT 2 [text]: smoke turn complete"
-
-          if (-not (Test-Path $node)) {
-            Write-Host "WINDOWS SMOKE: turn=PASS node=UNMEASURED (the bundle carries no sage-gui.exe yet; this arm asserts nothing and must not read as a pass)"
-            exit 0
-          }
 
           $tool = Invoke-Turn "tool" "tool"
           if ($tool.Rounds -notmatch "ROUND 2 ") {
