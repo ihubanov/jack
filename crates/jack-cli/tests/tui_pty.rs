@@ -6576,7 +6576,8 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
             .filter(|line| line.contains("\u{21e2} agent:"))
             .filter_map(agent_row_secs)
             .filter(|secs| *secs >= 1.0)
-            .count() == 2
+            .count()
+            == 2
     });
     let grid = sess.grid_text();
     assert!(
