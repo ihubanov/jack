@@ -398,6 +398,19 @@ struct Cli {
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
 
+    // #277: OPT-IN bound on the turn loop. Absent — the shipped default — the loop is unbounded:
+    // both production construction sites pass `None`, and `docs/provenance/core/277-unbounded-turn-bound.md`
+    // records that a run is stopped only by the model (or an interrupt). This flag exists so an
+    // operator can cap a driven deployment without changing what every run gets today.
+    /// Stop the run after this many turns (default: unbounded).
+    #[arg(long = "max-turns", value_name = "n")]
+    max_turns: Option<u32>,
+
+    // #277: the state surface `--max-turns` is read back from, sibling of `--dump-effort`. Hidden,
+    // test-only: it proves the flag resolves without a live model.
+    #[arg(long = "dump-max-turns", hide = true)]
+    dump_max_turns: bool,
+
     // Auto-fallback model (#167 S5): retry against this model when the default model is
     // **overloaded**. Jack implements the documented behaviour (a `529`/`503` primary call is
     // retried once against the fallback). The model name is **NOT validated** — the observed
@@ -1282,6 +1295,9 @@ async fn run(cli: Cli) -> ExitCode {
     if cli.dump_effort {
         return dump::dump_effort(&effort, cli.json);
     }
+    if cli.dump_max_turns {
+        return dump::dump_max_turns(cli.max_turns, cli.json);
+    }
     if let Some(key) = cli.dump_config.clone() {
         return dump::dump_config(
             &key,
@@ -1493,6 +1509,7 @@ async fn run(cli: Cli) -> ExitCode {
                     provider: &provider_name,
                     fallback_model: cli.fallback_model.as_deref(),
                     resident_stats: cli.resident_stats,
+                    max_turns: cli.max_turns,
                     plugin_dirs: &cli.plugin_dir,
                 },
             )
@@ -1629,6 +1646,7 @@ async fn run(cli: Cli) -> ExitCode {
                 provider: &provider_name,
                 fallback_model: cli.fallback_model.as_deref(),
                 resident_stats: cli.resident_stats,
+                max_turns: cli.max_turns,
                 plugin_dirs: &cli.plugin_dir,
             },
         )
