@@ -55,8 +55,8 @@ pub mod embed_tier;
 
 // The **process** half of the same tier (#227): locate the installed llama-server + GGUF,
 // spawn it on loopback with the operator's measured flags, fall back GPU → CPU by probe, and
-// kill+wait it so it cannot outlive Jack. Node-singleton wiring lives in jack-cli's
-// sage_node.rs (core's in-flight file for #364/#227) and is a follow-up to this slice.
+// kill+wait it so it cannot outlive Jack. [`embed_server::start_tiered`] is the node-start
+// entry point jack-cli calls; the configured remote is its third candidate, never an override.
 pub mod embed_server;
 
 mod client;
@@ -85,10 +85,10 @@ pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
 };
 pub use wire::{
-    ensure_agent_key, signed_message, EmbedRequest, EmbedResponse, Enrollment, HttpSageConfig,
-    HttpSageTransport, MemoryQueryRequest, SageSigner, SignedHeaders, WireFiltered,
-    WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV,
-    EMBED_PATH, EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER,
-    OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH,
-    REGISTER_PATH, SUBMIT_PATH,
+    configured_embed_target, ensure_agent_key, signed_message, EmbedRequest, EmbedResponse,
+    Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest, SageSigner, SignedHeaders,
+    WireFiltered, WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE,
+    EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN,
+    OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER,
+    OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, REGISTER_PATH, SUBMIT_PATH,
 };

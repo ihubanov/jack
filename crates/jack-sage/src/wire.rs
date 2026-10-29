@@ -95,6 +95,13 @@ pub const DEFAULT_UNGROUNDED_CONFIDENCE: f64 = 0.8;
 pub const EMBED_URL_ENV: &str = "JACK_EMBED_URL";
 /// The node-side embedding endpoint env (named in embedding failures, #109).
 pub const EMBEDDING_BASE_ENV: &str = "SAGE_EMBEDDING_BASE_URL";
+/// The **measured** verdict that no embedding tier answered (#227), set by the node-start probe.
+///
+/// A configured-but-dead endpoint is the #217 class: an envelope that claims `semantic_only`
+/// while every request to the embedder fails cannot say "no". [`HttpSageConfig::from_env`] treats
+/// a truthy value as *no embedder*, so `semantic_degraded` reports the mode recall will actually
+/// run in. Only the probe sets it; an operator never needs to.
+pub const EMBED_DOWN_ENV: &str = "JACK_EMBED_DOWN";
 /// The `recall_mode` reported when the client reached a real embedder (#226). The observed value.
 pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
 /// The `recall_mode` reported when **no** embedder is configured, so recall is keyword-only
@@ -528,8 +535,10 @@ impl HttpSageConfig {
             .unwrap_or_else(|| endpoint.clone());
         // A dedicated embedder is "configured" when the URL came from the env OR the install
         // record — not inferred from `embed_endpoint != endpoint`, so an embedder at the node's
-        // own URL still counts as configured (see the field docs, #226).
-        let embedder_configured = embed_url.is_some();
+        // own URL still counts as configured (see the field docs, #226). #227: unless the
+        // node-start probe MEASURED that nothing answered — then the endpoint is configured but
+        // dead, and claiming `semantic_only` would be the #217 "cannot say no" defect.
+        let embedder_configured = embed_url.is_some() && !embed_marked_down();
         let embed_model = jack_config::env_first_set(jack_config::EMBED_MODEL_KEYS)
             .or_else(|| {
                 managed
@@ -583,6 +592,42 @@ impl HttpSageConfig {
     pub fn semantic_degraded(&self) -> bool {
         !self.embedder_configured
     }
+}
+
+/// The embedder the operator **explicitly configured** — `(full /v1/embeddings URL, model)` —
+/// from `JACK_EMBED_URL` (the env override wins) else the install record. `None` when neither
+/// names one: an unconfigured tier has nothing to probe, and a guessed endpoint is worse than none
+/// (#226).
+///
+/// #227: the node-start tier probe treats this as the **third** candidate — after the local GPU
+/// and CPU tiers — so a configured remote is a fallback, never an override.
+#[must_use]
+pub fn configured_embed_target() -> Option<(String, String)> {
+    let managed = managed_embed_path().and_then(|p| embed_from_managed(&p));
+    let url = std::env::var(EMBED_URL_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| managed.as_ref().map(|m| m.url.trim().to_string()))?;
+    let model = jack_config::env_first_set(jack_config::EMBED_MODEL_KEYS)
+        .or_else(|| {
+            managed
+                .as_ref()
+                .map(|m| m.model.trim().to_string())
+                .filter(|m| !m.is_empty())
+        })
+        .unwrap_or_else(observed_embed_model);
+    Some((normalise_embed_endpoint(&url), model))
+}
+
+/// Did the node-start probe measure that no embedding tier answered (#227)?
+fn embed_marked_down() -> bool {
+    embed_down_value(std::env::var(EMBED_DOWN_ENV).ok().as_deref())
+}
+
+/// The verdict's spelling, split from the env read so it is testable without mutating a
+/// process-global (tests run in parallel; another test's `from_env` must not see this one).
+fn embed_down_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
 /// Normalise an embedder URL to the **full** OpenAI-compatible `/v1/embeddings` endpoint.
@@ -2042,6 +2087,24 @@ mod egress_tests {
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #227: the node-start probe's measured verdict flips the mode report. A configured endpoint
+    /// that nothing answered must not read as semantic (the #217 class), and an unset flag must
+    /// leave the normal configured-ness alone — the flag can only ever *remove* an embedder, never
+    /// invent one.
+    #[test]
+    fn the_measured_down_verdict_only_ever_removes_an_embedder() {
+        assert!(
+            !embed_down_value(None),
+            "an unset verdict is not a measurement"
+        );
+        for truthy in ["1", "true", "TRUE", "yes", " 1 "] {
+            assert!(embed_down_value(Some(truthy)), "{truthy} must read as down");
+        }
+        for falsy in ["", "0", "false", "no", "maybe"] {
+            assert!(!embed_down_value(Some(falsy)), "{falsy:?} is not a 'down'");
+        }
     }
 
     /// #210 exit test (1): the opt-in read-back distinguishes "the node accepted the call" from
