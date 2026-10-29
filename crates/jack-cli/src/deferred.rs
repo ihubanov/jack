@@ -259,11 +259,20 @@ mod tests {
     /// them for a PASSING test, so a witness printed with `println!` would never reach the CI
     /// trace. Same discipline as `witness()` in `jack-core`'s agent tests (#295 U3); fd 2
     /// belongs to the harness, so it is `ManuallyDrop` — we write to it, we never close it.
+    #[cfg(unix)]
     fn witness(line: &str) {
         use std::io::Write as _;
         use std::os::unix::io::FromRawFd as _;
         let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
         let _ = writeln!(fd2, "{line}");
+    }
+
+    /// Windows has no `FromRawFd`; [`std::io::stderr`] hands back the console handle itself, which
+    /// the libtest print capture does not intercept, so the witness still reaches the trace.
+    #[cfg(windows)]
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 
     /// The deferred tool under test: registered in the set, described in the catalogue, and

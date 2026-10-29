@@ -1391,6 +1391,7 @@ fn herdr_register_dry_run_is_one_call_with_the_observed_scheme_b_tokens_178() {
     assert!(stdout.contains("\"calls\":1"), "{stdout}");
 }
 
+#[cfg(unix)]
 #[test]
 fn herdr_register_dry_run_merges_both_schemes_into_one_call_178() {
     // With a live socket, the SAME call carries scheme A too — the merged token map

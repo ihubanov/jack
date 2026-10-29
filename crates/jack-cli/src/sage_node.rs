@@ -1707,6 +1707,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -1739,22 +1740,25 @@ mod tests {
         );
         assert!(!legacy_layout(&home), "a fresh layout is not legacy");
         assert_eq!(client_key_path(&home), companion);
-        assert_eq!(mode_of(&home), 0o700, "the SAGE home is owner-only");
-        assert_eq!(
-            mode_of(&home.join("agents")),
-            0o700,
-            "agents/ is owner-only"
-        );
-        assert_eq!(
-            mode_of(&companion_key_dir(&home)),
-            0o700,
-            "agents/jack is owner-only"
-        );
-        assert_eq!(
-            mode_of(&companion),
-            0o600,
-            "the companion key is owner-only"
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&home), 0o700, "the SAGE home is owner-only");
+            assert_eq!(
+                mode_of(&home.join("agents")),
+                0o700,
+                "agents/ is owner-only"
+            );
+            assert_eq!(
+                mode_of(&companion_key_dir(&home)),
+                0o700,
+                "agents/jack is owner-only"
+            );
+            assert_eq!(
+                mode_of(&companion),
+                0o600,
+                "the companion key is owner-only"
+            );
+        }
 
         // The built command carries the genesis-only bootstrap ...
         let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());

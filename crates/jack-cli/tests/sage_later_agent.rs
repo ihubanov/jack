@@ -44,6 +44,7 @@ mod common;
 use common::write_executable;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -270,6 +271,7 @@ fn id_of(seed: &[u8]) -> String {
     signer.agent_id().to_string()
 }
 
+#[cfg(unix)]
 fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path)
         .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
@@ -432,6 +434,7 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     );
     let fresh_bytes = read_key(&key);
     assert_eq!(fresh_bytes.len(), 32, "the identity is a 32-byte seed");
+    #[cfg(unix)]
     assert_eq!(mode_of(&key), 0o600, "the identity seed is owner-only");
     // It is gone before session A starts; A must START the brain (only B announces an attach).
     assert!(
