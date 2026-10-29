@@ -1868,6 +1868,15 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
+    /// #378: a child's harness notice (the read budget firing) is one plain line on the pane, so
+    /// a budgeted child never looks like a child that is still working.
+    fn notice(&self, text: &str) {
+        self.send(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Warn,
+            message: text.to_string(),
+        });
+    }
+
     fn subagent_tool(&self, id: &str, call_id: &str, name: &str, input: &Value) {
         self.send(UiEvent::AgentToolCall {
             agent_id: id.to_string(),
