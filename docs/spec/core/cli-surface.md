@@ -75,6 +75,32 @@ records what the help text states about each flag.
 > (`conformance/surface-gaps.txt`) declares them `hidden`, and `ops/surface-coverage-gate.sh`
 > proves by execution that each still parses.
 
+> **Jack-only flags — absence from the reference is a decision, not drift (#277).**
+> `--max-turns <n>` (and its state surface `--dump-max-turns`, hidden) is a **Jack-only flag with no
+> reference counterpart to measure**: the observed CLI's turn bound is a harness config value with
+> no observable CLI surface. It therefore cannot appear in
+> `conformance/fixtures/core/cli-help.txt` and `ops/surface-coverage-gate.sh` — which compares
+> reference→Jack — cannot see it (extra flags are outside its axis). Nothing REDs when a flag like
+> this is added, which is exactly why it must be recorded here: a Jack-only flag no gate can see and
+> no page records is one the next surface audit finds by accident.
+>
+> This entry is prose, not a §3 table row, by construction:
+> `crates/jack-cli/tests/cli_disposition.rs::every_fixture_flag_has_a_row_and_every_row_a_fixture_flag`
+> asserts that the §3 row set **equals** the fixture's flag set (pinned `EXPECTED_FLAGS = 52`) in
+> both directions, so a row the
+> reference fixture cannot carry would be a red, and adding the flag to the fixture would be
+> editing a capture to green a suite. The prose paragraph is the enforcement point instead.
+>
+> Semantics (#277, opt-in only): absent ⇒ the turn loop has **no bound** and every run is
+> byte-identical to the pre-#277 tree; `--max-turns <n>` stops the lead loop at `n` turns with the
+> `max_turns` outcome. `--dump-max-turns` prints `unbounded` when absent and the value when set
+> (JSON `{"max_turns":null}` / `{"max_turns":n}`). Read on `jack-core/277-max-turns` (`crates/jack-cli/src/`):
+> `main.rs:406` (parser field), `turn.rs:103` (`Launch.max_turns`), `dump.rs:755`
+> (`dump_max_turns`). `jack --dump-effort` (§3.3) is the same class of Jack-side state surface;
+> the `--no-guardrails` / `--allow-no-guardrails` rows (#143) are Jack's own flags that happen to
+> need no such carve-out because the pinned fixture carries them. Provenance:
+> `docs/provenance/core/277-cli-max-turns.md`.
+
 | Flag (aliases) | Argument | Help-text semantics | Disposition | Grounding |
 |---|---|---|---|---|
 | `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:410` |
