@@ -60,6 +60,14 @@ pub const GPU_LAYERS: &str = "99";
 /// `-ngl` for the CPU tier: keep every layer on the CPU.
 pub const CPU_LAYERS: &str = "0";
 
+/// `-c` for every tier: the context the server allocates. `llama-server` defaults to 32768,
+/// which no 2 GB GPU can hold — the operator's MX130 run failed with
+/// `ErrorOutOfDeviceMemory` before the model answered. The 2026-10-28 hand run fit the model
+/// and the server at `-c 2048` in 1,948 MiB. An embedding request is one short text; nothing
+/// here needs a large window, and `-b`/`-ub` keep their defaults (2048/512), which are `<=`
+/// this value, so they need no matching flag.
+pub const CONTEXT_SIZE: &str = "2048";
+
 /// Env override for the `llama-server` binary (wins over the install record).
 pub const BIN_ENV: &str = "JACK_LLAMA_SERVER_BIN";
 
@@ -533,6 +541,8 @@ fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
         CAUSAL_OVERRIDE.to_string(),
         "-ngl".to_string(),
         layers.to_string(),
+        "-c".to_string(),
+        CONTEXT_SIZE.to_string(),
     ]
 }
 
@@ -667,6 +677,8 @@ mod tests {
         assert!(joined.contains("--port 9501"), "{joined}");
         assert!(joined.contains("-ngl 99"), "{joined}");
         assert!(joined.contains("--model /models/gte.gguf"), "{joined}");
+        // The server default is 32768, which OOMs the 2 GB GPU before the first token.
+        assert!(joined.contains("-c 2048"), "{joined}");
     }
 
     #[test]
@@ -681,6 +693,8 @@ mod tests {
             "{joined}"
         );
         assert!(joined.contains("--pooling last"), "{joined}");
+        // The context bound is a memory bound, not a GPU detail: the CPU arm needs it too.
+        assert!(joined.contains("-c 2048"), "{joined}");
     }
 
     #[test]
