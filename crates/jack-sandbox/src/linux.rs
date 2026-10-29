@@ -103,10 +103,12 @@ impl Sandbox for LinuxSandbox {
         read_roots.extend(spec.allow_read.iter().cloned());
         let write_roots: Vec<PathBuf> = spec.allow_write.clone();
 
-        // Compile the seccomp filter in the PARENT (BpfProgram is plain Send+Sync data), so the
-        // child only has to apply it. The filter always refuses the sandbox-escape syscall set;
-        // it also refuses socket creation when the spec forbids network.
+        // Compile the seccomp filters in the PARENT (BpfProgram is plain Send+Sync data), so the
+        // child only has to apply them. The first always refuses the sandbox-escape syscall set;
+        // it also refuses socket creation when the spec forbids network. The second refuses
+        // `clone3` with `ENOSYS` so glibc still falls back to `clone` for threads (#354).
         let bpf = compile_seccomp(spec)?;
+        let clone3_bpf = compile_clone3_denial()?;
         let deny_network = !spec.allow_network;
 
         // Namespaces are entered **only when the host permits unprivileged user namespaces** —
@@ -123,6 +125,7 @@ impl Sandbox for LinuxSandbox {
                     &read_roots,
                     &write_roots,
                     &bpf,
+                    &clone3_bpf,
                     deny_network,
                     with_namespaces,
                 )
@@ -156,6 +159,7 @@ fn confine(
     read_roots: &[PathBuf],
     write_roots: &[PathBuf],
     bpf: &BpfProgram,
+    clone3_bpf: &BpfProgram,
     deny_network: bool,
     with_namespaces: bool,
 ) -> io::Result<()> {
@@ -166,6 +170,11 @@ fn confine(
         enter_namespaces(deny_network)?;
     }
     apply_landlock(read_roots, write_roots)?;
+    // The `clone3` filter must be in place before the main one is installed for the fallback to
+    // be observable at all: it answers `ENOSYS`, which is what makes glibc retry on `clone`.
+    // Seccomp filters stack (the newest runs first), and `clone3` is absent from the main
+    // filter, so the order is a readability choice rather than a semantic one.
+    apply_filter(clone3_bpf).map_err(io_err)?;
     apply_filter(bpf).map_err(io_err)?;
     Ok(())
 }
@@ -373,7 +382,53 @@ const DENIED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_add_key,
     libc::SYS_request_key,
     libc::SYS_reboot,
+    // NB: `clone3` is deliberately NOT in this list. It takes its flags behind a pointer, so a
+    // seccomp filter cannot inspect what it is about to create — but denying it with `EPERM`
+    // breaks every thread start: glibc ≥ 2.34 (NPTL `pthread_create`) and `posix_spawn` call
+    // `clone3` first and fall back to `clone` only on `ENOSYS`. It is denied with `ENOSYS`
+    // instead, by `compile_clone3_denial`, so the libc falls back to `clone` — where the
+    // maskable namespace check in `namespace_clone_rules` applies.
+    // #354: io_uring hands the kernel a command queue the child fills after the filter is
+    // installed, and `io_uring_register` can hand the kernel fds/files for later use — an
+    // escape path around the per-syscall filter. Denied outright.
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
 ];
+
+/// `CLONE_*` flags that request a new namespace. `clone` is denied only when one of these is
+/// set (see [`namespace_clone_rules`]), so ordinary `fork`/`pthread_create` — which pass thread
+/// and VM flags, never namespace ones — keep working while namespace creation is refused.
+const CLONE_NAMESPACE_FLAGS: [u64; 7] = [
+    libc::CLONE_NEWUSER as u64,
+    libc::CLONE_NEWNS as u64,
+    libc::CLONE_NEWNET as u64,
+    libc::CLONE_NEWPID as u64,
+    libc::CLONE_NEWIPC as u64,
+    libc::CLONE_NEWUTS as u64,
+    libc::CLONE_NEWCGROUP as u64,
+];
+
+/// #354: deny `clone` only when its flag word requests a namespace, so a confined child cannot
+/// create one. Thread and VM clones (`pthread_create`, plain `fork`) name none of these flags and
+/// stay allowed — denying `clone` outright would break every program that starts a thread.
+fn namespace_clone_rules() -> Result<Vec<seccompiler::SeccompRule>, SandboxError> {
+    let mut rules = Vec::with_capacity(CLONE_NAMESPACE_FLAGS.len());
+    for flag in CLONE_NAMESPACE_FLAGS {
+        let condition = seccompiler::SeccompCondition::new(
+            0, // x86_64/riscv64: flags is the first argument
+            seccompiler::SeccompCmpArgLen::Qword,
+            seccompiler::SeccompCmpOp::MaskedEq(flag),
+            flag,
+        )
+        .map_err(|e| SandboxError::new(format!("seccomp clone condition: {e}")))?;
+        rules.push(
+            seccompiler::SeccompRule::new(vec![condition])
+                .map_err(|e| SandboxError::new(format!("seccomp clone rule: {e}")))?,
+        );
+    }
+    Ok(rules)
+}
 
 /// Compile the seccomp filter applied to every confined child: the [`DENIED_SYSCALLS`] set
 /// always, plus socket creation when the spec forbids network.
@@ -386,6 +441,9 @@ fn compile_seccomp(spec: &SandboxSpec) -> Result<BpfProgram, SandboxError> {
     for &sysno in DENIED_SYSCALLS {
         rules.insert(sysno, Vec::new());
     }
+    // #354: `clone` is denied only for namespace-creating flag words, so threads and fork keep
+    // working. `clone3` is denied separately, with `ENOSYS` (see `compile_clone3_denial`).
+    rules.insert(libc::SYS_clone, namespace_clone_rules()?);
     if !spec.allow_network {
         for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
             rules.insert(sysno, Vec::new());
@@ -401,6 +459,29 @@ fn compile_seccomp(spec: &SandboxSpec) -> Result<BpfProgram, SandboxError> {
     .map_err(|e| SandboxError::new(format!("seccomp filter: {e}")))?;
 
     BpfProgram::try_from(filter).map_err(|e| SandboxError::new(format!("seccomp compile: {e}")))
+}
+
+/// #354: deny `clone3` with `ENOSYS`, as a **second** filter (a `SeccompFilter` carries a single
+/// match action, so it cannot live in the main one).
+///
+/// `clone3` cannot be inspected by seccomp — its flags sit behind a pointer — so it has to be
+/// refused. But the errno matters: glibc ≥ 2.34 tries `clone3` first for `pthread_create` and
+/// `posix_spawn` and falls back to `clone` **only on `ENOSYS`**. Denying it with `EPERM` (the
+/// main filter's action) makes every thread start in a confined child fail. With `ENOSYS` the
+/// libc falls back to `clone`, where [`namespace_clone_rules`] refuses the namespace flags.
+fn compile_clone3_denial() -> Result<BpfProgram, SandboxError> {
+    use std::collections::BTreeMap;
+
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+    rules.insert(libc::SYS_clone3, Vec::new());
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch()?,
+    )
+    .map_err(|e| SandboxError::new(format!("seccomp clone3 filter: {e}")))?;
+    BpfProgram::try_from(filter).map_err(|e| SandboxError::new(format!("seccomp clone3: {e}")))
 }
 
 /// The seccomp `TargetArch` for the current build target.
@@ -711,6 +792,68 @@ mod tests {
 
         let _ = fs::remove_dir_all(&allowed);
         let _ = fs::remove_dir_all(&secret);
+    }
+
+    /// #354 regression: refusing `clone3` must not break thread creation. glibc ≥ 2.34 (NPTL
+    /// `pthread_create`) and `posix_spawn` try `clone3` first and fall back to `clone` **only on
+    /// `ENOSYS`** — denying it with the main filter's `EPERM` fails every thread start in a
+    /// confined child. The child here is this same test binary re-executed under the sandbox, so
+    /// the check needs no external program: it starts four real threads and reports their sum.
+    #[test]
+    fn confined_child_can_still_start_a_thread() {
+        // Re-entrant by design: the sandboxed child re-runs this test with the marker set, starts
+        // its threads and returns. Only the outer invocation confines and asserts.
+        if std::env::var_os("JACK_SBX_THREAD_CHILD").is_some() {
+            let handles: Vec<_> = (1..=4u64)
+                .map(|i| std::thread::spawn(move || i * 10))
+                .collect();
+            let sum: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            println!("THREADS_OK sum={sum}");
+            return;
+        }
+
+        if !landlock_supported() {
+            eprintln!("skipping: Landlock unavailable on this host");
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        // The child must be able to read and execute itself, so the binary's own directory is a
+        // declared read root (the system roots are added by `apply` for `/bin/sh` and friends).
+        let bin_dir = exe.parent().unwrap().to_path_buf();
+        let allowed = unique_dir("jack-sbx-threads");
+        fs::create_dir_all(&allowed).unwrap();
+
+        let sb = LinuxSandbox;
+        let spec = SandboxSpec {
+            allow_read: vec![bin_dir, allowed.clone()],
+            allow_write: vec![allowed.clone()],
+            allow_network: false,
+        };
+
+        // A substring filter, not `--exact`: the test name is unique, and this avoids depending on
+        // how libtest prefixes a unit test's module path.
+        let mut cmd = Command::new(&exe);
+        cmd.env("JACK_SBX_THREAD_CHILD", "1")
+            .arg("confined_child_can_still_start_a_thread")
+            .arg("--nocapture");
+        sb.apply(&mut cmd, &spec).unwrap();
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert!(
+            out.status.success(),
+            "the confined child (which starts 4 threads) failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status
+        );
+        assert!(
+            stdout.contains("THREADS_OK sum=100"),
+            "threads did not run in the confined child — `clone3` is probably denied with EPERM \
+             instead of ENOSYS, so glibc never falls back to `clone`:\nstdout={stdout:?}\nstderr={stderr:?}"
+        );
+
+        let _ = fs::remove_dir_all(&allowed);
     }
 
     /// #48: the report must be truthful — every inactive mechanism carries a reason, and
