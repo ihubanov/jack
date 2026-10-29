@@ -121,7 +121,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | ID | Item | Gap | Dep | Owner | Status | Exit test |
 |---|---|---|---|---|---|---|
 | H-29 | Externalized-memory compaction | A2 | H-04 | core | **WONT** — a *mode* of full compaction (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:168`); superseded by operator ruling 2026-10-17 (`docs/operator-decisions.md:994-1004`): dynamic memories replaces conversation compaction (M13). The deviation's written reason is this cell, as `docs/operator-decisions.md:1005` requires. No claim is made here that dynamic memories delivers this mode. Reversible only on the operator reversing that ruling. | reuses the maintained document; never splits a tool pair |
-| H-30 | Context collapse (gated) | A2 | H-04 | core | TODO | byte-identical when the flag is off |
+| H-30 | Context collapse (gated) | A2 | H-03 | core | TODO | byte-identical when the flag is off |
 | H-31 | Request virtualization (gated) | A2 | H-28 | core | TODO | empty recall degrades to FULL history, never a crippled request |
 | H-32 | Working-memory snapshotting | A2 | H-08 | core | TODO | restored only when the turn starts with no live items |
 | H-33 | Peer transports: dual-backed + bus | B18 | — | peer | TODO | the file copy is the floor; backing reported honestly |
