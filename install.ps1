@@ -172,6 +172,7 @@ $GgufName = "gte-Qwen2-1.5B-instruct-Q8_0.gguf"
 $GgufUrl = "https://huggingface.co/second-state/gte-Qwen2-1.5B-instruct-GGUF/resolve/main/$GgufName"
 $GgufSha256 = "8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254"
 $GgufBytes = 1893576384
+$EmbedDim = 1536
 
 function Get-LlamaAssets([string]$Arch) {
     if ($Arch -eq "arm64") {
@@ -286,28 +287,42 @@ function Install-LocalEmbedder {
     $arch = "x64"
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { $arch = "arm64" }
     $enginesOk = 0
-    $primary = $null
+    $engineRecords = @()
     foreach ($engine in (Get-LlamaAssets $arch)) {
         if (Fetch-Engine $engine) {
             $enginesOk = $enginesOk + 1
-            if (-not $primary) { $primary = $engine.backend }
+            $engineRecords += [pscustomobject]@{
+                backend = $engine.backend
+                path = "lib/jack/llama/$LlamaPin/$($engine.backend)/llama-server.exe"
+                sha256 = $engine.sha
+            }
         }
     }
     $ggufOk = $false
     if ($enginesOk -gt 0) { $ggufOk = Fetch-Gguf }
     if (($enginesOk -gt 0) -and $ggufOk) {
         $etcDir = Join-Path $Prefix "etc\jack"
-        $record = Join-Path $etcDir "embed-local.json"
+        $record = Join-Path $etcDir "embed-engine.json"
         if (Test-Path $record) {
             Say "keeping the existing local-embedder record at $record"
             return
         }
         New-Item -ItemType Directory -Path $etcDir -Force | Out-Null
-        $binRel = "../../lib/jack/llama/$LlamaPin/$primary/llama-server.exe"
-        $ggufRel = "../../lib/jack/models/$GgufName"
-        $json = [pscustomobject]@{ bin = $binRel; gguf = $ggufRel } | ConvertTo-Json -Compress
+        $modelObj = [pscustomobject]@{
+            path = "lib/jack/models/$GgufName"
+            sha256 = $GgufSha256
+            bytes = $GgufBytes
+        }
+        $recordObj = [pscustomobject]@{
+            schema = 1
+            pin = $LlamaPin
+            dim = $EmbedDim
+            model = $modelObj
+            engines = $engineRecords
+        }
+        $json = $recordObj | ConvertTo-Json -Compress -Depth 5
         Set-Content -Path $record -Value $json -Encoding ascii
-        Say "local embedder engine ($primary) and pinned GGUF installed; record at $record"
+        Say "local embedder installed (engines=$enginesOk) with the pinned GGUF; record at $record"
     } else {
         Say "local embedder incomplete (engines=$enginesOk, GGUF not verified) - no record written; SAGE uses the remote embedder if configured, else keyword recall."
     }

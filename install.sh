@@ -165,6 +165,7 @@ GGUF_NAME=gte-Qwen2-1.5B-instruct-Q8_0.gguf
 GGUF_URL="https://huggingface.co/second-state/gte-Qwen2-1.5B-instruct-GGUF/resolve/main/$GGUF_NAME"
 GGUF_SHA256=8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254
 GGUF_BYTES=1893576384
+EMBED_DIM=1536
 
 # embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
 embed_host_slug() {
@@ -487,9 +488,11 @@ fi
 # --- 2b-local-embed. the pinned local embedder (#226 / #227) ---------------------------
 # Fetch the pinned prebuilt llama.cpp engines (Linux/Windows: Vulkan + CPU; macOS: Metal) and
 # the pinned GGUF into the install prefix, so the node can run the local embedding tier with no
-# laptop build. The runtime finds them through <prefix>/etc/jack/embed-local.json, written only
-# when BOTH the GGUF and at least one engine verified. Any failure is a plain SKIP — an offline
-# or declined install must never fail.
+# laptop build. The runtime finds them through <prefix>/etc/jack/embed-engine.json (fields:
+# schema, pin, dim, model{path,sha256,bytes}, engines[{backend,path,sha256}]; every path is
+# relative to the prefix and resolved from <exe_dir>/..). It is written only when BOTH the GGUF
+# and at least one engine verified. Any failure is a plain SKIP — an offline or declined install
+# must never fail.
 #
 # Default is fetch on the NETWORK install path and skip on an offline/tarball install, which is
 # also the CI switch: install-smoke runs the tarball's installer with a sibling binary, so it
@@ -515,15 +518,17 @@ elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>
 else
     HOST_SLUG_EMBED=$(embed_host_slug)
     _engines_ok=0
-    _primary_backend=""
-    _primary_bin=""
+    _engines_json=""
     while read -r _backend _asset _sha; do
         [ -n "$_backend" ] || continue
         if fetch_engine "$_backend" "$_asset" "$_sha"; then
             _engines_ok=$((_engines_ok + 1))
-            if [ -z "$_primary_bin" ]; then
-                _primary_backend=$_backend
-                _primary_bin="$PREFIX/lib/jack/llama/$LLAMA_PIN/$_backend/llama-server"
+            _entry=$(printf '{"backend":"%s","path":"%s","sha256":"%s"}' \
+                "$_backend" "lib/jack/llama/$LLAMA_PIN/$_backend/llama-server" "$_sha")
+            if [ -z "$_engines_json" ]; then
+                _engines_json=$_entry
+            else
+                _engines_json="$_engines_json,$_entry"
             fi
         fi
     done <<EOF
@@ -531,26 +536,23 @@ $(llama_assets "$HOST_SLUG_EMBED")
 EOF
     if [ "$_engines_ok" -gt 0 ] && fetch_gguf; then
         ETCDIR="$PREFIX/etc/jack"
-        EMBED_LOCAL_FILE="$ETCDIR/embed-local.json"
+        EMBED_ENGINE_FILE="$ETCDIR/embed-engine.json"
         if ! mkdir -p "$ETCDIR"; then
             say "$PROG install: cannot create $ETCDIR — local embedder record not written."
-        elif [ -e "$EMBED_LOCAL_FILE" ]; then
-            say "$PROG install: keeping the existing local-embedder record at $EMBED_LOCAL_FILE"
+        elif [ -e "$EMBED_ENGINE_FILE" ]; then
+            say "$PROG install: keeping the existing local-embedder record at $EMBED_ENGINE_FILE"
         else
-            _bin_rel="../../${_primary_bin#"$PREFIX/"}"
-            _gguf_rel="../../${GGUF_DEST#"$PREFIX/"}"
-            case "$_bin_rel$_gguf_rel" in
-                *\"*|*\\*)
-                    say "$PROG install: the install prefix contains a quote or backslash — local embedder record not written." ;;
-                *)
-                    if printf '{"bin":"%s","gguf":"%s"}\n' "$_bin_rel" "$_gguf_rel" > "$EMBED_LOCAL_FILE.tmp" &&
-                       mv "$EMBED_LOCAL_FILE.tmp" "$EMBED_LOCAL_FILE"; then
-                        say "$PROG install: local embedder engine ($_primary_backend) and pinned GGUF installed; record at $EMBED_LOCAL_FILE"
-                    else
-                        rm -f "$EMBED_LOCAL_FILE.tmp"
-                        say "$PROG install: failed to write $EMBED_LOCAL_FILE — local embedder record not written."
-                    fi ;;
-            esac
+            _model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
+                "lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
+            _record=$(printf '{"schema":1,"pin":"%s","dim":%s,"model":%s,"engines":[%s]}' \
+                "$LLAMA_PIN" "$EMBED_DIM" "$_model_json" "$_engines_json")
+            if printf '%s\n' "$_record" > "$EMBED_ENGINE_FILE.tmp" &&
+               mv "$EMBED_ENGINE_FILE.tmp" "$EMBED_ENGINE_FILE"; then
+                say "$PROG install: local embedder installed (engines=$_engines_ok) with the pinned GGUF; record at $EMBED_ENGINE_FILE"
+            else
+                rm -f "$EMBED_ENGINE_FILE.tmp"
+                say "$PROG install: failed to write $EMBED_ENGINE_FILE — local embedder record not written."
+            fi
         fi
     else
         say "$PROG install: local embedder incomplete (engines=$_engines_ok, GGUF not verified) — no record written; SAGE uses the remote embedder if configured, else keyword recall."
