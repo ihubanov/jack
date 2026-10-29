@@ -518,7 +518,7 @@ mod resident_growth_tests {
         for turn in 0..TURNS {
             history.extend(turn_messages(turn));
             jack_dynmem::evict_resident_payloads(&mut history, limits);
-            per_turn.push(retained_payload_bytes(&history));
+            per_turn.push(retained_payload_bytes(&history, limits.stub_head_bytes));
         }
         (per_turn, history)
     }
@@ -573,6 +573,79 @@ mod resident_growth_tests {
         assert!(
             *per_turn.last().unwrap() > BUDGET,
             "the disabled arm retains every byte"
+        );
+    }
+
+    /// #277 R1: the **tool-use input body** shape — a `Write` whose `content` is the payload.
+    /// Before the ruling `block_payload_bytes` returned 0 for it, so the control arm below would
+    /// have passed vacuously and this whole class of growth was invisible to the bound.
+    const WRITE_BYTES: usize = 64 * 1024;
+
+    fn write_turn(turn: usize) -> [Message; 2] {
+        let id = format!("w{turn}");
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Write".into(),
+                    input: json!({
+                        "file_path": format!("/tmp/out-{turn}.txt"),
+                        "content": "w".repeat(WRITE_BYTES),
+                    }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(format!("wrote {WRITE_BYTES} bytes")),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ]
+    }
+
+    fn drive_writes(limits: ResidentLimits) -> Vec<usize> {
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "go".into() }],
+            is_meta: false,
+        }];
+        let mut per_turn = Vec::with_capacity(TURNS);
+        for turn in 0..TURNS {
+            history.extend(write_turn(turn));
+            jack_dynmem::evict_resident_payloads(&mut history, limits);
+            per_turn.push(retained_payload_bytes(&history, limits.stub_head_bytes));
+        }
+        per_turn
+    }
+
+    #[test]
+    fn write_bodies_are_bounded_and_the_count_is_non_vacuous() {
+        let bounds = ResidentLimits {
+            budget_bytes: BUDGET,
+            keep_recent: KEEP_RECENT,
+            stub_head_bytes: 512,
+        };
+        let released = drive_writes(bounds);
+        assert!(
+            growth_is_bounded(&released, BUDGET),
+            "a Write body must be released like any other payload: {released:?}"
+        );
+        // Non-vacuity: uncounted, this arm would report ~0 and pass too. Counted, it must red.
+        let control = drive_writes(ResidentLimits::disabled());
+        assert!(
+            !growth_is_bounded(&control, BUDGET),
+            "control must exceed the bound when Write bodies are counted: last = {:?}",
+            control.last()
+        );
+        assert!(
+            *control.last().unwrap() > BUDGET,
+            "the disabled arm retains every byte of every Write body"
         );
     }
 }

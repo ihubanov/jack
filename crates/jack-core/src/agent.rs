@@ -1531,16 +1531,17 @@ impl Agent {
         // post-only line cannot distinguish "eviction worked" from "nothing ever accumulated", so
         // the harness requires an observed `pre > post` drop before it may report PASS.
         let stats_kib = self.config.resident_stats_kib;
-        let pre_bytes = stats_kib.map(|_| jack_dynmem::retained_payload_bytes(&messages));
-        let stats = crate::dynmem::release_resident_with(
-            &mut messages,
-            stats_kib.map_or_else(jack_dynmem::ResidentLimits::default, |kib| {
-                jack_dynmem::ResidentLimits {
-                    budget_bytes: kib.saturating_mul(1024),
-                    ..jack_dynmem::ResidentLimits::default()
-                }
-            }),
-        );
+        let limits = stats_kib.map_or_else(jack_dynmem::ResidentLimits::default, |kib| {
+            jack_dynmem::ResidentLimits {
+                budget_bytes: kib.saturating_mul(1024),
+                ..jack_dynmem::ResidentLimits::default()
+            }
+        });
+        // #277 R1: the ledger is net of the stub and measured with the SAME `stub_head_bytes` the
+        // release will use, so `pre` and the pass's own accounting are one quantity.
+        let pre_bytes = stats_kib
+            .map(|_| jack_dynmem::retained_payload_bytes(&messages, limits.stub_head_bytes));
+        let stats = crate::dynmem::release_resident_with(&mut messages, limits);
         if let Some(pre) = pre_bytes {
             let line = crate::dynmem::resident_stats_line(stats_kib, pre, stats.after_bytes);
             if let Some(line) = line {
