@@ -427,6 +427,25 @@ witness_up_at() {
     awk -v port=":$2" '$1 == "connect-up" && index($3, port) == length($3) - length(port) + 1 { print $2; exit }' "$1"
 }
 
+# bind_verdict <witness-file> <port> — the ONE decision the arm makes, so the self-test can prove
+# each branch is reachable instead of only that the parser parses:
+#   present:<ts>  a TCP connect to that exact port succeeded at <ts>
+#   rewritten     a start retry moved the node to fresh ports; the captured addr is STALE, not absent
+#   absent        nothing connected for the whole witness run — the only shape that may say "never"
+bind_verdict() {
+    local at
+    at=$(witness_up_at "$1" "$2")
+    if [ -n "$at" ]; then
+        printf 'present:%s\n' "$at"
+        return 0
+    fi
+    if [ -s "$1" ] && grep -q '^sentinel-rewritten' "$1"; then
+        printf 'rewritten\n'
+        return 0
+    fi
+    printf 'absent\n'
+}
+
 # ---------------------------------------------------------------------------------------------
 # the live arm
 # ---------------------------------------------------------------------------------------------
@@ -677,32 +696,37 @@ run_session() {
         sed 's/^/  before: /' "$sb/listen.before" >&2 || true
         die "port $node_port (Jack's recorded addr) was ALREADY listening before the turn — the recall may have been answered by an ambient node, not Jack's own"
     fi
-    if ! grep -qx "$node_port" "$sb/listen.during"; then
+    if grep -qx "$node_port" "$sb/listen.during"; then
+        say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
+    else
         # The lsof union is sparse (0.14–0.32 s per snapshot on a ~1.5 s turn), so its silence is
         # not a negative result. Ask the witness, which CONNECTED to the recorded port every 20 ms —
         # the same probe `sage_node::ensure` uses before it will answer a recall at all.
-        local bind_at=""
-        bind_at=$(witness_up_at "$sb/port.witness" "$node_port")
-        if [ -n "$bind_at" ]; then
-            say "node      port $node_port: absent before the turn, CONNECTABLE at $bind_at (Jack's own node) — the lsof union missed the bind between snapshots, the TCP witness did not"
-            # The node is Jack's own either way; carry on to the teardown assertion.
-        else
+        local verdict
+        verdict=$(bind_verdict "$sb/port.witness" "$node_port")
+        case "$verdict" in
+        present:*)
+            say "node      port $node_port: absent before the turn, CONNECTABLE at ${verdict#present:} (Jack's own node) — the lsof union missed the bind between snapshots, the TCP witness did not"
+            ;;
+        rewritten)
+            # A start RETRY rewrites the sentinel on FRESH ports. That is the one shape where the
+            # captured addr really is absent while the node is fine, and it must not be reported as
+            # "never bound" — the earlier gate could not tell them apart (job 123032).
+            sed 's/^/  witness: /' "$sb/port.witness" >&2 || true
+            die "port $node_port (Jack's first recorded addr) was never connectable, but the sentinel was REWRITTEN mid-turn — a start retry moved the node to fresh ports; the recorded addr is STALE, not absent"
+            ;;
+        *)
             # Nothing connected at 20 ms resolution for the whole turn, and the turn still got its
             # recall answered — that combination has no benign reading, so keep every set and clock.
             sed 's/^/  before: /' "$sb/listen.before" >&2 || true
             sed 's/^/  during: /' "$sb/listen.during" >&2 || true
-            [ -s "$sb/port.witness" ] && sed 's/^/  witness: /' "$sb/port.witness" >&2 || true
-            say "window    sentinel seen ${sent_at:-?} | last sample ${last_sample_at:-?} (${k:-0} taken, first hit ${first_hit_at:-none}) | turn exit ${turn_end_at:-?}"
-            # A start RETRY rewrites the sentinel on FRESH ports; the witness names that, and it is
-            # the one shape where "never bound" is true of the addr we captured and false of the
-            # node — so say it rather than letting the reader infer it from a port number.
-            if grep -q '^sentinel-rewritten' "$sb/port.witness" 2>/dev/null; then
-                die "port $node_port (Jack's first recorded addr) was never connectable, but the sentinel was REWRITTEN mid-turn — a start retry moved the node to new ports; the recorded addr is stale, not absent"
+            if [ -s "$sb/port.witness" ]; then
+                sed 's/^/  witness: /' "$sb/port.witness" >&2 || true
             fi
-            die "port $node_port (Jack's recorded addr) was not connectable at any 20 ms probe from the sentinel appearing (${sent_at:-?}) to the turn exiting (${turn_end_at:-?}), and not present in any of the ${k:-0} lsof sample(s) — the node never bound its recorded REST port"
-        fi
-    else
-        say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
+            say "window    sentinel seen ${sent_at:-?} | last sample ${last_sample_at:-?} (${k:-0} taken, first hit ${first_hit_at:-none}) | turn exit ${turn_end_at:-?}"
+            die "port $node_port (Jack's recorded addr) was not connectable at any 20 ms probe from the sentinel appearing (${sent_at:-?}) to the turn exiting (${turn_end_at:-?}), and not present in any of the ${k:-0} lsof sample(s) — the node never bound its recorded REST port while Jack's own pid was alive"
+            ;;
+        esac
     fi
 
     # Teardown: the LAST attacher's exit stops the node and removes the sentinel. Give the detach a
@@ -805,12 +829,40 @@ WIT
     [ -z "$(witness_up_at "$tmp/witness" 6227)" ] &&
         echo "ok:   RED — a shorter port does not match a longer one" ||
         { echo "FAIL: port 6227 matched 62275's connect line"; fails=$((fails + 1)); }
-    [ -z "$(witness_up_at "$tmp/witness" 62277)" ] &&
-        echo "ok:   RED — a port with no connect line reads empty" ||
-        { echo "FAIL: a port with no connect line returned a timestamp"; fails=$((fails + 1)); }
+
+    # The DECISION, not just the parser: every branch the arm can take must be reachable from a
+    # fixture, or "never bound" is a line nobody has ever seen execute.
+    [ "$(bind_verdict "$tmp/witness" 62275)" = "present:2026-10-29T14:23:14.500Z" ] &&
+        echo "ok:   GREEN — bind_verdict reports present with the connect time" ||
+        { echo "FAIL: bind_verdict did not report present for a recorded connect"; fails=$((fails + 1)); }
+    [ "$(bind_verdict "$tmp/witness" 62277)" = "absent" ] &&
+        echo "ok:   RED — a port with no connect line is the ABSENT branch (the arm dies here)" ||
+        { echo "FAIL: a port with no connect line did not reach the absent branch"; fails=$((fails + 1)); }
+    printf 'sentinel 2026-10-29T14:23:13.794Z pid=1 addr=127.0.0.1:62275\nsentinel-rewritten 2026-10-29T14:23:14.100Z pid=2 addr=127.0.0.1:63001\n' \
+        >"$tmp/witness.rewritten"
+    [ "$(bind_verdict "$tmp/witness.rewritten" 62275)" = "rewritten" ] &&
+        echo "ok:   RED — a rewritten sentinel is its own branch, never 'never bound'" ||
+        { echo "FAIL: a rewritten sentinel fell through to absent"; fails=$((fails + 1)); }
+
+    # And the PROBE itself must be fail-capable, not a rubber stamp: run the real witness against a
+    # port nothing holds and require that it reports down and never invents an up.
+    if command -v python3 >/dev/null 2>&1; then
+        closed="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+        printf '{"pid":1,"addr":"127.0.0.1:%s"}\n' "$closed" >"$tmp/sentinel.closed"
+        write_port_witness "$tmp/port_witness.py"
+        python3 "$tmp/port_witness.py" "$tmp/sentinel.closed" "$tmp/witness.closed" 0.6 >/dev/null 2>&1 || true
+        if grep -q '^connect-up' "$tmp/witness.closed" 2>/dev/null; then
+            echo "FAIL: the witness invented a connect on port $closed, which nothing listens on"; fails=$((fails + 1))
+        elif grep -q '^connect-down' "$tmp/witness.closed" 2>/dev/null &&
+             [ "$(bind_verdict "$tmp/witness.closed" "$closed")" = "absent" ]; then
+            echo "ok:   RED — the witness reports down on a closed port and the arm's verdict is absent"
+        else
+            echo "FAIL: the witness wrote no down line for closed port $closed ($(cat "$tmp/witness.closed" 2>/dev/null | tr '\n' ';'))"; fails=$((fails + 1))
+        fi
+    fi
 
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: member set (both directions), every transcript gate, and the bind-witness reader are load-bearing"
+        echo "SELF-TEST PASS: member set (both directions), every transcript gate, and the bind witness (reader, every verdict branch, and the probe against a closed port) are load-bearing"
         return 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"
