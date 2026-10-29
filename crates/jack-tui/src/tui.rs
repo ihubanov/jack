@@ -4419,7 +4419,12 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     // dispatches racing in one message from swapping rows. Otherwise take the
                     // newest waiting row, which is the common single-dispatch case.
                     let want = truncate_label(&label);
-                    let waiting = |a: &AgentRow| !a.spawned && a.finished.is_none();
+                    // A BACKGROUND dispatch's Agent call returns at once, so its provisional row
+                    // is already FINISHED when the child announces itself. Excluding finished
+                    // rows here left that `✔ 0s · 0 tools` row beside the child's live row —
+                    // exactly the #370 duplicate. Only an ADOPTED row is out of the running,
+                    // whatever its outcome.
+                    let waiting = |a: &AgentRow| !a.spawned;
                     let adopt = agents
                         .iter()
                         .rposition(|a| waiting(a) && a.label == want)
@@ -4427,12 +4432,15 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     if let Some(index) = adopt {
                         // #370: adopt the provisional dispatch row instead of appending a second
                         // one. The spawn id is the identity every later child event carries, and
-                        // the child's own start is the clock the row should show.
+                        // the child's own start is the clock the row should show — so a dispatch
+                        // that had already closed is REOPENED here, not left behind.
                         let row = &mut agents[index];
                         row.agent_id = agent_id;
                         row.kind = kind;
                         row.label = want;
                         row.started = Instant::now();
+                        row.finished = None;
+                        row.finished_at = None;
                         row.spawned = true;
                     } else {
                         agents.push(AgentRow {
@@ -5410,6 +5418,67 @@ mod tests {
         assert!(
             !next.contains("\u{21e2} agents:"),
             "a finished agent row outlived its turn (#370): \n{next}"
+        );
+    }
+
+    /// #370 — the ordering that produced the duplicate in the field: a BACKGROUND dispatch's
+    /// Agent call returns (closing its provisional row ✔) BEFORE the child announces itself. The
+    /// child must still adopt that row; excluding finished rows from adoption is what left the
+    /// `✔ 0s · 0 tools` dispatch row beside the child's live row in the pty gate.
+    #[tokio::test]
+    async fn a_background_dispatch_closed_before_the_spawn_is_still_one_row() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "toolu_bg".into(),
+            name: "Agent".into(),
+            input: serde_json::json!({
+                "subagent_type": "general-purpose",
+                "description": "watch the CI pipeline"
+            }),
+        })
+        .await;
+        // The background dispatch returns immediately, so its row is closed before the child runs.
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "toolu_bg".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "started in background".into(),
+                data: None,
+            },
+        })
+        .await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-bg".into(),
+            kind: "general-purpose".into(),
+            label: "watch the CI pipeline".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-bg".into(),
+            call_id: "c1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }),
+        })
+        .await;
+
+        let live = frame(&ui);
+        assert_eq!(
+            live.matches("\u{21e2} agent:").count(),
+            1,
+            "the closed dispatch row and the child's own row are ONE row (#370): \n{live}"
+        );
+        let row = live
+            .lines()
+            .find(|line| line.contains("\u{21e2} agent:"))
+            .unwrap_or_else(|| panic!("the child has no row at all (#370): \n{live}"));
+        assert!(
+            row.contains("\u{2596}"),
+            "the adopted row is LIVE again after the dispatch closed (#370): \n{live}"
+        );
+        assert!(
+            live.contains("\u{b7} 1 tools"),
+            "the adopted row carries the child's own tool count (#370): \n{live}"
         );
     }
 

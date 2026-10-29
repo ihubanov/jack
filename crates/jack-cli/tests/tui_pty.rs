@@ -6480,6 +6480,20 @@ fn accept_306_live_status_lines_show_running_children() {
     );
 }
 
+/// The elapsed seconds drawn in an agent-tree row (`⇢ agent:kind "brief"   ▖ 12s · 3 tools`).
+/// One parser serves both the wait for an advanced repaint and the assertion on its value, so the
+/// gate can never grade a different reading than the one it waited on.
+fn agent_row_secs(line: &str) -> Option<f64> {
+    line.split('\u{b7}')
+        .next()?
+        .trim_end()
+        .rsplit_once(' ')?
+        .1
+        .strip_suffix('s')?
+        .parse::<f64>()
+        .ok()
+}
+
 /// #370 — each running sub-agent is ONE row, with its own elapsed time and its own tool count.
 ///
 /// The defect was two producers writing one list under different keys: the lead's `Agent` dispatch
@@ -6549,8 +6563,27 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
         "two running children did not each show one tool:\n{}",
         sess.grid_text()
     );
+    // The frame is painted on EVENTS, never on a clock, and both children are HELD for their final
+    // replies here — so a bare sleep keeps re-reading the frame painted at their last tool call,
+    // where the elapsed column legitimately still reads `0s`. A keystroke echoes the composer and
+    // repaints the whole frame (T-10), which is what makes the elapsed figure observable at a
+    // LATER instant; without it this gate would grade the last paint, not the row's clock.
     std::thread::sleep(Duration::from_millis(1500));
+    sess.send(b"x");
+    let advanced = sess.wait_until(|s| {
+        s.grid_text()
+            .lines()
+            .filter(|line| line.contains("\u{21e2} agent:"))
+            .filter_map(agent_row_secs)
+            .filter(|secs| *secs >= 1.0)
+            .count() == 2
+    });
     let grid = sess.grid_text();
+    assert!(
+        advanced,
+        "the live tree never repainted with an advanced elapsed clock — the elapsed figure is \
+         frozen on the frame painted at the first tool call (#370):\n{grid}"
+    );
     let rows: Vec<&str> = grid
         .lines()
         .filter(|line| line.contains("\u{21e2} agent:"))
@@ -6574,13 +6607,7 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
             row.contains("\u{b7} 1 tools"),
             "the row for {brief:?} does not carry its own tool count:\n{grid}"
         );
-        let drawn = row
-            .split('\u{b7}')
-            .next()
-            .map(str::trim_end)
-            .and_then(|head| head.rsplit_once(' '))
-            .and_then(|(_, secs)| secs.strip_suffix('s'))
-            .and_then(|secs| secs.parse::<f64>().ok())
+        let drawn = agent_row_secs(row)
             .unwrap_or_else(|| panic!("the row for {brief:?} shows no elapsed seconds:\n{grid}"));
         let real = started.elapsed().as_secs_f64();
         assert!(
