@@ -1441,19 +1441,19 @@ pub async fn run_interactive(
                             // composer cleared and nothing else happened until the next tool round,
                             // so a mid-turn submit looked exactly like a lost message (dogfood:
                             // #379 saw no queued indicator and the text never reached the model).
+                            //
+                            // The note deliberately does NOT echo the prompt: the text gets its own
+                            // user row when it lands, and #332's acceptance row pins that the steer
+                            // appears in the transcript exactly ONCE (`accept_332_…`,
+                            // tests/tui_pty.rs). Echoing would count twice without adding a fact.
                             Some(InputEvent::Submit { text }) => {
                                 if !text.trim().is_empty() {
-                                    queued_prompts
-                                        .enqueue(jack_core::QueuedPrompt::new(text.clone()));
-                                    let first = text.lines().next().unwrap_or_default().trim();
-                                    let shown: String = first.chars().take(60).collect();
-                                    let more = if first.chars().count() > 60 { "…" } else { "" };
+                                    queued_prompts.enqueue(jack_core::QueuedPrompt::new(text));
                                     ui.emit(jack_tui::UiEvent::Notice {
                                         level: jack_tui::NoticeLevel::Info,
-                                        message: format!(
-                                            "queued: {shown}{more} — the model sees it at the next \
-                                             tool call"
-                                        ),
+                                        message: "queued — the model sees it at the next tool \
+                                                  call"
+                                            .to_string(),
                                     })
                                     .await;
                                 }

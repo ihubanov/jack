@@ -8463,16 +8463,28 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
         "the tool call never rendered, so the turn is not provably busy:\n{}",
         sess.grid_text()
     );
-    // Mid-turn: type a message and submit it while the slow tool still runs.
-    sess.send(STEER.as_bytes());
-    std::thread::sleep(Duration::from_millis(80));
+    // Mid-turn: type a message and submit it while the slow tool still runs. One byte at a time,
+    // the way gate11 types — a single multi-byte write races the key reader.
+    for ch in STEER.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     sess.send(b"\r");
     // (1) The pane says it was taken, at once — the composer is empty, so this line is the only
-    //     evidence the operator gets that the text was not lost.
+    //     evidence the operator gets that the text was not lost. The note names no text (the
+    //     steer gets its one user row when it lands — #332's count assertion), so the marker is
+    //     the fixed phrase, and the typed text must be absent from the pane until it lands.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("queued: STEER_379")),
+        sess.wait_until(|s| s.grid_text().contains("queued — the model sees it")),
         "a mid-turn submit showed no queued line (#379):\n{}",
         sess.grid_text()
+    );
+    // The note must not echo the text. Delivery is only possible once the 2 s tool finishes, so at
+    // this instant the steer cannot yet be a user row — any occurrence is the note's own echo.
+    let early = sess.grid_text();
+    assert!(
+        !early.contains(STEER),
+        "the queued note echoed the prompt instead of naming it once at delivery:\n{early}"
     );
     // (2) The queued text reaches the model at the next tool-call boundary: some request AFTER the
     //     first carries it.
@@ -8495,5 +8507,14 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
         bodies.iter().skip(1).any(|b| b.contains(STEER)),
         "the queued message never reached a later request — it was shown as queued but not \
          delivered (#379); requests: {bodies:#?}"
+    );
+    // (3) The announcement does not duplicate the text: once the steer has landed, the transcript
+    //     carries it exactly once, as the user row (#332's count contract, kept literal).
+    std::thread::sleep(Duration::from_millis(300));
+    let grid = sess.grid_text();
+    assert_eq!(
+        grid.matches(STEER).count(),
+        1,
+        "the queued note must not echo the prompt — the steer appears once, as its user row:\n{grid}"
     );
 }
