@@ -952,8 +952,8 @@ print the same verdict line:
 | `120907` | `7387` | `d79885e2` | `2026-10-29T02:36:23.313Z` | 75.93 s |
 | `121162` | `7399` | `c2d09542` | `2026-10-29T03:33:04.955628Z` | 87.10 s |
 
-All four: `allow_failure: true`, `ref: main`, `runner.description = fdef-mac-mini`, `runner.tags =
-['macos-arm64']`. Read them as **four independent executions**, not one row re-anchored: their trees differ
+All four: `allow_failure: true`, `ref: main`, `runner.description = fdef-mac-mini macos-arm64 shell`
+(the field carries the runner name, its tag list and its executor), `runner.tags = ['macos-arm64']`. Read them as **four independent executions**, not one row re-anchored: their trees differ
 (`52d02c69^{tree}` = `ce1f1d35`, `8474e0f6^{tree}` = `3abdb361`, `d79885e2^{tree}` = `963da218`,
 `c2d09542^{tree}` = `ffe87347`), and all four licence axes differ between the last row on this page
 (`2181e5fe`) and `d79885e2` — `crates`, `conformance`, `ops` and `.gitlab-ci.yml`. `c2d09542` is `#373`'s
