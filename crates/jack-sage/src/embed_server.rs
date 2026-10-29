@@ -191,11 +191,12 @@ impl ServerLocation {
             .map_err(|e| format!("read {}: {e}", manifest.display()))?;
         let record: InstallRecord = serde_json::from_str(&text)
             .map_err(|e| format!("parse {}: {e}", manifest.display()))?;
-        // The record lives at `<prefix>/etc/jack/`; its paths are prefix-relative.
-        let prefix = manifest
-            .parent()
-            .and_then(|record_dir| record_dir.parent())
-            .unwrap_or(exe_dir);
+        // The record lives at `<prefix>/etc/jack/`, but the paths inside it are relative to the
+        // install prefix — not to the record's directory. `MANIFEST_REL` is anchored at
+        // `<exe_dir>/..` and jack lives at `<prefix>/bin`, so the prefix is the executable
+        // directory's parent. Deriving it from the record's directory would land on
+        // `<prefix>/etc` and misplace every engine and the GGUF.
+        let prefix = exe_dir.parent().unwrap_or(exe_dir);
         let (bin, cpu_bin) = pick_engines(&record.engines, prefix)
             .map_err(|e| format!("{}: {e}", manifest.display()))?;
         Self {
