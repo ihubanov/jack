@@ -1642,6 +1642,10 @@ impl TurnObserver for ChildToolObserver<'_> {
         }
     }
     fn notice(&self, text: &str) {
+        // #378: a child's harness notice (the read budget firing) must reach the **tree**, not
+        // only a second sink — otherwise the user sees a child that keeps calling tools and never
+        // learns why. Tool calls cross this seam already; this is the same seam, one line.
+        self.tree.notice(text);
         if let Some(inner) = self.inner {
             inner.notice(text);
         }

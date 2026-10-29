@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -962,6 +962,13 @@ pub struct Agent {
     /// instruction has ridden a request, so a child is nudged once and never every round. A lead
     /// is never nudged, so this stays `false` on the main thread.
     read_budget_nudged: AtomicBool,
+    /// #378: read-only calls this child has had **refused** (its budget was spent) since its last
+    /// edit. Past [`crate::read_budget::REFUSAL_LIMIT`] the loop stops asking and takes over the
+    /// report. A write resets it, like the budget itself.
+    read_budget_refusals: AtomicUsize,
+    /// #378: the once-per-window report request. Set when the loop asks the child to report; a
+    /// write clears it so a later budget exhaustion can ask again.
+    read_budget_report_asked: AtomicBool,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1018,6 +1025,8 @@ impl Agent {
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
             read_budget_nudged: AtomicBool::new(false),
+            read_budget_refusals: AtomicUsize::new(0),
+            read_budget_report_asked: AtomicBool::new(false),
         }
     }
 
@@ -1806,11 +1815,26 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
-                    // §11.5 (#303 S1): while the directive is armed, the gate refuses tools that
-                    // do the work here (reads included). A hand-off stands it down.
-                    let out = self
-                        .run_tool_guarded(&id, &name, &input, selection.as_ref(), observer)
-                        .await;
+                    // #378: a child past its read budget may not keep exploring — a further
+                    // read-only call is refused here, without executing, so the next action can
+                    // only be an edit or a report. `None` is every other call, unchanged.
+                    let out =
+                        match self.read_budget_refusal(&name, &input, &messages, observer) {
+                            Some(refused) => refused,
+                            None => {
+                                // §11.5 (#303 S1): while the directive is armed, the gate refuses
+                                // tools that do the work here (reads included). A hand-off stands it
+                                // down.
+                                self.run_tool_guarded(
+                                    &id,
+                                    &name,
+                                    &input,
+                                    selection.as_ref(),
+                                    observer,
+                                )
+                                .await
+                            }
+                        };
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
                     // never the transcript — a completion claim is only judgeable against what the
                     // turn actually ran.
@@ -1865,6 +1889,24 @@ impl Agent {
                         verified: false,
                         last_turn,
                     });
+                }
+                // #378: the refusals are being ignored. The harness now asks for the "say why"
+                // half in words, once per budget window, and tells the user on the pane — a
+                // child that is only being refused must not look like a child that is working.
+                if self.read_budget_should_report() {
+                    let reads = crate::read_budget::reads_since_edit(&messages);
+                    messages.push(crate::read_budget::report_request(reads));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "read budget exhausted: {reads} read-only calls, no edit — asked the \
+                             sub-agent to report"
+                        ));
+                    }
+                    jack_provider::debug::log(&format!(
+                        "jack-read-budget: report asked agent={} reads={reads} refused={}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                        self.read_budget_refusals.load(Ordering::Relaxed),
+                    ));
                 }
                 continue;
             }
@@ -2374,6 +2416,74 @@ impl Agent {
         ));
         out.push(nudge);
         out
+    }
+
+    /// #378: the dispatch-time half of the read budget. A **child** whose transcript already holds
+    /// [`crate::read_budget::READ_ONLY_BUDGET`] read-only calls since its last edit gets its
+    /// further read-only call refused here — the tool never runs, and the result carries
+    /// [`crate::read_budget::refusal_text`]. Any write clears the refusal count (the window
+    /// restarted), and every non-read call is untouched. A lead is never gated.
+    fn read_budget_refusal(
+        &self,
+        name: &str,
+        input: &Value,
+        messages: &[Message],
+        observer: Option<&dyn TurnObserver>,
+    ) -> Option<ToolOutput> {
+        if self.config.agent_id.is_none() {
+            return None;
+        }
+        // A read-only child (`Explore`/`Plan`) has no edit to make and no write tool to make it
+        // with: the budget's "write it now" is unactionable there, so its reads are never refused.
+        if !crate::read_budget::has_write_tool(&self.tools) {
+            return None;
+        }
+        if crate::read_budget::is_write_call(name) {
+            self.read_budget_refusals.store(0, Ordering::Relaxed);
+            self.read_budget_report_asked.store(false, Ordering::Relaxed);
+            return None;
+        }
+        if !crate::read_budget::is_read_only_call(name, input) {
+            return None;
+        }
+        let reads = crate::read_budget::reads_since_edit(messages);
+        if reads < crate::read_budget::READ_ONLY_BUDGET {
+            return None;
+        }
+        let refused = self.read_budget_refusals.fetch_add(1, Ordering::Relaxed) + 1;
+        let agent = self.config.agent_id.as_deref().unwrap_or_default();
+        jack_provider::debug::log(&format!(
+            "jack-read-budget: refused call agent={agent} tool={name} reads={reads} \
+             refused={refused}"
+        ));
+        // #378: the operator must be able to see the budget working, not infer it from a child
+        // that finally stops. One plain line on the pane, once per refusal window.
+        if refused == 1 {
+            if let Some(obs) = observer {
+                obs.notice(&format!(
+                    "read budget reached: {reads} read-only calls, no edit — refusing further \
+                     reads (write or report)"
+                ));
+            }
+        }
+        Some(ToolOutput {
+            content: crate::read_budget::refusal_text(reads, name),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+        })
+    }
+
+    /// #378: whether the loop should now ask the child for its report in words — after
+    /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
+    fn read_budget_should_report(&self) -> bool {
+        if self.config.agent_id.is_none()
+            || self.read_budget_refusals.load(Ordering::Relaxed)
+                < crate::read_budget::REFUSAL_LIMIT
+        {
+            return false;
+        }
+        !self.read_budget_report_asked.swap(true, Ordering::Relaxed)
     }
 
     /// #220: the fold half of request assembly. Returns the transcript unchanged unless the fold is
@@ -4903,6 +5013,276 @@ mod tests {
             edited_at,
             Some(crate::read_budget::READ_ONLY_BUDGET),
             "the child must write exactly when the budget is reached, not read past it"
+        );
+    }
+
+    fn budget_tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    fn budget_ask() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "make the bounded change".into(),
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// Counts the calls that actually EXECUTED — the refused ones never reach the runner.
+    struct CountingRunner(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ToolRunner for CountingRunner {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            if tool == "Read" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    /// #378, the live shape: a child that only ever asks to read must NOT execute reads past the
+    /// budget. Every later read is refused with the write-or-report instruction, and after
+    /// [`crate::read_budget::REFUSAL_LIMIT`] refusals the harness asks for the report itself.
+    /// The stub never ends on its own, so `max_turns` is what proves the run terminates.
+    #[tokio::test]
+    async fn a_read_forever_child_cannot_execute_reads_past_the_budget() {
+        struct ReadForever;
+
+        impl Provider for ReadForever {
+            fn name(&self) -> &str {
+                "read-forever"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let mut reads = 0usize;
+                for message in &request.messages {
+                    for block in &message.content {
+                        if let ContentBlock::ToolUse { name, .. } = block {
+                            if name == "Read" {
+                                reads += 1;
+                            }
+                        }
+                    }
+                }
+                let frames = vec![
+                    Event::ToolCallDelta {
+                        id: format!("read-{reads}"),
+                        name: Some("Read".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ];
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(ReadForever),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-read-forever".into()),
+                max_turns: Some(60),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Read"), budget_tool("Edit")],
+            Box::new(CountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the bounded run completes");
+
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            crate::read_budget::READ_ONLY_BUDGET,
+            "a read past the budget must be refused, never executed"
+        );
+        let refused = result
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult {
+                        content,
+                        is_error: true,
+                        ..
+                    } if content.to_string().contains("Read budget spent")
+                )
+            })
+            .count();
+        assert!(
+            refused >= crate::read_budget::REFUSAL_LIMIT,
+            "every read after the budget must carry the refusal, got {refused}"
+        );
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|message| message_text(message)
+                    .contains("Reply in plain text with a short report")),
+            "the harness must ask for the report after the refusals are ignored"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::MaxTurns,
+            "the stub never ends by itself; only the turn cap may stop it"
+        );
+    }
+
+    /// #378 done-when: the refused call is what converts exploration into work. This child reads
+    /// until it is REFUSED, then writes on the very next round — no nudge it may never notice.
+    #[tokio::test]
+    async fn a_refused_read_converts_the_next_action_into_an_edit() {
+        struct RefusalConverging;
+
+        impl Provider for RefusalConverging {
+            fn name(&self) -> &str {
+                "refusal-converging"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let mut reads = 0usize;
+                let mut edited = false;
+                let mut refused = false;
+                for message in &request.messages {
+                    for block in &message.content {
+                        match block {
+                            ContentBlock::ToolUse { name, .. } if name == "Read" => reads += 1,
+                            ContentBlock::ToolUse { name, .. } if name == "Edit" => edited = true,
+                            ContentBlock::ToolResult {
+                                content,
+                                is_error: true,
+                                ..
+                            } => {
+                                refused |= content.to_string().contains("Read budget spent");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let frames = if edited {
+                    vec![
+                        Event::TextDelta {
+                            text: "edited the file".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else if refused {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("edit-{reads}"),
+                            name: Some("Edit".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                } else if reads >= crate::read_budget::READ_ONLY_BUDGET + 6 {
+                    // Safety valve: a budget that never refuses fails here, not by looping.
+                    vec![
+                        Event::TextDelta {
+                            text: "gave up reading; no edit".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{reads}"),
+                            name: Some("Read".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(RefusalConverging),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-refusal".into()),
+                max_turns: Some(60),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Read"), budget_tool("Edit")],
+            Box::new(CountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the scripted child runs to completion");
+
+        let mut reads = 0usize;
+        let mut edited_at = None;
+        for message in &result.messages {
+            for block in &message.content {
+                if let ContentBlock::ToolUse { name, .. } = block {
+                    match name.as_str() {
+                        "Read" => reads += 1,
+                        "Edit" => edited_at = Some(reads),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            crate::read_budget::READ_ONLY_BUDGET,
+            "only the budget's reads may execute"
+        );
+        assert_eq!(
+            edited_at,
+            Some(crate::read_budget::READ_ONLY_BUDGET + 1),
+            "the edit follows one refused read — the refusal is the nudge that lands"
+        );
+        assert!(
+            result.messages.iter().any(|message| message_text(message)
+                .contains("edited the file")),
+            "the child must end with its report"
         );
     }
 

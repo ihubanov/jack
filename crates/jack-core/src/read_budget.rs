@@ -8,12 +8,21 @@
 //! The instruction is request-only: the live transcript is never mutated, so the loop latches it
 //! (see `Agent::append_read_budget`) and it fires once, not once per round.
 //!
-//! Counting is by TOOL NAME, not by result: the failure this guards is the child spending rounds
-//! exploring, whether or not each read succeeded. `Bash` is deliberately not a read here — this
-//! repo treats its redirection as a complete write path (`agents::is_read_only_subagent`), so a
-//! command is not evidence of reading only.
+//! #378: the nudge alone changed nothing when it fired into a run whose reads were **shell**
+//! reads. Jack's live sub-agent spends most of its calls on `Bash` (`cat`, `sed -n`, `grep`, …),
+//! not on `Read`, and this module counted only the named read tools — so a 161-call child never
+//! reached twelve. Counting now covers the **read-only shell** as well, classified conservatively
+//! (see [`is_read_only_call`]: a redirection, a substitution, a write-capable `find` predicate or
+//! a write `git` subcommand is not a read). And past the budget the loop no longer merely asks:
+//! a further read-only call is **refused without executing**, carrying [`refusal_text`], so the
+//! next action can only be an edit or a report. After [`REFUSAL_LIMIT`] refused calls the loop
+//! asks for that report explicitly ([`report_request`]).
+//!
+//! Counting is by TOOL NAME and command shape, not by result: the failure this guards is the
+//! child spending rounds exploring, whether or not each read succeeded.
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Role, ToolDefinition};
+use serde_json::Value;
 
 /// How many read-only tool calls a sub-agent may make since its last edit before the harness
 /// tells it to produce something. Twelve is past a thorough survey (several file views and a
@@ -21,32 +30,200 @@ use jack_provider::{ContentBlock, Message, Role};
 /// nudge to report, never a hard stop — the child may still read more if it says why.
 pub(crate) const READ_ONLY_BUDGET: usize = 12;
 
+/// How many refused read-only calls a child may make before the loop asks for the report in its
+/// own words. Each refusal is already an instruction; a model that ignores this many of them has
+/// stopped reading the tool results, and the harness takes over the "say why" half of the deal.
+pub(crate) const REFUSAL_LIMIT: usize = READ_ONLY_BUDGET;
+
 /// The tools that only inspect the workspace: they cannot change it.
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
 
 /// The tools whose use is an edit: the budget restarts after one.
 const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// The one-time instruction for a child that has read past its budget, or `None` while it is
-/// under. Pure: derived from the transcript on every request, so it can never go stale.
-pub(crate) fn nudge_message(messages: &[Message]) -> Option<Message> {
+/// The shell tools whose command is inspected: Jack's live child reads files through `Bash`
+/// far more often than through `Read` (#378), so a shell call can be a read too.
+const SHELL_TOOLS: &[&str] = &["Bash", "bash", "shell", "sh", "exec", "run_command"];
+
+/// The bare commands that only inspect the workspace. This is the **accounting** set, not a
+/// security boundary: over-counting a command as a read can only spend the budget sooner, and the
+/// classifier below already rejects every write channel it knows (redirection, substitution,
+/// `sed -i`, `find -exec`/`-delete`, write `git` subcommands). The enforcing boundary remains
+/// `jack-perm`/the sandbox.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "ls", "find", "tree", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "pwd",
+    "stat", "file", "du", "df", "cut", "tr", "column", "nl", "tac", "rev", "paste", "comm",
+    "diff", "cmp", "strings", "od", "xxd", "hexdump", "jq",
+];
+
+/// `find` predicates that run a command or delete — never a read.
+const MUTATING_FIND_PREDICATES: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+
+/// The `git` subcommands that only read. Everything else (`add`, `commit`, `checkout`, …) is not
+/// a read by omission — the same default-deny shape `jack-perm` uses.
+const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "log",
+    "diff",
+    "status",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "blame",
+    "describe",
+    "grep",
+    "cat-file",
+    "shortlog",
+    "reflog",
+    "whatchanged",
+    "show-ref",
+    "for-each-ref",
+    "diff-tree",
+    "diff-files",
+    "merge-base",
+    "name-rev",
+    "symbolic-ref",
+];
+
+/// Read-only calls made since the child's last edit, derived from the transcript on every call so
+/// it cannot go stale. Pure.
+pub(crate) fn reads_since_edit(messages: &[Message]) -> usize {
     let mut reads = 0usize;
     for message in messages {
         for block in &message.content {
-            let ContentBlock::ToolUse { name, .. } = block else {
+            let ContentBlock::ToolUse { name, input, .. } = block else {
                 continue;
             };
-            if WRITE_TOOLS.contains(&name.as_str()) {
+            if is_write_call(name) {
                 reads = 0;
-            } else if READ_ONLY_TOOLS.contains(&name.as_str()) {
+            } else if is_read_only_call(name, input) {
                 reads += 1;
-                if reads >= READ_ONLY_BUDGET {
-                    return Some(nudge(reads));
-                }
             }
         }
     }
-    None
+    reads
+}
+
+/// Whether this tool call only inspects the workspace — the budget's unit.
+pub(crate) fn is_read_only_call(name: &str, input: &Value) -> bool {
+    if READ_ONLY_TOOLS.contains(&name) {
+        return true;
+    }
+    if !SHELL_TOOLS.contains(&name) {
+        return false;
+    }
+    input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+        .is_some_and(read_only_command)
+}
+
+/// Whether the child holds a write tool at all. A read-only child (`Explore`/`Plan`) cannot act on
+/// "write it now", so the budget must not refuse its reads — its whole job is reading.
+pub(crate) fn has_write_tool(tools: &[ToolDefinition]) -> bool {
+    tools.iter().any(|tool| is_write_call(&tool.name))
+}
+
+/// Whether this tool call is an edit — the reset that starts a new budget window.
+pub(crate) fn is_write_call(name: &str) -> bool {
+    WRITE_TOOLS.contains(&name)
+}
+
+/// The one-time instruction for a child that has read past its budget, or `None` while it is
+/// under. Pure: derived from the transcript on every request, so it can never go stale.
+pub(crate) fn nudge_message(messages: &[Message]) -> Option<Message> {
+    let reads = reads_since_edit(messages);
+    (reads >= READ_ONLY_BUDGET).then(|| nudge(reads))
+}
+
+/// The tool result a refused read-only call carries *instead of running*. One sentence names the
+/// spent budget and the call that did not run; the rest is the operator's two ways out.
+pub(crate) fn refusal_text(reads: usize, tool: &str) -> String {
+    format!(
+        "<read-budget>\n\
+         Read budget spent: {reads} read-only tool calls since your last edit, and no edit yet. \
+         This `{tool}` call was NOT run. Do not read further. Write the change now with \
+         Edit/Write, or reply with a short report of what you found and why you cannot make the \
+         change.\n\
+         </read-budget>"
+    )
+}
+
+/// The harness's own request for that report, after [`REFUSAL_LIMIT`] refusals show the child is
+/// not reading its tool results. Meta: never a cue and never a pin.
+pub(crate) fn report_request(reads: usize) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "<read-budget>\n\
+                 Your read budget is exhausted: {reads} read-only tool calls and no edit. Stop \
+                 using tools now. Reply in plain text with a short report of what you found and \
+                 why you cannot make the change.\n\
+                 </read-budget>"
+            ),
+        }],
+        is_meta: true,
+    }
+}
+
+/// Whether a shell command only reads. Quote-aware enough for the guard it is: an unquoted
+/// redirection, a backtick or `$(` disqualifies the whole command, every pipeline/sequence
+/// segment must start with an allowlisted program (or a guarded `sed -n`), a leading `VAR=value`
+/// assignment or a path-qualified program is refused, and `find`/`git` are checked for their
+/// write forms.
+fn read_only_command(command: &str) -> bool {
+    if command.contains('>') || command.contains('`') || command.contains("$(") {
+        return false;
+    }
+    command
+        .split(['|', '&', ';', '\n'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .all(segment_is_read_only)
+}
+
+fn segment_is_read_only(segment: &str) -> bool {
+    let tokens: Vec<String> = segment
+        .split_whitespace()
+        .map(unquote)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    // A path-qualified program (`./ls`, `/bin/cat`) is refused, as is a leading assignment
+    // (`PATH=/tmp/evil ls`): neither proves the named read ran.
+    if program.contains('/') || program.contains('=') {
+        return false;
+    }
+    match program.as_str() {
+        // `sed` without `-n` prints and cannot be told from a write form at a glance; `-i`
+        // rewrites in place.
+        "sed" => {
+            args.iter().any(|arg| arg.starts_with("-n"))
+                && !args.iter().any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
+        }
+        "find" => !args
+            .iter()
+            .any(|arg| MUTATING_FIND_PREDICATES.contains(&arg.as_str())),
+        "git" => args
+            .first()
+            .is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub.as_str())),
+        other => READ_ONLY_COMMANDS.contains(&other),
+    }
+}
+
+/// Shell quote/escape removal, so a quoted `cat` still compares as `cat`.
+fn unquote(token: &str) -> String {
+    token
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect()
 }
 
 /// The instruction itself. It counts the reads so the child can see the budget was measured, and
@@ -104,6 +281,76 @@ mod tests {
         assert!(text.contains("Stop reading now"), "{text}");
         assert!(text.contains("write the change you have"), "{text}");
         assert!(text.contains("why you cannot finish"), "{text}");
+    }
+
+    fn shell(command: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "s".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// #378 root cause: the live 161-call child read through `Bash` (`cat`, `sed -n`, `grep`),
+    /// and the old counter only knew the named read tools — so the budget never fired at all.
+    #[test]
+    fn a_read_only_shell_call_counts_as_a_read() {
+        let messages: Vec<Message> = (0..READ_ONLY_BUDGET)
+            .map(|i| match i % 4 {
+                0 => shell("cat crates/jack-core/src/agent.rs"),
+                1 => shell("sed -n '1,120p' crates/jack-cli/src/turn.rs"),
+                2 => shell("grep -rn budget crates/"),
+                _ => shell("git diff --stat"),
+            })
+            .collect();
+        assert_eq!(reads_since_edit(&messages), READ_ONLY_BUDGET);
+        let nudge = nudge_message(&messages).expect("shell reads must reach the budget");
+        assert!(format!("{nudge:?}").contains("read-budget"), "{nudge:?}");
+    }
+
+    #[test]
+    fn a_writing_shell_call_is_not_a_read() {
+        for command in [
+            "echo done > out.txt",
+            "cargo test -p jack-core",
+            "git commit -m x",
+            "sed -i 's/a/b/' f.rs",
+            "find . -delete",
+            "ls $(cat x)",
+            "./ls crates",
+        ] {
+            assert!(
+                !read_only_command(command),
+                "`{command}` must not count as a read"
+            );
+        }
+        for command in [
+            "cat a.rs | grep foo",
+            "git log --oneline -5",
+            "sed -n '1,20p' a.rs",
+            "ls -la crates/",
+            "find . -name '*.rs'",
+        ] {
+            assert!(read_only_command(command), "`{command}` is a read");
+        }
+    }
+
+    #[test]
+    fn a_read_only_child_has_no_write_tool() {
+        let def = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        assert!(has_write_tool(&[def("Read"), def("Edit")]));
+        assert!(
+            !has_write_tool(&[def("Read"), def("Grep"), def("Bash")]),
+            "an Explore/Plan child cannot edit, so the budget must not refuse its reads"
+        );
     }
 
     #[test]
