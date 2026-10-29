@@ -52,8 +52,8 @@ const SHELL_TOOLS: &[&str] = &["Bash", "bash", "shell", "sh", "exec", "run_comma
 /// `jack-perm`/the sandbox.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "ls", "find", "tree", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "pwd",
-    "stat", "file", "du", "df", "cut", "tr", "column", "nl", "tac", "rev", "paste", "comm",
-    "diff", "cmp", "strings", "od", "xxd", "hexdump", "jq",
+    "stat", "file", "du", "df", "cut", "tr", "column", "nl", "tac", "rev", "paste", "comm", "diff",
+    "cmp", "strings", "od", "xxd", "hexdump", "jq",
 ];
 
 /// `find` predicates that run a command or delete — never a read.
@@ -206,7 +206,9 @@ fn segment_is_read_only(segment: &str) -> bool {
         // rewrites in place.
         "sed" => {
             args.iter().any(|arg| arg.starts_with("-n"))
-                && !args.iter().any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
+                && !args
+                    .iter()
+                    .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
         }
         "find" => !args
             .iter()

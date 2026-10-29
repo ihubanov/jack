@@ -1818,23 +1818,16 @@ impl Agent {
                     // #378: a child past its read budget may not keep exploring — a further
                     // read-only call is refused here, without executing, so the next action can
                     // only be an edit or a report. `None` is every other call, unchanged.
-                    let out =
-                        match self.read_budget_refusal(&name, &input, &messages, observer) {
-                            Some(refused) => refused,
-                            None => {
-                                // §11.5 (#303 S1): while the directive is armed, the gate refuses
-                                // tools that do the work here (reads included). A hand-off stands it
-                                // down.
-                                self.run_tool_guarded(
-                                    &id,
-                                    &name,
-                                    &input,
-                                    selection.as_ref(),
-                                    observer,
-                                )
+                    let out = match self.read_budget_refusal(&name, &input, &messages, observer) {
+                        Some(refused) => refused,
+                        None => {
+                            // §11.5 (#303 S1): while the directive is armed, the gate refuses
+                            // tools that do the work here (reads included). A hand-off stands it
+                            // down.
+                            self.run_tool_guarded(&id, &name, &input, selection.as_ref(), observer)
                                 .await
-                            }
-                        };
+                        }
+                    };
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
                     // never the transcript — a completion claim is only judgeable against what the
                     // turn actually ran.
@@ -2440,7 +2433,8 @@ impl Agent {
         }
         if crate::read_budget::is_write_call(name) {
             self.read_budget_refusals.store(0, Ordering::Relaxed);
-            self.read_budget_report_asked.store(false, Ordering::Relaxed);
+            self.read_budget_report_asked
+                .store(false, Ordering::Relaxed);
             return None;
         }
         if !crate::read_budget::is_read_only_call(name, input) {
@@ -2495,8 +2489,7 @@ impl Agent {
     /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
     fn read_budget_should_report(&self) -> bool {
         if self.config.agent_id.is_none()
-            || self.read_budget_refusals.load(Ordering::Relaxed)
-                < crate::read_budget::REFUSAL_LIMIT
+            || self.read_budget_refusals.load(Ordering::Relaxed) < crate::read_budget::REFUSAL_LIMIT
         {
             return false;
         }
@@ -5297,8 +5290,10 @@ mod tests {
             "the edit follows one refused read — the refusal is the nudge that lands"
         );
         assert!(
-            result.messages.iter().any(|message| message_text(message)
-                .contains("edited the file")),
+            result
+                .messages
+                .iter()
+                .any(|message| message_text(message).contains("edited the file")),
             "the child must end with its report"
         );
     }
