@@ -17,6 +17,10 @@
     A member that is present but zero-length is treated as MISSING, never installed: an
     empty binary is the failure mode this installer exists to refuse.
 
+    The pinned local embedder (a prebuilt llama.cpp and the gte-Qwen2 Q8_0 GGUF) is fetched
+    on the network path; set JACK_EMBED_LOCAL=fetch to fetch it from a local-zip install, or
+    =skip to never fetch. A failed or skipped fetch never fails the install.
+
     Runs on Windows PowerShell 5.1 and PowerShell 7. Written for 5.1 first — no ternary,
     no null-coalescing, no `Get-FileHash` alternatives.
 
@@ -158,6 +162,157 @@ function Record-Embedder() {
     Say "embedding endpoint $base (model $found) recorded at $embedFile - SAGE recall will run semantically."
 }
 
+# --- pinned local embedder (#226 / #227) ----------------------------------------------
+# Pins are MEASURED, not guessed: the GGUF sha256 is the HuggingFace LFS oid and matches
+# #227 note 18516's truncated 8bc296bc...58254 plus its 1,893,576,384-byte size; each
+# llama.cpp asset sha256 is the GitHub release's published `digest` for tag b11510.
+$LlamaPin = "b11510"
+$LlamaRelUrl = "https://github.com/ggml-org/llama.cpp/releases/download/$LlamaPin"
+$GgufName = "gte-Qwen2-1.5B-instruct-Q8_0.gguf"
+$GgufUrl = "https://huggingface.co/second-state/gte-Qwen2-1.5B-instruct-GGUF/resolve/main/$GgufName"
+$GgufSha256 = "8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254"
+$GgufBytes = 1893576384
+
+function Get-LlamaAssets([string]$Arch) {
+    if ($Arch -eq "arm64") {
+        return @(
+            @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-arm64.zip"; sha = "af982b4d420b0033d889a99a0959f97ddcdb78d212a33f2de5ec61f07ba9f9c4" },
+            @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-arm64.zip";    sha = "aeae954ca8fee8effdf6adaaf6d03f9e5f28a54766eb0a85760bd0049025fc8f" }
+        )
+    }
+    return @(
+        @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-x64.zip"; sha = "1137d7ffa61103f651d9d0e3e8f43b97d4df1c2fa44f768bf8275701b4d38891" },
+        @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-x64.zip";    sha = "e56a5c6713751e5b5943271558a8abe46e83e0602232ba32a71d2dea789d8fe9" }
+    )
+}
+
+function Try-Fetch([string]$From, [string]$Dest) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $From -OutFile $Dest -UseBasicParsing
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Fetch-Engine([hashtable]$Engine) {
+    $backend = $Engine.backend
+    $asset = $Engine.asset
+    $sha = $Engine.sha
+    $dest = Join-Path $Prefix ("lib\jack\llama\" + $LlamaPin + "\" + $backend)
+    $stamp = Join-Path $dest ".asset-sha256"
+    $server = Join-Path $dest "llama-server.exe"
+    if ((Test-Path $server) -and (Test-Path $stamp)) {
+        if ((Get-Content -Path $stamp -TotalCount 1).Trim() -eq $sha) {
+            Say "local embedder engine ($backend) already present - skipping"
+            return $true
+        }
+    }
+    $work = Join-Path $TmpDir ("llama-" + $backend)
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $zip = Join-Path $work $asset
+    if (-not (Try-Fetch "$LlamaRelUrl/$asset" $zip)) {
+        Say "could not download the ($backend) llama.cpp prebuilt - skipping the local embedder tier."
+        return $false
+    }
+    if ((Get-Artsha256 $zip) -ne $sha) {
+        Say "checksum mismatch for the ($backend) llama.cpp prebuilt - refusing it and skipping the local embedder tier."
+        return $false
+    }
+    $unpacked = Join-Path $work "x"
+    New-Item -ItemType Directory -Path $unpacked -Force | Out-Null
+    try {
+        Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
+    } catch {
+        Say "could not unpack the ($backend) llama.cpp prebuilt - skipping the local embedder tier."
+        return $false
+    }
+    $found = @(Get-ChildItem -Path $unpacked -Recurse -File -Filter "llama-server.exe" | Select-Object -First 1)
+    if ($found.Count -eq 0) {
+        Say "the ($backend) prebuilt has no llama-server.exe - skipping the local embedder tier."
+        return $false
+    }
+    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    Copy-Item -Path (Join-Path $found[0].Directory.FullName "*") -Destination $dest -Recurse -Force
+    Set-Content -Path $stamp -Value $sha -Encoding ascii
+    return $true
+}
+
+function Fetch-Gguf {
+    $modelDir = Join-Path $Prefix "lib\jack\models"
+    $dest = Join-Path $modelDir $GgufName
+    New-Item -ItemType Directory -Path $modelDir -Force | Out-Null
+    if (Test-Path $dest) {
+        if ((Get-Item $dest).Length -eq $GgufBytes) {
+            if ((Get-Artsha256 $dest) -eq $GgufSha256) {
+                Say "pinned GGUF already present - skipping"
+                return $true
+            }
+        }
+    }
+    $part = "$dest.part"
+    if (-not (Try-Fetch $GgufUrl $part)) {
+        Say "could not download the pinned GGUF - skipping the local embedder tier."
+        if (Test-Path $part) { Remove-Item -Force $part }
+        return $false
+    }
+    if ((Get-Artsha256 $part) -ne $GgufSha256) {
+        Say "checksum mismatch for the pinned GGUF - refusing it and skipping the local embedder tier."
+        Remove-Item -Force $part
+        return $false
+    }
+    Move-Item -LiteralPath $part -Destination $dest -Force
+    Say "fetched the pinned GGUF to $dest (sha256 verified)"
+    return $true
+}
+
+function Install-LocalEmbedder {
+    $mode = $env:JACK_EMBED_LOCAL
+    $online = ($Source -match '^https?://')
+    if (-not $mode) {
+        if ($online) { $mode = "fetch" } else { $mode = "skip" }
+    }
+    $mode = $mode.ToLowerInvariant()
+    if ($mode -match '^(skip|0|no|off|false)$') {
+        Say "skipping the local embedder - SAGE uses the remote embedder if configured, else keyword recall."
+        return
+    }
+    if ($mode -notmatch '^(fetch|1|yes|on|true|auto)$') {
+        Say "ignoring unknown JACK_EMBED_LOCAL=$mode (use fetch or skip); skipping the local embedder."
+        return
+    }
+    $arch = "x64"
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { $arch = "arm64" }
+    $enginesOk = 0
+    $primary = $null
+    foreach ($engine in (Get-LlamaAssets $arch)) {
+        if (Fetch-Engine $engine) {
+            $enginesOk = $enginesOk + 1
+            if (-not $primary) { $primary = $engine.backend }
+        }
+    }
+    $ggufOk = $false
+    if ($enginesOk -gt 0) { $ggufOk = Fetch-Gguf }
+    if (($enginesOk -gt 0) -and $ggufOk) {
+        $etcDir = Join-Path $Prefix "etc\jack"
+        $record = Join-Path $etcDir "embed-local.json"
+        if (Test-Path $record) {
+            Say "keeping the existing local-embedder record at $record"
+            return
+        }
+        New-Item -ItemType Directory -Path $etcDir -Force | Out-Null
+        $binRel = "../../lib/jack/llama/$LlamaPin/$primary/llama-server.exe"
+        $ggufRel = "../../lib/jack/models/$GgufName"
+        $json = [pscustomobject]@{ bin = $binRel; gguf = $ggufRel } | ConvertTo-Json -Compress
+        Set-Content -Path $record -Value $json -Encoding ascii
+        Say "local embedder engine ($primary) and pinned GGUF installed; record at $record"
+    } else {
+        Say "local embedder incomplete (engines=$enginesOk, GGUF not verified) - no record written; SAGE uses the remote embedder if configured, else keyword recall."
+    }
+}
+
 function Report-PathHint() {
     $parts = ($env:PATH -split ';') | Where-Object { $_ }
     if ($parts -contains $DestDir) { return }
@@ -225,6 +380,8 @@ try {
 
     # --- 4. embedder record -------------------------------------------------------------
     Record-Embedder
+    # --- 4b. pinned local embedder (#226 / #227) ----------------------------------------
+    try { Install-LocalEmbedder } catch { Say "local embedder step failed - skipping it." }
 
     # --- 5. health check ----------------------------------------------------------------
     $bin = Join-Path $DestDir "jack.exe"

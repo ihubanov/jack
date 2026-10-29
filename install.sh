@@ -32,9 +32,12 @@
 #   install.sh [--prefix DIR] [--version V] [--from PATH|URL] [--base-url URL] [--help]
 #
 # Environment:
-#   PREFIX        install prefix (default: ~/.local)         -> binary at $PREFIX/bin/jack
-#   JACK_VERSION  release version/tag, e.g. v0.1.0           (needed for the network path)
-#   JACK_BASE_URL generic-package base URL                   (override for mirrors)
+#   PREFIX            install prefix (default: ~/.local)     -> binary at $PREFIX/bin/jack
+#   JACK_VERSION      release version/tag, e.g. v0.1.0       (needed for the network path)
+#   JACK_BASE_URL     generic-package base URL               (override for mirrors)
+#   JACK_EMBED_LOCAL  fetch|skip the pinned llama.cpp + GGUF (#226). Default: fetch on the
+#                     network install path, skip on an offline/tarball install (so CI's
+#                     install-smoke never pulls a multi-GB artifact).
 #
 # Exit 0 on a verified install; non-zero (with a message on stderr) otherwise.
 
@@ -50,6 +53,7 @@ BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
 TMP=""
 BINARY=""
 PRINT_SLUG=0
+NETWORK_INSTALL=0
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "$PROG install: $*"; exit 1; }
@@ -111,7 +115,9 @@ Usage: install.sh [options]
   --print-slug     print the artifact slug this host maps to, then exit (no install)
   -h, --help       show this help
 
-Inside an unpacked release tarball the sibling $PROG binary is used with no network.
+Inside an unpacked release tarball the sibling $PROG binary is used with no network. The
+pinned local embedder (llama.cpp + GGUF) is fetched on the network path; set
+JACK_EMBED_LOCAL=fetch to fetch it on an offline/tarball install, or =skip to never fetch.
 EOF
     exit "${1:-0}"
 }
@@ -146,6 +152,131 @@ fetch() {
     else
         return 1
     fi
+}
+
+# --- pinned local embedder (#226 / #227) — measured pins, never guessed -----------------
+# The GGUF full sha256 is the HuggingFace LFS oid for second-state's Q8_0 file; it matches
+# #227 note 18516's truncated `8bc296bc…58254` and its 1,893,576,384-byte size. Each llama.cpp
+# asset sha256 is the GitHub release's published `digest` field for tag b11510. Re-pin = update
+# this block only, and keep the sizes/paths consistent.
+LLAMA_PIN=b11510
+LLAMA_REL_URL="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_PIN"
+GGUF_NAME=gte-Qwen2-1.5B-instruct-Q8_0.gguf
+GGUF_URL="https://huggingface.co/second-state/gte-Qwen2-1.5B-instruct-GGUF/resolve/main/$GGUF_NAME"
+GGUF_SHA256=8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254
+GGUF_BYTES=1893576384
+
+# embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
+embed_host_slug() {
+    _os=$(uname -s 2>/dev/null || echo unknown)
+    _arch=$(uname -m 2>/dev/null || echo unknown)
+    case "$_os:$_arch" in
+        Linux:x86_64|Linux:amd64)  printf 'linux-x64' ;;
+        Linux:aarch64|Linux:arm64) printf 'linux-arm64' ;;
+        Darwin:arm64)              printf 'macos-arm64' ;;
+        Darwin:x86_64)             printf 'macos-x64' ;;
+        *) return 1 ;;
+    esac
+}
+
+# llama_assets <slug> — one line per engine, GPU first: `<backend> <asset> <sha256>`.
+llama_assets() {
+    case "$1" in
+        linux-x64)
+            printf 'vulkan %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-x64.tar.gz' 'c496f53589b3505f5082cfafbaa9298b8bd19204694e6a471ee00207cbdb8822'
+            printf 'cpu %s %s\n'    'llama-b11510-bin-ubuntu-x64.tar.gz'        '3301b0208d999f28c4ca4b9690d8d86ec9df78e9f30fd7ec791c361e0fad55fb' ;;
+        linux-arm64)
+            printf 'vulkan %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-arm64.tar.gz' '266316ac82583d54bb8fc011a9a8e294455684e96caaf3f684d91db7e48e0238'
+            printf 'cpu %s %s\n'    'llama-b11510-bin-ubuntu-arm64.tar.gz'        '434af7e7b53d406463efddceb3aeb78700b1dc2798e7ca1ead46037ad39c4830' ;;
+        macos-arm64)
+            printf 'metal %s %s\n'  'llama-b11510-bin-macos-arm64.tar.gz' '7367be3138fd39c857675cc37028e3164f1c2446f9a0ca4ce9ef7f565a2e0a4f' ;;
+        macos-x64)
+            printf 'metal %s %s\n'  'llama-b11510-bin-macos-x64.tar.gz'   '02405fb8986c32cfe7f355e0228bde5f766d8b4f5389d9b26e8321deb266d81d' ;;
+        *) return 1 ;;
+    esac
+}
+
+# file_sha256 <file> — the hex digest only; non-zero when no sha256 tool is present.
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        return 1
+    fi
+}
+
+# fetch_engine <backend> <asset> <sha256> — install one prebuilt beside its shared libs.
+# Any failure is a SKIP (message + non-zero), never a failed install.
+fetch_engine() {
+    _backend=$1; _asset=$2; _sha=$3
+    _dest="$PREFIX/lib/jack/llama/$LLAMA_PIN/$_backend"
+    if [ -x "$_dest/llama-server" ] && [ -f "$_dest/.asset-sha256" ] &&
+       [ "$(cat "$_dest/.asset-sha256" 2>/dev/null)" = "$_sha" ]; then
+        say "$PROG install: local embedder engine ($_backend) already present — skipping"
+        return 0
+    fi
+    _work=$(mktemp -d) || {
+        say "$PROG install: cannot create a temp dir for the ($_backend) engine — skipping the local embedder."
+        return 1
+    }
+    if ! fetch "$LLAMA_REL_URL/$_asset" "$_work/$_asset"; then
+        say "$PROG install: could not download the ($_backend) llama.cpp prebuilt — skipping the local embedder tier."
+        rm -rf "$_work"; return 1
+    fi
+    _got=$(file_sha256 "$_work/$_asset") || _got=""
+    if [ "$_got" != "$_sha" ]; then
+        say "$PROG install: checksum mismatch for the ($_backend) llama.cpp prebuilt — refusing it and skipping the local embedder tier."
+        rm -rf "$_work"; return 1
+    fi
+    mkdir -p "$_work/x"
+    if ! tar -xzf "$_work/$_asset" -C "$_work/x"; then
+        say "$PROG install: could not unpack the ($_backend) llama.cpp prebuilt — skipping the local embedder tier."
+        rm -rf "$_work"; return 1
+    fi
+    _server=$(find "$_work/x" -type f -name llama-server 2>/dev/null | head -1)
+    if [ -z "$_server" ]; then
+        say "$PROG install: the ($_backend) prebuilt has no llama-server — skipping the local embedder tier."
+        rm -rf "$_work"; return 1
+    fi
+    _srcdir=$(dirname -- "$_server")
+    rm -rf "$_dest"; mkdir -p "$_dest" || { rm -rf "$_work"; return 1; }
+    ( cd "$_srcdir" && cp -R . "$_dest/" ) || {
+        say "$PROG install: could not install the ($_backend) engine to $_dest — skipping the local embedder tier."
+        rm -rf "$_work"; return 1
+    }
+    printf '%s\n' "$_sha" > "$_dest/.asset-sha256"
+    rm -rf "$_work"
+    return 0
+}
+
+# fetch_gguf — download + verify the pinned GGUF; non-zero is a SKIP.
+fetch_gguf() {
+    mkdir -p "$(dirname -- "$GGUF_DEST")" || return 1
+    if [ -f "$GGUF_DEST" ]; then
+        _size=$(wc -c < "$GGUF_DEST" 2>/dev/null | tr -d ' ' || echo "")
+        if [ "$_size" = "$GGUF_BYTES" ]; then
+            _got=$(file_sha256 "$GGUF_DEST") || _got=""
+            if [ "$_got" = "$GGUF_SHA256" ]; then
+                say "$PROG install: pinned GGUF already present — skipping"
+                return 0
+            fi
+        fi
+    fi
+    _part="$GGUF_DEST.part"
+    if ! fetch "$GGUF_URL" "$_part"; then
+        say "$PROG install: could not download the pinned GGUF — skipping the local embedder tier."
+        rm -f "$_part"; return 1
+    fi
+    _got=$(file_sha256 "$_part") || _got=""
+    if [ "$_got" != "$GGUF_SHA256" ]; then
+        say "$PROG install: checksum mismatch for the pinned GGUF — refusing it and skipping the local embedder tier."
+        rm -f "$_part"; return 1
+    fi
+    mv "$_part" "$GGUF_DEST" || { rm -f "$_part"; return 1; }
+    say "$PROG install: fetched the pinned GGUF to $GGUF_DEST (sha256 verified)"
+    return 0
 }
 
 # Always succeed: a false `[ -n "$TMP" ]` here would become the script's exit status.
@@ -184,6 +315,7 @@ fi
 if [ -n "$FROM" ]; then
     case "$FROM" in
         *://*)
+            NETWORK_INSTALL=1
             TMP=$(mktemp -d)
             say "$PROG install: downloading $FROM"
             fetch "$FROM" "$TMP/artifact.tar.gz" || die "download failed: $FROM"
@@ -209,6 +341,7 @@ elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/$PROG" ] && [ ! -d "$SRCDIR/$PROG" ]; the
     BINARY="$SRCDIR/$PROG"
 elif [ -n "$VERSION" ]; then
     require_base_url
+    NETWORK_INSTALL=1
     TMP=$(mktemp -d)
     HOST_SLUG=$(host_slug)
     ART="jack-${VERSION}-${HOST_SLUG}.tar.gz"
@@ -348,6 +481,79 @@ if [ -n "$SAGE_SRC" ]; then
                 die "failed to write $EMBED_FILE"
             say "$PROG install: embedding endpoint $EMBED_BASE${MODEL_FOUND:+ (model $MODEL_FOUND)} recorded at $EMBED_FILE — SAGE recall will run semantically."
         fi
+    fi
+fi
+
+# --- 2b-local-embed. the pinned local embedder (#226 / #227) ---------------------------
+# Fetch the pinned prebuilt llama.cpp engines (Linux/Windows: Vulkan + CPU; macOS: Metal) and
+# the pinned GGUF into the install prefix, so the node can run the local embedding tier with no
+# laptop build. The runtime finds them through <prefix>/etc/jack/embed-local.json, written only
+# when BOTH the GGUF and at least one engine verified. Any failure is a plain SKIP — an offline
+# or declined install must never fail.
+#
+# Default is fetch on the NETWORK install path and skip on an offline/tarball install, which is
+# also the CI switch: install-smoke runs the tarball's installer with a sibling binary, so it
+# never pulls a multi-GB artifact. JACK_EMBED_LOCAL=fetch overrides that; =skip always skips.
+# Computed HERE, after --prefix parsing: the earlier function block runs before the args.
+GGUF_DEST="$PREFIX/lib/jack/models/$GGUF_NAME"
+EMBED_LOCAL_MODE="${JACK_EMBED_LOCAL:-auto}"
+_do_local=0
+case "$EMBED_LOCAL_MODE" in
+    skip|0|no|off|false) _do_local=0 ;;
+    fetch|1|yes|on|true) _do_local=1 ;;
+    auto|"") [ "$NETWORK_INSTALL" = 1 ] && _do_local=1 || _do_local=0 ;;
+    *) say "$PROG install: ignoring unknown JACK_EMBED_LOCAL=$EMBED_LOCAL_MODE (use fetch or skip)"; _do_local=0 ;;
+esac
+if [ "$_do_local" = 0 ]; then
+    say "$PROG install: skipping the local embedder — SAGE uses the remote embedder if configured, else keyword recall."
+elif [ -z "$(embed_host_slug 2>/dev/null)" ]; then
+    say "$PROG install: no pinned llama.cpp prebuilt for this host — skipping the local embedder."
+elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    say "$PROG install: neither curl nor wget is on PATH — skipping the local embedder."
+elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    say "$PROG install: no sha256 tool on PATH — skipping the local embedder (cannot verify a download)."
+else
+    HOST_SLUG_EMBED=$(embed_host_slug)
+    _engines_ok=0
+    _primary_backend=""
+    _primary_bin=""
+    while read -r _backend _asset _sha; do
+        [ -n "$_backend" ] || continue
+        if fetch_engine "$_backend" "$_asset" "$_sha"; then
+            _engines_ok=$((_engines_ok + 1))
+            if [ -z "$_primary_bin" ]; then
+                _primary_backend=$_backend
+                _primary_bin="$PREFIX/lib/jack/llama/$LLAMA_PIN/$_backend/llama-server"
+            fi
+        fi
+    done <<EOF
+$(llama_assets "$HOST_SLUG_EMBED")
+EOF
+    if [ "$_engines_ok" -gt 0 ] && fetch_gguf; then
+        ETCDIR="$PREFIX/etc/jack"
+        EMBED_LOCAL_FILE="$ETCDIR/embed-local.json"
+        if ! mkdir -p "$ETCDIR"; then
+            say "$PROG install: cannot create $ETCDIR — local embedder record not written."
+        elif [ -e "$EMBED_LOCAL_FILE" ]; then
+            say "$PROG install: keeping the existing local-embedder record at $EMBED_LOCAL_FILE"
+        else
+            _bin_rel="../../${_primary_bin#"$PREFIX/"}"
+            _gguf_rel="../../${GGUF_DEST#"$PREFIX/"}"
+            case "$_bin_rel$_gguf_rel" in
+                *\"*|*\\*)
+                    say "$PROG install: the install prefix contains a quote or backslash — local embedder record not written." ;;
+                *)
+                    if printf '{"bin":"%s","gguf":"%s"}\n' "$_bin_rel" "$_gguf_rel" > "$EMBED_LOCAL_FILE.tmp" &&
+                       mv "$EMBED_LOCAL_FILE.tmp" "$EMBED_LOCAL_FILE"; then
+                        say "$PROG install: local embedder engine ($_primary_backend) and pinned GGUF installed; record at $EMBED_LOCAL_FILE"
+                    else
+                        rm -f "$EMBED_LOCAL_FILE.tmp"
+                        say "$PROG install: failed to write $EMBED_LOCAL_FILE — local embedder record not written."
+                    fi ;;
+            esac
+        fi
+    else
+        say "$PROG install: local embedder incomplete (engines=$_engines_ok, GGUF not verified) — no record written; SAGE uses the remote embedder if configured, else keyword recall."
     fi
 fi
 
