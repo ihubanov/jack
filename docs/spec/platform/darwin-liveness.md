@@ -935,9 +935,9 @@ first main-branch census row to read **one** red rather than five or thirteen. I
 divergence, does not measure `macos-x86_64`, and does not by itself flip the page's "no darwin green"
 declaration — that is a ruling for the S3 lane, not this page.
 
-## §3.5 First standing main-branch darwin green — four consecutive rows, `52d02c69` → `8474e0f6` → `d79885e2` → `c2d09542`
+## §3.5 First standing main-branch darwin green — fifteen executed rows, `58e04b7e` → `9a099810`
 
-**The page's "no darwin green on main" declaration is superseded here; the ETXTBSY divergence is not.** Four
+**The page's "no darwin green on main" declaration is superseded here; the ETXTBSY divergence is not.** Fifteen
 push pipelines on `ref: main`, each carrying an **executed** `test-macos-census` row on `macos-arm64`, all
 print the same verdict line:
 
@@ -947,56 +947,86 @@ print the same verdict line:
 
 | job | pipeline | tested sha | verdict printed (UTC) | row duration |
 | --- | --- | --- | --- | --- |
+| `116497` | `7224` | `58e04b7e` | `2026-10-28T16:08:57.483Z` | 77.62 s |
+| `116706` | `7231` | `2e43bb9d` | `2026-10-28T16:48:57.877Z` | 76.23 s |
+| `116984` | `7239` | `bbf930b0` | `2026-10-28T17:16:54.303Z` | 140.91 s |
+| `117708` | `7258` | `08484cb4` | `2026-10-28T19:03:17.227Z` | 253.33 s |
+| `119179` | `7311` | `9d848e10` | `2026-10-28T20:52:47.749Z` | 82.13 s |
+| `119341` | `7319` | `91c8fa39` | `2026-10-28T21:24:31.793Z` | 77.76 s |
+| `119653` | `7335` | `51de6282` | `2026-10-28T22:53:21.476Z` | 76.30 s |
+| `119773` | `7341` | `b3d0f723` | `2026-10-28T23:29:15.574Z` | 78.25 s |
+| `119897` | `7347` | `78bd4767` | `2026-10-29T00:02:21.873Z` | 82.64 s |
 | `120415` | `7368` | `52d02c69` | `2026-10-29T01:26:02.814Z` | 78.10 s |
 | `120696` | `7379` | `8474e0f6` | `2026-10-29T02:19:11.441Z` | 77.52 s |
 | `120907` | `7387` | `d79885e2` | `2026-10-29T02:36:23.313Z` | 75.93 s |
-| `121162` | `7399` | `c2d09542` | `2026-10-29T03:33:04.955628Z` | 87.10 s |
+| `121162` | `7399` | `c2d09542` | `2026-10-29T03:33:04.956Z` | 87.10 s |
+| `121656` | `7428` | `3ada8bba` | `2026-10-29T11:12:34.327Z` | 77.27 s |
+| `121766` | `7431` | `9a099810` | `2026-10-29T11:16:51.986Z` | 91.06 s |
 
-All four: `allow_failure: true`, `ref: main`, `runner.description = fdef-mac-mini macos-arm64 shell`
-(the field carries the runner name, its tag list and its executor), `runner.tags = ['macos-arm64']`. Read them as **four independent executions**, not one row re-anchored: their trees differ
-(`52d02c69^{tree}` = `ce1f1d35`, `8474e0f6^{tree}` = `3abdb361`, `d79885e2^{tree}` = `963da218`,
-`c2d09542^{tree}` = `ffe87347`), and all four licence axes differ between the last row on this page
-(`2181e5fe`) and `d79885e2` — `crates`, `conformance`, `ops` and `.gitlab-ci.yml`. `c2d09542` is `#373`'s
-merge (`!875`), so the `crates` axis moves again between `d79885e2` and it; that is why the fourth row is
-counted as its own execution rather than as a re-run of the third.
+The **first** of the fifteen is `116497` at `58e04b7e`; the row immediately before it is the last red,
+`115679` at `2181e5fe` (pipeline `7185`), which printed `some-suite-red (fail=1 unmeasured=0)` at
+`2026-10-28T14:17:49.112Z`. The darwin census ladder is therefore 13 → 5 → 1 → 0, and its 0 lands at
+`58e04b7e`. All fifteen: `allow_failure: true`, `ref: main`, `runner.description = fdef-mac-mini macos-arm64 shell`
+(the field carries the runner name, its tag list and its executor), `runner.tags = ['macos-arm64']`. Read them as **fifteen independent executions**, not one row re-anchored: their trees differ
+(`58e04b7e^{tree}` = `1b246469`, `2e43bb9d^{tree}` = `6a65373a`, `bbf930b0^{tree}` = `5b1dcac9`,
+`08484cb4^{tree}` = `8f070474`, `9d848e10^{tree}` = `850f1a8c`, `91c8fa39^{tree}` = `b9136171`,
+`51de6282^{tree}` = `aada24e7`, `b3d0f723^{tree}` = `e710756b`, `78bd4767^{tree}` = `9325901f`,
+`52d02c69^{tree}` = `ce1f1d35`, `8474e0f6^{tree}` = `3abdb361`, `d79885e2^{tree}` = `963da218`,
+`c2d09542^{tree}` = `ffe87347`, `3ada8bba^{tree}` = `401592bf`, `9a099810^{tree}` = `ab87489f`); the
+licence axes move under them — all four (`crates`, `conformance`, `ops`, `.gitlab-ci.yml`) differ between the
+last red (`2181e5fe`) and `d79885e2`, the `crates` axis moves again at `c2d09542` (`#373`, `!875`) and again
+at `9a099810` (`#227`) — which is why each row is counted as its own execution rather than a re-run of its
+predecessor.
 
-**Per-suite, identical in the first three runs** (measured each one separately; the seven suites are the
+**Per-suite, identical in all fifteen runs** (measured each one separately; the seven suites are the
 harness's fixed order — `peer`, `core`, `clilib`, `later`, `signal`, `setup`, `wipe`):
 
 | suite | passed | failed | ignored | filtered out | wall clock |
 | --- | --- | --- | --- | --- | --- |
 | `peer` | 18 | 0 | 0 | 0 | 0.00–0.01 s |
-| `core` | 11 | 0 | 0 | 234 | 0.01–0.03 s |
-| `clilib` | 74 | 0 | 0 | 0 | 0.38–0.44 s |
-| `later` | 2 | 0 | 0 | 0 | 1.63–2.55 s |
-| `signal` | 2 | 0 | 0 | 0 | 4.07–4.86 s |
-| `setup` | 2 | 0 | 0 | 0 | 2.36–2.72 s |
-| `wipe` | 6 | 0 | 0 | 0 | 40.93–42.88 s |
+| `core` | 11 | 0 | 0 | 231→241 | 0.01–0.05 s |
+| `clilib` | 74 | 0 | 0 | 0 | 0.38–0.79 s |
+| `later` | 2 | 0 | 0 | 0 | 1.63–3.36 s |
+| `signal` | 2 | 0 | 0 | 0 | 3.81–5.23 s |
+| `setup` | 2 | 0 | 0 | 0 | 2.36–2.92 s |
+| `wipe` | 6 | 0 | 0 | 0 | 40.71–96.46 s |
 
-**115 passed, 0 failed, 0 ignored, `unmeasured=0`.** Two read rules that the trace makes necessary: every
-suite prints its `test result:` line **twice** in sequence (harness echo) — count each suite once, or the total
-doubles to 230; and `core`'s `234 filtered out` is the census's own test filter, not a skip that hides a
-failure (the other six suites filter 0).
+**115 passed, 0 failed, 0 ignored, `unmeasured=0` in every row.** Two read rules that the trace makes
+necessary: every suite prints its `test result:` line **twice** in sequence (harness echo) — count each suite
+once, or the total doubles to 230; and `core`'s filter width is the census's own test filter, not a skip that
+hides a failure (the other six suites filter 0).
 
-**The fourth row differs from the table in exactly one cell, and the total is unchanged.** `121162` at
-`c2d09542` reads the same 18/11/74/2/2/2/6 and the same 115 passed / 0 failed / 0 ignored, but its `core`
-line is `11 passed; 0 failed; 0 ignored; 0 measured; 241 filtered out`, not 234: `#373` added seven `core`
-tests, so the census's own filter widens by seven while the selected 11 stay the same. Do not read the
-"identical in the first three runs" scope above as covering this row — the row's own `core filtered` cell is
-`241`, and the per-suite table above stays a three-row claim.
+**The one cell that moves is `core`'s filter width, and the `115` total never does.** The selected `core`
+tests stay 11 in all fifteen rows, but the filter widens as `core` grows: `231` for the first five
+(`58e04b7e`, `2e43bb9d`, `bbf930b0`, `08484cb4`, `9d848e10`), `233` for the next three (`91c8fa39`,
+`51de6282`, `b3d0f723`), `234` for the next four (`78bd4767`, `52d02c69`, `8474e0f6`, `d79885e2`), and `241`
+for the last three (`c2d09542`, `3ada8bba`, `9a099810`). Read the `core filtered` cell off each row's own
+trace; do not carry one row's width to another.
 
-**A green row inside a failed pipeline is the fence working, not a contradiction.** Pipeline `7379`
-(`8474e0f6`) is **`failed`** overall, and its census row `120696` is green — which is exactly why this page
-counts rows and never pipeline status words: `test-macos-census` carries `allow_failure: true`, so no pipeline
-is gated by it, in either direction.
+**A green row inside a failed or canceled pipeline is the fence working, not a contradiction.** Pipelines
+`7258` (`08484cb4`), `7335` (`51de6282`) and `7379` (`8474e0f6`) are **`failed`** overall, and `7231`
+(`2e43bb9d`), `7319` (`91c8fa39`) and `7341` (`b3d0f723`) are **`canceled`**, yet each carries a green census
+row — which is exactly why this page counts rows and never pipeline status words: `test-macos-census` carries
+`allow_failure: true`, so no pipeline is gated by it in either direction, and the census can record a darwin
+break but cannot red a pipeline.
+
+**The first green is a superseded assertion, not the same assertion repaired — the divergence stands.** The
+red before the run, `115679` at `2181e5fe`, is `wipe`'s
+`an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, failing at
+`crates/jack-cli/tests/sage_wipe_empties.rs:689`. In `116497` at `58e04b7e` that test name is **absent** from
+`wipe`; the suite instead carries `an_open_write_handle_does_not_stop_the_spawn_on_darwin`, which passes. So
+`58e04b7e` is the first row where `wipe` reads 6/6, but the assertion that was red was replaced, not repaired:
+the ETXTBSY divergence §3.1/§3.3/§3.4 describe is still there and still product-side. (The Linux
+`test`-stage red `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` in
+`crates/jack-cli/tests/embed_tier_wiring.rs` is a *different* test with the same name; `121763` at `9a099810`
+is the first executed proof that one passes — that witness belongs to the #227 row, not this census.)
 
 **The newest anchor is measured by its own row; the earlier four-axis licence is kept only as history.**
-`c2d09542` (`#373`, `!875`) carries `121162` on its own push pipeline `7399`, so no transfer argument is
-needed at that anchor. The licence was written for the previous tip: `8f07d2ac` was main when the three-row
-form of this section was first written, and its push pipeline `7391` carries **no macOS row at all**
-(change-filtered after a docs-only diff). So `120907`'s green was carried across by four-axis identity —
-`8f07d2ac`'s first parent is `d79885e2`, plus the docs-only `!883`, and these four axes are identical
-between the two:
+`9a099810` (`#227`) carries `121766` on its own push pipeline `7431`, so no transfer argument is needed at the
+tip. The licence was written for an earlier tip: `8f07d2ac` was main when the three-row form of this section
+was first written, and its push pipeline `7391` carries **no macOS row at all** (change-filtered after a
+docs-only diff). So `120907`'s green was carried across by four-axis identity — `8f07d2ac`'s first parent is
+`d79885e2`, plus the docs-only `!883`, and these four axes are identical between the two:
 
 ```
 crates          873b722ef68a4f3ee7dfe7fb12eea1f82d74088e
@@ -1005,28 +1035,32 @@ ops             7b3ae28bd15d045198d3097dadc10e6c85f98919
 .gitlab-ci.yml  0c1b974ada47c85ae61f1fdaac890449021a7c6c
 ```
 
-That was the honest reading while the tip had no row of its own; `121162` retires the need for it. Keep the
-rule, not the gap: a sha with no row of its own is UNMEASURED at that sha, and the four-axis licence is how
-to bridge one when no better row exists — but prefer the row.
+That was the honest reading while the tip had no row of its own; rows at both `d79885e2` and `8f07d2ac`'s
+neighbours retire the need for it. Keep the rule, not the gap: a sha with no row of its own is UNMEASURED at
+that sha, and the four-axis licence is how to bridge one when no better row exists — but prefer the row.
 
-**Canceled rows in the same window are UNMEASURED, and there are three of them.** `120859` (pipeline `7386`,
-`cd17d2a2`), `120229` (pipeline `7361`, `fc2971ed`) and `120277` (pipeline `7362`, `5285db13`) all read
-`canceled`. A canceled census row is not a red and not a green; it measures nothing.
+**Canceled rows in the same window are UNMEASURED, and there are eight of them.** `116451` (pipeline `7223`,
+`8166609c`), `118899` (`7295`, `de1af776`), `119106` (`7309`, `e9122857`), `120184` (`7360`, `6c46c1aa`),
+`120229` (`7361`, `fc2971ed`), `120277` (`7362`, `5285db13`), `120859` (`7386`, `cd17d2a2`) and `121721`
+(`7430`, `200df479`) all read `canceled`. A canceled census row is not a red and not a green; it measures
+nothing.
 
 **What this section does and does not establish.** It establishes that the seven-suite darwin census is
-**green four times in a row on main**, one `macos-arm64` runner image, one day, and it retires the sentence
-in §4 that read "no main-branch row yet supplies a green one". It does **not** cure ETXTBSY: `wipe`'s 6/0 at
-~41 s is `!834`'s assertion passing, and the divergence §3.1/§3.3/§3.4 describe is still there and still
-product-side. It does **not** measure the `sandbox` suite — none of the four runs contains one, so
-`darwin_report_names_seatbelt_and_the_surviving_egress_guard` remains UNMEASURED (§4). It says nothing about
-`macos-x86_64`, and it changes no gate, because the row is `allow_failure: true`.
+**green in all fifteen executed rows on main** — eight canceled rows in the same span measure nothing —
+one `macos-arm64` runner image, over roughly nineteen hours, and it retires the sentence in §4 that read
+"no main-branch row yet supplies a green one". It does **not** cure ETXTBSY, for the reason given above: the
+first green replaces the failing assertion rather than repairing it, and the divergence §3.1/§3.3/§3.4
+describe is still there and still product-side. It does **not** measure the `sandbox` suite — none of the
+fifteen runs contains one, so `darwin_report_names_seatbelt_and_the_surviving_egress_guard` remains
+UNMEASURED (§4). It says nothing about `macos-x86_64`, and it changes no gate, because the row is
+`allow_failure: true` — the census can record a darwin break but cannot red a pipeline.
 
 ## §4 What this page does not establish
 
 - §1 and §2 do **not** measure darwin — they are a Linux-side reading of source at `a718fda6`, and the darwin
   arms in §2 are proposals. The exceptions are §3.1, §3.2, §3.3, §3.4 and §3.5: executed `macos-arm64`
   censuses, each at its own anchor (`19398e59` for the census-branch run; `239be6ba`, `6714d325`, `1e6613c9`,
-  `737b9c6e`, `2181e5fe`, `52d02c69`, `8474e0f6`, `d79885e2` and `c2d09542` for the main runs; `eaec8325`/`a5bce9d0` for the
+  `737b9c6e`, `2181e5fe` and the fifteen §3.5 anchors `58e04b7e` … `9a099810` for the main runs; `eaec8325`/`a5bce9d0` for the
   post-fix branch pair;
   `b145aead87` for the post-merge control; `47380b40` for the harness-port head and `061b97b3` for the same
   tree merged on main; `a4d3f0cf` for the `!834` head at run time and `5d1235e5` for the `!837` head) and its
@@ -1042,9 +1076,9 @@ product-side. It does **not** measure the `sandbox` suite — none of the four r
   same 1 red at `115007` (§3.4), so the row no longer has to be read off a branch ref. That residual red is
   the declared ETXTBSY divergence, not a `/proc` red. Whether a one-red row closes S3, and whether the §3
   item-8 row is also required, is a ruling for the S3 lane. **That bullet is now superseded on its last
-  clause:** a main-branch row does supply a green one — four in a row (§3.5): `120415` @`52d02c69`,
-  `120696` @`8474e0f6`, `120907` @`d79885e2` and `121162` @`c2d09542`, all
-  `all-suites-green (fail=0 unmeasured=0)` over the seven-suite census. The earlier main rows stand as written: `113092` at `239be6ba` reads 13, `114273` at
+  clause:** a main-branch row does supply a green one — fifteen executed rows (§3.5), the first `116497`
+  @`58e04b7e`, the last `121766` @`9a099810`, all `all-suites-green (fail=0 unmeasured=0)` over the
+  seven-suite census, with eight interleaved canceled rows measuring nothing. The earlier main rows stand as written: `113092` at `239be6ba` reads 13, `114273` at
   `b145aead87` reads 5, and `115007` @`061b97b3`, `115051` @`737b9c6e` and `115679` @`2181e5fe` all read 1.
 - It does **not** measure the macOS sandbox posture, including after `!836` merged at `2181e5fe`: no census
   row has yet run a `sandbox` suite on a tree that carries `!836`, so
