@@ -892,6 +892,8 @@ pub async fn run_interactive(
     let thinking_ui = Arc::clone(&ui);
     let card_pager_ui = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
+    // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
+    let cancel_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
@@ -1017,6 +1019,9 @@ pub async fn run_interactive(
         // #358: `tab` / `shift+tab` move the block-focus marker and `enter`/`esc` use it. The
         // renderer owns which rows are collapsible, so the reader only forwards the intent.
         move |key| block_ui.block_key(key),
+        // #363: a held mouse drag owns `esc` — cancelling it copies nothing. `false` means no drag
+        // was open, so the key keeps its usual meaning below.
+        move || cancel_ui.cancel_selection(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -2220,7 +2225,8 @@ impl PermissionEngine for UiEngine {
 /// - `Esc` and `Ctrl-C` are the **interrupt** intent. `Esc` fires only while a turn streams
 ///   (`turn_active`), matching §9.5 "Esc while streaming aborts". On an idle, non-empty composer a
 ///   **double** `Esc` within [`ESC_CLEAR_WINDOW`] clears the input into history (T-16, §3.5); the
-///   dropdown keeps precedence either way (#213). `Ctrl-C` is a **double-press**: the first press
+///   dropdown keeps precedence either way (#213). One precedence sits ABOVE all of these: while a
+///   mouse drag is held, `Esc` cancels the drag (no copy) — #363. `Ctrl-C` is a **double-press**: the first press
 ///   interrupts a running turn, or — on an idle composer — is forwarded as `Interrupt` so the driver
 ///   can show the hint; a second press within [`CTRL_C_EXIT_WINDOW`] exits.
 /// - `Ctrl-D` is the **exit** intent but **only on an empty composer** (§9.5); on a non-empty
@@ -2230,7 +2236,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -2248,6 +2254,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
     on_card_pager: U,
     card_pager_open: V,
     on_block_key: W,
+    on_cancel_selection: C,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -2261,6 +2268,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
     T: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
+    C: Fn() -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -2341,6 +2349,14 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W>(
                             }
                             continue;
                         }
+                    }
+                    // #363: a held mouse drag owns `esc` — it cancels the selection, which copies
+                    // nothing. Checked before the key table and the composer paths so an Esc
+                    // mid-drag cannot also abort a streaming turn, dismiss the dropdown, or arm
+                    // the T-16 double-press. With no drag open the callback answers `false` and
+                    // Esc keeps every meaning below.
+                    if key.code == KeyCode::Esc && on_cancel_selection() {
+                        continue;
                     }
                     // The live key table (#77, T-49) is the authority on what each key means; the
                     // timing/policy for each ACTION lives in the arms below, so a rebound key keeps

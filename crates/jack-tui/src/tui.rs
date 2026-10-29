@@ -101,7 +101,7 @@ pub enum MouseHint {
     Down(u16, u16),
     /// The pointer moved with the left button held — extend the selection (#343).
     Drag(u16, u16),
-    /// The left button was released — finish the selection and copy it (#343).
+    /// The left button was released — copy the selection and clear it (#343, #363).
     Up(u16, u16),
 }
 
@@ -903,15 +903,20 @@ impl<B: Backend> TuiUi<B> {
         self.composer.lock().unwrap().clone()
     }
 
-    /// Handle a mouse interaction (#200, #343): the wheel scrolls the transcript; a left press in
-    /// the transcript starts a text selection, a drag extends it, and the release copies the
-    /// selected text (OSC 52). A press in the composer still places its caret. A press on the
-    /// jump-to-live pill returns to the live tail.
+    /// Handle a mouse interaction (#200, #343, #363): the wheel scrolls the transcript; a left
+    /// press in the transcript starts a text selection, a drag extends it, and the release copies
+    /// the selected text (OSC 52) and clears the selection. A selection therefore exists ONLY
+    /// while the left button is held — with no button down a wheel event only scrolls, and a
+    /// press-and-release on one cell copies nothing. A press in the composer still places its
+    /// caret. A press on the jump-to-live pill returns to the live tail.
     pub fn on_mouse(&self, hint: MouseHint) {
         match hint {
             // #351: while a drag is held the wheel EXTENDS the selection instead of discarding
             // it — it scrolls the pinned view and drags the moving end along the edge it moved
-            // toward, the same gesture as dragging past the pane edge.
+            // toward, the same gesture as dragging past the pane edge. #363: the `is_some()` test
+            // is the whole "button held" condition, because nothing else leaves a selection open —
+            // release and `Esc` both clear it, so a wheel with no button down takes the else arm
+            // and only scrolls.
             MouseHint::ScrollUp => {
                 if self.selection.lock().unwrap().is_some() {
                     self.selection_scroll(-3, true);
@@ -1105,8 +1110,9 @@ impl<B: Backend> TuiUi<B> {
         moved
     }
 
-    /// Begin a selection at an absolute terminal cell (#343). Starting it **pins the view** at its
-    /// current offset, so output arriving mid-drag cannot move the text under the pointer.
+    /// Begin a selection at an absolute terminal cell (#343). The selection lives only until the
+    /// release that copies it (#363). Starting it **pins the view** at its current offset, so
+    /// output arriving mid-drag cannot move the text under the pointer.
     fn selection_start(&self, col: u16, row: u16) {
         let Some(at) = self.view_point(col, row) else {
             return;
@@ -1180,17 +1186,34 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
-    /// Finish the open selection (#343): copy the selected text (OSC 52, plus a clipboard tool
-    /// when one is present) and show the `copied N chars` hint. The view stays pinned if output
-    /// arrived during the drag; otherwise it resumes following the tail.
+    /// Cancel a mouse drag in progress (#363): drop the selection without copying anything, so the
+    /// `Esc` that cancels a drag leaves no highlight and writes no clipboard. Returns whether a
+    /// drag was actually open — the caller lets an `Esc` with no drag keep its other meanings.
+    pub fn cancel_selection(&self) -> bool {
+        let open = self.selection.lock().unwrap().take().is_some();
+        if open {
+            self.draw();
+        }
+        open
+    }
+
+    /// Finish the open selection (#343) and clear it (#363): copy the selected text (OSC 52, plus
+    /// a clipboard tool when one is present) and show the `copied N chars` hint. A selection now
+    /// exists only while the button is held, so the highlight goes away on the release itself — a
+    /// press and release on the same cell is an anchor with no span: it copies nothing and shows
+    /// no hint. The view stays pinned if output arrived during the drag; otherwise it resumes
+    /// following the tail.
     fn selection_finish(&self, col: u16, row: u16) {
         if let Some(at) = self.view_point(col, row) {
             if let Some(sel) = self.selection.lock().unwrap().as_mut() {
                 sel.focus = at;
             }
         }
-        let sel = *self.selection.lock().unwrap();
-        let text = sel.map_or_else(String::new, |s| self.selection_text(s));
+        let sel = self.selection.lock().unwrap().take();
+        let text = match sel {
+            Some(s) if s.anchor != s.focus => self.selection_text(s),
+            _ => String::new(),
+        };
         if !text.is_empty() {
             self.copy_to_clipboard(&text);
             let chars = text.chars().count();
