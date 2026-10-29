@@ -614,6 +614,11 @@ pub(crate) enum SetupState {
     Waiting,
     /// The node refused its own first-party companion — a real failure, not a wait.
     Blocked,
+    /// The node answered, but with a body that reports no first-time-setup verdict at all — a
+    /// foreign or legacy responder. UNOBSERVABLE, never [`Self::Waiting`]: reading "no answer"
+    /// as "still activating" held a node Jack did not start open forever (measured by
+    /// `sage_later_agent`'s stand-in: attachers dropped to 0 with the pid alive for 60 s).
+    Unknown,
 }
 
 /// [`SetupState`] plus the chain height when the node reports one.
@@ -655,7 +660,12 @@ fn parse_ready(body: &serde_json::Value) -> SetupState {
     // wait for, so the node's overall verdict is the answer. "degraded" still serves writes.
     match body.get("status").and_then(serde_json::Value::as_str) {
         Some("ready" | "degraded") => SetupState::Active,
-        _ => SetupState::Waiting,
+        // `not_ready` is still a verdict, i.e. a node that reports setup-shaped progress.
+        Some(_) => SetupState::Waiting,
+        // NO verdict at all: a foreign/unknown responder, not a node mid-activation. Only a body
+        // WITHOUT a status key reaches this arm (the stand-in node's task-list JSON does), and
+        // treating it as `Waiting` armed the teardown hold on a node Jack never bootstrapped.
+        None => SetupState::Unknown,
     }
 }
 
@@ -2136,6 +2146,20 @@ mod tests {
         assert_eq!(parse_ready(&legacy_degraded), SetupState::Active);
         let legacy_down = serde_json::json!({"status": "not_ready"});
         assert_eq!(parse_ready(&legacy_down), SetupState::Waiting);
+    }
+
+    /// #364 regression: a node that answers with JSON but carries NO readiness verdict is
+    /// UNOBSERVABLE, not "still activating". Measured: `sage_later_agent`'s stand-in answers every
+    /// GET with its task-list body, so `parse_ready` read `Waiting` and `detach_on_exit` held that
+    /// node open with `attachers: []` — the test saw `Some((pid, 0))` until its 60 s deadline.
+    #[test]
+    fn parse_ready_treats_a_body_with_no_verdict_as_unobservable() {
+        let stand_in = serde_json::json!({
+            "returned": 0, "total": 0, "scan_capped": false, "tasks": [],
+        });
+        assert_eq!(parse_ready(&stand_in), SetupState::Unknown);
+        // An empty object is the same case: no verdict, no hold.
+        assert_eq!(parse_ready(&serde_json::json!({})), SetupState::Unknown);
     }
 
     /// #364: CometBFT encodes `latest_block_height` as a STRING; a number is accepted too so an
