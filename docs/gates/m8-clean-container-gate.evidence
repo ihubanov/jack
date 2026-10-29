@@ -1,16 +1,10 @@
 # #97 clean-container gate — last PASS evidence. REGENERATED, not hand-maintained (#198).
 #
-# Read by ops/m8_gate_staleness.sh (CI job `m8-gate-staleness`). The check has TWO staleness axes,
-# and `gate_sha` must be a DESCENDANT of the newest change on BOTH — else the check FAILS:
-#   axis 1 (SUBJECT): the release surface (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml,
-#                     licensing/**) — the artifact must still be what would ship.
-#   axis 2 (TEST):    the gate runner (ops/m8_clean_container_gate.py, ops/m8-clean-container-gate.sh)
-#                     — a verdict taken under an older assertion is only PROVISIONAL.
-#
-# INVARIANT: gate_sha must be a commit the CHECKING TREE CONTAINS (else the check reports
-# INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
-# tip the branch predates. A branch that PREDATES this commit must rebase onto main; INDETERMINATE
-# exits 3 and fails the job just as STALE does.
+# The former m8-gate-staleness check (ops/m8_gate_staleness.sh, deleted 2026-10-29) read this file
+# for a `verdict_runner_sha` field. That field was never a real evidence field, so the check could
+# only ever report INDETERMINATE and no regeneration could green it; it was removed rather than
+# regenerated. This file remains the clean-container gate's evidence record; the live consumers are
+# `m8-evidence-drift` (`--check --only git`) and `m8-evidence-staleness` (`--check --only artifact`).
 #
 # DO NOT HAND-EDIT THIS FILE. Six of the seven values below are derivable from the pipeline that
 # built the artifact (gate_sha, artifact, artifact_sha256, artifact_source_sha, container_image,
