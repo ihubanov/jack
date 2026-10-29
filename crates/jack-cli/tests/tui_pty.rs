@@ -8397,3 +8397,103 @@ fn gate63_a_completed_selection_copies_its_text_with_osc52() {
         sess.grid_text()
     );
 }
+
+/// #379 — a prompt typed while the turn runs is shown as QUEUED at the instant of submit, and the
+/// running turn folds it into its NEXT request (the tool-call boundary).
+///
+/// The gateway answers the first request with a `Bash` call whose command **sleeps 2 s**, so the
+/// turn is definitely mid-turn while the message is typed; every later request is a plain text
+/// turn. Every REQUEST BODY is captured, so "reached the model" is measured on the wire, not on the
+/// pane. Two facts are asserted separately because #379 saw neither: the pane line (`queued: …`)
+/// and the text inside a request that is NOT the first.
+fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow-tool gateway");
+    let addr = listener.local_addr().expect("slow-tool gateway addr");
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap = Arc::clone(&captured);
+    let command = command.to_string();
+    std::thread::spawn(move || {
+        let mut n = 0u32;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            cap.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&raw).into_owned());
+            let body = if n == 0 {
+                let args = format!(
+                    "{{\"command\":{}}}",
+                    serde_json::to_string(&command).expect("command is JSON-encodable")
+                );
+                text_tool_body("CHECKING_MARK ", "call_379", "Bash", &args)
+            } else {
+                text_turn_body("STEER_DONE_379")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+            n += 1;
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+#[test]
+fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
+    let _serial = pty_lock();
+    const STEER: &str = "STEER_379_DROP_THE_EPERM_LINE";
+    // Sleeps, so the turn is mid-tool while the operator types.
+    let (base, captured) = serve_slow_tool_capturing("sleep 2");
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit: turn 1 starts
+    let call_header = "$ sleep 2";
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(call_header)),
+        "the tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    // Mid-turn: type a message and submit it while the slow tool still runs.
+    sess.send(STEER.as_bytes());
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    // (1) The pane says it was taken, at once — the composer is empty, so this line is the only
+    //     evidence the operator gets that the text was not lost.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("queued: STEER_379")),
+        "a mid-turn submit showed no queued line (#379):\n{}",
+        sess.grid_text()
+    );
+    // (2) The queued text reaches the model at the next tool-call boundary: some request AFTER the
+    //     first carries it.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STEER_DONE_379")),
+        "the turn never finished:\n{}",
+        sess.grid_text()
+    );
+    let bodies = captured.lock().unwrap().clone();
+    assert!(
+        bodies.len() >= 2,
+        "the turn must make at least two requests (tool round + steer delivery); got {}",
+        bodies.len()
+    );
+    assert!(
+        !bodies[0].contains(STEER),
+        "the steer text was in the FIRST request — it could not have been typed mid-turn"
+    );
+    assert!(
+        bodies.iter().skip(1).any(|b| b.contains(STEER)),
+        "the queued message never reached a later request — it was shown as queued but not \
+         delivered (#379); requests: {bodies:#?}"
+    );
+}

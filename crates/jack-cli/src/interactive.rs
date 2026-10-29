@@ -1433,11 +1433,29 @@ pub async fn run_interactive(
                             }
                             // #252: a prompt submitted while the turn runs is QUEUED, not ignored.
                             // The running turn peeks it at its next tool round (so it reaches the
-                            // model mid-turn), and it survives the peek to get its own turn once
-                            // this one settles (the outer loop's `take_one`).
+                            // model mid-turn); a prompt it did NOT get to peek stays queued and
+                            // becomes its own turn once this one settles (the outer loop's
+                            // `take_one` — the settle arms `discard_delivered` the ones that did).
+                            //
+                            // #379: say so ON THE PANE at the instant of submit. Before this the
+                            // composer cleared and nothing else happened until the next tool round,
+                            // so a mid-turn submit looked exactly like a lost message (dogfood:
+                            // #379 saw no queued indicator and the text never reached the model).
                             Some(InputEvent::Submit { text }) => {
                                 if !text.trim().is_empty() {
-                                    queued_prompts.enqueue(jack_core::QueuedPrompt::new(text));
+                                    queued_prompts
+                                        .enqueue(jack_core::QueuedPrompt::new(text.clone()));
+                                    let first = text.lines().next().unwrap_or_default().trim();
+                                    let shown: String = first.chars().take(60).collect();
+                                    let more = if first.chars().count() > 60 { "…" } else { "" };
+                                    ui.emit(jack_tui::UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
+                                        message: format!(
+                                            "queued: {shown}{more} — the model sees it at the next \
+                                             tool call"
+                                        ),
+                                    })
+                                    .await;
                                 }
                             }
                             Some(_) => {}
