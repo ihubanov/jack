@@ -1,9 +1,8 @@
 # Provenance — core — #378: the read budget counts shell reads and refuses past-budget reads
 
-Observation-backed provenance for the #378 fix. Evidence rev is **`a5082bd6`**, the code commit on
-this branch; every cite below is written as `path:LINE @ a5082bd6` and resolves at that rev. Base:
-`origin/main` **`33a4be71`**, this branch's merge-base. The merge sha is **pending** (the MR is not
-merged).
+Observation-backed provenance for the #378 fix. Evidence rev is **`d1cd1b86`**, the last code commit
+on this branch; every path and test name below resolves at that rev. Base: `origin/main`
+**`33a4be71`**, this branch's merge-base. The merge sha is **pending** (the MR is not merged).
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
