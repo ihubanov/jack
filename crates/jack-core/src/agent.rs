@@ -4682,7 +4682,11 @@ mod tests {
 
     /// The request's text, joined — what the nudge assertions read.
     fn request_text(messages: &[Message]) -> String {
-        messages.iter().map(message_text).collect::<Vec<_>>().join("\n")
+        messages
+            .iter()
+            .map(message_text)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// A child transcript of `reads` plain `Read` calls and nothing else.
@@ -4751,7 +4755,10 @@ mod tests {
         );
         let history = read_only_history(crate::read_budget::READ_ONLY_BUDGET);
         let text = request_text(&lead.request_messages(&history));
-        assert!(!text.contains("<read-budget>"), "the lead is not a child:\n{text}");
+        assert!(
+            !text.contains("<read-budget>"),
+            "the lead is not a child:\n{text}"
+        );
     }
 
     /// #373 done-when (3): **a scripted bounded-edit task completes with an edit within the
@@ -4868,7 +4875,9 @@ mod tests {
 
         let ask = Message {
             role: Role::User,
-            content: vec![ContentBlock::Text { text: "make the bounded change".into() }],
+            content: vec![ContentBlock::Text {
+                text: "make the bounded change".into(),
+            }],
             is_meta: false,
         };
         let result = agent
