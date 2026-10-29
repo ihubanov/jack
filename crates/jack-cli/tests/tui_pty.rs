@@ -6620,7 +6620,9 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
         assert!(
             (drawn - real).abs() <= 1.0,
             "the elapsed figure for {brief:?} is {drawn}s but the child has been running \
-             {real:.1}s — the row reports its own age, not the run (#370):\n{grid}"
+             {real:.1}s — this frame was painted BEFORE the keystroke repaint, so the assertion \
+             is grading a stale paint, not a row reporting its own age (the row recomputes \
+             `now - started` at draw):\n{grid}"
         );
     }
 }
