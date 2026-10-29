@@ -106,8 +106,33 @@ workspace_version() {
     printf '%s' "$v"
 }
 
+# git_short_sha(): a FIXED-WIDTH abbreviation (#359). `git rev-parse --short` is not a fixed-width
+# API: core.abbrev=auto picks a minimum from the repo's object count and git LENGTHENS it further
+# when that prefix is ambiguous, so one commit named `g1a2b3c4` on a small clone became `g1a2b3c40a`
+# on a big one — the artifact filename stopped being reproducible and differed between a developer,
+# a shallow CI and a full clone. `--short=N` is likewise a MINIMUM, so it can still widen.
+# We therefore take the FULL 40-char object id and truncate it ourselves: the width is a property
+# of this constant, not of the clone. ops/version-gate.sh asserts this exact width independently
+# (against a known oid, not by re-reading this constant), so drift to either side goes red.
+JACK_SHORT_SHA_WIDTH=12
+git_short_sha() {
+    local oid
+    oid="$(git rev-parse HEAD 2>/dev/null)" || oid=""
+    # Only a full 40-char hex object id is truncated. Anything else (no git, an unborn HEAD, the
+    # `unknown` fallback) is passed through UNCHANGED — slicing a diagnostic would turn it into a
+    # different diagnostic.
+    if [ "${#oid}" -ne 40 ]; then
+        printf '%s' "${oid:-unknown}"
+        return
+    fi
+    case "$oid" in
+        *[!0-9a-f]*) printf '%s' "$oid"; return ;;
+    esac
+    printf '%s' "${oid:0:$JACK_SHORT_SHA_WIDTH}"
+}
+
 if [ -z "$VERSION" ]; then
-    VERSION="v$(workspace_version)-g$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    VERSION="v$(workspace_version)-g$(git_short_sha)"
 fi
 
 # --print-version: emit the resolved version and exit, no build. This is the seam version-gate.sh

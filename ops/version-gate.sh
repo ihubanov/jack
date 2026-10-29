@@ -17,16 +17,61 @@
 #      to equal the manifest); perturbation cannot. (Failed on the pre-#139 tree: the literal
 #       ignored the sentinel.)
 #
-# A check only ever seen to pass is a claim, not a gate (§6.4.1): `--self-test` shows both RED.
+#   3. The sha field of the dev artifact name has a FIXED width (#359). `git rev-parse --short` is
+#      clone-dependent — core.abbrev=auto picks a length from the object count and git lengthens it
+#      on ambiguity — so one commit can be `g1a2b3c4` on a small clone and `g1a2b3c40a` on a large
+#      one. Proven by SIMULATION, not by trusting this clone: release.sh runs against a stub `git`
+#      that reports the SAME 40-char oid but two different abbreviation widths (7 and 11). The
+#      emitted sha field must equal the declared fixed width, equal that prefix of the full oid, and
+#      be IDENTICAL for both clones — a variable-width implementation yields two different names.
+#
+# A check only ever seen to pass is a claim, not a gate (§6.4.1): `--self-test` shows them RED.
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 SENTINEL="9.9.9"
 
+# A commit id used for every simulated clone (#359). Its prefix at the pinned width is the only
+# correct sha field, whatever width git would have chosen on the clone running this gate.
+FULL_OID="fedcba9876543210fedcba9876543210fedcba98"
+# The pinned width (#359): the artifact name's sha field is EXACTLY this many hex chars. Pinned
+# here independently of release.sh's own constant, so drift in either direction goes red.
+EXPECTED_SHA_WIDTH=12
+
 # manifest_version <Cargo.toml> -> prints [workspace.package].version
 manifest_version() {
   sed -n '/^\[workspace\.package\]/,/^\[/p' "$1" \
     | sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' | head -1
+}
+
+# fake_git <dir> <short-width> -> writes <dir>/bin/git: a stub reporting FULL_OID for a plain
+# `rev-parse HEAD` and a <short-width>-char abbreviation for `rev-parse --short …` — the shape of a
+# small (7) and a large (11) clone. The full oid never changes; only the abbreviation width does,
+# which is exactly the clone-dependence #359 is about.
+fake_git() { # <dir> <short-width>
+  mkdir -p "$1/bin"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'case " $* " in\n'
+    printf '  *" --short"*) printf "%%s\\n" "%s" ;;\n' "${FULL_OID:0:$2}"
+    printf '  *" rev-parse "*) printf "%%s\\n" "%s" ;;\n' "$FULL_OID"
+    printf '  *) exit 1 ;;\n'
+    printf 'esac\n'
+  } > "$1/bin/git"
+  chmod +x "$1/bin/git"
+}
+
+# artifact_sha <root> <simulated-short-width> -> the sha field release.sh would put in the artifact
+# name on a clone whose `git --short` width is <simulated-short-width> (empty if it names nothing).
+artifact_sha() { # <root> <short-width>
+  local root="$1" width="$2" tmp got=""
+  tmp="$(mktemp -d)"
+  cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
+  mkdir -p "$tmp/ops"; cp "$root/ops/release.sh" "$tmp/ops/release.sh"
+  fake_git "$tmp" "$width"
+  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" bash ops/release.sh --print-version 2>/dev/null || true)"
+  rm -rf "$tmp" 2>/dev/null || true
+  case "$got" in *-g*) printf '%s' "${got##*-g}" ;; esac
 }
 
 # check_tree <root> -> prints failures on stderr; returns 1 if any check fails.
@@ -71,22 +116,47 @@ check_tree() {
     fi
   fi
 
+  # 3. The artifact name's sha field has a FIXED width, independent of the clone (#359).
+  #    Simulate a small (git --short=7) and a large (--short=11) clone of the SAME commit and
+  #    require release.sh to emit the same, correctly-sized, full-oid-derived field on both.
+  if [ -f "$rel" ]; then
+    local want="${FULL_OID:0:$EXPECTED_SHA_WIDTH}" small large
+    small="$(artifact_sha "$root" 7)"; large="$(artifact_sha "$root" 11)"
+    if [ -z "$small" ] && [ -z "$large" ]; then
+      echo "FAIL: ops/release.sh emitted no -g<sha> field at all (#359); cannot verify its width." >&2
+      fails=$((fails + 1))
+    elif [ "$small" != "$want" ] || [ "$large" != "$want" ] || [ "$small" != "$large" ]; then
+      echo "FAIL: the artifact name's sha field is not a fixed width (#359):" >&2
+      echo "      with one clone's git --short=7 and another's --short=11 of oid $FULL_OID," >&2
+      echo "      release.sh named them '…-g$small' and '…-g$large'; expected '…-g$want' ($EXPECTED_SHA_WIDTH chars) on both." >&2
+      echo "      name the artifact from the FULL oid truncated to a constant, not from --short." >&2
+      fails=$((fails + 1))
+    fi
+  fi
+
   if [ "$fails" -eq 0 ]; then
-    echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump."
+    echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed."
     return 0
   fi
   return 1
 }
 
-# write a minimal release.sh that either DERIVES the version or LITERALISES it, for the self-test.
-fake_release() { # <path> <derive|literal>
+# write a minimal release.sh that DERIVES the version (fixed sha width), LITERALISES it, or derives
+# it with a CLONE-DEPENDENT sha width (the #359 bug), for the self-test.
+fake_release() { # <path> <derive|literal|varshort>
   local p="$1" mode="$2"
   { printf '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")/.."\n'
-    if [ "$mode" = derive ]; then
-      printf 'v="$(sed -n "/^\\[workspace\\.package\\]/,/^\\[/p" Cargo.toml | sed -n "s/^version[[:space:]]*=[[:space:]]*\\"\\(.*\\)\\".*/\\1/p" | head -1)"\n'
-      printf 'echo "v${v}-gself"\n'
-    else
+    if [ "$mode" = literal ]; then
       printf 'echo "v0.1.0-gself"\n'
+    else
+      printf 'v="$(sed -n "/^\\[workspace\\.package\\]/,/^\\[/p" Cargo.toml | sed -n "s/^version[[:space:]]*=[[:space:]]*\\"\\(.*\\)\\".*/\\1/p" | head -1)"\n'
+      if [ "$mode" = varshort ]; then
+        printf 'sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"\n'
+      else
+        printf 'oid="$(git rev-parse HEAD 2>/dev/null || echo unknown)"\n'
+        printf 'if [ "${#oid}" -eq 40 ]; then sha="${oid:0:12}"; else sha="$oid"; fi\n'
+      fi
+      printf 'echo "v${v}-g${sha}"\n'
     fi
   } > "$p"
 }
@@ -96,7 +166,7 @@ self_test() {
   tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
-  mkroot() { # <dir> <manifest-version> <derive|literal> <inherit|hardcode>
+  mkroot() { # <dir> <manifest-version> <derive|literal|varshort> <inherit|hardcode>
     mkdir -p "$1/crates/jack-x/ops" "$1/ops"
     printf '[workspace]\nmembers = ["crates/jack-x"]\n[workspace.package]\nversion = "%s"\n' "$2" > "$1/Cargo.toml"
     if [ "$4" = inherit ]; then printf '[package]\nname = "jack-x"\nversion.workspace = true\n' > "$1/crates/jack-x/Cargo.toml"
@@ -117,8 +187,13 @@ self_test() {
     printf '%s' "$out" | grep -q 'does not derive' && ok "literal-release RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 2 wrong reason: $out"
   fi
 
+  mkroot "$tmp/var" 0.1.0 varshort inherit
+  if out="$(check_tree "$tmp/var" 2>&1)"; then bad "check 3 expected RED"; else
+    printf '%s' "$out" | grep -q 'not a fixed width' && ok "clone-dependent sha RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 3 wrong reason: $out"
+  fi
+
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
-  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; GREEN on a clean tree."
+  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; GREEN on a clean tree."
 }
 
 case "${1:-}" in
