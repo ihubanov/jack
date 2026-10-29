@@ -886,6 +886,10 @@ test:
     # be laundered into a green job — the exact vacuous-pass shape this guard exists to stop.
     - |
       set -o pipefail
+      # `target/` comes from a best-effort cache restore, so it may not exist yet on a cold runner;
+      # `tee` would then fail to open the file and pipefail would red the job on a missing directory,
+      # not on a test result.
+      mkdir -p target
       cargo test --workspace --features jack-tui/tui 2>&1 | tee target/test-trace.log
     # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
     # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
