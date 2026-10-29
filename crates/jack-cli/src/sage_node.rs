@@ -57,7 +57,20 @@
 //! ages out ([`live_attachers`]) and the node is stopped by the next attacher's exit or by
 //! [`stop`] (`jack sage stop`). A START that never becomes ready does not rely on any of this:
 //! [`spawn_and_wait`] kills and reaps that child before retrying.
+//!
+//! ## The local embedding tier rides the node, not one Jack (#227)
+//!
+//! The pinned `llama-server` is a **node-singleton**: the process that STARTS the node starts it
+//! (GPU → CPU, then an explicitly configured remote as the fallback), records its URL, model, pid,
+//! and start time in the sentinel as `embed`, and exports `JACK_EMBED_URL` for its own wire. A
+//! later attacher adopts the recorded URL and never spawns a second server; the LAST attacher's
+//! teardown stops the server with the node, by pid identity, exactly as it stops `sage-gui`.
+//! A tier that cannot start is never fatal — the node still serves the board, and the mode report
+//! says so (`semantic_degraded` + `jack_sage::EMBED_DOWN_ENV`), instead of claiming a semantic
+//! tier nothing measured (#217 class).
 
+use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
+use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -205,6 +218,12 @@ static ATTACHED_EXISTING: AtomicBool = AtomicBool::new(false);
 /// it lets the starter `kill` + `wait` (reap) instead of reparenting on exit (#218 item 3). A
 /// process that only *attached* has no child and stops the node by pid signal.
 static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+/// The local `llama-server` THIS process started for the node (#227). Only the process that
+/// STARTED the node holds one; a later attacher joins the URL recorded in the sentinel and never
+/// spawns a second server — one 2 GB GPU cannot hold two. Holding it lets the last attacher
+/// `stop` (kill + wait) the server with the node, and a reaped `Child` cannot become a zombie.
+static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
 
 // --- #239 lifecycle: shut the node down on a TERMINATING SIGNAL, not only on a clean exit. ---
 
@@ -817,6 +836,12 @@ pub(crate) fn ensure() -> Result<String, String> {
             ));
         }
         start_locked(&home)?;
+        // #227: the embedding tier is the NODE's, so it is started by the process that started
+        // the node and recorded in the sentinel for every attacher (and for teardown).
+        start_embed(&home);
+    } else {
+        // Joining an existing node: adopt the tier it is serving, never spawn a second server.
+        adopt_embed(&home);
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
@@ -828,6 +853,131 @@ pub(crate) fn ensure() -> Result<String, String> {
 /// to print the one-line join notice (#260 §3).
 pub(crate) fn attached_existing() -> bool {
     ATTACHED_EXISTING.load(Ordering::SeqCst)
+}
+
+/// The sentinel key recording the embedding tier this node serves (#227).
+const EMBED_KEY: &str = "embed";
+
+/// Start the embedding tier for the node this process just started, export it for the wire, and
+/// record it in the sentinel (#227).
+///
+/// The order is the operator's: the installed local server **GPU → CPU**, then an explicitly
+/// configured **remote as the fallback** — never an override, so a configured remote is not even
+/// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
+/// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
+/// what lets later attachers join the same tier and the last attacher stop the same server.
+///
+/// Failure is never fatal to the node: a node without an embedder still serves the board, so the
+/// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
+/// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
+fn start_embed(home: &Path) {
+    let remote = jack_sage::configured_embed_target()
+        .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
+    match start_tiered(remote, &HttpProbe) {
+        Ok(tier) => {
+            export_embed(tier.url(), tier.model());
+            eprintln!(
+                "jack: embedding tier {} at {} ({})",
+                tier.tier(),
+                tier.url(),
+                tier.report()
+            );
+            let record = embed_record(&tier);
+            write_embed_record(home, record);
+            if let Some(local) = tier.into_local() {
+                if let Ok(mut slot) = EMBED_LOCAL.lock() {
+                    *slot = Some(local);
+                }
+            }
+        }
+        Err(reason) => {
+            std::env::set_var(jack_sage::EMBED_DOWN_ENV, "1");
+            eprintln!("jack: no embedding tier answered — recall has no semantic tier: {reason}");
+            write_embed_record(
+                home,
+                serde_json::json!({ "tier": "none", "reason": reason }),
+            );
+        }
+    }
+}
+
+/// Join the embedding tier the node OWNER recorded (#227). No server is spawned here: one node,
+/// one server. A node started before this wiring has no record, and an old node is not a reason to
+/// invent one — the env is left exactly as the operator configured it.
+fn adopt_embed(home: &Path) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let Some(embed) = v.get(EMBED_KEY) else {
+        return;
+    };
+    let Some(url) = embed
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.is_empty())
+    else {
+        return;
+    };
+    export_embed(
+        url,
+        embed
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    );
+    if let Some(tier) = embed.get("tier").and_then(serde_json::Value::as_str) {
+        eprintln!("jack: joined the running SAGE node's embedding tier {tier} at {url}");
+    }
+}
+
+/// Export the serving tier for THIS process: the wire is built immediately after [`ensure`]
+/// returns and reads these before it dials.
+///
+/// The model travels with the URL on purpose — the store keeps vectors per model (#827), and a
+/// local tier whose name fell back to the wire's observed default would tag them in the wrong
+/// space. The knob spelling comes from `jack-config`'s one declaration, never a second copy.
+fn export_embed(url: &str, model: &str) {
+    std::env::set_var(jack_sage::EMBED_URL_ENV, url);
+    // An empty model name is "unset" to the wire; setting it would blank a model the operator
+    // configured, so it is skipped rather than written.
+    if let (Some(key), false) = (jack_config::EMBED_MODEL_KEYS.first(), model.is_empty()) {
+        std::env::set_var(key, model);
+    }
+}
+
+/// The sentinel record for a running tier: the URL/model later attachers adopt, plus the child's
+/// pid and start time so the last attacher stops the server the way it stops the node — by
+/// identity, never by a bare pid.
+fn embed_record(tier: &StartedTier) -> serde_json::Value {
+    let mut record = serde_json::json!({
+        "tier": tier.tier(),
+        "url": tier.url(),
+        "model": tier.model(),
+    });
+    if let (Some(pid), Some(obj)) = (tier.pid(), record.as_object_mut()) {
+        obj.insert("pid".into(), serde_json::json!(pid));
+        obj.insert(
+            "starttime".into(),
+            serde_json::json!(proc_starttime(u64::from(pid))),
+        );
+    }
+    record
+}
+
+/// Merge the embed record into the node sentinel. Best effort: the node is already up and usable,
+/// and a sentinel that cannot be rewritten must not take it down.
+fn write_embed_record(home: &Path, record: serde_json::Value) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let mut obj = into_object(v);
+    obj.insert(EMBED_KEY.into(), record);
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(obj));
+}
+
+/// Take (if any) the local embedding server this process started.
+fn take_embed_local() -> Option<LocalServer> {
+    EMBED_LOCAL.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Record THIS process as an attacher of Jack's node, pruning claims whose process has exited
@@ -1109,7 +1259,31 @@ fn stop_locked(home: &Path, v: &serde_json::Value) {
             stop_pid(pid, child);
         }
     }
+    stop_embed_locked(v);
     let _ = std::fs::remove_file(sentinel(home));
+}
+
+/// Stop the local embedding server that belongs to the node (#227), under the same rule as the
+/// node: only a pid whose identity still matches the record is signalled. When THIS process owns
+/// the child it is `stop`ped (kill + wait, so it is reaped); an attacher that merely joined the
+/// node signals the recorded pid and leaves reaping to the orphan's real parent.
+fn stop_embed_locked(v: &serde_json::Value) {
+    let Some(embed) = v.get(EMBED_KEY) else {
+        return;
+    };
+    let Some(pid) = embed.get("pid").and_then(serde_json::Value::as_u64) else {
+        return;
+    };
+    let starttime = embed.get("starttime").and_then(serde_json::Value::as_u64);
+    if !process_matches(pid, starttime) {
+        return;
+    }
+    match take_embed_local().filter(|s| u64::from(s.pid().unwrap_or(0)) == pid) {
+        Some(server) => {
+            let _ = server.stop();
+        }
+        None => stop_pid(pid, None),
+    }
 }
 
 /// Take (if any) the `sage-gui` child this process spawned.

@@ -14,18 +14,18 @@
 //! selector that launched the server with any other pooling would silently fill one store
 //! with incomparable vectors, so the flags live here as constants and a test asserts them.
 //!
-//! ## What this module does NOT do
+//! ## Wiring — one server per node (#227)
 //!
-//! Wiring the chosen server into the live recall path is **Jack's node lifecycle** — the
-//! server is spawned when Jack starts (or attaches) its SAGE node and stopped when the LAST
-//! attacher leaves, because one 2 GB GPU cannot hold two servers. That call site lives in
-//! `crates/jack-cli/src/sage_node.rs` (core's in-flight file for #364/#227) and is a
-//! follow-up to this slice. The intended wiring is one line each way: start this engine
-//! after the node is up and export [`LocalServer::url`] as `JACK_EMBED_URL`; on teardown,
-//! stop it (or hand [`LocalServer::into_child`] to the existing reaper) and clear the env.
-//! `semantic_degraded` then tells the truth for free: it is derived from whether that URL is
-//! configured (`crate::wire`'s `HttpSageConfig::semantic_degraded`), so it is false only
-//! while a real tier is serving and true when every tier failed.
+//! The server is a child of **Jack's SAGE node**, not of one Jack process: it is started when
+//! a Jack STARTS its own node, recorded in the node's sentinel, joined by later attachers, and
+//! stopped when the LAST attacher leaves — one 2 GB GPU cannot hold two servers. The call site
+//! is `crates/jack-cli/src/sage_node.rs`, which calls [`start_tiered`] and exports the winner's
+//! [`StartedTier::url`] as `JACK_EMBED_URL` for the wire.
+//!
+//! `semantic_degraded` then tells the truth: it is derived from whether that URL is configured
+//! (`crate::wire`'s `HttpSageConfig::semantic_degraded`), so it is false only while a real tier
+//! is serving. A measured "nothing answered" sets `crate::wire::EMBED_DOWN_ENV`, so a
+//! configured-but-dead endpoint does not read as semantic (the #217 class).
 //!
 //! ## Tier truth, and one limitation to keep honest
 //!
@@ -68,8 +68,10 @@ pub const GGUF_ENV: &str = "JACK_EMBED_GGUF";
 
 /// Install-written record naming the local server, relative to the executable's directory —
 /// the same `<exe_dir>/../etc/jack/` layout the installer uses for the managed judge and the
-/// managed embedder (#226/#272). It is the integration point with the install half (#226).
-const MANIFEST_REL: &str = "../etc/jack/embed-local.json";
+/// managed embedder (#226/#272). `install.sh`/`install.ps1` write `embed-engine.json` (fields
+/// `schema`, `pin`, `dim`, `model{path,…}`, `engines[{backend,path,…}]`); every path in it is
+/// relative to the install **prefix**, which is the record's grandparent directory.
+const MANIFEST_REL: &str = "../etc/jack/embed-engine.json";
 
 /// How long to wait for a tier to answer its probe before falling back. CPU model load of a
 /// ~1.9 GB GGUF can take a few seconds; 120 s is generous without hanging a start forever.
@@ -78,21 +80,41 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often to re-probe while a tier is still loading.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// What the installer recorded about the local embedding server (#226). Relative paths are
-/// resolved against the record's own directory.
+/// The install record (#226/#227). Only the fields the runtime needs are read; unknown ones are
+/// ignored, so the installer can add facts without breaking an older Jack.
 #[derive(Debug, serde::Deserialize)]
-struct LocalManifest {
-    /// Path to the prebuilt `llama-server` binary.
-    bin: String,
-    /// Path to the pinned GGUF served by that binary.
-    gguf: String,
+struct InstallRecord {
+    /// The pinned GGUF.
+    model: ModelRecord,
+    /// The prebuilt engines, GPU first (`vulkan`/`metal`, then `cpu`).
+    #[serde(default)]
+    engines: Vec<EngineEntry>,
+}
+
+/// The model half of the install record.
+#[derive(Debug, serde::Deserialize)]
+struct ModelRecord {
+    /// Prefix-relative path to the GGUF.
+    path: String,
+}
+
+/// One prebuilt engine in the install record.
+#[derive(Debug, serde::Deserialize)]
+struct EngineEntry {
+    /// The launch profile the prebuilt was built for: `vulkan`, `metal`, or `cpu`.
+    backend: String,
+    /// Prefix-relative path to its `llama-server`.
+    path: String,
 }
 
 /// Where the local embedding server and its model live, once found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLocation {
-    /// The prebuilt `llama-server` binary.
+    /// The prebuilt `llama-server` binary (the GPU-preferred engine).
     pub bin: PathBuf,
+    /// The CPU engine when the install shipped a separate one. The CPU tier uses it; without it
+    /// the CPU tier runs `bin` with `-ngl 0` (a GPU build restricted to the CPU).
+    pub cpu_bin: Option<PathBuf>,
     /// The pinned GGUF model.
     pub gguf: PathBuf,
 }
@@ -104,12 +126,22 @@ impl ServerLocation {
     pub fn new(bin: impl Into<PathBuf>, gguf: impl Into<PathBuf>) -> Self {
         Self {
             bin: bin.into(),
+            cpu_bin: None,
             gguf: gguf.into(),
         }
     }
 
+    /// The binary a tier launches: the CPU engine for the CPU tier when the install shipped one.
+    #[must_use]
+    pub fn bin_for(&self, tier: EmbedTier) -> &Path {
+        match tier {
+            EmbedTier::Cpu => self.cpu_bin.as_deref().unwrap_or(&self.bin),
+            _ => &self.bin,
+        }
+    }
+
     /// Find the server the way a running Jack sees it: the two env overrides win; otherwise
-    /// the install record under `<jack-exe>/../etc/jack/embed-local.json`.
+    /// the install record under `<jack-exe>/../etc/jack/embed-engine.json`.
     ///
     /// # Errors
     ///
@@ -157,13 +189,20 @@ impl ServerLocation {
         }
         let text = std::fs::read_to_string(&manifest)
             .map_err(|e| format!("read {}: {e}", manifest.display()))?;
-        let record: LocalManifest = serde_json::from_str(&text)
+        let record: InstallRecord = serde_json::from_str(&text)
             .map_err(|e| format!("parse {}: {e}", manifest.display()))?;
-        let base = manifest.parent().unwrap_or(exe_dir);
-        Self::new(
-            resolve(base, record.bin.as_str()),
-            resolve(base, record.gguf.as_str()),
-        )
+        // The record lives at `<prefix>/etc/jack/`; its paths are prefix-relative.
+        let prefix = manifest
+            .parent()
+            .and_then(|record_dir| record_dir.parent())
+            .unwrap_or(exe_dir);
+        let (bin, cpu_bin) = pick_engines(&record.engines, prefix)
+            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+        Self {
+            bin,
+            cpu_bin,
+            gguf: resolve(prefix, record.model.path.as_str()),
+        }
         .verified()
     }
 
@@ -311,6 +350,141 @@ impl Drop for LocalServer {
     }
 }
 
+/// The tier a session should use after the GPU → CPU → configured-remote probe (#227).
+///
+/// Unlike [`LocalServer`], holding this does not imply a child: the remote tier is an endpoint.
+/// [`Self::into_local`] hands the child to the caller's reaper when one exists.
+#[derive(Debug)]
+pub enum StartedTier {
+    /// A local `llama-server` child is live and answered the probe.
+    Local(LocalServer),
+    /// No local tier came up; the user's **explicitly configured** remote answered instead.
+    Remote {
+        /// The endpoint that answered.
+        candidate: Candidate,
+        /// Why each local tier (and any unconfigured remote) lost.
+        skipped: Vec<String>,
+    },
+}
+
+impl StartedTier {
+    /// The tier actually serving requests (`gpu`, `cpu`, or `remote`).
+    #[must_use]
+    pub fn tier(&self) -> &'static str {
+        match self {
+            Self::Local(server) => server.tier(),
+            Self::Remote { candidate, .. } => candidate.tier.as_str(),
+        }
+    }
+
+    /// The full OpenAI `/v1/embeddings` URL to export as `JACK_EMBED_URL`.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Local(server) => server.url(),
+            Self::Remote { candidate, .. } => &candidate.url,
+        }
+    }
+
+    /// The model name to send with each request.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Local(server) => server.model(),
+            Self::Remote { candidate, .. } => &candidate.model,
+        }
+    }
+
+    /// The pid of the local child, or `None` for the remote tier.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Local(server) => server.pid(),
+            Self::Remote { .. } => None,
+        }
+    }
+
+    /// The tier in use and why every other candidate lost — always names the losers.
+    #[must_use]
+    pub fn report(&self) -> String {
+        match self {
+            Self::Local(server) => server.report(),
+            Self::Remote { candidate, skipped } => {
+                let mut parts = vec![format!(
+                    "{}: answered a {EMBED_DIM}-dim vector",
+                    candidate.tier.as_str()
+                )];
+                parts.extend(skipped.iter().cloned());
+                parts.join("; ")
+            }
+        }
+    }
+
+    /// Hand the local child to the caller's reaper (the node's teardown); `None` for remote.
+    pub fn into_local(self) -> Option<LocalServer> {
+        match self {
+            Self::Local(server) => Some(server),
+            Self::Remote { .. } => None,
+        }
+    }
+}
+
+/// Start the embedding tier Jack should use: the installed local server **GPU → CPU**, then an
+/// explicitly configured **remote as the fallback** (#227).
+///
+/// `remote` is `None` when the operator configured none — an unconfigured tier has nothing to
+/// probe, and inventing an endpoint would be worse than none. A configured remote is a *third*
+/// candidate, never an override: a local tier that answers wins even when a remote exists.
+///
+/// # Errors
+///
+/// Every candidate's rejection in one line when no tier answered — never a bare "no embedder".
+pub fn start_tiered<P: EmbedProbe>(
+    remote: Option<Candidate>,
+    probe: &P,
+) -> Result<StartedTier, String> {
+    start_tiered_at(ServerLocation::locate(), remote, probe)
+}
+
+/// [`start_tiered`] with the local lookup already resolved, so the order is testable without an
+/// install.
+fn start_tiered_at<P: EmbedProbe>(
+    local: Result<ServerLocation, String>,
+    remote: Option<Candidate>,
+    probe: &P,
+) -> Result<StartedTier, String> {
+    let mut skipped: Vec<String> = Vec::new();
+    match local {
+        Ok(loc) => match LocalServer::start(&loc, probe) {
+            Ok(server) => return Ok(StartedTier::Local(server)),
+            Err(reason) => skipped.push(reason),
+        },
+        Err(reason) => {
+            // No installed server: both local tiers are unavailable, for that same reason.
+            skipped.push(format!("gpu: {reason}"));
+            skipped.push(format!("cpu: {reason}"));
+        }
+    }
+    if let Some(candidate) = remote {
+        match probe.embedding(&candidate) {
+            Ok(vector) if vector.len() == EMBED_DIM => {
+                return Ok(StartedTier::Remote { candidate, skipped });
+            }
+            Ok(vector) => skipped.push(format!(
+                "remote: answered a {}-dim vector, expected {EMBED_DIM} (a different embedding \
+                 space)",
+                vector.len()
+            )),
+            Err(reason) => skipped.push(format!("remote: did not answer: {reason}")),
+        }
+    } else {
+        skipped.push("remote: not configured".to_string());
+    }
+    Err(format!(
+        "no embedding tier answered a {EMBED_DIM}-dim probe ({})",
+        skipped.join("; ")
+    ))
+}
+
 /// Spawn one tier, wait for readiness, and reap the child if it did not come up.
 fn try_tier<P: EmbedProbe>(
     loc: &ServerLocation,
@@ -363,7 +537,8 @@ fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
 
 /// Spawn `llama-server` on one loopback port, with output discarded like the node child's.
 fn spawn(loc: &ServerLocation, tier: EmbedTier, port: u16) -> Result<Child, String> {
-    Command::new(&loc.bin)
+    let bin = loc.bin_for(tier);
+    Command::new(bin)
         .args(launch_args(&loc.gguf, tier, port))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -372,7 +547,7 @@ fn spawn(loc: &ServerLocation, tier: EmbedTier, port: u16) -> Result<Child, Stri
         .map_err(|e| {
             format!(
                 "could not start {} ({} tier): {e}",
-                loc.bin.display(),
+                bin.display(),
                 tier.as_str()
             )
         })
@@ -438,6 +613,31 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// Choose the GPU-preferred engine and the separate CPU engine, if the install shipped one.
+/// The installer orders the record GPU first, but the backend name is what decides — a record
+/// that lists `cpu` first must still be tried on the GPU before it falls back.
+fn pick_engines(
+    engines: &[EngineEntry],
+    prefix: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let is_gpu = |backend: &str| {
+        matches!(
+            backend.to_ascii_lowercase().as_str(),
+            "vulkan" | "metal" | "gpu" | "cuda" | "rocm"
+        )
+    };
+    let gpu = engines
+        .iter()
+        .find(|e| is_gpu(&e.backend))
+        .or_else(|| engines.first())
+        .ok_or_else(|| "the local embedder record names no engine".to_string())?;
+    let cpu = engines
+        .iter()
+        .find(|e| e.backend.eq_ignore_ascii_case("cpu"))
+        .map(|e| resolve(prefix, e.path.as_str()));
+    Ok((resolve(prefix, gpu.path.as_str()), cpu))
+}
+
 /// Resolve a manifest path: absolute stays absolute, relative joins the record's directory.
 fn resolve(base: &Path, path: &str) -> PathBuf {
     let candidate = Path::new(path);
@@ -490,29 +690,128 @@ mod tests {
         assert!(err.contains(GGUF_ENV), "{err}");
     }
 
+    /// Write an install record under `<prefix>/etc/jack/` and return the `<prefix>/bin` exe dir.
+    fn install_record(prefix: &Path, record: &str) -> PathBuf {
+        let etc = prefix.join("etc").join("jack");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("embed-engine.json"), record).unwrap();
+        let exe_dir = prefix.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        exe_dir
+    }
+
+    const RECORD: &str = r#"{"schema":1,"pin":"b11510","dim":1536,
+        "model":{"path":"lib/jack/models/gte.gguf","sha256":"x","bytes":1},
+        "engines":[{"backend":"vulkan","path":"lib/jack/llama/vulkan/llama-server","sha256":"a"},
+                   {"backend":"cpu","path":"lib/jack/llama/cpu/llama-server","sha256":"b"}]}"#;
+
     #[test]
     fn record_naming_a_missing_binary_is_loud() {
         let dir = unique_scratch("missing-bin");
-        let etc = dir.join("etc").join("jack");
-        std::fs::create_dir_all(&etc).unwrap();
-        std::fs::write(
-            etc.join("embed-local.json"),
-            r#"{"bin":"llama-server","gguf":"gte.gguf"}"#,
-        )
-        .unwrap();
         // The executable directory is `<prefix>/bin`, so the record is `<prefix>/etc/jack/...`.
-        let exe_dir = dir.join("bin");
-        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe_dir = install_record(&dir, RECORD);
         let err = ServerLocation::locate_from(&exe_dir).unwrap_err();
         assert!(err.contains("missing"), "{err}");
         assert!(err.contains("llama-server"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn install_record_is_resolved_from_the_prefix_with_both_engines() {
+        let dir = unique_scratch("record");
+        let exe_dir = install_record(&dir, RECORD);
+        let gpu = dir.join("lib/jack/llama/vulkan/llama-server");
+        let cpu = dir.join("lib/jack/llama/cpu/llama-server");
+        let gguf = dir.join("lib/jack/models/gte.gguf");
+        for path in [&gpu, &cpu, &gguf] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let loc = ServerLocation::locate_from(&exe_dir).unwrap();
+        assert_eq!(loc.bin, gpu, "the GPU engine is the preferred binary");
+        assert_eq!(loc.cpu_bin.as_deref(), Some(cpu.as_path()));
+        assert_eq!(loc.gguf, gguf);
+        // The record's paths are prefix-relative — never resolved against `etc/jack/`.
+        assert_eq!(loc.bin_for(EmbedTier::Gpu), gpu.as_path());
+        assert_eq!(loc.bin_for(EmbedTier::Cpu), cpu.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A probe that lets the GPU tier win and PANICS by returning an error if the remote is
+    /// ever asked — the "a configured remote is not an override" control.
+    struct LocalWins;
+
+    impl EmbedProbe for LocalWins {
+        fn embedding(&self, candidate: &Candidate) -> Result<Vec<f32>, String> {
+            match candidate.tier {
+                EmbedTier::Gpu => Ok(vec![0.0; EMBED_DIM]),
+                other => Err(format!("{} must not be probed", other.as_str())),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_remote_is_never_tried_when_a_local_tier_wins() {
+        let dir = unique_scratch("local-wins");
+        let server = fake_server(&dir);
+        let loc = ServerLocation::new(server, dir.join("unused.gguf"));
+        let remote = Candidate::new(
+            EmbedTier::Remote,
+            "http://127.0.0.1:1/v1/embeddings",
+            "stub-model",
+        );
+        let tier = start_tiered_at(Ok(loc), Some(remote), &LocalWins)
+            .unwrap_or_else(|e| panic!("the local GPU tier should have won: {e}"));
+        assert_eq!(tier.tier(), "gpu");
+        assert!(tier.into_local().is_some(), "a local win owns a child");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_local_install_and_no_remote_names_every_candidate() {
+        let probe = Scripted {
+            gpu: Err("unused"),
+            cpu: Err("unused"),
+            remote: Err("unused"),
+        };
+        let err = start_tiered_at(Err("no install record at /nope".to_string()), None, &probe)
+            .unwrap_err();
+        assert!(err.contains("gpu: no install record"), "{err}");
+        assert!(err.contains("cpu: no install record"), "{err}");
+        assert!(err.contains("remote: not configured"), "{err}");
+    }
+
+    #[test]
+    fn remote_is_the_third_tier_when_both_local_tiers_fail() {
+        let probe = Scripted {
+            gpu: Err("unused"),
+            cpu: Err("unused"),
+            remote: Ok(EMBED_DIM),
+        };
+        let remote = Candidate::new(
+            EmbedTier::Remote,
+            "http://remote.invalid/v1/embeddings",
+            "stub-model",
+        );
+        let tier = start_tiered_at(Err("no install record".to_string()), Some(remote), &probe)
+            .expect("the remote tier was scripted to answer");
+        assert_eq!(tier.tier(), "remote");
+        assert_eq!(tier.pid(), None, "the remote tier owns no child");
+        assert!(tier.report().contains("gpu:"), "{}", tier.report());
+        assert!(tier.report().contains("cpu:"), "{}", tier.report());
+        assert!(
+            tier.report().contains("remote: answered"),
+            "{}",
+            tier.report()
+        );
+    }
+
     /// A probe keyed by tier, so fallback is measured without a server.
     struct Scripted {
         gpu: Result<usize, &'static str>,
         cpu: Result<usize, &'static str>,
+        remote: Result<usize, &'static str>,
     }
 
     impl EmbedProbe for Scripted {
@@ -520,7 +819,7 @@ mod tests {
             let answer = match candidate.tier {
                 EmbedTier::Gpu => self.gpu,
                 EmbedTier::Cpu => self.cpu,
-                EmbedTier::Remote => Err("not scripted"),
+                EmbedTier::Remote => self.remote,
             };
             answer
                 .map(|dim| vec![0.0_f32; dim])
@@ -537,6 +836,7 @@ mod tests {
         let probe = Scripted {
             gpu: Err("connect refused (scripted)"),
             cpu: Ok(EMBED_DIM),
+            remote: Err("not scripted"),
         };
         let running = LocalServer::start_within(&loc, &probe, Duration::from_millis(300))
             .unwrap_or_else(|e| panic!("CPU tier should have won: {e}"));
@@ -561,6 +861,7 @@ mod tests {
         let probe = Scripted {
             gpu: Err("connect refused (scripted)"),
             cpu: Err("connect refused (scripted)"),
+            remote: Err("not scripted"),
         };
         let err = LocalServer::start_within(&loc, &probe, Duration::from_millis(250)).unwrap_err();
         assert!(err.contains("gpu:"), "{err}");
