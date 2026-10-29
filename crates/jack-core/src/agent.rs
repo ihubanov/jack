@@ -4716,7 +4716,7 @@ mod tests {
         let half = crate::read_budget::READ_ONLY_BUDGET / 2;
         let mut names = vec!["Read"; half];
         names.push("Edit");
-        names.extend(std::iter::repeat("Read").take(half));
+        names.extend(std::iter::repeat_n("Read", half));
         let total_reads = names.len() - 1; // every entry but the one `Edit`
         assert!(
             total_reads >= crate::read_budget::READ_ONLY_BUDGET,
