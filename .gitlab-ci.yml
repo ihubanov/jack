@@ -880,7 +880,35 @@ test:
     # namespaced `pkg/feature` form is valid under resolver 2 and enables ONLY jack-tui's `tui` set
     # — deliberately not `jack-cli/tui`, which implies `live-transport` and drags the reqwest tree
     # (needs >=1.88) into a job that must keep building on the default image.
-    - cargo test --workspace --features jack-tui/tui
+    #
+    # The trace is teed so the floor guard below can count what RAN. `pipefail` is set inside the
+    # block rather than assumed: without it the pipeline's status is `tee`'s, and a red suite would
+    # be laundered into a green job — the exact vacuous-pass shape this guard exists to stop.
+    - |
+      set -o pipefail
+      cargo test --workspace --features jack-tui/tui 2>&1 | tee target/test-trace.log
+    # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
+    # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
+    # count below the floor — and PROVE the refusal fires, because a guard only ever seen to pass
+    # is a claim, not a gate (§6.4.1). Floor 85 = the measured `tui::tests::` line count at two
+    # independent heads (17cd15f1, 1fc97655); the count only moves up as arms are added.
+    - |
+      require_min_gates() { # $1 = observed arm count, $2 = floor
+        if [ "$1" -lt "$2" ]; then
+          echo "tui arms: only $1 compiled, floor is $2 — the tui::tests module did not run (#369)"
+          return 1
+        fi
+      }
+      # negative control: a vacuous (0-arm) list must be REJECTED ...
+      if require_min_gates 0 85; then
+        echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-arm list"; exit 1
+      fi
+      echo "self-test ok: the guard rejects a vacuous 0-arm count"
+      # ... and the real count must be ACCEPTED.
+      n=$(grep -c '^test tui::tests::' target/test-trace.log || true)
+      n=${n:-0}
+      require_min_gates "$n" 85 || exit 1
+      echo "tui arms: $n tui::tests arms ran in the required test job"
 
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
