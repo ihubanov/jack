@@ -6552,11 +6552,17 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
         sess.grid_text()
     );
 
+    // The count is scoped to the agent rows: a grid-wide `· 1 tools` count also sees the status
+    // row's `waiting on <child> · N tools` segment (#373), so with two children running it reads
+    // three and this gate could not pass until the turn ended.
     let both_tooled = sess.wait_until(|s| {
         let grid = s.grid_text();
-        grid.matches("\u{b7} 1 tools").count() == 2
-            && grid.contains(BRIEF_A)
-            && grid.contains(BRIEF_B)
+        let one_tool_children = grid
+            .lines()
+            .filter(|line| line.contains("\u{21e2} agent:"))
+            .filter(|line| line.contains("\u{b7} 1 tools"))
+            .count();
+        one_tool_children == 2 && grid.contains(BRIEF_A) && grid.contains(BRIEF_B)
     });
     assert!(
         both_tooled,
