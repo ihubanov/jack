@@ -66,8 +66,8 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-01 | Calibrated judge service — **port the hunch client** | A1 | H-43 **(confirmed)**, H-60 | core | **DOING** — client half landed (#221/#224) | live-gateway probe with a budget large enough to reach the answer (measured: `max_tokens: 2048`): `choice` / `json_schema` / `grammar` each return exactly the constrained literal; the short-answer case (1–2 tokens) is a known-negative control that must NOT be scored as failure; a null-on-timeout case; both answer orders |
 | H-02 | Token estimation fallback — **the port names this as Jack's to supply** | B23 | — | tools | **DOING** | gate asserting the per-block sums and the 2,000-flat image constant |
 | H-03 | Thresholds + **hard ceiling** (§5.1) — the floor under virtualization | A2 | H-02 | tools | **DOING** | gate on each threshold boundary, incl. the negative-clamp |
-| H-04 | Full compaction + nine-section summary | A2 | H-03 | core | TODO | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
-| H-05 | Micro-compaction | A2 | H-03 | core | TODO | bulky-tool results cleared, reasoning never touched |
+| H-04 | Full compaction + nine-section summary | A2 | H-03 | core | **WONT** — superseded by operator ruling 2026-10-17 (`docs/operator-decisions.md:1004`): dynamic memories replaces conversation compaction (M13). Reversible only on the operator reversing that ruling. | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
+| H-05 | Micro-compaction | A2 | H-03 | core | TODO — overlaps the existing jack-dynmem byte-release path, which shrinks retained tool-result payloads; it is **not** the same item — H-05 additionally specifies three strategies, a per-turn pre-request cadence, and cache-break notification (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:168/:173`). The MR id for any dedupe goes into #277's closing note, which is already gated on that work landing. | bulky-tool results cleared, reasoning never touched |
 | H-06 | Post-stream recovery paths (§4.4) | B2 | H-04 | core | TODO | each of prompt-too-long / oversized-media / degenerate / output-limit exercised |
 | H-07 | Loop reason vocabulary (§4.8) | B1 | — | core | TODO | every terminal and continue reason reachable and asserted |
 | H-08 | Task registry + eviction invariant | A3 | — | core | TODO | a task that is terminal-but-unnotified must NOT be evicted; proven by test |
@@ -120,7 +120,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 
 | ID | Item | Gap | Dep | Owner | Status | Exit test |
 |---|---|---|---|---|---|---|
-| H-29 | Externalized-memory compaction | A2 | H-04 | core | TODO | reuses the maintained document; never splits a tool pair |
+| H-29 | Externalized-memory compaction | A2 | H-04 | core | **WONT** — a *mode* of full compaction (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:168`); superseded by operator ruling 2026-10-17 (`docs/operator-decisions.md:1004`): dynamic memories replaces conversation compaction (M13). No claim is made here that dynamic memories delivers this mode. Reversible only on the operator reversing that ruling. | reuses the maintained document; never splits a tool pair |
 | H-30 | Context collapse (gated) | A2 | H-04 | core | TODO | byte-identical when the flag is off |
 | H-31 | Request virtualization (gated) | A2 | H-28 | core | TODO | empty recall degrades to FULL history, never a crippled request |
 | H-32 | Working-memory snapshotting | A2 | H-08 | core | TODO | restored only when the turn starts with no live items |
@@ -172,6 +172,8 @@ The operator ruling "*the three operator specs are followed closely*" (`docs/ope
 ## 4. Count at creation (2026-10-14)
 
 `DONE 1 / GATED 4 / in-flight 5 / not-started 69 (H-54a DONE; the port added H-56..H-64)` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
+
+2026-10-29: 2 rows moved to `WONT` by the 2026-10-17 M13 ruling; not-started 69→67.
 
 **What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
 
