@@ -12,7 +12,7 @@
 # target is what produced THREE staleness events in one hour on 2026-10-14 — see #198 for the
 # generate-and-drift-check design, and #196/#197 for why a stale value could not be fixed at all.
 #
-gate_sha: f4264ba92b5f3864e616f3027b15033cdca8b4b1
+gate_sha: e2be02fe3ed9b2a8d7d6416a96805f8f2c7f068e
 artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
 artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
 artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
