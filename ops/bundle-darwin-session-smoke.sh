@@ -310,6 +310,143 @@ PY
 }
 
 # ---------------------------------------------------------------------------------------------
+# the bind witness — is the port Jack RECORDED ever reachable, asked every 20 ms
+# ---------------------------------------------------------------------------------------------
+# Why this exists, and why `lsof` alone cannot carry the claim. `lsof -iTCP` costs 0.14–0.32 s per
+# snapshot on the runner, so a ~1.5 s turn yields ~4 samples with gaps of a third of a second. Job
+# 123032 fell into a gap: 62275 was absent at 14:23:14.428, the turn exited at ~14:23:14.9, and the
+# SAME turn's `sage_recall` came back answered — which `sage_node::ensure` cannot do unless
+# `addr_answers` (a `TcpStream::connect_timeout` to REST) succeeded. "Never in LISTEN" was true of
+# the four samples and false of the node. This witness asks the only question that settles it — can
+# we CONNECT to the recorded port, the same probe the product's own readiness gate uses — and it
+# does so every 20 ms for the whole turn, so "never" becomes a claim a row can support.
+#
+# It also RE-READS the sentinel each poll. A `start_locked` retry spawns a NEW child on FRESH ports
+# and rewrites the sentinel; probing the first addr forever would then measure a port nobody holds
+# and report the wrong node as never-bound (job 123032 shows the two comet ports present for one
+# sample and gone the next, which is the shape of a restart the old gate could not see).
+#
+# Output is one machine-readable line per state change, flushed as it happens, so an interrupted
+# run still leaves evidence:
+#   sentinel <ts> pid=<pid> addr=<addr>     sentinel-rewritten <ts> pid= addr=
+#   connect-up <ts> addr=… pid=…            connect-down <ts> addr=…
+#   sentinel-gone <ts>                      end <ts> addr=… up=<ts|none>
+write_port_witness() {
+    local dest="$1"
+    cat >"$dest" <<'PY'
+import json
+import socket
+import sys
+import time
+
+sentinel, out_path, budget = sys.argv[1], sys.argv[2], float(sys.argv[3])
+
+
+def stamp():
+    now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % int(now * 1000 % 1000)
+
+
+fh = open(out_path, "a", encoding="utf-8", buffering=1)
+
+
+def emit(kind, **kv):
+    parts = [kind, stamp()] + ["%s=%s" % (k, v) for k, v in kv.items()]
+    fh.write(" ".join(parts) + "\n")
+
+
+def addr_of(rec):
+    raw = (rec.get("addr") or "").strip()
+    host, sep, port = raw.rpartition(":")
+    if not sep or not port.isdigit():
+        return None
+    return (host or "127.0.0.1", int(port), rec.get("pid"))
+
+
+deadline = time.time() + budget
+rec = None
+while time.time() < deadline:
+    try:
+        with open(sentinel, encoding="utf-8") as f:
+            rec = json.load(f)
+        break
+    except Exception:  # noqa: BLE001 - absent/half-written sentinel is the normal pre-spawn state
+        time.sleep(0.02)
+if rec is None:
+    emit("no-sentinel", budget="%gs" % budget)
+    raise SystemExit(0)
+
+emit("sentinel", pid=rec.get("pid"), addr=rec.get("addr"))
+tgt = addr_of(rec)
+if tgt is None:
+    emit("bad-addr", addr=rec.get("addr"))
+    raise SystemExit(0)
+
+host, port, pid = tgt
+state = None
+up_at = None
+missing_since = None
+while time.time() < deadline:
+    try:
+        with open(sentinel, encoding="utf-8") as f:
+            rec = json.load(f)
+        missing_since = None
+        new = addr_of(rec)
+        if new is not None and new[:2] != (host, port):
+            emit("sentinel-rewritten", pid=rec.get("pid"), addr=rec.get("addr"))
+            host, port, pid = new
+            state = None
+    except Exception:  # noqa: BLE001 - teardown removes the file while the node is still draining
+        if missing_since is None:
+            missing_since = time.time()
+        elif time.time() - missing_since > 0.5:
+            emit("sentinel-gone")
+            break
+    try:
+        conn = socket.create_connection((host, port), timeout=0.05)
+        conn.close()
+        now_up = True
+    except Exception:  # noqa: BLE001 - refused/absent is the measurement, not an error
+        now_up = False
+    if now_up != state:
+        state = now_up
+        if now_up:
+            up_at = stamp()
+            emit("connect-up", addr="%s:%d" % (host, port), pid=pid)
+        else:
+            emit("connect-down", addr="%s:%d" % (host, port))
+    time.sleep(0.02)
+emit("end", addr="%s:%d" % (host, port), up=up_at or "none")
+PY
+}
+
+# witness_up_at <witness-file> <port> — when a CONNECT to that port first succeeded, else empty.
+# Matched on the exact `:<port>` suffix so port 6227 does not match 62275's line.
+witness_up_at() {
+    [ -s "$1" ] || return 0
+    awk -v port=":$2" '$1 == "connect-up" && index($3, port) == length($3) - length(port) + 1 { print $2; exit }' "$1"
+}
+
+# bind_verdict <witness-file> <port> — the ONE decision the arm makes, so the self-test can prove
+# each branch is reachable instead of only that the parser parses:
+#   present:<ts>  a TCP connect to that exact port succeeded at <ts>
+#   rewritten     a start retry moved the node to fresh ports; the captured addr is STALE, not absent
+#   absent        nothing connected for the whole witness run — the only shape that may say "never"
+bind_verdict() {
+    local at
+    at=$(witness_up_at "$1" "$2")
+    if [ -n "$at" ]; then
+        printf 'present:%s\n' "$at"
+        return 0
+    fi
+    if [ -s "$1" ] && grep -q '^sentinel-rewritten' "$1"; then
+        printf 'rewritten\n'
+        return 0
+    fi
+    printf 'absent\n'
+}
+
+# ---------------------------------------------------------------------------------------------
 # the live arm
 # ---------------------------------------------------------------------------------------------
 TURN_BOUND=300
@@ -385,6 +522,12 @@ run_session() {
 
     say "session   one jack turn through the shipped binary (starts Jack's own node)"
     local out="$sb/turn.json"
+    # Armed BEFORE the turn so it catches the sentinel the instant `spawn_and_wait` writes it; see
+    # `write_port_witness` for why the lsof union alone is not enough to say "never bound".
+    write_port_witness "$stub/port_witness.py"
+    python3 "$stub/port_witness.py" "$sentinel" "$sb/port.witness" "$TURN_BOUND" \
+        >"$sb/port.witness.log" 2>&1 &
+    local witness_pid=$!
     (
         cd "$work" && exec env -i \
             HOME="$home" JACK_CONFIG_DIR="$home/.jack" TMPDIR="$tdsb" \
@@ -482,6 +625,22 @@ run_session() {
     local turn_rc=0
     wait "$turn_pid" 2>/dev/null || turn_rc=$?
     turn_end_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # The witness measures the turn's own window: `detach_on_exit` tears the node down inside the
+    # turn process, so past this point there is nothing left to observe. Give it the moment to
+    # notice the sentinel is gone and write its `end` line, then stop it either way.
+    local wg=0
+    while [ "$wg" -lt 40 ] && kill -0 "$witness_pid" 2>/dev/null; do
+        wg=$((wg + 1))
+        sleep 0.01
+    done
+    kill "$witness_pid" 2>/dev/null || true
+    wait "$witness_pid" 2>/dev/null || true
+    if [ -s "$sb/port.witness" ]; then
+        while IFS= read -r line; do say "witness   $line"; done <"$sb/port.witness"
+    else
+        say "witness   EMPTY — the bind witness wrote nothing ($sb/port.witness.log)"
+        sed 's/^/  /' "$sb/port.witness.log" >&2 || true
+    fi
     kill "$model_pid" 2>/dev/null || true
 
     if [ "$timed_out" = 1 ]; then
@@ -537,24 +696,38 @@ run_session() {
         sed 's/^/  before: /' "$sb/listen.before" >&2 || true
         die "port $node_port (Jack's recorded addr) was ALREADY listening before the turn — the recall may have been answered by an ambient node, not Jack's own"
     fi
-    if ! grep -qx "$node_port" "$sb/listen.during"; then
-        # Dump BOTH sets. The pre-turn set is what separates "an ambient node was already
-        # listening" from "Jack's node had not bound yet"; on 116993 only the during set was
-        # printed, and the ambient quartet was recoverable only by hand from the job trace.
-        sed 's/^/  before: /' "$sb/listen.before" >&2 || true
-        sed 's/^/  during: /' "$sb/listen.during" >&2 || true
-        # Say how hard we looked. "Never in LISTEN" off ONE snapshot is a claim the snapshot cannot
-        # support (116993: the same turn answered `sage_recall` on this port); name the sample count
-        # so a red is decidable without a second cycle.
-        #
-        # And name the WINDOW. Three clocks place the samples against the two events that bound
-        # them: the sentinel was seen at $sent, the last sample was taken at $last, the turn (and
-        # so the answered recall) ended at $end. On 116993 those numbers exhibit the 4.7s the
-        # sampler never covered; without them the next reader repeats the same "undecidable" call.
-        say "window    sentinel seen ${sent_at:-?} | last sample ${last_sample_at:-?} (${k:-0} taken, first hit ${first_hit_at:-none}) | turn exit ${turn_end_at:-?}"
-        die "port $node_port (Jack's recorded addr) was never in LISTEN across the UNION of ${k:-0} sample(s) taken while the turn ran — if ${k:-0} is small or the window above is short, the turn ended before the node bound, which is a timing red, not a sentinel disagreement"
+    if grep -qx "$node_port" "$sb/listen.during"; then
+        say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
+    else
+        # The lsof union is sparse (0.14–0.32 s per snapshot on a ~1.5 s turn), so its silence is
+        # not a negative result. Ask the witness, which CONNECTED to the recorded port every 20 ms —
+        # the same probe `sage_node::ensure` uses before it will answer a recall at all.
+        local verdict
+        verdict=$(bind_verdict "$sb/port.witness" "$node_port")
+        case "$verdict" in
+        present:*)
+            say "node      port $node_port: absent before the turn, CONNECTABLE at ${verdict#present:} (Jack's own node) — the lsof union missed the bind between snapshots, the TCP witness did not"
+            ;;
+        rewritten)
+            # A start RETRY rewrites the sentinel on FRESH ports. That is the one shape where the
+            # captured addr really is absent while the node is fine, and it must not be reported as
+            # "never bound" — the earlier gate could not tell them apart (job 123032).
+            sed 's/^/  witness: /' "$sb/port.witness" >&2 || true
+            die "port $node_port (Jack's first recorded addr) was never connectable, but the sentinel was REWRITTEN mid-turn — a start retry moved the node to fresh ports; the recorded addr is STALE, not absent"
+            ;;
+        *)
+            # Nothing connected at 20 ms resolution for the whole turn, and the turn still got its
+            # recall answered — that combination has no benign reading, so keep every set and clock.
+            sed 's/^/  before: /' "$sb/listen.before" >&2 || true
+            sed 's/^/  during: /' "$sb/listen.during" >&2 || true
+            if [ -s "$sb/port.witness" ]; then
+                sed 's/^/  witness: /' "$sb/port.witness" >&2 || true
+            fi
+            say "window    sentinel seen ${sent_at:-?} | last sample ${last_sample_at:-?} (${k:-0} taken, first hit ${first_hit_at:-none}) | turn exit ${turn_end_at:-?}"
+            die "port $node_port (Jack's recorded addr) was not connectable at any 20 ms probe from the sentinel appearing (${sent_at:-?}) to the turn exiting (${turn_end_at:-?}), and not present in any of the ${k:-0} lsof sample(s) — the node never bound its recorded REST port while Jack's own pid was alive"
+            ;;
+        esac
     fi
-    say "node      port $node_port: absent before the turn, LISTENing during it (Jack's own node)"
 
     # Teardown: the LAST attacher's exit stops the node and removes the sentinel. Give the detach a
     # short bounded grace (the process may be mid-exit), then assert the removal rather than assume it.
@@ -641,8 +814,55 @@ JSON
         echo "ok:   RED — unanswered tool call refused"
     fi
 
+    # The bind witness's reader: a suffix match that is off by one digit would silently read a
+    # different node's port as "connected", so both directions get a control.
+    cat >"$ST_TMP/witness" <<'WIT'
+sentinel 2026-10-29T14:23:13.794Z pid=10231 addr=127.0.0.1:62275
+connect-down 2026-10-29T14:23:13.795Z addr=127.0.0.1:62275
+connect-up 2026-10-29T14:23:14.500Z addr=127.0.0.1:62275 pid=10231
+connect-down 2026-10-29T14:23:14.900Z addr=127.0.0.1:62275
+end 2026-10-29T14:23:15.000Z addr=127.0.0.1:62275 up=2026-10-29T14:23:14.500Z
+WIT
+    [ "$(witness_up_at "$tmp/witness" 62275)" = "2026-10-29T14:23:14.500Z" ] &&
+        echo "ok:   GREEN — a recorded connect is read back with its timestamp" ||
+        { echo "FAIL: the bind witness's connect was not read (got '$(witness_up_at "$tmp/witness" 62275)')"; fails=$((fails + 1)); }
+    [ -z "$(witness_up_at "$tmp/witness" 6227)" ] &&
+        echo "ok:   RED — a shorter port does not match a longer one" ||
+        { echo "FAIL: port 6227 matched 62275's connect line"; fails=$((fails + 1)); }
+
+    # The DECISION, not just the parser: every branch the arm can take must be reachable from a
+    # fixture, or "never bound" is a line nobody has ever seen execute.
+    [ "$(bind_verdict "$tmp/witness" 62275)" = "present:2026-10-29T14:23:14.500Z" ] &&
+        echo "ok:   GREEN — bind_verdict reports present with the connect time" ||
+        { echo "FAIL: bind_verdict did not report present for a recorded connect"; fails=$((fails + 1)); }
+    [ "$(bind_verdict "$tmp/witness" 62277)" = "absent" ] &&
+        echo "ok:   RED — a port with no connect line is the ABSENT branch (the arm dies here)" ||
+        { echo "FAIL: a port with no connect line did not reach the absent branch"; fails=$((fails + 1)); }
+    printf 'sentinel 2026-10-29T14:23:13.794Z pid=1 addr=127.0.0.1:62275\nsentinel-rewritten 2026-10-29T14:23:14.100Z pid=2 addr=127.0.0.1:63001\n' \
+        >"$tmp/witness.rewritten"
+    [ "$(bind_verdict "$tmp/witness.rewritten" 62275)" = "rewritten" ] &&
+        echo "ok:   RED — a rewritten sentinel is its own branch, never 'never bound'" ||
+        { echo "FAIL: a rewritten sentinel fell through to absent"; fails=$((fails + 1)); }
+
+    # And the PROBE itself must be fail-capable, not a rubber stamp: run the real witness against a
+    # port nothing holds and require that it reports down and never invents an up.
+    if command -v python3 >/dev/null 2>&1; then
+        closed="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+        printf '{"pid":1,"addr":"127.0.0.1:%s"}\n' "$closed" >"$tmp/sentinel.closed"
+        write_port_witness "$tmp/port_witness.py"
+        python3 "$tmp/port_witness.py" "$tmp/sentinel.closed" "$tmp/witness.closed" 0.6 >/dev/null 2>&1 || true
+        if grep -q '^connect-up' "$tmp/witness.closed" 2>/dev/null; then
+            echo "FAIL: the witness invented a connect on port $closed, which nothing listens on"; fails=$((fails + 1))
+        elif grep -q '^connect-down' "$tmp/witness.closed" 2>/dev/null &&
+             [ "$(bind_verdict "$tmp/witness.closed" "$closed")" = "absent" ]; then
+            echo "ok:   RED — the witness reports down on a closed port and the arm's verdict is absent"
+        else
+            echo "FAIL: the witness wrote no down line for closed port $closed ($(cat "$tmp/witness.closed" 2>/dev/null | tr '\n' ';'))"; fails=$((fails + 1))
+        fi
+    fi
+
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: member set (both directions) and every transcript gate are load-bearing"
+        echo "SELF-TEST PASS: member set (both directions), every transcript gate, and the bind witness (reader, every verdict branch, and the probe against a closed port) are load-bearing"
         return 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"
