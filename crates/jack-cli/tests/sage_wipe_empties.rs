@@ -29,6 +29,7 @@ mod common;
 
 use common::write_executable_with_guard;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -229,6 +230,7 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
 
+#[cfg(unix)]
 fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path)
         .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
@@ -281,9 +283,12 @@ fn wipe_empties_the_brain_and_a_board_read_returns_nothing() {
     let record = dir.join("requests.txt");
     let key = home.join("agent.key");
     std::fs::write(&key, KEY).expect("write agent key");
-    let mut perms = std::fs::metadata(&key).expect("stat key").permissions();
-    perms.set_mode(0o600);
-    std::fs::set_permissions(&key, perms).expect("chmod key");
+    #[cfg(unix)]
+    {
+        let mut perms = std::fs::metadata(&key).expect("stat key").permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&key, perms).expect("chmod key");
+    }
     let id = id_of(&KEY);
     seed_board(&seed, &id);
     // Node state that is neither `bin/` nor the key: the wipe must remove it.
@@ -341,6 +346,7 @@ fn wipe_empties_the_brain_and_a_board_read_returns_nothing() {
         "the ownership sentinel survived the wipe"
     );
     assert!(node.exists(), "the wipe removed the bundled node binary");
+    #[cfg(unix)]
     assert_eq!(
         mode_of(&node) & 0o111,
         0o111,
@@ -464,6 +470,7 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
 /// place would keep one inode for the file's whole life. This is a property of the implementation
 /// rather than of a lucky interleave, and it is the check that would catch the two latent helpers
 /// (`sage_node_signal.rs`, `sage_setup.rs`) if either ever raced a spawn.
+#[cfg(unix)]
 #[test]
 fn reinstalling_the_executable_changes_the_destination_inode() {
     let dir = scratch("ino-change");

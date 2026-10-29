@@ -83,7 +83,7 @@ pub fn pid_alive(pid: u64) -> bool {
 }
 
 /// [`pid_alive`] without procfs: ask the kernel to check the pid without signalling it.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn pid_alive(pid: u64) -> bool {
     // `pid_t` is signed: a value above `i32::MAX` would arrive as a NEGATIVE pid, which `kill`
     // reads as a process GROUP (-1 = every process). Refuse rather than ask the wrong question.
@@ -93,4 +93,15 @@ pub fn pid_alive(pid: u64) -> bool {
     // SAFETY: signal 0 performs only the existence/permission check; nothing is delivered.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// There is no `kill` on Windows: reuse the product's own probe (`OpenProcess` +
+/// `GetExitCodeProcess`, ported for #365) so the harness measures the same liveness the binary
+/// does. `u32::try_from` refuses a pid that cannot be one, rather than truncating it.
+#[cfg(windows)]
+pub fn pid_alive(pid: u64) -> bool {
+    match u32::try_from(pid) {
+        Ok(pid) => jack_peer::registry::pid_is_running(pid),
+        Err(_) => false,
+    }
 }
