@@ -302,6 +302,17 @@ pub struct Segment {
     pub token: Token,
 }
 
+/// A sub-agent the lead is waiting on (#373): the child's name and how many tool calls it has
+/// made so far. A healthy wait currently looks identical to a hang, so the live row names the
+/// child and a count that advances with every tool round — a wait that is visibly alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingOn {
+    /// The child's name (its agent type — `Explore`, `general-purpose`, …).
+    pub name: String,
+    /// How many tool calls the child has made since it was spawned.
+    pub tools: usize,
+}
+
 /// What the status row is showing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -321,6 +332,9 @@ pub enum Row {
         /// background-work count: the runtime has no in-flight source for one (see the MR for
         /// #295 U4), and a number the process cannot observe would be fabricated.
         interrupt: Option<String>,
+        /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
+        /// tool count, both observed by the renderer (never fabricated).
+        waiting: Option<WaitingOn>,
     },
 }
 
@@ -355,7 +369,18 @@ impl Row {
             verb: spinner_verb(turn),
             metrics,
             interrupt: interrupt.map(str::to_string),
+            waiting: None,
         }
+    }
+
+    /// #373: name the sub-agent the lead is waiting on, if one is running. A no-op on the idle
+    /// row — there is no child to wait on when no turn is in flight.
+    #[must_use]
+    pub fn with_waiting(mut self, waiting: Option<WaitingOn>) -> Self {
+        if let Row::Working { waiting: slot, .. } = &mut self {
+            *slot = waiting;
+        }
+        self
     }
 
     /// Render to segments. Pure — the caller draws, resolving each [`Token`] through the theme.
@@ -367,6 +392,7 @@ impl Row {
                 verb,
                 metrics,
                 interrupt,
+                waiting,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
@@ -400,6 +426,19 @@ impl Row {
                             token: Token::StatusText,
                         });
                     }
+                }
+                // #373: a running sub-agent is named on the live row together with the number of
+                // tool calls it has made, so a healthy wait reads as progress rather than a frozen
+                // line. Both facts are observed (the spawn event and the child's tool events); the
+                // row never draws a count it cannot see.
+                if let Some(waiting) = waiting {
+                    segs.push(Segment {
+                        text: format!(
+                            " \u{b7} waiting on {} \u{b7} {} tools",
+                            waiting.name, waiting.tools
+                        ),
+                        token: Token::StatusText,
+                    });
                 }
                 if let Some(hint) = interrupt {
                     segs.push(Segment {
@@ -718,6 +757,36 @@ mod tests {
             "interrupt hint missing: {joined}"
         );
         assert_eq!(segs.last().unwrap().token, Token::Hint);
+    }
+
+    /// #373: a running sub-agent is drawn on the live row as `waiting on <agent> · N tools`, and
+    /// the count is the one the row was given — a redraw with a larger count draws the larger one.
+    #[test]
+    fn working_row_names_the_subagent_and_its_tool_count() {
+        let row = |tools: usize| {
+            let waiting = WaitingOn {
+                name: "Explore".into(),
+                tools,
+            };
+            Row::working(1, TurnMetrics::default(), None).with_waiting(Some(waiting))
+        };
+        let joined: String = row(0).segments().iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            joined.contains("waiting on Explore \u{b7} 0 tools"),
+            "the row names the child and its count: {joined}"
+        );
+        let grown: String = row(3).segments().iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            grown.contains("waiting on Explore \u{b7} 3 tools"),
+            "a larger count redraws as-is: {grown}"
+        );
+        // No child running ⇒ no wait segment at all (the idle and child-free rows stay as they were).
+        let none: String = Row::working(1, TurnMetrics::default(), None)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(!none.contains("waiting on"), "no invented wait: {none}");
     }
 
     /// #295-U2: before the provider reports, no token claim is drawn at all (never a false `0`) —

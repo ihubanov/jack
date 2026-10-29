@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -958,6 +958,10 @@ pub struct Agent {
     /// §10.2 (#303 S3): the turn-end verification gate's judge. `None` fails open (no judgement,
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #373: the sub-agent read-budget latch. Set once the one-time "stop reading, produce"
+    /// instruction has ridden a request, so a child is nudged once and never every round. A lead
+    /// is never nudged, so this stays `false` on the main thread.
+    read_budget_nudged: AtomicBool,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1013,6 +1017,7 @@ impl Agent {
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
+            read_budget_nudged: AtomicBool::new(false),
         }
     }
 
@@ -2307,7 +2312,7 @@ impl Agent {
     /// keyed by [`jack_dynmem::ThreadKey`]), never by disabling the fold.
     fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
         let Some(thread) = self.thread_key() else {
-            return messages.to_vec();
+            return self.append_read_budget(messages, messages.to_vec());
         };
         // #201: the cue is resolved on every request — below the fold budget too — because the
         // tier's standing/pins/done block is ranked against the live ask.
@@ -2347,6 +2352,26 @@ impl Agent {
             ));
             out.push(ledger);
         }
+        self.append_read_budget(messages, out)
+    }
+
+    /// #373: append the one-time read-budget instruction to a **sub-agent's** request. A child
+    /// that has made [`crate::read_budget::READ_ONLY_BUDGET`] read-only tool calls since its last
+    /// edit is told to produce or say why it cannot. The latch makes it fire once, not once per
+    /// round; a lead (`agent_id: None`) never sees it — the budget is a child-run guard.
+    fn append_read_budget(&self, transcript: &[Message], mut out: Vec<Message>) -> Vec<Message> {
+        if self.config.agent_id.is_none() || self.read_budget_nudged.load(Ordering::Relaxed) {
+            return out;
+        }
+        let Some(nudge) = crate::read_budget::nudge_message(transcript) else {
+            return out;
+        };
+        self.read_budget_nudged.store(true, Ordering::Relaxed);
+        jack_provider::debug::log(&format!(
+            "jack-read-budget: nudged child agent={}",
+            self.config.agent_id.as_deref().unwrap_or_default()
+        ));
+        out.push(nudge);
         out
     }
 
@@ -4617,6 +4642,267 @@ mod tests {
             "the in-flight read survives in the request"
         );
         witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
+    }
+
+    /// #373: a child's transcript — the task prompt, then one assistant tool call per name.
+    fn child_calls(names: &[&str]) -> Vec<Message> {
+        let mut out = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "map the crate, then fix it".into(),
+            }],
+            is_meta: false,
+        }];
+        for (i, name) in names.iter().enumerate() {
+            out.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: format!("c{i}"),
+                    name: (*name).into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+            });
+        }
+        out
+    }
+
+    /// A sub-agent agent (session + agent id), no provider script needed: these tests inspect
+    /// `request_messages` only.
+    fn sub_agent() -> Agent {
+        Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig {
+                session_id: Some("sess-read-budget".into()),
+                agent_id: Some("sub-1".into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The request's text, joined — what the nudge assertions read.
+    fn request_text(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .map(message_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A child transcript of `reads` plain `Read` calls and nothing else.
+    fn read_only_history(reads: usize) -> Vec<Message> {
+        let names = vec!["Read"; reads];
+        child_calls(&names)
+    }
+
+    /// #373 (a): a sub-agent that only READS past the budget gets one instruction in its own
+    /// context telling it to write what it has or report why it cannot.
+    #[test]
+    fn a_subagent_that_only_reads_past_the_budget_is_nudged_to_produce() {
+        let history = read_only_history(crate::read_budget::READ_ONLY_BUDGET);
+        let text = request_text(&sub_agent().request_messages(&history));
+        assert!(text.contains("<read-budget>"), "no nudge injected:\n{text}");
+        assert!(text.contains("Stop reading now"), "{text}");
+        assert!(text.contains("write the change you have"), "{text}");
+        assert!(text.contains("why you cannot finish"), "{text}");
+    }
+
+    /// #373 (b), the negative arm: `READ_ONLY_BUDGET` reads spread around an edit are not over
+    /// budget since the edit, so the child is NOT nudged. The total read count is deliberately
+    /// above the budget — a counter that ignored edits would fire here, so this arm proves the
+    /// budget is real rather than always-on.
+    #[test]
+    fn a_subagent_that_edits_before_the_budget_is_not_nudged() {
+        let half = crate::read_budget::READ_ONLY_BUDGET / 2;
+        let mut names = vec!["Read"; half];
+        names.push("Edit");
+        names.extend(std::iter::repeat_n("Read", half));
+        let total_reads = names.len() - 1; // every entry but the one `Edit`
+        assert!(
+            total_reads >= crate::read_budget::READ_ONLY_BUDGET,
+            "the arm is vacuous unless the raw read count is past the budget"
+        );
+        let text = request_text(&sub_agent().request_messages(&child_calls(&names)));
+        assert!(
+            !text.contains("<read-budget>"),
+            "an edit restarts the budget — no nudge:\n{text}"
+        );
+    }
+
+    /// #373: the nudge is one instruction, not a nag — the latch keeps it off every later request
+    /// even though the child is still past the budget.
+    #[test]
+    fn the_read_budget_nudge_fires_once_not_every_round() {
+        let agent = sub_agent();
+        let mut history = read_only_history(crate::read_budget::READ_ONLY_BUDGET);
+        let first = request_text(&agent.request_messages(&history));
+        assert!(first.contains("<read-budget>"), "first request:\n{first}");
+        // One more read: still past the budget, so only the latch can keep the nudge out.
+        history.extend(child_calls(&["Read"]).into_iter().skip(1));
+        let second = request_text(&agent.request_messages(&history));
+        assert!(
+            !second.contains("<read-budget>"),
+            "the nudge must not ride every round:\n{second}"
+        );
+    }
+
+    /// #373: the budget guards a child run only. The lead's own request is never nudged.
+    #[test]
+    fn the_read_budget_never_nudges_the_lead() {
+        let lead = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let history = read_only_history(crate::read_budget::READ_ONLY_BUDGET);
+        let text = request_text(&lead.request_messages(&history));
+        assert!(
+            !text.contains("<read-budget>"),
+            "the lead is not a child:\n{text}"
+        );
+    }
+
+    /// #373 done-when (3): **a scripted bounded-edit task completes with an edit within the
+    /// budget.** The arms above inspect one request; this drives the REAL loop end to end. The
+    /// scripted child decides each round from the request it receives: before any nudge it emits
+    /// another `Read`, the instant a request carries `<read-budget>` it writes an `Edit`, and once
+    /// the edit is in the transcript it ends the turn. With the nudge removed the child hits its
+    /// own safety stop having produced NO edit — so this fails on the mutation, not on a string.
+    #[tokio::test]
+    async fn a_scripted_bounded_edit_task_edits_within_the_budget() {
+        struct NudgeConvergingProvider;
+
+        impl Provider for NudgeConvergingProvider {
+            fn name(&self) -> &str {
+                "nudge-script"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // Counted from the request transcript, so the script has no shared state and
+                // cannot drift from what the loop actually sent.
+                let mut reads = 0usize;
+                let mut edited = false;
+                let mut nudged = false;
+                for message in &request.messages {
+                    for block in &message.content {
+                        match block {
+                            ContentBlock::ToolUse { name, .. } if name.as_str() == "Read" => {
+                                reads += 1;
+                            }
+                            ContentBlock::ToolUse { name, .. } if name.as_str() == "Edit" => {
+                                edited = true;
+                            }
+                            ContentBlock::Text { text } if text.contains("<read-budget>") => {
+                                nudged = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let frames = if edited {
+                    vec![
+                        Event::TextDelta {
+                            text: "edited the file".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else if nudged {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("edit-{reads}"),
+                            name: Some("Edit".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                } else if reads >= crate::read_budget::READ_ONLY_BUDGET + 8 {
+                    // Safety valve: a run that never receives a nudge STOPs here with no edit,
+                    // so a broken budget fails the assertion instead of looping forever.
+                    vec![
+                        Event::TextDelta {
+                            text: "gave up reading; no edit".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{reads}"),
+                            name: Some("Read".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        fn tool(name: &str) -> ToolDefinition {
+            ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        let agent = Agent::new(
+            Box::new(NudgeConvergingProvider),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-bounded".into()),
+                agent_id: Some("sub-bounded".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![tool("Read"), tool("Edit")],
+            Box::new(StubToolRunner::returning("ok")),
+        );
+
+        let ask = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "make the bounded change".into(),
+            }],
+            is_meta: false,
+        };
+        let result = agent
+            .run(vec![ask])
+            .await
+            .expect("the scripted child runs to completion");
+
+        let mut reads = 0usize;
+        let mut edited_at = None;
+        for message in &result.messages {
+            for block in &message.content {
+                if let ContentBlock::ToolUse { name, .. } = block {
+                    match name.as_str() {
+                        "Read" => reads += 1,
+                        "Edit" => edited_at = Some(reads),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            edited_at,
+            Some(crate::read_budget::READ_ONLY_BUDGET),
+            "the child must write exactly when the budget is reached, not read past it"
+        );
     }
 
     #[tokio::test]
