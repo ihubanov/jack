@@ -177,13 +177,13 @@ $EmbedDim = 1536
 function Get-LlamaAssets([string]$Arch) {
     if ($Arch -eq "arm64") {
         return @(
-            @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-arm64.zip"; sha = "af982b4d420b0033d889a99a0959f97ddcdb78d212a33f2de5ec61f07ba9f9c4"; ngl = 99 },
-            @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-arm64.zip";    sha = "aeae954ca8fee8effdf6adaaf6d03f9e5f28a54766eb0a85760bd0049025fc8f"; ngl = 0 }
+            @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-arm64.zip"; sha = "af982b4d420b0033d889a99a0959f97ddcdb78d212a33f2de5ec61f07ba9f9c4" },
+            @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-arm64.zip";    sha = "aeae954ca8fee8effdf6adaaf6d03f9e5f28a54766eb0a85760bd0049025fc8f" }
         )
     }
     return @(
-        @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-x64.zip"; sha = "1137d7ffa61103f651d9d0e3e8f43b97d4df1c2fa44f768bf8275701b4d38891"; ngl = 99 },
-        @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-x64.zip";    sha = "e56a5c6713751e5b5943271558a8abe46e83e0602232ba32a71d2dea789d8fe9"; ngl = 0 }
+        @{ backend = "vulkan"; asset = "llama-b11510-bin-win-vulkan-x64.zip"; sha = "1137d7ffa61103f651d9d0e3e8f43b97d4df1c2fa44f768bf8275701b4d38891" },
+        @{ backend = "cpu";    asset = "llama-b11510-bin-win-cpu-x64.zip";    sha = "e56a5c6713751e5b5943271558a8abe46e83e0602232ba32a71d2dea789d8fe9" }
     )
 }
 
@@ -293,9 +293,8 @@ function Install-LocalEmbedder {
             $enginesOk = $enginesOk + 1
             $engineRecords += [pscustomobject]@{
                 backend = $engine.backend
-                path = "../../lib/jack/llama/$LlamaPin/$($engine.backend)/llama-server.exe"
+                path = "lib/jack/llama/$LlamaPin/$($engine.backend)/llama-server.exe"
                 sha256 = $engine.sha
-                ngl = $engine.ngl
             }
         }
     }
@@ -310,7 +309,7 @@ function Install-LocalEmbedder {
         }
         New-Item -ItemType Directory -Path $etcDir -Force | Out-Null
         $modelObj = [pscustomobject]@{
-            path = "../../lib/jack/models/$GgufName"
+            path = "lib/jack/models/$GgufName"
             sha256 = $GgufSha256
             bytes = $GgufBytes
         }
