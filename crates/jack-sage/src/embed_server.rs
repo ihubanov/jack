@@ -160,7 +160,11 @@ impl ServerLocation {
         let record: LocalManifest = serde_json::from_str(&text)
             .map_err(|e| format!("parse {}: {e}", manifest.display()))?;
         let base = manifest.parent().unwrap_or(exe_dir);
-        Self::new(resolve(base, &record.bin), resolve(base, &record.gguf)).verified()
+        Self::new(
+            resolve(base, record.bin.as_str()),
+            resolve(base, record.gguf.as_str()),
+        )
+        .verified()
     }
 
     /// Assert both files exist, naming the missing one. A record that points at nothing is a
@@ -383,7 +387,6 @@ fn wait_ready<P: EmbedProbe>(
     timeout: Duration,
 ) -> Result<Duration, String> {
     let started = Instant::now();
-    let mut last = String::from("no answer yet");
     loop {
         // A child that already exited will never bind the port; say so at once instead of
         // burning the whole timeout on connection refusals.
@@ -400,12 +403,15 @@ fn wait_ready<P: EmbedProbe>(
                     vector.len()
                 ));
             }
-            Err(reason) => last = reason,
-        }
-        if started.elapsed() >= timeout {
-            return Err(format!(
-                "did not answer a {EMBED_DIM}-dim probe within {timeout:?} (last: {last})"
-            ));
+            Err(reason) => {
+                // Only a not-yet-ready server continues the loop, so the timeout lives here
+                // and names the latest rejection instead of a bare "no answer".
+                if started.elapsed() >= timeout {
+                    return Err(format!(
+                        "did not answer a {EMBED_DIM}-dim probe within {timeout:?} (last: {reason})"
+                    ));
+                }
+            }
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -582,7 +588,7 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, &permissions).unwrap();
+        std::fs::set_permissions(&path, permissions).unwrap();
         path
     }
 }
