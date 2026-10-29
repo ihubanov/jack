@@ -25,6 +25,15 @@ generic package `jack-<tag>-linux-x64.tar.gz`).
 
 ## What gates, and where (#196 / #198) — the ONE residual assertion
 
+> **REMOVED 2026-10-29 (own MR; measured on the #367 window, p7234-p7256).** The `m8-gate-staleness`
+> job and `ops/m8_gate_staleness.sh` are DELETED. It was 0-for-20: at the 2026-10-28T17:30:50Z
+> sample, 11 failed / 4 canceled / 8 pending-null (31.0 runner-min over 12 measured rows); re-read
+> terminal at 2026-10-29T01:27:47Z, 16 failed / 4 canceled (46.1 runner-min over 16 rows), and
+> `allow_failure: true` meant it never gated. It could only ever report INDETERMINATE because
+> `verdict_runner_sha:` was never an evidence field, so no regeneration could green it. Everything
+> below that describes that check is a historical record; the live m8 evidence checks are
+> `m8-evidence-drift` and `m8-evidence-staleness`.
+
 The evidence has **seven** values. **Five are GENERATED** by `ops/m8-evidence-generate.py` from the
 pipeline that built the artifact and drift-checked by the **`m8-evidence-drift`** job
 (`gate_sha`, `artifact`, `artifact_sha256`, `artifact_source_sha`, `gate_runner_sha`). Two are
