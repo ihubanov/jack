@@ -6588,8 +6588,9 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
     let grid = sess.grid_text();
     assert!(
         advanced,
-        "the live tree never repainted with an advanced elapsed clock — the elapsed figure is \
-         frozen on the frame painted at the first tool call (#370):\n{grid}"
+        "the live tree never repainted with both agent rows showing an elapsed clock of at least \
+         1s. The row recomputes `now - started` at draw, so this is a repaint that did not land \
+         (or fewer than two agent rows on it), not a row reporting its own age (#370):\n{grid}"
     );
     let rows: Vec<&str> = grid
         .lines()
