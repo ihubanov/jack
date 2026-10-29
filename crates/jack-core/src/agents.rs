@@ -1333,10 +1333,10 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         }];
         // #319: the child's own tool calls are forwarded to the tree, tagged with the spawn id;
         // its text never is — the lead's transcript carries only the folded report.
-        let child_observer = self.observer.as_ref().map(|tree| ChildToolObserver {
-            agent_id: &agent_id,
-            tree: Arc::clone(tree),
-        });
+        let child_observer = self
+            .observer
+            .as_ref()
+            .map(|tree| ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), None));
         let run = run_child_for_report(
             &child,
             &spec.description,
@@ -1557,22 +1557,100 @@ const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
 /// can take a user message (the last message is an assistant message with no pending tool call).
 /// Every pass is logged under `--debug` with its outcome, rounds and final-message shape, so a
 /// child that still ends empty is never a silent failure.
-/// Forwards a **child's** tool calls to the spawn observer as `subagent_tool` (#319).
+/// Forwards a **child's** tool calls to the spawn observer as `subagent_tool` (#319), and every
+/// other callback to `inner` when a second sink is attached.
 ///
-/// Only tool calls cross this seam. The child's text and results stay out: the lead's transcript
-/// receives the child's report through the Agent tool result, folded, and nothing else.
-struct ChildToolObserver<'a> {
-    agent_id: &'a str,
+/// Only tool calls cross the *tree* seam. The child's text and results stay out of it: the lead's
+/// transcript receives the child's report through the Agent tool result, folded, and nothing else.
+///
+/// A **background** child needs both sinks at once (#370): its tool calls close a live tree row,
+/// while its model clock and streamed text feed the task registry that draws the activity line. The
+/// dispatcher used to pass only the registry, so a background child's row read `0 tools` forever —
+/// its calls went to a sink that has no tool count.
+pub struct ChildToolObserver<'a> {
+    agent_id: String,
     tree: Arc<dyn TurnObserver>,
+    inner: Option<&'a dyn TurnObserver>,
+}
+
+impl<'a> ChildToolObserver<'a> {
+    /// A child observer that feeds the spawn tree, plus `inner` when there is a second sink.
+    pub fn new(
+        agent_id: String,
+        tree: Arc<dyn TurnObserver>,
+        inner: Option<&'a dyn TurnObserver>,
+    ) -> Self {
+        Self {
+            agent_id,
+            tree,
+            inner,
+        }
+    }
 }
 
 impl TurnObserver for ChildToolObserver<'_> {
-    fn text_delta(&self, _text: &str) {}
-    fn text_done(&self) {}
-    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
-        self.tree.subagent_tool(self.agent_id, call_id, name, input);
+    fn model_call_start(&self) {
+        if let Some(inner) = self.inner {
+            inner.model_call_start();
+        }
     }
-    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    fn text_delta(&self, text: &str) {
+        if let Some(inner) = self.inner {
+            inner.text_delta(text);
+        }
+    }
+    fn text_done(&self) {
+        if let Some(inner) = self.inner {
+            inner.text_done();
+        }
+    }
+    fn thinking_delta(&self, text: &str) {
+        if let Some(inner) = self.inner {
+            inner.thinking_delta(text);
+        }
+    }
+    fn thinking_done(&self) {
+        if let Some(inner) = self.inner {
+            inner.thinking_done();
+        }
+    }
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        self.tree
+            .subagent_tool(&self.agent_id, call_id, name, input);
+        if let Some(inner) = self.inner {
+            inner.tool_call(call_id, name, input);
+        }
+    }
+    fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
+        if let Some(inner) = self.inner {
+            inner.tool_result(call_id, content, is_error);
+        }
+    }
+    fn tool_round_complete(&self, messages: &[Message]) {
+        if let Some(inner) = self.inner {
+            inner.tool_round_complete(messages);
+        }
+    }
+    fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
+        if let Some(inner) = self.inner {
+            inner.model_retry(detail, attempt, max);
+        }
+    }
+    fn usage(&self, input_tokens: u32, output_tokens: u32) {
+        if let Some(inner) = self.inner {
+            inner.usage(input_tokens, output_tokens);
+        }
+    }
+    fn notice(&self, text: &str) {
+        if let Some(inner) = self.inner {
+            inner.notice(text);
+        }
+    }
+    fn user_message_injected(&self, text: &str) {
+        if let Some(inner) = self.inner {
+            inner.user_message_injected(text);
+        }
+    }
 }
 
 async fn run_child_for_report(
@@ -2117,7 +2195,9 @@ mod tests {
             self.0.lock_ok().push(format!("text:{text}"));
         }
         fn text_done(&self) {}
-        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_call(&self, _call_id: &str, name: &str, _input: &Value) {
+            self.0.lock_ok().push(format!("inner-tool:{name}"));
+        }
         fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
         fn subagent_started(&self, id: &str, label: &str, kind: &str) {
             self.0.lock_ok().push(format!("start:{id}:{label}:{kind}"));
@@ -2175,18 +2255,35 @@ mod tests {
     }
 
     /// #319: a child's tool call is forwarded with the spawn id that owns it, so the tree can hang
-    /// it under the right row — and nothing else about the child crosses the seam.
+    /// it under the right row — and nothing else about the child's *text* crosses that seam.
+    /// #370: when a second sink is attached (a background child's registry clock), it still gets
+    /// everything, tool calls included — otherwise the tree row reads `0 tools` for its whole life
+    /// while the calls land in a sink that has no tool count.
     #[test]
     fn a_child_tool_call_is_forwarded_as_a_subagent_tool() {
         let log = Arc::new(TreeLog::default());
-        let child = ChildToolObserver {
-            agent_id: "spawn-7",
-            tree: log.clone(),
-        };
+        let inner = TreeLog::default();
+        let child = ChildToolObserver::new(
+            "spawn-7".to_string(),
+            log.clone(),
+            Some(&inner as &dyn TurnObserver),
+        );
         child.tool_call("t-1", "Read", &serde_json::json!({"file_path": "x"}));
         child.text_delta("child prose");
 
-        assert_eq!(log.rows(), vec!["tool:spawn-7:t-1:Read".to_string()]);
+        assert_eq!(
+            log.rows(),
+            vec!["tool:spawn-7:t-1:Read".to_string()],
+            "the tree sees the tool call under the spawn id and none of the child's text"
+        );
+        assert_eq!(
+            inner.rows(),
+            vec![
+                "inner-tool:Read".to_string(),
+                "text:child prose".to_string()
+            ],
+            "the second sink still receives the child's own callbacks"
+        );
     }
 
     /// #303 S1: a spawn is recorded in the lead's registry with the brief it received, and the
