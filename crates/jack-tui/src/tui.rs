@@ -269,10 +269,6 @@ struct AgentRow {
     finished_at: Option<Instant>,
     /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
     finished: Option<bool>,
-    /// Whether the child's own `AgentStarted` has adopted this row (#370). A row is created by the
-    /// lead's `Agent` dispatch and adopted by the child's real id; a dispatch that never produced a
-    /// child (a failed spawn) keeps `spawned == false` and is closed by the call's own outcome.
-    spawned: bool,
     /// Child tool calls, newest last (the `├─`/`└─` rows).
     children: Vec<String>,
     /// How many tools the child has called — the tree's count figure.
@@ -2153,29 +2149,13 @@ impl<B: Backend> TuiUi<B> {
         // A sub-agent is drawn as a row in the pinned tree, not as a tool card: it is long-lived
         // and its own run has its own activity.
         if name == "Agent" {
-            let kind = input
-                .get("subagent_type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("agent");
-            let label = input
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| input.get("prompt").and_then(serde_json::Value::as_str))
-                .unwrap_or("");
-            // #370: this row is provisional. The lead's dispatch speaks under the model's tool-use
-            // id, while the child announces itself under a fresh spawn id, so the two can only be
-            // one row if the child's `AgentStarted` adopts this one (see the `AgentStarted` arm).
-            self.agent_rows.lock().unwrap().push(AgentRow {
-                agent_id: call_id.to_string(),
-                kind: kind.to_string(),
-                label: truncate_label(label),
-                started: Instant::now(),
-                finished_at: None,
-                finished: None,
-                spawned: false,
-                children: Vec::new(),
-                tools: 0,
-            });
+            // #370: an agent row has exactly ONE producer — the child's own `AgentStarted`, which
+            // carries the spawn id every later child event is keyed by. The lead's dispatch used to
+            // push a *provisional* row here too, under the model's tool-use id, so one child could
+            // draw twice: a background dispatch returns before the child announces itself, and
+            // whichever order those two events arrived in left a closed `✔ 0s · 0 tools` dispatch
+            // row beside the child's live row. Nothing is lost by not drawing it — a child that
+            // exists always announces itself, and a dispatch that never spawns never becomes a row.
             return;
         }
         let card = ToolCard {
@@ -2220,20 +2200,10 @@ impl<B: Backend> TuiUi<B> {
                 .position(|c| c.call_id == call_id)
                 .map(|i| cards.remove(i))
         };
-        // A sub-agent row completes in the tree instead of leaving a transcript badge. Only a row
-        // the child never adopted is closed here (#370): once `spawned`, this event is the *dispatch
-        // call* returning — at once for a background child — and the child's own `AgentFinished`
-        // owns the row's outcome.
-        {
-            let mut agents = self.agent_rows.lock().unwrap();
-            if let Some(agent) = agents
-                .iter_mut()
-                .find(|a| !a.spawned && a.agent_id == call_id)
-            {
-                agent.finished = Some(matches!(outcome, crate::ToolOutcome::Ok { .. }));
-                agent.finished_at = Some(Instant::now());
-            }
-        }
+        // A sub-agent row completes in the tree instead of leaving a transcript badge — and this
+        // event is the *Agent call* returning, not the child finishing (#370): for a background
+        // dispatch it returns at once, while the child is still running. The child's own
+        // `AgentFinished` owns the row's outcome, so there is nothing to close here.
         let Some(card) = card else { return };
         let elapsed = card.started.elapsed();
         let theme = self.theme.lock().unwrap().clone();
@@ -4412,49 +4382,21 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 label,
             } => {
                 let mut agents = self.agent_rows.lock().unwrap();
+                // #370: the child's own start is the row's ONLY producer, and its spawn id is the
+                // identity every later child event carries — so this is also the row's clock: the
+                // elapsed figure measures this run, not the age of a dispatch line.
                 // A repeated lifecycle event for a child already in the tree changes nothing.
                 if !agents.iter().any(|a| a.agent_id == agent_id) {
-                    // Which provisional row is this child's? The task description the lead sent is
-                    // the same string the child announces, so match on it first — that keeps two
-                    // dispatches racing in one message from swapping rows. Otherwise take the
-                    // newest waiting row, which is the common single-dispatch case.
-                    let want = truncate_label(&label);
-                    // A BACKGROUND dispatch's Agent call returns at once, so its provisional row
-                    // is already FINISHED when the child announces itself. Excluding finished
-                    // rows here left that `✔ 0s · 0 tools` row beside the child's live row —
-                    // exactly the #370 duplicate. Only an ADOPTED row is out of the running,
-                    // whatever its outcome.
-                    let waiting = |a: &AgentRow| !a.spawned;
-                    let adopt = agents
-                        .iter()
-                        .rposition(|a| waiting(a) && a.label == want)
-                        .or_else(|| agents.iter().rposition(waiting));
-                    if let Some(index) = adopt {
-                        // #370: adopt the provisional dispatch row instead of appending a second
-                        // one. The spawn id is the identity every later child event carries, and
-                        // the child's own start is the clock the row should show — so a dispatch
-                        // that had already closed is REOPENED here, not left behind.
-                        let row = &mut agents[index];
-                        row.agent_id = agent_id;
-                        row.kind = kind;
-                        row.label = want;
-                        row.started = Instant::now();
-                        row.finished = None;
-                        row.finished_at = None;
-                        row.spawned = true;
-                    } else {
-                        agents.push(AgentRow {
-                            agent_id,
-                            kind,
-                            label: want,
-                            started: Instant::now(),
-                            finished_at: None,
-                            finished: None,
-                            spawned: true,
-                            children: Vec::new(),
-                            tools: 0,
-                        });
-                    }
+                    agents.push(AgentRow {
+                        agent_id,
+                        kind,
+                        label: truncate_label(&label),
+                        started: Instant::now(),
+                        finished_at: None,
+                        finished: None,
+                        children: Vec::new(),
+                        tools: 0,
+                    });
                 }
             }
             UiEvent::AgentToolCall {
@@ -5421,12 +5363,13 @@ mod tests {
         );
     }
 
-    /// #370 — the ordering that produced the duplicate in the field: a BACKGROUND dispatch's
-    /// Agent call returns (closing its provisional row ✔) BEFORE the child announces itself. The
-    /// child must still adopt that row; excluding finished rows from adoption is what left the
-    /// `✔ 0s · 0 tools` dispatch row beside the child's live row in the pty gate.
+    /// #370 — the shape the pty gate caught: a BACKGROUND dispatch's Agent call returns before the
+    /// child announces itself, and the dispatch event itself is what used to open a provisional
+    /// row. Its `ToolCallFinished` then closed it `✔ 0s · 0 tools`, leaving that dead row beside
+    /// the child's live one. The dispatch is not a row producer at all: only the child's own start
+    /// is, so the ordering of the two events can no longer matter.
     #[tokio::test]
-    async fn a_background_dispatch_closed_before_the_spawn_is_still_one_row() {
+    async fn a_background_dispatch_is_not_a_row_of_its_own() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         ui.emit(UiEvent::ToolCallRequested {
@@ -5439,7 +5382,13 @@ mod tests {
             }),
         })
         .await;
-        // The background dispatch returns immediately, so its row is closed before the child runs.
+        assert_eq!(
+            frame(&ui).matches("\u{21e2} agent:").count(),
+            0,
+            "a dispatch that has not spawned a child yet is not a tree row (#370): \n{}",
+            frame(&ui)
+        );
+        // The background dispatch returns immediately, before the child announces itself.
         ui.emit(UiEvent::ToolCallFinished {
             call_id: "toolu_bg".into(),
             outcome: crate::ToolOutcome::Ok {
@@ -5466,7 +5415,7 @@ mod tests {
         assert_eq!(
             live.matches("\u{21e2} agent:").count(),
             1,
-            "the closed dispatch row and the child's own row are ONE row (#370): \n{live}"
+            "the dispatch row and the child's own row are ONE row (#370): \n{live}"
         );
         let row = live
             .lines()
@@ -5474,11 +5423,31 @@ mod tests {
             .unwrap_or_else(|| panic!("the child has no row at all (#370): \n{live}"));
         assert!(
             row.contains("\u{2596}"),
-            "the adopted row is LIVE again after the dispatch closed (#370): \n{live}"
+            "the child's row is LIVE although its dispatch call already returned (#370): \n{live}"
         );
         assert!(
             live.contains("\u{b7} 1 tools"),
-            "the adopted row carries the child's own tool count (#370): \n{live}"
+            "the row carries the child's own tool count (#370): \n{live}"
+        );
+
+        // The same dispatch announced a second time — the field frame showed exactly this, a
+        // closed `agent:agent "…" ✔ 0s · 0 tools` row beside the live one. A dispatch event is not
+        // a row, so it cannot add one however many times it arrives.
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "toolu_bg".into(),
+            name: "Agent".into(),
+            input: serde_json::json!({
+                "subagent_type": "general-purpose",
+                "description": "watch the CI pipeline"
+            }),
+        })
+        .await;
+        let repeated = frame(&ui);
+        assert_eq!(
+            repeated.matches("\u{21e2} agent:").count(),
+            1,
+            "a repeated dispatch event opened a second row for one child (#370): \n{repeated}"
         );
     }
 
