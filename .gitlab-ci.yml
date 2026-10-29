@@ -874,7 +874,13 @@ test:
     # "Checking cache for ..." / "Not uploading because of policy" lines are the proof of the
     # write side, and this line is the proof of what the job asked for.
     - 'echo "cargo cache policy for this job: ${CACHE_POLICY:-<unset>}"'
-    - cargo test --workspace
+    # #369: without `jack-tui/tui` this job compiles `crates/jack-tui/src/lib.rs:56-57` with the
+    # module cfg'd OUT, so every `tui::tests` arm is ABSENT from the required merge gate (measured:
+    # 137 lib unittests here vs 225 in `feature-tui`; the 88-arm delta is all `tui::tests::`). The
+    # namespaced `pkg/feature` form is valid under resolver 2 and enables ONLY jack-tui's `tui` set
+    # — deliberately not `jack-cli/tui`, which implies `live-transport` and drags the reqwest tree
+    # (needs >=1.88) into a job that must keep building on the default image.
+    - cargo test --workspace --features jack-tui/tui
 
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
