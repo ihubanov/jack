@@ -237,12 +237,12 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
         .spawn()
         .expect("spawn jack");
 
-    let sentinel = wait_attached_with_embed(&dir, &mut jack);
-    let embed = sentinel.get("embed").expect("embed record");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
         Some("gpu"),
-        "the local GPU tier must win over a configured remote; sentinel:\n{sentinel:#}\n\
+        "the local GPU tier must win over a configured remote; sentinel:\n{snap:#}\n\
          jack.err:\n{}",
         std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
     );
@@ -322,18 +322,18 @@ fn the_configured_remote_is_the_third_tier_from_the_binary() {
         .spawn()
         .expect("spawn jack");
 
-    let sentinel = wait_attached_with_embed(&dir, &mut jack);
-    let embed = sentinel.get("embed").expect("embed record");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
         Some("remote"),
-        "the configured remote must serve as the fallback tier; sentinel:\n{sentinel:#}\n\
+        "the configured remote must serve as the fallback tier; sentinel:\n{snap:#}\n\
          jack.err:\n{}",
         std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
     );
     assert!(
         embed.get("pid").is_none(),
-        "the remote tier owns no child; sentinel:\n{sentinel:#}"
+        "the remote tier owns no child; sentinel:\n{snap:#}"
     );
     assert_eq!(
         embed.get("url").and_then(serde_json::Value::as_str),
