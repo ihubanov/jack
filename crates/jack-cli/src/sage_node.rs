@@ -483,9 +483,27 @@ fn node_url(home: &Path) -> String {
 /// Jack's config home (`.jack` or `JACK_CONFIG_DIR`), resolved by the single `jack_config` rule
 /// (#153) — the module keeps **no** path constant of its own.
 fn config_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = home_dir()?;
     let dir = std::env::var("JACK_CONFIG_DIR").ok();
     Some(jack_config::resolve_config_home(dir.as_deref(), &home))
+}
+
+/// The user's home directory for the config home: `$HOME` on Unix. With `JACK_CONFIG_DIR` set,
+/// `resolve_config_home` still prefers it (this is only the fallback home).
+#[cfg(not(windows))]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The user's home directory for the config home. Windows normally leaves `HOME` unset, so there
+/// an unset `HOME` falls back to `%USERPROFILE%` — the config home then resolves to
+/// `%USERPROFILE%\.jack` (#365) instead of failing to locate Jack's SAGE data root. With
+/// `JACK_CONFIG_DIR` set, `resolve_config_home` still prefers it (this is only the fallback home).
+#[cfg(windows)]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 /// Jack's own SAGE data root: `<config home>/sage` (e.g. `~/.jack/sage`). Never `~/.sage`.
