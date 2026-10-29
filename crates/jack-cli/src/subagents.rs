@@ -120,13 +120,31 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let progress = job.tasks.as_ref().map(|tasks| {
                 jack_core::TaskProgress::new(Arc::clone(tasks), job.handle.id.clone())
             });
-            let outcome = match progress.as_ref() {
-                Some(observer) => {
+            // #370: a background child's tool calls must ALSO reach the live tree. Before this,
+            // the registry observer was the child's only sink, so a running child's row read
+            // `0 tools` for its whole life — the calls went somewhere with no tool count.
+            let tree_tools = tree.as_ref().map(|t| {
+                jack_core::ChildToolObserver::new(
+                    job.handle.id.clone(),
+                    Arc::clone(t),
+                    progress.as_ref().map(|p| p as &dyn jack_core::TurnObserver),
+                )
+            });
+            let outcome = match (tree_tools.as_ref(), progress.as_ref()) {
+                (Some(tree_observer), _) => {
+                    child
+                        .run_with(
+                            messages,
+                            Some(tree_observer as &dyn jack_core::TurnObserver),
+                        )
+                        .await
+                }
+                (None, Some(observer)) => {
                     child
                         .run_with(messages, Some(observer as &dyn jack_core::TurnObserver))
                         .await
                 }
-                None => child.run(messages).await,
+                (None, None) => child.run(messages).await,
             };
             let (report, is_error, cancelled) = match outcome {
                 Ok(result) => {
