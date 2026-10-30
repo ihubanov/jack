@@ -1674,7 +1674,10 @@ impl Agent {
         };
         // The definitions this run sends. Without a selector this is the catalogue verbatim, so
         // the pre-#305 request is unchanged.
-        let advertised: Vec<ToolDefinition> = match &selection {
+        //
+        // #392: `mut`, because the set is rebuilt from the LIVE loaded set before every step —
+        // `find_tools` and the direct-call hint both load a tool while the turn runs.
+        let mut advertised: Vec<ToolDefinition> = match &selection {
             Some(sel) => self
                 .tools
                 .iter()
@@ -1713,6 +1716,12 @@ impl Agent {
         // the fragment is stripped (never stored as text). One retry per run; if the model keeps
         // emitting markup, the cleaned turn is kept so the run still ends.
         let mut markup_retried = false;
+        // #392: how many times a direct call to each unloaded tool has been answered with the
+        // "loaded now, retry" promise this run. One retry is granted. A second call to the SAME
+        // tool that still finds it unadvertised is answered with the real state instead of
+        // another promise — a model cannot be left looping on a hint that never comes true.
+        // Reset per run, so the next user turn gets its own retry.
+        let mut hinted: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -1749,6 +1758,23 @@ impl Agent {
             // into a busy REPL surfaces at the next tool round even when it carries no id. The
             // insertion marks it delivered; the REPL decides later whether a follow-up turn runs.
             self.peek_queued_prompts(observer, &mut messages, &mut surfaced);
+
+            // #392: rebuild the advertised set from the selector's CURRENT loaded set. `selection`
+            // is the snapshot taken before the first model call; a tool loaded since (by
+            // `find_tools`, or by the direct-call hint that refused it) would otherwise stay
+            // unavailable — and unadvertised — for every remaining step of this same turn, so
+            // the promised retry could never succeed. `loaded_now` answers `None` for a selector
+            // that cannot report live state, and the snapshot is then kept unchanged.
+            if let Some(selector) = self.selector.as_ref() {
+                if let Some(loaded) = selector.loaded_now() {
+                    advertised = self
+                        .tools
+                        .iter()
+                        .filter(|def| loaded.contains(&def.name))
+                        .cloned()
+                        .collect();
+                }
+            }
 
             let quirks = self.provider.quirks();
             // The stream plan keys on the definitions actually sent: a turn whose deferred set is
@@ -1984,7 +2010,14 @@ impl Agent {
                             // §11.5 (#303 S1): while the directive is armed, the gate refuses
                             // tools that do the work here (reads included). A hand-off stands it
                             // down.
-                            self.run_tool_guarded(&id, &name, &input, selection.as_ref(), observer)
+                            self.run_tool_guarded(
+                                &id,
+                                &name,
+                                &input,
+                                selection.as_ref(),
+                                observer,
+                                &mut hinted,
+                            )
                                 .await
                         }
                     };
@@ -2201,6 +2234,7 @@ impl Agent {
         input: &Value,
         selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
+        hinted: &mut std::collections::HashMap<String, u32>,
     ) -> ToolOutput {
         // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
         // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
@@ -2243,9 +2277,44 @@ impl Agent {
         // send is refused as a validation error that names the fix. The selector loads the tool
         // as it answers, so the model's retry on the next step succeeds — the safety net: the
         // turn is corrected, never stalled.
+        //
+        // #392: "did not send" is judged against the LIVE loaded set, not the turn-start
+        // snapshot in `sel`. A tool loaded earlier in this same turn — by `find_tools`, or by
+        // this very hint — is advertised on the step that follows, so calling it must now run.
+        // `loaded_now` answers `None` for a selector that cannot report live state, and the
+        // snapshot's answer is then used unchanged.
         if let (Some(selector), Some(sel)) = (self.selector.as_ref(), selection) {
-            if !sel.is_loaded(name) {
+            let live = selector.loaded_now();
+            let is_loaded = match &live {
+                Some(loaded) => loaded.contains(name),
+                None => sel.is_loaded(name),
+            };
+            if !is_loaded {
                 if let Some(hint) = selector.direct_call_hint(name) {
+                    // #392: one retry per tool per run. The first refusal promises a retry and
+                    // loads the tool; a second refusal on the SAME tool means the promise did
+                    // not come true, so repeating it would hand the model an endless loop.
+                    // Report the real state instead and stop promising.
+                    let grants = hinted.entry(name.to_string()).or_insert(0);
+                    *grants += 1;
+                    if *grants > 1 {
+                        let state = match &live {
+                            Some(loaded) if loaded.contains(name) => {
+                                format!("`{name}` is loaded but its schema was not advertised")
+                            }
+                            Some(_) => format!("`{name}` is still not loaded after find_tools"),
+                            None => format!("`{name}` is not loaded"),
+                        };
+                        return ToolOutput {
+                            content: format!(
+                                "InputValidationError: {state} — this call cannot succeed in this \
+                                 turn. Do not retry `{name}`; use another tool or answer without it."
+                            ),
+                            blocks: None,
+                            transcript: None,
+                            is_error: true,
+                        };
+                    }
                     return ToolOutput {
                         content: format!("InputValidationError: {hint}"),
                         blocks: None,
@@ -10954,20 +11023,38 @@ mod tests {
     /// (§7 #305) can be asserted without a judge.
     struct ScriptedSelector {
         loaded: Vec<String>,
+        /// The LIVE loaded set (#392). `begin_turn` freezes `loaded` into the snapshot the turn
+        /// starts with; `direct_call_hint` loads the tool it refuses, exactly as the real
+        /// selector does, so a test can drive a load that happens mid-turn.
+        live: Mutex<Vec<String>>,
         stubs: String,
         begins: Mutex<Vec<String>>,
         used: Mutex<Vec<String>>,
         ends: Mutex<usize>,
+        /// A name whose hint LIES: it refuses and promises a retry but never loads (#392's
+        /// failing-server case), so the promise can never come true and only the loop bound
+        /// stops the model retrying forever.
+        stubborn: Option<String>,
     }
 
     impl ScriptedSelector {
         fn new(loaded: &[&str], stubs: &str) -> Arc<Self> {
+            Self::build(loaded, stubs, None)
+        }
+
+        fn stubborn(loaded: &[&str], stubs: &str, name: &str) -> Arc<Self> {
+            Self::build(loaded, stubs, Some(name.to_string()))
+        }
+
+        fn build(loaded: &[&str], stubs: &str, stubborn: Option<String>) -> Arc<Self> {
             Arc::new(Self {
                 loaded: loaded.iter().map(|s| (*s).to_string()).collect(),
+                live: Mutex::new(loaded.iter().map(|s| (*s).to_string()).collect()),
                 stubs: stubs.to_string(),
                 begins: Mutex::new(Vec::new()),
                 used: Mutex::new(Vec::new()),
                 ends: Mutex::new(0),
+                stubborn,
             })
         }
     }
@@ -10988,8 +11075,24 @@ mod tests {
         }
 
         fn direct_call_hint(&self, name: &str) -> Option<String> {
-            (name == "web_search")
-                .then(|| format!("`{name}` is not loaded this turn — call find_tools, then retry"))
+            // The real selector loads the tool as it answers (#305), which is what makes the
+            // promised retry possible — and what #392 then has to make observable mid-turn.
+            if name == "web_search" {
+                if self.stubborn.as_deref() == Some(name) {
+                    // Refuse and promise, but never load: the promise cannot come true.
+                    return Some(format!("`{name}` is not loaded this turn — call find_tools, then retry"));
+                }
+                let mut live = self.live.lock_ok();
+                if !live.iter().any(|n| n == name) {
+                    live.push(name.to_string());
+                }
+                return Some(format!("`{name}` is not loaded this turn — call find_tools, then retry"));
+            }
+            None
+        }
+
+        fn loaded_now(&self) -> Option<std::collections::BTreeSet<String>> {
+            Some(self.live.lock_ok().iter().cloned().collect())
         }
 
         fn end_turn(&self) {
@@ -11130,5 +11233,183 @@ mod tests {
             .unwrap_or_default();
         assert!(result.contains("InputValidationError"), "{result}");
         assert!(result.contains("find_tools"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn tool_loaded_mid_turn_is_callable_on_the_next_step() {
+        // #392: the refused call loads `web_search` mid-turn (as `find_tools` does). The NEXT step
+        // of the SAME turn must call it — not be refused again off the snapshot — and its schema
+        // must reach that step's request.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"rust"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c2".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"rust again"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let selector = ScriptedSelector::new(&["read_file"], "");
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), web_search_tool()],
+            Box::new(RecordingRunner {
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        // The first call was refused, the second went through: the load took effect in-turn.
+        assert_eq!(
+            calls.lock_ok().as_slice(),
+            ["web_search"],
+            "the mid-turn load did not make the retry callable"
+        );
+
+        // Step 1 (the refusal) advertises only the turn's snapshot; step 2 (the retry) advertises
+        // the newly loaded tool, so the model can actually call it.
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "expected refusal, retry, then end");
+        let names = |i: usize| -> Vec<String> {
+            requests
+                .get(i)
+                .map(|r| r.tools.iter().map(|t| t.name.clone()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(names(0), ["read_file"], "step 1 carries the snapshot");
+        assert!(
+            names(1).contains(&"web_search".to_string()),
+            "step 2 must advertise the tool loaded mid-turn, got {:?}",
+            names(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hint_that_never_loads_stops_promising_after_one_retry() {
+        // #392: bound the hint. A selector whose hint promises a retry but never actually loads
+        // the tool (the failing-server case) must not be able to loop the model. The first
+        // refusal promises; the second on the SAME tool reports the real state and refuses to
+        // promise again. No tool call ever reaches the runner.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"one"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c2".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"two"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let selector = ScriptedSelector::stubborn(&["read_file"], "", "web_search");
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), web_search_tool()],
+            Box::new(RecordingRunner {
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        // Neither call ran: the tool never loaded, so neither attempt could succeed.
+        assert!(
+            calls.lock_ok().is_empty(),
+            "a never-loading hint must not let a call reach the runner, got {:?}",
+            calls.lock_ok()
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "expected refusal, bounded error, then end");
+
+        let tool_text = |i: usize| -> String {
+            requests
+                .get(i)
+                .and_then(|r| r.messages.last())
+                .map(|m| format!("{:?}", m.content))
+                .unwrap_or_default()
+        };
+
+        // Step 2 shows the first refusal: it offers the retry.
+        assert!(
+            tool_text(1).contains("find_tools"),
+            "the first refusal should offer the retry, got {:?}",
+            tool_text(1)
+        );
+        // Step 3 shows the second refusal: no promise, and the real state named.
+        let bounded = tool_text(2);
+        assert!(
+            !bounded.contains("then retry"),
+            "the second refusal must not promise another retry, got {bounded:?}"
+        );
+        assert!(
+            bounded.contains("web_search") && bounded.contains("not loaded"),
+            "the bounded error must name the real state, got {bounded:?}"
+        );
     }
 }

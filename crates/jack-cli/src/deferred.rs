@@ -99,6 +99,10 @@ impl ToolSelector for DeferredSelector {
         self.state.direct_call_hint(name)
     }
 
+    fn loaded_now(&self) -> Option<std::collections::BTreeSet<String>> {
+        Some(self.state.loaded())
+    }
+
     fn end_turn(&self) {
         self.state.end_turn();
     }

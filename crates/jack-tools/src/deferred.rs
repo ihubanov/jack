@@ -517,6 +517,17 @@ impl DeferredState {
         inner.pool.iter().find(|t| t.name == name).cloned()
     }
 
+    /// The names currently loaded, re-read mid-turn (#392).
+    ///
+    /// [`DeferredState::begin_request`] hands back a `Selection` snapshot, but `load` and
+    /// `direct_call_hint` mutate the loaded set while a turn is running. A caller that keeps
+    /// only the snapshot would treat a tool it just loaded as unadvertised for the rest of the
+    /// turn, so core re-reads through here before each step's request.
+    #[must_use]
+    pub fn loaded(&self) -> BTreeSet<String> {
+        self.lock().loaded.clone()
+    }
+
     /// Score `request` and preload, once per `key`.
     ///
     /// Calling twice with the same `key` is a no-op the second time: a request rebuilt within
