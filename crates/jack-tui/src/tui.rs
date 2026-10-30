@@ -345,7 +345,9 @@ impl AgentTranscript {
         if message.is_empty() {
             return;
         }
-        let body = render_markdown(message, theme);
+        // The production renderer (T-29); `render_markdown` is `#[cfg(test)]`-only. The agent
+        // view keeps no block cache by design, so hand it a throwaway one.
+        let body = render_markdown_cached(message, theme, &mut MarkdownCache::default());
         if body.is_empty() {
             return;
         }
