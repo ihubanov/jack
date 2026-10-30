@@ -199,17 +199,27 @@ pub(crate) fn scan(text: &str) -> Scan {
                             out.calls.push(call);
                             i = end;
                         }
-                        // A malformed invoke: drop its open tag and let the body's stray
-                        // `parameter` tags mark the block malformed as the scan continues.
+                        // An unterminated invoke swallows the rest of the block: whatever
+                        // followed its open tag is the call's body, never visible prose.
                         None => {
                             out.malformed = true;
-                            i = tag.end;
+                            break;
                         }
                     },
-                    // A close tag or a `parameter` outside an `invoke` is a fragment.
-                    (true, "invoke") | (_, "parameter") => {
+                    // A close tag outside an `invoke` is a stray fragment; skip it alone.
+                    (true, _) => {
                         out.malformed = true;
                         i = tag.end;
+                    }
+                    // A `parameter` outside an `invoke` is the observed leak: a truncated
+                    // call whose open tag never closed. Its value is call payload, not text.
+                    (false, "parameter") => {
+                        out.malformed = true;
+                        match read_until_close(text, tag.end, "parameter") {
+                            Some((_, end)) => i = end,
+                            // No close beneath it: the rest of the block is its value.
+                            None => break,
+                        }
                     }
                     _ => {
                         out.cleaned.push('<');
@@ -298,6 +308,15 @@ mod tests {
         assert!(scan.malformed);
         assert!(!scan.cleaned.contains("<invoke"));
         assert!(!scan.cleaned.contains("<parameter"));
+        assert_eq!(scan.cleaned, "tail ");
+    }
+
+    #[test]
+    fn an_unterminated_invoke_drops_the_rest_of_the_block() {
+        // No closing tag at all: the body is call payload, so none of it may reach the text.
+        let text = "tail <invoke name=\"bash\">rm -rf /";
+        let scan = scan(text);
+        assert!(scan.malformed);
         assert_eq!(scan.cleaned, "tail ");
     }
 
