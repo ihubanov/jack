@@ -6633,6 +6633,171 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
     }
 }
 
+/// The transcript pane WITHOUT the always-on status block — the rows above the first `⇢ agent:`
+/// row. Every live agent keeps drawing its own status row (name, brief, tool count, last tool
+/// line) whatever view is open, and that row carries the same marker strings the transcripts do.
+/// A whole-frame `contains` therefore grades the status block, not the transcript the view claims
+/// to be showing: it reports a leak when there is none, and it greens a marker wait before the
+/// marker was ever drawn into the pane.
+fn transcript_pane(grid: &str) -> String {
+    grid.lines()
+        .take_while(|line| !line.trim_start().starts_with("\u{21e2} agent:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// ACCEPT #387 slice 2 — `shift+↓` cycles main → agent A → agent B → main while BOTH agents are
+/// still RUNNING; each view renders THAT agent's own stream under its header; main keeps
+/// collecting while another view is open and its output is present on return; `Esc` returns from
+/// any view.
+#[test]
+fn accept_387_cycles_agent_views_and_returns_to_main() {
+    let _serial = pty_lock();
+    const MAIN_MARK: &str = "MAIN_DURING_AGENT_VIEW";
+    const AGENT_A_MARK: &str = "AGENT_A_TOOL_MARK";
+    const AGENT_B_MARK: &str = "AGENT_B_TOOL_MARK";
+    // Each child makes one Read call whose argument carries a unique marker, then is HELD: the
+    // agent stays live (its row says `running` and its transcript grows) for the whole gate.
+    let child_script = |mark: &str| {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": format!("/tmp/{mark}") }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(20)),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            // Held, so the lead's final output arrives while an agent view is on screen.
+            GatewayReply::held(text_turn_body(MAIN_MARK), Duration::from_secs(4)),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script(AGENT_A_MARK)),
+            ("child-b".to_string(), child_script(AGENT_B_MARK)),
+        ],
+    });
+    let home = private_home("387-cycle");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+
+    // Both children are live: each made its tool call, so both rows and transcripts exist.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let log = log.lock().unwrap();
+            log.child_calls("child-a") >= 1
+                && log.child_calls("child-b") >= 1
+                && s.grid_text()
+                    .lines()
+                    .filter(|l| l.contains("\u{21e2} agent:"))
+                    .count()
+                    == 2
+        }),
+        "the two scripted agents never both went live:\n{}",
+        sess.grid_text()
+    );
+
+    // main -> agent A (`shift+↓` is CSI 1;2B).
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("agent 1/2")),
+        "shift+down did not open the first agent view:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| transcript_pane(&s.grid_text()).contains(AGENT_A_MARK)),
+        "the first agent's own output is not in its view:\n{}",
+        sess.grid_text()
+    );
+    let a = transcript_pane(&sess.grid_text());
+    assert!(
+        a.contains("running"),
+        "A's header does not say the agent is running:\n{a}"
+    );
+    assert!(
+        !a.contains(AGENT_B_MARK),
+        "A's view showed B's transcript:\n{a}"
+    );
+
+    // agent A -> agent B
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("agent 2/2") && transcript_pane(&grid).contains(AGENT_B_MARK)
+        }),
+        "the second agent's view did not open with its own output:\n{}",
+        sess.grid_text()
+    );
+    let b = transcript_pane(&sess.grid_text());
+    assert!(
+        !b.contains(AGENT_A_MARK),
+        "B's view showed A's transcript:\n{b}"
+    );
+
+    // Main keeps collecting while B is on screen: the lead's reply is held server-side, so after
+    // the hold expires its text must still NOT be drawn into the agent view.
+    std::thread::sleep(Duration::from_millis(4500));
+    let still_b = transcript_pane(&sess.grid_text());
+    assert!(
+        !still_b.contains(MAIN_MARK),
+        "main's output was drawn into the agent view:\n{still_b}"
+    );
+
+    // agent B -> main: the ring wraps, and main's output produced meanwhile is there.
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("agent 2/2")),
+        "cycling past the last agent did not return to main:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(MAIN_MARK)),
+        "main's output produced while another view was open is missing on return:\n{}",
+        sess.grid_text()
+    );
+    let main = transcript_pane(&sess.grid_text());
+    assert!(
+        !main.contains(AGENT_A_MARK) && !main.contains(AGENT_B_MARK),
+        "an agent's stream leaked into main's transcript:\n{main}"
+    );
+
+    // Esc returns from ANY view: open A and escape, then open B and escape.
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("agent 1/2")),
+        "re-opening A failed:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("agent 1/2")),
+        "Esc did not return from A:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[1;2B");
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("agent 2/2")),
+        "re-opening B failed:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("agent 2/2")),
+        "Esc did not return from B:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.

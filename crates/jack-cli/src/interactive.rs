@@ -929,6 +929,11 @@ pub async fn run_interactive(
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
+    // #387: the key reader cycles the agent view, asks whether one is open (to route Esc), and
+    // returns to main without touching the lead's transcript.
+    let agent_cycle_ui = Arc::clone(&ui);
+    let agent_main_ui = Arc::clone(&ui);
+    let agent_query_ui = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
@@ -1050,6 +1055,10 @@ pub async fn run_interactive(
         // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
         move || card_pager_ui.toggle_card_pager(),
         move || card_pager_query.card_pager_open(),
+        // #387: cycle the transcript pane through the active agents and back to main.
+        move |delta| agent_cycle_ui.cycle_agent(delta),
+        move || agent_main_ui.to_main(),
+        move || agent_query_ui.agent_view_open(),
         // #358: `tab` / `shift+tab` move the block-focus marker and `enter`/`esc` use it. The
         // renderer owns which rows are collapsible, so the reader only forwards the intent.
         move |key| block_ui.block_key(key),
@@ -2202,6 +2211,10 @@ fn to_keymap_key(
         KeyCode::BackTab => Some(Key::SHIFT_TAB),
         KeyCode::Tab if shift => Some(Key::SHIFT_TAB),
         KeyCode::Tab => Some(Key::TAB),
+        // #387: shift+arrows are the agent-cycle bindings, so they must resolve through the table
+        // instead of falling through to the raw shift+arrow scroll path.
+        KeyCode::Up if shift => Some(Key::SHIFT_UP),
+        KeyCode::Down if shift => Some(Key::SHIFT_DOWN),
         _ => None,
     };
     if named.is_some() {
@@ -2354,7 +2367,8 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C>(
+#[allow(clippy::too_many_arguments)]
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -2371,6 +2385,9 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C>(
     on_thinking: R,
     on_card_pager: U,
     card_pager_open: V,
+    on_agent_cycle: X,
+    on_agent_main: Y,
+    agent_view_open: Z,
     on_block_key: W,
     on_cancel_selection: C,
 ) where
@@ -2387,6 +2404,9 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C>(
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
     C: Fn() -> bool + Send + 'static,
+    X: Fn(isize) + Send + 'static,
+    Y: Fn() + Send + 'static,
+    Z: Fn() -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -2574,6 +2594,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C>(
                         Some(ComposerKey::StopAgents) => {
                             let _ = tx.send(InputEvent::StopAgents);
                         }
+                        // #387: `shift+↓`/`shift+↑` cycle main → agent 1 → … → agent n → main.
+                        Some(ComposerKey::NextAgent) => on_agent_cycle(1),
+                        Some(ComposerKey::PrevAgent) => on_agent_cycle(-1),
+                        // #387: `esc` returns from ANY agent view to main — BEFORE the pager and
+                        // turn-interrupt arms, so a view the operator is reading always closes.
+                        Some(ComposerKey::Interrupt) if agent_view_open() => on_agent_main(),
                         // #319: while the card pager is open, `esc` closes it rather than
                         // interrupting a turn the operator cannot see.
                         Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),

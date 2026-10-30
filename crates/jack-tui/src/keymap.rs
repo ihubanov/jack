@@ -59,6 +59,10 @@ pub enum KeyCode {
     Esc,
     /// Tab.
     Tab,
+    /// Arrow up (#387).
+    Up,
+    /// Arrow down (#387).
+    Down,
     /// A character key, with the modifiers on [`Key`] deciding what it means.
     Char(char),
 }
@@ -76,8 +80,9 @@ pub struct Key {
     pub ctrl: bool,
     /// Alt / meta modifier.
     pub alt: bool,
-    /// Shift modifier. Only meaningful on [`KeyCode::Tab`] (`shift+tab`); character keys carry
-    /// their case instead, which is how terminals report them.
+    /// Shift modifier. Meaningful on [`KeyCode::Tab`] (`shift+tab`) and on the arrows (`shift+↑` /
+    /// `shift+↓`, the #387 agent cycle); character keys carry their case instead, which is how
+    /// terminals report them.
     pub shift: bool,
 }
 
@@ -91,6 +96,20 @@ impl Key {
     /// Shift+Tab (back-tab) — the "allow all edits this session" option on the dialog.
     pub const SHIFT_TAB: Self = Self {
         code: KeyCode::Tab,
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+    /// Shift+Up — the previous agent view / back to main (#387).
+    pub const SHIFT_UP: Self = Self {
+        code: KeyCode::Up,
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+    /// Shift+Down — the next agent view (#387).
+    pub const SHIFT_DOWN: Self = Self {
+        code: KeyCode::Down,
         ctrl: false,
         alt: false,
         shift: true,
@@ -161,6 +180,8 @@ impl Key {
             "enter" | "return" => KeyCode::Enter,
             "esc" | "escape" => KeyCode::Esc,
             "tab" | "backtab" => KeyCode::Tab,
+            "up" => KeyCode::Up,
+            "down" => KeyCode::Down,
             _ => {
                 let mut chars = base.chars();
                 let c = chars.next()?;
@@ -174,7 +195,7 @@ impl Key {
                 })
             }
         };
-        if shift && !matches!(code, KeyCode::Tab) {
+        if shift && !matches!(code, KeyCode::Tab | KeyCode::Up | KeyCode::Down) {
             return None;
         }
         // `backtab` is the same binding as `shift+tab`.
@@ -197,6 +218,10 @@ impl Key {
             KeyCode::Esc if !self.ctrl && !self.alt => "esc".to_string(),
             KeyCode::Tab if self.shift => "shift+\u{21e5}".to_string(),
             KeyCode::Tab => "\u{21e5}".to_string(),
+            KeyCode::Up if self.shift => "shift+\u{2191}".to_string(),
+            KeyCode::Down if self.shift => "shift+\u{2193}".to_string(),
+            KeyCode::Up => "\u{2191}".to_string(),
+            KeyCode::Down => "\u{2193}".to_string(),
             KeyCode::Enter => "enter".to_string(),
             KeyCode::Esc => "esc".to_string(),
             KeyCode::Char(c) => {
@@ -278,6 +303,10 @@ pub enum ComposerKey {
     /// A background child is detached by design (cancelling the turn never kills it), so it needs
     /// its own stop. `Esc`/`Ctrl-C` remain the turn's interrupt; this is a separate intent.
     StopAgents,
+    /// `Shift+Down` — cycle to the next active agent's view (#387), wrapping through main.
+    NextAgent,
+    /// `Shift+Up` — cycle to the previous active agent's view (#387), wrapping through main.
+    PrevAgent,
 }
 
 impl ComposerKey {
@@ -295,6 +324,8 @@ impl ComposerKey {
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
             "toggle-card-pager" | "toggle_card_pager" => Some(Self::ToggleCardPager),
             "stop-agents" | "stop_agents" => Some(Self::StopAgents),
+            "next-agent" | "next_agent" => Some(Self::NextAgent),
+            "prev-agent" | "prev_agent" => Some(Self::PrevAgent),
             _ => None,
         }
     }
@@ -392,6 +423,8 @@ impl Keymap {
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
                 (Key::CTRL_G, ComposerKey::ToggleCardPager),
                 (Key::CTRL_K, ComposerKey::StopAgents),
+                (Key::SHIFT_DOWN, ComposerKey::NextAgent),
+                (Key::SHIFT_UP, ComposerKey::PrevAgent),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),
@@ -616,6 +649,28 @@ mod tests {
     fn shift_tab_cycles_the_permission_mode() {
         assert_eq!(composer_key(Key::SHIFT_TAB), Some(ComposerKey::CycleMode));
         assert_eq!(composer_key(Key::TAB), None);
+    }
+
+    /// #387: `shift+↓` / `shift+↑` cycle the agent views on the composer, are parseable as user
+    /// overrides, and are never dialog bindings. `Esc` keeps its table meaning — the key reader
+    /// routes it to main BEFORE the interrupt when a view is open.
+    #[test]
+    fn shift_arrows_cycle_agent_views() {
+        assert_eq!(composer_key(Key::SHIFT_DOWN), Some(ComposerKey::NextAgent));
+        assert_eq!(composer_key(Key::SHIFT_UP), Some(ComposerKey::PrevAgent));
+        assert_eq!(
+            ComposerKey::parse("next-agent"),
+            Some(ComposerKey::NextAgent)
+        );
+        assert_eq!(
+            ComposerKey::parse("prev-agent"),
+            Some(ComposerKey::PrevAgent)
+        );
+        assert_eq!(Key::parse("shift+down"), Some(Key::SHIFT_DOWN));
+        assert_eq!(Key::parse("shift+up"), Some(Key::SHIFT_UP));
+        assert_eq!(Key::SHIFT_DOWN.label(), "shift+\u{2193}");
+        assert_eq!(dialog_key(Key::SHIFT_DOWN), None);
+        assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));
     }
 
     /// T-40: the cycle moves between exactly the two modes that have a real engine meaning, and

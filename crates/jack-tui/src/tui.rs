@@ -289,6 +289,31 @@ impl AgentRow {
 /// operator reads first and the full output is still in the session log.
 const AGENT_OUTPUT_CAP: usize = 200;
 
+/// Which conversation the transcript pane shows (#387). An **agent id, not an index**: the agent
+/// list is append-only and a row may vanish, so toggling on an index would silently retarget the
+/// view. A vanished id degrades to main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum View {
+    /// The lead's (operator-facing) transcript.
+    Main,
+    /// One sub-agent's own transcript, by spawn id.
+    Agent(String),
+}
+
+/// The scroll/follow state that belongs to ONE view (#387): main and each agent have their own, so
+/// switching views preserves where each was reading. The fields mirror the `TuiUi` ones `draw`,
+/// the scroll methods and the jump-to-live pill already use; a view switch loads them in memory and
+/// the existing code then operates on the active view unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+struct ViewState {
+    /// Absolute wrapped-row offset from the top; `None` follows the live tail.
+    scroll: Option<usize>,
+    /// Output arrived while this view was pinned — raises the pill.
+    unseen: bool,
+    /// The conversation version the last frame of this view saw.
+    seen_version: u64,
+}
+
 /// One active agent's **own** transcript (#387), captured from the child's stream so the agent
 /// cycle view can render it on demand. It is deliberately independent of the lead's transcript:
 /// a child's text is never folded into main's conversation (the #180 folded-report contract).
@@ -308,6 +333,10 @@ struct AgentTranscript {
     thinking_start: usize,
     /// The header row index of each child tool call, so its result lands beneath it.
     tool_rows: HashMap<String, usize>,
+    /// Bumped on every captured change, so the view can tell "new output arrived while pinned".
+    version: u64,
+    /// This view's own scroll/follow state (#387).
+    state: ViewState,
 }
 
 impl AgentTranscript {
@@ -368,6 +397,7 @@ impl AgentTranscript {
             self.lines.truncate(self.assistant_start);
         }
         self.lines.extend(out);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Re-render the reasoning buffer in place, dimmed (T-24), expanded so the view shows what the
@@ -389,6 +419,7 @@ impl AgentTranscript {
             self.lines.truncate(self.thinking_start);
         }
         self.lines.extend(lines);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Commit a tool call header row (the same one-line summary the pinned tree uses) and remember
@@ -402,6 +433,7 @@ impl AgentTranscript {
         self.tool_rows
             .insert(call_id.to_string(), self.lines.len() - 1);
         self.assistant_start = self.lines.len();
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Append a tool call's result beneath its header. The call header is the last row of the
@@ -418,6 +450,7 @@ impl AgentTranscript {
         self.lines
             .extend(agent_output_lines(content, is_error, theme));
         self.assistant_start = self.lines.len();
+        self.version = self.version.wrapping_add(1);
     }
 }
 
@@ -683,6 +716,11 @@ pub struct TuiUi<B: Backend> {
     /// agent that finishes stays here until the next user turn (its row does the same); a vanished
     /// id simply falls back to main.
     agent_transcripts: Mutex<BTreeMap<String, AgentTranscript>>,
+    /// Which conversation the transcript pane shows (#387): main or one agent, by spawn id.
+    view: Mutex<View>,
+    /// Main's scroll/follow state while an agent view is open (#387) — saved on entry and restored
+    /// on return, so switching never moves where the operator was reading.
+    main_state: Mutex<ViewState>,
     /// The permission dialog currently awaiting an answer, if any (#75) — drawn as an overlay.
     pending_dialog: Mutex<Option<PermissionDialog>>,
     /// Scripted answers for [`Ui::request_permission`], drained in order (#75/#77). The live key
@@ -827,6 +865,8 @@ impl<B: Backend> TuiUi<B> {
             card_pager_scroll: Mutex::new(0),
             agent_rows: Mutex::new(Vec::new()),
             agent_transcripts: Mutex::new(BTreeMap::new()),
+            view: Mutex::new(View::Main),
+            main_state: Mutex::new(ViewState::default()),
             pending_dialog: Mutex::new(None),
             scripted_decisions: Mutex::new(VecDeque::new()),
             scripted_trust: Mutex::new(VecDeque::new()),
@@ -1146,7 +1186,14 @@ impl<B: Backend> TuiUi<B> {
                     // #358: a click on a collapsible row toggles THAT block — it is a control, not
                     // text to drag-select, so the press is consumed here rather than starting a
                     // selection. The click also parks the keyboard focus on the block it toggled.
-                    if let Some(block) = self.block_at(point.line) {
+                    // #387: block indices address MAIN's tables, so they are never consulted while
+                    // an agent transcript is on screen.
+                    let block = if self.agent_view_open() {
+                        None
+                    } else {
+                        self.block_at(point.line)
+                    };
+                    if let Some(block) = block {
                         *self.focus.lock().unwrap() = Some(block);
                         self.toggle_block(block);
                         return;
@@ -2626,6 +2673,139 @@ impl<B: Backend> TuiUi<B> {
         self.card_pager.lock().unwrap().is_some()
     }
 
+    /// Whether an agent transcript is on screen (#387) — the key reader routes Esc to main
+    /// **before** the turn interrupt when this is true, so Esc always returns from any view.
+    #[must_use]
+    pub fn agent_view_open(&self) -> bool {
+        matches!(*self.view.lock().unwrap(), View::Agent(_))
+    }
+
+    /// Cycle the view through the active-agent ring (#387): `main → agent 1 → … → agent n → main`
+    /// for `delta > 0`, the reverse for `delta < 0`. A ring with no agents is a no-op.
+    pub fn cycle_agent(&self, delta: isize) {
+        let ids: Vec<String> = self
+            .agent_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.agent_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self.view.lock().unwrap().clone();
+        let next = match current {
+            View::Main if delta > 0 => View::Agent(ids[0].clone()),
+            View::Main => View::Agent(ids.last().unwrap().clone()),
+            View::Agent(id) => match ids.iter().position(|x| *x == id) {
+                Some(i) => {
+                    let n = ids.len() as isize;
+                    let ni = i as isize + delta;
+                    if (0..n).contains(&ni) {
+                        View::Agent(ids[ni as usize].clone())
+                    } else {
+                        // Wrapping off either end of the ring lands on main.
+                        View::Main
+                    }
+                }
+                // The selected agent vanished: degrade to main.
+                None => View::Main,
+            },
+        };
+        self.switch_view(next);
+    }
+
+    /// Return to main's transcript (#387) — `Esc` from any view. A no-op when already on main.
+    pub fn to_main(&self) {
+        self.switch_view(View::Main);
+    }
+
+    /// Move the transcript pane to `next`, carrying each view's own scroll/follow state (#387).
+    fn switch_view(&self, next: View) {
+        {
+            let mut view = self.view.lock().unwrap();
+            if *view == next {
+                return;
+            }
+            let state = ViewState {
+                scroll: *self.scroll_offset.lock().unwrap(),
+                unseen: *self.unseen.lock().unwrap(),
+                seen_version: *self.seen_version.lock().unwrap(),
+            };
+            let loaded = match &*view {
+                View::Main => {
+                    *self.main_state.lock().unwrap() = state;
+                    match &next {
+                        View::Main => state,
+                        View::Agent(id) => self
+                            .agent_transcripts
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .map_or_else(ViewState::default, |t| t.state),
+                    }
+                }
+                View::Agent(id) => {
+                    if let Some(t) = self.agent_transcripts.lock().unwrap().get_mut(id) {
+                        t.state = state;
+                    }
+                    match &next {
+                        View::Main => *self.main_state.lock().unwrap(),
+                        View::Agent(next_id) => self
+                            .agent_transcripts
+                            .lock()
+                            .unwrap()
+                            .get(next_id)
+                            .map_or_else(ViewState::default, |t| t.state),
+                    }
+                }
+            };
+            *self.scroll_offset.lock().unwrap() = loaded.scroll;
+            *self.unseen.lock().unwrap() = loaded.unseen;
+            *self.seen_version.lock().unwrap() = loaded.seen_version;
+            // A selection's line indices mean the OLD conversation; carrying it would copy the
+            // wrong rows. Switching views drops it.
+            *self.selection.lock().unwrap() = None;
+            *view = next;
+        }
+        self.draw();
+    }
+
+    /// The agent view's header (#387): which agent, of how many, what it is doing, and the live
+    /// keys that move on. Read from the live keymap so a rebound key never advertises a dead one
+    /// (T-50). Falls back to main's chrome if the id has vanished.
+    fn agent_header(&self, id: &str) -> String {
+        let agents = self.agent_rows.lock().unwrap().clone();
+        let Some(index) = agents.iter().position(|a| a.agent_id == id) else {
+            return self.header.lock().unwrap().clone();
+        };
+        let agent = &agents[index];
+        let state = match agent.finished {
+            None => "running",
+            Some(true) => "done",
+            Some(false) => "failed",
+        };
+        let keymap = self.keymap.lock().unwrap();
+        let next = keymap
+            .composer_binding(ComposerKey::NextAgent)
+            .map_or_else(String::new, |k| k.label());
+        let prev = keymap
+            .composer_binding(ComposerKey::PrevAgent)
+            .map_or_else(String::new, |k| k.label());
+        let esc = keymap
+            .composer_binding(ComposerKey::Interrupt)
+            .map_or_else(String::new, |k| k.label());
+        format!(
+            "agent {}/{n} \u{b7} {} \u{b7} {} \u{b7} {} tools \u{b7} {state} \u{b7} {next}/{prev} \
+             cycle \u{b7} {esc} main \u{b7} input goes to main",
+            index + 1,
+            agent.kind,
+            agent.label,
+            agent.tools,
+            n = agents.len(),
+        )
+    }
+
     /// The pinned activity pane's rows (#319): running tool cards, then the sub-agent tree.
     /// Empty between tools, so the transcript recovers the rows instead of leaving a gap.
     fn activity_lines(&self, width: u16) -> Vec<Line<'static>> {
@@ -2877,7 +3057,23 @@ impl<B: Backend> TuiUi<B> {
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
         let mut term = self.terminal.lock().unwrap();
-        let transcript = self.transcript.lock().unwrap().clone();
+        // #387: the transcript pane renders the ACTIVE view. Main's rows are the default; an agent
+        // view renders that agent's own captured lines. A selected id that has vanished falls back
+        // to main (the key reader also resets the view on the next turn).
+        let view = self.view.lock().unwrap().clone();
+        let agent_lines = match &view {
+            View::Agent(id) => self
+                .agent_transcripts
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|t| (t.lines.clone(), t.version)),
+            View::Main => None,
+        };
+        let (transcript, agent_version) = match agent_lines {
+            Some((lines, version)) => (lines, Some(version)),
+            None => (self.transcript.lock().unwrap().clone(), None),
+        };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
         let turn_started = *self.turn_started.lock().unwrap();
@@ -2905,7 +3101,11 @@ impl<B: Backend> TuiUi<B> {
                 // #336: the full-detail view is where a finished tool's output is EXPANDED; the
                 // prompt screen keeps the collapsed header + hint. Expansion is applied here, to a
                 // copy, so the stored transcript (and the persisted log) is never truncated.
-                let expanded = self.expanded_transcript(&transcript);
+                let expanded = if agent_version.is_some() {
+                    transcript.clone()
+                } else {
+                    self.expanded_transcript(&transcript)
+                };
                 let decorated: Vec<Line<'static>> = expanded
                     .iter()
                     .map(|line| decorate_row(line.clone(), inner.width, &theme))
@@ -2992,8 +3192,13 @@ impl<B: Backend> TuiUi<B> {
             if !banner.is_empty() {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
             }
-            // The header (#190), dimmed chrome. Empty → a blank row (harmless).
-            let header = self.header.lock().unwrap().clone();
+            // The header (#190), dimmed chrome. Empty → a blank row (harmless). #387: an agent
+            // view replaces the session header with the agent's own (which agent, of how many,
+            // its brief/state, and the keys to move on), so the operator always knows the pane.
+            let header = match &view {
+                View::Agent(id) => self.agent_header(id),
+                View::Main => self.header.lock().unwrap().clone(),
+            };
             f.render_widget(
                 Paragraph::new(Span::styled(
                     header,
@@ -3023,7 +3228,16 @@ impl<B: Backend> TuiUi<B> {
             // measured prefix before them becomes the paragraph's own scroll offset, so the frame is
             // byte-for-byte the same as wrapping everything — for a slice whose size is the pane,
             // not the conversation.
-            let heights = self.heights(inner.width);
+            // #387: an agent transcript has its own height table (main's cache is keyed to main's
+            // content version), measured here; main keeps the cached path unchanged.
+            let heights: Vec<u16> = if agent_version.is_some() {
+                transcript
+                    .iter()
+                    .map(|line| wrapped_height(line, inner.width))
+                    .collect()
+            } else {
+                self.heights(inner.width)
+            };
             let total: usize = heights.iter().map(|h| *h as usize).sum();
             let view = inner.height as usize;
             let tail = total.saturating_sub(view);
@@ -3045,7 +3259,8 @@ impl<B: Backend> TuiUi<B> {
             // Output that arrived while the view is pinned raises the pill; the frame itself does
             // not move, because the offset above is absolute.
             {
-                let version = *self.transcript_version.lock().unwrap();
+                let version =
+                    agent_version.unwrap_or_else(|| *self.transcript_version.lock().unwrap());
                 let mut seen = self.seen_version.lock().unwrap();
                 if version != *seen {
                     let pinned = self.scroll_offset.lock().unwrap().is_some();
@@ -3064,11 +3279,16 @@ impl<B: Backend> TuiUi<B> {
             // #358: the keyboard focus marker sits on a collapsible block's first row. The glyph it
             // swaps in is the same width as the bullet it replaces, so the row's wrapped height —
             // measured above — does not change when focus moves.
-            let focus_start = self
-                .focus
-                .lock()
-                .unwrap()
-                .and_then(|focused| self.block_start(focused));
+            // #387: block focus/expansion indices address MAIN's runs and thinking blocks, so they
+            // are meaningless on an agent transcript — never mark a row there.
+            let focus_start = if agent_version.is_some() {
+                None
+            } else {
+                self.focus
+                    .lock()
+                    .unwrap()
+                    .and_then(|focused| self.block_start(focused))
+            };
             let window: Vec<Line<'static>> = transcript[start..end]
                 .iter()
                 .enumerate()
@@ -4462,6 +4682,14 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .retain(|id, _| live.contains(id));
+                // #387: a view left on an agent this turn removed falls back to main (and gets
+                // main's saved scroll back) instead of rendering an empty pane.
+                let current = self.view.lock().unwrap().clone();
+                if let View::Agent(id) = current {
+                    if !live.contains(&id) {
+                        self.switch_view(View::Main);
+                    }
+                }
                 self.seal_assistant_block();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
@@ -6046,6 +6274,139 @@ mod tests {
         assert!(
             !transcripts.contains_key("spawn-done"),
             "a finished agent's transcript outlived its turn"
+        );
+    }
+
+    /// #387 slice 2: `shift+↓` cycles main → agent 1 → agent 2 → main, each view renders THAT
+    /// agent's transcript under its own header, and main's own rows never appear in an agent view.
+    #[tokio::test]
+    async fn cycling_opens_each_agents_transcript_and_returns_to_main() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "MAIN_MARK".into(),
+        })
+        .await;
+        for (id, label, text) in [
+            ("spawn-a", "alpha", "AGENT_A_MARK"),
+            ("spawn-b", "beta", "AGENT_B_MARK"),
+        ] {
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "Explore".into(),
+                label: label.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AgentTextDelta {
+                agent_id: id.into(),
+                text: text.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AgentRoundFinished {
+                agent_id: id.into(),
+            })
+            .await;
+        }
+
+        ui.cycle_agent(1);
+        let first = frame(&ui);
+        assert!(
+            first.contains("agent 1/2"),
+            "the header names the first agent of two: \n{first}"
+        );
+        assert!(
+            first.contains("AGENT_A_MARK"),
+            "the first agent's transcript is not on screen: \n{first}"
+        );
+        assert!(
+            !first.contains("AGENT_B_MARK") && !first.contains("MAIN_MARK"),
+            "an agent view rendered another conversation: \n{first}"
+        );
+
+        ui.cycle_agent(1);
+        let second = frame(&ui);
+        assert!(
+            second.contains("agent 2/2") && second.contains("AGENT_B_MARK"),
+            "the second agent's view did not open: \n{second}"
+        );
+        assert!(
+            !second.contains("AGENT_A_MARK") && !second.contains("MAIN_MARK"),
+            "the second agent's view leaked another conversation: \n{second}"
+        );
+
+        // main -> A -> B -> main: the ring wraps.
+        ui.cycle_agent(1);
+        let back = frame(&ui);
+        assert!(
+            !back.contains("agent 1/2") && !back.contains("agent 2/2"),
+            "cycling past the last agent did not return to main: \n{back}"
+        );
+        assert!(
+            back.contains("MAIN_MARK") && !back.contains("AGENT_A_MARK"),
+            "main's transcript was not restored (or still held a child's text): \n{back}"
+        );
+    }
+
+    /// #387 slice 2: `Esc` (the `to_main` action) returns from any agent view, and `shift+↑` from
+    /// main wraps to the LAST agent. Main's scroll position survives a round trip.
+    #[tokio::test]
+    async fn esc_returns_from_any_view_and_main_scroll_is_restored() {
+        let ui = TuiUi::new(TestBackend::new(100, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Enough main rows that the pane is genuinely scrollable.
+        for i in 0..80 {
+            ui.emit(UiEvent::UserTurn {
+                turn: 1,
+                text: format!("MAIN_ROW_{i}"),
+            })
+            .await;
+        }
+        for (id, label, text) in [
+            ("spawn-a", "alpha", "AGENT_A_MARK"),
+            ("spawn-b", "beta", "AGENT_B_MARK"),
+        ] {
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "Explore".into(),
+                label: label.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AgentTextDelta {
+                agent_id: id.into(),
+                text: text.into(),
+            })
+            .await;
+        }
+        ui.scroll_up(5);
+        let pinned = *ui.scroll_offset.lock().unwrap();
+        assert!(
+            pinned.is_some(),
+            "the main view did not pin, so the restore arm could not be measured"
+        );
+
+        // shift+↑ from main wraps to the LAST agent.
+        ui.cycle_agent(-1);
+        let last = frame(&ui);
+        assert!(
+            last.contains("agent 2/2") && last.contains("AGENT_B_MARK"),
+            "shift+↑ did not wrap from main to the last agent: \n{last}"
+        );
+        // Esc from the last agent returns to main.
+        ui.to_main();
+        let restored = frame(&ui);
+        assert!(
+            !restored.contains("agent 2/2"),
+            "Esc did not return to main: \n{restored}"
+        );
+        assert!(
+            !restored.contains("AGENT_B_MARK"),
+            "main still rendered the agent's transcript: \n{restored}"
+        );
+        assert_eq!(
+            *ui.scroll_offset.lock().unwrap(),
+            pinned,
+            "main's scroll position was not restored after the round trip"
         );
     }
 
