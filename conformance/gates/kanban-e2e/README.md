@@ -1,4 +1,4 @@
-# Gate — end-to-end board read THROUGH Jack's own SAGE node (#191)
+# Gate — end-to-end board read AND write THROUGH Jack's own SAGE node (#191, #382)
 
 The kanban-to-node gate (`../kanban-node/`) is **unit-tested only**: it parses `turn.rs`, proves the
 `WIRE_BLOCK_TYPES` mirror, and applies the delivery mapping to a captured tool result — but **no
@@ -16,12 +16,12 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
    from the sentinel at runtime, never invented here.)
 2. **A task really exists on that node.** A seed task is created through the **node's own API** —
    never a process-local store (operator ruling `143cabe`).
-3. **Which write path.** `sage_task` can now write (create via `POST /v1/memory/submit`, advance
-   via `PUT /v1/memory/{id}/task-status`, #382), but this gate deliberately does not exercise it.
-   The seed goes through **the node's own auto-import**: a `pending-import.json` under Jack's SAGE
-   data root, which the node signs and submits with its OWN key at startup (`cmd/sage-gui`,
-   `autoImport`; `memory_type=task`, `task_status=planned`). That keeps the READ-delivery assertion
-   independent of the write path. The path used is printed either way.
+3. **Which write path seeds the READ leg.** The step-4 READ-delivery assertion is deliberately kept
+   independent of the write path: the seed goes through **the node's own auto-import** — a
+   `pending-import.json` under Jack's SAGE data root, which the node signs and submits with its OWN
+   key at startup (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). That is
+   the node's own API, not a second store (operator ruling `143cabe`). The write path gets its own
+   leg at step 6.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
@@ -29,6 +29,14 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
    recorded address and a FOREIGN listener answering there, `sage_backlog` must **REFUSE**, naming
    the foreign brain — never attach (`sage_node::node_is_jacks` requires a LIVE pid **and** a live
    port).
+6. **`sage_task` CREATE and ADVANCE are STORED on the node (#382).** `jack --invoke-tool sage_task`
+   creates a task (observed `POST /v1/memory/submit` with `memory_type:"task"`,
+   `task_status:"planned"`), advances the returned id to `in_progress` (observed
+   `PUT /v1/memory/{id}/task-status`), and a follow-up `sage_backlog` must list it under that id at
+   the advanced status. The write results only echo the request (`wire.rs::advance_task` inserts
+   `memory_id`/`task_status` client-side), so the board read back is the evidence; each call is its
+   own process, so the read-back is also a **persistence** witness — a later node still lists what
+   the writer stored.
 
 **No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
 time and recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
@@ -90,9 +98,10 @@ board; the model handed the raw task array; `ok` with no marker task; `ok` with 
 
 ## What this gate does NOT cover
 
-- **The task WRITE route through Jack.** This gate seeds via the node's own auto-import and does
-  not exercise `sage_task`; it asserts the READ delivery end-to-end. The write route itself is
-  pinned by `jack-sage`'s unit tests (#382) and observed on the bundled node.
+- **`done`/`dropped` on the board.** Step 6 advances to `in_progress` and asserts that status on
+  the read-back; whether the node keeps completed tasks on the open board is not asserted.
+- **Concurrent writers / idempotency on the live node.** The create route's permanent-idempotency
+  key is pinned by `jack-sage`'s unit tests, not exercised twice here.
 - **Exact assignee isolation across agents.** The seed and the read use the same agent key, so the
   board's `assignee = caller` filter is exercised for the same agent only.
 - **Tenancy / multi-agent / governance onboarding.**
