@@ -587,6 +587,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #399: a lead messages ONE named worker; the other worker sees nothing.
+    #[test]
+    fn messaging_one_worker_reaches_only_that_worker() {
+        let root = std::env::temp_dir().join(format!("jack-team-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bus = TeammateBus::new(&root, DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_clock(Box::new(FixedClock::new("2026-10-04T08:39:43.633Z")));
+
+        let out = bus.send("alpha", "stop soon", "wrap up and report");
+        assert!(!out.is_error, "{}", out.content);
+
+        let alpha = bus.inbox().read(DEFAULT_TEAM, "alpha").unwrap();
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(alpha[0].text, "wrap up and report");
+
+        let beta = bus.inbox().read(DEFAULT_TEAM, "beta").unwrap_or_default();
+        assert!(
+            beta.is_empty(),
+            "the other worker must not receive the message"
+        );
+        assert!(!bus.inbox().inbox_path(DEFAULT_TEAM, "beta").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn routing_result_matches_the_fixture() {
         let root = std::env::temp_dir().join(format!("jack-team-route-{}", std::process::id()));

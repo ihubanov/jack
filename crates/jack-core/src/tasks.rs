@@ -15,9 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use futures_util::task::AtomicWaker;
-use serde_json::Value;
+use jack_provider::ToolDefinition;
+use serde_json::{json, Value};
 
+use crate::agent::{ToolOutput, ToolRunner};
 use crate::MutexExt;
 
 /// The lifecycle state of one dispatched child.
@@ -94,6 +97,99 @@ impl TaskStatus {
     #[must_use]
     pub fn is_live(self) -> bool {
         matches!(self, Self::Running | Self::Stalled)
+    }
+}
+
+/// The model-facing name of the targeted stop tool (#399).
+pub const STOP_WORKER_TOOL_NAME: &str = "StopWorker";
+
+/// The `StopWorker` tool as advertised to the lead (#399): stop exactly ONE running worker,
+/// named by the label the lead sees (the spawn id is not visible to the model).
+#[must_use]
+pub fn stop_worker_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: STOP_WORKER_TOOL_NAME.into(),
+        description: "Stop ONE running worker and leave every other worker running. Name it \
+                      with `worker`: the label you gave it, or a unique fragment of that label. \
+                      Use this instead of stopping all background agents when only one is \
+                      finished, wrong, or no longer needed."
+            .into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "worker": {
+                    "type": "string",
+                    "description": "The label of the single worker to stop."
+                }
+            },
+            "required": ["worker"]
+        }),
+    }
+}
+
+/// A [`ToolRunner`] implementing `StopWorker` over the lead's [`TaskRegistry`] (#399).
+///
+/// Every other tool falls through to `inner`, so this runner can front the whole set. The stop
+/// cancels exactly the one resolved child; every other child keeps running.
+pub struct StopWorkerRunner {
+    tasks: Arc<TaskRegistry>,
+    inner: Option<Box<dyn ToolRunner>>,
+}
+
+impl StopWorkerRunner {
+    /// Build a runner over the lead's task registry.
+    pub fn new(tasks: Arc<TaskRegistry>) -> Self {
+        Self { tasks, inner: None }
+    }
+
+    /// Hand every non-`StopWorker` tool to `inner`.
+    pub fn with_inner(mut self, inner: Box<dyn ToolRunner>) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+}
+
+#[async_trait]
+impl ToolRunner for StopWorkerRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if tool != STOP_WORKER_TOOL_NAME {
+            return match &self.inner {
+                Some(inner) => inner.run(call_id, tool, input).await,
+                None => ToolOutput {
+                    content: format!("no tool runner configured; cannot run `{tool}`"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                },
+            };
+        }
+        let who = input
+            .get("worker")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match self.tasks.stop(who) {
+            Some(id) => ToolOutput {
+                content: format!(
+                    "stopped worker `{id}` (matched `{}`); every other worker is still running",
+                    who.trim()
+                ),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            },
+            None => ToolOutput {
+                content: format!(
+                    "no single running worker matches `{}`: nothing was stopped (the name is \
+                     unknown, already finished, or matches more than one worker — pass a more \
+                     specific label)",
+                    who.trim()
+                ),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            },
+        }
     }
 }
 
@@ -445,6 +541,53 @@ impl TaskRegistry {
         }
     }
 
+    /// Stop ONE worker, named by id or by the label the lead sees (#399).
+    ///
+    /// This is the primitive behind the `StopWorker` tool: the lead cannot see a spawn id, so the
+    /// label (or a unique fragment of it) is the handle it actually has.
+    ///
+    /// The CLI's stop-all cancels every child at once, which is the wrong instrument for a lead
+    /// running two: the failed one is stopped and the other must keep going. Resolution is by
+    /// registry id, then by an exact label match, then by a substring that names exactly one live
+    /// child — the model cannot see the spawn id, so the label is the handle it has; two matches
+    /// is a refusal, never a guess at which worker to kill. Returns the stopped id, or `None`
+    /// when nothing live matched (an already-finished child has nothing left to carry on).
+    #[must_use]
+    pub fn stop(&self, who: &str) -> Option<String> {
+        let who = who.trim();
+        if who.is_empty() {
+            return None;
+        }
+        let id = {
+            let entries = self.entries.lock_ok();
+            let live: Vec<&TaskEntry> = entries
+                .iter()
+                .filter(|entry| entry.status.is_live())
+                .collect();
+            if let Some(entry) = live.iter().find(|entry| entry.id == who) {
+                Some(entry.id.clone())
+            } else if let Some(entry) = live
+                .iter()
+                .find(|entry| entry.label().eq_ignore_ascii_case(who))
+            {
+                Some(entry.id.clone())
+            } else {
+                let needle = who.to_ascii_lowercase();
+                let mut hits = live
+                    .iter()
+                    .filter(|entry| entry.label().to_ascii_lowercase().contains(&needle))
+                    .map(|entry| entry.id.clone());
+                match (hits.next(), hits.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            }
+        };
+        let id = id?;
+        // Outside the entries lock: `cancel` takes the cancels lock and wakes the driver.
+        self.cancel(&id).then_some(id)
+    }
+
     /// The progress clock for `id` (#306 S2). Captured once when the child's observer is built;
     /// the observer then writes it lock-free and the stall check reads it.
     #[must_use]
@@ -772,6 +915,40 @@ mod tests {
         // Unknown id is a quiet no-op.
         registry.finish("missing", TaskStatus::Failed);
         assert_eq!(registry.snapshot()[1].status, TaskStatus::Running);
+    }
+
+    /// #399: a lead stops ONE of two running workers by its label; the other keeps running.
+    #[tokio::test]
+    async fn stopping_one_worker_leaves_the_other_running() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("keep", "audit the gate", true));
+        registry.register(entry("wrong", "rewrite the parser", true));
+        let runner = StopWorkerRunner::new(Arc::clone(&registry));
+
+        let out = runner
+            .run(
+                "call_1",
+                STOP_WORKER_TOOL_NAME,
+                &serde_json::json!({"worker": "rewrite the parser"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("`wrong`"), "{}", out.content);
+
+        assert!(
+            registry
+                .cancellation("wrong")
+                .expect("registered")
+                .is_cancelled(),
+            "the named worker must be stopped"
+        );
+        assert!(
+            !registry
+                .cancellation("keep")
+                .expect("registered")
+                .is_cancelled(),
+            "the other worker must carry on"
+        );
     }
 
     /// #326: a panic while the shared registry lock is held poisons it, and the registry must keep

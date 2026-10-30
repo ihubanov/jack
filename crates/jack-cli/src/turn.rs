@@ -1250,7 +1250,10 @@ async fn prepare(
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
     // `find_tools` call is refused before any by-name intercept can run it.
-    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), runner));
+    // #399: inside the gate, `StopWorker` fronts the whole set so a lead can stop exactly one of
+    // several running workers; every other tool falls through unchanged.
+    let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(runner);
+    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(stop)));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
