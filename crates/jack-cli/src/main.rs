@@ -980,17 +980,45 @@ fn acknowledge_noop_flags(cli: &Cli) {
     );
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // #396: the runtime is built by hand (not `#[tokio::main]`) so its teardown is BOUNDED. On ^D
+    // the process used to block forever joining a worker stuck reading a pipe a background agent's
+    // still-live shell command held open — the terminal never came back.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("jack: failed to start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     // #239: arm teardown for a TERMINATING SIGNAL before anything can attach a node. A SIGTERMed
     // jack (a `timeout`, a killed pane, a closed tab) must run the SAME node teardown a clean exit
     // does — the `detach_on_exit()` below only fires when `run` returns, which a signal does not let
     // it do. Installed FIRST so it is active for every path, including the early refusals.
     sage_node::install_shutdown_teardown();
-    let code = match Cli::try_parse() {
-        Ok(cli) => run(cli).await,
-        Err(err) => report(err),
-    };
+    let code = runtime.block_on(async {
+        match Cli::try_parse() {
+            Ok(cli) => run(cli).await,
+            Err(err) => report(err),
+        }
+    });
+    // #396: no shell command a background agent started outlives the session. The kill is a
+    // process GROUP signal, so a `cmd &` descendant goes with its shell; the count is printed only
+    // when something was actually stopped, so a clean exit stays silent.
+    #[cfg(unix)]
+    {
+        let stopped = jack_tools::kill_live_children();
+        if stopped > 0 {
+            eprintln!("jack: stopped {stopped} background shell process group(s) on exit");
+        }
+    }
+    // #396: BOUNDED teardown. A worker can still be inside a tool call (the bash drain is bounded
+    // separately); joining it here would put the hang back, so the runtime gets a short grace and
+    // then goes — the click of the terminal returning beats a worker's bookkeeping.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(2000));
     // #218: if this process attached to (or started) Jack's SAGE node, the LAST attacher out stops
     // it and removes the sentinel. A no-op when nothing attached (the common dump/parse-only run),
     // and best-effort by design: a SIGKILLed Jack runs no hook at all, so its claim ages out via the

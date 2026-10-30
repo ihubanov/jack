@@ -48,6 +48,12 @@ encoding_rs = { version = ">=0.8, <0.8.40", optional = true }
 # WebFetch still enforces the denylist but cannot fetch.
 reqwest = { workspace = true, optional = true }
 
+# #396: `kill(-pgid, SIGKILL)` for a shell's process group, so a command a background agent
+# started cannot outlive Jack's exit or a tool timeout. Unix only — the bounded pipe drain (the
+# "exit returns" half) is portable; the group kill is the "child is gone" half.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = []
 # Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.

@@ -32,6 +32,11 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -39,6 +44,14 @@ use crate::{Outcome, Tool, ToolContext};
 
 /// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
 /// (10 minutes). By default, your command will timeout after 120000ms (2 minutes).").
+/// #396: how long the pipe drain waits for EOF after the DIRECT shell has exited. EOF arrives at
+/// once for a normal command; it never arrives when a grandchild inherited the pipe (`cmd &`), and
+/// that case must not block the call (or the exit that joins its worker) without a bound.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// #396: how long the drain waits for the buffered bytes AFTER the process group has been
+/// SIGKILLed. Only reached when a descendant held the pipe open.
+const PIPE_DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
+
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -150,6 +163,43 @@ fn profile_shell() -> String {
         .unwrap_or_else(|| "/bin/bash".to_string())
 }
 
+/// #396: the process GROUPS of live shell children, so an exit path can take their descendants
+/// with them. The operator's ^D hung because a background agent's shell had started a command
+/// that inherited the stdout pipe and outlived the shell: the drain below waited on that pipe
+/// with no bound, and the runtime could not join the worker.
+#[cfg(unix)]
+fn live_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
+    static LIVE: OnceLock<Mutex<std::collections::BTreeSet<u32>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// SIGKILL a shell's whole process group (the group id IS the shell's pid, see the `process_group`
+/// call at spawn). Best-effort: an already-reaped group is not an error.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    // SAFETY: `kill` takes plain integers; a negative pid addresses the group. ESRCH on an exited
+    // group is expected and ignored — this is a kill, not a probe.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+/// #396: kill every live shell group. Called by the CLI exit path so no command a background
+/// agent started outlives Jack. Returns how many groups were signalled.
+#[cfg(unix)]
+pub fn kill_live_children() -> usize {
+    let pids: Vec<u32> = live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    for pid in &pids {
+        kill_group(*pid);
+    }
+    pids.len()
+}
+
 /// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
 /// timeout.
 fn run(
@@ -159,18 +209,31 @@ fn run(
     shell: &str,
     output: Option<crate::OutputSink>,
 ) -> Outcome {
-    let mut child = match Command::new(shell)
+    let mut spawn = Command::new(shell);
+    spawn
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    // #396: its own process group, so a timeout or an exit can kill the descendants too — the
+    // direct shell is not the only process a `cmd &` line leaves behind.
+    #[cfg(unix)]
+    spawn.process_group(0);
+    let mut child = match spawn.spawn() {
         Ok(child) => child,
         Err(err) => return Outcome::error(format!("Bash: failed to spawn `sh`: {err}")),
     };
+    #[cfg(unix)]
+    let group = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = group {
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid);
+    }
 
     // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
     let mut out = child.stdout.take().expect("stdout piped");
@@ -227,19 +290,65 @@ fn run(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
+                    #[cfg(unix)]
+                    if let Some(pid) = group {
+                        kill_group(pid);
+                    }
                     let _ = child.wait();
                     interrupted = true;
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(err) => return Outcome::error(format!("Bash: wait failed: {err}")),
+            Err(err) => {
+                #[cfg(unix)]
+                if let Some(pid) = group {
+                    live_groups()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&pid);
+                }
+                return Outcome::error(format!("Bash: wait failed: {err}"));
+            }
         }
     };
 
-    let stdout = String::from_utf8_lossy(&out_rx.recv().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_rx.recv().unwrap_or_default()).into_owned();
-    let _ = (t_out.join(), t_err.join());
+    // #396: BOUNDED drain. EOF normally arrives the instant the shell exits; it never arrives when
+    // a descendant inherited the pipe. Waiting on `recv()` there blocked the tool call — and with it
+    // the runtime worker the exit path joins — for as long as the descendant lived.
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let mut out_bytes = out_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    let mut err_bytes = err_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    if out_bytes.is_none() || err_bytes.is_none() {
+        // A descendant still holds a pipe: take the group down, then collect what the buffers
+        // already carry (the shell's own output stays intact — only the orphan is killed).
+        #[cfg(unix)]
+        if let Some(pid) = group {
+            kill_group(pid);
+        }
+        if out_bytes.is_none() {
+            out_bytes = out_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+        }
+        if err_bytes.is_none() {
+            err_bytes = err_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+        }
+    }
+    let stdout = String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_bytes.unwrap_or_default()).into_owned();
+    // The reader threads are dropped, never joined: one may still sit in `read()` behind a
+    // descendant that has not exited yet, and joining it would restore the very hang above.
+    drop((t_out, t_err));
+    #[cfg(unix)]
+    if let Some(pid) = group {
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pid);
+    }
 
     if interrupted {
         return Outcome::error(format!(
@@ -285,6 +394,58 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_descendant_holding_the_pipe_does_not_block_the_call() {
+        // #396: the operator's ^D hung because a shell line like `cmd &` leaves a descendant
+        // holding stdout after the shell itself exits — the drain waited on that pipe forever.
+        // The call must return promptly AND keep the shell's own output.
+        #[cfg(unix)]
+        {
+            let pid_file = std::env::temp_dir().join(format!(
+                "jack-396-descendant-{}.pid",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&pid_file);
+            let started = std::time::Instant::now();
+            let out = Bash::new()
+                .call(
+                    json!({
+                        "command": format!(
+                            "sleep 30 & echo $! > {}; printf 'shell-said-this'",
+                            pid_file.display()
+                        ),
+                        "timeout": 20_000
+                    }),
+                    &ctx(),
+                )
+                .await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "the drain is bounded even though `sleep 30` inherited the pipe: {elapsed:?}"
+            );
+            match out {
+                Outcome::Ok { data, .. } => {
+                    let data = data.expect("structured data");
+                    assert_eq!(data["stdout"], "shell-said-this", "the shell's own output survives");
+                }
+                other => panic!("expected Ok, got {other:?}"),
+            }
+            // The other half of the contract: the descendant is GONE, not merely ignored.
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .expect("the shell recorded the descendant's pid")
+                .trim()
+                .parse()
+                .expect("numeric pid");
+            // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "the descendant `sleep 30` must not outlive the call (pid {pid})");
+            let _ = std::fs::remove_file(&pid_file);
+        }
+        // Non-unix: the bounded drain is the same code path, but the group kill that ends the
+        // descendant is unix-only, so the assertion above is skipped rather than faked.
     }
 
     #[tokio::test]
