@@ -147,6 +147,19 @@ setup, unrelated to subagents.)*
 `isolation: "worktree"` gives the subagent an isolated checkout so parallel work never collides —
 the same worktree-isolation rule the Jack dev fleet relies on (plan §11).
 
+**Jack's implementation (#397 — its own design; the parameter text above is observed, the mechanics
+below are declared):** a spawn carrying `isolation: "worktree"` grows a checkout at
+`<session cwd>/.claude-local/worktrees/<agent-id>` on its own branch (`jack-wt-<pid>-<agent-id>`),
+and the child's **entire** tool runtime is rooted there — `Bash` cwd, `Read`/`Glob`/`Grep`,
+the permission engine's workspace root, and the child's own `# Environment` trailer all name the
+worktree, never the session's checkout. Two parallel editing workers therefore cannot switch each
+other's branch or see each other's working tree. When the child ends, a clean checkout is removed
+with its branch; one holding changes (edited, staged, or untracked files) is **kept** and named once
+on stderr. A session whose cwd is not a git repository falls back to the shared cwd (fail-open: an
+isolation request never refuses a spawn). The captured parameter text promises a **changed**
+worktree's path and branch are folded into the result; that fold is **not implemented** — declared
+gap, tracked on #397.
+
 ### 2.3 Subagent transcript records
 
 Subagent turns are written to the session transcript as **sidechain** records, marked

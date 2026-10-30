@@ -278,20 +278,6 @@ impl ChildAgentFactory for ChildFactory {
         } else {
             self.engine.clone()
         };
-        let runtime = jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
-        // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
-        // tool is refused by NAME at the child's dispatch — consistently worded ("No such tool
-        // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
-        // child's set no longer advertises it. Without this the child's only gate was the inherited
-        // engine, which never knew about a `--disallowed-tools` set-removal at all.
-        let runner = crate::turn::DenyRunner::new(
-            self.denied.clone(),
-            Box::new(crate::turn::PermittedRunner::new(
-                runtime,
-                self.cwd.clone(),
-                self.allowed_roots.clone(),
-            )),
-        );
         let mut config = self.config.clone();
         if let Some(model) = &spec.model {
             config.model = model.clone();
@@ -304,6 +290,44 @@ impl ChildAgentFactory for ChildFactory {
             "subagent-{}",
             SUBAGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        // #397: an `isolation: "worktree"` spawn runs in its own checkout. The child's whole tool
+        // runtime is rooted at that worktree, so two parallel editing workers can neither switch
+        // each other's branch nor see each other's working tree — the J2 collision, where both
+        // workers shared the session's one checkout and raced on `git checkout` and stash.
+        let worktree = match spec.isolation {
+            Some(jack_core::Isolation::Worktree) => Worktree::create(
+                &self.cwd,
+                config.agent_id.as_deref().unwrap_or("subagent"),
+            ),
+            None => None,
+        };
+        let isolated = worktree.is_some();
+        let cwd = worktree
+            .as_ref()
+            .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
+        let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust);
+        // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
+        // tool is refused by NAME at the child's dispatch — consistently worded ("No such tool
+        // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
+        // child's set no longer advertises it. Without this the child's only gate was the inherited
+        // engine, which never knew about a `--disallowed-tools` set-removal at all.
+        let deny = crate::turn::DenyRunner::new(
+            self.denied.clone(),
+            Box::new(crate::turn::PermittedRunner::new(
+                runtime,
+                cwd.clone(),
+                self.allowed_roots.clone(),
+            )),
+        );
+        // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
+        // the guard's `Drop` is what removes (or keeps, when dirty) the checkout at the join.
+        let runner: Box<dyn jack_core::ToolRunner> = match worktree {
+            Some(worktree) => Box::new(WorktreeRunner {
+                inner: deny,
+                _worktree: worktree,
+            }),
+            None => Box::new(deny),
+        };
         // P-21: a sub-agent runs on its OWN prompt, not the lead's. `self.config.clone()` above
         // carries the lead's `system`, so replace it with the definition's prompt + the P-22
         // trailer. This is the wiring that makes every sub-agent discipline reachable.
@@ -312,8 +336,15 @@ impl ChildAgentFactory for ChildFactory {
         // from the session facts (the assembler's `environment_block`) — the child sees the same
         // environment text the lead carries. Deriving it in `build` (rather than taking a string
         // from the caller) is what makes an empty trailer unrepresentable: the two call sites
-        // passed `String::new()` before, dropping the block on every spawn.
-        let environment_block = jack_core::prompt::environment_block(&self.facts);
+        // passed `String::new()` before, dropping the block on every spawn. #397: a worktree child
+        // gets the trailer for the checkout it actually runs in, so the block never names a
+        // directory the child cannot see.
+        let mut facts = self.facts.clone();
+        if isolated {
+            facts.cwd = cwd.display().to_string();
+            facts.is_worktree = true;
+        }
+        let environment_block = jack_core::prompt::environment_block(&facts);
         config.system = Some(jack_core::subagent_system_prompt_resolved(
             spec.subagent_type.as_deref(),
             &self.plugin_agents,
@@ -327,6 +358,119 @@ impl ChildAgentFactory for ChildFactory {
             Some(store) => agent.with_dynmem_recall(store),
             None => agent,
         }
+    }
+}
+
+/// A git worktree owned by one spawned child (#397).
+///
+/// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
+/// parallel editors can neither switch each other's branch nor see each other's working tree —
+/// the J2 collision, where both workers shared the session's one checkout and raced on
+/// `git checkout` and stash. The child runs on `<repo>/.claude-local/worktrees/<agent-id>` on a
+/// branch of its own; its tool runtime is rooted there.
+///
+/// The checkout is removed when the child ends **unless it holds changes**, in which case the
+/// directory and branch are kept and named once on stderr, so finished work is never destroyed.
+pub(crate) struct Worktree {
+    /// The repository the worktree was grown from (the session's working directory).
+    repo: PathBuf,
+    /// The checkout the child runs in.
+    path: PathBuf,
+    /// The branch carved for this child.
+    branch: String,
+}
+
+impl Worktree {
+    /// Grow a worktree for `agent_id` under `repo`, or `None` when `repo` is not a git repository
+    /// — the child then keeps the shared cwd (fail-open: an isolation request must never turn a
+    /// spawn that would otherwise work into a refusal).
+    fn create(repo: &std::path::Path, agent_id: &str) -> Option<Self> {
+        // Consent first: only a repository can grow a worktree, and a non-repo session must not
+        // collect an empty `.claude-local/worktrees` tree for a request it cannot honour.
+        let probe = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .ok()?;
+        if !probe.status.success() {
+            return None;
+        }
+        let root = repo.join(".claude-local").join("worktrees");
+        std::fs::create_dir_all(&root).ok()?;
+        let path = root.join(agent_id);
+        // The agent id is per-process; the pid keeps two sessions' branches from colliding.
+        let branch = format!("jack-wt-{}-{agent_id}", std::process::id());
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "add", "--quiet", "-b", &branch])
+            .arg(&path)
+            .output()
+            .ok()?;
+        out.status.success().then_some(Self {
+            repo: repo.to_path_buf(),
+            path,
+            branch,
+        })
+    }
+
+    /// The checkout the child's tools run in.
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// `true` when the checkout holds work worth keeping (edited, staged, or untracked files).
+    fn is_dirty(&self) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.path)
+            .args(["status", "--porcelain"])
+            .output()
+            .map_or(true, |out| !out.stdout.is_empty())
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        if self.is_dirty() {
+            eprintln!(
+                "subagent worktree kept: {} (branch {})",
+                self.path.display(),
+                self.branch
+            );
+            return;
+        }
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["branch", "-D", &self.branch])
+            .output();
+    }
+}
+
+/// A [`ToolRunner`](jack_core::ToolRunner) that keeps a child's [`Worktree`] alive for exactly as
+/// long as the child agent is: the agent owns its runner, so the guard's `Drop` lands at the join.
+struct WorktreeRunner {
+    inner: crate::turn::DenyRunner,
+    _worktree: Worktree,
+}
+
+#[async_trait::async_trait]
+impl jack_core::ToolRunner for WorktreeRunner {
+    async fn run(
+        &self,
+        call_id: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> jack_core::ToolOutput {
+        self.inner.run(call_id, tool, input).await
     }
 }
 
@@ -991,5 +1135,126 @@ mod tests {
             7,
             "the wrapper must carry the attempt tag to the inner provider, never fall back to `stream`"
         );
+    }
+
+    /// A minimal real repository in a temp directory, driven through the real `git` binary.
+    fn git_repo(name: &str) -> PathBuf {
+        let repo = std::env::temp_dir().join(format!("jack-397-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        git(&["init", "--quiet"], &repo);
+        std::fs::write(repo.join("base.txt"), "base\n").expect("seed file");
+        git(&["add", "base.txt"], &repo);
+        git(&["commit", "--quiet", "-m", "seed"], &repo);
+        repo
+    }
+
+    /// Run `git args…` rooted at `cwd`, asserting success and returning trimmed stdout.
+    fn git(args: &[&str], cwd: &std::path::Path) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["-c", "user.email=jack@example.invalid", "-c", "user.name=jack"])
+            .args(args)
+            .output()
+            .expect("git binary on PATH");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Build and run one `isolation: "worktree"` child of a session rooted at `repo`, asking it
+    /// (through its own tool runtime) to run `command`; return the checkout it was given, read
+    /// from the child's own `# Environment` trailer (P-22) — never assumed by the test.
+    async fn run_isolated_child(repo: &std::path::Path, command: &str) -> PathBuf {
+        let stub = Arc::new(bash_write_provider(command));
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: repo.to_path_buf(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents: Vec::new(),
+        };
+        let spec = SubagentSpec {
+            description: "isolated edit".into(),
+            prompt: command.into(),
+            subagent_type: Some("general-purpose".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: Some(jack_core::Isolation::Worktree),
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: command.into(),
+            }],
+            is_meta: false,
+        }];
+        child.run(messages).await.expect("child run");
+        let requests = stub.requests();
+        let system = requests[0].system.clone().unwrap_or_default();
+        let cwd = system
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("- Primary working directory: "))
+            .expect("the child trailer names its working directory");
+        PathBuf::from(cwd)
+    }
+
+    /// #397 acceptance: **two parallel editing workers cannot change each other's branch or
+    /// working tree.** Both are spawned with `isolation: "worktree"` from ONE session rooted at a
+    /// real repository and each is asked to create a file and switch branch. Afterwards the
+    /// session's own checkout is untouched, and each child sees only its own file on its own
+    /// branch — the J2 collision, where both workers shared one checkout.
+    #[tokio::test]
+    async fn parallel_worktree_children_cannot_touch_each_others_checkout() {
+        let repo = git_repo("parallel");
+        let branch_before = git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo);
+        let head_before = git(&["rev-parse", "HEAD"], &repo);
+
+        let a = run_isolated_child(&repo, "touch only-a.txt && git checkout --quiet -b worker-a")
+            .await;
+        let b = run_isolated_child(&repo, "touch only-b.txt && git checkout --quiet -b worker-b")
+            .await;
+
+        // Each child got a checkout of its own, inside the repository's worktree area.
+        assert_ne!(a, b, "two isolated children shared one worktree: {}", a.display());
+        assert!(
+            a.starts_with(repo.join(".claude-local").join("worktrees")),
+            "the child checkout is not a worktree of the session repo: {}",
+            a.display()
+        );
+
+        // The session's own checkout never moved: same branch, same commit, no child's file.
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo), branch_before);
+        assert_eq!(git(&["rev-parse", "HEAD"], &repo), head_before);
+        assert!(!repo.join("only-a.txt").exists(), "child A wrote into the session checkout");
+        assert!(!repo.join("only-b.txt").exists(), "child B wrote into the session checkout");
+
+        // …and neither child's branch or working tree is visible in the other's.
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &a), "worker-a");
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &b), "worker-b");
+        assert!(a.join("only-a.txt").exists());
+        assert!(b.join("only-b.txt").exists());
+        assert!(!a.join("only-b.txt").exists(), "child B's write leaked into child A's checkout");
+        assert!(!b.join("only-a.txt").exists(), "child A's write leaked into child B's checkout");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
