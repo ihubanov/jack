@@ -77,36 +77,46 @@ impl StdioTransport {
             .build()
             .map_err(|e| McpError::Transport(format!("transport runtime: {e}")))?;
 
-        let (child, stdin, stdout) = {
-            // Entering the dedicated runtime is what registers the child (and its signal
-            // handling) with *this* runtime rather than with whatever the caller is inside.
-            let _entered = runtime.enter();
-            let mut child = Command::new(command)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| McpError::Transport(format!("spawn `{command}`: {e}")))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| McpError::Transport("child stdin unavailable".into()))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| McpError::Transport("child stdout unavailable".into()))?;
-            (child, stdin, stdout)
+        // Every fallible step after the runtime exists must *shut it down*, never let it drop
+        // here: callers call `spawn` from inside their own async runtime, and dropping a
+        // `Runtime` in that context panics ("Cannot drop a runtime in a context where blocking
+        // is not allowed") — turning a named start failure into a crash (#392).
+        let (child, stdin, stdout) = match spawn_child(&runtime, command, args) {
+            Ok(parts) => parts,
+            Err(err) => {
+                runtime.shutdown_background();
+                return Err(err);
+            }
         };
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (jobs, incoming) = mpsc::unbounded_channel();
         let routed = pending.clone();
 
+        // Hand the runtime to the thread rather than capturing it in the closure: if the OS
+        // refuses the thread, std drops the closure right here, in the caller's async context —
+        // which is exactly the plain-runtime-drop panic this function must never raise.
+        let runtime_slot = Arc::new(Mutex::new(Some(runtime)));
+        let handoff = runtime_slot.clone();
         let thread = std::thread::Builder::new()
             .name("jack-mcp-stdio".to_string())
-            .spawn(move || serve(runtime, child, stdin, stdout, incoming, routed))
-            .map_err(|e| McpError::Transport(format!("transport thread: {e}")))?;
+            .spawn(move || {
+                let runtime = handoff
+                    .lock()
+                    .expect("runtime hand-off lock")
+                    .take()
+                    .expect("runtime handed to exactly one thread");
+                serve(runtime, child, stdin, stdout, incoming, routed);
+            });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(e) => {
+                if let Some(runtime) = runtime_slot.lock().expect("runtime hand-off lock").take() {
+                    runtime.shutdown_background();
+                }
+                return Err(McpError::Transport(format!("transport thread: {e}")));
+            }
+        };
 
         Ok(Self {
             jobs,
@@ -129,6 +139,36 @@ impl StdioTransport {
             .await
             .map_err(|_| McpError::Transport("transport thread has stopped".into()))?
     }
+}
+
+/// Spawn the child with its standard streams registered on the transport's own runtime.
+///
+/// Kept separate from [`StdioTransport::spawn`] so every error returns to the caller *before*
+/// the runtime is ever dropped; the caller decides how to shut it down.
+fn spawn_child(
+    runtime: &tokio::runtime::Runtime,
+    command: &str,
+    args: &[String],
+) -> Result<(Child, ChildStdin, ChildStdout), McpError> {
+    // Entering the dedicated runtime is what registers the child (and its signal handling)
+    // with *this* runtime rather than with whatever the caller is inside.
+    let _entered = runtime.enter();
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| McpError::Transport(format!("spawn `{command}`: {e}")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| McpError::Transport("child stdin unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| McpError::Transport("child stdout unavailable".into()))?;
+    Ok((child, stdin, stdout))
 }
 
 /// The transport's runtime thread: own the child, read its stdout, and serve write jobs.
