@@ -1174,17 +1174,23 @@ mod tests {
     #[test]
     fn the_operating_discipline_is_always_present() {
         let got = assemble(&facts());
-        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Case-insensitive: the markers pin the behaviour words, not their capitalisation, so a
+        // reflow that keeps the behaviour ("Verification" -> "verification") does not red this test.
+        let flat = got
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
         for expected in [
-            "# Operating discipline",
-            "Confirm before you change",
-            "Produce -> Check -> Correct",
+            "# operating discipline",
+            "confirm before you change",
+            "produce -> check -> correct",
             "ground truth",
-            "hypothesis",
+            "hypotheses",
             "evidence",
-            "Belief revision",
-            "Graceful recovery",
-            "Calibration",
+            "belief revision",
+            "graceful recovery",
+            "calibration",
             "verification",
             "unverified",
             "logic",
