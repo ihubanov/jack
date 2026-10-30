@@ -6633,6 +6633,19 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
     }
 }
 
+/// The transcript pane WITHOUT the always-on status block — the rows above the first `⇢ agent:`
+/// row. Every live agent keeps drawing its own status row (name, brief, tool count, last tool
+/// line) whatever view is open, and that row carries the same marker strings the transcripts do.
+/// A whole-frame `contains` therefore grades the status block, not the transcript the view claims
+/// to be showing: it reports a leak when there is none, and it greens a marker wait before the
+/// marker was ever drawn into the pane.
+fn transcript_pane(grid: &str) -> String {
+    grid.lines()
+        .take_while(|line| !line.trim_start().starts_with("\u{21e2} agent:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// ACCEPT #387 slice 2 — `shift+↓` cycles main → agent A → agent B → main while BOTH agents are
 /// still RUNNING; each view renders THAT agent's own stream under its header; main keeps
 /// collecting while another view is open and its output is present on return; `Esc` returns from
@@ -6700,11 +6713,11 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         sess.grid_text()
     );
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(AGENT_A_MARK)),
+        sess.wait_until(|s| transcript_pane(&s.grid_text()).contains(AGENT_A_MARK)),
         "the first agent's own output is not in its view:\n{}",
         sess.grid_text()
     );
-    let a = sess.grid_text();
+    let a = transcript_pane(&sess.grid_text());
     assert!(
         a.contains("running"),
         "A's header does not say the agent is running:\n{a}"
@@ -6719,12 +6732,12 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     await_or_block!(
         sess.wait_until(|s| {
             let grid = s.grid_text();
-            grid.contains("agent 2/2") && grid.contains(AGENT_B_MARK)
+            grid.contains("agent 2/2") && transcript_pane(&grid).contains(AGENT_B_MARK)
         }),
         "the second agent's view did not open with its own output:\n{}",
         sess.grid_text()
     );
-    let b = sess.grid_text();
+    let b = transcript_pane(&sess.grid_text());
     assert!(
         !b.contains(AGENT_A_MARK),
         "B's view showed A's transcript:\n{b}"
@@ -6733,7 +6746,7 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     // Main keeps collecting while B is on screen: the lead's reply is held server-side, so after
     // the hold expires its text must still NOT be drawn into the agent view.
     std::thread::sleep(Duration::from_millis(4500));
-    let still_b = sess.grid_text();
+    let still_b = transcript_pane(&sess.grid_text());
     assert!(
         !still_b.contains(MAIN_MARK),
         "main's output was drawn into the agent view:\n{still_b}"
@@ -6751,7 +6764,7 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         "main's output produced while another view was open is missing on return:\n{}",
         sess.grid_text()
     );
-    let main = sess.grid_text();
+    let main = transcript_pane(&sess.grid_text());
     assert!(
         !main.contains(AGENT_A_MARK) && !main.contains(AGENT_B_MARK),
         "an agent's stream leaked into main's transcript:\n{main}"
