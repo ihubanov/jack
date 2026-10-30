@@ -2348,6 +2348,11 @@ fresh-node-activation-gate:
     # The gate parses the node's own JSON with python3 (it REFUSES at :76 without it); assert, do
     # not install.
     - python3 --version
+    # The script calls its own `--self-test` the promotion precondition for removing `allow_failure:`
+    # — so it must run, and run FIRST: it grades the grader (25 checks, no jack, no node) and is the
+    # only row that can catch a regression in the probe itself. Without this line the self-test
+    # existed but nothing in CI executed it, and a self-test red could never block.
+    - bash ops/fresh-node-activation-gate.sh --self-test
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "fresh-node-activation-gate artifact $ART"'
     - 'test -f "$ART" || { echo "UNMEASURED: no dist/jack-*-linux-x64.tar.gz — build produced no artifact"; exit 1; }'
