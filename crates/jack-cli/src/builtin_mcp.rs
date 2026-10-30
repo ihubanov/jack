@@ -74,11 +74,9 @@ fn node_floor_requirement() -> String {
 /// launches some other command (a stub in tests, an operator override) is not held to it.
 fn launches_through_npx(config: &McpServerConfig) -> bool {
     match &config.transport {
-        TransportConfig::Stdio { command, .. } => {
-            std::path::Path::new(command)
-                .file_name()
-                .is_some_and(|name| name == std::ffi::OsStr::new("npx"))
-        }
+        TransportConfig::Stdio { command, .. } => std::path::Path::new(command)
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("npx")),
         TransportConfig::Remote { .. } => false,
     }
 }
