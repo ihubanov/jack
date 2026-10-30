@@ -954,7 +954,7 @@ mod tests {
         )
         .expect("armed");
         assert!(d.contains("Hand it off"));
-        assert!(d.contains("Do not investigate first"));
+        assert!(d.contains("Do not start the work"));
         assert!(d.contains("agent tools are open") || d.contains("stay open"));
         assert!(d.contains("REFUSED"));
     }

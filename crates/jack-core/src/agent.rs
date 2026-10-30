@@ -5908,11 +5908,13 @@ mod tests {
     /// be the wall the spec refuses.
     #[tokio::test]
     async fn the_gate_fails_open_after_three_refusals_and_says_so() {
-        fn read(id: &str) -> Vec<Event> {
+        // #383 leaves reads open while the directive is armed, so the counter is spent on real
+        // work: an Edit is refused, a Read would not be.
+        fn edit(id: &str) -> Vec<Event> {
             vec![
                 Event::ToolCallDelta {
                     id: id.into(),
-                    name: Some("Read".into()),
+                    name: Some("Edit".into()),
                     arguments_json: r#"{"file_path":"a.rs"}"#.into(),
                 },
                 Event::MessageStop {
@@ -5922,10 +5924,10 @@ mod tests {
         }
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_script(read("c1"))
-                .with_script(read("c2"))
-                .with_script(read("c3"))
-                .with_script(read("c4"))
+                .with_script(edit("c1"))
+                .with_script(edit("c2"))
+                .with_script(edit("c3"))
+                .with_script(edit("c4"))
                 .with_script(vec![
                     Event::TextDelta {
                         text: "worked locally".into(),
@@ -5947,7 +5949,7 @@ mod tests {
             },
         )
         .with_tools(
-            vec![read_file_tool()],
+            vec![read_file_tool(), edit_file_tool()],
             Box::new(StubToolRunner::returning("line 1")),
         );
         let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
