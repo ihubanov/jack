@@ -190,7 +190,7 @@ jobs:
 
       - name: smoke (one text turn, then the bundled node must answer a recall)
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           $ErrorActionPreference = "Stop"
           $bin = Join-Path $env:LOCALAPPDATA "jack\bin\jack.exe"
@@ -199,6 +199,57 @@ jobs:
           # "UNMEASURED" that exits 0 — otherwise dropping it again would read as a green.
           if (-not (Test-Path $node)) {
             throw "WINDOWS SMOKE: no sage-gui.exe at $node - the node arm is UNMEASURED, which is a FAILURE (the pinned node builds for Windows)"
+          }
+
+          # #404: the turn used to run as `(& $bin ... | Out-String)`. Out-String flushes only when
+          # the pipeline ends, so a jack that never returns emits NOTHING to the log and the step's
+          # 8-minute kill leaves no evidence of which invocation blocked. Every jack call now:
+          #   * announces itself with a UTC timestamp BEFORE it starts,
+          #   * writes stdout/stderr to files the child fills as it runs (no Out-String buffering),
+          #   * is bounded, and on expiry prints whatever the partial files hold before failing.
+          # The bound is larger than the step can wait for twice, so the named error always lands.
+          function Invoke-Jack([string]$tag, [string]$argline, [string]$work, [int]$boundSeconds) {
+            $stdout = Join-Path $work "jack-$([guid]::NewGuid().ToString('N')).stdout"
+            $stderr = Join-Path $work "jack-$([guid]::NewGuid().ToString('N')).stderr"
+            Write-Host ("SMOKE CALL [{0}]: {1} {2} @ {3:O}" -f $tag, $bin, $argline, (Get-Date).ToUniversalTime())
+            $p = Start-Process -FilePath $bin -ArgumentList $argline -WorkingDirectory $work `
+                   -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $started = Get-Date
+            $deadline = $started.AddSeconds($boundSeconds)
+            $heartbeat = $started.AddSeconds(30)
+            while (-not $p.HasExited) {
+              if ((Get-Date) -gt $deadline) { break }
+              if ((Get-Date) -gt $heartbeat) {
+                Write-Host ("SMOKE CALL [{0}]: still running {1:N0}s of {2}s @ {3:O}" -f `
+                  $tag, ((Get-Date) - $started).TotalSeconds, $boundSeconds, (Get-Date).ToUniversalTime())
+                $heartbeat = (Get-Date).AddSeconds(30)
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $p.HasExited) {
+              # Print the evidence BEFORE the kill: a tree-kill can itself block, and then the log
+              # would hold the announcement and nothing else.
+              Write-Host ("SMOKE BLOCKED [{0}]: jack still running {1:N0}s after launch (bound {2}s) @ {3:O}; partial output follows" -f `
+                $tag, ((Get-Date) - $started).TotalSeconds, $boundSeconds, (Get-Date).ToUniversalTime())
+              foreach ($f in @(@{n = "stdout"; p = $stdout }, @{n = "stderr"; p = $stderr })) {
+                $body = ""
+                try { if (Test-Path $f.p) { $body = (Get-Content $f.p -Raw -ErrorAction SilentlyContinue) } }
+                catch { $body = "<unreadable: $($_.Exception.Message)>" }
+                if ([string]::IsNullOrEmpty($body)) { $body = "<empty - jack wrote nothing before it was killed>" }
+                Write-Host ("SMOKE BLOCKED [{0}] partial {1} ({2} chars):" -f $tag, $f.n, $body.Length)
+                Write-Host $body
+              }
+              try { $p.Kill($true) } catch { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+              throw "[$tag] jack did not return within ${boundSeconds}s: $bin $argline"
+            }
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            $o = ""
+            $e = ""
+            if (Test-Path $stdout) { $o = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) }
+            if (Test-Path $stderr) { $e = (Get-Content $stderr -Raw -ErrorAction SilentlyContinue) }
+            Write-Host ("SMOKE CALL [{0}]: exited {1} after {2:N1}s @ {3:O}" -f $tag, $p.ExitCode, $elapsed, (Get-Date).ToUniversalTime())
+            if (-not [string]::IsNullOrEmpty($e)) { Write-Host ("--- [{0}] jack stderr ---" -f $tag); Write-Host $e }
+            return @{ Out = $o; Err = $e; Rc = $p.ExitCode }
           }
 
           function Invoke-Turn([string]$mode, [string]$tag) {
@@ -220,16 +271,13 @@ jobs:
               $env:JACK_MODEL = "smoke-model"
               $env:JACK_API_KEY = "smoke"
               $env:JACK_SAGE_BIN = $node
-              Push-Location $work
-              try {
-                & $bin --trust-workspace
-                if ($LASTEXITCODE -ne 0) { throw "[$tag] jack --trust-workspace exited $LASTEXITCODE" }
-                $out = (& $bin --print --output-format json "Windows CI smoke turn." 2>&1 | Out-String)
-                $rc = $LASTEXITCODE
-              } finally { Pop-Location }
+              $trust = Invoke-Jack "$tag trust-workspace" "--trust-workspace" $work 60
+              if ($trust.Rc -ne 0) { throw "[$tag] jack --trust-workspace exited $($trust.Rc)" }
+              $turn = Invoke-Jack "$tag turn" '--print --output-format json "Windows CI smoke turn."' $work 200
+              $out = $turn.Out + $turn.Err
               Write-Host "--- [$tag] jack output ---"
               Write-Host $out
-              if ($rc -ne 0) { throw "[$tag] the turn exited $rc" }
+              if ($turn.Rc -ne 0) { throw "[$tag] the turn exited $($turn.Rc)" }
               if (-not (Test-Path $rounds)) { throw "[$tag] LOG POINT 1 MISSING - the stub model saw no request" }
               $seen = (Get-Content $rounds -Raw).Trim()
               Write-Host "SMOKE LOG POINT 1 [$tag]: $seen"
