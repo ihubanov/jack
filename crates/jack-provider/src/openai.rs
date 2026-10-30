@@ -725,6 +725,13 @@ mod tests {
         include_str!("../../../conformance/fixtures/provider/openai/tool-one.response.http");
     const TOOL_TWO: &str =
         include_str!("../../../conformance/fixtures/provider/openai/tool-two.response.http");
+    // #398: SYNTHETIC, not captures — an OpenAI-shaped stream that spells a tool call in the
+    // text channel (the observed DeepSeek leak). Kept out of `openai/` because that folder is
+    // real-server captures only.
+    const MARKUP_IN_TEXT: &str =
+        include_str!("../../../conformance/fixtures/provider/synthetic-openai-markup-in-text.sse");
+    const MARKUP_LEAK: &str =
+        include_str!("../../../conformance/fixtures/provider/synthetic-openai-markup-leak.sse");
 
     /// Strip an HTTP status/header block, leaving the raw body (what the transport hands the
     /// decoder). The captures are stored as full HTTP responses.
@@ -833,6 +840,66 @@ mod tests {
             .collect();
         assert_eq!(calls[0], ("get_weather", &json!({ "city": "Paris" })));
         assert_eq!(calls[1], ("get_weather", &json!({ "city": "London" })));
+    }
+
+    /// #398 replay: a well-formed tool call spelled as **markup in the text channel** is
+    /// recovered as a `ToolUse` and the markup never survives into a text block.
+    #[test]
+    fn markup_in_text_replays_to_a_tool_call_with_no_markup_left_in_text() {
+        let turn = assemble(MARKUP_IN_TEXT);
+        assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
+        assert!(turn.stripped_markup);
+        assert!(!turn.malformed_markup);
+        // Every recognised tag opens with `<`, so any `<` left in a text block is a fragment.
+        for block in &turn.blocks {
+            if let ContentBlock::Text { text } = block {
+                assert!(
+                    !text.contains('<'),
+                    "markup leaked into stored text: {text:?}"
+                );
+            }
+        }
+        let call = turn
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::ToolUse { name, input, .. } => Some((name.as_str(), input)),
+                _ => None,
+            })
+            .expect("the markup call is recovered as a tool_use block");
+        assert_eq!(call.0, "read");
+        assert_eq!(call.1, &json!({ "path": "crates/jack-core/src/agent.rs" }));
+        let leftover = turn.blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => text.contains('<'),
+            _ => false,
+        });
+        assert!(
+            !leftover,
+            "no fragment of the span may remain, even as a bare tag opener"
+        );
+    }
+
+    /// #398 replay of the **reported** leak: the reply tail is a bare `</parameter>` fragment.
+    /// It is stripped from the stored text and flagged malformed so the loop retries.
+    #[test]
+    fn malformed_markup_tail_is_stripped_and_flagged_not_stored() {
+        let turn = assemble(MARKUP_LEAK);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert!(turn.stripped_markup);
+        assert!(turn.malformed_markup, "the unparseable tail must be named");
+        assert!(
+            turn.blocks.iter().all(|b| match b {
+                ContentBlock::Text { text } =>
+                    !text.contains("parameter") && !text.contains("invoke") && !text.contains('<'),
+                _ => true,
+            }),
+            "the observed fragments must never be stored as text: {:?}",
+            turn.blocks
+        );
+        match &turn.blocks[0] {
+            ContentBlock::Text { text } => assert!(text.contains("kledger")),
+            other => panic!("expected text, got {other:?}"),
+        }
     }
 
     #[test]
