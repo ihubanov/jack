@@ -838,8 +838,13 @@ pub fn card_header(
             Tone::Success,
         ),
         ToolOutcome::Error { message } => {
+            // #389: a failed Bash call now carries its captured output on the lines after the
+            // exit-code line, so the header parses only that first line. A bare `Exit code N`
+            // (a silent failure) yields the same `exit N` as before.
             let exit = message
-                .strip_prefix("Exit code ")
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("Exit code "))
                 .and_then(|rest| rest.trim().parse::<i32>().ok());
             let tail = match exit {
                 Some(code) => format!("\u{2718} exit {code}{mid} \u{b7} {lines} lines"),

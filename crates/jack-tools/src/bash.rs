@@ -265,9 +265,17 @@ fn run(
             })),
         }
     } else {
-        // Spec §4: a non-zero exit surfaces only the exit code; the captured output is not
-        // surfaced in this simple form.
-        Outcome::error(format!("Exit code {code}"))
+        // #389: a failed command's captured output must reach the model, as the success path's
+        // does. `merged` is the very buffer the success path returns, so this branch inherits
+        // that path's size handling and adds no bytes beyond it. A silent failure keeps the
+        // observed `Exit code <N>` shape (conformance `invoke-bash-nonzero`).
+        if merged.is_empty() {
+            Outcome::error(format!("Exit code {code}"))
+        } else {
+            Outcome::error(format!(
+                "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{merged}"
+            ))
+        }
     }
 }
 
@@ -328,12 +336,42 @@ mod tests {
     #[tokio::test]
     async fn non_zero_exit_is_an_error() {
         let out = Bash::new()
-            .call(json!({ "command": "printf out; exit 3" }), &ctx())
+            .call(json!({ "command": "printf out-line-389; exit 3" }), &ctx())
             .await;
         match out {
             Outcome::Error { message } => {
-                // Spec §4: `content = "Exit code <N>"` (output not surfaced).
-                assert_eq!(message, "Exit code 3");
+                // #389: the exit code still labels the failure, and the captured output rides
+                // along instead of being dropped. The marker is distinctive on purpose: a bare
+                // `contains("out")` would also match the `--- command output ---` label.
+                assert!(message.starts_with("Exit code 3"), "message={message:?}");
+                assert!(message.contains("out-line-389"), "message={message:?}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_reports_stderr_and_stdout() {
+        // #389: a failing command's stderr must reach the caller, clearly labelled, exactly as
+        // the success path surfaces the combined capture. Before the fix the error text was a
+        // bare `Exit code 7`, so the marker assertions below fail.
+        let out = Bash::new()
+            .call(
+                json!({ "command": "printf 'out-marker-389\\n'; printf 'err-marker-389\\n' 1>&2; exit 7" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("Exit code 7"), "message={message:?}");
+                assert!(
+                    message.contains("err-marker-389"),
+                    "stderr lost: {message:?}"
+                );
+                assert!(
+                    message.contains("out-marker-389"),
+                    "stdout lost: {message:?}"
+                );
             }
             other => panic!("expected Error, got {other:?}"),
         }
