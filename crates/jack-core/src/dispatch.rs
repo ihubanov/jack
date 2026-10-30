@@ -447,6 +447,11 @@ pub fn do_it_here(text: &str) -> bool {
         "no sub-agent",
         "no teammates",
         "no workers",
+        // #383: the PLURAL is the line above (`#409`). This entry adds the SINGULAR — "no worker
+        // should be spawned" does not contain "no workers", and `asks_for_team` does not know the
+        // word "workers", so such a turn reaches this matcher; with no entry it matched nothing
+        // and the turn armed with no judge call at all.
+        "no worker",
         "without a team",
         // `#409`: the `one`-insertion family the hard table gained in `#383(b)`. Without these the
         // live sentence "Do this one yourself, no workers" matched neither matcher, so the turn
@@ -937,6 +942,8 @@ mod tests {
 
     #[test]
     fn soft_matcher_covers_the_one_insertion_and_no_workers() {
+        // #409 (landed before this branch): the plural needle and its `Always`-arm behaviour are
+        // asserted here. The singular delta this branch carries is the next test.
         // #409: the soft table was blind to the same sentence the hard table missed. It must now
         // match, so the turn is at least classified by the judge instead of falling through to
         // the default delegate directive.
@@ -951,6 +958,36 @@ mod tests {
         assert!(decide(&s, &turn(text), Some(&FakeJudge(None))).dispatch);
         // ...and plain question phrasing stays false, so the soft path does not creep outward.
         assert!(!do_it_here("can you do this one for me"));
+    }
+
+    #[test]
+    fn singular_no_worker_is_a_do_it_here_phrase() {
+        // #383: the PLURAL is `#409`'s entry (asserted above). `do_it_here` is a substring match,
+        // so what this branch adds is the singular — "no worker should be spawned" contains no
+        // "no workers". `asks_for_team` does not know the word "workers", so such a turn reaches
+        // this matcher; with no entry it matched nothing and armed with no judge call at all.
+        // Long enough to clear MIN_REQUEST_CHARS and free of any reflexive, so no earlier guard
+        // fires.
+        let text = "no worker should be spawned, fix the flaky pty test";
+        assert!(do_it_here(text));
+
+        // The discriminator is the `Always` arm: the only site that consults `do_it_here`
+        // (`Judged` never calls it, so a `Judged` assertion could not fail).
+        let always = settings(DispatchMode::Always);
+        let no = decide(&always, &turn(text), Some(&FakeJudge(Some(0.1))));
+        assert!(!no.dispatch, "a low judge verdict must be able to stop the turn");
+        assert_eq!(no.reason, DispatchReason::JudgeNo);
+
+        // A null verdict still arms — assert the reason word, not `dispatch`, because the
+        // pre-change arm also had `dispatch == true` with a different reason.
+        let outage = decide(&always, &turn(text), Some(&FakeJudge(None)));
+        assert!(outage.dispatch);
+        assert_eq!(outage.reason, DispatchReason::JudgeUnavailable);
+
+        // Negative control on the matcher itself: the entry is "no worker", not "worker".
+        // ("the workers reported back" is exactly MIN_REQUEST_CHARS, so asserting it through
+        // `decide` would sit on the `Short` boundary instead of testing the phrase.)
+        assert!(!do_it_here("the workers reported back"));
     }
 
     #[test]
