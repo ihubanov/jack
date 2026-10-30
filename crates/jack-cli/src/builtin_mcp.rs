@@ -63,17 +63,30 @@ pub(crate) fn starting_squire_note() -> String {
     )
 }
 
-/// Name the Node floor before `npx` fails deep inside npm with an `EBADENGINE` that reads as a
-/// mysterious install error. `npx` is Node, so there is no launch at all below the floor.
-fn ensure_node_floor() -> Result<(), String> {
-    let floor = format!(">= {}.{}", NODE_FLOOR.0, NODE_FLOOR.1);
-    let output = std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map_err(|err| {
-            format!("`node` was not runnable ({err}); Jack's built-in Squire needs Node {floor}")
-        })?;
-    let raw = String::from_utf8_lossy(&output.stdout);
+/// The requirement as it appears in every floor error, so a named error always says what to
+/// install rather than only that something went wrong.
+fn node_floor_requirement() -> String {
+    format!("needs Node >= {}.{}", NODE_FLOOR.0, NODE_FLOOR.1)
+}
+
+/// The floor belongs to the `npx` launch, not to every [`Lazy`] spawn: `npx` *is* Node, so the
+/// check makes sense only where the child is npm resolving the pinned package. A built-in that
+/// launches some other command (a stub in tests, an operator override) is not held to it.
+fn launches_through_npx(config: &McpServerConfig) -> bool {
+    match &config.transport {
+        TransportConfig::Stdio { command, .. } => {
+            std::path::Path::new(command)
+                .file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new("npx"))
+        }
+        TransportConfig::Remote { .. } => false,
+    }
+}
+
+/// Judge the `node --version` output against [`NODE_FLOOR`]. Pure, so the verdict can be pinned
+/// without depending on the Node the test runner happens to have.
+fn check_node_version(raw: &str) -> Result<(), String> {
+    let requirement = node_floor_requirement();
     let version = raw.trim().trim_start_matches('v');
     let mut parts = version.split('.');
     let major: u32 = parts
@@ -81,15 +94,36 @@ fn ensure_node_floor() -> Result<(), String> {
         .and_then(|part| part.parse().ok())
         .ok_or_else(|| {
             format!(
-                "could not read a Node version from `{}`; needs Node {floor}",
+                "could not read a Node version from `{}`; {requirement}",
                 raw.trim()
             )
         })?;
     let minor: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
     if (major, minor) < NODE_FLOOR {
-        return Err(format!("Node {version} is too old; needs Node {floor}"));
+        return Err(format!("Node {version} is too old; {requirement}"));
     }
     Ok(())
+}
+
+/// Name the Node floor before `npx` fails deep inside npm with an `EBADENGINE` that reads as a
+/// mysterious install error. `npx` is Node, so there is no launch at all below the floor.
+fn ensure_node_floor() -> Result<(), String> {
+    ensure_node_floor_with("node")
+}
+
+/// [`ensure_node_floor`] over a named binary, so the absent-Node arm is testable with a command
+/// that cannot exist instead of trusting the runner's toolchain.
+fn ensure_node_floor_with(node: &str) -> Result<(), String> {
+    let output = std::process::Command::new(node)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            format!(
+                "`node` was not runnable ({err}); Jack's built-in Squire {}",
+                node_floor_requirement()
+            )
+        })?;
+    check_node_version(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// The manifest `include_str!` — descriptors only, never a connection.
@@ -221,9 +255,14 @@ impl Lazy {
         let session = self
             .session
             .get_or_init(|| async {
-                ensure_node_floor()
-                    .map_err(|err| format!("built-in MCP server `{name}` could not start: {err}"))?;
-                eprintln!("{}", starting_squire_note());
+                // The floor is about `npx` being Node, so it gates only that launch; every other
+                // stdio child spawns exactly as it did before the check existed.
+                if launches_through_npx(&self.builtin.config) {
+                    ensure_node_floor().map_err(|err| {
+                        format!("built-in MCP server `{name}` could not start: {err}")
+                    })?;
+                    eprintln!("{}", starting_squire_note());
+                }
                 let connect = crate::turn::spawn_and_connect(&self.builtin.config);
                 let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
                     .await
@@ -344,6 +383,43 @@ mod tests {
         assert!(!lazy.owns("mcp__squireling__playwright_navigate"));
         assert!(!lazy.owns("mcp__other__squire"));
         assert!(!lazy.owns("WebFetch"));
+    }
+
+    /// The floor keeps its teeth, and every below-floor arm names the version to install. The
+    /// verdict is judged from a supplied version string, so it does not depend on the runner's
+    /// Node (which is exactly what broke the stub tests when the check was unconditional).
+    #[test]
+    fn the_floor_rejects_an_old_node_and_names_the_requirement() {
+        let err = check_node_version("v22.11.0").unwrap_err();
+        assert!(err.contains("22.11.0"), "{err}");
+        assert!(err.contains(">= 22.12"), "{err}");
+        // No Node at all is the other under-the-floor arm: it must still name the requirement,
+        // not just the OS error.
+        let err = ensure_node_floor_with("/nonexistent-jack-392-node").unwrap_err();
+        assert!(err.contains("not runnable"), "{err}");
+        assert!(err.contains(">= 22.12"), "{err}");
+    }
+
+    #[test]
+    fn the_floor_accepts_the_floor_and_above() {
+        check_node_version("v22.12.0").unwrap();
+        check_node_version("v24.4.1\n").unwrap();
+        assert!(check_node_version("nonsense").is_err());
+    }
+
+    /// The floor is about `npx` being Node, so only that launch consults it; the stub transports
+    /// in the `Lazy` tests below must spawn exactly as they did before the check landed.
+    #[test]
+    fn the_floor_gates_only_the_npx_launch() {
+        assert!(launches_through_npx(&squire().config));
+        let stub = McpServerConfig {
+            name: SQUIRE.to_string(),
+            transport: TransportConfig::Stdio {
+                command: "python3".to_string(),
+                args: Vec::new(),
+            },
+        };
+        assert!(!launches_through_npx(&stub));
     }
 
     /// The core witness of item 1: constructing the built-in starts NOTHING, the first call
