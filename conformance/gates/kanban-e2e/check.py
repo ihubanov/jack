@@ -8,19 +8,18 @@ tools onto the node; #191 fixed the delivery; the live path (`sage_node::ensure(
 → signed `GET /v1/memory/tasks` → `sage_backlog` → what the MODEL receives) was never exercised.
 This gate stands that path up for real and asserts on the bytes the model gets.
 
-WHAT IT PROVES (the five steps in the issue)
+WHAT IT PROVES (the five steps in the issue, plus the #382 write leg)
 
   1. **A real node, Jack's own.** `jack --invoke-tool sage_backlog` under a scratch
      `JACK_CONFIG_DIR` makes `sage_node::ensure()` start Jack's OWN node and attach to it (the
      proven path; the harness does not stand up a node itself, so it verifies the SHIPPED one).
   2. **A task really exists on that node.** A seed task is created through the NODE'S OWN API (see
      step 3 below) — never a process-local store.
-  3. **Which write path created the task.** Jack has NO task-write route: `sage_task` fails loudly
-     naming the missing write RPC (`crates/jack-sage/src/wire.rs`, `HttpSageTransport::call`). So
-     the harness seeds the task through **the node's own auto-import** — a `pending-import.json`
+  3. **Which write path created the SEED.** The step-4 READ assertion is kept independent of the
+     write path: the seed goes through **the node's own auto-import** — a `pending-import.json`
      under Jack's SAGE data root, which the node signs and submits with its OWN key at startup
      (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). This is the node's
-     own API, not a second store. The path used is reported in the output either way.
+     own API, not a second store. The write path gets its own leg at step 6.
   4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
      content must be the rendered STRING carrying the task — NOT the raw task array and NOT `[]`
      (the #191 delivery lie). And the read must have come from **Jack's OWN** node: the ownership
@@ -30,6 +29,12 @@ WHAT IT PROVES (the five steps in the issue)
      asserts this: a sentinel naming a DEAD pid at Jack's recorded address, a foreign listener
      there, and `sage_backlog` must REFUSE (naming the foreign brain), never attach. A future
      change that silently attaches goes RED.
+  6. **`sage_task` CREATE and ADVANCE are stored on the node (#382).** After the read leg passes,
+     `jack --invoke-tool sage_task` creates a task (observed `POST /v1/memory/submit`,
+     `memory_type:"task"`, `task_status:"planned"`), advances it to `in_progress` (observed
+     `PUT /v1/memory/{id}/task-status`), and a follow-up `sage_backlog` must list it under the
+     returned id at the advanced status. The write results only echo the request, so the board
+     read back is the evidence; being a separate process, it also proves the write PERSISTED.
 
 **No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
 time (`sage_node.rs`), and it is recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
@@ -267,6 +272,50 @@ def board_violations(result, marker):
     return violations
 
 
+def write_leg_violations(created, advanced, board, marker):
+    """Step 6 (#382): the create/advance must have LANDED ON THE NODE, not merely echoed.
+
+    The write tools only echo the request back — `wire.rs::advance_task` inserts `memory_id` and
+    `task_status` client-side — so a `ok` write result is NOT evidence of a stored write, and a 2xx
+    alone would be the same class of lie as #191's empty board. The evidence is the board read back
+    through the node afterwards: the task the CREATE returned must be listed under that id with the
+    status the ADVANCE set, delivered as the rendered string.
+    """
+    violations = []
+    if not isinstance(created, dict) or created.get("status") != "ok":
+        violations.append(f"step6 the create call did not succeed: {str(created)[:300]}")
+        return violations
+    created_data = created.get("data")
+    if not isinstance(created_data, dict):
+        violations.append(f"step6 create returned no data object: {str(created)[:300]}")
+        return violations
+    memory_id = created_data.get("memory_id")
+    if not isinstance(memory_id, str) or not memory_id or memory_id == "?":
+        violations.append(
+            f"step6 create returned no usable task id: {json.dumps(created_data)[:300]}"
+        )
+        return violations
+    if created_data.get("task_status") != "planned":
+        violations.append(
+            f"step6 create reported task_status={created_data.get('task_status')!r}, "
+            "not 'planned' (the node's own sage_task submits planned)"
+        )
+    if not isinstance(advanced, dict) or advanced.get("status") != "ok":
+        violations.append(f"step6 the advance call did not succeed: {str(advanced)[:300]}")
+        return violations
+    if not isinstance(board, dict) or board.get("status") != "ok":
+        violations.append(f"step6 the read-back did not succeed: {str(board)[:300]}")
+        return violations
+    delivered = board.get("content")
+    want = f"- [in_progress] [TASK] {marker} ({memory_id})"
+    if not isinstance(delivered, str) or want not in delivered:
+        violations.append(
+            f"step6 the node's board does not carry the task as advanced: wanted {want!r} in the "
+            f"delivered board {delivered!r:.300}"
+        )
+    return violations
+
+
 def ownership_violations(result, listener_desc):
     """Step 5: with a FOREIGN node on Jack's recorded address and no LIVE sentinel, Jack must
     REFUSE, naming it."""
@@ -284,13 +333,15 @@ def ownership_violations(result, listener_desc):
 
 # --- live driver --------------------------------------------------------------------------------
 
-def _run_jack(jack_bin, tool, env, timeout=60):
-    """Run `jack --invoke-tool <tool> --input {}` and parse the printed result JSON."""
-    result, _snap = _run_jack_observing(jack_bin, tool, env, None, timeout=timeout)
+def _run_jack(jack_bin, tool, env, timeout=60, input_json="{}"):
+    """Run `jack --invoke-tool <tool> --input <input_json>` and parse the printed result JSON."""
+    result, _snap = _run_jack_observing(
+        jack_bin, tool, env, None, timeout=timeout, input_json=input_json
+    )
     return result
 
 
-def _run_jack_observing(jack_bin, tool, env, cfg_dir, timeout=60):
+def _run_jack_observing(jack_bin, tool, env, cfg_dir, timeout=60, input_json="{}"):
     """Run `jack --invoke-tool <tool>` and — WHILE it runs — snapshot Jack's ownership sentinel.
 
     #218 tears the node down (and removes the sentinel) when the last attacher exits, so a
@@ -301,7 +352,8 @@ def _run_jack_observing(jack_bin, tool, env, cfg_dir, timeout=60):
     snapshot)` where `snapshot` is that live, answering sentinel — or `None` if none was ever seen
     while jack ran (a missing sentinel is a RED, never a vacuous pass).
     """
-    argv = [jack_bin, "--invoke-tool", tool, "--input", "{}"]  # noqa: S603 - fixed argv
+    # `--input` is the caller's own JSON text (a fixed argv element, never shell-interpolated).
+    argv = [jack_bin, "--invoke-tool", tool, "--input", input_json]  # noqa: S603 - fixed argv
     snap = None
     with tempfile.TemporaryFile("w+") as out_fh, tempfile.TemporaryFile("w+") as err_fh:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv; the binary is the caller's own artifact
@@ -879,7 +931,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
 
         report.append(
             "[step2/3] task seeded via the node's OWN auto-import "
-            "(pending-import.json; Jack's sage_task write route is unimplemented and fails loudly)"
+            "(pending-import.json; this gate does not exercise Jack's sage_task write route)"
         )
 
         # ---- STEP 1 — a board read THROUGH Jack's own node --------------------------------------
@@ -1041,6 +1093,47 @@ def e2e(jack_bin, sage_bin, timeout_s):
         if v:
             report.extend(v)
             return False, report
+
+        # ---- STEP 6 — sage_task CREATE and ADVANCE land on the node (#382) -----------------------
+        # The operator's acceptance is a real Jack session creating AND advancing a board task on
+        # the installed bundle; `--invoke-tool` is that session's own shipped binary and its own
+        # `ensure()`, against the shipped node. Each call is its own process, so each starts and
+        # stops its own node — which makes the read-back below a PERSISTENCE witness too: a later
+        # node still lists what the writer stored. The seed above still goes through auto-import on
+        # purpose: step 4's READ-delivery assertion must not depend on the write path under test.
+        write_marker = "jack-e2e-write-" + os.urandom(4).hex()
+        created = advanced = board = None
+        try:
+            created = _run_jack(
+                jack_bin, "sage_task", env, timeout=timeout_s,
+                input_json=json.dumps(
+                    {"content": f"[TASK] {write_marker}", "domain": "jack-e2e"}
+                ),
+            )
+            created_data = created.get("data") if isinstance(created, dict) else None
+            memory_id = created_data.get("memory_id") if isinstance(created_data, dict) else None
+            if isinstance(memory_id, str) and memory_id:
+                advanced = _run_jack(
+                    jack_bin, "sage_task", env, timeout=timeout_s,
+                    input_json=json.dumps({"memory_id": memory_id, "status": "in_progress"}),
+                )
+            board = _run_jack(jack_bin, "sage_backlog", env, timeout=timeout_s)
+        except (RuntimeError, subprocess.TimeoutExpired) as err:
+            report.append(f"[step6] write leg error: {err}")
+            return False, report
+        advance_desc = advanced.get("content") if isinstance(advanced, dict) else advanced
+        report.append(
+            f"[step6] sage_task create -> {str(created.get('content'))[:160]!r}; "
+            f"advance -> {str(advance_desc)[:160]!r}"
+        )
+        v = write_leg_violations(created, advanced, board, write_marker)
+        if v:
+            report.extend(v)
+            return False, report
+        report.append(
+            "[step6] the node's board carries the created task at `in_progress` under the id the "
+            "create returned — create AND advance are stored, not echoed"
+        )
         return True, report
     finally:
         _stop_node(os.path.join(root, "node"))
@@ -1116,6 +1209,42 @@ def _self_test():
     case("step5 RED: refused but did not name it foreign",
          ownership_violations({"tool": "sage_backlog", "status": "error",
                                "content": "connection refused"}, "foreign listener"), True)
+
+    # ---- step 6 (#382: create + advance are STORED, not echoed) ------------------------------
+    wmarker = "jack-e2e-write-abcd1234"
+    created_ok = {"tool": "sage_task", "status": "ok", "content": "SAGE task t-9: planned",
+                  "data": {"memory_id": "t-9", "task_status": "planned"}}
+    advanced_ok = {"tool": "sage_task", "status": "ok", "content": "SAGE task t-9: in_progress",
+                   "data": {"memory_id": "t-9", "task_status": "in_progress"}}
+    board_advanced = {"tool": "sage_backlog", "status": "ok",
+                      "content": f"SAGE board: 2 open task(s):\n"
+                                 f"- [in_progress] [TASK] {wmarker} (t-9)",
+                      "data": [{"memory_id": "t-9", "task_status": "in_progress"}]}
+    case("step6 honest: create planned, advance in_progress, board shows it",
+         write_leg_violations(created_ok, advanced_ok, board_advanced, wmarker), False)
+    case("step6 RED: the advance never landed (board still planned)",
+         write_leg_violations(
+             created_ok, advanced_ok,
+             {"tool": "sage_backlog", "status": "ok",
+              "content": f"SAGE board: 1 open task(s):\n- [planned] [TASK] {wmarker} (t-9)"},
+             wmarker), True)
+    case("step6 RED: create refused",
+         write_leg_violations({"tool": "sage_task", "status": "error",
+                               "content": "sage_task failed: HTTP 403"},
+                              advanced_ok, board_advanced, wmarker), True)
+    case("step6 RED: create ok but no id",
+         write_leg_violations({"tool": "sage_task", "status": "ok", "content": "SAGE task ?: planned",
+                               "data": {"task_status": "planned"}},
+                              advanced_ok, board_advanced, wmarker), True)
+    case("step6 RED: advance refused",
+         write_leg_violations(created_ok, {"tool": "sage_task", "status": "error",
+                                           "content": "sage_task failed: HTTP 404"},
+                              board_advanced, wmarker), True)
+    case("step6 RED: board lists a different id (the echo lie)",
+         write_leg_violations(created_ok, advanced_ok,
+                              {"tool": "sage_backlog", "status": "ok",
+                               "content": f"- [in_progress] [TASK] {wmarker} (t-other)"},
+                              wmarker), True)
 
     # ---- the general #191 property, on an arbitrary tool -------------------------------------
     case("general: list data delivers the string (not flagged)",
@@ -1543,9 +1672,10 @@ def _self_test():
     if failed:
         print("[self-test] FAIL: a branch did not go RED/GREEN as required")
         return 1
-    print("[self-test] PASS: step4 (delivery/store/ownership) and step5 (foreign refusal) both go "
-          "RED on a lie; the #191 mirror matches the shipped source; no port is hardcoded; the "
-          "stand-up reasons DIFFER and attempt 3 of a failing child is a FRESH launch")
+    print("[self-test] PASS: step4 (delivery/store/ownership), step5 (foreign refusal) and step6 "
+          "(create/advance stored) all go RED on a lie; the #191 mirror matches the shipped "
+          "source; no port is hardcoded; the stand-up reasons DIFFER and attempt 3 of a failing "
+          "child is a FRESH launch")
     return 0
 
 

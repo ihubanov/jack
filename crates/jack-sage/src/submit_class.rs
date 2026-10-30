@@ -29,6 +29,10 @@ pub enum SubmitClass {
     Held,
     /// The tx MAY have committed; NO idempotency key exists. Never retry, never fall back.
     Indeterminate,
+    /// 409 `app-v23-required` — the node is **below app-v23**, so it refuses any submit that
+    /// carries an `idempotency_key`. Unlike `Held`, nothing was signed and nothing committed, so
+    /// the identical body **without** the key is a safe second attempt (#382).
+    AppV23Required,
     /// 403 `missing_write_grant` — this identity may not write the domain.
     GrantMissing,
     /// Anything else — the caller does its normal fallback.
@@ -98,6 +102,14 @@ pub fn classify_submit(status: u16, body: &Value) -> SubmitClass {
         return SubmitClass::GrantMissing;
     }
 
+    // #382: a node BELOW app-v23 refuses a task submit that carries an idempotency key, and it
+    // says so structurally (`type: https://sage.dev/errors/app-v23-required`, `title: "App-v23
+    // required"`). Detected on that field, not on prose: the body is what a caller must be able to
+    // match, and the same words appear in a plain 409 nobody should act on.
+    if status == 409 && get("type") == "https://sage.dev/errors/app-v23-required" {
+        return SubmitClass::AppV23Required;
+    }
+
     SubmitClass::Fail
 }
 
@@ -110,7 +122,12 @@ pub fn action_for(class: SubmitClass) -> SubmitAction {
             attempts: HELD_ATTEMPTS,
             delay_ms: HELD_DELAY_MS,
         },
-        SubmitClass::Fail | SubmitClass::GrantMissing => SubmitAction::FallbackToSharedWrite,
+        // `AppV23Required` is a REJECTION, not an indeterminate write: nothing was signed, so the
+        // task submit retries the same body minus the key. It must never reach the shared-write
+        // fallback, which would write the task a second time on a node that just refused it.
+        SubmitClass::Fail | SubmitClass::GrantMissing | SubmitClass::AppV23Required => {
+            SubmitAction::FallbackToSharedWrite
+        }
     }
 }
 
@@ -193,6 +210,35 @@ mod tests {
             classify_submit(
                 409,
                 &json!({"title": "Conflict", "detail": "the gate changed"})
+            ),
+            SubmitClass::Fail
+        );
+    }
+
+    /// #382: a node BELOW app-v23 answers a task submit that carries an idempotency key with 409
+    /// `app-v23-required`. Observed verbatim (job 124908, kanban-e2e):
+    /// `{"detail":"Durable task idempotency requires app-v23. Upgrade the node before retrying with
+    /// idempotency_key.","status":409,"title":"App-v23 required","type":"https://sage.dev/errors/app-v23-required"}`.
+    #[test]
+    fn an_app_v23_required_409_is_its_own_class() {
+        let body = json!({
+            "detail": "Durable task idempotency requires app-v23. Upgrade the node before retrying \
+                       with idempotency_key.",
+            "status": 409,
+            "title": "App-v23 required",
+            "type": "https://sage.dev/errors/app-v23-required"
+        });
+        assert_eq!(classify_submit(409, &body), SubmitClass::AppV23Required);
+    }
+
+    /// The discriminator is the STRUCTURED `type`, not the prose: the same words in a body with no
+    /// `type` are an ordinary conflict and must stay `Fail` (no key-stripping retry for them).
+    #[test]
+    fn app_v23_wording_without_the_type_field_is_not_the_class() {
+        assert_eq!(
+            classify_submit(
+                409,
+                &json!({"title": "App-v23 required", "detail": "requires app-v23"})
             ),
             SubmitClass::Fail
         );

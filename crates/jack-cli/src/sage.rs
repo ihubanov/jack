@@ -26,8 +26,11 @@
 //!   `KanbanStore`: a second task store violates the operator ruling `143cabe` (SAGE is the single
 //!   store, and a task is never deleted — it moves by status). Now all four route through
 //!   [`TransportMode`] to the node like every other SAGE tool: `sage_backlog` reads the observed
-//!   signed `GET /v1/memory/tasks`, and the kanban **write** routes — not part of the captured
-//!   wire — fail **loudly** rather than being invented. Per the operator's ruling
+//!   signed `GET /v1/memory/tasks`; `sage_task` creates through the observed `POST
+//!   /v1/memory/submit` (`memory_type:"task"`) and advances through the observed signed `PUT
+//!   /v1/memory/{id}/task-status` (#382, the same calls the bundled node's own MCP server makes).
+//!   `sage_reflect` and `sage_turn` remain on no captured route and fail **loudly** rather than
+//!   being invented. Per the operator's ruling
 //!   (`docs/operator-decisions.md`, commit `758b236`) the SAGE layer is **CORE/original** — plan
 //!   §2 does not apply. The curator *decision logic* (`jack-sage`'s `hooks.rs` reconcile pass) and
 //!   the node's assignment semantics remain **OPEN** — declared as non-coverage, not silently

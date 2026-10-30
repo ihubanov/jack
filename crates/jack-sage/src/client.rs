@@ -41,6 +41,17 @@ pub enum SageError {
         /// The node's error detail.
         detail: String,
     },
+    /// #382: the node is **below app-v23**, so it refuses a task submit that carries an
+    /// `idempotency_key` (409 `app-v23-required`). Nothing was signed and nothing committed, so
+    /// the same body without the key is a safe second attempt — and a task create is the only
+    /// caller that has a key to drop.
+    #[error("SAGE node below app-v23 for `{tool}`: {detail}")]
+    AppV23Required {
+        /// The tool that was refused.
+        tool: String,
+        /// The node's error detail.
+        detail: String,
+    },
     /// The **embedding service** the recall depends on (issue #109) is unreachable or answered
     /// with an error. This is distinct from [`SageError::Transport`] on purpose: recall cannot
     /// run without the client-side `POST /v1/embed` (gte-Qwen2, 1536-dim), so a missing embedding
