@@ -122,6 +122,99 @@ EOF
     exit "${1:-0}"
 }
 
+# --- local-embedder record validity (#386) ------------------------------------------------
+# `etc/jack/embed-engine.json` holds PREFIX-RELATIVE paths; the runtime resolves them from
+# `<exe>/..` (crates/jack-sage/src/embed_server.rs). An older installer wrote `../../lib/...`
+# records that resolved OUTSIDE the prefix, so every local tier failed and Jack silently fell to
+# the remote embedder. On reinstall the old code kept that record untouched ("already present —
+# skipping"). These two helpers make the record's contents checkable and its write ALWAYS happen.
+
+# embed_record_paths_ok <prefix> <record-file> — true iff the file names at least one `path` and
+# EVERY `path` is relative, stays inside <prefix>, and exists there. No JSON parser needed: the
+# record shape is ours, and both `model.path` and every `engines[].path` are `"path":"…"`.
+embed_record_paths_ok() {
+    _erp_prefix=$1
+    _erp_file=$2
+    [ -f "$_erp_file" ] || return 1
+    _erp_paths=$(tr ',' '\n' <"$_erp_file" 2>/dev/null \
+        | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    [ -n "$_erp_paths" ] || return 1
+    _erp_bad=0
+    _erp_oldifs=$IFS
+    IFS='
+'
+    for _erp_rel in $_erp_paths; do
+        case "$_erp_rel" in
+            /*|..|../*|*/../*|*/..) _erp_bad=1; continue ;;
+        esac
+        [ -e "$_erp_prefix/$_erp_rel" ] || _erp_bad=1
+    done
+    IFS=$_erp_oldifs
+    [ "$_erp_bad" = 0 ]
+}
+
+# write_embed_engine_record <record-file> <record-json> — atomic (tmp + rename), and it ALWAYS
+# writes: a reinstall must never inherit a stale record (#386).
+write_embed_engine_record() {
+    _wer_file=$1
+    _wer_body=$2
+    _wer_tmp="$_wer_file.tmp"
+    if printf '%s\n' "$_wer_body" >"$_wer_tmp" && mv "$_wer_tmp" "$_wer_file"; then
+        return 0
+    fi
+    rm -f "$_wer_tmp"
+    return 1
+}
+
+# `--self-test-embed-record`: prove the validator accepts a good record and REJECTS the observed
+# stale shape, and that the writer replaces a stale record. Pure POSIX + temp files: it runs on
+# any host with no network, no artifact, and no node. The Rust CI test
+# `install_rewrites_a_stale_embed_record` runs this mode, so the fix is graded in CI.
+if [ "${1:-}" = "--self-test-embed-record" ]; then
+    _st_dir=$(mktemp -d) || exit 1
+    _st_prefix="$_st_dir/prefix"
+    mkdir -p "$_st_prefix/lib/jack/llama/PIN/gpu" "$_st_prefix/lib/jack/models"
+    : >"$_st_prefix/lib/jack/llama/PIN/gpu/llama-server"
+    : >"$_st_prefix/lib/jack/models/m.gguf"
+    printf '%s\n' '{"schema":1,"pin":"PIN","dim":1536,"model":{"path":"lib/jack/models/m.gguf"},"engines":[{"backend":"gpu","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/good.json"
+    printf '%s\n' '{"schema":0,"pin":"OLD","model":{"path":"../../lib/jack/models/m.gguf"},"engines":[{"backend":"gpu","path":"../../lib/jack/llama/OLD/gpu/llama-server"}]}' >"$_st_dir/stale.json"
+    printf '%s\n' '{"model":{"path":"/etc/passwd"},"engines":[{"backend":"gpu","path":"/bin/sh"}]}' >"$_st_dir/abs.json"
+    printf '%s\n' '{"model":{"path":"lib/jack/models/nope.gguf"},"engines":[{"backend":"gpu","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/missing.json"
+    : >"$_st_dir/empty.json"
+    _st_fail=0
+    _st_want() { # name expect(ok|bad) file
+        if embed_record_paths_ok "$_st_prefix" "$3"; then _st_got=ok; else _st_got=bad; fi
+        if [ "$_st_got" = "$2" ]; then
+            printf 'install-self-test: ok   %s (%s)\n' "$1" "$_st_got"
+        else
+            printf 'install-self-test: FAIL %s (wanted %s, got %s)\n' "$1" "$2" "$_st_got" >&2
+            _st_fail=1
+        fi
+    }
+    _st_want "a record whose paths resolve" ok "$_st_dir/good.json"
+    _st_want "the observed ../../ stale record" bad "$_st_dir/stale.json"
+    _st_want "an absolute path" bad "$_st_dir/abs.json"
+    _st_want "a path that does not exist" bad "$_st_dir/missing.json"
+    _st_want "an empty record" bad "$_st_dir/empty.json"
+    # Reinstall REPLACES a stale record: write stale, then write the fresh one over it.
+    write_embed_engine_record "$_st_dir/record.json" "$(cat "$_st_dir/stale.json")"
+    write_embed_engine_record "$_st_dir/record.json" "$(cat "$_st_dir/good.json")"
+    if embed_record_paths_ok "$_st_prefix" "$_st_dir/record.json" \
+        && grep -q '"pin":"PIN"' "$_st_dir/record.json" \
+        && ! grep -q '"pin":"OLD"' "$_st_dir/record.json"; then
+        printf 'install-self-test: ok   reinstall replaced the stale record\n'
+    else
+        printf 'install-self-test: FAIL reinstall did not replace the stale record\n' >&2
+        _st_fail=1
+    fi
+    rm -rf "$_st_dir"
+    if [ "$_st_fail" = 0 ]; then
+        printf 'install-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
+
 # unpack <tarball>: verify a sibling .sha256 if present, extract, and set BINARY.
 unpack() {
     TAR=$1
@@ -539,18 +632,23 @@ EOF
         EMBED_ENGINE_FILE="$ETCDIR/embed-engine.json"
         if ! mkdir -p "$ETCDIR"; then
             say "$PROG install: cannot create $ETCDIR — local embedder record not written."
-        elif [ -e "$EMBED_ENGINE_FILE" ]; then
-            say "$PROG install: keeping the existing local-embedder record at $EMBED_ENGINE_FILE"
         else
             _model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
                 "lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
             _record=$(printf '{"schema":1,"pin":"%s","dim":%s,"model":%s,"engines":[%s]}' \
                 "$LLAMA_PIN" "$EMBED_DIM" "$_model_json" "$_engines_json")
-            if printf '%s\n' "$_record" > "$EMBED_ENGINE_FILE.tmp" &&
-               mv "$EMBED_ENGINE_FILE.tmp" "$EMBED_ENGINE_FILE"; then
+            # #386: ALWAYS write. A reinstall must not inherit the record an older installer
+            # wrote; validate any existing one only to SAY WHY it is being replaced.
+            if [ -e "$EMBED_ENGINE_FILE" ]; then
+                if embed_record_paths_ok "$PREFIX" "$EMBED_ENGINE_FILE"; then
+                    say "$PROG install: rewriting the existing local-embedder record at $EMBED_ENGINE_FILE (its paths resolve)."
+                else
+                    say "$PROG install: replacing a STALE local-embedder record at $EMBED_ENGINE_FILE — its paths do not resolve under $PREFIX (#386)."
+                fi
+            fi
+            if write_embed_engine_record "$EMBED_ENGINE_FILE" "$_record"; then
                 say "$PROG install: local embedder installed (engines=$_engines_ok) with the pinned GGUF; record at $EMBED_ENGINE_FILE"
             else
-                rm -f "$EMBED_ENGINE_FILE.tmp"
                 say "$PROG install: failed to write $EMBED_ENGINE_FILE — local embedder record not written."
             fi
         fi

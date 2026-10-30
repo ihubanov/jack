@@ -1,0 +1,146 @@
+# Spec: the local embedder record and embedding-tier visibility (#386)
+
+**Area:** `area::sage` (with `area::config`) · **Issue:** #386 · **Status:** spec — a contract for
+the installer record, the runtime sentinel copy, and the interactive notice.
+**Nature:** behavior observed on the running product. On 2026-10-30 a reinstall over an existing
+prefix (`JACK_EMBED_LOCAL=fetch`) printed that the local embedder was "already present — skipping"
+and left a record written by an older installer in place. Its paths began `../../lib/…`; the
+current runtime resolves record paths relative to the prefix, so both local tiers failed and Jack
+fell to the remote embedder. Nothing in the interactive TUI said so — only the sentinel showed
+`tier: remote`. Deleting the record and reinstalling was the workaround (tier `gpu` returned).
+**Companion pages:** `sage-setup.md` §2.2 (the `embed-managed.json` base-URL record — a different
+file), `sage-ownership.md` (the sentinel this page's runtime record lives in).
+
+> Every behavior below is established by the observation cited in
+> `docs/provenance/sage/386-embed-reinstall.md`. No reference source was read to write this page.
+
+---
+
+## 1. The two records
+
+| file | written by | role |
+|---|---|---|
+| `<prefix>/etc/jack/embed-engine.json` | `install.sh` | the **installed** pinned local embedder: GGUF model + every engine binary path |
+| `<config home>/sage/jack-node.json` → `embed` | the runtime | the **running** tier: chosen tier, URL, model, report, child pid/starttime |
+
+This issue covers **both**: the first must be rewritten on reinstall, the second must carry enough
+to explain a skip, and the session must show the skip.
+
+### 1.1 `embed-engine.json` shape
+
+```json
+{"schema":1,"pin":"<llama pin>","dim":1536,
+ "model":{"path":"lib/jack/models/<name>.gguf","sha256":"…","bytes":N},
+ "engines":[{"backend":"gpu","path":"lib/jack/llama/<pin>/gpu/llama-server"}, …]}
+```
+
+Both `model.path` and every `engines[].path` are **prefix-relative**: the runtime resolves them
+from `<jack-exe>/..`. A record whose paths resolve *outside* the prefix (the observed
+`../../lib/…` shape) cannot serve, so it is stale regardless of its `schema`/`pin` values.
+
+---
+
+## 2. Contract — the installer
+
+### 2.1 A reinstall ALWAYS writes the record, or refuses to claim it did (#386)
+
+The defect was a `[ -e "$EMBED_ENGINE_FILE" ]` branch that kept an existing record untouched. The
+contract now is:
+
+1. **Always write.** After building the fresh record from this install's pin/model/engines, write
+   it atomically (same-directory temp file, then `mv` over the target). A reinstall never inherits
+   the record an older installer wrote.
+2. **Validate only to SAY WHY it is being replaced.** If a record already exists, it is inspected
+   with `embed_record_paths_ok`: every `"path"` value must be relative, stay inside the prefix, and
+   exist there. A valid old record prints "rewriting … (its paths resolve)"; an invalid one prints
+   "replacing a STALE … — its paths do not resolve under <prefix>". Both paths write.
+3. **A failed write is loud, never silent.** If the temp write or rename fails, the installer says
+   the record was not written; it does not print the success line.
+4. **An unwritable `etc/jack` is reported.** If `mkdir -p` fails, the installer says the record was
+   not written — there is no fallback that pretends it landed.
+
+### 2.2 The validity check, stated as a predicate
+
+`embed_record_paths_ok <prefix> <record-file>` is true **iff**:
+
+- the file exists and names at least one `"path"` value, AND
+- every `"path"` value is relative (`/…`, `..`, `../…`, `…/../…`, `…/..` are rejected), AND
+- every such path exists under `<prefix>`.
+
+It is deliberately a string scan of `"path":"…"`, not a JSON parser: the record shape is Jack's
+own and both keys it must cover use the same spelling.
+
+### 2.3 Observable: the self-test mode
+
+`install.sh --self-test-embed-record` exercises the predicate and the always-write with only temp
+files, no bundle, no network, and no node. It prints one `install-self-test:` line per arm and
+exits **0** only when all pass. Captured on this branch (2026-10-30):
+
+```
+install-self-test: ok   a record whose paths resolve (ok)
+install-self-test: ok   the observed ../../ stale record (bad)
+install-self-test: ok   an absolute path (bad)
+install-self-test: ok   a path that does not exist (bad)
+install-self-test: ok   an empty record (bad)
+install-self-test: ok   reinstall replaced the stale record
+install-self-test: OK
+EXIT=0
+```
+
+The Rust test `install_rewrites_a_stale_embed_record` runs this mode and asserts each line, so the
+fix is graded in CI.
+
+---
+
+## 3. Contract — the runtime sentinel record
+
+The `embed` object in `<config home>/sage/jack-node.json` carries, at minimum:
+
+| key | value |
+|---|---|
+| `tier` | `gpu` / `cpu` / `remote` (or `none` when no tier answered) |
+| `url` | the OpenAI `/v1/embeddings` URL exported as `JACK_EMBED_URL` |
+| `model` | the model name sent with each request |
+| `report` | **#386**: the chosen tier followed by why every losing candidate lost |
+| `pid`, `starttime` | the local child, when there is one; absent for `remote` |
+
+`report` is the fix's runtime half: a bare `tier: remote` cannot say the local tiers were skipped,
+so a later attacher (and any diagnosis) had nothing to repeat. Pinned by
+`sage_node::tests::embed_record_carries_the_tier_report`.
+
+The no-tier case writes `{"tier":"none","reason":<start_tiered's reason>}`.
+
+---
+
+## 4. Contract — the TUI visibility
+
+When a local tier was **skipped** (the chosen tier is `remote`) or **no tier answered**, the
+session prints one line on the ordinary screen **before** the TUI takes it over (stderr after the
+screen grab would corrupt the composer):
+
+```
+Jack: embedding tier remote at <url> — a local embedder was skipped (<report>)
+Jack: no embedding tier answered — recall has no semantic tier (<reason>)
+```
+
+Rules:
+
+- **Silent when a local tier answered.** A healthy `gpu`/`cpu` session gains no line.
+- **The reason travels in the line**, copied from the sentinel `report` — never reconstructed.
+- **The `-p` (turn) path prints it too**, for the same silent-fallback reason.
+- An attacher reads the owner's `report` from the sentinel and prints the same line; an older
+  record with no `report` cannot explain a skip, so the attacher stays silent rather than guess.
+
+Pinned by `sage_node::tests::a_skipped_local_tier_is_named_on_the_pre_screen_notice`.
+
+---
+
+## 5. Not covered / not claimed
+
+- **The bundle itself is not exercised here.** The self-test proves the predicate and the write; a
+  full `install.sh` over a real bundle with `JACK_EMBED_LOCAL=fetch` is the dogfood repro. This page
+  claims the record logic and the runtime/notice contract, not a fresh bundle install.
+- **`install.ps1` (Windows)** writes its own record; this issue & the fix were observed on Linux.
+  The Windows installer's reinstall branch is a separate item unless it shares the defect.
+- **A remote tier answering is not verified as healthy** — the notice says the local tier was
+  skipped; reachability of the configured remote is the runtime's probe result, not this page.

@@ -363,6 +363,12 @@ pub async fn run_interactive(
     if let Some(progress) = crate::sage_node::first_setup_notice() {
         eprintln!("{progress}");
     }
+    // #386: a stale embed-engine.json makes both local tiers fail and Jack silently fall to the
+    // remote embedder. Name the chosen tier AND the skip reason on the same ordinary screen, before
+    // the screen grab — after it, stderr would corrupt the composer. Silent when local answered.
+    if let Some(notice) = crate::sage_node::embed_notice() {
+        eprintln!("{notice}");
+    }
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.

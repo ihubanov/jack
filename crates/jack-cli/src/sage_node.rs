@@ -232,6 +232,13 @@ static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// `stop` (kill + wait) the server with the node, and a reaped `Child` cannot become a zombie.
 static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
 
+/// #386: the one-line embedding-tier notice the session prints before the TUI takes the screen,
+/// set while the tier is chosen (or while adopting a running node's record). The bug was silent:
+/// a stale `embed-engine.json` made both local tiers fail, Jack fell to remote, and NOTHING on the
+/// interactive screen said so — only the sentinel showed `tier: remote`. `None` when a local tier
+/// answered (the ordinary case), so a healthy session gains no line.
+static EMBED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
 // --- #239 lifecycle: shut the node down on a TERMINATING SIGNAL, not only on a clean exit. ---
 
 /// The fatal signal (`SIGTERM`/`SIGHUP`/`SIGINT`) that asked this process to stop, recorded by the
@@ -1152,6 +1159,9 @@ fn start_embed(home: &Path) {
                 tier.url(),
                 tier.report()
             );
+            // #386: a remote fallback means the local tier was SKIPPED. Remember the reason so
+            // the interactive screen can say it before it takes over, not only the sentinel.
+            set_embed_notice(embed_notice_for(tier.tier(), tier.url(), &tier.report()));
             let record = embed_record(&tier);
             write_embed_record(home, record);
             if let Some(local) = tier.into_local() {
@@ -1163,12 +1173,41 @@ fn start_embed(home: &Path) {
         Err(reason) => {
             std::env::set_var(jack_sage::EMBED_DOWN_ENV, "1");
             eprintln!("jack: no embedding tier answered — recall has no semantic tier: {reason}");
+            // #386: no tier at all is the OTHER silent shape — say it on the ordinary screen too.
+            set_embed_notice(Some(format!(
+                "Jack: no embedding tier answered — recall has no semantic tier ({reason})"
+            )));
             write_embed_record(
                 home,
                 serde_json::json!({ "tier": "none", "reason": reason }),
             );
         }
     }
+}
+
+/// The user-facing line for a tier that did NOT come up locally, or `None` when the local tier
+/// answered. Pure so the wording is a test rather than a function of a live server (#386).
+/// `report` is [`StartedTier::report`]: the chosen tier followed by why every loser lost, so the
+/// pushed-out local reason is IN the line rather than reconstructed here.
+fn embed_notice_for(tier: &str, url: &str, report: &str) -> Option<String> {
+    (tier == "remote").then(|| {
+        format!("Jack: embedding tier {tier} at {url} — a local embedder was skipped ({report})")
+    })
+}
+
+/// Remember the notice for the session's pre-screen print, replacing any earlier one.
+fn set_embed_notice(notice: Option<String>) {
+    if let Ok(mut slot) = EMBED_NOTICE.lock() {
+        *slot = notice;
+    }
+}
+
+/// The embedding-tier notice, if a local tier was skipped (#386). Mirrors [`first_setup_notice`]:
+/// `None` when the local tier answered, so a healthy session prints nothing. Gated to the two
+/// features that have a surface to print it, exactly like `first_setup_notice`.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn embed_notice() -> Option<String> {
+    EMBED_NOTICE.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// Join the embedding tier the node OWNER recorded (#227). No server is spawned here: one node,
@@ -1197,6 +1236,11 @@ fn adopt_embed(home: &Path) {
     );
     if let Some(tier) = embed.get("tier").and_then(serde_json::Value::as_str) {
         eprintln!("jack: joined the running SAGE node's embedding tier {tier} at {url}");
+        // #386: the record's `report` repeats the owner's skip reasons to THIS session's screen.
+        // An older record has no report; then the tier alone cannot explain a skip, so stay silent.
+        if let Some(report) = embed.get("report").and_then(serde_json::Value::as_str) {
+            set_embed_notice(embed_notice_for(tier, url, report));
+        }
     }
 }
 
@@ -1218,11 +1262,16 @@ fn export_embed(url: &str, model: &str) {
 /// The sentinel record for a running tier: the URL/model later attachers adopt, plus the child's
 /// pid and start time so the last attacher stops the server the way it stops the node — by
 /// identity, never by a bare pid.
+///
+/// #386: the record also carries [`StartedTier::report`], so a remote fallback records WHY the
+/// local tiers were skipped. Without it a later reader sees `tier: remote` and nothing else — the
+/// exact invisible state the issue reports — and an attacher cannot repeat the reason on screen.
 fn embed_record(tier: &StartedTier) -> serde_json::Value {
     let mut record = serde_json::json!({
         "tier": tier.tier(),
         "url": tier.url(),
         "model": tier.model(),
+        "report": tier.report(),
     });
     if let (Some(pid), Some(obj)) = (tier.pid(), record.as_object_mut()) {
         obj.insert("pid".into(), serde_json::json!(pid));
@@ -1938,6 +1987,43 @@ mod tests {
     fn jack_node_fallback_address_is_its_own_port() {
         // The FALLBACK (never the source of truth for a running node) is still Jack's own.
         assert_eq!(JACK_NODE_ADDR, "127.0.0.1:8097");
+    }
+
+    /// #386 runtime half, shape A: the sentinel record carries the tier's REPORT, so a remote
+    /// fallback records why the local tiers lost rather than a bare `tier: remote`.
+    #[test]
+    fn embed_record_carries_the_tier_report() {
+        let tier = StartedTier::Remote {
+            candidate: Candidate::new(EmbedTier::Remote, "http://127.0.0.1:9/v1/embeddings", "m"),
+            skipped: vec!["gpu: the embedding server binary is missing".into()],
+        };
+        let rec = embed_record(&tier);
+        assert_eq!(rec["tier"], "remote");
+        assert_eq!(
+            rec["report"],
+            "remote: answered a 1536-dim vector; gpu: the embedding server binary is missing"
+        );
+        // The remote tier has no child, so the record omits pid — it must not invent one.
+        assert!(rec["pid"].is_null());
+    }
+
+    /// #386 runtime half, shape B: a skipped local tier becomes a pre-screen line that NAMES the
+    /// chosen tier and the skip reason; a local winner stays silent so a healthy session is quiet.
+    #[test]
+    fn a_skipped_local_tier_is_named_on_the_pre_screen_notice() {
+        let report = "remote: answered a 1536-dim vector; \
+                      gpu: the embedding server binary is missing at lib/jack/llama/PIN/gpu";
+        let notice = embed_notice_for("remote", "http://127.0.0.1:1234/v1/embeddings", report)
+            .expect("a remote fallback must be announced");
+        assert!(notice.contains("embedding tier remote"), "{notice}");
+        assert!(
+            notice.contains("gpu: the embedding server binary is missing"),
+            "the skip reason must be on the line: {notice}"
+        );
+        assert!(
+            embed_notice_for("gpu", "http://127.0.0.1:1234/v1/embeddings", report).is_none(),
+            "a local tier that answered must not print a warning"
+        );
     }
 
     /// #237: the command Jack uses to start its node ALWAYS carries `SAGE_NO_BROWSER=1`, so a
