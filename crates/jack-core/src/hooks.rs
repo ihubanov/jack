@@ -987,6 +987,59 @@ mod tests {
         );
     }
 
+    /// #401: the shipped `credential-argv-guard.sh` refuses `git credential fill` and a
+    /// token-bearing argv **in a real turn** — the tool runner is never reached and the model's
+    /// `is_error` tool_result carries the guard's own reason — while a non-token command reaches
+    /// the runner. Every case is replayed from
+    /// `conformance/fixtures/hooks/credential-argv-guard.json`, so the fixture is the contract and
+    /// a blanket refusal cannot pass.
+    #[tokio::test]
+    async fn the_shipped_credential_guard_refuses_credential_argv_in_a_real_turn() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/hooks/credential-argv-guard.json"
+        );
+        let raw = std::fs::read_to_string(path)
+            .expect("the credential-argv-guard contract fixture must be present");
+        let fixture: Value =
+            serde_json::from_str(&raw).expect("credential-argv-guard.json must parse");
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("the fixture carries a cases array");
+        assert!(
+            !cases.is_empty(),
+            "a fixture with no cases would make this test vacuous"
+        );
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let command = case["command"].as_str().expect("case command");
+            let expect = case["expect"].as_str().expect("case expect");
+            let (marker, reason) =
+                run_shipped_guard_turn(&format!("credential-{name}"), command).await;
+            match expect {
+                "deny" => {
+                    assert!(
+                        !marker.exists(),
+                        "{name}: a denied command must never reach the tool runner ({command:?})"
+                    );
+                    assert!(
+                        reason.contains("credential-guard:"),
+                        "{name}: the model-visible tool_result must carry the guard's own \
+                         reason, got {reason:?}"
+                    );
+                }
+                "allow" => {
+                    assert!(
+                        marker.exists(),
+                        "{name}: a permitted command must reach the tool runner \
+                         ({command:?}); reason {reason:?}"
+                    );
+                }
+                other => panic!("{name}: unknown expect {other:?}"),
+            }
+        }
+    }
+
     fn fixture() -> Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
