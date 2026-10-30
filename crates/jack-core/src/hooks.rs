@@ -1003,7 +1003,9 @@ mod tests {
             .expect("the credential-argv-guard contract fixture must be present");
         let fixture: Value =
             serde_json::from_str(&raw).expect("credential-argv-guard.json must parse");
-        let cases = fixture["cases"].as_array().expect("the fixture carries a cases array");
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("the fixture carries a cases array");
         assert!(
             !cases.is_empty(),
             "a fixture with no cases would make this test vacuous"
