@@ -709,12 +709,6 @@ impl TurnObserver for HookTurnObserver {
         gate
     }
 
-    fn notice(&self, text: &str) {
-        // `-p` has no renderer: a hook that could not run is still reported on the debug stream
-        // rather than dropped (#388).
-        jack_provider::debug::log(text);
-    }
-
     fn tool_result(&self, call_id: &str, content: &Value, _is_error: bool) {
         let Some((name, input)) = self.calls.lock_ok().remove(call_id) else {
             // `tool_result` for a call this observer never saw as `tool_call` — do not invent a
@@ -1464,7 +1458,7 @@ mod tests {
         .unwrap();
 
         let config = session_hooks(&home, &cwd, &[plugin.clone()]);
-        let outcomes = run_command_hooks(
+        let outcomes = jack_hooks::run_command_hooks(
             config.for_event(PRE_TOOL_USE),
             &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
             &cwd,
