@@ -8317,9 +8317,9 @@ mod tests {
             .messages
             .iter()
             .find(|m| {
-                m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text } if text.contains("[tool-markup]"))
-                })
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("[tool-markup]")),
+                )
             })
             .expect("the retry note is visible in the transcript");
         assert!(note.is_meta);

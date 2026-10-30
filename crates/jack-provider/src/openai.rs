@@ -853,7 +853,10 @@ mod tests {
         // Every recognised tag opens with `<`, so any `<` left in a text block is a fragment.
         for block in &turn.blocks {
             if let ContentBlock::Text { text } = block {
-                assert!(!text.contains('<'), "markup leaked into stored text: {text:?}");
+                assert!(
+                    !text.contains('<'),
+                    "markup leaked into stored text: {text:?}"
+                );
             }
         }
         let call = turn
@@ -870,7 +873,10 @@ mod tests {
             ContentBlock::Text { text } => text.contains('<'),
             _ => false,
         });
-        assert!(!leftover, "no fragment of the span may remain, even as a bare tag opener");
+        assert!(
+            !leftover,
+            "no fragment of the span may remain, even as a bare tag opener"
+        );
     }
 
     /// #398 replay of the **reported** leak: the reply tail is a bare `</parameter>` fragment.

@@ -165,9 +165,7 @@ impl TurnAssembler {
                         stripped_markup = true;
                     }
                     if !scan.cleaned.is_empty() {
-                        blocks.push(ContentBlock::Text {
-                            text: scan.cleaned,
-                        });
+                        blocks.push(ContentBlock::Text { text: scan.cleaned });
                     }
                     for call in scan.calls {
                         blocks.push(ContentBlock::ToolUse {
@@ -427,8 +425,14 @@ mod tests {
         assert!(turn.stripped_markup);
         for block in &turn.blocks {
             if let ContentBlock::Text { text } = block {
-                assert!(!text.contains("parameter"), "markup leaked into text: {text:?}");
-                assert!(!text.contains("invoke"), "markup leaked into text: {text:?}");
+                assert!(
+                    !text.contains("parameter"),
+                    "markup leaked into text: {text:?}"
+                );
+                assert!(
+                    !text.contains("invoke"),
+                    "markup leaked into text: {text:?}"
+                );
             }
         }
     }
