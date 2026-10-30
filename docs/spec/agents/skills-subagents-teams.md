@@ -149,7 +149,7 @@ the same worktree-isolation rule the Jack dev fleet relies on (plan §11).
 
 **Jack's implementation (#397 — its own design; the parameter text above is observed, the mechanics
 below are declared):** a spawn carrying `isolation: "worktree"` grows a checkout at
-`<session cwd>/.claude-local/worktrees/<agent-id>` on its own branch (`jack-wt-<pid>-<agent-id>`),
+`<session cwd>/.jack/worktrees/<agent-id>` on its own branch (`jack-wt-<pid>-<agent-id>`),
 and the child's **entire** tool runtime is rooted there — `Bash` cwd, `Read`/`Glob`/`Grep`,
 the permission engine's workspace root, and the child's own `# Environment` trailer all name the
 worktree, never the session's checkout. Two parallel editing workers therefore cannot switch each

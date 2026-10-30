@@ -295,10 +295,9 @@ impl ChildAgentFactory for ChildFactory {
         // each other's branch nor see each other's working tree — the J2 collision, where both
         // workers shared the session's one checkout and raced on `git checkout` and stash.
         let worktree = match spec.isolation {
-            Some(jack_core::Isolation::Worktree) => Worktree::create(
-                &self.cwd,
-                config.agent_id.as_deref().unwrap_or("subagent"),
-            ),
+            Some(jack_core::Isolation::Worktree) => {
+                Worktree::create(&self.cwd, config.agent_id.as_deref().unwrap_or("subagent"))
+            }
             None => None,
         };
         let isolated = worktree.is_some();
@@ -351,7 +350,7 @@ impl ChildAgentFactory for ChildFactory {
             &environment_block,
         ));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
-            .with_tools(definitions, Box::new(runner));
+            .with_tools(definitions, runner);
         // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
         // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
         match self.dynmem.clone() {
@@ -366,7 +365,7 @@ impl ChildAgentFactory for ChildFactory {
 /// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
 /// parallel editors can neither switch each other's branch nor see each other's working tree —
 /// the J2 collision, where both workers shared the session's one checkout and raced on
-/// `git checkout` and stash. The child runs on `<repo>/.claude-local/worktrees/<agent-id>` on a
+/// `git checkout` and stash. The child runs on `<repo>/.jack/worktrees/<agent-id>` on a
 /// branch of its own; its tool runtime is rooted there.
 ///
 /// The checkout is removed when the child ends **unless it holds changes**, in which case the
@@ -386,7 +385,7 @@ impl Worktree {
     /// spawn that would otherwise work into a refusal).
     fn create(repo: &std::path::Path, agent_id: &str) -> Option<Self> {
         // Consent first: only a repository can grow a worktree, and a non-repo session must not
-        // collect an empty `.claude-local/worktrees` tree for a request it cannot honour.
+        // collect an empty `.jack/worktrees` tree for a request it cannot honour.
         let probe = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
@@ -396,7 +395,7 @@ impl Worktree {
         if !probe.status.success() {
             return None;
         }
-        let root = repo.join(".claude-local").join("worktrees");
+        let root = repo.join(".jack").join("worktrees");
         std::fs::create_dir_all(&root).ok()?;
         let path = root.join(agent_id);
         // The agent id is per-process; the pid keeps two sessions' branches from colliding.
@@ -1154,7 +1153,12 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)
-            .args(["-c", "user.email=jack@example.invalid", "-c", "user.name=jack"])
+            .args([
+                "-c",
+                "user.email=jack@example.invalid",
+                "-c",
+                "user.name=jack",
+            ])
             .args(args)
             .output()
             .expect("git binary on PATH");
@@ -1228,32 +1232,58 @@ mod tests {
         let branch_before = git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo);
         let head_before = git(&["rev-parse", "HEAD"], &repo);
 
-        let a = run_isolated_child(&repo, "touch only-a.txt && git checkout --quiet -b worker-a")
-            .await;
-        let b = run_isolated_child(&repo, "touch only-b.txt && git checkout --quiet -b worker-b")
-            .await;
+        let a = run_isolated_child(
+            &repo,
+            "touch only-a.txt && git checkout --quiet -b worker-a",
+        )
+        .await;
+        let b = run_isolated_child(
+            &repo,
+            "touch only-b.txt && git checkout --quiet -b worker-b",
+        )
+        .await;
 
         // Each child got a checkout of its own, inside the repository's worktree area.
-        assert_ne!(a, b, "two isolated children shared one worktree: {}", a.display());
+        assert_ne!(
+            a,
+            b,
+            "two isolated children shared one worktree: {}",
+            a.display()
+        );
         assert!(
-            a.starts_with(repo.join(".claude-local").join("worktrees")),
+            a.starts_with(repo.join(".jack").join("worktrees")),
             "the child checkout is not a worktree of the session repo: {}",
             a.display()
         );
 
         // The session's own checkout never moved: same branch, same commit, no child's file.
-        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo), branch_before);
+        assert_eq!(
+            git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo),
+            branch_before
+        );
         assert_eq!(git(&["rev-parse", "HEAD"], &repo), head_before);
-        assert!(!repo.join("only-a.txt").exists(), "child A wrote into the session checkout");
-        assert!(!repo.join("only-b.txt").exists(), "child B wrote into the session checkout");
+        assert!(
+            !repo.join("only-a.txt").exists(),
+            "child A wrote into the session checkout"
+        );
+        assert!(
+            !repo.join("only-b.txt").exists(),
+            "child B wrote into the session checkout"
+        );
 
         // …and neither child's branch or working tree is visible in the other's.
         assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &a), "worker-a");
         assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &b), "worker-b");
         assert!(a.join("only-a.txt").exists());
         assert!(b.join("only-b.txt").exists());
-        assert!(!a.join("only-b.txt").exists(), "child B's write leaked into child A's checkout");
-        assert!(!b.join("only-a.txt").exists(), "child A's write leaked into child B's checkout");
+        assert!(
+            !a.join("only-b.txt").exists(),
+            "child B's write leaked into child A's checkout"
+        );
+        assert!(
+            !b.join("only-a.txt").exists(),
+            "child A's write leaked into child B's checkout"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }
