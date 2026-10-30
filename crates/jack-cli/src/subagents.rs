@@ -630,6 +630,8 @@ mod tests {
             facts: facts(),
             denied,
             dynmem: None,
+            // #388d: no plugin roots here; the built-in deny gate is what this test exercises.
+            plugin_agents: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
