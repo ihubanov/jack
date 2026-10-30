@@ -14,8 +14,8 @@ directions byte-for-byte — no reference source was read.
 | `sse-cap-inside-thinking.sse` | **Recorded (#313), not a reference capture:** the same gateway/model with the output cap inside the thinking channel — one `thinking` block, no text, `stop_reason=max_tokens`. Recorded by POSTing a Jack-shaped request (`max_tokens: 200`) directly to the gateway; no reference process involved |
 | `synthetic-nginx-504.html` | **Synthetic regression fixture, not a capture** (#297): the HTML status-less error page a proxy writes after committing `200`. Pins the parse-path classification. |
 | `synthetic-sse-text-mentions-5xx.sse` | **Synthetic regression fixture, not a capture** (#297): a valid text turn whose answer *mentions* `HTTP 500` and `504 Gateway Time-out`. Pins the negative control — nothing in turn content may be retried. |
-| `synthetic-openai-sse-markup-in-text.sse` | **Synthetic regression fixture, not a capture** (#398): OpenAI-shaped SSE where a tool call is spelled as **markup in the text channel**, split across two `delta.content` chunks. Pins the recovery — the span becomes a `tool_use` block and no markup survives in text. |
-| `synthetic-openai-sse-markup-malformed.sse` | **Synthetic regression fixture, not a capture** (#398): the reported leak — a text reply ending in a bare `</parameter>` / `<parameter>` / `</invoke>` tail. Pins the malformed branch — stripped, flagged, dropped with a visible note, retried once. |
+| `synthetic-openai-markup-in-text.sse` | **Synthetic regression fixture, not a capture** (#398): OpenAI-shaped SSE where a tool call is spelled as **markup in the text channel**, split across two `delta.content` chunks. Pins the recovery — the span becomes a `tool_use` block and no markup survives in text. |
+| `synthetic-openai-markup-leak.sse` | **Synthetic regression fixture, not a capture** (#398): the reported leak — a text reply ending in a bare `</parameter>` / `<parameter>` / `</invoke>` tail. Pins the malformed branch — stripped, flagged, dropped with a visible note, retried once. |
 
 ## Instrument
 

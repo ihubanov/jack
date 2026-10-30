@@ -132,8 +132,8 @@ The scan runs on the **assembled** block, so a span split across streamed `text_
 seen intact. A fragment is **never** stored as text in any branch.
 
 **Fixtures** (synthetic regression fixtures, not captures):
-`provider/synthetic-openai-sse-markup-in-text.sse` (recovered call, split across deltas) and
-`provider/synthetic-openai-sse-markup-malformed.sse` (the reported tail). Replayed at the
+`provider/synthetic-openai-markup-in-text.sse` (recovered call, split across deltas) and
+`provider/synthetic-openai-markup-leak.sse` (the reported tail). Replayed at the
 `openai-compat` decoder seam (`openai::tests`) and at the loop seam (`agent::tests`).
 
 ---
