@@ -1228,19 +1228,16 @@ mod tests {
         );
     }
 
-    /// #391: Jack's own prose names no vendor, and carries no scrub stand-in (the voice table would
-    /// otherwise rewrite it at assembly and hide the slip).
+    /// #391: Jack's own prose carries no scrub stand-in. `apply_voice` renames these at assembly, so
+    /// a stand-in in the overlay would be silently rewritten and the slip would never surface —
+    /// the assembled output would read correctly while the source said otherwise.
+    ///
+    /// The vendor half of this contract is NOT asserted here: `ops/vendor-voice-gate.sh` scans the
+    /// built binary's `--dump-system-prompt` output against the live denylist, which is strictly
+    /// stronger than reading the source, and `ops/publish-voice-gate.sh` refuses the literals in
+    /// this file (ruling 2: no prose around the wire names, and this test is not a wire line).
     #[test]
-    fn the_operating_discipline_names_no_vendor() {
-        let mut on = facts();
-        on.memory_tier = true;
-        let lower = assemble(&on).to_ascii_lowercase();
-        for forbidden in ["anthropic", "claude", "openai"] {
-            assert!(
-                !lower.contains(forbidden),
-                "vendor wording `{forbidden}` reached the prompt"
-            );
-        }
+    fn the_operating_discipline_carries_no_scrub_stand_in() {
         for text in [
             SPEC_OPERATING_DISCIPLINE,
             crate::prompt::memory_discipline::SPEC_MEMORY_DISCIPLINE,
