@@ -1902,7 +1902,7 @@ impl<B: Backend> TuiUi<B> {
         // Scope the theme/cache guards so no transcript or draw lock is taken while they are
         // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
         let theme = self.theme.lock().unwrap().clone();
-        let mut lines = {
+        let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, &mut cache)
         };
@@ -2700,7 +2700,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 out.push(Line::from(Span::styled(
                     format!(
-                        "\u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
+                        "{mark} \u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
                         ok,
                         agents.len()
                     ),
