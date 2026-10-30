@@ -446,6 +446,127 @@ bind_verdict() {
     printf 'absent\n'
 }
 
+# teardown_verdict <sentinel> [<now-epoch>] — the ONE decision the teardown arm makes, so the
+# self-test can prove BOTH directions are reachable:
+#   removed                the sentinel is gone: the invariant for every node that is NOT in
+#                          first-time setup
+#   held:<state>:<age>s    the sentinel survives AND the node itself reports a first-time setup
+#                          inside the bounded window — #364 leaves such a node running on purpose
+#   leaked:<why>           the sentinel survives and the node does NOT report a legitimate hold
+#
+# "The sentinel survived" alone may never be accepted: a legitimate #364 hold and a node that
+# pins itself forever are the SAME observable (`attachers: []`, live pid). The discriminator is
+# the node's OWN `/ready` verdict plus `bootstrap_at`, mirroring `sage_node::first_setup_pending`
+# field for field (same cap, same "a body with no verdict is Unknown, never Waiting" rule).
+teardown_verdict() {
+    python3 - "$1" "${2:-$(date +%s)}" <<'PY'
+import json, os, sys, urllib.error, urllib.request
+path, now = sys.argv[1], int(sys.argv[2])
+CAP = 30 * 60   # SETUP_CAP_SECS (sage_node.rs)
+try:
+    with open(path, encoding="utf-8") as fh:
+        rec = json.load(fh)
+except FileNotFoundError:
+    print("removed"); raise SystemExit(0)
+except Exception as e:  # noqa: BLE001 - an unreadable sentinel is a shape, not a crash
+    print("leaked:unreadable-sentinel:%s" % type(e).__name__); raise SystemExit(0)
+
+pid = rec.get("pid")
+if not isinstance(pid, int):
+    print("leaked:no-pid"); raise SystemExit(0)
+try:
+    os.kill(pid, 0); alive = True
+except ProcessLookupError:
+    alive = False
+except PermissionError:
+    alive = True
+if not alive:
+    print("leaked:pid-dead"); raise SystemExit(0)
+
+at = rec.get("bootstrap_at")
+if not isinstance(at, int):
+    print("leaked:no-bootstrap_at"); raise SystemExit(0)
+age = max(0, now - at)
+if age >= CAP:
+    print("leaked:past-cap:%ds" % age); raise SystemExit(0)
+
+addr = rec.get("addr")
+if not isinstance(addr, str) or ":" not in addr:
+    print("leaked:no-addr"); raise SystemExit(0)
+try:
+    with urllib.request.urlopen("http://%s/ready" % addr, timeout=2) as r:
+        raw = r.read()
+except urllib.error.HTTPError as e:
+    # The node answers 503 while it is NOT ready, and its BODY is the verdict. Read it. (The
+    # activation gate's python probe swallows that body and REFUSES — job 124354; the Rust
+    # http_get_json reads it. Do not "fix" that probe by matching this one to the broken shape.)
+    raw = e.read()
+except Exception as e:  # noqa: BLE001 - unobservable is a RED here, never a silent pass
+    print("leaked:unobservable:%s" % type(e).__name__); raise SystemExit(0)
+try:
+    body = json.loads(raw.decode("utf-8", "replace"))
+except Exception:  # noqa: BLE001
+    body = None
+if not isinstance(body, dict):
+    print("leaked:unobservable:not-json"); raise SystemExit(0)
+
+# mirror of sage_node::parse_ready — a body with no first-time-setup verdict is Unknown.
+v = body.get("vendored_agent")
+v = v if isinstance(v, dict) else {}
+required = v.get("required") is True
+state = v.get("state") if isinstance(v.get("state"), str) else ""
+if required:
+    if state == "ready":
+        print("leaked:state:ready"); raise SystemExit(0)
+    if state == "blocked":
+        print("leaked:state:blocked"); raise SystemExit(0)
+    word = state                      # "waiting_for_app_v24"/"checking"/… = not admitted yet
+else:
+    st = body.get("status")
+    if st in ("ready", "degraded"):
+        print("leaked:state:%s" % st); raise SystemExit(0)
+    if not isinstance(st, str):
+        # No verdict at all (a foreign/legacy responder): UNOBSERVABLE, never Waiting.
+        print("leaked:unobservable:no-verdict"); raise SystemExit(0)
+    word = st
+
+att = rec.get("attachers")
+n = len(att) if isinstance(att, list) else -1
+if n != 0:
+    # #364 writes `attachers: []` on the held path; any live claim means this is not that write.
+    print("leaked:attachers:%d" % n); raise SystemExit(0)
+print("held:%s:%ds" % (word, age))
+PY
+}
+
+# write_ready_stub <dest> — a loopback /ready stand-in for the self-test. It answers 503 on
+# purpose: that is the node's own code while it is not ready, so every fixture also proves the
+# classifier reads the body THROUGH a non-2xx instead of treating it as unobservable.
+write_ready_stub() {
+    local dest="$1"
+    cat >"$dest" <<'PY'
+import json, socket, sys
+portfile, body = sys.argv[1], sys.argv[2].encode()
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+with open(portfile, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.getsockname()[1]))
+head = ("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)).encode()
+while True:
+    conn, _ = srv.accept()
+    try:
+        conn.recv(65536)
+        conn.sendall(head + body)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
+PY
+}
+
 # ---------------------------------------------------------------------------------------------
 # the live arm
 # ---------------------------------------------------------------------------------------------
@@ -729,9 +850,13 @@ run_session() {
         esac
     fi
 
-    # Teardown: the LAST attacher's exit stops the node and removes the sentinel. Give the detach a
-    # short bounded grace (the process may be mid-exit), then assert the removal rather than assume it.
-    local gone=0 g=0
+    # Teardown: the LAST attacher's exit either stops the node and removes the sentinel, or — for a
+    # node still in first-time setup (#364) — deliberately leaves it running with `attachers: []`
+    # for up to SETUP_CAP (30 min). Both end with a sentinel that may still exist at the same
+    # instant, so "the sentinel survived" is NOT a verdict. Give the detach a short bounded grace
+    # (the process may be mid-exit), then ask the NODE which of the two this is; the held branch is
+    # bounded by the cap itself (an age past it is a stuck install, and `teardown_verdict` reds it).
+    local gone=0 g=0 verdict=""
     while [ "$g" -lt 15 ]; do
         if [ ! -f "$sentinel" ]; then
             gone=1
@@ -740,9 +865,25 @@ run_session() {
         g=$((g + 1))
         sleep 1
     done
-    [ "$gone" = 1 ] ||
-        die "the node sentinel survived ${g}s after the last attacher exited — the node leaked ($sentinel)"
-    say "node      torn down with the last attacher (sentinel removed)"
+    if [ "$gone" = 1 ]; then
+        say "node      torn down with the last attacher (sentinel removed)"
+    else
+        verdict=$(teardown_verdict "$sentinel") || verdict="leaked:classifier-failed"
+        case "$verdict" in
+        held:*)
+            # POSITIVE assertion, not a skip: the node answered /ready through its 503, still names
+            # a live pid, holds an EMPTY attacher list, and its bootstrap is inside the cap — all
+            # four checked by the classifier. A hold past the cap reds there, so a node that pins
+            # itself forever cannot take this branch.
+            cp "$sentinel" "$sb/node-sentinel.held" 2>/dev/null || true
+            say "node      HELD by design (#364): sentinel survived ${g}s, node reports '${verdict#held:}' with a live pid and attachers: [] inside the 30-min cap — first-time setup may outlive its last attacher; not a leak"
+            ;;
+        *)
+            sed 's/^/  sentinel: /' "$sentinel" >&2 2>/dev/null || true
+            die "the node sentinel survived ${g}s after the last attacher exited, and the node does not report a legitimate first-time-setup hold ($verdict) — the node leaked ($sentinel)"
+            ;;
+        esac
+    fi
     pass_arm
 
     say "PASS: the darwin artifact installs, runs a turn, starts its own node, and recall works"
@@ -861,8 +1002,139 @@ WIT
         fi
     fi
 
+    # The TEARDOWN classifier: a legitimate #364 hold and a node that pins itself forever are the
+    # same observable (`attachers: []`, live pid), so the arm must be reachable in BOTH directions
+    # from fixtures. Every stub answers 503, the node's own code while it is not ready, so the
+    # held control also proves the body is read THROUGH a non-2xx — the exact shape that REFUSED
+    # the activation gate (job 124354) and that must not be "fixed" by matching the Rust probe to
+    # the broken python one.
+    if command -v python3 >/dev/null 2>&1; then
+        write_ready_stub "$tmp/ready_stub.py"
+        now=$(date +%s)
+        ST_PORT=""
+        ST_SERVER=""
+        st_serve() { # <portfile> <json body> -> ST_PORT, ST_SERVER
+            local pf="$1" i=0
+            rm -f "$pf"
+            python3 "$tmp/ready_stub.py" "$pf" "$2" >"$pf.log" 2>&1 &
+            ST_SERVER=$!
+            while [ ! -s "$pf" ] && [ "$i" -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+            ST_PORT=$(cat "$pf" 2>/dev/null || true)
+        }
+        st_sentinel() { # <path> <port> <pid> <bootstrap_at> <attachers-json>
+            printf '{"pid":%s,"starttime":1,"addr":"127.0.0.1:%s","ports":{"rest":%s,"tls":1,"cmt_rpc":2,"cmt_p2p":3},"attachers":%s,"bootstrap_at":%s}\n' \
+                "$3" "$2" "$2" "$5" "$4" >"$1"
+        }
+
+        # 1. HELD: the node says it is still climbing, inside the cap, attachers empty.
+        st_serve "$tmp/held.port" '{"vendored_agent":{"required":true,"state":"waiting_for_app_v24"}}'
+        [ -n "$ST_PORT" ] || { echo "FAIL: the 503 /ready stub published no port ($(cat "$tmp/held.port.log" 2>/dev/null | tr '\n' ';'))"; fails=$((fails + 1)); }
+        st_sentinel "$tmp/held.json" "$ST_PORT" "$ST_SERVER" "$((now - 60))" '[]'
+        v=$(teardown_verdict "$tmp/held.json")
+        case "$v" in
+        held:waiting_for_app_v24:*)
+            echo "ok:   GREEN — $v: a first-time setup inside the cap is the HELD branch (verdict read through the node's 503)"
+            ;;
+        *)
+            echo "FAIL: the held shape did not reach the held branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 2. LEAKED, the architect's required control: same sentinel, node reports Active.
+        st_serve "$tmp/active.port" '{"vendored_agent":{"required":true,"state":"ready"}}'
+        st_sentinel "$tmp/active.json" "$ST_PORT" "$ST_SERVER" "$((now - 60))" '[]'
+        v=$(teardown_verdict "$tmp/active.json")
+        case "$v" in
+        leaked:state:ready)
+            echo "ok:   RED — attachers: [] + Active + sentinel present is a LEAK (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: an Active node with a surviving sentinel did not reach the leak branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 3. LEAKED, past the cap: the same Waiting verdict, but a bootstrap no longer plausible.
+        st_sentinel "$tmp/pastcap.json" "$ST_PORT" "$ST_SERVER" "$((now - 1801))" '[]'
+        v=$(teardown_verdict "$tmp/pastcap.json")
+        case "$v" in
+        leaked:past-cap:*)
+            echo "ok:   RED — Waiting past the 30-min cap is a stuck install, not a hold (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: a Waiting node past the cap did not reach the leak branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 4. LEAKED, a body with no first-time-setup verdict: Unknown, never Waiting.
+        st_serve "$tmp/noverdict.port" '{"tasks":[]}'
+        st_sentinel "$tmp/noverdict.json" "$ST_PORT" "$ST_SERVER" "$((now - 60))" '[]'
+        v=$(teardown_verdict "$tmp/noverdict.json")
+        case "$v" in
+        leaked:unobservable:no-verdict)
+            echo "ok:   RED — a body with no verdict is UNOBSERVABLE, never a hold (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: a verdict-less body did not reach the unobservable branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 5. LEAKED, a live claim still in the sentinel: not the #364 write.
+        st_serve "$tmp/att.port" '{"vendored_agent":{"required":true,"state":"waiting_for_app_v24"}}'
+        st_sentinel "$tmp/att.json" "$ST_PORT" "$ST_SERVER" "$((now - 60))" '[{"pid":1,"starttime":1}]'
+        v=$(teardown_verdict "$tmp/att.json")
+        case "$v" in
+        leaked:attachers:1)
+            echo "ok:   RED — a non-empty attacher list is not the held write (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: a live attacher claim did not reach the leak branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+        kill "$ST_SERVER" 2>/dev/null || true
+
+        # 6. LEAKED, a dead pid: a stale sentinel is not a running node.
+        # The background job INHERITS this function's EXIT trap, so a plain `sleep 30 &` fires
+        # `rm -rf "$ST_TMP"` when it is reaped and deletes the fixtures mid-run — measured here.
+        # Reset the trap around the fork; restore it after the reaping.
+        trap - EXIT
+        sleep 30 &
+        dead=$!
+        kill "$dead" 2>/dev/null || true
+        wait "$dead" 2>/dev/null || true
+        trap 'rm -rf "${ST_TMP:-}"' EXIT
+        st_sentinel "$tmp/dead.json" 65535 "$dead" "$((now - 60))" '[]'
+        v=$(teardown_verdict "$tmp/dead.json")
+        case "$v" in
+        leaked:pid-dead)
+            echo "ok:   RED — a sentinel naming a dead pid is a stale sentinel, not a hold (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: a dead-pid sentinel did not reach the leak branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 7. LEAKED, no answer at all: a live pid whose port is closed. Unobservable is a red.
+        closed="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+        st_sentinel "$tmp/closed.json" "$closed" "$$" "$((now - 60))" '[]'
+        v=$(teardown_verdict "$tmp/closed.json")
+        case "$v" in
+        leaked:unobservable:*)
+            echo "ok:   RED — a node that does not answer /ready is unobservable, never a hold (the arm dies here)"
+            ;;
+        *)
+            echo "FAIL: an unanswerable address did not reach the unobservable branch (got '$v')"; fails=$((fails + 1))
+            ;;
+        esac
+
+        # 8. REMOVED: the pre-#364 invariant, still the answer for every non-setup node.
+        v=$(teardown_verdict "$tmp/no-such-sentinel.json")
+        [ "$v" = "removed" ] &&
+            echo "ok:   GREEN — an absent sentinel is the REMOVED branch (teardown as before)" ||
+            { echo "FAIL: an absent sentinel did not read as removed (got '$v')"; fails=$((fails + 1)); }
+    fi
+
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: member set (both directions), every transcript gate, and the bind witness (reader, every verdict branch, and the probe against a closed port) are load-bearing"
+        echo "SELF-TEST PASS: member set (both directions), every transcript gate, the bind witness (reader, every verdict branch, and the probe against a closed port), and the teardown classifier (held / Active-leak / past-cap / no-verdict / live-claim / dead-pid / unobservable / removed) are load-bearing"
         return 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"
