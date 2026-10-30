@@ -55,10 +55,12 @@ refuse() { tok "FRESH-NODE: REFUSED — $1"; exit 4; }
 # --- node-state probe + classifiers (defined early so --self-test can grade them without a node) ---
 # The node's OWN state: sentinel on disk, `GET /ready` (vendored_agent verdict) and `GET /status`
 # (CometBFT height). Prints one JSON line; `sentinel:false` means unobservable, never "ready".
+# A non-2xx answer with a JSON body IS the answer (#403): a pre-activation node says 503 +
+# `{"vendored_agent":{"state":"waiting_for_app_v24"}}`, and only an unreadable body is unobservable.
 # An explicit path argument exists only for --self-test; the run always uses $SENTINEL.
 probe_node() {
     python3 - "${1:-${SENTINEL:-}}" <<'PY'
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 sent = sys.argv[1]
 out = {"sentinel": False, "pid": None, "alive": False, "state": None,
        "required": None, "height": None, "attachers": None}
@@ -85,6 +87,16 @@ def get(url):
     try:
         with urllib.request.urlopen(url, timeout=2) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        # #403: a non-2xx with a JSON body is still the node's ANSWER, not a probe failure.
+        # A pre-activation node answers /ready 503 + JSON (sage_node.rs's own contract: "a 503
+        # with a JSON body is still the node's answer"), and jack's http_get_json parses it
+        # regardless of status. urlopen raises before the body is read, so the old code turned
+        # "the node said waiting" into "unobservable" and refused on every host.
+        try:
+            return json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return None
     except Exception:
         return None
 
@@ -146,18 +158,23 @@ self_test() {
     }
     yn() { if "$@" >/dev/null 2>&1; then printf 'yes'; else printf 'no'; fi; }
 
-    # start_fake <ready-json> <status-json> — a loopback server so the probe's HTTP path is real.
+    # start_fake <ready-json> <status-json> [ready-code] — a loopback server so the probe's HTTP
+    # path is real. The optional third argument sets /ready's HTTP status (default 200), so the
+    # pre-activation 503 shape is exercised as the node actually sends it (#403).
     start_fake() {
         printf '%s' "$1" > "$st/fake-ready.json"
         printf '%s' "$2" > "$st/fake-status.json"
+        printf '%s' "${3:-200}" > "$st/fake-code"
         cat > "$st/fake_node.py" <<'PY'
-import json, sys, http.server
-ready = json.load(open(sys.argv[1])); stat = json.load(open(sys.argv[2]))
+import sys, http.server
+ready = open(sys.argv[1]).read(); stat = open(sys.argv[2]).read()
+code = int(open(sys.argv[3]).read().strip())
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = ready if self.path == "/ready" else (stat if self.path == "/status" else {})
-        b = json.dumps(body).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json")
+        body = ready if self.path == "/ready" else (stat if self.path == "/status" else "{}")
+        b = body.encode()
+        self.send_response(code if self.path == "/ready" else 200)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), H)
@@ -165,7 +182,7 @@ sys.stdout.write(str(srv.server_address[1]) + "\n"); sys.stdout.flush()
 srv.serve_forever()
 PY
         : > "$st/port"
-        python3 "$st/fake_node.py" "$st/fake-ready.json" "$st/fake-status.json" \
+        python3 "$st/fake_node.py" "$st/fake-ready.json" "$st/fake-status.json" "$st/fake-code" \
             > "$st/port" 2>"$st/port.err" &
         fake_pid=$!
         local n=0
@@ -242,6 +259,33 @@ PY
     p="$(probe_node "$st/badheight.json")"
     say "  probe[ready@abc] parsed: $p"
     expect "non-numeric height -> height" "$(pfield "$p" height)" ""
+
+    # 8. #403 — a pre-activation node's 503 + JSON body IS the answer. Before this arm existed the
+    # probe accepted only 2xx, so `state` was permanently empty and the hold arm refused on every
+    # host. This arm fails against the old 2xx-only probe and passes only when the body is parsed.
+    stop_fake
+    start_fake '{"vendored_agent":{"required":"app-v24","state":"waiting_for_app_v24"}}' \
+               '{"result":{"sync_info":{"latest_block_height":"0"}}}' 503
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/waiting503.json"
+    p="$(probe_node "$st/waiting503.json")"
+    say "  probe[waiting@503] parsed: $p"
+    expect "503+JSON -> /ready.state"     "$(pfield "$p" state)"    "waiting_for_app_v24"
+    expect "503+JSON -> /ready.required"  "$(pfield "$p" required)" "app-v24"
+    expect "503+JSON -> is_waiting"       "$(yn is_waiting "$(pfield "$p" state)")" "yes"
+
+    # 9. ... but the control survives: a 503 whose body is NOT JSON (a proxy's HTML error page) is
+    # still unobservable. Without this arm the fix would turn any 503 into "the node is waiting",
+    # which would certify the hold arm on evidence the node never gave.
+    stop_fake
+    start_fake '<html><body>upstream connect error</body></html>' \
+               '{"result":{"sync_info":{"latest_block_height":"0"}}}' 503
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/html503.json"
+    p="$(probe_node "$st/html503.json")"
+    say "  probe[html@503] parsed: $p"
+    expect "503+non-JSON -> /ready.state" "none:$(pfield "$p" state)" "none:"
+    expect "503+non-JSON -> is_waiting"   "$(yn is_waiting "$(pfield "$p" state)")" "no"
 
     stop_fake
     selftest_cleanup
