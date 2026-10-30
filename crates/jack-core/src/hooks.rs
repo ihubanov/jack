@@ -870,6 +870,114 @@ mod tests {
         );
     }
 
+    /// The **shipped** `jack-dev` plugin root, resolved from this crate's manifest dir. Asserted to
+    /// exist so a moved/renamed fixture fails loudly instead of making the test vacuous.
+    fn shipped_jack_dev_root() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.claude-local/plugins/jack-marketplace/plugins/jack-dev");
+        assert!(
+            root.join("hooks/hooks.json").is_file(),
+            "the shipped jack-dev plugin root must be on this base: {}",
+            root.display()
+        );
+        root
+    }
+
+    /// One real one-tool turn whose hooks come from the **shipped** plugin root through the real
+    /// session seam (`open_session_seam` → `session_hooks` → `merge_plugin_hooks`). Returns the
+    /// tool-runner marker (absent iff the call was refused) and the first `is_error` tool_result.
+    async fn run_shipped_guard_turn(tag: &str, command: &str) -> (PathBuf, String) {
+        let cwd = temp_dir(tag);
+        let tool_marker = cwd.join("tool-ran");
+        let config_home = cwd.join("config-home");
+        std::fs::create_dir_all(&config_home).expect("config home");
+        let seam = open_session_seam(
+            &config_home,
+            &cwd,
+            &[shipped_jack_dev_root()],
+            SESSION_ID,
+        );
+        let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
+        let input = json!({ "command": command, "description": "push" }).to_string();
+        let scripts = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: TOOL_CALL_ID.into(),
+                    name: Some("Bash".into()),
+                    arguments_json: input,
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(
+            Box::new(scripts),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![bash_tool()],
+            Box::new(MarkerRunner {
+                marker: tool_marker.clone(),
+            }),
+        );
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+        let reason = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content,
+                    is_error: true,
+                    ..
+                } => content.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (tool_marker, reason)
+    }
+
+    /// #388 live clause: the **shipped** `main-protect.sh` — which emits the nested
+    /// `hookSpecificOutput.permissionDecision` form, unlike the synthetic `{"decision":"block"}`
+    /// script the gate tests above use — refuses a `git push origin main` at the turn seam, with the
+    /// operator's own reason, before the tool runner is reached. The control turn pushes a branch
+    /// the guard permits, so a blanket refusal cannot pass this test.
+    #[tokio::test]
+    async fn the_shipped_main_protect_hook_refuses_a_push_to_main_in_a_real_turn() {
+        let (denied_marker, denied_reason) =
+            run_shipped_guard_turn("shipped-main-protect-deny", "git push origin main").await;
+        assert!(
+            !denied_marker.exists(),
+            "a push the shipped guard denies must never reach the tool runner"
+        );
+        assert!(
+            denied_reason.contains("main-protect: refusing to push to main/master"),
+            "the model-visible tool_result must carry the shipped guard's own reason, got {denied_reason:?}"
+        );
+
+        let (allowed_marker, _) =
+            run_shipped_guard_turn("shipped-main-protect-allow", "git push origin feature-branch")
+                .await;
+        assert!(
+            allowed_marker.exists(),
+            "control: a push to a feature branch must reach the tool runner"
+        );
+    }
+
     fn fixture() -> Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
