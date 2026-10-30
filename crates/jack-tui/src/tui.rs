@@ -3167,6 +3167,9 @@ impl<B: Backend> TuiUi<B> {
                 if let Some(rewind) = &rewind {
                     render_rewind_overlay(f, rewind, rewind_selected);
                 }
+                // #387: this view has no activity pane, so the previous frame's agent-row click
+                // targets are not on screen — a stale row must not steal the press.
+                *self.agent_hit_rows.lock().unwrap() = Vec::new();
                 return;
             }
             // #319: the expand pager for the last finished tool card. It owns the whole frame (like
@@ -3195,6 +3198,9 @@ impl<B: Backend> TuiUi<B> {
                 let max_scroll = card.lines.len().saturating_sub(inner) as u16;
                 let off = (*self.card_pager_scroll.lock().unwrap()).min(max_scroll);
                 f.render_widget(body.scroll((off, 0)), f.area());
+                // #387: the pager replaces the whole frame, so the previous frame's agent-row
+                // click targets are no longer on screen — a stale row must not steal the press.
+                *self.agent_hit_rows.lock().unwrap() = Vec::new();
                 return;
             }
             // Panes (#190): an information header, the transcript (fills), the composer between two
