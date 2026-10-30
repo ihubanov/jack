@@ -502,7 +502,7 @@ pub fn explicit_self_doing(text: &str) -> bool {
             // need a team for this. do it yourself" would be missed because `not` sits in the
             // previous sentence; an order after a full stop is still an order.
             let clause_start = lower[..at]
-                .rfind(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?' | ':' | '\n'))
+                .rfind(['.', ',', ';', '!', '?', ':', '\n'])
                 .map_or(0, |boundary| boundary + 1);
             !lower[clause_start..at]
                 .split(|c: char| !(c.is_alphanumeric() || c == '\''))
