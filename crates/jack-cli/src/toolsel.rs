@@ -130,6 +130,16 @@ impl DeniedTools {
         &self.removed
     }
 
+    /// The tools `JACK_PERM_DENY` denies (the permission-rule half). The LEAD keeps these
+    /// advertised so a call produces the engine's rule text; a spawned child (#356) omits them
+    /// from its advertised surface — a child is a fresh request a model can be steered to call,
+    /// so it is never offered a tool the session denied. Dispatch still answers with
+    /// [`env_deny_reason`] because the child's `DenyRunner` is outermost.
+    #[must_use]
+    pub fn env_denied(&self) -> &BTreeSet<String> {
+        &self.env_denied
+    }
+
     /// The observed outcome for a denied call, or `None` when the tool may run.
     ///
     /// `ignore_env` drops the permission-rule half: the interactive LIVE bypass toggle

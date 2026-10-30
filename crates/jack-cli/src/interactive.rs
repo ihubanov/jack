@@ -761,6 +761,9 @@ pub async fn run_interactive(
         // derives the sub-agent trailer's `# Environment` block from them (P-22), so an interactive
         // child carries the same §2.11 text the lead does.
         facts.clone(),
+        // #356: thread the session's deny decision into the child factory, so an interactive
+        // spawn inherits the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
+        denied.clone(),
         reports_inbox.clone(),
         // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
         // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).
