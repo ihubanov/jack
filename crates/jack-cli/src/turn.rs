@@ -1171,6 +1171,7 @@ async fn prepare(
         model: model.clone(),
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp: mcp_instructions,
+        memory_tier: crate::sage::SageSurface::memory_tier_is_live(),
     });
     agent_config.system = Some(crate::session_facts::compose(
         system,

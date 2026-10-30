@@ -571,6 +571,26 @@ impl SageSurface {
         }
     }
 
+    /// **#405**: whether the memory tier is **live** for this session — asked of the *same* surface
+    /// the SAGE tools use, so the prompt describes the tier that actually exists. Never a settings
+    /// key: the issue rules one out, and a config claim could name a node that is not there.
+    /// `from_env`'s node/key/enrol steps are guarded and this path is already walked by tool
+    /// registration and `--dump-*`, so prompt assembly may ask it without changing what the session
+    /// does.
+    pub(crate) fn memory_tier_is_live() -> bool {
+        Self::for_session().is_live()
+    }
+
+    /// **#405** — the same question for a command that has **not** ensured a node
+    /// (`--dump-system-prompt`). [`Self::for_session`] walks `from_env`, whose own-node path calls
+    /// [`crate::sage_node::ensure`], and that *starts* a node and mints a key. A prompt dump must
+    /// not boot a 2 GB server, so here a node that is not already answering is simply not live.
+    /// In a session the two agree: tool registration has ensured the surface before the prompt is
+    /// built, so the memoised answer is the one the tools use.
+    pub(crate) fn memory_tier_is_served() -> bool {
+        crate::sage_node::live_node_url().is_some()
+    }
+
     /// Whether this surface can reach a node (a `Live` wire). `false` means every SAGE call will
     /// fail loudly with the reason — used by the `--sage-board` honesty probe.
     fn is_live(&self) -> bool {
