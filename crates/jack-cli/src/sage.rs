@@ -577,6 +577,12 @@ impl SageSurface {
     /// `from_env`'s node/key/enrol steps are guarded and this path is already walked by tool
     /// registration and `--dump-*`, so prompt assembly may ask it without changing what the session
     /// does.
+    ///
+    /// Gated with its only callers: `turn.rs` (`main.rs` gates it on `live-transport`) and
+    /// `interactive.rs` (gated on `tui`, which implies `live-transport`). A default-feature build
+    /// compiles neither module, so an ungated helper is dead code there and `-D warnings` (CI's
+    /// `cargo clippy --all-targets`) rejects it.
+    #[cfg(feature = "live-transport")]
     pub(crate) fn memory_tier_is_live() -> bool {
         Self::for_session().is_live()
     }
