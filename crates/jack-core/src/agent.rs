@@ -2621,7 +2621,7 @@ impl Agent {
             _ => messages,
         };
         let reads = crate::read_budget::reads_since_edit(prior);
-        if reads < crate::read_budget::READ_ONLY_BUDGET {
+        if reads < crate::read_budget::budget() {
             return None;
         }
         let refused = self.read_budget_refusals.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2652,7 +2652,8 @@ impl Agent {
     /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
     fn read_budget_should_report(&self) -> bool {
         if self.config.agent_id.is_none()
-            || self.read_budget_refusals.load(Ordering::Relaxed) < crate::read_budget::REFUSAL_LIMIT
+            || self.read_budget_refusals.load(Ordering::Relaxed)
+                < crate::read_budget::refusal_limit()
         {
             return false;
         }
@@ -5289,7 +5290,16 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 agent_id: Some("sub-read-forever".into()),
-                max_turns: Some(60),
+                // A read-forever child spends one turn per executed read, then one turn per
+                // refusal, and the harness wants its report once REFUSAL_LIMIT refusals are in.
+                // The cap must exceed that sum, or the run stops before the refusals this test
+                // exists to count can be observed. Derived from the constants — a literal here
+                // silently went stale when the budget was raised from 20 to 40.
+                max_turns: Some(
+                    crate::read_budget::READ_ONLY_BUDGET as u32
+                        + crate::read_budget::REFUSAL_LIMIT as u32
+                        + 2,
+                ),
                 ..Default::default()
             },
         )

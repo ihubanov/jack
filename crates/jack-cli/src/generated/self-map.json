@@ -469,6 +469,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_READ_BUDGET",
+          "path": "crates/jack-core/src/read_budget.rs"
+        },
+        {
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
