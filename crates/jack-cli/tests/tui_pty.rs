@@ -8643,9 +8643,8 @@ fn accept_396_ctrl_d_exits_while_a_background_agents_shell_is_alive() {
     // The exit path NAMES what it stopped. That line is the seam evidence for the mechanism: the
     // group kill is what freed the terminal, not the command ending on its own (it cannot — 300 s).
     let stop_line = "background shell process group(s) on exit";
-    let announced = sess.wait_until(|s| {
-        String::from_utf8_lossy(&s.raw_bytes()).contains(stop_line)
-    });
+    let announced =
+        sess.wait_until(|s| String::from_utf8_lossy(&s.raw_bytes()).contains(stop_line));
     let raw = sess.raw_bytes();
     let tail: String = String::from_utf8_lossy(&raw)
         .chars()
