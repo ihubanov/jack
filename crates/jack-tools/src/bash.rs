@@ -228,12 +228,10 @@ fn run(
     #[cfg(unix)]
     let group = child.id();
     #[cfg(unix)]
-    if let Some(pid) = group {
-        live_groups()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(pid);
-    }
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
 
     // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
     let mut out = child.stdout.take().expect("stdout piped");
@@ -291,9 +289,7 @@ fn run(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     #[cfg(unix)]
-                    if let Some(pid) = group {
-                        kill_group(pid);
-                    }
+                    kill_group(group);
                     let _ = child.wait();
                     interrupted = true;
                     break None;
@@ -302,12 +298,10 @@ fn run(
             }
             Err(err) => {
                 #[cfg(unix)]
-                if let Some(pid) = group {
-                    live_groups()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&pid);
-                }
+                live_groups()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&group);
                 return Outcome::error(format!("Bash: wait failed: {err}"));
             }
         }
@@ -327,9 +321,7 @@ fn run(
         // A descendant still holds a pipe: take the group down, then collect what the buffers
         // already carry (the shell's own output stays intact — only the orphan is killed).
         #[cfg(unix)]
-        if let Some(pid) = group {
-            kill_group(pid);
-        }
+        kill_group(group);
         if out_bytes.is_none() {
             out_bytes = out_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
         }
@@ -343,12 +335,10 @@ fn run(
     // descendant that has not exited yet, and joining it would restore the very hang above.
     drop((t_out, t_err));
     #[cfg(unix)]
-    if let Some(pid) = group {
-        live_groups()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&pid);
-    }
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
 
     if interrupted {
         return Outcome::error(format!(
@@ -403,10 +393,8 @@ mod tests {
         // The call must return promptly AND keep the shell's own output.
         #[cfg(unix)]
         {
-            let pid_file = std::env::temp_dir().join(format!(
-                "jack-396-descendant-{}.pid",
-                std::process::id()
-            ));
+            let pid_file = std::env::temp_dir()
+                .join(format!("jack-396-descendant-{}.pid", std::process::id()));
             let _ = std::fs::remove_file(&pid_file);
             let started = std::time::Instant::now();
             let out = Bash::new()
@@ -429,7 +417,10 @@ mod tests {
             match out {
                 Outcome::Ok { data, .. } => {
                     let data = data.expect("structured data");
-                    assert_eq!(data["stdout"], "shell-said-this", "the shell's own output survives");
+                    assert_eq!(
+                        data["stdout"], "shell-said-this",
+                        "the shell's own output survives"
+                    );
                 }
                 other => panic!("expected Ok, got {other:?}"),
             }
@@ -441,7 +432,10 @@ mod tests {
                 .expect("numeric pid");
             // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
             let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "the descendant `sleep 30` must not outlive the call (pid {pid})");
+            assert!(
+                !alive,
+                "the descendant `sleep 30` must not outlive the call (pid {pid})"
+            );
             let _ = std::fs::remove_file(&pid_file);
         }
         // Non-unix: the bounded drain is the same code path, but the group kill that ends the
