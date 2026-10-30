@@ -15,12 +15,13 @@ WHAT IT PROVES (the five steps in the issue)
      proven path; the harness does not stand up a node itself, so it verifies the SHIPPED one).
   2. **A task really exists on that node.** A seed task is created through the NODE'S OWN API (see
      step 3 below) — never a process-local store.
-  3. **Which write path created the task.** Jack has NO task-write route: `sage_task` fails loudly
-     naming the missing write RPC (`crates/jack-sage/src/wire.rs`, `HttpSageTransport::call`). So
-     the harness seeds the task through **the node's own auto-import** — a `pending-import.json`
-     under Jack's SAGE data root, which the node signs and submits with its OWN key at startup
-     (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). This is the node's
-     own API, not a second store. The path used is reported in the output either way.
+  3. **Which write path created the task.** `sage_task` can now write (create via
+     `POST /v1/memory/submit`, advance via `PUT /v1/memory/{id}/task-status`, #382), but this
+     harness deliberately does not exercise it. It seeds the task through **the node's own
+     auto-import** — a `pending-import.json` under Jack's SAGE data root, which the node signs and
+     submits with its OWN key at startup (`cmd/sage-gui`, `autoImport`; `memory_type=task`,
+     `task_status=planned`). This is the node's own API, not a second store, and keeps the READ
+     assertion independent of the write path. The path used is reported in the output either way.
   4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
      content must be the rendered STRING carrying the task — NOT the raw task array and NOT `[]`
      (the #191 delivery lie). And the read must have come from **Jack's OWN** node: the ownership
@@ -879,7 +880,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
 
         report.append(
             "[step2/3] task seeded via the node's OWN auto-import "
-            "(pending-import.json; Jack's sage_task write route is unimplemented and fails loudly)"
+            "(pending-import.json; this gate does not exercise Jack's sage_task write route)"
         )
 
         # ---- STEP 1 — a board read THROUGH Jack's own node --------------------------------------

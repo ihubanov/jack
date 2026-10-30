@@ -16,11 +16,12 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
    from the sentinel at runtime, never invented here.)
 2. **A task really exists on that node.** A seed task is created through the **node's own API** —
    never a process-local store (operator ruling `143cabe`).
-3. **Which write path.** Jack has **no** task-write route: `sage_task` fails loudly naming the
-   missing write RPC (`crates/jack-sage/src/wire.rs`, `HttpSageTransport::call`). So the seed goes
-   through **the node's own auto-import**: a `pending-import.json` under Jack's SAGE data root,
-   which the node signs and submits with its OWN key at startup (`cmd/sage-gui`, `autoImport`;
-   `memory_type=task`, `task_status=planned`). The path used is printed either way.
+3. **Which write path.** `sage_task` can now write (create via `POST /v1/memory/submit`, advance
+   via `PUT /v1/memory/{id}/task-status`, #382), but this gate deliberately does not exercise it.
+   The seed goes through **the node's own auto-import**: a `pending-import.json` under Jack's SAGE
+   data root, which the node signs and submits with its OWN key at startup (`cmd/sage-gui`,
+   `autoImport`; `memory_type=task`, `task_status=planned`). That keeps the READ-delivery assertion
+   independent of the write path. The path used is printed either way.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
@@ -89,9 +90,9 @@ board; the model handed the raw task array; `ok` with no marker task; `ok` with 
 
 ## What this gate does NOT cover
 
-- **The task WRITE route through Jack.** `sage_task` is unimplemented and fails loudly; the seed
-  uses the node's own auto-import. This gate does not make Jack's write route work, and does not
-  assert one — it asserts the READ delivery end-to-end.
+- **The task WRITE route through Jack.** This gate seeds via the node's own auto-import and does
+  not exercise `sage_task`; it asserts the READ delivery end-to-end. The write route itself is
+  pinned by `jack-sage`'s unit tests (#382) and observed on the bundled node.
 - **Exact assignee isolation across agents.** The seed and the read use the same agent key, so the
   board's `assignee = caller` filter is exercised for the same agent only.
 - **Tenancy / multi-agent / governance onboarding.**

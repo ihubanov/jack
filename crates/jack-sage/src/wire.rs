@@ -49,7 +49,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
-use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
+use crate::request::{
+    BacklogRequest, MemoryType, RecallRequest, RememberRequest, TaskRequest, TaskStatus,
+};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
@@ -60,9 +62,15 @@ pub const QUERY_PATH: &str = "/v1/memory/query";
 /// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
 pub const SUBMIT_PATH: &str = "/v1/memory/submit";
 /// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
-/// `docs/provenance/core/140-sage-kanban-wiring.md`). Only the READ was observed — the kanban
-/// **write** route is not part of the captured wire and is deliberately not invented (#185).
+/// `docs/provenance/core/140-sage-kanban-wiring.md`).
 pub const TASKS_PATH: &str = "/v1/memory/tasks";
+/// The per-memory **task-status write** route (observed, #382): a signed
+/// `PUT /v1/memory/{memory_id}/task-status` with `{"task_status": "<status>"}`. This is the same
+/// call the bundled node's own `sage-gui mcp` server makes to advance a task. A task **create**
+/// is a plain [`SUBMIT_PATH`] submit with `memory_type:"task"` and `task_status:"planned"`.
+pub const TASK_STATUS_ROUTE: &str = "/v1/memory";
+/// The path segment appended to `/v1/memory/{memory_id}` for a status write (#382).
+pub const TASK_STATUS_SEGMENT: &str = "task-status";
 /// The observed `provider` field sent on recall (and submit).
 pub const OBSERVED_PROVIDER: &str = "beast-sage";
 /// The domain the captured agent's own writes carried (submit requires a non-empty domain;
@@ -1106,11 +1114,8 @@ impl HttpSageTransport {
         // Non-task memory has NO idempotency key (see `submit_class.rs`), which is why an
         // `Indeterminate` write must never be resubmitted; a TASK create does, so concurrent
         // sessions converge on one task (#238).
-        let idempotency_key = if memory_type == "task" {
-            Some(task_idempotency_key(&domain, &request.content))
-        } else {
-            None
-        };
+        let is_task = memory_type == "task";
+        let idempotency_key = is_task.then(|| task_idempotency_key(&domain, &request.content));
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
@@ -1121,6 +1126,11 @@ impl HttpSageTransport {
         });
         if let Some(key) = idempotency_key {
             body["idempotency_key"] = json!(key);
+        }
+        // The bundled node's own `sage_task` create submits `task_status:"planned"` (#382); the
+        // board projects the task from that field, so a task submit must carry it too.
+        if is_task {
+            body["task_status"] = json!("planned");
         }
         if let Some(tags) = &request.tags {
             body["tags"] = json!(tags);
@@ -1174,6 +1184,19 @@ impl HttpSageTransport {
         request: &RememberRequest,
         schedule: &[Duration],
     ) -> Result<(), SageError> {
+        self.submit_capturing("sage_remember", request, schedule)
+            .map(|_| ())
+    }
+
+    /// The retry/classification loop shared by every submit, returning the node's final parsed
+    /// response. A task **create** needs the response body (its `memory_id`, #382), so the loop
+    /// cannot discard it; the `remember` callers ignore the value.
+    fn submit_capturing(
+        &self,
+        tool: &str,
+        request: &RememberRequest,
+        schedule: &[Duration],
+    ) -> Result<Value, SageError> {
         let body = self.submit_body(request)?;
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
@@ -1187,10 +1210,10 @@ impl HttpSageTransport {
             let (status, parsed) = self.submit_once(&url, &body)?;
             match classify_submit(status, &parsed) {
                 // 2xx, not indeterminate (or an empty/200 body): the write committed.
-                SubmitClass::Ok => return Ok(()),
+                SubmitClass::Ok => return Ok(parsed),
                 // The tx MAY have committed and there is no idempotency key for non-task memory:
                 // resubmitting would double-write. The node reconciles by `tx_hash` — stop.
-                SubmitClass::Indeterminate => return Ok(()),
+                SubmitClass::Indeterminate => return Ok(parsed),
                 SubmitClass::Held => {
                     if retries < schedule.len() {
                         retries += 1;
@@ -1205,7 +1228,7 @@ impl HttpSageTransport {
                         continue;
                     }
                     return Err(SageError::Rejected {
-                        tool: "sage_remember".into(),
+                        tool: tool.into(),
                         detail: format!("signing key still held after {retries} held-retries"),
                     });
                 }
@@ -1213,10 +1236,104 @@ impl HttpSageTransport {
                 // surface it (the `sage_remember` caller treats the commit as best-effort).
                 SubmitClass::Fail | SubmitClass::GrantMissing => {
                     return Err(SageError::Rejected {
-                        tool: "sage_remember".into(),
+                        tool: tool.into(),
                         detail: format!("HTTP {status}: {parsed}"),
                     });
                 }
+            }
+        }
+    }
+
+    /// `sage_task` create (#382): the observed `POST /v1/memory/submit` with `memory_type:"task"`
+    /// and `task_status:"planned"` — the same call the bundled node's own `sage-gui mcp` server
+    /// makes. Returns the node's submit response plus the projected status.
+    fn create_task(&self, request: &TaskRequest, content: &str) -> Result<Value, SageError> {
+        let mut remember = RememberRequest::new(content);
+        remember.memory_type = Some(MemoryType::Task);
+        remember.domain = request.domain.clone();
+        // Observed: the node's own `sage_task` submits tasks at confidence 0.9.
+        remember.confidence = Some(0.9);
+        let schedule: Vec<Duration> = HELD_RETRY_BACKOFF_SECS
+            .iter()
+            .map(|&secs| Duration::from_secs(secs))
+            .collect();
+        let parsed = self.submit_capturing("sage_task", &remember, &schedule)?;
+        let mut out = match parsed {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        out.insert("task_status".into(), json!("planned"));
+        Ok(Value::Object(out))
+    }
+
+    /// `sage_task` advance (#382): the observed `PUT /v1/memory/{memory_id}/task-status`. The node's
+    /// own MCP server uses this exact route; the dashboard's `/v1/dashboard/tasks/{id}/status` is
+    /// operator-only (403) and is NOT the agent path.
+    fn advance_task(&self, memory_id: &str, status: TaskStatus) -> Result<Value, SageError> {
+        let status = serde_json::to_value(status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "planned".to_string());
+        let body = serde_json::to_vec(&json!({ "task_status": status.clone() })).map_err(|e| {
+            SageError::Malformed {
+                tool: "sage_task".into(),
+                detail: format!("serialize task-status request: {e}"),
+            }
+        })?;
+        let url = format!(
+            "{}{TASK_STATUS_ROUTE}/{}/{TASK_STATUS_SEGMENT}",
+            self.config.endpoint,
+            url_encode(memory_id),
+        );
+        // One process write in flight, like every submit (#238).
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let headers = self.auth_headers("PUT", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "PUT", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+        if !(200..300).contains(&response.status) {
+            return Err(SageError::Rejected {
+                tool: "sage_task".into(),
+                detail: format!("HTTP {}: {parsed}", response.status),
+            });
+        }
+        let mut out = match parsed {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        out.insert("memory_id".into(), json!(memory_id));
+        out.insert("task_status".into(), json!(status));
+        Ok(Value::Object(out))
+    }
+
+    /// `sage_task` dispatch: `memory_id` + `status` advances an existing task; `content` creates
+    /// one. Anything else is a loud malformed error, never a silent no-op (#382).
+    fn sage_task(&self, request: &TaskRequest) -> Result<Value, SageError> {
+        match (&request.memory_id, request.status) {
+            (Some(memory_id), Some(status)) => self.advance_task(memory_id, status),
+            (Some(_), None) => Err(SageError::Malformed {
+                tool: "sage_task".into(),
+                detail: "`memory_id` given without `status`; pass the status to advance".into(),
+            }),
+            (None, _) => {
+                let content = request
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|content| !content.is_empty())
+                    .ok_or_else(|| SageError::Malformed {
+                        tool: "sage_task".into(),
+                        detail: "`content` is required to create a task".into(),
+                    })?;
+                self.create_task(request, content)
             }
         }
     }
@@ -1479,22 +1596,31 @@ impl SageTransport for HttpSageTransport {
                     })?;
                 self.backlog(&request)
             }
-            // The kanban **write** routes (`sage_task`/`sage_reflect`/`sage_turn`) are NOT part of
-            // the captured wire and are deliberately not invented. They fail LOUDLY with the
-            // reason, never a silent success (#185) — an absent write route must be
-            // distinguishable from a completed one in the model-visible result.
+            // The kanban **write** is now on the observed wire (#382): create is a
+            // `POST /v1/memory/submit` task submit, advance is `PUT /v1/memory/{id}/task-status`.
+            // Both are the calls the bundled node's own `sage-gui mcp` server makes; they are
+            // captured in `docs/provenance/sage/382-sage-task-write.md`, not invented.
+            "sage_task" => {
+                let request: TaskRequest =
+                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
+                        tool: tool.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                self.sage_task(&request)
+            }
+            // The remaining kanban **write** tools (`sage_reflect`/`sage_turn`) are NOT part of the
+            // captured wire and are deliberately not invented. They fail LOUDLY with the reason,
+            // never a silent success (#185) — an absent write route must be distinguishable from a
+            // completed one in the model-visible result.
             //
-            // #322 point 1: this is NOT a recall refusal. Recall is the observed embed+query wire
-            // and is exposed to the model as the separate `sage_recall` tool. The bundled node
-            // (v11.23.23) serves no POST turn/task/reflect route at all (observed: POST
-            // /v1/memory/{turn,task,reflect} -> 405; the paths only match a GET single-memory
-            // lookup by id), so there is no write RPC to route these three onto.
-            other @ ("sage_task" | "sage_reflect" | "sage_turn") => {
+            // The bundled node (v11.23.23) serves no POST turn/reflect route at all (observed: POST
+            // /v1/memory/{turn,reflect} -> 405; the paths only match a GET single-memory lookup by
+            // id), so there is no write RPC to route these two onto.
+            other @ ("sage_reflect" | "sage_turn") => {
                 Err(SageError::Transport(format!(
                     "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
                      of the captured wire; Jack refuses to invent a route. Semantic recall is \
-                     available as `sage_recall`, and the board READ (`sage_backlog`) is available; \
-                     create/advance tasks through SAGE directly."
+                     available as `sage_recall`, and the board READ (`sage_backlog`) is available."
                 )))
             }
             other => Err(SageError::Transport(format!(
@@ -1705,12 +1831,14 @@ mod egress_tests {
         assert_eq!(tasks[0]["task_status"], "planned");
     }
 
-    /// #185: a kanban **write** tool has no captured route — it fails LOUDLY (Transport), never a
-    /// silent success, so an absent write route is distinguishable from a completed one.
+    /// #185: a kanban **write** tool still on no captured route (`sage_reflect`/`sage_turn`) fails
+    /// LOUDLY (Transport), never a silent success, so an absent write route is distinguishable from
+    /// a completed one. `sage_task` is no longer in this set — it rides the observed submit and
+    /// task-status routes (#382).
     #[test]
-    fn kanban_write_tools_fail_loudly_not_silently() {
+    fn uncaptured_kanban_write_tools_fail_loudly_not_silently() {
         let t = transport("http://127.0.0.1:1");
-        for tool in ["sage_task", "sage_reflect", "sage_turn"] {
+        for tool in ["sage_reflect", "sage_turn"] {
             let err = t.call(tool, &json!({})).unwrap_err();
             assert!(
                 err.is_transport(),
@@ -1721,6 +1849,90 @@ mod egress_tests {
                 "`{tool}` must name the missing write route: {err}"
             );
         }
+    }
+
+    /// #382: a task create is the observed `POST /v1/memory/submit` with `memory_type:"task"`,
+    /// `task_status:"planned"` and the agent-independent idempotency key. The response's
+    /// `memory_id` is returned so the model can advance the task afterwards.
+    #[test]
+    fn a_task_create_submits_with_task_status_planned_and_returns_the_id() {
+        let created = http_response(
+            "201 Created",
+            r#"{"memory_id":"t-123","tx_hash":"h","status":"proposed","committed":true}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![created]);
+        let t = transport(&endpoint);
+        let out = t
+            .call(
+                "sage_task",
+                &json!({"content":"do the thing","domain":"d"}),
+            )
+            .unwrap();
+        assert_eq!(out["memory_id"], "t-123");
+        assert_eq!(out["task_status"], "planned");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one submit, no invented extra route");
+        assert!(
+            seen[0].starts_with("POST /v1/memory/submit "),
+            "create must be the submit route: {}",
+            seen[0].lines().next().unwrap_or("")
+        );
+        let body = request_body(&seen[0]);
+        assert_eq!(body["memory_type"], "task");
+        assert_eq!(body["task_status"], "planned");
+        assert_eq!(body["content"], "do the thing");
+        assert_eq!(body["domain_tag"], "d");
+        assert_eq!(body["confidence_score"], 0.9);
+        assert_eq!(
+            body["idempotency_key"],
+            task_idempotency_key("d", "do the thing")
+        );
+    }
+
+    /// #382: advancing a task is the observed signed `PUT /v1/memory/{id}/task-status` with
+    /// `{"task_status": …}` — the same route the bundled node's own MCP server uses, not the
+    /// operator-only dashboard route.
+    #[test]
+    fn a_task_advance_puts_the_status_route() {
+        let updated = http_response(
+            "200 OK",
+            r#"{"action":"updated","memory_id":"t-123","status":"in_progress"}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![updated]);
+        let t = transport(&endpoint);
+        let out = t
+            .call(
+                "sage_task",
+                &json!({"memory_id":"t-123","status":"in_progress"}),
+            )
+            .unwrap();
+        assert_eq!(out["memory_id"], "t-123");
+        assert_eq!(out["task_status"], "in_progress");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].starts_with("PUT /v1/memory/t-123/task-status "),
+            "advance must be the task-status route: {}",
+            seen[0].lines().next().unwrap_or("")
+        );
+        assert_eq!(request_body(&seen[0])["task_status"], "in_progress");
+    }
+
+    /// #382: a `sage_task` call that names neither a create nor a complete advance is a loud
+    /// malformed error — never a silent no-op.
+    #[test]
+    fn a_task_call_without_content_or_a_complete_advance_is_malformed() {
+        let t = transport("http://127.0.0.1:1");
+        let empty = t.call("sage_task", &json!({})).unwrap_err();
+        assert!(!empty.is_transport(), "this is a bad request, not a dead node");
+        assert!(empty.to_string().contains("content"), "{empty}");
+
+        let no_status = t
+            .call("sage_task", &json!({"memory_id":"t-1"}))
+            .unwrap_err();
+        assert!(no_status.to_string().contains("status"), "{no_status}");
     }
 
     // ---- #303 S2: stage-then-commit (§13.8 `:530`) ---------------------------------------------

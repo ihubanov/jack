@@ -200,6 +200,13 @@ The banner: *"board curator ON — a Stop sub-agent reconciles the SAGE kanban w
 `idempotency_key` makes creation permanent-idempotent). Observed live: `sage_backlog` returns
 **only tasks assigned to the calling agent id** — unassigned and other agents' work is never returned.
 
+**The task write is on the agent-signed wire** (#382). Create is a `POST /v1/memory/submit` with
+`memory_type:"task"` and `task_status:"planned"`; advance is a signed
+`PUT /v1/memory/{memory_id}/task-status` with `{"task_status": "<status>"}`. These are the calls the
+bundled node's own `sage-gui mcp` server makes. The dashboard's
+`PATCH/PUT /v1/dashboard/tasks/{id}/status` is operator-only (403 unauthenticated) and is **not**
+the agent path.
+
 **Not reproduced:** the **curator sub-agent's** invocation cadence/decision logic (a Stop-hook
 sub-agent) — banner-described, not observed end-to-end.
 
@@ -280,7 +287,8 @@ Other endpoints seen on the same wire (context warming / writes, not the recall 
 /v1/agent/me`, `GET /v1/agent/me?view=standing`, `POST /v1/agent/register`, `GET
 /v1/memory/list?domain=…&limit=…&offset=…&provider=beast-sage&sort=newest&status=committed` (paged),
 `GET /v1/dashboard/settings/{recall,memory-mode,boot-instructions}`, `GET /v1/embed/info`,
-`POST /v1/memory/submit`, `POST /v1/memory/links`, `POST /v1/memory/pre-validate`; `GET
+`POST /v1/memory/submit`, `POST /v1/memory/links`, `POST /v1/memory/pre-validate`, `PUT
+/v1/memory/{memory_id}/task-status` (the agent-signed task advance, #382); `GET
 /v1/dashboard/health` is operator-only. Fixtures: `beast/sage-recall-wire.json` (shapes) +
 `beast/sage-recall-wire.log` (raw bytes).
 
