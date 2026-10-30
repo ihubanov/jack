@@ -1,0 +1,13 @@
+HTTP/1.1 200 OK
+Server: synthetic
+Content-Type: text/event-stream
+Transfer-Encoding: chunked
+
+data: {"choices": [{"finish_reason": null, "index": 0, "delta": {"role": "assistant", "content": null}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: {"choices": [{"finish_reason": null, "index": 0, "delta": {"content": "The tool returned: kledger </parameter> <parameter name=\"name\">kledger</parameter> </invoke>"}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: {"choices": [{"finish_reason": "stop", "index": 0, "delta": {"role": "assistant", "content": null}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: [DONE]
+

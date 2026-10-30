@@ -24,6 +24,7 @@ mod egress;
 mod event;
 #[cfg(feature = "live-transport")]
 mod live;
+mod markup;
 mod openai;
 mod quirks;
 mod turn;

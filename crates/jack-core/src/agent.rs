@@ -413,6 +413,14 @@ const EMPTY_CAP_RETRY: &str = "[output-cap] Your last turn reached the output to
      hidden reasoning and produced no visible text. Answer now — keep the thinking short and write \
      the answer the user is waiting for.";
 
+/// #398: the one-shot continuation injected when a reply spelled a tool call as **markup** in the
+/// plain-text channel and the markup could not be parsed. The fragment is already stripped before
+/// this point (it is never stored as text); the model is asked once to re-issue the call through
+/// the structured tool-call channel. Marked meta so the dynmem tier never treats it as the ask.
+const MARKUP_RETRY: &str = "[tool-markup] Your last reply contained tool-call markup in plain \
+     text that could not be parsed, so it was discarded. Issue the tool call through the normal \
+     tool-call channel, or answer in plain text without markup.";
+
 /// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
 /// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
 ///
@@ -1686,6 +1694,10 @@ impl Agent {
         // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
         // so the renderer can say so instead of leaving a blank screen.
         let mut blank_retried = false;
+        // #398: a reply that spelled a tool call as markup in the text channel is dropped after
+        // the fragment is stripped (never stored as text). One retry per run; if the model keeps
+        // emitting markup, the cleaned turn is kept so the run still ends.
+        let mut markup_retried = false;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -1792,6 +1804,29 @@ impl Agent {
                     )
                     .await?;
                 turns += 1;
+            }
+
+            // #398: a reply that spelled a tool call as MARKUP in the text channel could not be
+            // parsed. The assembler has already stripped every fragment (nothing is stored as
+            // text); per spec it is dropped with a visible note and the turn retries once. The
+            // malformed assistant turn is NOT pushed — a retry replaces it.
+            if turn.malformed_markup && !markup_retried {
+                markup_retried = true;
+                jack_provider::debug::log("malformed-tool-markup action=retry");
+                if let Some(obs) = observer {
+                    obs.notice(
+                        "unparseable tool-call markup in the reply was discarded — retrying once",
+                    );
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: MARKUP_RETRY.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
             }
 
             // #313: keep the provider's own account of this turn. A zero-block turn is the one
@@ -8253,6 +8288,113 @@ mod tests {
             verdict.empty_reason().is_some(),
             "a named reason is what lets the CLI replace the blank screen"
         );
+    }
+
+    /// #398: a reply that spells a tool call as markup in the text channel is **never stored as
+    /// text**. Malformed markup is dropped with a visible (meta) note and the turn retries once,
+    /// so the user is shown the model's clean retry, not the fragment.
+    #[tokio::test]
+    async fn malformed_markup_is_dropped_retried_once_and_never_stored() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(
+                    "The tool returned: kledger </parameter> \
+                     <parameter name=\"name\">kledger</parameter> </invoke>",
+                ))
+                .with_script(text_turn("The tool returned kledger.")),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("what did it return?"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.turns, 2, "exactly one retry, never a loop");
+        assert_eq!(provider.requests().len(), 2, "the retry reaches the model");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        // The retry is marked meta so it is harness feedback, not the user's words.
+        let note = result
+            .messages
+            .iter()
+            .find(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("[tool-markup]"))
+                })
+            })
+            .expect("the retry note is visible in the transcript");
+        assert!(note.is_meta);
+
+        // Nothing anywhere in the transcript carries the fragment.
+        for message in &result.messages {
+            for block in &message.content {
+                if let ContentBlock::Text { text } = block {
+                    assert!(
+                        !text.contains("</parameter>") && !text.contains("</invoke>"),
+                        "markup leaked into stored text: {text:?}"
+                    );
+                }
+            }
+        }
+        let shown: String = result
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.contains("The tool returned kledger."));
+    }
+
+    /// #398: a **well-formed** call spelled as text markup is recovered and executed — the loop
+    /// runs the tool exactly as if the wire had carried a structured `tool_use` block.
+    #[tokio::test]
+    async fn markup_in_text_is_recovered_and_executed_as_a_tool_call() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "Let me look.\n<function_calls>\n<invoke name=\"read_file\">\n\
+                               <parameter name=\"path\">a.rs</parameter>\n</invoke>\n\
+                               </function_calls>"
+                            .into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(text_turn("It says: line 1")),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("read a.rs"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.turns, 2, "recovered call, then the answer");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        let tool_result = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content),
+                _ => None,
+            })
+            .expect("the recovered call was executed");
+        assert_eq!(tool_result, "line 1");
+        for message in &result.messages {
+            for block in &message.content {
+                if let ContentBlock::Text { text } = block {
+                    assert!(
+                        !text.contains("<invoke") && !text.contains("<parameter"),
+                        "markup leaked into stored text: {text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

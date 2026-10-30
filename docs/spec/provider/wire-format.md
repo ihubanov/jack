@@ -100,6 +100,42 @@ blank line. Event names are **snake_case**.
 **Observation:** `provider/sse-tool-turn.sse` (thinking deltas + `input_json_delta` fragments
 spelling `{"command": "echo wire-probe", "description": "Echo wire-probe"}`).
 
+### 3.2 Tool-call markup in the **text** channel (#398)
+
+A model behind the gateway can spell its tool call in the `text` channel instead of the
+structured `tool_use` block — observed on `nvidia/DeepSeek-V4.1-Flash-NVFP4` in the J2 dogfood
+lane (2026-10-30), where an assistant text block ended with, verbatim:
+
+```text
+kledger </parameter> <parameter name="name">kledger</parameter> </invoke>
+```
+
+and, in a well-formed variant, a full wrapper:
+
+```text
+<function_calls>
+<invoke name="bash"><parameter name="cmd">ls</parameter></invoke>
+</function_calls>
+```
+
+Text is opaque at the decoder, so without a rule such a span is stored in the transcript as if it
+were received input — and on resume is re-read as content, which is the reported defect. **Jack's
+contract (its own design; no reference behaviour was observed):**
+
+| Shape in the assembled text block | Jack behaviour |
+|---|---|
+| a well-formed `<invoke name="…">` with `<parameter name="…">` children (optionally inside a `<function_calls>` wrapper, optionally namespace-prefixed `antml:`) | **parsed into a `tool_use` block** and executed; the span contributes **no** text |
+| recognised markup present but unparseable (stray/close tags, a truncated open tag, an `<invoke>` without `name`, a `<parameter>` outside an `<invoke>`) | the markup is **stripped** from the text, the turn is flagged malformed, dropped with a visible note, and retried **once** |
+| anything else containing `<` or `>` (ordinary prose, unknown tags) | untouched — only the tag vocabulary above is recognised |
+
+The scan runs on the **assembled** block, so a span split across streamed `text_delta` chunks is
+seen intact. A fragment is **never** stored as text in any branch.
+
+**Fixtures** (synthetic regression fixtures, not captures):
+`provider/synthetic-openai-sse-markup-in-text.sse` (recovered call, split across deltas) and
+`provider/synthetic-openai-sse-markup-malformed.sse` (the reported tail). Replayed at the
+`openai-compat` decoder seam (`openai::tests`) and at the loop seam (`agent::tests`).
+
 ---
 
 ## 4. Sequence shapes

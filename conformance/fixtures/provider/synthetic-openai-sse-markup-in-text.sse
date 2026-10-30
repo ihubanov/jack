@@ -1,0 +1,15 @@
+HTTP/1.1 200 OK
+Server: synthetic
+Content-Type: text/event-stream
+Transfer-Encoding: chunked
+
+data: {"choices": [{"finish_reason": null, "index": 0, "delta": {"role": "assistant", "content": null}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: {"choices": [{"finish_reason": null, "index": 0, "delta": {"content": "Let me check the file.\n<function_calls>\n<invoke name=\"read\">\n<parameter name=\"path\">crates/jack-core/src/agent.rs"}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: {"choices": [{"finish_reason": null, "index": 0, "delta": {"content": "</parameter>\n</invoke>\n</function_calls>"}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: {"choices": [{"finish_reason": "tool_calls", "index": 0, "delta": {"role": "assistant", "content": null}}], "created": 1792037004, "id": "chatcmpl-synthetic-398", "model": ".obs-cache/model.gguf", "system_fingerprint": "b11617-14310190c", "object": "chat.completion.chunk"}
+
+data: [DONE]
+

@@ -41,6 +41,12 @@ pub struct AssistantTurn {
     /// this channel arrives with an **empty** `blocks` and no other trace of why. Counting it here
     /// is what lets the loop name that cause instead of reporting a silent empty turn.
     pub thinking_chars: usize,
+    /// #398: set when a text block spelled a tool call as **markup** and the markup was removed
+    /// (or recovered as a [`ContentBlock::ToolUse`]). The stored text is clean either way.
+    pub stripped_markup: bool,
+    /// #398: set when such markup was present but could not be parsed. The caller drops the turn,
+    /// says so, and retries rather than store a fragment as text.
+    pub malformed_markup: bool,
 }
 
 /// In-progress accumulation for one content block.
@@ -140,22 +146,49 @@ impl TurnAssembler {
     /// Finish the turn, flushing any trailing text into a block.
     pub fn finish(mut self) -> AssistantTurn {
         self.flush_text();
-        let blocks = self
-            .blocks
-            .into_iter()
-            .map(|acc| match acc {
-                Acc::Text(text) => ContentBlock::Text { text },
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut stripped_markup = false;
+        let mut malformed_markup = false;
+        let mut markup_calls = 0usize;
+        for acc in self.blocks {
+            match acc {
+                Acc::Text(text) => {
+                    // #398: a model can spell a tool call in the **text** channel. The whole
+                    // assembled block is scanned here (streamed deltas are already joined), so a
+                    // markup fragment is never stored as text. A well-formed call is recovered as
+                    // a `ToolUse`; unparseable markup is stripped and flagged for a retry.
+                    let scan = crate::markup::scan(&text);
+                    if scan.malformed {
+                        malformed_markup = true;
+                    }
+                    if scan.cleaned != text || !scan.calls.is_empty() {
+                        stripped_markup = true;
+                    }
+                    if !scan.cleaned.is_empty() {
+                        blocks.push(ContentBlock::Text {
+                            text: scan.cleaned,
+                        });
+                    }
+                    for call in scan.calls {
+                        blocks.push(ContentBlock::ToolUse {
+                            id: format!("markup_{markup_calls}"),
+                            name: call.name,
+                            input: call.input,
+                        });
+                        markup_calls += 1;
+                    }
+                }
                 Acc::Tool {
                     id,
                     name,
                     arguments_json,
-                } => ContentBlock::ToolUse {
+                } => blocks.push(ContentBlock::ToolUse {
                     id,
                     name,
                     input: parse_arguments(&arguments_json),
-                },
-            })
-            .collect();
+                }),
+            }
+        }
         AssistantTurn {
             message_id: self.message_id,
             blocks,
@@ -163,6 +196,8 @@ impl TurnAssembler {
             usage: self.usage,
             logprobs: self.logprobs,
             thinking_chars: self.thinking_chars,
+            stripped_markup,
+            malformed_markup,
         }
     }
 
@@ -342,6 +377,59 @@ mod tests {
         match &turn.blocks[0] {
             ContentBlock::ToolUse { input, .. } => assert_eq!(input, &Value::Null),
             other => panic!("expected tool use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_channel_markup_becomes_a_call_and_never_stays_text() {
+        // #398: the model spelled the call as markup in the text channel. The span is split
+        // across two deltas, as a real stream would deliver it — the assembler joins them
+        // before scanning.
+        let turn = assemble(&[
+            start(),
+            Event::TextDelta {
+                text: "Checking. <function_calls><invoke name=\"bash\">".into(),
+            },
+            Event::TextDelta {
+                text: "<parameter name=\"cmd\">ls</parameter></invoke></function_calls>".into(),
+            },
+            stop(StopReason::ToolUse),
+        ]);
+        assert!(turn.stripped_markup);
+        assert!(!turn.malformed_markup);
+        assert_eq!(
+            turn.blocks[0],
+            ContentBlock::Text {
+                text: "Checking. ".into()
+            }
+        );
+        match &turn.blocks[1] {
+            ContentBlock::ToolUse { name, input, .. } => {
+                assert_eq!(name, "bash");
+                assert_eq!(input, &serde_json::json!({ "cmd": "ls" }));
+            }
+            other => panic!("expected tool use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_text_markup_is_stripped_and_flagged() {
+        // The observed leak: the reply tail is a bare `</parameter>` / `</invoke>` fragment.
+        // It must not be stored as text; the flag tells the loop to drop and retry.
+        let turn = assemble(&[
+            start(),
+            Event::TextDelta {
+                text: "results: kledger </parameter></invoke>".into(),
+            },
+            stop(StopReason::EndTurn),
+        ]);
+        assert!(turn.malformed_markup);
+        assert!(turn.stripped_markup);
+        for block in &turn.blocks {
+            if let ContentBlock::Text { text } = block {
+                assert!(!text.contains("parameter"), "markup leaked into text: {text:?}");
+                assert!(!text.contains("invoke"), "markup leaked into text: {text:?}");
+            }
         }
     }
 }
