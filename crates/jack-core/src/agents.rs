@@ -1767,6 +1767,9 @@ impl TurnObserver for ChildToolObserver<'_> {
         }
     }
     fn text_delta(&self, text: &str) {
+        // #387: the child's own stream feeds its per-agent transcript as well as the second sink.
+        // The lead's transcript still receives only the folded report.
+        self.tree.subagent_text(&self.agent_id, text);
         if let Some(inner) = self.inner {
             inner.text_delta(text);
         }
@@ -1777,6 +1780,8 @@ impl TurnObserver for ChildToolObserver<'_> {
         }
     }
     fn thinking_delta(&self, text: &str) {
+        // #387: keep the child's reasoning for its own view; it is display-only either way.
+        self.tree.subagent_thinking(&self.agent_id, text);
         if let Some(inner) = self.inner {
             inner.thinking_delta(text);
         }
@@ -1794,11 +1799,15 @@ impl TurnObserver for ChildToolObserver<'_> {
         }
     }
     fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
+        // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
+        self.tree.subagent_tool_output(&self.agent_id, call_id, content, is_error);
         if let Some(inner) = self.inner {
             inner.tool_result(call_id, content, is_error);
         }
     }
     fn tool_round_complete(&self, messages: &[Message]) {
+        // #387: a completed tool round is a message boundary in the child's own transcript.
+        self.tree.subagent_tool_finished(&self.agent_id, messages);
         if let Some(inner) = self.inner {
             inner.tool_round_complete(messages);
         }
@@ -2494,6 +2503,23 @@ mod tests {
         fn subagent_finished(&self, id: &str, ok: bool) {
             self.0.lock_ok().push(format!("finish:{id}:{ok}"));
         }
+        // #387: the child's own stream now reaches the tree under its spawn id, so a renderer can
+        // keep one transcript per agent. The `sub-` prefixes keep these rows distinct from the
+        // lead-facing `text:` rows a sink that is *not* the tree would record.
+        fn subagent_text(&self, id: &str, text: &str) {
+            self.0.lock_ok().push(format!("sub-text:{id}:{text}"));
+        }
+        fn subagent_thinking(&self, id: &str, text: &str) {
+            self.0.lock_ok().push(format!("sub-think:{id}:{text}"));
+        }
+        fn subagent_tool_output(&self, id: &str, call_id: &str, content: &Value, is_error: bool) {
+            self.0
+                .lock_ok()
+                .push(format!("sub-out:{id}:{call_id}:{content}:{is_error}"));
+        }
+        fn subagent_tool_finished(&self, id: &str, _messages: &[Message]) {
+            self.0.lock_ok().push(format!("sub-round:{id}"));
+        }
     }
 
     /// #319: the tree is fed at the CHILD BOUNDARY — a started row before the child's first model
@@ -2534,15 +2560,23 @@ mod tests {
                 .any(|r| r.starts_with("finish:") && r.ends_with(":true")),
             "the row closes with the child's outcome: {rows:?}"
         );
+        // #387: the tree DOES receive the child's own text now, but only through the spawn-id
+        // tagged `subagent_text` seam (the per-agent view); the lead-facing `text:` row — what a
+        // non-tree sink records — still never appears here.
+        assert!(
+            rows.iter().any(|r| r.starts_with("sub-text:")),
+            "the per-agent view needs the child's own text under its spawn id (#387): {rows:?}"
+        );
         assert!(
             !rows.iter().any(|r| r.starts_with("text:")),
-            "the child's text must not leak into the lead's observer: {rows:?}"
+            "the child's text must not appear on the lead's callback path: {rows:?}"
         );
     }
 
     /// #319: a child's tool call is forwarded with the spawn id that owns it, so the tree can hang
-    /// it under the right row — and nothing else about the child's *text* crosses that seam.
-    /// #370: when a second sink is attached (a background child's registry clock), it still gets
+    /// it under the right row. #387: the child's own text now crosses the same seam, tagged with the
+    /// spawn id, for its per-agent view. #370: when a second sink is attached (a background child's
+    /// registry clock), it still gets
     /// everything, tool calls included — otherwise the tree row reads `0 tools` for its whole life
     /// while the calls land in a sink that has no tool count.
     #[test]
@@ -2559,8 +2593,11 @@ mod tests {
 
         assert_eq!(
             log.rows(),
-            vec!["tool:spawn-7:t-1:Read".to_string()],
-            "the tree sees the tool call under the spawn id and none of the child's text"
+            vec![
+                "tool:spawn-7:t-1:Read".to_string(),
+                "sub-text:spawn-7:child prose".to_string(),
+            ],
+            "the tree sees the tool call and the child's own text under the spawn id (#387)"
         );
         assert_eq!(
             inner.rows(),
