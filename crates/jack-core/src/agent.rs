@@ -2617,7 +2617,8 @@ impl Agent {
     /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
     fn read_budget_should_report(&self) -> bool {
         if self.config.agent_id.is_none()
-            || self.read_budget_refusals.load(Ordering::Relaxed) < crate::read_budget::refusal_limit()
+            || self.read_budget_refusals.load(Ordering::Relaxed)
+                < crate::read_budget::refusal_limit()
         {
             return false;
         }

@@ -418,8 +418,16 @@ mod tests {
     #[test]
     fn a_positive_override_replaces_the_default() {
         assert_eq!(budget_from(Some("7")), 7);
-        assert_eq!(budget_from(Some(" 120 ")), 120, "surrounding space is trimmed");
-        assert_eq!(budget_from(Some("1")), 1, "any positive integer is honoured");
+        assert_eq!(
+            budget_from(Some(" 120 ")),
+            120,
+            "surrounding space is trimmed"
+        );
+        assert_eq!(
+            budget_from(Some("1")),
+            1,
+            "any positive integer is honoured"
+        );
     }
 
     #[test]
