@@ -821,8 +821,13 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
 ///
 /// Since #304 the text form leads with the session-start agent-type reminder (the exact
 /// `<system-reminder>` bytes a session sends, from the same builder), then the per-type lines.
-pub fn dump_agents(json_out: bool) -> ExitCode {
-    let defs: Vec<Value> = jack_core::SUBAGENT_TYPES
+///
+/// #388d: when `--plugin-dir` roots are supplied, their `agents/*.md` payloads join the dump —
+/// the reminder and the per-type list both include them. Without the flag the output is
+/// byte-identical to the built-in-only surface.
+pub fn dump_agents(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let mut defs: Vec<Value> = jack_core::SUBAGENT_TYPES
         .iter()
         .map(|t| {
             let d = jack_core::subagent_definition(Some(t));
@@ -840,12 +845,23 @@ pub fn dump_agents(json_out: bool) -> ExitCode {
             })
         })
         .collect();
+    // #388d: plugin agents are owned payloads; their own prompt is already the markdown body
+    // (no document fence to scrub), so it ships verbatim.
+    for agent in &plugin_agents {
+        defs.push(json!({
+            "agent_type": agent.name,
+            "when_to_use": agent.description,
+            "model": "inherit",
+            "own_prompt": true,
+            "system": agent.system,
+        }));
+    }
     if json_out {
         println!("{}", Value::Array(defs));
     } else {
         // #304: the exact reminder text a session sends at start, printed from the same builder —
         // the dumped bytes and the sent bytes are the same by construction.
-        println!("{}", jack_core::agent_types_reminder_text());
+        println!("{}", jack_core::agent_types_reminder_text_with_plugins(&plugin_agents));
         println!();
         for def in &defs {
             println!(

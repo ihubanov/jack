@@ -216,13 +216,20 @@ struct ChildFactory {
     /// thread key and with the store armed as a reader. `None` (no store armed) leaves the child
     /// fold inert, the same fail-open as the lead.
     dynmem: Option<jack_core::dynmem::DynmemStore>,
+    /// #388d: the `--plugin-dir` agents this session advertises. A spawn whose `subagent_type` is
+    /// a plugin-qualified name resolves to its own body/tools through the resolved helpers; a
+    /// built-in name (or an unknown one) is unaffected.
+    plugin_agents: Vec<jack_core::PluginAgent>,
 }
 
 impl ChildAgentFactory for ChildFactory {
     fn build(&self, spec: &SubagentSpec) -> Agent {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
-        let allowlist = spec.allowlist();
+        let allowlist = jack_core::tool_allowlist_resolved(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+        );
         // #219: the allowlist must gate the RUNTIME, not only the advert. Remove every tool this
         // type may not use **from the set itself**, so the SAME set builds both the advertised
         // definitions and the `ToolRuntime`. Filtering only the advert left the runtime holding
@@ -250,12 +257,14 @@ impl ChildAgentFactory for ChildFactory {
         // permission engine, NOT by removing the tool — so the child can still run the documented
         // read-only shell but cannot write. Every other tool, and every non-read-only child,
         // keeps the lead's engine unchanged.
-        let engine: Arc<dyn PermissionEngine> =
-            if jack_core::is_read_only_subagent(spec.subagent_type.as_deref()) {
-                Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
-            } else {
-                self.engine.clone()
-            };
+        let engine: Arc<dyn PermissionEngine> = if jack_core::is_read_only_subagent_resolved(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+        ) {
+            Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
+        } else {
+            self.engine.clone()
+        };
         let runtime = jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
         let runner = crate::turn::PermittedRunner::new(
             runtime,
@@ -284,8 +293,9 @@ impl ChildAgentFactory for ChildFactory {
         // from the caller) is what makes an empty trailer unrepresentable: the two call sites
         // passed `String::new()` before, dropping the block on every spawn.
         let environment_block = jack_core::prompt::environment_block(&self.facts);
-        config.system = Some(jack_core::subagent_system_prompt(
+        config.system = Some(jack_core::subagent_system_prompt_resolved(
             spec.subagent_type.as_deref(),
+            &self.plugin_agents,
             &environment_block,
         ));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
@@ -339,6 +349,9 @@ pub fn agent_tool_runner(
     // #346: the session's dynmem store — a **clone of the lead's handle**, so the child's fold
     // recalls what this session already wrote. `None` leaves every child fold inert (fail-open).
     dynmem: Option<jack_core::dynmem::DynmemStore>,
+    // #388d: the `--plugin-dir` agents advertised this session; a spawn by a plugin-qualified
+    // name resolves to that agent's own body and tools (built-ins unchanged).
+    plugin_agents: Vec<jack_core::PluginAgent>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -350,6 +363,7 @@ pub fn agent_tool_runner(
         trust,
         facts,
         dynmem,
+        plugin_agents,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -400,6 +414,8 @@ mod tests {
             facts,
             // #346: no store in these wiring tests — the child fold stays inert (fail-open).
             dynmem: None,
+            // #388d: no plugin roots in these wiring tests.
+            plugin_agents: Vec::new(),
         }
     }
 
@@ -485,6 +501,8 @@ mod tests {
             facts: facts(),
             // #346: the read-only-write gate is about tools, not the fold — no store armed.
             dynmem: None,
+            // #388d: no plugin roots here; the built-in classification is what this test exercises.
+            plugin_agents: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
