@@ -714,6 +714,9 @@ pub async fn dump_system_prompt(
         model,
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp,
+        // #405: a dump process has not called `ensure`, so it asks the non-starting probe — a
+        // prompt dump must never boot a SAGE node just to describe one.
+        memory_tier: crate::sage::SageSurface::memory_tier_is_served(),
     });
     let prompt = crate::session_facts::compose(
         system_override,

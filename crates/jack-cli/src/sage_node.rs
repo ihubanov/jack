@@ -1101,6 +1101,24 @@ pub(crate) fn ensure() -> Result<String, String> {
     Ok(node_url(&home))
 }
 
+/// **#405** — Jack's own node URL **if it is answering right now**, without starting anything.
+///
+/// [`ensure`] attaches *or starts* (and mints a key); prompt assembly must not do either just to
+/// describe a session, and `--dump-system-prompt` runs outside any session. This probe asks the
+/// same ownership question `ensure` and [`owns_url`] ask — an explicit `JACK_SAGE_URL` must be
+/// Jack's own recorded address, and with no opt-in a live Jack sentinel must answer — but a node
+/// that is not up is reported as absent instead of being spawned.
+pub(crate) fn live_node_url() -> Option<String> {
+    if let Some(url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return owns_url(&url).then_some(url);
+    }
+    let home = sage_home()?;
+    node_is_jacks(&home).then(|| node_url(&home))
+}
+
 /// Did this process attach to an already-running node (rather than start one)? Read by the session
 /// to print the one-line join notice (#260 §3).
 pub(crate) fn attached_existing() -> bool {

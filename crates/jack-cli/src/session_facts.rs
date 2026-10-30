@@ -56,6 +56,10 @@ pub(crate) struct SessionConfig {
     /// The **connected** MCP servers that supplied instructions at handshake (P-16). A server that
     /// failed to connect is deliberately **absent** — see [`jack_core::prompt`]'s P-16 module note.
     pub connected_mcp: Vec<McpInstructions>,
+    /// **#405** — whether the SAGE memory tier is **live** for this session. Derived from the
+    /// session's SAGE transport, never from a settings key: the prompt must describe the tier that
+    /// actually exists, not one a config file claims.
+    pub memory_tier: bool,
 }
 
 /// Resolve a top-level settings key through the established precedence (`docs/spec/config/config-resolution.md`
@@ -229,11 +233,10 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         mcp_servers: cfg.connected_mcp.clone(),
         scratchpad: scratchpad(&cfg.layers, &cfg.config_home),
         clearing_kept: clearing_kept(&cfg.layers),
-        // #391: no tier switch is reachable at this site yet — `SessionConfig` carries no memory/SAGE
-        // toggle and `Facts` has no tier of its own. The base tier is unconditional, so the memory-tier
-        // overlay stays off until a real switch exists; inventing a settings key for it is a separate
-        // decision. The two states are pinned by `prompt.rs`'s unit tests meanwhile.
-        memory_tier: false,
+        // #405: the tier is the session's live SAGE transport (the same wire the SAGE tools use),
+        // carried in by the caller — never a settings key, which the issue rules out: a config claim
+        // could describe a node that is not there. Both states are pinned in this module's tests.
+        memory_tier: cfg.memory_tier,
     }
 }
 
@@ -296,6 +299,7 @@ mod tests {
             model: "jack-1".into(),
             extra_dirs: vec![],
             connected_mcp: vec![],
+            memory_tier: false,
         };
         let facts = build_facts(&cfg);
         assert!(facts.language.is_empty());
@@ -304,6 +308,26 @@ mod tests {
         assert_eq!(facts.clearing_kept, None);
         assert!(facts.memory_files.is_empty());
         assert!(facts.mcp_servers.is_empty());
+        // #405 both arms live here: the off arm in this test, the on arm below.
+        assert!(!facts.memory_tier);
+    }
+
+    /// #405: the memory-tier fact is the **live** tier handed in by the caller, not a constant and
+    /// not a settings key — a config file must not be able to claim a tier the session lacks. The
+    /// same config with the flag flipped is the only difference, so the assertion cannot pass by
+    /// accident of another input.
+    #[test]
+    fn a_live_memory_tier_turns_the_fact_on() {
+        let cfg = SessionConfig {
+            cwd: PathBuf::from("/nonexistent/cwd"),
+            config_home: PathBuf::from("/nonexistent/home"),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: true,
+        };
+        assert!(build_facts(&cfg).memory_tier);
     }
 
     /// A settings file turns the config knobs on, resolved through the same precedence the run
@@ -331,6 +355,7 @@ mod tests {
             model: "jack-1".into(),
             extra_dirs: vec![],
             connected_mcp: vec![],
+            memory_tier: false,
         };
         let facts = build_facts(&cfg);
         assert_eq!(facts.language, "French");
@@ -365,6 +390,7 @@ mod tests {
                 model: "jack-1".into(),
                 extra_dirs: vec![],
                 connected_mcp: vec![],
+                memory_tier: false,
             }
         };
 
@@ -397,6 +423,7 @@ mod tests {
             model: "jack-1".into(),
             extra_dirs: vec![],
             connected_mcp: vec![],
+            memory_tier: false,
         };
         let facts = build_facts(&cfg);
         assert_eq!(facts.memory_files.len(), 1);
@@ -430,6 +457,7 @@ mod tests {
             model: "jack-1".into(),
             extra_dirs: vec![],
             connected_mcp: vec![],
+            memory_tier: false,
         };
         assert_eq!(build_facts(&known).knowledge_cutoff, "2026-01");
 
@@ -445,6 +473,7 @@ mod tests {
             model: "not-in-the-map".into(),
             extra_dirs: vec![],
             connected_mcp: vec![],
+            memory_tier: false,
         };
         assert!(build_facts(&unknown).knowledge_cutoff.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
