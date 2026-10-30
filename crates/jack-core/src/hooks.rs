@@ -870,17 +870,27 @@ mod tests {
         );
     }
 
-    /// The **shipped** `jack-dev` plugin root, resolved from this crate's manifest dir. Asserted to
-    /// exist so a moved/renamed fixture fails loudly instead of making the test vacuous.
+    /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
+    /// that must not appear in publishable source (the export's voice gate denies it), so the root
+    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
+    /// absent so a moved/renamed fixture fails loudly instead of making the test vacuous.
     fn shipped_jack_dev_root() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.claude-local/plugins/jack-marketplace/plugins/jack-dev");
-        assert!(
-            root.join("hooks/hooks.json").is_file(),
-            "the shipped jack-dev plugin root must be on this base: {}",
-            root.display()
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors().skip(1).take(4) {
+            let Ok(entries) = std::fs::read_dir(ancestor) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("plugins/jack-marketplace/plugins/jack-dev");
+                if candidate.join("hooks/hooks.json").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "the shipped jack-dev plugin root must sit under a workspace ancestor of {}",
+            manifest.display()
         );
-        root
     }
 
     /// One real one-tool turn whose hooks come from the **shipped** plugin root through the real
@@ -891,12 +901,7 @@ mod tests {
         let tool_marker = cwd.join("tool-ran");
         let config_home = cwd.join("config-home");
         std::fs::create_dir_all(&config_home).expect("config home");
-        let seam = open_session_seam(
-            &config_home,
-            &cwd,
-            &[shipped_jack_dev_root()],
-            SESSION_ID,
-        );
+        let seam = open_session_seam(&config_home, &cwd, &[shipped_jack_dev_root()], SESSION_ID);
         let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
         let input = json!({ "command": command, "description": "push" }).to_string();
         let scripts = StubProvider::new(Quirks::VANILLA)
@@ -969,9 +974,11 @@ mod tests {
             "the model-visible tool_result must carry the shipped guard's own reason, got {denied_reason:?}"
         );
 
-        let (allowed_marker, _) =
-            run_shipped_guard_turn("shipped-main-protect-allow", "git push origin feature-branch")
-                .await;
+        let (allowed_marker, _) = run_shipped_guard_turn(
+            "shipped-main-protect-allow",
+            "git push origin feature-branch",
+        )
+        .await;
         assert!(
             allowed_marker.exists(),
             "control: a push to a feature branch must reach the tool runner"

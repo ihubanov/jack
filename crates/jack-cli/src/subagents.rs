@@ -730,17 +730,27 @@ mod tests {
         }
     }
 
-    /// The **shipped** `jack-dev` plugin root, resolved from this crate's manifest dir. Asserted to
-    /// exist so a moved/renamed fixture fails loudly instead of making the test vacuous.
+    /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
+    /// that must not appear in publishable source (the export's voice gate denies it), so the root
+    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
+    /// absent so a moved/renamed fixture fails loudly instead of making the test vacuous.
     fn shipped_jack_dev_root() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.claude-local/plugins/jack-marketplace/plugins/jack-dev");
-        assert!(
-            root.join("hooks/hooks.json").is_file(),
-            "the shipped jack-dev plugin root must be on this base: {}",
-            root.display()
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors().skip(1).take(4) {
+            let Ok(entries) = std::fs::read_dir(ancestor) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("plugins/jack-marketplace/plugins/jack-dev");
+                if candidate.join("hooks/hooks.json").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "the shipped jack-dev plugin root must sit under a workspace ancestor of {}",
+            manifest.display()
         );
-        root
     }
 
     /// Spawn a child of `subagent_type` with the given plugin definitions loaded, and return the
@@ -750,16 +760,14 @@ mod tests {
         subagent_type: &str,
         plugin_agents: Vec<jack_core::PluginAgent>,
     ) -> Vec<Request> {
-        let stub = Arc::new(
-            StubProvider::new(Quirks::VANILLA).with_script(vec![
-                Event::TextDelta {
-                    text: "done".into(),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ]),
-        );
+        let stub = Arc::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
         let provider: Arc<dyn Provider> = stub.clone();
         let factory = ChildFactory {
             provider,
@@ -819,8 +827,7 @@ mod tests {
             system.contains("You are **jack-core**. You own `jack-core` and `jack-provider`."),
             "the child's prompt must be the plugin agent's own body, got: {system}"
         );
-        let advertised: BTreeSet<&str> =
-            plugin[0].tools.iter().map(|t| t.name.as_str()).collect();
+        let advertised: BTreeSet<&str> = plugin[0].tools.iter().map(|t| t.name.as_str()).collect();
         let declared: BTreeSet<&str> = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
             .into_iter()
             .collect();
