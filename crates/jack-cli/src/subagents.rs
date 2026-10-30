@@ -644,9 +644,11 @@ mod tests {
             .iter()
             .flat_map(|m| m.content.iter())
             .find_map(|block| match block {
-                ContentBlock::ToolResult { content, .. } => {
-                    Some(content.as_str().map_or_else(|| content.to_string(), str::to_string))
-                }
+                ContentBlock::ToolResult { content, .. } => Some(
+                    content
+                        .as_str()
+                        .map_or_else(|| content.to_string(), str::to_string),
+                ),
                 _ => None,
             })
             .unwrap_or_default()
