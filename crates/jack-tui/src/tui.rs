@@ -2696,7 +2696,7 @@ impl<B: Backend> TuiUi<B> {
         let current = self.view.lock().unwrap().clone();
         let next = match current {
             View::Main if delta > 0 => View::Agent(ids[0].clone()),
-            View::Main => View::Agent(ids[ids.len() - 1].clone()),
+            View::Main => View::Agent(ids.last().unwrap().clone()),
             View::Agent(id) => match ids.iter().position(|x| *x == id) {
                 Some(i) => {
                     let n = ids.len() as isize;
