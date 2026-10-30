@@ -15,18 +15,22 @@
 //!   [`HooksConfig::emit`] is the fire path.
 //! - [`run_command_hooks`] — runs an event's **command** hooks, feeding the payload (§3) on
 //!   stdin, **fail-open** (plan §5): a hook that is not a command, has no command, exits
-//!   non-zero, or times out is **warned and skipped — never blocks** the turn.
+//!   non-zero (other than exit code `2`), or times out is **warned and skipped — never blocks**
+//!   the turn. A child that exits **`2`** **blocks** ([`HookOutcome::Blocked`]).
 //!
 //! ## What is deliberately NOT here
 //!
-//! - **Hook output / control decisions** — `{"decision":"block","reason":…}` **blocks**
-//!   ([`HookOutcome::Blocked`], §8); `{"decision":"approve"}` **runs** ([`HookOutcome::Approved`],
-//!   §8.1); `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}` **adds
-//!   context** ([`HookOutcome::ContextAdded`], §8.2 — surfaced to the model, tool result unchanged).
-//!   The **ask/modify** decision is **not** established (§7 / jack-spec #70) and is not parsed.
-//! - **Matcher semantics** apply as a **tool-name filter** (§8.1): a hook in a `{"matcher":"Read"}`
-//!   container fires only for `Read`. The grammar beyond an exact tool name (wildcards/regex) is
-//!   not established.
+//! - **Applying a control decision** — [`interpret_control`] *parses* the observed forms into a
+//!   [`HookOutcome`]: `{"decision":"block","reason":…}` → [`HookOutcome::Blocked`] (§8);
+//!   `{"decision":"approve"}` → [`HookOutcome::Approved`] (§8.1); the newer nested
+//!   `{"hookSpecificOutput":{"permissionDecision":"deny"/"allow",…}}` → `Blocked`/`Approved`;
+//!   `hookSpecificOutput.additionalContext` → [`HookOutcome::ContextAdded`] (§8.2). The **turn
+//!   engine** acts on the outcome; this crate never aborts a tool call itself. The **ask/modify**
+//!   decision is **not** established (§7 / jack-spec #70) and is not parsed.
+//! - **Matcher grammar beyond the supported forms** — absent matcher and `"*"` match every tool
+//!   (§2.3, measured); an exact tool name matches that tool (§8.1); `A|B` alternation is a
+//!   **declared extension** (the reference's grammar beyond exact tool names is unmeasured —
+//!   §8.1 "not reproduced"). General wildcards/regex are not implemented.
 //! - **Hook types beyond `command`** (prompt/agent/http, §7/§8) — a non-`command` entry yields
 //!   [`HookOutcome::Skipped`].
 //!
@@ -96,10 +100,13 @@ pub struct Hook {
 
 /// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
 ///
-/// The `matcher` grammar is not established (§7); it is preserved but not applied.
+/// A matcher is applied as a tool filter: an absent matcher and `"*"` match every tool (§2.3,
+/// measured); an exact tool name matches that tool (§8.1); `A|B` alternation is a **declared
+/// extension**. See [`run_command_hooks`] for the measured/declared split.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookMatcher {
-    /// Optional matcher (grammar not established, §7) — preserved, not applied.
+    /// Optional tool matcher: absent or `"*"` matches all; otherwise `|`-separated exact tool
+    /// names (whitespace-trimmed; an empty alternative matches nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
     /// The hooks to run for a matching event.
@@ -363,14 +370,18 @@ pub enum HookOutcome {
         /// preserved here).
         stdout: String,
     },
-    /// A **PreToolUse** hook **blocked** the tool call: its stdout was `{"decision":"block",
-    /// "reason":…}` (§8). The tool does **not** run and the `reason` is the model-visible denial.
+    /// A hook **blocked** the tool call: its stdout was `{"decision":"block","reason":…}` (§8),
+    /// the nested `{"hookSpecificOutput":{"permissionDecision":"deny",…}}` form, or the hook
+    /// **exited `2`** (a declared extension). The tool does **not** run and the `reason` is the
+    /// model-visible denial.
     Blocked {
-        /// The `reason` string from the hook's stdout, surfaced to the model.
+        /// The denial text (the hook's `reason`/`permissionDecisionReason`, its stderr on exit 2,
+        /// or a default), surfaced to the model.
         reason: String,
     },
     /// A **PreToolUse** hook **approved** the tool call: its stdout was `{"decision":"approve"}`
-    /// (§8.1) — the tool **runs** (no block).
+    /// (§8.1) or the nested `{"hookSpecificOutput":{"permissionDecision":"allow",…}}` form — the
+    /// tool **runs** (no block).
     Approved,
     /// A **PostToolUse** hook **added context**: its stdout was `{"hookSpecificOutput":
     /// {"hookEventName":"PostToolUse","additionalContext":…}}` (§8.2). The text reaches the model
@@ -384,7 +395,8 @@ pub enum HookOutcome {
         /// Why it was skipped.
         reason: String,
     },
-    /// The hook **failed** (spawn error, non-zero exit, or timeout) — warn, do not block.
+    /// The hook **failed** (spawn error, a non-zero exit **other than `2`**, or a timeout) —
+    /// warn, do not block.
     Failed {
         /// Why it failed.
         reason: String,
@@ -393,12 +405,13 @@ pub enum HookOutcome {
 
 /// Run the **command** hooks of an event, feeding `payload` (§3) on stdin, **fail-open**.
 ///
-/// Every hook in each matcher container is attempted; each result is returned in order. A hook
-/// that is not a `command`, has no command, exits non-zero, or times out is reported as
-/// [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — **it never blocks** the calling turn
-/// (plan §5). The caller (the turn engine) holds the payload and decides what to do with the
-/// outcomes; the **output-JSON control contract** (deny/add-context) is **not** interpreted here
-/// (un-established, §7 / #70).
+/// Every hook in each matcher container that matches the payload is attempted; each result is
+/// returned in order. A hook that is not a `command`, has no command, exits non-zero (**other than
+/// `2`**), or times out is reported as [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — it never
+/// blocks the calling turn (plan §5). A child that exits **`2`** (or prints a deny control object)
+/// yields [`HookOutcome::Blocked`]. The caller (the turn engine) holds the payload and decides what
+/// to do with the outcomes; each command's stdout is interpreted by [`interpret_control`] into a
+/// [`HookOutcome`], but this crate never aborts a tool call itself.
 pub fn run_command_hooks(
     matchers: &[HookMatcher],
     payload: &Value,
@@ -407,13 +420,8 @@ pub fn run_command_hooks(
     let mut out = Vec::new();
     let tool = payload.get("tool_name").and_then(Value::as_str);
     for matcher in matchers {
-        // §8.1: `matcher` is a **tool-name filter** — a hook in a matcher container fires only
-        // when the call's tool matches; a non-matching container is skipped (the hook "did not
-        // fire"). The grammar beyond an exact tool name (wildcards/regex) is not established.
-        if let Some(m) = matcher.matcher.as_deref() {
-            if tool != Some(m) {
-                continue;
-            }
+        if !matcher_matches(matcher.matcher.as_deref(), tool) {
+            continue;
         }
         for hook in &matcher.hooks {
             out.push(run_one(hook, payload, cwd));
@@ -422,13 +430,47 @@ pub fn run_command_hooks(
     out
 }
 
-/// Interpret a command hook's stdout against the **established** control forms
+/// Does a matcher container fire for a payload's tool?
+///
+/// - absent matcher → match all (measured, §2.3);
+/// - `"*"` → match all (measured, §2.3);
+/// - otherwise, match when any `|`-separated alternative, with surrounding whitespace trimmed,
+///   equals the payload's `tool_name` exactly.
+///
+/// `"*"` and absent both firing is **measured** (§2.3: three `PreToolUse` containers — absent,
+/// `"*"`, and `"Bash"` — all fired for one `Bash` call; absent means match-all). An exact tool name
+/// restricting the hook is **measured** too (§8.1). The `A|B` **alternation** is a **declared
+/// extension**: the shipped plugin configs use forms like `"Read|Grep|Glob|NotebookRead"` and
+/// `"Write|Edit"`, which exact-only matching never fires; the reference's matcher grammar beyond an
+/// exact tool name is **unmeasured** (§8.1 "not reproduced"). An empty alternative matches nothing;
+/// a payload with no `tool_name` (e.g. `SessionStart`) matches only an absent/`"*"` matcher.
+#[must_use]
+fn matcher_matches(matcher: Option<&str>, tool: Option<&str>) -> bool {
+    match matcher {
+        None | Some("*") => true,
+        Some(spec) => match tool {
+            None => false,
+            Some(name) => spec
+                .split('|')
+                .any(|alt| {
+                    let alt = alt.trim();
+                    !alt.is_empty() && alt == name
+                }),
+        },
+    }
+}
+
+/// Interpret a command hook's stdout against the established control forms
 /// (`hook-events.md` §8/§8.1/§8.2):
 /// - `{"decision":"block","reason":…}` blocks a call; `{"decision":"approve"}` runs it;
+/// - `{"hookSpecificOutput":{"permissionDecision":"deny"/"allow",…}}` blocks/runs it (the newer
+///   nested form the org's guard hook prints; a `deny` reason comes from
+///   `permissionDecisionReason`, else a top-level `reason`, else `"denied by hook"`);
 /// - `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}` adds context.
 ///
-/// The **ask/modify** decision is **not** established (§7 / jack-spec #70) and is not parsed
-/// (an unrecognized stdout → `None`).
+/// The `permissionDecision` arm is checked **before** `additionalContext`; a value other than
+/// `deny`/`allow` falls through to it. The **ask/modify** decision is **not** established (§7 /
+/// jack-spec #70) and is not parsed (an unrecognized stdout → `None`).
 #[must_use]
 pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
     let value: Value = serde_json::from_str(stdout.trim()).ok()?;
@@ -442,10 +484,33 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
         }),
         Some("approve") => Some(HookOutcome::Approved),
         _ => {
+            let specific = value.get("hookSpecificOutput");
+            // The newer nested permission-decision form (§8's `decision` field is the established
+            // capture; this shape is what the org's own guard hooks emit). Checked before the
+            // add-context arm; an unrecognized value falls through to it.
+            if let Some(decision) = specific
+                .and_then(|o| o.get("permissionDecision"))
+                .and_then(Value::as_str)
+            {
+                match decision {
+                    "deny" => {
+                        let reason = specific
+                            .and_then(|o| o.get("permissionDecisionReason"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                value.get("reason").and_then(Value::as_str).map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "denied by hook".to_string());
+                        return Some(HookOutcome::Blocked { reason });
+                    }
+                    "allow" => return Some(HookOutcome::Approved),
+                    _ => {}
+                }
+            }
             // §8.2: PostToolUse add-context — the NESTED `hookSpecificOutput.additionalContext`
             // form. A bare top-level `additionalContext` delivers nothing and is NOT parsed.
-            value
-                .get("hookSpecificOutput")
+            specific
                 .and_then(|o| o.get("additionalContext"))
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
@@ -470,6 +535,13 @@ fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
 ///
 /// The timeout is a parameter rather than read here so a test can drive the timeout path with a
 /// short, deterministic deadline instead of waiting on a production-length one.
+///
+/// **Exit-code handling — measured vs declared.** The reference capture measured **`exit 1`** as
+/// **fail-open**: the tool ran, so a non-zero exit that is not `2` yields [`HookOutcome::Failed`]
+/// (a warn-and-continue, never a block). Treating **exit code `2`** as **blocking** is a
+/// **declared extension**, *not* an observation — it is the reference CLI's documented convention,
+/// and this project does not present an inference as a measurement. On exit `2` the child's
+/// **stderr**, trimmed, becomes the denial reason (`"blocked by hook (exit 2)"` when empty).
 fn run_one_with_timeout(
     hook: &Hook,
     payload: &Value,
@@ -522,6 +594,15 @@ fn run_one_with_timeout(
                 return if status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
                     interpret_control(&stdout).unwrap_or(HookOutcome::Ok { stdout })
+                } else if status.code() == Some(2) {
+                    // Declared extension (see the doc comment): exit 2 blocks, its stderr is the
+                    // denial. The measured fail-open case (`exit 1`) stays in the branch below.
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let reason = match stderr.trim() {
+                        "" => "blocked by hook (exit 2)".to_string(),
+                        text => text.to_string(),
+                    };
+                    HookOutcome::Blocked { reason }
                 } else {
                     HookOutcome::Failed {
                         reason: format!(
@@ -631,8 +712,42 @@ mod tests {
     #[test]
     fn failing_hook_is_skipped_not_blocked() {
         // The landmine: a non-zero hook must NOT block — reported as Failed, never a panic/abort.
+        // `exit 1` is the MEASURED fail-open case (§8.1: a non-zero exit and the tool ran). Exit 2
+        // is the separate, declared blocking case (see `exit_two_blocks_with_stderr`).
         let dir = tmp();
         let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("exit 1".into()),
+                timeout: Some(5),
+            }],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        assert!(matches!(outcomes[0], HookOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn exit_two_blocks_with_stderr() {
+        // Declared extension: exit code 2 blocks; the child's stderr is the denial reason.
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("echo 'denied by guard' >&2; exit 2".into()),
+                timeout: Some(5),
+            }],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        assert_eq!(
+            outcomes[0],
+            HookOutcome::Blocked {
+                reason: "denied by guard".into()
+            }
+        );
+        // Empty stderr → the default reason.
+        let quiet = vec![HookMatcher {
             matcher: None,
             hooks: vec![Hook {
                 kind: "command".into(),
@@ -640,8 +755,98 @@ mod tests {
                 timeout: Some(5),
             }],
         }];
-        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
-        assert!(matches!(outcomes[0], HookOutcome::Failed { .. }));
+        let outcomes = run_command_hooks(&quiet, &json!({}), &dir);
+        assert_eq!(
+            outcomes[0],
+            HookOutcome::Blocked {
+                reason: "blocked by hook (exit 2)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn permission_decision_nested_forms() {
+        // The newer nested form the org's guard hook prints: {hookSpecificOutput:{permissionDecision}}.
+        assert_eq!(
+            interpret_control(
+                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"nope"}}"#
+            ),
+            Some(HookOutcome::Blocked { reason: "nope".into() })
+        );
+        // A `deny` with no permissionDecisionReason falls back to a top-level `reason`.
+        assert_eq!(
+            interpret_control(
+                r#"{"hookSpecificOutput":{"permissionDecision":"deny"},"reason":"fallback"}"#
+            ),
+            Some(HookOutcome::Blocked {
+                reason: "fallback".into()
+            })
+        );
+        // ... and to the default when neither is present.
+        assert_eq!(
+            interpret_control(r#"{"hookSpecificOutput":{"permissionDecision":"deny"}}"#),
+            Some(HookOutcome::Blocked {
+                reason: "denied by hook".into()
+            })
+        );
+        assert_eq!(
+            interpret_control(r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#),
+            Some(HookOutcome::Approved)
+        );
+        // An unrecognized permissionDecision falls through to the add-context arm.
+        assert_eq!(
+            interpret_control(
+                r#"{"hookSpecificOutput":{"permissionDecision":"maybe","additionalContext":"ctx"}}"#
+            ),
+            Some(HookOutcome::ContextAdded {
+                text: "ctx".into()
+            })
+        );
+    }
+
+    #[test]
+    fn matcher_star_and_alternation() {
+        let dir = tmp();
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some("true".into()),
+            timeout: Some(5),
+        };
+        let with_matcher = |m: Option<&str>| {
+            vec![HookMatcher {
+                matcher: m.map(str::to_owned),
+                hooks: vec![hook.clone()],
+            }]
+        };
+        let bash = json!({"tool_name": "Bash"});
+        let grep = json!({"tool_name": "Grep"});
+
+        // `"*"` matches every tool (§2.3, measured).
+        assert_eq!(run_command_hooks(&with_matcher(Some("*")), &bash, &dir).len(), 1);
+
+        // Alternation (declared extension): matches Grep, not Bash.
+        let alt = "Read|Grep|Glob|NotebookRead";
+        assert_eq!(run_command_hooks(&with_matcher(Some(alt)), &grep, &dir).len(), 1);
+        assert!(run_command_hooks(&with_matcher(Some(alt)), &bash, &dir).is_empty());
+
+        // Whitespace-trimmed alternatives; an empty alternative matches nothing.
+        assert_eq!(
+            run_command_hooks(&with_matcher(Some(" Read | Grep ")), &grep, &dir).len(),
+            1
+        );
+        assert!(
+            run_command_hooks(&with_matcher(Some("|Read|")), &bash, &dir).is_empty(),
+            "empty alternatives must not match Bash"
+        );
+
+        // Absent matcher matches anything — including a payload with no tool_name (SessionStart).
+        assert_eq!(run_command_hooks(&with_matcher(None), &bash, &dir).len(), 1);
+        assert_eq!(
+            run_command_hooks(&with_matcher(None), &json!({}), &dir).len(),
+            1
+        );
+        // A non-`*` matcher does not match a payload with no tool_name.
+        assert!(run_command_hooks(&with_matcher(Some("Bash")), &json!({}), &dir).is_empty());
     }
 
     #[test]
