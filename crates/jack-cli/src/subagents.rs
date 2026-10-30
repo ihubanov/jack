@@ -1045,8 +1045,7 @@ mod tests {
             // tool the lead is offered, but the child factory cannot provide).
             tools: Some(vec!["NotBridged".into(), "mcp__unbridged__probe".into()]),
         };
-        let requests =
-            run_child_with_plugin_agents("probe:no-such-tool-agent", vec![plugin]).await;
+        let requests = run_child_with_plugin_agents("probe:no-such-tool-agent", vec![plugin]).await;
         let advertised: BTreeSet<&str> =
             requests[0].tools.iter().map(|t| t.name.as_str()).collect();
         assert!(
