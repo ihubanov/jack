@@ -1616,13 +1616,11 @@ impl SageTransport for HttpSageTransport {
             // The bundled node (v11.23.23) serves no POST turn/reflect route at all (observed: POST
             // /v1/memory/{turn,reflect} -> 405; the paths only match a GET single-memory lookup by
             // id), so there is no write RPC to route these two onto.
-            other @ ("sage_reflect" | "sage_turn") => {
-                Err(SageError::Transport(format!(
-                    "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
+            other @ ("sage_reflect" | "sage_turn") => Err(SageError::Transport(format!(
+                "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
                      of the captured wire; Jack refuses to invent a route. Semantic recall is \
                      available as `sage_recall`, and the board READ (`sage_backlog`) is available."
-                )))
-            }
+            ))),
             other => Err(SageError::Transport(format!(
                 "SAGE tool `{other}` is not on the observed wire"
             ))),
@@ -1863,10 +1861,7 @@ mod egress_tests {
         let (endpoint, seen) = serve_scripted(vec![created]);
         let t = transport(&endpoint);
         let out = t
-            .call(
-                "sage_task",
-                &json!({"content":"do the thing","domain":"d"}),
-            )
+            .call("sage_task", &json!({"content":"do the thing","domain":"d"}))
             .unwrap();
         assert_eq!(out["memory_id"], "t-123");
         assert_eq!(out["task_status"], "planned");
@@ -1926,7 +1921,10 @@ mod egress_tests {
     fn a_task_call_without_content_or_a_complete_advance_is_malformed() {
         let t = transport("http://127.0.0.1:1");
         let empty = t.call("sage_task", &json!({})).unwrap_err();
-        assert!(!empty.is_transport(), "this is a bad request, not a dead node");
+        assert!(
+            !empty.is_transport(),
+            "this is a bad request, not a dead node"
+        );
         assert!(empty.to_string().contains("content"), "{empty}");
 
         let no_status = t
