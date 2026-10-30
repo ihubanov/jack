@@ -1098,6 +1098,18 @@ impl HttpSageTransport {
     /// The observed `POST /v1/memory/submit` body, with the #238 **agent-independent** idempotency
     /// key added for a **task** create.
     fn submit_body(&self, request: &RememberRequest) -> Result<Vec<u8>, SageError> {
+        self.submit_body_opts(request, true)
+    }
+
+    /// [`Self::submit_body`] with the #382 key switch explicit. `with_idempotency_key=false` is
+    /// the degradation for a node **below app-v23**: it refuses the key (409 `app-v23-required`),
+    /// nothing was signed, and a task create is the only caller that has a key to drop — so the
+    /// second attempt carries the identical body minus the key instead of failing the write.
+    fn submit_body_opts(
+        &self,
+        request: &RememberRequest,
+        with_idempotency_key: bool,
+    ) -> Result<Vec<u8>, SageError> {
         let memory_type = request.memory_type.unwrap_or(MemoryType::Fact);
         let memory_type = serde_json::to_value(memory_type)
             .ok()
@@ -1115,7 +1127,8 @@ impl HttpSageTransport {
         // `Indeterminate` write must never be resubmitted; a TASK create does, so concurrent
         // sessions converge on one task (#238).
         let is_task = memory_type == "task";
-        let idempotency_key = is_task.then(|| task_idempotency_key(&domain, &request.content));
+        let idempotency_key = (is_task && with_idempotency_key)
+            .then(|| task_idempotency_key(&domain, &request.content));
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
@@ -1197,7 +1210,19 @@ impl HttpSageTransport {
         request: &RememberRequest,
         schedule: &[Duration],
     ) -> Result<Value, SageError> {
-        let body = self.submit_body(request)?;
+        self.submit_capturing_opts(tool, request, schedule, true)
+    }
+
+    /// [`Self::submit_capturing`] with the #382 key switch explicit (see
+    /// [`Self::submit_body_opts`]).
+    fn submit_capturing_opts(
+        &self,
+        tool: &str,
+        request: &RememberRequest,
+        schedule: &[Duration],
+        with_idempotency_key: bool,
+    ) -> Result<Value, SageError> {
+        let body = self.submit_body_opts(request, with_idempotency_key)?;
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -1232,6 +1257,15 @@ impl HttpSageTransport {
                         detail: format!("signing key still held after {retries} held-retries"),
                     });
                 }
+                // #382: the node is below app-v23, so it refused the key — nothing was signed and
+                // nothing committed. Surfaced as its own error so a task create can retry the
+                // identical body without the key rather than reporting the write as failed.
+                SubmitClass::AppV23Required => {
+                    return Err(SageError::AppV23Required {
+                        tool: tool.into(),
+                        detail: format!("HTTP {status}: {parsed}"),
+                    });
+                }
                 // No second/shared write path exists in Jack, so there is nothing to fall back to;
                 // surface it (the `sage_remember` caller treats the commit as best-effort).
                 SubmitClass::Fail | SubmitClass::GrantMissing => {
@@ -1257,12 +1291,26 @@ impl HttpSageTransport {
             .iter()
             .map(|&secs| Duration::from_secs(secs))
             .collect();
-        let parsed = self.submit_capturing("sage_task", &remember, &schedule)?;
+        // A node BELOW app-v23 refuses the idempotency key (#382, observed 409
+        // `app-v23-required`). Nothing was signed or committed, so the same body WITHOUT the key
+        // is the safe second attempt — and the result must SAY the create is not
+        // permanent-idempotent here, never look like the keyed create it is not.
+        let (parsed, idempotency) = match self.submit_capturing("sage_task", &remember, &schedule) {
+            Ok(parsed) => (parsed, None),
+            Err(SageError::AppV23Required { .. }) => (
+                self.submit_capturing_opts("sage_task", &remember, &schedule, false)?,
+                Some("unavailable: SAGE node below app-v23"),
+            ),
+            Err(err) => return Err(err),
+        };
         let mut out = match parsed {
             Value::Object(map) => map,
             _ => serde_json::Map::new(),
         };
         out.insert("task_status".into(), json!("planned"));
+        if let Some(note) = idempotency {
+            out.insert("idempotency".into(), json!(note));
+        }
         Ok(Value::Object(out))
     }
 
@@ -1883,6 +1931,61 @@ mod egress_tests {
             body["idempotency_key"],
             task_idempotency_key("d", "do the thing")
         );
+    }
+
+    /// #382: a node BELOW app-v23 refuses the idempotency key (409 `app-v23-required`). The create
+    /// must NOT fail there: it retries the same body WITHOUT the key — one extra round-trip, no
+    /// invented route — and the returned data SAYS the create is not permanent-idempotent, so the
+    /// model never believes it got the #238 guarantee.
+    #[test]
+    fn a_task_create_on_a_pre_v23_node_drops_the_key_and_says_so() {
+        let refused = http_response(
+            "409 Conflict",
+            r#"{"detail":"Durable task idempotency requires app-v23. Upgrade the node before retrying with idempotency_key.","status":409,"title":"App-v23 required","type":"https://sage.dev/errors/app-v23-required"}"#,
+        );
+        let created = http_response(
+            "201 Created",
+            r#"{"memory_id":"t-9","tx_hash":"h","status":"proposed","committed":true}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![refused, created]);
+        let t = transport(&endpoint);
+        let out = t
+            .call("sage_task", &json!({"content":"do the thing","domain":"d"}))
+            .unwrap();
+        assert_eq!(out["memory_id"], "t-9", "{out}");
+        assert_eq!(out["task_status"], "planned");
+        assert_eq!(
+            out["idempotency"],
+            "unavailable: SAGE node below app-v23",
+            "the degradation must be STATED, never silent: {out}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "exactly one retry, both on the submit route");
+        for raw in seen.iter() {
+            assert!(
+                raw.starts_with("POST /v1/memory/submit "),
+                "create must stay on the submit route: {}",
+                raw.lines().next().unwrap_or("")
+            );
+        }
+        let first = request_body(&seen[0]);
+        assert_eq!(
+            first["idempotency_key"],
+            task_idempotency_key("d", "do the thing"),
+            "the FIRST attempt must carry the key — otherwise the degradation is untested"
+        );
+        let second = request_body(&seen[1]);
+        assert!(
+            second.get("idempotency_key").is_none(),
+            "the retry must drop the key entirely: {second}"
+        );
+        // Everything else is identical: the retry is the same create, not a different one.
+        assert_eq!(second["content"], first["content"]);
+        assert_eq!(second["memory_type"], "task");
+        assert_eq!(second["task_status"], "planned");
+        assert_eq!(second["confidence_score"], 0.9);
+        assert_eq!(second["domain_tag"], "d");
     }
 
     /// #382: advancing a task is the observed signed `PUT /v1/memory/{id}/task-status` with

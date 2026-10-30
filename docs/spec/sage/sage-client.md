@@ -207,6 +207,14 @@ bundled node's own `sage-gui mcp` server makes. The dashboard's
 `PATCH/PUT /v1/dashboard/tasks/{id}/status` is operator-only (403 unauthenticated) and is **not**
 the agent path.
 
+**The idempotency key is a node CAPABILITY, not a given.** A node below `app-v23` refuses a task
+submit that carries one: `409` with `title:"App-v23 required"` and
+`type:"https://sage.dev/errors/app-v23-required"` (a fresh node is below v23 until it climbs).
+Nothing is signed or committed by that refusal, so the create retries the identical body **without**
+the key and states the degradation in its result (`idempotency: "unavailable: SAGE node below
+app-v23"`). A create that had to drop the key is **not** permanent-idempotent — the caller must not
+assume the #238 guarantee on such a node.
+
 **Not reproduced:** the **curator sub-agent's** invocation cadence/decision logic (a Stop-hook
 sub-agent) — banner-described, not observed end-to-end.
 
