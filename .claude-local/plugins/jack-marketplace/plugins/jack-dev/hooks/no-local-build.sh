@@ -19,6 +19,9 @@
 # Declared limit: this reads the COMMAND LINE, and only in command position (a wrapper's arguments
 # and a `sh -c` string are followed). A build hidden behind a script name this file does not know
 # (`./ci-local.sh` containing a cargo call) is not visible here.
+#
+# The self-test PARSES the payload it just built instead of grepping its text: a deny that Claude
+# Code cannot parse is ignored, and the command runs. A green here therefore means "a parsed deny".
 set -uo pipefail
 
 deny() { printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":%s}}\n' "$1"; exit 0; }
@@ -72,6 +75,7 @@ segment_hit() {
   case "$w" in
     [A-Za-z_]*=*) segment_hit "${ws[@]:1}" ;;     # FOO=bar cargo test
     rustc|rustfmt|rustdoc|cargo-*) printf '%s' "$w" ;;   # direct compiler / cargo-<tool>
+    release.sh|*/release.sh) printf '%s' "$w" ;;  # ./ops/release.sh, in command position only
     cargo) cargo_hit "${ws[@]}" ;;
     env|sudo|time|nohup|command|exec|builtin|nice|stdbuf|xargs)
       # a wrapper: drop it, its own flags and any assignment it carries, then look again
@@ -92,6 +96,11 @@ segment_hit() {
         case "${ws[k]}" in
           -c|-[a-z]*c) rust_runner "${ws[*]:$((k + 1))}"; return $? ;;
           -*) k=$((k + 1)) ;;
+          # `bash ops/release.sh` names the build script as the interpreter's own argument.
+          # The `return` is load-bearing: without it this arm neither advances k nor breaks, so
+          # the loop re-reads ws[k] forever and the hook HANGS instead of denying. The self-test
+          # caught it spinning at 99% CPU — a hang is not a deny, the command still runs.
+          release.sh|*/release.sh) printf '%s' "${ws[k]//[\"\']/}"; return 0 ;;
           *) return 1 ;;                          # `bash script.sh …` — the script decides
         esac
       done
@@ -114,11 +123,13 @@ rust_runner() {
 
 check() {
   local cmd="$1" hit
-  # release.sh does a full --release --workspace --all-features build
-  if printf '%s' "$cmd" | grep -qE '(^|[ /;&|])ops/release\.sh|(^|[ /;&|])release\.sh\b'; then
-    deny '"ops/release.sh runs a full release build and must NOT run on this machine - it is power-capped and the operator is working on it. Push the branch and let CI build; download the artifact from the build job. If you need to verify release.sh LOGIC, test the version-derivation function in isolation, not by running the build."'
-  fi
   if hit="$(rust_runner "$cmd")"; then
+    # release.sh does a full --release --workspace --all-features build, so it gets its own reason
+    case "$hit" in
+      *release.sh)
+        deny '"ops/release.sh runs a full release build and must NOT run on this machine - it is power-capped and the operator is working on it. Push the branch and let CI build; download the artifact from the build job. If you need to verify release.sh LOGIC, test the version-derivation function in isolation, not by running the build."'
+        ;;
+    esac
     hit="${hit//[^A-Za-z0-9_. -]/}"
     deny "\"Local $hit is DENIED on this laptop (#412) — every compile, test and format run is blocked, for every lane, because the machine is power-capped and the operator is working on it. Push the branch: CI builds and tests it and the artifact downloads from the job. Read-only cargo (metadata / tree / locate-project / pkgid / search / --version) is still allowed; it never invokes rustc.\""
   fi
@@ -127,11 +138,20 @@ check() {
 
 if [ "${1:-}" = "--self-test" ]; then
   fails=0
-  t() { local out got; out="$(check "$3")"
-    if printf '%s' "$out" | grep -q '"permissionDecision": *"deny"'; then got=deny; else got=allow; fi
+  # The verdict is read by PARSING the payload, not by grepping its text: Claude Code ignores a
+  # payload it cannot parse and lets the command run, so a substring match would certify a
+  # silent allow. `unparseable` is therefore a third verdict, and it can never satisfy a row.
+  verdict() { printf '%s' "$1" | python3 -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("unparseable"); raise SystemExit
+print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "deny" else "allow")' 2>/dev/null || echo unparseable; }
+  t() { local out got; out="$(check "$3")"; got="$(verdict "$out")"
     if [ "$got" = "$2" ]; then echo "  ok   $1 ($got)"; else echo "  FAIL $1: expected $2, got $got"; fails=1; fi; }
   t "ops/release.sh"                 deny  "bash ops/release.sh --out dist"
   t "release.sh via path"            deny  "cd /tmp && ./ops/release.sh"
+  t "release.sh behind sudo"         deny  "sudo ./ops/release.sh --out dist"
   # --- the #412 regression rows: deny without any release/workspace flag at all ---------------
   t "bare cargo build"               deny  "cargo build"
   t "bare cargo test"                deny  "cargo test"
@@ -162,6 +182,14 @@ if [ "${1:-}" = "--self-test" ]; then
   t "a commit message about cargo"   allow "git commit -m 'never run cargo test locally'"
   t "an ordinary command"            allow "git status"
   t "the word release in a message"  allow "git commit -m 'prep release notes'"
+  t "release.sh as an argument"      allow "git log -- ops/release.sh"
+  t "grepping for release.sh"        allow "grep -n 'release.sh' ops/"
+  # ...and the harness must itself reject an un-parseable deny, or every row above is vacuous.
+  if [ "$(verdict '{"hookSpecificOutput":{"permissionDecision":deny}}')" = unparseable ]; then
+    echo "  ok   harness rejects a malformed payload (unparseable)"
+  else
+    echo "  FAIL harness accepted a malformed deny payload"; fails=1
+  fi
   [ "$fails" = 0 ] && echo "no-local-build: self-test OK (denies AND allows)" || { echo "no-local-build: SELF-TEST FAILED" >&2; exit 1; }
   exit 0
 fi
