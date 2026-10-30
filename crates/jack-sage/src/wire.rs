@@ -1955,8 +1955,7 @@ mod egress_tests {
         assert_eq!(out["memory_id"], "t-9", "{out}");
         assert_eq!(out["task_status"], "planned");
         assert_eq!(
-            out["idempotency"],
-            "unavailable: SAGE node below app-v23",
+            out["idempotency"], "unavailable: SAGE node below app-v23",
             "the degradation must be STATED, never silent: {out}"
         );
 
