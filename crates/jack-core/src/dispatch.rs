@@ -492,8 +492,8 @@ pub fn explicit_self_doing(text: &str) -> bool {
     // "can you do it", "if you do it", "do not do it yourself". Anywhere in the three words before
     // the phrase is enough — the modal is not always adjacent ("could you please do it yourself").
     const NOT_AN_ORDER: &[&str] = &[
-        "can", "could", "would", "will", "shall", "should", "may", "might", "if", "whether",
-        "not", "don't", "won't",
+        "can", "could", "would", "will", "shall", "should", "may", "might", "if", "whether", "not",
+        "don't", "won't",
     ];
     let lower = text.to_ascii_lowercase();
     PHRASES.iter().chain(ASSIGNING).any(|phrase| {
@@ -913,7 +913,9 @@ mod tests {
     fn explicit_self_doing_is_narrow() {
         // The soft "do it here" family must not become an override: only phrasing that puts the
         // imperative on Jack himself counts, so a polite question still hands off.
-        assert!(!explicit_self_doing("can you do it and fix the failing test"));
+        assert!(!explicit_self_doing(
+            "can you do it and fix the failing test"
+        ));
         assert!(!explicit_self_doing(
             "please fix the flaky test and report back"
         ));

@@ -2123,13 +2123,8 @@ impl Agent {
         selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
     ) -> ToolOutput {
-        if dispatch::tool_is_refused(
-            &self.dispatch_state,
-            self.config.dispatch.gate,
-            name,
-            input,
-        )
-        .is_some()
+        if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
+            .is_some()
         {
             let count = self.dispatch_state.note_refusal();
             if count >= dispatch::MAX_REFUSALS {
