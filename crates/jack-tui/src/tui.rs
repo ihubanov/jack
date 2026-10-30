@@ -395,8 +395,10 @@ impl AgentTranscript {
         self.finish_thinking(theme);
         self.finish_assistant(theme);
         let style = Style::default().fg(theme.resolve(Token::DimDetail));
-        self.lines.push(Line::from(Span::styled(format!("  {summary}"), style)));
-        self.tool_rows.insert(call_id.to_string(), self.lines.len() - 1);
+        self.lines
+            .push(Line::from(Span::styled(format!("  {summary}"), style)));
+        self.tool_rows
+            .insert(call_id.to_string(), self.lines.len() - 1);
         self.assistant_start = self.lines.len();
     }
 
@@ -411,7 +413,8 @@ impl AgentTranscript {
             return;
         }
         self.lines.truncate(row + 1);
-        self.lines.extend(agent_output_lines(content, is_error, theme));
+        self.lines
+            .extend(agent_output_lines(content, is_error, theme));
         self.assistant_start = self.lines.len();
     }
 }
@@ -5949,13 +5952,22 @@ mod tests {
         .await;
 
         let own = transcript_text(&ui, "spawn-a");
-        assert!(own.contains("Explore"), "the brief's kind is missing: \n{own}");
+        assert!(
+            own.contains("Explore"),
+            "the brief's kind is missing: \n{own}"
+        );
         assert!(
             own.contains("map jack-core"),
             "the brief's label is missing: \n{own}"
         );
-        assert!(own.contains("THINK_A_MARK"), "reasoning not captured: \n{own}");
-        assert!(own.contains("AGENT_A_MARK"), "child text not captured: \n{own}");
+        assert!(
+            own.contains("THINK_A_MARK"),
+            "reasoning not captured: \n{own}"
+        );
+        assert!(
+            own.contains("AGENT_A_MARK"),
+            "child text not captured: \n{own}"
+        );
         assert!(
             own.contains("AGENT_A_OUT"),
             "child tool output not captured beneath its call: \n{own}"

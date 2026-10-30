@@ -1800,7 +1800,8 @@ impl TurnObserver for ChildToolObserver<'_> {
     }
     fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
         // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
-        self.tree.subagent_tool_output(&self.agent_id, call_id, content, is_error);
+        self.tree
+            .subagent_tool_output(&self.agent_id, call_id, content, is_error);
         if let Some(inner) = self.inner {
             inner.tool_result(call_id, content, is_error);
         }
