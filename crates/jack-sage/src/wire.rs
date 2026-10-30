@@ -1096,15 +1096,11 @@ impl HttpSageTransport {
     }
 
     /// The observed `POST /v1/memory/submit` body, with the #238 **agent-independent** idempotency
-    /// key added for a **task** create.
-    fn submit_body(&self, request: &RememberRequest) -> Result<Vec<u8>, SageError> {
-        self.submit_body_opts(request, true)
-    }
-
-    /// [`Self::submit_body`] with the #382 key switch explicit. `with_idempotency_key=false` is
-    /// the degradation for a node **below app-v23**: it refuses the key (409 `app-v23-required`),
-    /// nothing was signed, and a task create is the only caller that has a key to drop — so the
-    /// second attempt carries the identical body minus the key instead of failing the write.
+    /// key added for a **task** create — and the #382 key switch explicit:
+    /// `with_idempotency_key=false` is the degradation for a node **below app-v23**. It refuses the
+    /// key (409 `app-v23-required`), nothing was signed, and a task create is the only caller that
+    /// has a key to drop — so the second attempt carries the identical body minus the key instead
+    /// of failing the write.
     fn submit_body_opts(
         &self,
         request: &RememberRequest,
