@@ -1024,6 +1024,11 @@ pub struct Agent {
     /// #378: the once-per-window report request. Set when the loop asks the child to report; a
     /// write clears it so a later budget exhaustion can ask again.
     read_budget_report_asked: AtomicBool,
+    /// #393: true until this agent's first `run`. The teams-ended note is a statement about a
+    /// **process boundary** (#253), and only the first run in a process can observe one — every
+    /// later run's unreported spawn belongs to a child that is still live (or whose report is
+    /// still queued), never to a restart.
+    first_run: AtomicBool,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1082,6 +1087,7 @@ impl Agent {
             read_budget_nudged: AtomicBool::new(false),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
+            first_run: AtomicBool::new(true),
         }
     }
 
@@ -1623,7 +1629,12 @@ impl Agent {
         }
         // #253: a resumed lead must learn its in-process teammates ended with the restart — folded
         // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
-        self.fold_teams_ended(&mut messages);
+        // #393: only the process's FIRST run can be looking at a restored history. A later run
+        // (second prompt, relay turn) sees spawns the same process made — their reports are still
+        // in flight or queued, and declaring them dead attributes a cause nobody observed.
+        if self.first_run.swap(false, Ordering::Relaxed) {
+            self.fold_teams_ended(&mut messages);
+        }
         // §11.5 (#303 S1): decide once per user turn whether this request is handed off, and
         // set-or-clear the directive so a previous turn's never leaks forward.
         self.begin_dispatch(&messages, observer);
@@ -3477,6 +3488,10 @@ impl Agent {
     /// `[teams-ended]` cannot suppress the note. The ended set is derived from `messages` only,
     /// so a fresh session — whose history carries no background spawn — is inert here. A fresh
     /// **process** restart re-folds the note, the faithful behaviour: once per resume.
+    ///
+    /// #393: the caller runs this on the process's **first** run only. The predicate below cannot
+    /// tell "spawned by a dead process" from "spawned by this process, report still queued", and
+    /// the second is the common case — a live teammate must never be declared dead.
     fn fold_teams_ended(&self, messages: &mut Vec<Message>) {
         let typed_any = messages
             .iter()
@@ -7418,6 +7433,58 @@ mod tests {
         assert!(
             !first.messages.iter().any(carries_teams_ended),
             "a fresh session must not be told teams ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_teammate_is_not_declared_dead_by_a_later_turn() {
+        // #393: the operator's process ran unbroken, a background teammate was 42 s into its
+        // run, and the second prompt was told "the process restarted and killed it … it will
+        // never report". What the second turn actually sees is a typed spawn whose report has
+        // not folded back YET — an in-flight report, not a restart victim. Only the process's
+        // FIRST run can be looking at a restored history, so only it may fold the note.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("first"))
+                .with_script(end_turn_script("second")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        // The turn in which the spawn happens starts with no teammate in the transcript.
+        let first = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "spawn a helper in the background".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+        // The second prompt's history: the typed spawn, no typed report yet — the exact shape a
+        // background child leaves while it is still working.
+        let mut history = first.messages;
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Event(TranscriptEvent::Spawned {
+                id: "spawn-7".into(),
+                description: "find the bug".into(),
+            })],
+            is_meta: false,
+        });
+        agent.run(history).await.unwrap();
+
+        let second = &provider.requests()[1];
+        assert!(
+            !second.messages.iter().any(carries_teams_ended),
+            "a second prompt in the same process must not declare a live teammate dead: {:?}",
+            second.messages
         );
     }
 
