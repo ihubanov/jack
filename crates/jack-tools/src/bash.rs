@@ -364,8 +364,14 @@ mod tests {
         match out {
             Outcome::Error { message } => {
                 assert!(message.contains("Exit code 7"), "message={message:?}");
-                assert!(message.contains("err-marker-389"), "stderr lost: {message:?}");
-                assert!(message.contains("out-marker-389"), "stdout lost: {message:?}");
+                assert!(
+                    message.contains("err-marker-389"),
+                    "stderr lost: {message:?}"
+                );
+                assert!(
+                    message.contains("out-marker-389"),
+                    "stdout lost: {message:?}"
+                );
             }
             other => panic!("expected Error, got {other:?}"),
         }
