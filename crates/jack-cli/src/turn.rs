@@ -262,8 +262,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let mut messages = history;
     // #304: the `Agent` description is a static pointer; the per-machine agent-type list arrives
     // here, once per session, as a meta `<system-reminder>` turn — so the tool schemas stay
-    // cache-stable and a different agent set changes only this reminder.
-    jack_core::ensure_agent_types_reminder(&mut messages);
+    // cache-stable and a different agent set changes only this reminder. #388d: the `--plugin-dir`
+    // agents are advertised in the SAME reminder, by their plugin-qualified names.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
     messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -615,7 +617,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 
     // #304: same session-start reminder as `-p` — a held session answers several turns, so it is
     // pushed once here, not per turn. A resumed transcript that already carries it is left alone.
-    jack_core::ensure_agent_types_reminder(&mut messages);
+    // #388d: the `--plugin-dir` agents join the same reminder.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
 
     let permission = permission_mode.unwrap_or("default").to_string();
     let stdin = std::io::stdin();
@@ -1210,6 +1214,9 @@ async fn prepare(
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
+    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
+    // resolves to that agent's own body and tools. Empty without the flag.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -1231,6 +1238,9 @@ async fn prepare(
         None,
         // #346: the same handle the lead arms below — children fold against this session's store.
         Some(dynmem.clone()),
+        // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
+        // body/tools through the child factory.
+        plugin_agents,
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or

@@ -243,6 +243,13 @@ pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
     plugin_payloads(roots).agents
 }
 
+/// The full plugin agent payloads (#388d) for a session: the same `agents/*.md` entries the roster
+/// lists, carrying each agent's description, body and `tools:` list so the session can advertise it
+/// and resolve a spawn by its `<plugin>:<agent>` name.
+pub fn plugin_agent_definitions(roots: &[std::path::PathBuf]) -> Vec<jack_core::PluginAgent> {
+    plugin_payloads(roots).agent_defs
+}
+
 /// Everything one or more session plugin roots carry (#282, spec §2.7–§2.8).
 ///
 /// Each kind is discovered **independently** from its default directory under the root and a root
@@ -253,6 +260,9 @@ pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
 pub struct PluginPayloads {
     /// `agents/*.md` — `(namespaced name, model)` rows for the roster (§2.1–§2.6).
     pub agents: Vec<(String, String)>,
+    /// `agents/*.md` in full (#388d): the qualified name, description, body and tools, for the
+    /// session's agent-type reminder and spawn resolution. Same entries as `agents`, same order.
+    pub agent_defs: Vec<jack_core::PluginAgent>,
     /// `skills/<name>/SKILL.md` — namespaced names, sorted (§2.7, E10).
     pub skills: Vec<String>,
     /// `commands/*.md` — namespaced names, sorted (§2.7, E11).
@@ -274,8 +284,16 @@ pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
         let Some(plugin) = plugin_name(root) else {
             continue;
         };
-        for (agent, model) in agent_files(root) {
-            out.agents.push((format!("{plugin}:{agent}"), model));
+        for agent in agent_files(root) {
+            let agent_name = agent.name;
+            let name = format!("{plugin}:{agent_name}");
+            out.agents.push((name.clone(), agent.model));
+            out.agent_defs.push(jack_core::PluginAgent {
+                name,
+                description: agent.description,
+                system: agent.system,
+                tools: agent.tools,
+            });
         }
         for skill in skill_dirs(root) {
             out.skills.push(format!("{plugin}:{skill}"));
@@ -311,11 +329,25 @@ pub(crate) fn plugin_name(root: &std::path::Path) -> Option<String> {
 }
 
 /// `agents/*.md` under one root, sorted by file name so the roster is stable.
-fn agent_files(root: &std::path::Path) -> Vec<(String, String)> {
+fn agent_files(root: &std::path::Path) -> Vec<AgentFile> {
     md_files(&root.join("agents"))
         .iter()
-        .filter_map(|path| agent_row(path))
+        .filter_map(|path| parse_agent_file(path))
         .collect()
+}
+
+/// One `agents/*.md` payload, parsed (#388d): the roster row plus the spawn-resolution fields.
+struct AgentFile {
+    /// Frontmatter `name:`, else the file stem.
+    name: String,
+    /// Frontmatter `model:`, else `inherit`.
+    model: String,
+    /// Frontmatter `description:`, else empty.
+    description: String,
+    /// Frontmatter `tools:` list, or `None` when absent/empty.
+    tools: Option<Vec<String>>,
+    /// Everything after the closing frontmatter fence — the agent's system prompt.
+    system: String,
 }
 
 /// `skills/<dir>/SKILL.md` under one root, in file-name order: each skill's bare name (frontmatter
@@ -401,15 +433,23 @@ fn md_name(path: &std::path::Path, fallback: &str) -> String {
     fallback.to_string()
 }
 
-/// `name` and `model` from an agent file's frontmatter. Falls back to the file stem and `inherit`
-/// when a key is omitted — an unprobed edge, since every observed file carried both.
-fn agent_row(path: &std::path::Path) -> Option<(String, String)> {
+/// Parse one agent file: frontmatter `name`/`model`/`description`/`tools` and the body after the
+/// closing `---` fence (the system prompt). Falls back to the file stem and `inherit` when `name`
+/// or `model` is omitted — an unprobed edge, since every observed file carried both. A file with
+/// no frontmatter fence is treated as all body, named by its stem (the tolerant read [`md_name`]
+/// uses).
+fn parse_agent_file(path: &std::path::Path) -> Option<AgentFile> {
     let text = std::fs::read_to_string(path).ok()?;
-    let (mut name, mut model) = (None, None);
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    if lines.next().map(str::trim_end) == Some("---") {
-        for line in lines {
+    let text = text.trim_start_matches('\u{feff}');
+    let (mut name, mut model, mut description, mut tools) = (None, None, None, None);
+    let mut lines = text.lines();
+    let has_fence = lines.next().map(str::trim_end) == Some("---");
+    let mut body = String::new();
+    if has_fence {
+        let mut closed = false;
+        for line in lines.by_ref() {
             if line.trim_end() == "---" {
+                closed = true;
                 break;
             }
             if let Some((key, value)) = line.split_once(':') {
@@ -417,19 +457,45 @@ fn agent_row(path: &std::path::Path) -> Option<(String, String)> {
                 match key.trim() {
                     "name" => name = Some(value.to_string()),
                     "model" => model = Some(value.to_string()),
+                    "description" => description = Some(value.to_string()),
+                    "tools" => tools = parse_tools(value),
                     _ => {}
                 }
             }
         }
+        if closed {
+            body = lines.collect::<Vec<_>>().join("\n");
+        }
+    } else {
+        // No fence: the whole file is the body (never an error, the §3 tolerant read).
+        body = text.to_string();
     }
     let name = name.filter(|name| !name.is_empty()).or_else(|| {
         path.file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
     })?;
-    let model = model
-        .filter(|model| !model.is_empty())
-        .unwrap_or_else(|| "inherit".to_string());
-    Some((name, model))
+    Some(AgentFile {
+        name,
+        model: model
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "inherit".to_string()),
+        description: description.unwrap_or_default(),
+        tools,
+        system: body.trim().to_string(),
+    })
+}
+
+/// A frontmatter `tools:` value as a list. Accepts the observed comma-separated spelling
+/// (`Read, Grep, Glob`) and a bracketed list; an absent or empty value is `None` (every tool).
+fn parse_tools(value: &str) -> Option<Vec<String>> {
+    let value = value.trim().trim_matches('"');
+    let value = value.trim_start_matches('[').trim_end_matches(']');
+    let tools: Vec<String> = value
+        .split(',')
+        .map(|tool| tool.trim().trim_matches('"').to_string())
+        .filter(|tool| !tool.is_empty())
+        .collect();
+    (!tools.is_empty()).then_some(tools)
 }
 
 #[cfg(test)]
@@ -524,5 +590,90 @@ mod tests {
         let list = refusal(Some(&PluginCommand::List { rest: vec![] }));
         assert_ne!(install, list);
         assert!(!list.contains("`plugin install`"));
+    }
+
+    /// A plugin agent markdown file: frontmatter (`name`, `description`, `tools`) then the body.
+    const AGENT_MD: &str = "---\nname: jack-core\ndescription: Core & Provider for the Jack rewrite.\ntools: Read, Grep, Glob, Bash, Edit, Write\n---\nYou are **jack-core**.\n\n**You build:** the agent loop.\n";
+
+    /// An agent file with no `tools:` key — the allowlist must fall back to every tool.
+    const HELPER_MD: &str = "---\nname: helper\ndescription: no tools key\n---\nbody\n";
+
+    /// A unique scratch plugin root for one test, cleaned up by `Drop`.
+    struct ScratchRoot(std::path::PathBuf);
+
+    impl ScratchRoot {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = format!("jack-388d-{}-{seq}-{tag}", std::process::id());
+            let root = std::env::temp_dir().join(dir);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("scratch root");
+            Self(root)
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("scratch parent");
+            }
+            std::fs::write(path, text).expect("scratch write");
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// #388d: the loader splits frontmatter from the body, parses the `tools:` list, and emits a
+    /// full payload keyed by the plugin-qualified name — plus the roster row it already emitted.
+    #[test]
+    fn agent_file_frontmatter_body_and_tools_are_parsed() {
+        let root = ScratchRoot::new("parse");
+        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        root.write(&manifest, r#"{"name":"jack-dev"}"#);
+        root.write("agents/jack-core.md", AGENT_MD);
+
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1, "one agent payload");
+        let agent = &defs[0];
+        assert_eq!(agent.name, "jack-dev:jack-core");
+        assert_eq!(agent.description, "Core & Provider for the Jack rewrite.");
+        assert_eq!(
+            agent.tools,
+            Some(vec![
+                "Read".to_string(),
+                "Grep".to_string(),
+                "Glob".to_string(),
+                "Bash".to_string(),
+                "Edit".to_string(),
+                "Write".to_string(),
+            ])
+        );
+        // The body is everything after the closing fence — never the frontmatter.
+        assert_eq!(
+            agent.system,
+            "You are **jack-core**.\n\n**You build:** the agent loop."
+        );
+        assert!(!agent.system.contains("tools:"));
+        // The roster row still names the same entry (the model defaults to `inherit`).
+        assert_eq!(
+            plugin_agents(std::slice::from_ref(&root.0)),
+            vec![("jack-dev:jack-core".to_string(), "inherit".to_string())]
+        );
+    }
+
+    #[test]
+    fn missing_tools_list_means_every_tool() {
+        let root = ScratchRoot::new("notools");
+        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        root.write(&manifest, r#"{"name":"demo"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].tools.is_none(), "no tools key → None (All)");
+        assert_eq!(defs[0].allowlist(), jack_core::ToolAllowlist::All);
     }
 }

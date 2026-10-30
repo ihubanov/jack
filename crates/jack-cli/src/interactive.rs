@@ -747,6 +747,9 @@ pub async fn run_interactive(
     } else {
         permission_mode.map(str::to_owned)
     };
+    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
+    // resolves to that agent's own body and tools. Empty without the flag.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -771,6 +774,9 @@ pub async fn run_interactive(
         })),
         // #346: the same handle the lead arms below — children fold against this session's store.
         Some(dynmem.clone()),
+        // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
+        // body/tools through the child factory. The reminder below re-derives the same list.
+        plugin_agents,
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -874,8 +880,10 @@ pub async fn run_interactive(
     // #304: the `Agent` description is a static pointer; the agent-type list arrives once per
     // session as a meta `<system-reminder>` turn. Pushed AFTER the restored history is rendered
     // (it is harness context, not a prior user turn) and only when the transcript does not already
-    // carry it, so a `--continue` never shows or sends it twice.
-    jack_core::ensure_agent_types_reminder(&mut history);
+    // carry it, so a `--continue` never shows or sends it twice. #388d: the `--plugin-dir` agents
+    // join the same reminder (a stale one is replaced, so a resume still advertises them).
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    jack_core::ensure_agent_types_reminder_with(&mut history, &plugin_agents);
 
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
     // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural

@@ -359,6 +359,71 @@ pub fn ensure_agent_types_reminder(history: &mut Vec<Message>) {
     }
 }
 
+/// The agent-type reminder for the built-ins **plus** `plugin_agents` (#388d).
+///
+/// Plugin entries are appended after the built-ins, each as its plugin-qualified
+/// `<plugin>:<agent>` name with its one-line description and rendered tool allowlist — the same
+/// [`agent_type_line`] shape the built-ins use.
+#[must_use]
+pub fn agent_types_section_with_plugins(types: &[&str], plugin_agents: &[PluginAgent]) -> String {
+    let mut out = agent_types_section_for(types);
+    for agent in plugin_agents {
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        ));
+    }
+    out
+}
+
+/// [`agent_types_reminder_text`], extended with the plugin agents (#388d). With no plugin agents
+/// this is byte-identical to the built-in-only reminder.
+#[must_use]
+pub fn agent_types_reminder_text_with_plugins(plugin_agents: &[PluginAgent]) -> String {
+    if plugin_agents.is_empty() {
+        return agent_types_reminder_text();
+    }
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section_with_plugins(SUBAGENT_TYPES, plugin_agents)
+    )
+}
+
+/// [`ensure_agent_types_reminder`], extended with `plugin_agents` (#388d).
+///
+/// With no plugin agents this delegates to the built-in-only path, so an ordinary launch is
+/// byte-identical. With plugins, a transcript that already carries a reminder naming **every**
+/// plugin is left alone; a stale reminder (one written before this launch's plugin set) is
+/// replaced rather than duplicated.
+pub fn ensure_agent_types_reminder_with(history: &mut Vec<Message>, plugin_agents: &[PluginAgent]) {
+    if plugin_agents.is_empty() {
+        ensure_agent_types_reminder(history);
+        return;
+    }
+    let complete = history.iter().any(|message| {
+        is_agent_types_reminder(message)
+            && plugin_agents.iter().all(|agent| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text { text } => text.contains(agent.name.as_str()),
+                    _ => false,
+                })
+            })
+    });
+    if complete {
+        return;
+    }
+    history.retain(|message| !is_agent_types_reminder(message));
+    history.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text_with_plugins(plugin_agents),
+        }],
+        is_meta: true,
+    });
+}
+
 /// The named write tools a **read-only** sub-agent may not use. A type is read-only exactly when
 /// its allowlist excludes all of these (see [`is_read_only_subagent`]).
 const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
@@ -378,6 +443,92 @@ pub fn is_read_only_subagent(subagent_type: Option<&str>) -> bool {
             .iter()
             .all(|write| excluded.iter().any(|name| name == write)),
         _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin agents (#388d): a `--plugin-dir` root's `agents/*.md` payloads. A session advertises
+// them in the same agent-type reminder as the built-ins and resolves a spawn by that name to the
+// plugin's own definition (body = system prompt, frontmatter tools = allowlist).
+// ---------------------------------------------------------------------------------------------
+
+/// One plugin-sourced sub-agent payload (#388d), as the `--plugin-dir` loader emits it.
+///
+/// `name` is the plugin-qualified `<plugin>:<agent>` spelling the roster uses; `system` is the
+/// agent markdown's **body** (everything after the closing `---` frontmatter fence); `tools` is
+/// the frontmatter `tools:` list (`None` or empty → every tool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAgent {
+    /// The plugin-qualified type name, `<plugin>:<agent>`.
+    pub name: String,
+    /// The frontmatter `description:` — one line, shown in the reminder.
+    pub description: String,
+    /// The markdown body after the frontmatter: the sub-agent's own system prompt.
+    pub system: String,
+    /// The frontmatter `tools:` list; `None` means every tool.
+    pub tools: Option<Vec<String>>,
+}
+
+impl PluginAgent {
+    /// The tools this plugin agent may use: `Only(frontmatter tools)` for a non-empty list,
+    /// [`ToolAllowlist::All`] when the list is absent or empty.
+    #[must_use]
+    pub fn allowlist(&self) -> ToolAllowlist {
+        match &self.tools {
+            Some(tools) if !tools.is_empty() => ToolAllowlist::Only(tools.clone()),
+            _ => ToolAllowlist::All,
+        }
+    }
+}
+
+/// The plugin agent named `agent_type`, or `None` when the name is not a plugin agent.
+///
+/// **Collision precedence: a built-in type wins.** A name in [`SUBAGENT_TYPES`] is never resolved
+/// to a plugin even if a payload carried it; plugin agents are advertised and resolved by their
+/// plugin-qualified `<plugin>:<agent>` spelling, which cannot collide with a built-in.
+#[must_use]
+pub fn plugin_agent<'a>(
+    agent_type: Option<&str>,
+    plugin_agents: &'a [PluginAgent],
+) -> Option<&'a PluginAgent> {
+    let name = agent_type?;
+    if SUBAGENT_TYPES.contains(&name) {
+        return None;
+    }
+    plugin_agents.iter().find(|agent| agent.name == name)
+}
+
+/// [`tool_allowlist`], extended to plugin agents (#388d): a built-in name keeps its observed
+/// allowlist; a plugin name uses the plugin's own `tools:` list.
+#[must_use]
+pub fn tool_allowlist_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+) -> ToolAllowlist {
+    match plugin_agent(agent_type, plugin_agents) {
+        Some(agent) => agent.allowlist(),
+        None => tool_allowlist(agent_type),
+    }
+}
+
+/// [`is_read_only_subagent`], extended to plugin agents (#388d).
+///
+/// A plugin agent is read-only exactly when its `Only` list names no write tool
+/// ([`READ_ONLY_WRITE_TOOLS`]); a plugin with no `tools:` list is `All`, so not read-only. A
+/// built-in name delegates to the existing classification, unchanged.
+#[must_use]
+pub fn is_read_only_subagent_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+) -> bool {
+    match plugin_agent(agent_type, plugin_agents) {
+        Some(agent) => match agent.allowlist() {
+            ToolAllowlist::Only(only) => !READ_ONLY_WRITE_TOOLS
+                .iter()
+                .any(|write| only.iter().any(|name| name == write)),
+            _ => false,
+        },
+        None => is_read_only_subagent(agent_type),
     }
 }
 
@@ -1019,6 +1170,27 @@ pub fn subagent_own_prompt(agent_type: Option<&str>) -> String {
         .system
         .unwrap_or(FALLBACK_SUBAGENT_PROMPT);
     crate::prompt::apply_voice(own)
+}
+
+/// [`subagent_system_prompt`], extended to plugin agents (#388d).
+///
+/// A plugin agent runs on its own markdown **body** (verbatim — it is operator-authored Jack
+/// content, not a scrubbed document fence) followed by the same [`subagent_trailer`] every child
+/// gets. A built-in (or unknown) name delegates to the existing builder, byte-identical.
+#[must_use]
+pub fn subagent_system_prompt_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+) -> String {
+    match plugin_agent(agent_type, plugin_agents) {
+        Some(agent) => format!(
+            "{}\n\n{}",
+            agent.system,
+            subagent_trailer(environment_block)
+        ),
+        None => subagent_system_prompt(agent_type, environment_block),
+    }
 }
 
 /// A parsed `Agent` tool invocation: how to spawn a subagent.
@@ -2020,6 +2192,116 @@ mod tests {
         ] {
             assert!(!is_read_only_subagent(ty), "{ty:?} is not read-only");
         }
+    }
+
+    /// A representative `--plugin-dir` agent payload (#388d): plugin-qualified name, one-line
+    /// description, a markdown body as its system prompt, and a non-empty `tools:` list.
+    fn plugin_agent_fixture() -> PluginAgent {
+        PluginAgent {
+            name: "jack-dev:jack-core".into(),
+            description: "Core & Provider for the Jack rewrite.".into(),
+            system: "You are **jack-core**. You own jack-core and jack-provider.".into(),
+            tools: Some(vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "Bash".into(),
+                "Edit".into(),
+                "Write".into(),
+            ]),
+        }
+    }
+
+    #[test]
+    fn reminder_advertises_a_plugin_agent_by_qualified_name_and_description() {
+        let plugin = plugin_agent_fixture();
+        let text = agent_types_reminder_text_with_plugins(std::slice::from_ref(&plugin));
+        // The built-ins are still there …
+        assert!(text.contains(AGENT_TYPES_REMINDER_HEADER));
+        assert!(text.contains("- Explore:"));
+        // … and the plugin entry uses the roster's `<plugin>:<agent>` spelling and its description.
+        assert!(
+            text.contains("- jack-dev:jack-core: Core & Provider for the Jack rewrite."),
+            "the plugin name/description must be advertised:\n{text}"
+        );
+        assert!(
+            text.contains("(Tools: Read, Grep, Glob, Bash, Edit, Write)"),
+            "the plugin tools list must be rendered:\n{text}"
+        );
+        // With no plugins the text is the built-in-only reminder, byte for byte.
+        assert_eq!(
+            agent_types_reminder_text_with_plugins(&[]),
+            agent_types_reminder_text()
+        );
+    }
+
+    #[test]
+    fn plugin_name_resolves_to_its_own_body_and_tools() {
+        let plugin = plugin_agent_fixture();
+        let name = Some("jack-dev:jack-core");
+        assert_eq!(
+            tool_allowlist_resolved(name, std::slice::from_ref(&plugin)),
+            ToolAllowlist::Only(plugin.tools.clone().unwrap())
+        );
+        assert!(!is_read_only_subagent_resolved(
+            name,
+            std::slice::from_ref(&plugin)
+        ));
+        let prompt = subagent_system_prompt_resolved(name, std::slice::from_ref(&plugin), "");
+        assert!(
+            prompt.starts_with("You are **jack-core**."),
+            "the plugin body must be the child's own prompt:\n{prompt}"
+        );
+        // The universal trailer still rides every child.
+        assert!(prompt.contains("Agent threads always have their cwd reset between bash calls"));
+    }
+
+    #[test]
+    fn unknown_name_still_falls_back_to_general_purpose() {
+        let plugin = plugin_agent_fixture();
+        assert_eq!(
+            tool_allowlist_resolved(Some("no-such-agent"), std::slice::from_ref(&plugin)),
+            ToolAllowlist::All
+        );
+        // Byte-identical to the built-in builder for an unknown name (the general-purpose
+        // fallback is unchanged).
+        assert_eq!(
+            subagent_system_prompt_resolved(Some("no-such-agent"), &[plugin], ""),
+            subagent_system_prompt(Some("no-such-agent"), "")
+        );
+    }
+
+    #[test]
+    fn a_plugin_name_colliding_with_a_builtin_resolves_to_the_builtin() {
+        // The loader always qualifies plugin names, but the rule is explicit: a built-in name wins.
+        let shadow = PluginAgent {
+            name: "Explore".into(),
+            description: "shadow attempt".into(),
+            system: "PLUGIN BODY THAT MUST NOT REACH THE CHILD".into(),
+            tools: Some(vec!["Read".into()]),
+        };
+        assert!(plugin_agent(Some("Explore"), std::slice::from_ref(&shadow)).is_none());
+        assert_eq!(
+            tool_allowlist_resolved(Some("Explore"), std::slice::from_ref(&shadow)),
+            tool_allowlist(Some("Explore"))
+        );
+        let prompt = subagent_system_prompt_resolved(Some("Explore"), &[shadow], "");
+        assert!(!prompt.contains("PLUGIN BODY THAT MUST NOT REACH THE CHILD"));
+        assert!(is_read_only_subagent_resolved(Some("Explore"), &[]));
+    }
+
+    #[test]
+    fn a_read_tool_only_plugin_agent_is_read_only() {
+        let read_only = PluginAgent {
+            name: "jack-dev:jack-readonly".into(),
+            description: "read-only".into(),
+            system: "body".into(),
+            tools: Some(vec!["Read".into(), "Grep".into(), "Glob".into()]),
+        };
+        assert!(is_read_only_subagent_resolved(
+            Some("jack-dev:jack-readonly"),
+            &[read_only]
+        ));
     }
 
     #[test]

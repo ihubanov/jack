@@ -1370,7 +1370,7 @@ async fn run(cli: Cli) -> ExitCode {
         .await;
     }
     if cli.dump_agents {
-        return dump::dump_agents(cli.json);
+        return dump::dump_agents(cli.json, &cli.plugin_dir);
     }
     // #206 MR2: the provider adapter surfaces. Placed before the session plan so they need no
     // model, no transport, and no socket — they exercise the adapter's encode/decode directly.
