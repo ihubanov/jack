@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec python3 - "$@" <<'PY'
-import sys, subprocess, json, time, os
+import sys, subprocess, json, time, os, re
 sys.path.insert(0, "ops")
 import jack_ops as j
 
@@ -29,6 +29,84 @@ def is_byjack(m):
     return "by-jack" in (m.get("labels") or [])
 
 
+# --- the Draft-scope guard --------------------------------------------------------------------
+# A pipeline created while its MR is a Draft is STRUCTURALLY incapable of carrying the release
+# rows: `.release-inputs`' first rule is `... $CI_MERGE_REQUEST_DRAFT == "true" && labels !~
+# /(^|,)run-build(,|$)/ -> when: never`, so `build`, `sage-node`, `install-smoke`, `kanban-e2e`
+# and every artifact gate are never CREATED. Undrafting creates no pipeline and does not un-muzzle
+# the existing one, so arming on that pipeline's terminal green is "merge with no release
+# evidence" even though the row set looks complete-and-clean on its own terms.
+#
+# Measured 2026-10-30 on !933: p7665 (20 jobs, stages build/conformance/lint/test — no release
+# row) terminal green 18:57:04Z; MR marked ready 18:58:34Z; this reconciler armed it; MWPS merged
+# it 18:58:58Z, 24.8 s later, with none of the seven release-input rows ever having existed. There
+# was never a window for "arm, then a fresh pipeline gates it" — a terminal-green pipeline merges
+# on the PUT.
+#
+# The witness is the job SET against the DIFF, not a timestamp: the API exposes no "draft at
+# pipeline creation" flag (measured — `GET /pipelines/7665/variables` returns []). On a
+# merge_request_event pipeline the anchor's OWN `changes:` list decides whether `build` exists:
+#   * `build` PRESENT -> the anchor ran (the `run-build` label is such a case: a Draft MR with it
+#     DOES get the full release set) -> not Draft-scoped.
+#   * `build` absent, diff touches nothing the anchor lists -> correctly absent (docs/ops-only MR).
+#   * `build` absent, diff DOES touch an anchor path -> only the Draft rule could have suppressed it.
+# The list is READ from `.gitlab-ci.yml` AT THE PIPELINE'S OWN SHA — the config that actually ran —
+# never transcribed here: a copied list rots silently (#204) and the rot would show up as "arm a
+# Draft pipeline", not as a red.
+def raw_file(path):
+    r = subprocess.run(["curl", "-sk", "-m", "25", "-K", j.curl_cfg(TOKEN),
+                        "%s/projects/%s%s" % (API, PROJ, path)],
+                       capture_output=True, text=True, timeout=30)
+    return r.stdout if r.returncode == 0 and r.stdout.strip() else None
+
+
+_RI = {}
+
+
+def release_input_patterns(sha):
+    """The `.release-inputs` anchor's `changes:` list at `sha`; None when it cannot be read."""
+    if sha in _RI:
+        return _RI[sha]
+    pats = None
+    txt = raw_file("/repository/files/.gitlab-ci.yml/raw?ref=%s" % sha) if sha else None
+    m = re.search(r"^\.release-inputs:\s*&release-inputs\b(?:.*\n){0,8}?\s*-\s*changes:\s*(\[[^\]]*\])",
+                  txt or "", re.M)
+    if m:
+        try:
+            pats = json.loads(m.group(1))
+        except Exception:
+            pats = None
+    _RI[sha] = pats
+    return pats
+
+
+def diff_touches_release_inputs(paths, patterns):
+    """True/False, or None when a pattern uses glob syntax this checker cannot evaluate — and
+    then the caller REFUSES TO ARM rather than under-match a widened anchor."""
+    for pat in patterns:
+        if pat.endswith("/**/*"):
+            continue
+        if any(c in pat for c in "*?[]{}"):
+            return None
+    for p in paths:
+        for pat in patterns:
+            if p == pat or (pat.endswith("/**/*") and p.startswith(pat[:-4])):
+                return True
+    return False
+
+
+def draft_scoped_pipeline(source, job_names, paths, patterns):
+    """'yes' | 'no' | 'unknown' — did the head pipeline run as a DRAFT pipeline?"""
+    if source != "merge_request_event":
+        return "no"          # push/tag pipelines carry no CI_MERGE_REQUEST_DRAFT: no muzzle
+    if "build" in job_names:
+        return "no"          # the anchor ran, so this pipeline was not muzzled
+    if patterns is None:
+        return "unknown"     # no `build` AND the anchor is unreadable: cannot exonerate it
+    t = diff_touches_release_inputs(paths, patterns)
+    return "unknown" if t is None else ("yes" if t else "no")
+
+
 if "--self-test" in sys.argv:
     # Prove the filter refuses both a fresh and an already-armed by-jack MR, and that it does
     # not refuse an ordinary one — a skip nobody watches fire is not a hard filter.
@@ -36,8 +114,33 @@ if "--self-test" in sys.argv:
     assert is_byjack({"labels": ["by-jack"]})
     assert not is_byjack({"labels": ["P1", "dogfood"]})
     assert not is_byjack({"labels": None})
+    # The Draft-scope guard, on the shapes measured today. A filter nobody watches fire is not a
+    # filter, so every arm of the decision is exercised here, including the two that must refuse.
+    CRATES = ["crates/**/*", "Cargo.toml", "install.sh"]          # the anchor, abbreviated
+    assert diff_touches_release_inputs(["crates/jack-core/src/dispatch.rs"], CRATES) is True
+    assert diff_touches_release_inputs(["Cargo.toml"], CRATES) is True
+    assert diff_touches_release_inputs(["docs/provenance/core.md"], CRATES) is False
+    # THIS MR's own diff: the ops script is not a release input, so a build-less pipeline over it
+    # must still be armable — the naive "require build in every MR pipeline" rule deadlocks here.
+    assert diff_touches_release_inputs(["ops/arm-eligible-mrs.sh"], CRATES) is False
+    # An unfamiliar glob is "cannot decide", never "no match".
+    assert diff_touches_release_inputs(["a"], ["ops/*gate*.sh"]) is None
+    # !933's actual shape: MR pipeline, no `build`, diff touches crates -> refuse.
+    assert draft_scoped_pipeline("merge_request_event", ["test", "conformance"],
+                                 ["crates/jack-core/src/dispatch.rs"], CRATES) == "yes"
+    # A docs-only MR pipeline legitimately has no `build` -> arm.
+    assert draft_scoped_pipeline("merge_request_event", ["test"],
+                                 ["docs/provenance/core.md"], CRATES) == "no"
+    # A Draft MR carrying `run-build` DOES get the release set -> arm (the anchor's own escape).
+    assert draft_scoped_pipeline("merge_request_event", ["build", "sage-node"],
+                                 ["crates/x.rs"], CRATES) == "no"
+    # A push pipeline has no draft flag at all -> never judged by this guard.
+    assert draft_scoped_pipeline("push", ["test"], ["crates/x.rs"], CRATES) == "no"
+    # No `build` and the anchor unreadable -> refuse, do not guess.
+    assert draft_scoped_pipeline("merge_request_event", ["test"], ["crates/x.rs"], None) == "unknown"
     print("SELF-TEST PASS: an MR carrying the by-jack label is refused by the train; an MR "
-          "without it is not.")
+          "without it is not. A head pipeline with no `build` row is refused only when the MR's "
+          "diff touches a release input (Draft-scoped), and is armable when it does not.")
     raise SystemExit(0)
 
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
@@ -71,6 +174,21 @@ def disarm(iid):
         return json.loads(r.stdout or "{}")
     except Exception:
         return {}
+
+
+def pipeline_job_names(pid):
+    """Every job NAME in the pipeline, or None on a failed fetch. Paginated: the caller now reads
+    the SET (`build` present?), not just "is it non-empty" as the zero-job probe did."""
+    names, page = [], 1
+    while page <= 5:
+        chunk = j.gl("/pipelines/%s/jobs?per_page=100&page=%d" % (pid, page))
+        if chunk is None:
+            return None
+        names += [c.get("name") for c in chunk]
+        if len(chunk) < 100:
+            return names
+        page += 1
+    return names
 
 
 j.require_api()
@@ -161,9 +279,40 @@ for m in mrs:
         skipped.append((iid, "head pipeline %s is %s (0-job pipelines merge instantly under MWPS) "
                              "— refusing to arm" % (head["id"], head["status"])))
         continue
-    if len(j.gl("/pipelines/%s/jobs?per_page=1" % head["id"]) or []) == 0:
+    names = pipeline_job_names(head["id"])
+    if names is None:
+        skipped.append((iid, "head pipeline %s job fetch FAILED — refusing to arm blind" % head["id"]))
+        continue
+    if not names:
         skipped.append((iid, "head pipeline %s has ZERO jobs — refusing to arm" % head["id"]))
         continue
+    if head.get("source") == "merge_request_event" and "build" not in names:
+        # No `build` on an MR pipeline is normal for a docs/ops-only diff and a red flag for
+        # everything else. The diff decides which — see the guard's comment at the top.
+        ch = j.gl("/merge_requests/%s/changes" % iid)
+        if ch is None:
+            skipped.append((iid, "diff fetch FAILED — cannot prove the head pipeline is not "
+                                 "Draft-scoped; refusing to arm blind"))
+            continue
+        if ch.get("overflow"):
+            skipped.append((iid, "diff is TRUNCATED (%s files) — cannot prove the head pipeline "
+                                 "is not Draft-scoped; refusing to arm" % ch.get("changes_count")))
+            continue
+        rows = ch.get("changes") or []
+        paths = sorted({p for x in rows for p in (x.get("old_path"), x.get("new_path")) if p})
+        scope = draft_scoped_pipeline(head.get("source"), names, paths,
+                                      release_input_patterns(head.get("sha")))
+        if scope != "no":
+            skipped.append((iid, "head pipeline %s ran as a DRAFT pipeline (%s) — no release-inputs "
+                                 "row was ever created, so its green is not the merge gate; NOT "
+                                 "arming. Undraft creates no pipeline: POST a fresh one (or add "
+                                 "the run-build label while still Draft) and let build/install-smoke/"
+                                 "kanban-e2e run first"
+                            % (head["id"],
+                               "diff touches a release input" if scope == "yes"
+                               else "release-inputs anchor unreadable at %s"
+                                    % (head.get("sha") or "?")[:8])))
+            continue
     if DRY:
         arm2d.append((iid, "WOULD ARM", ds))
         continue
