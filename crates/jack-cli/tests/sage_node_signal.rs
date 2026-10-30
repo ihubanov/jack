@@ -24,6 +24,12 @@
 //! every connection open without answering, so jack's SAGE call blocks (it has a long read timeout)
 //! and jack stays alive, with a live node, long enough to be signalled. No real SAGE node is needed,
 //! and no provider/trust is involved — `--dump-tasks` attaches a node before either.
+//!
+//! Unix-only: every arm delivers a POSIX signal (`libc::kill` with SIGTERM/SIGKILL/SIGINT), and
+//! the socket-inbox teardown has no MSVC counterpart. Declared rather than left to a CI filter so
+//! the Windows test-target compile (#376) builds every target it claims to build; a Job-object
+//! arm for Windows is a later change.
+#![cfg(unix)]
 
 mod common;
 
