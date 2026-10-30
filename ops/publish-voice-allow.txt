@@ -94,3 +94,10 @@ crates/jack-cli/src/sage_node.rs:572	`VENDORED_AGENT_HOME_DOMAIN` — the peer-r
 # EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not
 # our product naming and no prose is excused here.
 crates/jack-core/src/dispatch.rs:619	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
+# ---------------------------------------------------------------------------------------------
+# jack-core — the #388 plugin-root hook contract. A plugin addresses its own hook script through
+# this environment-variable name; the value is fixed by the plugin manifests (the shipped ones use
+# that spelling), not by Jack's naming, and it cannot live anywhere else. It is ONE written
+# occurrence — every other site reads `PLUGIN_ROOT_ENVS`, and this line is what the parser matches
+# on. Re-anchor the line below if an edit moves it.
+crates/jack-core/src/hooks.rs:313	`PLUGIN_ROOT_ENVS` — the plugin-manifest environment-variable name a hook command expands (#388); an external contract identifier, not our naming

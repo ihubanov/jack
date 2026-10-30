@@ -461,6 +461,10 @@
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
+          "name": "JACK_PLUGIN_ROOT",
+          "path": "crates/jack-core/src/hooks.rs"
+        },
+        {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },

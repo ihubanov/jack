@@ -735,6 +735,18 @@ pub async fn run_interactive(
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
+    // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
+    // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
+    // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
+    // a plugin guard that refuses a command is never consulted.
+    let hook_seam = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
+    // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
+    // toggle is a later change and is not snapshotted into the payload.
+    let hook_permission_mode = if skip_permissions || permission_mode == Some("bypassPermissions") {
+        Some("bypassPermissions".to_owned())
+    } else {
+        permission_mode.map(str::to_owned)
+    };
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -748,13 +760,8 @@ pub async fn run_interactive(
         facts.clone(),
         reports_inbox.clone(),
         // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
-        // this session's id, transcript path and cwd.
-        Some(jack_core::hooks::open_session_seam(
-            &config_home,
-            &cwd,
-            plugin_dirs,
-            &plan.id,
-        )),
+        // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).
+        Some(hook_seam.clone()),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
         // #319 / #371: spawns feed the sub-agent tree through the SESSION-long channel, so a
@@ -1346,6 +1353,13 @@ pub async fn run_interactive(
                         written: Arc::clone(&written),
                         abandoned: Arc::clone(&abandoned),
                     }),
+                    // #388: the interactive lead fires and enforces the same `PreToolUse` /
+                    // `PostToolUse` pair the `-p` driver arms. Before this, a plugin guard was
+                    // consulted on no interactive turn at all.
+                    hooks: jack_core::hooks::HookTurnObserver::new(
+                        hook_seam.clone(),
+                        hook_permission_mode.clone(),
+                    ),
                 };
                 let turn_agent = Arc::clone(&agent);
                 let turn_history = history.clone();
@@ -1842,6 +1856,10 @@ struct LiveObserver {
     /// #290: the durable-tool-round seam, when the session is persisted. `None` for a
     /// non-persisting run (and for every observer that does not journal).
     journal: Option<TurnJournal>,
+    /// #388: the lifecycle-hook adapter layered under this observer. Always armed — the
+    /// interactive driver opens the same session seam as `-p` — so every tool call fires
+    /// `PreToolUse` (synchronously, because it can refuse the call) and `PostToolUse`.
+    hooks: jack_core::hooks::HookTurnObserver,
 }
 
 /// #290: writes each completed tool round to the session transcript from the TURN thread, inside
@@ -1963,6 +1981,8 @@ impl jack_core::TurnObserver for LiveObserver {
     }
 
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        // #388: record the call identity for the hook payload BEFORE the gate runs.
+        jack_core::TurnObserver::tool_call(&self.hooks, call_id, name, input);
         self.send(UiEvent::ToolCallRequested {
             turn: self.turn,
             call_id: call_id.to_string(),
@@ -1974,7 +1994,19 @@ impl jack_core::TurnObserver for LiveObserver {
         });
     }
 
+    fn pre_tool_decision(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> jack_core::hooks::PreToolGate {
+        // #388: the same synchronous `PreToolUse` gate the `-p` driver applies. Blocking here is
+        // the point: the verdict must exist before the call runs.
+        jack_core::TurnObserver::pre_tool_decision(&self.hooks, call_id, name, input)
+    }
+
     fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
+        jack_core::TurnObserver::tool_result(&self.hooks, call_id, content, is_error);
         self.send(UiEvent::ToolCallFinished {
             call_id: call_id.to_string(),
             outcome: tool_outcome(content, is_error),

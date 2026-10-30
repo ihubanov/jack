@@ -196,6 +196,9 @@ pub struct ToolOutput {
 /// The callbacks are **synchronous and must not block**: they run on the turn's own thread
 /// between provider frames. A caller that needs async rendering (a TUI) should push onto a channel
 /// here and drain that channel on its own task — never await inside a callback.
+///
+/// One callback is the deliberate exception: [`Self::pre_tool_decision`] may block, because a
+/// `PreToolUse` gate must reach its verdict before the tool it guards runs (#388).
 pub trait TurnObserver: Send + Sync {
     /// A model call is being dispatched — fired once per attempt, before the request goes out.
     ///
@@ -221,6 +224,21 @@ pub trait TurnObserver: Send + Sync {
     /// The model requested a tool call; `input` is the assembled arguments. Emitted **before** the
     /// call executes, so the call renders while it runs rather than after the whole turn.
     fn tool_call(&self, call_id: &str, name: &str, input: &Value);
+    /// **Gate** a tool call before it runs (#388): return `Some(reason)` to refuse it, `None` to
+    /// let it run. The reason becomes the model-visible `is_error` `tool_result`.
+    ///
+    /// Unlike every other callback on this trait, this one is **allowed to block**: a `PreToolUse`
+    /// hook that can refuse a tool must finish before the tool starts, so an implementation runs
+    /// its hooks synchronously here. Defaulted to `None` — an observer that does not gate compiles
+    /// and behaves unchanged.
+    fn pre_tool_decision(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _input: &Value,
+    ) -> crate::hooks::PreToolGate {
+        crate::hooks::PreToolGate::default()
+    }
     /// A tool call finished executing.
     fn tool_result(&self, call_id: &str, content: &Value, is_error: bool);
     /// A **completed tool round** — the assistant's `tool_use` message and the user's
@@ -2123,6 +2141,24 @@ impl Agent {
         selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
     ) -> ToolOutput {
+        // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
+        // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
+        // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
+        // stays paired.
+        if let Some(obs) = observer {
+            let gate = obs.pre_tool_decision(id, name, input);
+            for notice in gate.notices {
+                obs.notice(&notice);
+            }
+            if let Some(reason) = gate.deny {
+                return ToolOutput {
+                    content: reason,
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                };
+            }
+        }
         if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
             .is_some()
         {

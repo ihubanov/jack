@@ -498,3 +498,28 @@ surfaced to the model as a **separate hook-context message**, leaving the tool r
 
 **Not reproduced:** the **`ask`/modify** decision string, the `matcher` **grammar beyond an exact
 tool name** (wildcards/regex), and fail-open on a **timeout** (only non-zero exit was probed).
+
+### 8.3 Enforcement in Jack *(in-tree implementation, #388)*
+
+This section is **not** an observation of the reference; it records how Jack applies the §8
+contract, so a reader can see the gaps.
+
+- **A `PreToolUse` deny gates the call.** Jack runs the event's hooks **synchronously** at the
+  dispatch seam, before the tool executes. A `Blocked` outcome — the §8 `{"decision":"block"}`
+  form, or the nested `hookSpecificOutput.permissionDecision:"deny"` form that the dev plugin's
+  `main-protect` guard prints — is returned to the model as an `is_error` `tool_result` whose
+  content is the reason, and **the tool does not run**. `PostToolUse` does not fire for a refused
+  call (the §2.2 "refused before execution" arm). Measured on Jack `main` `b161f7d9`: the hook
+  printed the deny and the call ran anyway — the outcome was parsed and discarded.
+- **Plugin hooks are bound to their root.** A `--plugin-dir` root's `hooks/hooks.json` commands are
+  rewritten so `${CLAUDE_PLUGIN_ROOT}` / `$CLAUDE_PLUGIN_ROOT` (and the `JACK_PLUGIN_ROOT`
+  spellings) expand to the root, and both names are exported to the hook process. Measured on
+  `main` `b161f7d9`: both variables were unset, so `${…}/hooks/x.sh` resolved to a missing file and
+  the guard did nothing, silently.
+- **A hook that cannot run is reported.** A spawn error, a non-zero exit or a timeout contributes a
+  plain-language notice on the session (the TUI notice row, or the debug stream under `-p`); the
+  gate stays fail-open for that hook (the §8.1 measured arm).
+- **Declared limits.** The gate covers the **lead** agent's tool calls; a sub-agent's calls still
+  run under the child's own observer, which does not yet carry the seam. `matcher` alternation
+  (`"Read|Grep|…"`) is a Jack extension required by the shipped plugin configs — the reference's
+  grammar beyond an exact tool name is unmeasured.

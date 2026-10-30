@@ -34,13 +34,13 @@
 //! 100ms deadline against a child that never exits, so "a hung hook is timed out" is proven
 //! without racing CI timing (#327).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use jack_hooks::{
-    HooksConfig, POST_TOOL_USE, PRE_TOOL_USE, SESSION_END, SESSION_START, STOP, SUBAGENT_START,
-    SUBAGENT_STOP, USER_PROMPT_SUBMIT,
+    HookOutcome, HooksConfig, POST_TOOL_USE, PRE_TOOL_USE, SESSION_END, SESSION_START, STOP,
+    SUBAGENT_START, SUBAGENT_STOP, USER_PROMPT_SUBMIT,
 };
 use serde_json::Value;
 
@@ -54,6 +54,17 @@ use crate::MutexExt;
 pub trait HookEmitter: Send + Sync {
     /// Fire `event` with `payload`. Fail-open by contract — this returns nothing to handle.
     fn emit(&self, event: &str, payload: &Value);
+
+    /// Run `event`'s hooks **synchronously** and return every outcome, so a caller can act on a
+    /// control verdict (a `PreToolUse` deny, #388).
+    ///
+    /// This is the one deliberate exception to the "never block the turn" rule above: a hook that
+    /// is allowed to *refuse* a tool call must finish before that call runs. The default returns
+    /// no outcomes — a sink that only records events (the acceptance recorder, the observer tests)
+    /// keeps its non-blocking posture and never vetoes anything.
+    fn decide(&self, _event: &str, _payload: &Value) -> Vec<HookOutcome> {
+        Vec::new()
+    }
 }
 
 /// How many hook-event jobs run concurrently. Fixed (not an env knob) so a burst can never mint
@@ -225,6 +236,13 @@ impl HookEmitter for CommandHookEmitter {
             ));
         }
     }
+
+    fn decide(&self, event: &str, payload: &Value) -> Vec<HookOutcome> {
+        // Synchronous by design: the caller (the PreToolUse gate) must have the verdict before the
+        // tool runs. `jack-hooks` bounds each hook by its configured timeout, so this cannot wait
+        // forever on a hung hook.
+        self.config.emit(event, payload, &self.cwd)
+    }
 }
 
 /// Resolve the session's hooks config and arm the subagent seam for `session_id` in `cwd`.
@@ -283,10 +301,106 @@ fn session_hooks(
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if let Some(hooks) = parsed.as_ref().and_then(|value| value.get("hooks")) {
-            merge_hooks(&mut config, hooks);
+            merge_plugin_hooks(&mut config, hooks, root);
         }
     }
     config
+}
+
+/// The plugin-root environment variable names a hook command may use. The plugin manifest fixes
+/// them (a plugin addresses its own script as `$<name>/hooks/x.sh`); they are **external contract
+/// identifiers**, not Jack's naming, so they are written once, here.
+const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
+
+/// Merge **one plugin root's** hooks block, binding each command to that root (#388).
+///
+/// The shipped plugin configs address their scripts through a plugin-root variable; the observed
+/// CLI sets that variable in the hook's environment. Jack does both halves here, where the root is
+/// known:
+/// - **expands** either spelling of either [`PLUGIN_ROOT_ENVS`] name in the command, and
+/// - **exports** both names as a prefix, so a script that reads the variable itself sees the same
+///   value.
+///
+/// Without this the command resolved to a missing file, `/bin/sh` exited non-zero, and the guard
+/// did nothing **silently** — measured on Jack `main` `b161f7d9` (#388 item 2). Expansion is
+/// quoting-safe: the path is single-quoted, so a root with spaces or shell metacharacters cannot
+/// retarget the command.
+fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
+    let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
+        return;
+    };
+    let root_text = root.to_string_lossy();
+    let quoted = shell_single_quote(&root_text);
+    let [primary, alternate] = PLUGIN_ROOT_ENVS;
+    for matchers in layer.0.values_mut() {
+        for matcher in matchers.iter_mut() {
+            for hook in matcher.hooks.iter_mut() {
+                let Some(command) = hook.command.clone() else {
+                    continue;
+                };
+                let expanded = expand_plugin_root(&command, &root_text);
+                hook.command = Some(format!(
+                    "export {primary}={quoted} {alternate}={quoted}; {expanded}"
+                ));
+            }
+        }
+    }
+    for (event, matchers) in layer.0 {
+        config.0.entry(event).or_default().extend(matchers);
+    }
+}
+
+/// Quote `text` as one POSIX shell word.
+fn shell_single_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Replace either spelling (`$NAME` / `${NAME}`) of either [`PLUGIN_ROOT_ENVS`] name in `command`
+/// with `root`, single-quoted. Every other `$` is left untouched.
+fn expand_plugin_root(command: &str, root: &str) -> String {
+    let quoted = shell_single_quote(root);
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let (name, end) = if command[i..].starts_with("${") {
+                match command[i..].find('}') {
+                    Some(close) => (&command[i + 2..i + close], i + close + 1),
+                    None => ("", i),
+                }
+            } else {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                (&command[start..end], end)
+            };
+            if PLUGIN_ROOT_ENVS.contains(&name) {
+                out.push_str(&quoted);
+                i = end;
+                continue;
+            }
+        }
+        // Copy one UTF-8 scalar; `$` is ASCII so an off-by-one here cannot split a character.
+        let ch = command[i..].chars().next().unwrap_or('\u{0}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Combine one hooks block into the session's config: same-event matcher containers extend, in
@@ -418,6 +532,49 @@ impl SubagentHookSeam {
         self.emitter.emit(PRE_TOOL_USE, &payload);
     }
 
+    /// **Gate** a tool call on `PreToolUse` (#388): run this event's hooks **synchronously** and
+    /// return the verdict before the call executes.
+    ///
+    /// This replaces the notification-only [`Self::pre_tool_use`] on the turn path: the same payload
+    /// is delivered, but the caller now waits for it. A deny (the measured `{"decision":"block"}`
+    /// form, or the nested `hookSpecificOutput.permissionDecision:"deny"` form) refuses the call; a
+    /// hook that cannot run is reported in [`PreToolGate::notices`], never silently dropped.
+    #[must_use]
+    pub fn pre_tool_use_gate(
+        &self,
+        permission_mode: Option<&str>,
+        tool_name: &str,
+        tool_input: &Value,
+        tool_use_id: &str,
+    ) -> PreToolGate {
+        let payload = jack_hooks::pre_tool_use_payload(
+            &self.session_id,
+            &self.transcript_path,
+            &self.cwd,
+            permission_mode,
+            tool_name,
+            tool_input,
+            tool_use_id,
+        );
+        let mut gate = PreToolGate::default();
+        for outcome in self.emitter.decide(PRE_TOOL_USE, &payload) {
+            match outcome {
+                HookOutcome::Blocked { reason } => {
+                    // The first deny wins; later hooks cannot un-deny a call.
+                    if gate.deny.is_none() {
+                        gate.deny = Some(reason);
+                    }
+                }
+                HookOutcome::Failed { reason } => gate
+                    .notices
+                    .push(format!("PreToolUse hook could not run: {reason}")),
+                // Ok / Approved / ContextAdded / Skipped are not verdicts here.
+                _ => {}
+            }
+        }
+        gate
+    }
+
     /// Fire `PostToolUse` for a tool call that has finished, carrying the tool's result.
     ///
     /// `tool_response` is the result content the loop hands back to the model; `tool_use_id` is
@@ -471,6 +628,21 @@ impl SubagentHookSeam {
     }
 }
 
+/// A **`PreToolUse` verdict** (#388): whether the call may run, plus the plain-language notices
+/// for hooks that could not run.
+///
+/// The gate is **fail-open**: only a hook that actually prints a deny (or exits 2) refuses the
+/// call. A hook that cannot run — a missing script, a spawn error, a timeout — leaves `deny` unset
+/// and contributes a notice, so the failure is reported instead of being swallowed silently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreToolGate {
+    /// `Some(reason)` refuses the call; the reason is the model-visible `tool_result` content.
+    pub deny: Option<String>,
+    /// Hooks that could not run. The call still runs (fail-open), but the operator sees why a
+    /// guard that was supposed to protect them did nothing.
+    pub notices: Vec<String>,
+}
+
 /// The call identity `tool_call` saw, keyed by call id: `(tool_name, tool_input)`.
 type CallIdentity = HashMap<String, (String, Value)>;
 
@@ -495,6 +667,10 @@ pub struct HookTurnObserver {
     /// `tool_input` — so the adapter remembers them rather than guessing. The entry is removed
     /// when the result comes back, so a long turn does not accumulate calls.
     calls: Mutex<CallIdentity>,
+    /// Calls a `PreToolUse` hook **refused** (#388). The loop still reports the synthesized
+    /// `tool_result`, but the observed contract is that `PostToolUse` does not fire for a call
+    /// that never ran — so `tool_result` skips the event for these ids.
+    denied: Mutex<HashSet<String>>,
 }
 
 impl HookTurnObserver {
@@ -505,6 +681,7 @@ impl HookTurnObserver {
             seam,
             permission_mode,
             calls: Mutex::new(HashMap::new()),
+            denied: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -518,8 +695,18 @@ impl TurnObserver for HookTurnObserver {
         self.calls
             .lock_ok()
             .insert(call_id.to_owned(), (name.to_owned(), input.clone()));
-        self.seam
-            .pre_tool_use(self.permission_mode.as_deref(), name, input, call_id);
+    }
+
+    /// #388: the `PreToolUse` gate. Fires the event **synchronously** — the loop must know whether
+    /// the call may run before it runs it — and returns the reason when a hook refuses.
+    fn pre_tool_decision(&self, call_id: &str, name: &str, input: &Value) -> PreToolGate {
+        let gate =
+            self.seam
+                .pre_tool_use_gate(self.permission_mode.as_deref(), name, input, call_id);
+        if gate.deny.is_some() {
+            self.denied.lock_ok().insert(call_id.to_owned());
+        }
+        gate
     }
 
     fn tool_result(&self, call_id: &str, content: &Value, _is_error: bool) {
@@ -528,6 +715,11 @@ impl TurnObserver for HookTurnObserver {
             // name/input pair for a payload whose observed shape requires them.
             return;
         };
+        // A call a `PreToolUse` hook refused never ran, so there is no `PostToolUse` to fire (the
+        // observed "refused before execution" arm, hook-events.md §2.2).
+        if self.denied.lock_ok().remove(call_id) {
+            return;
+        }
         self.seam.post_tool_use(
             self.permission_mode.as_deref(),
             &name,
@@ -605,6 +797,77 @@ mod tests {
                 is_error: false,
             }
         }
+    }
+
+    /// A tool runner that records that it ran and nothing else. Used by the deny arm: the only
+    /// correct outcome is that this runner is **never called** (#388).
+    struct MarkerRunner {
+        marker: PathBuf,
+    }
+
+    #[async_trait]
+    impl ToolRunner for MarkerRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            std::fs::write(&self.marker, "the tool ran").expect("write tool marker");
+            ToolOutput {
+                content: TOOL_OUTPUT.to_owned(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    /// #388 item 1 acceptance, at the **turn** seam: a `PreToolUse` hook that denies refuses the
+    /// call before the tool runner is reached, and the model sees the hook's reason as an
+    /// `is_error` `tool_result`. This is the arm that did not exist — on `main` `b161f7d9` the same
+    /// hook printed its deny and the call ran anyway.
+    #[tokio::test]
+    async fn a_pre_tool_use_deny_refuses_the_call_before_the_tool_runs() {
+        let cwd = temp_dir("deny-turn");
+        let tool_marker = cwd.join("tool-ran");
+        // The observed deny form (spec §8 / fixture hooks/hook-control.json).
+        let command = "cat >/dev/null; printf '{\"decision\":\"block\",\"reason\":\"main-protect: no push\"}'";
+        let config = hooks_config(command, &[PRE_TOOL_USE, POST_TOOL_USE]);
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+        let agent = Agent::new(
+            Box::new(one_tool_scripts()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![bash_tool()],
+            Box::new(MarkerRunner {
+                marker: tool_marker.clone(),
+            }),
+        );
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        assert!(
+            !tool_marker.exists(),
+            "a denied call must never reach the tool runner"
+        );
+        let denial = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { content, is_error: true, .. }
+                        if content.as_str() == Some("main-protect: no push")
+                )
+            });
+        assert!(
+            denial,
+            "the model-visible tool_result must carry the hook's reason: {:?}",
+            result.messages
+        );
     }
 
     fn fixture() -> Value {
@@ -1138,7 +1401,9 @@ mod tests {
             .filter_map(|hook| hook.command.as_deref())
             .collect();
         assert!(
-            commands.contains(&"echo PLUGIN-FIRED"),
+            commands
+                .iter()
+                .any(|command| command.contains("echo PLUGIN-FIRED")),
             "the plugin hook must register: {commands:?}"
         );
 
@@ -1148,8 +1413,145 @@ mod tests {
                 .for_event(SESSION_START)
                 .iter()
                 .flat_map(|matcher| matcher.hooks.iter())
-                .any(|hook| hook.command.as_deref() == Some("echo PLUGIN-FIRED")),
+                .any(|hook| hook
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.contains("PLUGIN-FIRED"))),
             "without the root the plugin hook must not appear"
+        );
+    }
+
+    /// A plugin `hooks.json` whose `PreToolUse`/`Bash` hook runs `hooks/<script>` through the
+    /// primary plugin-root variable — the shape the shipped plugin configs use.
+    fn plugin_pre_tool_hooks_json(script: &str) -> String {
+        let var = PLUGIN_ROOT_ENVS[0];
+        format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"sh ${{{var}}}/hooks/{script}"}}]}}]}}}}"#
+        )
+    }
+
+    /// #388 item 2: a plugin hook addressed through the plugin-root variable must actually RUN,
+    /// and its script must see **both** names.
+    ///
+    /// Measured on Jack `main` `b161f7d9`: neither variable was set, so the path resolved to a
+    /// missing file, `/bin/sh` exited non-zero and the guard did nothing — silently. This runs the
+    /// hook for real, so a regression cannot pass by string-matching the rewritten command.
+    #[test]
+    fn a_plugin_hook_command_runs_with_its_root_expanded_and_exported() {
+        let home = temp_dir("388-expand-home");
+        let cwd = temp_dir("388-expand-cwd");
+        let plugin = temp_dir("388-expand-plugin");
+        let primary = PLUGIN_ROOT_ENVS[0];
+        let alternate = PLUGIN_ROOT_ENVS[1];
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("guard.sh"),
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf 'primary=%s alternate=%s\\n' \"${primary}\" \"${alternate}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json("guard.sh"),
+        )
+        .unwrap();
+
+        let config = session_hooks(&home, &cwd, std::slice::from_ref(&plugin));
+        let outcomes = jack_hooks::run_command_hooks(
+            config.for_event(PRE_TOOL_USE),
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
+            &cwd,
+        );
+        let HookOutcome::Ok { stdout } = &outcomes[0] else {
+            panic!("the plugin hook must run, got {:?}", outcomes[0]);
+        };
+        let root = plugin.display().to_string();
+        assert_eq!(
+            stdout.trim(),
+            format!("primary={root} alternate={root}"),
+            "both variables must be expanded AND exported"
+        );
+    }
+
+    /// #388 item 1: a `PreToolUse` hook that denies must produce a deny verdict on the gate — the
+    /// enforcement half, not just a parsed outcome.
+    #[test]
+    fn a_pre_tool_use_block_decision_gates_the_call() {
+        let home = temp_dir("388-gate-home");
+        let cwd = temp_dir("388-gate-cwd");
+        let plugin = temp_dir("388-gate-plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("deny.sh"),
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"block\",\"reason\":\"main-protect: no push\"}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json("deny.sh"),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388");
+        let gate = seam.pre_tool_use_gate(
+            None,
+            "Bash",
+            &json!({"command": "git push origin main"}),
+            "call-388",
+        );
+        assert_eq!(gate.deny.as_deref(), Some("main-protect: no push"));
+        assert!(gate.notices.is_empty(), "no notice on a clean deny");
+    }
+
+    /// #388: a hook that CANNOT run is reported, not silent — and, because the captured run's
+    /// fail-open arm is measured (exit 1 ⇒ the tool ran), it does not veto the call by itself.
+    #[test]
+    fn a_hook_that_cannot_run_is_reported_not_silent() {
+        let home = temp_dir("388-fail-home");
+        let cwd = temp_dir("388-fail-cwd");
+        let plugin = temp_dir("388-fail-plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("broken.sh"),
+            "#!/bin/sh\ncat >/dev/null\necho 'boom: guard is broken' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json("broken.sh"),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail");
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-388-f");
+        assert_eq!(gate.deny, None, "exit 1 is fail-open: the call runs");
+        assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        assert!(
+            gate.notices[0].contains("could not run"),
+            "{:?}",
+            gate.notices
+        );
+    }
+
+    #[test]
+    fn plugin_root_expansion_handles_both_spellings_and_quotes() {
+        let primary = PLUGIN_ROOT_ENVS[0];
+        assert_eq!(
+            expand_plugin_root(&format!("${primary}/x"), "/a b"),
+            "'/a b'/x"
+        );
+        assert_eq!(
+            expand_plugin_root(&format!("${{{primary}}}/x"), "/a b"),
+            "'/a b'/x"
+        );
+        assert_eq!(expand_plugin_root("${JACK_PLUGIN_ROOT}/x", "/r"), "'/r'/x");
+        // An unrelated variable is untouched.
+        assert_eq!(expand_plugin_root("$HOME/x", "/r"), "$HOME/x");
+        // A quote in the root cannot escape the word.
+        assert_eq!(
+            expand_plugin_root(&format!("${{{primary}}}"), "/a'b"),
+            "'/a'\\''b'"
         );
     }
 }
