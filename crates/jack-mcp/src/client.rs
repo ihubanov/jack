@@ -71,16 +71,21 @@ pub async fn connect(
         .to_string();
 
     // §3: tools/list → prompts/list → resources/list, in that order.
+    //
+    // #392: prompts and resources are **optional** MCP capabilities. A server that does not
+    // advertise one (Squire 1.31.x advertises `tools`, `resources`, `logging`, `completions` and
+    // no `prompts`) answers the corresponding list with JSON-RPC -32601, which is legal. We only
+    // ask for what the server advertises, and we still treat -32601 on any list as "empty" so a
+    // server whose `capabilities` slightly over-promise cannot fail the whole handshake. Only
+    // `tools/list` is unconditional: every server Jack can use has tools, and a server that
+    // omits `capabilities` entirely keeps the old probe-everything behaviour.
+    let capabilities = init.get("capabilities");
     let tools: Vec<McpToolDef> =
-        collect(transport.request("tools/list", json!({})).await?, "tools")?;
-    let prompts: Vec<McpPrompt> = collect(
-        transport.request("prompts/list", json!({})).await?,
-        "prompts",
-    )?;
-    let resources: Vec<McpResource> = collect(
-        transport.request("resources/list", json!({})).await?,
-        "resources",
-    )?;
+        list_result(&transport, "tools/list", capabilities, "tools").await?;
+    let prompts: Vec<McpPrompt> =
+        list_result(&transport, "prompts/list", capabilities, "prompts").await?;
+    let resources: Vec<McpResource> =
+        list_result(&transport, "resources/list", capabilities, "resources").await?;
 
     let tools = tools
         .into_iter()
@@ -113,6 +118,47 @@ fn collect<T: DeserializeOwned>(result: Value, key: &str) -> Result<Vec<T>, McpE
         None => Ok(Vec::new()),
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|e| McpError::Protocol(format!("{key}: {e}"))),
+    }
+}
+
+/// Whether the server's `initialize` result advertises the `key` capability.
+///
+/// A server that omits `capabilities` entirely is treated as advertising everything (we probe,
+/// as before); a server that sends the object is believed.
+fn advertises(capabilities: Option<&Value>, key: &str) -> bool {
+    match capabilities {
+        None => true,
+        Some(caps) => !caps.is_object() || caps.get(key).is_some(),
+    }
+}
+
+/// Whether an error from a list method is JSON-RPC "method not found" (-32601).
+///
+/// The transport carries the error frame as text (`McpError::Protocol("<method>: {…}")`), so this
+/// is a string test rather than a typed code. Both the numeric code and the standard message are
+/// accepted, since servers phrase the frame differently.
+fn is_method_not_found(err: &McpError) -> bool {
+    match err {
+        McpError::Protocol(msg) => msg.contains("-32601") || msg.contains("Method not found"),
+        _ => false,
+    }
+}
+
+/// One optional discovery list (`prompts/list`, `resources/list`): ask only if advertised, and
+/// treat a -32601 answer as "this server has none" (#392).
+async fn list_result<T: DeserializeOwned>(
+    transport: &Arc<dyn McpTransport>,
+    method: &str,
+    capabilities: Option<&Value>,
+    key: &str,
+) -> Result<Vec<T>, McpError> {
+    if !advertises(capabilities, key) {
+        return Ok(Vec::new());
+    }
+    match transport.request(method, json!({})).await {
+        Ok(result) => collect(result, key),
+        Err(err) if is_method_not_found(&err) => Ok(Vec::new()),
+        Err(err) => Err(err),
     }
 }
 
@@ -189,4 +235,76 @@ mod tests {
 
         std::fs::remove_file(&log).ok();
     }
+
+    /// #392: a server with the exact capability profile of Squire 1.31.x — `tools`, `resources`,
+    /// `logging`, `completions`, and **no** `prompts` — must still initialise.
+    ///
+    /// Before the fix the handshake asked for `prompts/list` unconditionally and `?`-aborted on
+    /// the -32601 that a prompts-less server legally returns, so the built-in Squire never booted
+    /// and none of its tools were reachable. The stub also answers the *advertised* `resources/list`
+    /// with -32601, which covers the second half of the contract: an optional list that a server
+    /// over-promises is empty, not fatal.
+    #[tokio::test]
+    async fn connects_to_a_server_without_the_prompts_capability() {
+        if !python_available() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("jack-mcp-392-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("stub392.py");
+        std::fs::write(&stub, STUB_392).unwrap();
+
+        let transport =
+            Arc::new(StdioTransport::spawn("python3", &[stub.display().to_string()]).unwrap());
+        let session = connect("squire-stub", transport)
+            .await
+            .expect("a server without `prompts` must still initialise (#392)");
+
+        assert_eq!(session.status, ServerStatus::Connected);
+        assert!(session.prompts.is_empty(), "no prompts were advertised");
+        assert!(
+            session.tool("mcp__squire-stub__open_page").is_some(),
+            "the server's tools are bridged even though it serves no prompts"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Minimal line-delimited JSON-RPC stub: the Squire 1.31.x capability profile, one tool, and
+    /// -32601 for every optional list it does not serve.
+    const STUB_392: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except ValueError:
+        continue
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
+            "capabilities": {"tools": {}, "resources": {}, "logging": {}, "completions": {}},
+            "serverInfo": {"name": "squire-stub", "version": "1.31.2"},
+        }})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+            {"name": "open_page", "description": "Open a page",
+             "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}}
+        ]}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid,
+              "error": {"code": -32601, "message": "Method not found"}})
+"#;
 }
