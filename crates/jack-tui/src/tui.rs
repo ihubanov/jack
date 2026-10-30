@@ -4600,7 +4600,10 @@ mod tests {
         }
         ui.bump_transcript();
         let short = frame(&ui);
-        assert!(short.contains("short"), "the short row must be drawn:\n{short}");
+        assert!(
+            short.contains("short"),
+            "the short row must be drawn:\n{short}"
+        );
         assert!(
             !short.contains("ZZZ"),
             "a shrunk row left the previous row's tail on screen (#395):\n{short}"
