@@ -795,9 +795,12 @@ pub async fn run_interactive(
     // mid-session; a removal made at launch stays removed.
     let runner: Box<dyn jack_core::ToolRunner> = {
         let inner = runner;
-        Box::new(
-            crate::turn::DenyRunner::new(denied.clone(), inner).with_live_bypass(bypass.clone()),
-        )
+        let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);
+        // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
+        // label; every other tool falls through unchanged.
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(stop))
+            .with_live_bypass(bypass.clone());
+        Box::new(denied_runner)
     };
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
     // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.

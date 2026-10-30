@@ -605,6 +605,15 @@ pub fn directive(settings: &DispatchSettings, decision: &DispatchDecision) -> Op
     ))
 }
 
+/// Tools a lead needs to manage the teammates it has already spawned: **never refused** by the
+/// gate (#399).
+///
+/// `SendMessage` needs no entry because it is a hand-off tool already. Stopping one worker is not
+/// the work to hand off, and while the directive is armed the lead has no other way to reach a
+/// single child — the CLI's stop gesture cancels every child at once. `StopWorker` takes one
+/// worker name, resolves it in the task registry and cancels only that entry (#399).
+const WORKER_CONTROL_TOOLS: &[&str] = &["StopWorker"];
+
 /// Whether a tool call is a **hand-off** — using it stands the directive down permanently.
 #[must_use]
 pub fn is_handoff_tool(name: &str) -> bool {
@@ -749,8 +758,9 @@ impl DispatchState {
 
 /// Should this tool call be refused right now? `Some(reason)` = refuse; `None` = execute.
 ///
-/// The gate is inert unless it is enabled and the directive is armed. A hand-off tool is never
-/// refused; once the refusal budget is spent the gate is already failed open and every call runs.
+/// The gate is inert unless it is enabled and the directive is armed. A hand-off tool and a
+/// worker-control tool ([`WORKER_CONTROL_TOOLS`], #399) are never refused; once the refusal
+/// budget is spent the gate is already failed open and every call runs.
 #[must_use]
 pub fn tool_is_refused(
     state: &DispatchState,
@@ -758,7 +768,12 @@ pub fn tool_is_refused(
     name: &str,
     input: &serde_json::Value,
 ) -> Option<String> {
-    if !gate || !state.is_armed() || is_handoff_tool(name) || !is_doing_it_here(name) {
+    if !gate
+        || !state.is_armed()
+        || is_handoff_tool(name)
+        || WORKER_CONTROL_TOOLS.contains(&name)
+        || !is_doing_it_here(name)
+    {
         return None;
     }
     // #383(a): a short read-only status check is not work to delegate. Reuse the read-budget
@@ -1064,6 +1079,7 @@ mod tests {
         assert!(tool_is_refused(&state, true, "SendMessage", &empty).is_none());
         assert!(tool_is_refused(&state, true, "TaskCreate", &empty).is_none());
         assert!(tool_is_refused(&state, true, "remember_fact", &empty).is_none());
+        assert!(tool_is_refused(&state, true, "StopWorker", &empty).is_none());
         assert!(tool_is_refused(&state, true, "some_future_tool", &empty).is_none());
         assert!(tool_is_refused(&state, false, "Write", &empty).is_none());
         assert!(tool_is_refused(&DispatchState::default(), true, "Write", &empty).is_none());

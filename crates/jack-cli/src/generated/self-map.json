@@ -924,6 +924,12 @@
           "summary": "# SendMessage"
         },
         {
+          "eager": false,
+          "kind": "cli",
+          "name": "StopWorker",
+          "summary": "Stop ONE running worker and leave every other worker running. Name it with `worker`: the label you gave it, or a unique fragment of that label. Use this instead of stopping all background agents when only one is finished, wrong, or no longe"
+        },
+        {
           "eager": true,
           "kind": "builtin",
           "name": "TodoWrite",

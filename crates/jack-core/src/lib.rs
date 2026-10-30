@@ -98,7 +98,10 @@ pub use memory::{
 };
 pub use mutex::MutexExt;
 pub use stop::{StopCondition, TurnOutcome};
-pub use tasks::{CancelToken, TaskEntry, TaskProgress, TaskRegistry, TaskStatus};
+pub use tasks::{
+    stop_worker_tool_definition, CancelToken, StopWorkerRunner, TaskEntry, TaskProgress,
+    TaskRegistry, TaskStatus,
+};
 pub use team::{
     send_message_tool_definition, Address, Clock, FixedClock, SendMessageRunner, SystemClock,
     TeamInbox, TeamMessage, TeammateBus, UdsTransport, DEFAULT_SENDER, DEFAULT_TEAM,

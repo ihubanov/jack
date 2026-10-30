@@ -63,6 +63,11 @@ pub fn advertised_tool_definitions(
     if !removed.contains("Agent") {
         tools.push(agent_tool_definition());
     }
+    // #399: the lead must be able to stop ONE worker by name while others keep running, so the
+    // targeted stop is advertised beside the launcher it manages.
+    if !removed.contains("StopWorker") {
+        tools.push(jack_core::stop_worker_tool_definition());
+    }
     tools
 }
 
@@ -103,6 +108,11 @@ pub fn advertised_tool_definitions_interactive(
     // `--disallowed-tools Agent` — the same removal the `-p` surface applies (#348).
     if !removed.contains("Agent") {
         tools.push(agent_tool_definition());
+    }
+    // #399: same targeted stop as the `-p` surface — the interactive lead shares one `Agent` and
+    // one task registry, so it needs the same one-worker handle.
+    if !removed.contains("StopWorker") {
+        tools.push(jack_core::stop_worker_tool_definition());
     }
     tools
 }
