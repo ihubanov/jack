@@ -205,6 +205,13 @@ struct ChildFactory {
     allowed_roots: Vec<PathBuf>,
     /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
     trust: WorkspaceTrust,
+    /// #356: the session's prohibited tools. The child's set is rebuilt from `default_set`, so
+    /// without this the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` decision never
+    /// reach a spawned child — a `general-purpose` sub-agent regained any CLI-removed tool, in both
+    /// the advertised request and at dispatch. [`ChildAgentFactory::build`] applies both halves:
+    /// the removed/denied names are dropped from the child's set (so the advert omits them) and the
+    /// child's runner is wrapped in the same outermost `DenyRunner` the lead uses.
+    denied: crate::toolsel::DeniedTools,
     /// This session's resolved [`Facts`](jack_core::prompt::Facts) — the same values the lead's
     /// assembled prompt renders from. [`ChildAgentFactory::build`] derives the `# Environment`
     /// block from them (P-22) with the assembler's own render, so the trailer carries the lead's
@@ -230,11 +237,19 @@ impl ChildAgentFactory for ChildFactory {
         // hallucinated, replayed, or injected — because the allowlist never reached dispatch.
         // Removal is the documented use of `ToolSet::disallow`: a disallowed tool becomes
         // *unavailable*, not merely denied, so the child sees the observed "No such tool available".
-        let disallowed: BTreeSet<String> = set
+        let mut disallowed: BTreeSet<String> = set
             .names()
             .filter(|name| !allows(&allowlist, name))
             .map(str::to_string)
             .collect();
+        // #356: a child must never regain a tool the session REMOVED (`--disallowed-tools`) or
+        // DENIED (`JACK_PERM_DENY`). Both are dropped from the child's set here so the advertised
+        // request omits them. This is stricter than the lead for the `JACK_PERM_DENY` half: the
+        // lead keeps a denied tool advertised so a call yields the engine's rule text, but a child
+        // is a fresh surface a model can be steered to call, so it is simply not offered. Dispatch
+        // still answers with that same rule text — the `DenyRunner` below is outermost.
+        disallowed.extend(self.denied.removed().iter().cloned());
+        disallowed.extend(self.denied.env_denied().iter().cloned());
         set.disallow(&disallowed);
         let definitions: Vec<ToolDefinition> = set
             .names()
@@ -257,10 +272,18 @@ impl ChildAgentFactory for ChildFactory {
                 self.engine.clone()
             };
         let runtime = jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
-        let runner = crate::turn::PermittedRunner::new(
-            runtime,
-            self.cwd.clone(),
-            self.allowed_roots.clone(),
+        // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
+        // tool is refused by NAME at the child's dispatch — consistently worded ("No such tool
+        // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
+        // child's set no longer advertises it. Without this the child's only gate was the inherited
+        // engine, which never knew about a `--disallowed-tools` set-removal at all.
+        let runner = crate::turn::DenyRunner::new(
+            self.denied.clone(),
+            Box::new(crate::turn::PermittedRunner::new(
+                runtime,
+                self.cwd.clone(),
+                self.allowed_roots.clone(),
+            )),
         );
         let mut config = self.config.clone();
         if let Some(model) = &spec.model {
@@ -325,6 +348,9 @@ pub fn agent_tool_runner(
     allowed_roots: Vec<PathBuf>,
     trust: WorkspaceTrust,
     facts: jack_core::prompt::Facts,
+    // #356: the launch's prohibited-tool decision, threaded to the child factory so a spawned
+    // child inherits the session's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
+    denied: crate::toolsel::DeniedTools,
     channel: NotificationChannel,
     // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
     // always arms it, because a seam that is never constructed is the same dead code this issue
@@ -349,6 +375,7 @@ pub fn agent_tool_runner(
         allowed_roots,
         trust,
         facts,
+        denied,
         dynmem,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
@@ -370,7 +397,7 @@ mod tests {
     use jack_core::prompt::Facts;
     use jack_core::testing::StubProvider;
     use jack_perm::RulesEngine;
-    use jack_provider::{ContentBlock, Event, Message, Role, StopReason};
+    use jack_provider::{ContentBlock, Event, Message, Request, Role, StopReason};
     use serde_json::json;
 
     /// A fixture session, mirroring the lead's own golden facts.
@@ -398,6 +425,8 @@ mod tests {
             allowed_roots: vec![],
             trust: WorkspaceTrust::Untrusted,
             facts,
+            // #356: these wiring tests carry no launch denial; the deny tests below set one.
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             // #346: no store in these wiring tests — the child fold stays inert (fail-open).
             dynmem: None,
         }
@@ -483,6 +512,8 @@ mod tests {
             allowed_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
+            // #356: this test is about the read-only wrapper, not the deny gate — no launch denial.
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             // #346: the read-only-write gate is about tools, not the fold — no store armed.
             dynmem: None,
         };
@@ -537,6 +568,146 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #356: spawn a child of `subagent_type` whose factory carries the launch's `denied`
+    /// decision, ask it (via the scripted provider) to call `tool`, and return the requests it
+    /// actually sent plus its final transcript. `tool` is invoked with a harmless `echo hi`, so a
+    /// control run that does reach dispatch cannot damage the workspace.
+    async fn run_child_with_denied(
+        subagent_type: &str,
+        tool: &str,
+        denied: crate::toolsel::DeniedTools,
+    ) -> (Vec<Request>, Vec<Message>) {
+        let stub = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some(tool.into()),
+                        arguments_json: json!({ "command": "echo hi" }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: std::env::temp_dir(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied,
+            dynmem: None,
+        };
+        let spec = SubagentSpec {
+            description: "denied probe".into(),
+            prompt: "try the tool".into(),
+            subagent_type: Some(subagent_type.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let result = child.run(messages).await.expect("child run");
+        (stub.requests(), result.messages)
+    }
+
+    /// The text of the first recorded tool result — what the model was told the call produced.
+    fn first_tool_result_text(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => {
+                    Some(content.as_str().map_or_else(|| content.to_string(), |s| s.to_string()))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// #356 acceptance, REMOVAL half: `--disallowed-tools Bash` must leave `Bash` out of a spawned
+    /// child's advertised request **and** refuse it at the child's dispatch, for a non-read-only
+    /// (`general-purpose`) and a read-only (`Explore`) type. The control run with no launch denial
+    /// advertises `Bash`, so the absence below is a real removal, not a vacuum.
+    #[tokio::test]
+    async fn a_disallowed_tool_is_absent_and_refused_in_both_child_types() {
+        let (control, _) = run_child_with_denied(
+            "general-purpose",
+            "Bash",
+            crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+        )
+        .await;
+        assert!(
+            control[0].tools.iter().any(|t| t.name == "Bash"),
+            "control: Bash must be reachable in a child with no launch denial"
+        );
+
+        for ty in ["general-purpose", "Explore"] {
+            let removed: BTreeSet<String> = ["Bash".to_string()].into_iter().collect();
+            let denied = crate::toolsel::DeniedTools::from_parts(removed, BTreeSet::new());
+            let (requests, messages) = run_child_with_denied(ty, "Bash", denied).await;
+            let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(
+                !advertised.contains(&"Bash"),
+                "{ty}: a --disallowed-tools tool must not be advertised, saw {advertised:?}"
+            );
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains("No such tool available: Bash"),
+                "{ty}: a removed tool must be refused at the child's dispatch, got {result:?}"
+            );
+        }
+    }
+
+    /// #356 acceptance, PERMISSION-RULE half: `JACK_PERM_DENY=Bash` must leave `Bash` out of a
+    /// spawned child's advertised request **and** refuse it at the child's dispatch with the
+    /// engine's own rule text (the same string the lead emits), for both child types. The child is
+    /// stricter than the lead here — the lead keeps a denied tool advertised so a call yields the
+    /// rule text; a child is never offered it, yet dispatch answers with the identical reason.
+    #[tokio::test]
+    async fn an_env_denied_tool_is_absent_and_refused_in_both_child_types() {
+        for ty in ["general-purpose", "Explore"] {
+            let env_denied: BTreeSet<String> = ["Bash".to_string()].into_iter().collect();
+            let denied = crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), env_denied);
+            let (requests, messages) = run_child_with_denied(ty, "Bash", denied).await;
+            let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(
+                !advertised.contains(&"Bash"),
+                "{ty}: a JACK_PERM_DENY tool must not be advertised to a child, saw {advertised:?}"
+            );
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains(&crate::toolsel::env_deny_reason("Bash")),
+                "{ty}: an env-denied tool must be refused with the engine rule text, got {result:?}"
+            );
+        }
     }
 
     /// A sink that records every fired hook event synchronously.

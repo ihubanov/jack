@@ -1221,6 +1221,10 @@ async fn prepare(
         // derives the sub-agent trailer's `# Environment` block from them (P-22), so the child
         // carries the same §2.11 text the lead does — no empty block is passed here.
         facts.clone(),
+        // #356: the same deny decision the lead's own surface uses, so a spawned child inherits
+        // `--disallowed-tools` (removal) and `JACK_PERM_DENY` (permission rule) instead of
+        // rebuilding `default_set` and regaining the removed tool.
+        denied.clone(),
         channel.clone(),
         // The same seam, cloned into the `Agent` runner: a real spawn fires
         // `SubagentStart`/`SubagentStop` — not just the unit test.
