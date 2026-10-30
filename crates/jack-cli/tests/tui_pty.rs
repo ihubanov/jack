@@ -6770,6 +6770,45 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         "an agent's stream leaked into main's transcript:\n{main}"
     );
 
+    // Slice 3: a mouse press on agent B's own row in the pinned activity pane opens B's
+    // transcript. `send_mouse` takes 0-based coordinates and encodes them 1-based; `grid_rows` is
+    // 0-based, and the pane is full width, so column 0 is inside it. The row index is stated in
+    // the failure text so a red names the cell that was clicked.
+    let rows = sess.grid_rows();
+    let row_b = rows
+        .iter()
+        .position(|line| line.contains("\u{21e2} agent:") && line.contains(BRIEF_B))
+        .unwrap_or_else(|| panic!("no activity row for agent B:\n{}", sess.grid_text()));
+    send_mouse(&sess, 0, 0, row_b as u16, true);
+    send_mouse(&sess, 0, 0, row_b as u16, false);
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("agent 2/2") && grid.contains(AGENT_B_MARK)
+        }),
+        "a click at column 0, grid row {} (agent B's row) did not open B's transcript:\n{}",
+        row_b,
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("copied "),
+        "an agent-row click also started a selection/copy at grid row {}:\n{}",
+        row_b,
+        sess.grid_text()
+    );
+    // Esc returns to main: the click is a view switch, not a one-way trip, and main's output
+    // produced while B was on screen is still there.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            !grid.contains("agent 2/2") && grid.contains(MAIN_MARK)
+        }),
+        "Esc after the click at grid row {} did not return to main:\n{}",
+        row_b,
+        sess.grid_text()
+    );
+
     // Esc returns from ANY view: open A and escape, then open B and escape.
     sess.send(b"\x1b[1;2B");
     await_or_block!(

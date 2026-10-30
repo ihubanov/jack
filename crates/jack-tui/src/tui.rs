@@ -809,6 +809,9 @@ pub struct TuiUi<B: Backend> {
     /// live view starts at.
     last_total_rows: Mutex<usize>,
     last_view_rows: Mutex<u16>,
+    /// Terminal row → spawn id for each agent row drawn in the pinned activity pane (#387), so a
+    /// click can open the agent under the pointer. Rebuilt on every frame, like `selection_view`.
+    agent_hit_rows: Mutex<Vec<(u16, String)>>,
     /// The in-progress or last mouse selection (#343).
     selection: Mutex<Option<Selection>>,
     /// The transcript pane as last drawn: the map a mouse cell is resolved through (#343).
@@ -896,6 +899,7 @@ impl<B: Backend> TuiUi<B> {
             seen_version: Mutex::new(0),
             last_total_rows: Mutex::new(0),
             last_view_rows: Mutex::new(0),
+            agent_hit_rows: Mutex::new(Vec::new()),
             selection: Mutex::new(None),
             selection_view: Mutex::new(None),
             copy_hint: Mutex::new(None),
@@ -1181,6 +1185,14 @@ impl<B: Backend> TuiUi<B> {
                         self.scroll_to_live();
                         return;
                     }
+                }
+                // #387: a click on an agent row in the pinned activity pane opens that agent's
+                // transcript — a control, so the press never starts a text selection. The pane is
+                // full width, so only the row is tested. Any view (main or another agent) can
+                // click straight to a row.
+                if let Some(id) = self.agent_at_row(row) {
+                    self.enter_agent(&id);
+                    return;
                 }
                 if let Some(point) = self.view_point(col, row) {
                     // #358: a click on a collapsible row toggles THAT block — it is a control, not
@@ -2720,6 +2732,33 @@ impl<B: Backend> TuiUi<B> {
         self.switch_view(View::Main);
     }
 
+    /// Open one agent's transcript (#387) — the mouse-click entry point. An id no longer in the
+    /// live `agent_rows` (its row went away between the frame and the click) degrades to main.
+    pub fn enter_agent(&self, id: &str) {
+        let live = self
+            .agent_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|agent| agent.agent_id == id);
+        if live {
+            self.switch_view(View::Agent(id.to_string()));
+        } else {
+            self.to_main();
+        }
+    }
+
+    /// The spawn id whose activity-pane row is at terminal `row`, if any (#387). The table is
+    /// rebuilt by the last frame, so it follows a resize or a new agent without extra bookkeeping.
+    fn agent_at_row(&self, row: u16) -> Option<String> {
+        self.agent_hit_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(y, _)| *y == row)
+            .map(|(_, id)| id.clone())
+    }
+
     /// Move the transcript pane to `next`, carrying each view's own scroll/follow state (#387).
     fn switch_view(&self, next: View) {
         {
@@ -2806,13 +2845,14 @@ impl<B: Backend> TuiUi<B> {
         )
     }
 
-    /// The pinned activity pane's rows (#319): running tool cards, then the sub-agent tree.
-    /// Empty between tools, so the transcript recovers the rows instead of leaving a gap.
-    fn activity_lines(&self, width: u16) -> Vec<Line<'static>> {
+    /// The pinned activity pane's rows (#319): running tool cards, then the sub-agent tree, plus
+    /// each agent row's index within the returned lines (#387). Empty between tools, so the
+    /// transcript recovers the rows instead of leaving a gap.
+    fn activity_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
         let cards = self.tool_cards.lock().unwrap().clone();
         let agents = self.agent_rows.lock().unwrap().clone();
         if cards.is_empty() && agents.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let theme = self.theme.lock().unwrap().clone();
         let bg = (!theme.is_mono()).then(|| theme.resolve(Token::CardBg));
@@ -2868,57 +2908,48 @@ impl<B: Backend> TuiUi<B> {
             blocks.push(block);
         }
         let mut out: Vec<Line<'static>> = Vec::new();
+        // #387: the index of each agent's own row WITHIN `out`, paired with its spawn id. This
+        // function both builds the rows and records where it put them, so the click table can
+        // never drift from what is drawn (there is no second layout pass to keep in sync).
+        let mut agent_rows_at: Vec<(usize, String)> = Vec::new();
         if !agents.is_empty() {
-            let all_done = agents.iter().all(|a| a.finished.is_some());
-            if all_done {
-                let ok = agents.iter().filter(|a| a.finished == Some(true)).count();
-                let tools: usize = agents.iter().map(|a| a.tools).sum();
-                let mark = if ok == agents.len() {
-                    "\u{2714}"
-                } else {
-                    "\u{2718}"
-                };
-                out.push(Line::from(Span::styled(
-                    format!(
-                        "{mark} \u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
-                        ok,
-                        agents.len()
+            // #387: a FINISHED agent keeps its own row instead of collapsing to one summary line,
+            // so it stays clickable and cycleable until the next user turn. Child call rows are a
+            // liveness cue and end with the run.
+            for agent in &agents {
+                let (mark, style) = match agent.finished {
+                    None => (
+                        format!(
+                            "\u{2596} {:.0}s \u{b7} {} tools",
+                            agent.elapsed_secs(),
+                            agent.tools
+                        ),
+                        plain,
                     ),
-                    if ok == agents.len() { success } else { failure },
-                )));
-            } else {
-                for agent in &agents {
-                    let (mark, style) = match agent.finished {
-                        None => (
-                            format!(
-                                "\u{2596} {:.0}s \u{b7} {} tools",
-                                agent.elapsed_secs(),
-                                agent.tools
-                            ),
-                            plain,
+                    Some(true) => (
+                        format!(
+                            "\u{2714} {:.0}s \u{b7} {} tools",
+                            agent.elapsed_secs(),
+                            agent.tools
                         ),
-                        Some(true) => (
-                            format!(
-                                "\u{2714} {:.0}s \u{b7} {} tools",
-                                agent.elapsed_secs(),
-                                agent.tools
-                            ),
-                            success,
+                        success,
+                    ),
+                    Some(false) => (
+                        format!(
+                            "\u{2718} {:.0}s \u{b7} {} tools",
+                            agent.elapsed_secs(),
+                            agent.tools
                         ),
-                        Some(false) => (
-                            format!(
-                                "\u{2718} {:.0}s \u{b7} {} tools",
-                                agent.elapsed_secs(),
-                                agent.tools
-                            ),
-                            failure,
-                        ),
-                    };
-                    out.push(Line::from(vec![
-                        Span::styled("\u{21e2} agent:", plain),
-                        Span::styled(agent.kind.clone(), plain),
-                        Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
-                    ]));
+                        failure,
+                    ),
+                };
+                agent_rows_at.push((out.len(), agent.agent_id.clone()));
+                out.push(Line::from(vec![
+                    Span::styled("\u{21e2} agent:", plain),
+                    Span::styled(agent.kind.clone(), plain),
+                    Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
+                ]));
+                if agent.finished.is_none() {
                     for (i, child) in agent.children.iter().enumerate() {
                         let branch = if i + 1 == agent.children.len() {
                             "\u{2514}\u{2500}"
@@ -2956,8 +2987,10 @@ impl<B: Backend> TuiUi<B> {
         // The pane's total is capped (#319). `out` holds the agent tree at this point and is
         // pinned above the composer, so it keeps its rows unless it would fill the pane alone.
         out.truncate(cap);
+        // A row the cap cut away has no cell to click, so it must not stay in the hit table.
+        agent_rows_at.retain(|(index, _)| *index < out.len());
         if blocks.is_empty() {
-            return out;
+            return (out, agent_rows_at);
         }
         // Rows are spent on whole cards only, newest first: the tool the operator is watching
         // gets its fixed-height body. An older LIVE card degrades to its one-line call header
@@ -2983,8 +3016,14 @@ impl<B: Backend> TuiUi<B> {
                 merged.push(block[1].clone());
             }
         }
+        // Cards are drawn ABOVE the agent tree, so each recorded index shifts by the card block's
+        // height to become the row within the finished pane.
+        let out_start = merged.len();
         merged.extend(out);
-        merged
+        for (index, _) in &mut agent_rows_at {
+            *index += out_start;
+        }
+        (merged, agent_rows_at)
     }
 
     fn set_status(&self, status: impl Into<String>) {
@@ -3165,7 +3204,7 @@ impl<B: Backend> TuiUi<B> {
             // #319: running tool cards and the sub-agent tree are pinned directly above the input,
             // as their own pane. The transcript keeps `Min(1)`; when nothing is running the pane is
             // zero rows and the conversation gets them back.
-            let activity = self.activity_lines(f.area().width);
+            let (activity, agent_hits) = self.activity_lines(f.area().width);
             let activity_h = activity.len() as u16;
             // #319: the startup banner stands above the header until the first turn lands, so it
             // greets the operator and then yields the screen to the conversation. It is skipped on
@@ -3187,7 +3226,15 @@ impl<B: Backend> TuiUi<B> {
             ])
             .split(f.area());
             if activity_h > 0 {
+                // #387: the pane's origin turns each recorded row index into the terminal row a
+                // click resolves; `activity_lines` produced both the rows and their indices.
+                *self.agent_hit_rows.lock().unwrap() = agent_hits
+                    .into_iter()
+                    .map(|(index, id)| (chunks[3].y + index as u16, id))
+                    .collect();
                 f.render_widget(Paragraph::new(activity), chunks[3]);
+            } else {
+                *self.agent_hit_rows.lock().unwrap() = Vec::new();
             }
             if !banner.is_empty() {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
@@ -5832,7 +5879,7 @@ mod tests {
     /// #319 snapshot: a running sub-agent is a live tree row pinned above the input, with its child
     /// tool calls beneath it; once everything finishes the tree shrinks to one summary line.
     #[tokio::test]
-    async fn the_agent_tree_shows_a_live_row_then_a_one_line_summary() {
+    async fn the_agent_tree_shows_a_live_row_then_a_finished_row_that_stays_clickable() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         // #370: the dispatch speaks under the model's tool-use id and the child under its own spawn
@@ -5899,24 +5946,36 @@ mod tests {
         })
         .await;
         let done = frame(&ui);
+        // #387: a finished agent keeps its OWN row (it stays clickable and cycleable) instead of
+        // collapsing to one summary line; its child call rows still end with the run.
         assert!(
-            done.contains("\u{21e2} agents: 1/1 ok \u{b7} 2 tools"),
-            "the finished tree shrinks to a one-line summary: \n{done}"
+            done.contains("\u{21e2} agent:Explore \"map jack-core\""),
+            "the finished agent lost its own row: \n{done}"
         );
         assert!(
-            !done.contains("\u{2514}\u{2500}"),
+            done.contains("\u{b7} 2 tools"),
+            "the finished row does not carry its tool count: \n{done}"
+        );
+        assert!(
+            !done.contains("\u{2514}\u{2500}") && !done.contains("\u{251c}\u{2500}"),
             "the child rows are gone once every agent finished: \n{done}"
         );
         assert!(
             !done.contains("stop background agents"),
             "no live agent, no stop hint — the key is not advertised when there is nothing to stop: \n{done}"
         );
+        // #387: the finished row is a CLICK TARGET, so the frame recorded a hit for it.
+        let hits = ui.agent_hit_rows.lock().unwrap().clone();
+        assert!(
+            hits.iter().any(|(_, id)| id.as_str() == "spawn-1"),
+            "the finished agent row has no click hit: {hits:?}"
+        );
         // #370: the tree is the CURRENT turn's liveness cue, so a finished row does not survive
         // into the next turn — that is what kept an hours-old child beside every later spawn.
         ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
         let next = frame(&ui);
         assert!(
-            !next.contains("\u{21e2} agents:"),
+            !next.contains("\u{21e2} agent:"),
             "a finished agent row outlived its turn (#370): \n{next}"
         );
     }
@@ -6407,6 +6466,50 @@ mod tests {
             *ui.scroll_offset.lock().unwrap(),
             pinned,
             "main's scroll position was not restored after the round trip"
+        );
+    }
+
+    /// #387 slice 3: a mouse press on an agent's activity-pane row opens that agent's transcript —
+    /// and consumes the press, so it never starts a text selection.
+    #[tokio::test]
+    async fn clicking_an_agent_row_opens_its_transcript() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for (id, label, text) in [
+            ("spawn-a", "alpha", "AGENT_A_MARK"),
+            ("spawn-b", "beta", "AGENT_B_MARK"),
+        ] {
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "Explore".into(),
+                label: label.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AgentTextDelta {
+                agent_id: id.into(),
+                text: text.into(),
+            })
+            .await;
+        }
+        // Draw once so the frame records the hit table.
+        let _ = frame(&ui);
+        let row = ui
+            .agent_hit_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, id)| id.as_str() == "spawn-b")
+            .map(|(y, _)| *y)
+            .expect("the second agent row has no click hit");
+        ui.on_mouse(MouseHint::Down(0, row));
+        let opened = frame(&ui);
+        assert!(
+            opened.contains("agent 2/2") && opened.contains("AGENT_B_MARK"),
+            "a click on agent B's row did not open its transcript: \n{opened}"
+        );
+        assert!(
+            ui.selection.lock().unwrap().is_none(),
+            "an agent-row click also started a text selection"
         );
     }
 
