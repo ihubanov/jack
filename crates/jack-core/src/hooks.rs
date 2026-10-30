@@ -1457,7 +1457,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = session_hooks(&home, &cwd, &[plugin.clone()]);
+        let config = session_hooks(&home, &cwd, std::slice::from_ref(&plugin));
         let outcomes = jack_hooks::run_command_hooks(
             config.for_event(PRE_TOOL_USE),
             &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
