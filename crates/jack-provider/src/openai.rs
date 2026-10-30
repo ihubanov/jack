@@ -850,12 +850,10 @@ mod tests {
         assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
         assert!(turn.stripped_markup);
         assert!(!turn.malformed_markup);
+        // Every recognised tag opens with `<`, so any `<` left in a text block is a fragment.
         for block in &turn.blocks {
             if let ContentBlock::Text { text } = block {
-                for needle in ["<invoke", "</invoke>", "<parameter", "</parameter>", "function_calls"]
-                {
-                    assert!(!text.contains(needle), "markup leaked into stored text: {text:?}");
-                }
+                assert!(!text.contains('<'), "markup leaked into stored text: {text:?}");
             }
         }
         let call = turn
@@ -868,10 +866,11 @@ mod tests {
             .expect("the markup call is recovered as a tool_use block");
         assert_eq!(call.0, "read");
         assert_eq!(call.1, &json!({ "path": "crates/jack-core/src/agent.rs" }));
-        assert!(
-            !turn.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains('<'))),
-            "no fragment of the span may remain, even as a bare tag opener"
-        );
+        let leftover = turn.blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => text.contains('<'),
+            _ => false,
+        });
+        assert!(!leftover, "no fragment of the span may remain, even as a bare tag opener");
     }
 
     /// #398 replay of the **reported** leak: the reply tail is a bare `</parameter>` fragment.
@@ -891,7 +890,10 @@ mod tests {
             "the observed fragments must never be stored as text: {:?}",
             turn.blocks
         );
-        assert!(matches!(&turn.blocks[0], ContentBlock::Text { text } if text.contains("kledger")));
+        match &turn.blocks[0] {
+            ContentBlock::Text { text } => assert!(text.contains("kledger")),
+            other => panic!("expected text, got {other:?}"),
+        }
     }
 
     #[test]
