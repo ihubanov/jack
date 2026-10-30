@@ -394,6 +394,28 @@ mod tests {
         }
     }
 
+    /// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child
+    /// Jack killed becomes a zombie until its reaper runs, and a zombie is gone for our purposes.
+    #[cfg(target_os = "linux")]
+    fn process_is_gone(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true; // no table entry at all
+        };
+        // `pid (comm) S ...` — `comm` may itself contain spaces and parens, so the state is the
+        // first token AFTER the last `)`.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        matches!(rest.split_whitespace().next(), Some("Z") | Some("X"))
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_is_gone(pid: i32) -> bool {
+        // No `/proc` on macOS: a live table entry is treated as survival (today's behaviour).
+        // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
+        unsafe { libc::kill(pid, 0) == -1 }
+    }
+
     #[tokio::test]
     async fn a_descendant_holding_the_pipe_does_not_block_the_call() {
         // #396: the operator's ^D hung because a shell line like `cmd &` leaves a descendant
@@ -438,16 +460,69 @@ mod tests {
                 .trim()
                 .parse()
                 .expect("numeric pid");
-            // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            // A SIGKILLed, not-yet-reaped descendant is a zombie: signal 0 still answers 0, but
+            // it is not running. `process_is_gone` reads the state instead (#410).
             assert!(
-                !alive,
+                process_is_gone(pid),
                 "the descendant `sleep 30` must not outlive the call (pid {pid})"
             );
             let _ = std::fs::remove_file(&pid_file);
         }
         // Non-unix: the bounded drain is the same code path, but the group kill that ends the
         // descendant is unix-only, so the assertion above is skipped rather than faked.
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_liveness_predicate_distinguishes_a_zombie_from_a_running_process() {
+        // #410: the old assertion used `kill(pid, 0) == 0`, which also succeeds on a zombie.
+        // This proves the new predicate discriminates: while the child runs it reports alive;
+        // after SIGKILL, with the child un-reaped, it reports gone even though the raw signal-0
+        // probe still answers alive.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn `sleep 30`");
+        let pid = child.id() as i32;
+
+        assert!(
+            !process_is_gone(pid),
+            "a running `sleep 30` must not be reported gone (pid {pid})"
+        );
+        // SAFETY: signal 0 only probes existence; the child is still running here.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the raw probe sees the running child (pid {pid})"
+        );
+
+        child.kill().expect("SIGKILL the child");
+        // Deliberately do NOT reap (`wait`): the child stays a zombie and its `/proc` entry
+        // persists, so this is a stable state, not a race with a reaper.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the SIGKILLed child never became a zombie (pid {pid})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The discriminating claim, read at one instant: the new predicate says gone, the old
+        // probe still says alive. A green here without this pair would not test the defect.
+        assert!(
+            process_is_gone(pid),
+            "the zombie must be reported gone (pid {pid})"
+        );
+        // SAFETY: signal 0 only probes existence; the zombie has not been reaped.
+        let raw_alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            raw_alive,
+            "the un-reaped zombie must still answer the raw signal-0 probe (pid {pid})"
+        );
+
+        // Reap, so the zombie does not outlive the test.
+        let _ = child.wait();
     }
 
     #[tokio::test]
