@@ -27,7 +27,14 @@
 //! - **The sentinel counts attachers.** Each Jack that attaches records itself (its `pid` **and**
 //!   its process `starttime`) in the sentinel's `attachers` list.
 //! - **On exit, the LAST live attacher stops the node and removes the sentinel** ([`detach_on_exit`],
-//!   called once from `main`), reaping the child it started with `kill` + `wait` (#218 item 3).
+//!   called once from `main`), reaping the child it started with `kill` + `wait` (#218 item 3) —
+//!   **except while the node is still in first-time setup (#364)**: a brand-new node admits its
+//!   companion only after app-v24 activates (~200 blocks after genesis), and a short `jack -p`
+//!   turn ends seconds into that climb, so stopping it restarted the climb from a handful of
+//!   blocks every time and memory never landed. The last attacher now drops its claim and leaves
+//!   the node running until the node itself reports the companion admitted; the node's own
+//!   pending-plan pump advances the chain with no client attached. The hold is bounded by
+//!   [`SETUP_CAP_SECS`] and every not-yet-active turn reports the node's real block height.
 //! - **A dead attacher's claim AGES OUT.** Liveness is `pid` **plus** `starttime` (Linux
 //!   `/proc/<pid>/stat` field 22; macOS the Mach process start time, #357 S3), so a RECYCLED pid
 //!   never counts and a Jack that was **SIGKILLed** — which runs no
@@ -567,17 +574,58 @@ const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
 const VENDORED_AGENT_CLEARANCE: &str = "1";
 
-/// The one-time startup-grace message (#335). A brand-new node admits the companion only after
-/// app-v24 activates (~height 204, ~13 min after genesis), so SAGE tools answer with THIS instead
-/// of looking like a Root/authorisation failure until the window passes.
-pub(crate) const STARTUP_GRACE_MSG: &str = "SAGE is still starting (one-time, ~13 min)";
+/// The one-time first-time-setup headline (#335/#364). A brand-new node admits the companion only
+/// after app-v24 activates, so SAGE tools answer with THIS instead of looking like a
+/// Root/authorisation failure while it climbs. [`startup_grace_message`] adds the live block
+/// height; the const stays as the stable phrase the tests pin and the fallback when no height is
+/// observable.
+pub(crate) const STARTUP_GRACE_MSG: &str = "SAGE is still starting (one-time, ~16 min)";
 
-/// The grace fence: a little over the measured ~13 min, so a slow first chain still fits.
-const STARTUP_GRACE_SECS: u64 = 15 * 60;
+/// Hard ceiling on first-time setup. The pinned node's pending-plan pump advances one block every
+/// 5 s (`cmd/sage-gui/upgrade_pump.go`, `defaultPumpInterval`) and app-v24 activates 200 blocks
+/// after the plan is proposed (`internal/abci/app.go`, `defaultUpgradeDelayBlocks`), so ~17 min is
+/// the expected climb. 30 min leaves room for a slow chain and still bounds a node that will never
+/// activate.
+const SETUP_CAP_SECS: u64 = 30 * 60;
 
-/// Whether `age_secs` since the fresh bootstrap is still inside the pre-activation window.
-fn within_startup_grace(age_secs: u64) -> bool {
-    age_secs < STARTUP_GRACE_SECS
+/// Probe timeout for the two loopback reads. Both are tiny JSON answers from the node Jack started;
+/// a slow answer is "not observable", never a reason to hang a turn.
+const SETUP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// The first-time-setup state of Jack's node, as the node itself reports it.
+///
+/// The pinned node (v11.23.23) exposes exactly two observables, both read in its own source rather
+/// than invented here:
+/// * `GET /ready` on the REST listener — `api/rest/server.go:731`, unauthenticated (it is in the
+///   auth allowlist, `api/rest/middleware/auth.go:88`). Its `vendored_agent` block reports
+///   `state: "waiting_for_app_v24"` until app-v24 activates, then `state: "ready"`
+///   (`cmd/sage-gui/node.go:938`, `cmd/sage-gui/vendored_appv24_readiness.go:9`).
+/// * `GET /status` on the CometBFT RPC listener — the standard
+///   `result.sync_info.latest_block_height` (a string), the number the live report read as
+///   "height 8".
+///
+/// Reading these is what makes progress `block N` and readiness "the companion is admitted",
+/// instead of a wall-clock guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupState {
+    /// The companion is admitted: memory writes are accepted.
+    Active,
+    /// The node is still climbing to app-v24; the companion is deliberately not admitted yet.
+    Waiting,
+    /// The node refused its own first-party companion — a real failure, not a wait.
+    Blocked,
+    /// The node answered, but with a body that reports no first-time-setup verdict at all — a
+    /// foreign or legacy responder. UNOBSERVABLE, never [`Self::Waiting`]: reading "no answer"
+    /// as "still activating" held a node Jack did not start open forever (measured by
+    /// `sage_later_agent`'s stand-in: attachers dropped to 0 with the pid alive for 60 s).
+    Unknown,
+}
+
+/// [`SetupState`] plus the chain height when the node reports one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetupProgress {
+    pub state: SetupState,
+    pub height: Option<u64>,
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before it).
@@ -588,19 +636,200 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// #335: is the companion still waiting for app-v24 activation? True only for a node Jack
-/// bootstrapped itself (the sentinel records `bootstrap_at`) and only inside the grace window.
+/// The `vendored_agent` state inside a `GET /ready` body. Pure, so the shapes are unit-tested
+/// against the literal JSON the pinned node emits.
+fn parse_ready(body: &serde_json::Value) -> SetupState {
+    let vendored = body.get("vendored_agent");
+    let required = vendored
+        .and_then(|v| v.get("required"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let state = vendored
+        .and_then(|v| v.get("state"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if required {
+        return match state {
+            "ready" => SetupState::Active,
+            "blocked" => SetupState::Blocked,
+            // "waiting_for_app_v24" and "checking" are both "not admitted yet".
+            _ => SetupState::Waiting,
+        };
+    }
+    // No first-party companion configured (a legacy/ordinary home): there is no activation gate to
+    // wait for, so the node's overall verdict is the answer. "degraded" still serves writes.
+    match body.get("status").and_then(serde_json::Value::as_str) {
+        Some("ready" | "degraded") => SetupState::Active,
+        // `not_ready` is still a verdict, i.e. a node that reports setup-shaped progress.
+        Some(_) => SetupState::Waiting,
+        // NO verdict at all: a foreign/unknown responder, not a node mid-activation. Only a body
+        // WITHOUT a status key reaches this arm (the stand-in node's task-list JSON does), and
+        // treating it as `Waiting` armed the teardown hold on a node Jack never bootstrapped.
+        None => SetupState::Unknown,
+    }
+}
+
+/// `latest_block_height` out of a CometBFT `GET /status` body. CometBFT encodes it as a STRING;
+/// accept a number too so a future encoder change is not read as "no height".
+fn parse_height(body: &serde_json::Value) -> Option<u64> {
+    let h = body
+        .get("result")?
+        .get("sync_info")?
+        .get("latest_block_height")?;
+    h.as_u64()
+        .or_else(|| h.as_str().and_then(|s| s.parse().ok()))
+        .filter(|n| *n > 0)
+}
+
+/// A minimal loopback `GET` returning the parsed JSON body, or `None` on any failure. Hand-rolled
+/// over `TcpStream` for the same reason `jack-sage`'s wire is: these are two fixed loopback probes
+/// and pulling an HTTP client into the CLI for them is not worth a dependency.
+fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    let sock: SocketAddr = addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                // Both bodies are a few hundred bytes; this is a runaway guard, not a size limit.
+                if raw.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.trim_start_matches('\r')
+            .trim_start_matches('\n')
+            .to_string()
+    };
+    serde_json::from_str(body.trim()).ok()
+}
+
+/// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
+/// size the response, so `/status` may arrive chunked where `/ready` does not.
+fn dechunk(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        if after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+/// Ask the node Jack started what its first-time setup state is. `None` means UNOBSERVABLE (no
+/// sentinel, or the node did not answer) — never "ready".
+pub(crate) fn setup_progress(home: &Path) -> Option<SetupProgress> {
+    let sentinel = read_sentinel_json(home)?;
+    let addr = sentinel.get("addr").and_then(serde_json::Value::as_str)?;
+    let state = parse_ready(&http_get_json(addr, "/ready", SETUP_PROBE_TIMEOUT)?);
+    let height = sentinel
+        .get("ports")
+        .and_then(|p| p.get("cmt_rpc"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|port| {
+            http_get_json(&format!("127.0.0.1:{port}"), "/status", SETUP_PROBE_TIMEOUT)
+        })
+        .as_ref()
+        .and_then(parse_height);
+    Some(SetupProgress { state, height })
+}
+
+/// #364: the node Jack bootstrapped is still in first-time setup, and the sentinel is young enough
+/// for that to be plausible. This is the ONE predicate behind both the "still starting" message
+/// and the teardown hold, so the two can never disagree.
+fn first_setup_pending(home: &Path) -> Option<SetupProgress> {
+    let sentinel = read_sentinel_json(home)?;
+    let at = sentinel.get("bootstrap_at")?.as_u64()?;
+    if !setup_window_open(at, unix_now()) {
+        return None;
+    }
+    let progress = setup_progress(home)?;
+    (progress.state == SetupState::Waiting).then_some(progress)
+}
+
+/// Is a bootstrap begun at `bootstrap_at` still inside the bounded setup window at `now`? Pure so
+/// the bound is a test, not a hope: past it the node is a stuck install, not a "still starting"
+/// one, and the message must stop claiming otherwise.
+fn setup_window_open(bootstrap_at: u64, now: u64) -> bool {
+    now.saturating_sub(bootstrap_at) < SETUP_CAP_SECS
+}
+
+/// #335/#364: is the companion still waiting for app-v24 activation? True only for a node Jack
+/// bootstrapped itself and only while the NODE says it is waiting — not a wall clock.
 pub(crate) fn startup_grace_active() -> bool {
-    let Some(home) = sage_home() else {
-        return false;
-    };
-    let Some(v) = read_sentinel_json(&home) else {
-        return false;
-    };
-    let Some(at) = v.get("bootstrap_at").and_then(serde_json::Value::as_u64) else {
-        return false;
-    };
-    within_startup_grace(unix_now().saturating_sub(at))
+    sage_home()
+        .as_deref()
+        .and_then(first_setup_pending)
+        .is_some()
+}
+
+/// The user-facing first-time-setup line, carrying the node's REAL block height when it reports
+/// one. `None` when the node is ready, not Jack's, or not observable.
+///
+/// Gated to its callers' features (`interactive` is `tui`, `turn` is `live-transport`): with
+/// neither compiled in there is no surface that prints it, and the default clippy build would
+/// (correctly) call it dead code.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn first_setup_notice() -> Option<String> {
+    let home = sage_home()?;
+    let progress = first_setup_pending(&home)?;
+    Some(match progress.height {
+        Some(height) => format!(
+            "SAGE first-time setup: block {height}. The node is still starting (one-time, \
+             ~16 min); facts are NOT stored until it completes."
+        ),
+        None => "SAGE first-time setup: the node is still starting (one-time, ~16 min); facts \
+                 are NOT stored until it completes."
+            .to_string(),
+    })
+}
+
+/// The message a refused SAGE tool gets while first-time setup is pending — the const plus the
+/// live height, so the model and the user see progress rather than an open-ended wait.
+pub(crate) fn startup_grace_message() -> String {
+    grace_message_for(sage_home().as_deref().and_then(first_setup_pending))
+}
+
+/// Pure form of [`startup_grace_message`], so the wording is a test rather than a function of
+/// whatever HOME the test process happens to have.
+fn grace_message_for(progress: Option<SetupProgress>) -> String {
+    match progress {
+        Some(SetupProgress {
+            height: Some(h), ..
+        }) => format!(
+            "{STARTUP_GRACE_MSG} (first-time setup: block {h}); memories are NOT stored yet"
+        ),
+        _ => format!("{STARTUP_GRACE_MSG}; memories are NOT stored yet"),
+    }
 }
 
 /// Create `dir` owner-only (0700), whatever the umask. SAGE's fresh-layout check refuses a
@@ -1056,6 +1285,20 @@ pub(crate) fn detach_on_exit() {
     let mut live = live_attachers(&v);
     live.retain(|a| a != &me);
     if live.is_empty() {
+        // #364: a short `jack -p` turn would otherwise stop the node seconds after genesis and the
+        // chain would never reach app-v24 (each turn restarts the climb from a few blocks). While
+        // first-time setup is pending, drop the claim but KEEP the node and its sentinel running;
+        // the node's own pending-plan pump climbs to activation without a client attached, and the
+        // next turn attaches to the same brain. Normal teardown resumes the moment the node reports
+        // the companion admitted (or the setup cap expires, or the node stops answering).
+        if first_setup_pending(&home).is_some() {
+            let mut obj = into_object(v);
+            obj.insert("attachers".into(), serde_json::Value::Array(Vec::new()));
+            let _ = write_sentinel_json(&home, &serde_json::Value::Object(obj));
+            // This process is exiting; the child was spawned stdio-null with no parent-death
+            // signal (#260), so it survives on its own until the next attacher's exit.
+            return;
+        }
         stop_locked(&home, &v);
     } else {
         let mut obj = into_object(v);
@@ -1834,17 +2077,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #335: the pre-activation grace is bounded, and the message is the one the issue pins.
+    /// #364: the wait is bounded, and every surface says the fact was NOT stored — the whole
+    /// defect was that "still starting" was silent and read as an ordinary empty brain.
     #[test]
-    fn the_startup_grace_window_is_bounded_and_names_the_wait() {
+    fn the_first_setup_window_is_bounded_and_names_the_wait() {
         assert_eq!(
             STARTUP_GRACE_MSG,
-            "SAGE is still starting (one-time, ~13 min)"
+            "SAGE is still starting (one-time, ~16 min)"
         );
-        assert!(within_startup_grace(0));
-        assert!(within_startup_grace(12 * 60));
-        assert!(!within_startup_grace(15 * 60));
-        assert!(!within_startup_grace(STARTUP_GRACE_SECS + 1));
+        assert!(setup_window_open(1_000, 1_000));
+        assert!(setup_window_open(1_000, 1_000 + SETUP_CAP_SECS - 1));
+        assert!(!setup_window_open(1_000, 1_000 + SETUP_CAP_SECS));
+        assert!(!setup_window_open(1_000, 1_000 + SETUP_CAP_SECS + 1));
+        // The message must never imply the fact landed: that read is the bug.
+        let msg = grace_message_for(None);
+        assert!(msg.starts_with(STARTUP_GRACE_MSG), "got {msg:?}");
+        let with_height = grace_message_for(Some(SetupProgress {
+            state: SetupState::Waiting,
+            height: Some(8),
+        }));
+        assert!(
+            with_height.contains("block 8"),
+            "the wait must carry the real height, got {with_height:?}"
+        );
+        assert!(
+            msg.to_ascii_lowercase().contains("not stored"),
+            "the wait must say the memory was NOT stored, got {msg:?}"
+        );
+    }
+
+    /// #364: the readiness shapes are the pinned node's own, lifted from its source
+    /// (`cmd/sage-gui/vendored_appv24_readiness.go`, `api/rest/middleware/auth.go`). Reading them
+    /// wrong in EITHER direction is a bug: "waiting" must not read as ready (silent drop), and
+    /// "ready" must not read as waiting (a permanent false stall).
+    #[test]
+    fn parse_ready_reads_the_pinned_nodes_vendored_states() {
+        let waiting = serde_json::json!({
+            "status": "not_ready",
+            "vendored_agent": {"checked": true, "required": true, "ok": false,
+                               "state": "waiting_for_app_v24"},
+        });
+        assert_eq!(parse_ready(&waiting), SetupState::Waiting);
+
+        let checking = serde_json::json!({
+            "status": "not_ready",
+            "vendored_agent": {"checked": false, "required": true, "ok": false,
+                               "state": "checking"},
+        });
+        assert_eq!(parse_ready(&checking), SetupState::Waiting);
+
+        let ready = serde_json::json!({
+            "status": "ready",
+            "vendored_agent": {"checked": true, "required": true, "ok": true, "state": "ready"},
+        });
+        assert_eq!(parse_ready(&ready), SetupState::Active);
+
+        let blocked = serde_json::json!({
+            "status": "not_ready",
+            "vendored_agent": {"checked": true, "required": true, "ok": false, "state": "blocked"},
+        });
+        assert_eq!(parse_ready(&blocked), SetupState::Blocked);
+
+        // A legacy/ordinary node configures no first-party companion: there is no activation gate,
+        // so its overall verdict decides — and "degraded" still serves writes.
+        let legacy_ready = serde_json::json!({"status": "ready"});
+        assert_eq!(parse_ready(&legacy_ready), SetupState::Active);
+        let legacy_degraded = serde_json::json!({"status": "degraded"});
+        assert_eq!(parse_ready(&legacy_degraded), SetupState::Active);
+        let legacy_down = serde_json::json!({"status": "not_ready"});
+        assert_eq!(parse_ready(&legacy_down), SetupState::Waiting);
+    }
+
+    /// #364 regression: a node that answers with JSON but carries NO readiness verdict is
+    /// UNOBSERVABLE, not "still activating". Measured: `sage_later_agent`'s stand-in answers every
+    /// GET with its task-list body, so `parse_ready` read `Waiting` and `detach_on_exit` held that
+    /// node open with `attachers: []` — the test saw `Some((pid, 0))` until its 60 s deadline.
+    #[test]
+    fn parse_ready_treats_a_body_with_no_verdict_as_unobservable() {
+        let stand_in = serde_json::json!({
+            "returned": 0, "total": 0, "scan_capped": false, "tasks": [],
+        });
+        assert_eq!(parse_ready(&stand_in), SetupState::Unknown);
+        // An empty object is the same case: no verdict, no hold.
+        assert_eq!(parse_ready(&serde_json::json!({})), SetupState::Unknown);
+    }
+
+    /// #364: CometBFT encodes `latest_block_height` as a STRING; a number is accepted too so an
+    /// encoder change cannot silently turn the progress line into "height unknown".
+    #[test]
+    fn parse_height_reads_the_cometbft_status_shape() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": -1,
+            "result": {"node_info": {"moniker": "jack"},
+                       "sync_info": {"latest_block_height": "8", "catching_up": false}},
+        });
+        assert_eq!(parse_height(&body), Some(8));
+        let numeric = serde_json::json!({"result": {"sync_info": {"latest_block_height": 204}}});
+        assert_eq!(parse_height(&numeric), Some(204));
+        assert_eq!(
+            parse_height(&serde_json::json!({"result": {"sync_info": {}}})),
+            None
+        );
+        // Height 0 is "no block yet", not a progress number to print.
+        let zero = serde_json::json!({"result": {"sync_info": {"latest_block_height": "0"}}});
+        assert_eq!(parse_height(&zero), None);
+    }
+
+    /// #364: `/status` may arrive chunked where `/ready` does not (Go sizes small JSON, streams
+    /// chunked when it cannot). A body left framed would parse as garbage and read as "unknown".
+    #[test]
+    fn dechunk_decodes_a_chunked_body() {
+        let body = "5\r\n{\"a\":\r\n3\r\n1}\n\r\n0\r\n\r\n";
+        assert_eq!(dechunk(body), "{\"a\":1}\n");
+    }
+
+    /// #364: the probe really answers over a socket — the parsing tests above would pass with a
+    /// `http_get_json` that never sent a request.
+    #[test]
+    fn http_get_json_reads_a_loopback_json_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(request.starts_with("GET /ready "), "got {request:?}");
+            let body = r#"{"status":"not_ready"}"#;
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let got = http_get_json(&addr.to_string(), "/ready", Duration::from_secs(2));
+        server.join().unwrap();
+        assert_eq!(
+            got,
+            Some(serde_json::json!({"status": "not_ready"})),
+            "a 503 with a JSON body is still the node's answer, not a probe failure"
+        );
     }
 
     /// #335: the wipe prunes the node's per-identity records but keeps `agents/jack/agent.key`.

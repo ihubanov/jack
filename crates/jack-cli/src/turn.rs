@@ -982,6 +982,12 @@ async fn prepare(
     if let Some(notice) = crate::sage::startup_notice() {
         eprintln!("{notice}");
     }
+    // #364: a fresh node spends its first ~16 min climbing to app-v24, and until it gets there
+    // every fact is refused. Say so on EVERY not-yet-active turn, with the node's real block
+    // height — the old wall-clock grace was silent here and expired before the chain was ready.
+    if let Some(progress) = crate::sage_node::first_setup_notice() {
+        eprintln!("{progress}");
+    }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 

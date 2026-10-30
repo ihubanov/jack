@@ -536,6 +536,14 @@ impl TurnObserver for HookTurnObserver {
             call_id,
         );
     }
+
+    /// #364: `-p` draws no UI and prints only the assistant's final text, so a turn-end memory
+    /// FAILURE — the facts were staged and then dropped — was invisible on exactly the path that
+    /// creates fresh nodes. A harness `notice` is user-facing prose, not model text, so stderr is
+    /// its channel here.
+    fn notice(&self, text: &str) {
+        eprintln!("{text}");
+    }
 }
 
 #[cfg(test)]

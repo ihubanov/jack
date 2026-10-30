@@ -559,7 +559,13 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // The stand-in records HTTP REQUESTS, not bare TCP connections: a liveness probe
     // (`addr_answers` connects and drops the socket) carries no request line and is not a
     // request. Counting connections is what made this assertion read `<none>` for correct
-    // behaviour — the product never sent an unsigned request.
+    // behaviour.
+    //
+    // #364: the ONE request the product sends unsigned is `GET /ready`. That route is in the
+    // node's unauthenticated allowlist by design (`api/rest/server.go:731`) and is the setup
+    // probe that runs BEFORE the agent registers, so it cannot carry an identity — it is not a
+    // second identity and must not be read as one. Every OTHER request must carry the one id.
+    const UNSIGNED_BY_DESIGN: [&str; 1] = ["/ready"];
     let requests = recorded_requests(&io.record);
     let board_reads: Vec<_> = requests
         .iter()
@@ -569,9 +575,17 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         board_reads.len() >= 2,
         "one board read per session; saw:\n{requests:?}"
     );
+    let identity_bearing: Vec<_> = requests
+        .iter()
+        .filter(|(_, path, _)| !UNSIGNED_BY_DESIGN.contains(&path.as_str()))
+        .collect();
     assert!(
-        requests.iter().all(|(_, _, seen)| seen == &id),
-        "both sessions must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
+        !identity_bearing.is_empty(),
+        "the registration and board reads must be recorded; saw:\n{requests:?}"
+    );
+    assert!(
+        identity_bearing.iter().all(|(_, _, seen)| seen == &id),
+        "every identity-bearing request must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
     );
 
     // The node was torn down by the LAST attacher, not by B leaving.
