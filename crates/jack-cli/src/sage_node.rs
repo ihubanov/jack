@@ -1885,8 +1885,8 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = spawn_detached(&mut node_cmd)
-        .map_err(|e| format!("start {}: {e}", bin.display()))?;
+    let child =
+        spawn_detached(&mut node_cmd).map_err(|e| format!("start {}: {e}", bin.display()))?;
 
     // The sentinel is the ownership record: only a node Jack started has one, and it records the
     // address Jack CHOSE — the source of truth for `node_url`/`addr_answers` thereafter. #218 adds
