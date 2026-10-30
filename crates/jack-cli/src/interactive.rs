@@ -2367,6 +2367,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
+#[allow(clippy::too_many_arguments)]
 fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
