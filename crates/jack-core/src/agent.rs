@@ -5261,7 +5261,9 @@ mod tests {
                 // exists to count can be observed. Derived from the constants — a literal here
                 // silently went stale when the budget was raised from 20 to 40.
                 max_turns: Some(
-                    crate::read_budget::READ_ONLY_BUDGET + crate::read_budget::REFUSAL_LIMIT + 2,
+                    crate::read_budget::READ_ONLY_BUDGET as u32
+                        + crate::read_budget::REFUSAL_LIMIT as u32
+                        + 2,
                 ),
                 ..Default::default()
             },
