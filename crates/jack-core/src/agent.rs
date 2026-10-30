@@ -755,6 +755,12 @@ impl LastTurnFacts {
     }
 }
 
+/// #384: the one-shot nudge sent when a fresh prompt's final reply carried only whitespace. The
+/// user asked for an answer and got none, so the model gets exactly one chance to give one.
+const BLANK_REPLY_RETRY: &str = "[blank-reply] Your last message carried no text — only \
+whitespace. The user asked you a question and is waiting for the answer: write it now, in plain \
+text.";
+
 /// #193: a turn that ended (`EndTurn`) but whose final assistant message carried **zero content
 /// blocks** — the silent-dead-path shape. Such a turn is indistinguishable from a real answer
 /// unless it is refused, so it is never reported as a success.
@@ -769,6 +775,9 @@ pub enum EmptyTurn {
     NoModel,
     /// (b) A model WAS configured but the stream still ended with zero content blocks.
     NoContent,
+    /// (c) #384: the model answered with a text block that carries only whitespace (a lone `\n`
+    /// was the observed shape). It is not an answer, so the turn must not read as one.
+    BlankReply,
 }
 
 impl EmptyTurn {
@@ -783,6 +792,9 @@ impl EmptyTurn {
             }
             EmptyTurn::NoContent => {
                 "model produced no content: the stream ended with zero content blocks"
+            }
+            EmptyTurn::BlankReply => {
+                "model returned an empty reply: the final message carried only whitespace"
             }
         }
     }
@@ -857,21 +869,46 @@ impl RunResult {
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
             return TurnVerdict::NotEndTurn;
         }
-        let empty = self
+        // #384: a final message whose text is only whitespace is not an answer either. The shape
+        // observed on the wire was a lone `\n`: the turn ended `EndTurn` and carried one text
+        // block, so the zero-block check below called it a success and the user was left looking
+        // at a blank screen. Blank and absent are different causes, so they get different names.
+        let final_message = self
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == Role::Assistant)
-            .is_none_or(|message| message.content.is_empty());
-        if !empty {
+            .find(|message| message.role == Role::Assistant);
+        let Some(final_message) = final_message else {
+            return TurnVerdict::Empty(if model.trim().is_empty() {
+                EmptyTurn::NoModel
+            } else {
+                EmptyTurn::NoContent
+            });
+        };
+        if !final_message.content.is_empty() && has_answer_text(&final_message.content) {
             return TurnVerdict::Success;
         }
-        TurnVerdict::Empty(if model.trim().is_empty() {
-            EmptyTurn::NoModel
+        if final_message.content.is_empty() {
+            TurnVerdict::Empty(if model.trim().is_empty() {
+                EmptyTurn::NoModel
+            } else {
+                EmptyTurn::NoContent
+            })
         } else {
-            EmptyTurn::NoContent
-        })
+            TurnVerdict::Empty(EmptyTurn::BlankReply)
+        }
     }
+}
+
+/// #384: whether these blocks carry an actual answer — at least one text block holding something
+/// other than whitespace. A lone `\n` is the shape a blank reply takes on the wire; a block array
+/// of thinking or tool traffic is not an answer on its own.
+#[must_use]
+fn has_answer_text(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        _ => false,
+    })
 }
 
 /// The agent loop, over a provider (plan §5).
@@ -1616,6 +1653,10 @@ impl Agent {
         // on hidden thinking; retry it ONCE so the answer can still exist. Bounded per run, so a
         // model that always over-thinks ends the run instead of looping.
         let mut cap_retried = false;
+        // #384: a final reply carrying only whitespace is not an answer. The model gets exactly one
+        // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
+        // so the renderer can say so instead of leaving a blank screen.
+        let mut blank_retried = false;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -1805,6 +1846,34 @@ impl Agent {
             self.record_tier(&messages);
 
             let calls = tool_calls(&turn.blocks);
+            // #384: a final reply — no tool calls — whose only text is whitespace is not an answer.
+            // The user asked a question and would otherwise be left looking at a blank screen, so
+            // the model gets exactly one nudge to say something. A second blank reply falls through
+            // to the end of the turn, where `verdict` names it `BlankReply` so the CLI can say so.
+            // A turn with ZERO blocks is a different case and keeps its #193 handling (`NoContent`):
+            // the nudge exists for a reply that carried blocks but no readable text.
+            if calls.is_empty()
+                && !turn.blocks.is_empty()
+                && !has_answer_text(&turn.blocks)
+                && !blank_retried
+            {
+                blank_retried = true;
+                jack_provider::debug::log(
+                    "blank-reply cause=whitespace-only-final-message action=retry",
+                );
+                if let Some(obs) = observer {
+                    obs.notice(&format!("{} — retrying once", EmptyTurn::BlankReply.reason()));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: BLANK_REPLY_RETRY.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
             if !calls.is_empty() {
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
@@ -7993,6 +8062,77 @@ mod tests {
         assert_eq!(verdict.subtype(), "success");
         assert_eq!(verdict.exit_code(), 0);
         assert_eq!(verdict.empty_reason(), None);
+    }
+
+    /// #384 — a fresh prompt answered with only whitespace must not end the turn silently. The
+    /// loop nudges the model exactly once, and the answer the user finally sees is the retry's.
+    /// Without the nudge the turn ends on the first (blank) reply and the user sees nothing.
+    #[tokio::test]
+    async fn whitespace_only_final_reply_to_a_fresh_prompt_is_nudged_once() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("   \n\t  "))
+                .with_script(text_turn("ZZ-ANSWER")),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("what is the bug?"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.turns, 2,
+            "a whitespace-only final reply must be retried exactly once"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the retry must actually reach the model"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let shown: String = result
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shown.contains("ZZ-ANSWER"),
+            "the user must be shown the retried answer, got {shown:?}"
+        );
+        assert_eq!(result.verdict("some-model"), TurnVerdict::Success);
+    }
+
+    /// #384 negative control — the nudge is ONE turn, not a loop. A second whitespace-only reply
+    /// ends the turn named `BlankReply` (non-zero exit, non-`success` subtype) so the caller can
+    /// surface a reason instead of a blank screen.
+    #[tokio::test]
+    async fn a_second_whitespace_only_reply_is_named_blank_not_success() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(" "))
+                .with_script(text_turn("\n\t")),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("what is the bug?"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.turns, 2, "exactly one nudge, never a retry loop");
+        assert_eq!(provider.requests().len(), 2);
+        let verdict = result.verdict("some-model");
+        assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::BlankReply));
+        assert_ne!(verdict.subtype(), "success");
+        assert_ne!(verdict.exit_code(), 0);
+        assert!(
+            verdict.empty_reason().is_some(),
+            "a named reason is what lets the CLI replace the blank screen"
+        );
     }
 
     #[tokio::test]
