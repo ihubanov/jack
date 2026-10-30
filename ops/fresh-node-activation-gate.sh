@@ -55,7 +55,7 @@ refuse() { tok "FRESH-NODE: REFUSED — $1"; exit 4; }
 # --- node-state probe + classifiers (defined early so --self-test can grade them without a node) ---
 # The node's OWN state: sentinel on disk, `GET /ready` (vendored_agent verdict) and `GET /status`
 # (CometBFT height). Prints one JSON line; `sentinel:false` means unobservable, never "ready".
-# A non-2xx answer with a JSON body IS the answer (#356): a pre-activation node says 503 +
+# A non-2xx answer with a JSON body IS the answer (#403): a pre-activation node says 503 +
 # `{"vendored_agent":{"state":"waiting_for_app_v24"}}`, and only an unreadable body is unobservable.
 # An explicit path argument exists only for --self-test; the run always uses $SENTINEL.
 probe_node() {
@@ -88,7 +88,7 @@ def get(url):
         with urllib.request.urlopen(url, timeout=2) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        # #356: a non-2xx with a JSON body is still the node's ANSWER, not a probe failure.
+        # #403: a non-2xx with a JSON body is still the node's ANSWER, not a probe failure.
         # A pre-activation node answers /ready 503 + JSON (sage_node.rs's own contract: "a 503
         # with a JSON body is still the node's answer"), and jack's http_get_json parses it
         # regardless of status. urlopen raises before the body is read, so the old code turned
@@ -160,7 +160,7 @@ self_test() {
 
     # start_fake <ready-json> <status-json> [ready-code] — a loopback server so the probe's HTTP
     # path is real. The optional third argument sets /ready's HTTP status (default 200), so the
-    # pre-activation 503 shape is exercised as the node actually sends it (#356).
+    # pre-activation 503 shape is exercised as the node actually sends it (#403).
     start_fake() {
         printf '%s' "$1" > "$st/fake-ready.json"
         printf '%s' "$2" > "$st/fake-status.json"
@@ -260,7 +260,7 @@ PY
     say "  probe[ready@abc] parsed: $p"
     expect "non-numeric height -> height" "$(pfield "$p" height)" ""
 
-    # 8. #356 — a pre-activation node's 503 + JSON body IS the answer. Before this arm existed the
+    # 8. #403 — a pre-activation node's 503 + JSON body IS the answer. Before this arm existed the
     # probe accepted only 2xx, so `state` was permanently empty and the hold arm refused on every
     # host. This arm fails against the old 2xx-only probe and passes only when the body is parsed.
     stop_fake
