@@ -10,10 +10,24 @@
 #
 #   ops/arm-eligible-mrs.sh            # arm every eligible open MR
 #   ops/arm-eligible-mrs.sh --dry-run  # list what it WOULD arm; change nothing
+#   ops/arm-eligible-mrs.sh --check-staleness  # is the copy being RUN main's copy? (arms nothing)
+#
+# THE RULEBOOK CHECKS ITSELF (follow-up to #411). A reconciler running an OLD copy of itself is not a weaker
+# guard — it is a DIFFERENT rulebook, and only the copy that actually executes decides what gets
+# armed. Measured 2026-10-30: the laptop cron executes the shared checkout's copy, which sat six
+# days behind main and predated the Draft-scope guard, so arming !933 (Draft-scoped green, no
+# release-inputs row ever created) was legal on the copy that ran even though main forbade it.
+# Refreshing that checkout is a one-command fix but not a fix for the CLASS: the next guard would
+# go stale in exactly the same way. So at startup this script compares itself, byte for byte,
+# against main's copy and REFUSES TO ARM when they differ (or when main's copy cannot be read).
 #
 # Run it on a schedule (cron/systemd timer) AND by hand each sweep.
 set -euo pipefail
+# The path of the copy that is actually EXECUTING: after the `cd` below, `$0` may be relative and
+# `dirname $0` resolves against the repo root — i.e. to a different file than this one.
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
+export ARM_MRS_SELF="$SELF"
 exec python3 - "$@" <<'PY'
 import sys, subprocess, json, time, os, re
 sys.path.insert(0, "ops")
@@ -58,6 +72,27 @@ def raw_file(path):
                         "%s/projects/%s%s" % (API, PROJ, path)],
                        capture_output=True, text=True, timeout=30)
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None
+
+
+def self_stale():
+    """Does the copy being EXECUTED differ from main's copy of this file?
+
+    True = stale (refuse to arm), False = current, None = main's copy unreadable.
+    A stale reconciler is not a weaker guard — it is a DIFFERENT rulebook, and its verdicts are
+    made under rules main may have already replaced. The 2026-10-30 incident is exactly that: the
+    copy the cron ran was six days old and had no Draft-scope guard, so it armed !933 on a
+    Draft-scoped green. The comparison is byte-exact against the API, so it cannot rot the way a
+    transcribed commit list can: any difference at all, forward or backward, is "not main's".
+    """
+    want = raw_file("/repository/files/ops%2Farm-eligible-mrs.sh/raw?ref=main")
+    if want is None:
+        return None
+    try:
+        with open(os.environ["ARM_MRS_SELF"], "rb") as f:
+            have = f.read().decode("utf-8", "replace")
+    except (KeyError, OSError):
+        return None
+    return have != want
 
 
 _RI = {}
@@ -149,6 +184,21 @@ TOKEN = os.environ.get("ARM_MRS_TOKEN") or j.token()
 API = os.environ.get("CI_API_V4_URL") or j.API
 PROJ = os.environ.get("CI_PROJECT_ID") or j.PROJECT
 
+if "--check-staleness" in sys.argv:
+    # The operator-facing half: one command, no arming, no disarm, exit 3 unless the copy being
+    # run is main's copy. Exit 2 would collide with curl's usage code, and 0 is reserved for
+    # "current", so a cron wrapper can tell the three states apart.
+    st = self_stale()
+    print("reconciler: %s" % (
+        "STALE — the executed copy is NOT main's copy of ops/arm-eligible-mrs.sh (%s); it would "
+        "arm under a different rulebook. Refresh the checkout the cron runs."
+        % (os.environ.get("ARM_MRS_SELF") or "?")
+        if st else
+        "current — the executed copy is byte-identical to main's copy of ops/arm-eligible-mrs.sh"
+        if st is False else
+        "UNKNOWN — main's copy could not be read (token/API), so staleness cannot be ruled out"))
+    raise SystemExit(0 if st is False else 3)
+
 
 def arm(iid):
     # The token rides in a mode-600 curl -K config, never a `-H` on the command line (fleet rule).
@@ -192,6 +242,23 @@ def pipeline_job_names(pid):
 
 
 j.require_api()
+
+# #411 follow-up — REFUSE TO ARM FROM A STALE RULEBOOK. This runs BEFORE the MR list, so a stale copy
+# arms nothing at all (the by-jack disarm pass included): an old copy's disarms are as
+# untrustworthy as its arms. Fail-closed on an unreadable main, too — "I could not check" is not
+# "I am current", and the next tick (3 min) retries.
+_st = self_stale()
+if _st is None:
+    raise SystemExit("reconciler: cannot read main's copy of ops/arm-eligible-mrs.sh — refusing to "
+                     "arm: an unverifiable rulebook is not a current one.")
+if _st:
+    raise SystemExit("reconciler: STALE — the executed copy (%s) is NOT main's copy of this script, "
+                     "so it would arm under a DIFFERENT rulebook (measured 2026-10-30: a copy six "
+                     "days old predated the Draft-scope guard and armed !933 on a Draft-scoped "
+                     "green). Nothing was armed or disarmed. Refresh the checkout the cron runs, "
+                     "then re-run ('--check-staleness' tests just this)."
+                     % (os.environ.get("ARM_MRS_SELF") or "?"))
+
 mrs = j.gl("/merge_requests?state=opened&per_page=100")
 if mrs is None:
     # NEVER coerce a failed fetch to an empty list: "0 armed, 0 skipped" over a dead API reads
