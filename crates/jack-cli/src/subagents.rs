@@ -741,7 +741,9 @@ mod tests {
                 continue;
             };
             for entry in entries.flatten() {
-                let candidate = entry.path().join("plugins/jack-marketplace/plugins/jack-dev");
+                let candidate = entry
+                    .path()
+                    .join("plugins/jack-marketplace/plugins/jack-dev");
                 if candidate.join("hooks/hooks.json").is_file() {
                     return candidate;
                 }
