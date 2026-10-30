@@ -307,26 +307,31 @@ fn session_hooks(
     config
 }
 
+/// The plugin-root environment variable names a hook command may use. The plugin manifest fixes
+/// them (a plugin addresses its own script as `$<name>/hooks/x.sh`); they are **external contract
+/// identifiers**, not Jack's naming, so they are written once, here.
+const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
+
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///
-/// The shipped plugin configs address their scripts as `${CLAUDE_PLUGIN_ROOT}/hooks/x.sh`; the
-/// reference sets that variable in the hook's environment. Jack does both halves here, where the
-/// root is known:
-/// - **expands** `${CLAUDE_PLUGIN_ROOT}` / `$CLAUDE_PLUGIN_ROOT` and the `JACK_PLUGIN_ROOT`
-///   spellings in the command, and
+/// The shipped plugin configs address their scripts through a plugin-root variable; the observed
+/// CLI sets that variable in the hook's environment. Jack does both halves here, where the root is
+/// known:
+/// - **expands** either spelling of either [`PLUGIN_ROOT_ENVS`] name in the command, and
 /// - **exports** both names as a prefix, so a script that reads the variable itself sees the same
 ///   value.
 ///
 /// Without this the command resolved to a missing file, `/bin/sh` exited non-zero, and the guard
-/// did nothing **silently** — measured on `main` `b161f7d9` (#388 item 2). Expansion is quoting-safe:
-/// the path is single-quoted, so a root with spaces or shell metacharacters cannot retarget the
-/// command.
+/// did nothing **silently** — measured on Jack `main` `b161f7d9` (#388 item 2). Expansion is
+/// quoting-safe: the path is single-quoted, so a root with spaces or shell metacharacters cannot
+/// retarget the command.
 fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
         return;
     };
     let root_text = root.to_string_lossy();
     let quoted = shell_single_quote(&root_text);
+    let [primary, alternate] = PLUGIN_ROOT_ENVS;
     for matchers in layer.0.values_mut() {
         for matcher in matchers.iter_mut() {
             for hook in matcher.hooks.iter_mut() {
@@ -335,7 +340,7 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
                 };
                 let expanded = expand_plugin_root(&command, &root_text);
                 hook.command = Some(format!(
-                    "export CLAUDE_PLUGIN_ROOT={quoted} JACK_PLUGIN_ROOT={quoted}; {expanded}"
+                    "export {primary}={quoted} {alternate}={quoted}; {expanded}"
                 ));
             }
         }
@@ -360,8 +365,8 @@ fn shell_single_quote(text: &str) -> String {
     out
 }
 
-/// Replace `$CLAUDE_PLUGIN_ROOT` / `${CLAUDE_PLUGIN_ROOT}` (and the `JACK_PLUGIN_ROOT` spellings)
-/// in `command` with `root`, single-quoted. Every other `$` is left untouched.
+/// Replace either spelling (`$NAME` / `${NAME}`) of either [`PLUGIN_ROOT_ENVS`] name in `command`
+/// with `root`, single-quoted. Every other `$` is left untouched.
 fn expand_plugin_root(command: &str, root: &str) -> String {
     let quoted = shell_single_quote(root);
     let bytes = command.as_bytes();
@@ -384,7 +389,7 @@ fn expand_plugin_root(command: &str, root: &str) -> String {
                 }
                 (&command[start..end], end)
             };
-            if name == "CLAUDE_PLUGIN_ROOT" || name == "JACK_PLUGIN_ROOT" {
+            if PLUGIN_ROOT_ENVS.contains(&name) {
                 out.push_str(&quoted);
                 i = end;
                 continue;
@@ -1422,26 +1427,39 @@ mod tests {
         );
     }
 
-    /// #388 item 2: a plugin hook addressed as `${CLAUDE_PLUGIN_ROOT}/hooks/x.sh` must actually
-    /// RUN, and its script must see both `CLAUDE_PLUGIN_ROOT` and `JACK_PLUGIN_ROOT`.
+    /// A plugin `hooks.json` whose `PreToolUse`/`Bash` hook runs `hooks/<script>` through the
+    /// primary plugin-root variable — the shape the shipped plugin configs use.
+    fn plugin_pre_tool_hooks_json(script: &str) -> String {
+        let var = PLUGIN_ROOT_ENVS[0];
+        format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"sh ${{{var}}}/hooks/{script}"}}]}}]}}}}"#
+        )
+    }
+
+    /// #388 item 2: a plugin hook addressed through the plugin-root variable must actually RUN,
+    /// and its script must see **both** names.
     ///
-    /// Measured on `main` `b161f7d9`: neither variable was set, so the path resolved to a missing
-    /// file, `/bin/sh` exited non-zero and the guard did nothing — silently. This runs the hook for
-    /// real, so a regression cannot pass by string-matching the rewritten command.
+    /// Measured on Jack `main` `b161f7d9`: neither variable was set, so the path resolved to a
+    /// missing file, `/bin/sh` exited non-zero and the guard did nothing — silently. This runs the
+    /// hook for real, so a regression cannot pass by string-matching the rewritten command.
     #[test]
     fn a_plugin_hook_command_runs_with_its_root_expanded_and_exported() {
         let home = temp_dir("388-expand-home");
         let cwd = temp_dir("388-expand-cwd");
         let plugin = temp_dir("388-expand-plugin");
+        let primary = PLUGIN_ROOT_ENVS[0];
+        let alternate = PLUGIN_ROOT_ENVS[1];
         std::fs::create_dir_all(plugin.join("hooks")).unwrap();
         std::fs::write(
             plugin.join("hooks").join("guard.sh"),
-            "#!/bin/sh\ncat >/dev/null\nprintf 'claude=%s jack=%s\\n' \"$CLAUDE_PLUGIN_ROOT\" \"$JACK_PLUGIN_ROOT\"\n",
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf 'primary=%s alternate=%s\\n' \"${primary}\" \"${alternate}\"\n"
+            ),
         )
         .unwrap();
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"}]}]}}"#,
+            plugin_pre_tool_hooks_json("guard.sh"),
         )
         .unwrap();
 
@@ -1457,7 +1475,7 @@ mod tests {
         let root = plugin.display().to_string();
         assert_eq!(
             stdout.trim(),
-            format!("claude={root} jack={root}"),
+            format!("primary={root} alternate={root}"),
             "both variables must be expanded AND exported"
         );
     }
@@ -1477,7 +1495,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/hooks/deny.sh"}]}]}}"#,
+            plugin_pre_tool_hooks_json("deny.sh"),
         )
         .unwrap();
 
@@ -1492,7 +1510,7 @@ mod tests {
         assert!(gate.notices.is_empty(), "no notice on a clean deny");
     }
 
-    /// #388: a hook that CANNOT run is reported, not silent — and, because the reference's
+    /// #388: a hook that CANNOT run is reported, not silent — and, because the captured run's
     /// fail-open arm is measured (exit 1 ⇒ the tool ran), it does not veto the call by itself.
     #[test]
     fn a_hook_that_cannot_run_is_reported_not_silent() {
@@ -1507,7 +1525,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/hooks/broken.sh"}]}]}}"#,
+            plugin_pre_tool_hooks_json("broken.sh"),
         )
         .unwrap();
 
@@ -1524,8 +1542,13 @@ mod tests {
 
     #[test]
     fn plugin_root_expansion_handles_both_spellings_and_quotes() {
+        let primary = PLUGIN_ROOT_ENVS[0];
         assert_eq!(
-            expand_plugin_root("$CLAUDE_PLUGIN_ROOT/x", "/a b"),
+            expand_plugin_root(&format!("${primary}/x"), "/a b"),
+            "'/a b'/x"
+        );
+        assert_eq!(
+            expand_plugin_root(&format!("${{{primary}}}/x"), "/a b"),
             "'/a b'/x"
         );
         assert_eq!(expand_plugin_root("${JACK_PLUGIN_ROOT}/x", "/r"), "'/r'/x");
@@ -1533,7 +1556,7 @@ mod tests {
         assert_eq!(expand_plugin_root("$HOME/x", "/r"), "$HOME/x");
         // A quote in the root cannot escape the word.
         assert_eq!(
-            expand_plugin_root("${CLAUDE_PLUGIN_ROOT}", "/a'b"),
+            expand_plugin_root(&format!("${{{primary}}}"), "/a'b"),
             "'/a'\\''b'"
         );
     }
