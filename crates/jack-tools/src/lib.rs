@@ -317,6 +317,8 @@ mod webfetch;
 mod websearch;
 mod write;
 
+#[cfg(unix)]
+pub use bash::kill_live_children;
 pub use bash::Bash;
 pub use deferred::{
     capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,

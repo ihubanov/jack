@@ -8518,3 +8518,161 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
         "the queued note must not echo the prompt — the steer appears once, as its user row:\n{grid}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #396 — ^D returns the terminal while a background agent's shell command is still alive.
+//
+// The operator's session hung after ^D: a background agent's shell command was still running 13
+// minutes into the session, and Jack never gave the terminal back. The issue's Done-when is a pty
+// test that starts a background agent running a long shell command, sends ^D, and asserts Jack
+// exits within the bound, the child is gone, and the terminal is restored.
+//
+// This row is that seam, end to end: a REAL forkpty, a real background child agent, a real shell in
+// a real process group, and the operator's own exit key. The command is `sleep 300`, so the bound
+// (15 s) is twenty times shorter than the command's own life — the gate can only pass because the
+// exit path TOOK the group down, never because the command happened to finish. On the un-fixed tree
+// the drain waited on the shell's pipe for its whole life and the runtime joined that worker, so the
+// terminal never came back.
+// ---------------------------------------------------------------------------
+
+/// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child Jack
+/// killed becomes a zombie until its reaper runs, and a zombie holds no pipe. Linux exposes the
+/// state; on macOS (no `/proc`) a live table entry is treated as survival.
+#[cfg(target_os = "linux")]
+fn process_is_gone(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true; // no table entry at all
+    };
+    // `pid (comm) S ...` — `comm` may itself contain spaces and parens, so the state is the first
+    // token AFTER the last `)`.
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    matches!(rest.split_whitespace().next(), Some("Z") | Some("X"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_gone(pid: i32) -> bool {
+    // SAFETY: `kill` takes plain integers; signal 0 only probes for existence.
+    unsafe { libc::kill(pid, 0) == -1 }
+}
+
+#[test]
+fn accept_396_ctrl_d_exits_while_a_background_agents_shell_is_alive() {
+    let _serial = pty_lock();
+    let home = private_home("396-exit-bound");
+    let shell_pid_file = home.join("child-shell.pid");
+    // `$$` is the group leader by construction: `bash.rs` spawns each shell with
+    // `process_group(0)`, and the exit path signals `-pid`. `sleep 300` keeps that group alive,
+    // which is the operator's shape — a long command started by a background agent.
+    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-396",
+                "hold a long command",
+                "Run the long command and stay with it.",
+                "child-396",
+            )),
+            GatewayReply::now(text_turn_body("The job is running in the background.")),
+        ],
+        children: vec![(
+            "child-396".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "call-396",
+                    "Bash",
+                    &serde_json::json!({ "command": command }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("The long command finished.")),
+            ],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "start that long job in the background and report when it finishes",
+    );
+
+    // The child's shell must be OBSERVABLY running before ^D, or the gate measures nothing: wait
+    // for the pid the shell wrote for itself.
+    let read_pid = || -> Option<i32> {
+        std::fs::read_to_string(&shell_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 1)
+    };
+    let started = sess.wait_until(|_| read_pid().is_some());
+    let child_pid = read_pid();
+    assert!(
+        started && child_pid.is_some(),
+        "the background agent's shell never started; lead requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+    let child_pid = child_pid.expect("child shell pid");
+    // SAFETY: signal 0 probes liveness only.
+    assert!(
+        unsafe { libc::kill(child_pid, 0) } == 0,
+        "the background agent's shell (pid {child_pid}) was already gone at ^D — nothing to bind"
+    );
+
+    // The operator's exit key, on the empty composer (§9.5). A live child must not hold it.
+    sess.send(&[0x04]);
+    assert!(
+        sess.wait_exit(15),
+        "^D did not return the terminal within 15 s while a background agent's shell (pid \
+         {child_pid}) was alive (#396) — lead requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+
+    // (1) The child is GONE — the exit path took the process group, not just the direct shell.
+    let gone = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if process_is_gone(child_pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // The exit path NAMES what it stopped. That line is the seam evidence for the mechanism: the
+    // group kill is what freed the terminal, not the command ending on its own (it cannot — 300 s).
+    let stop_line = "background shell process group(s) on exit";
+    let announced =
+        sess.wait_until(|s| String::from_utf8_lossy(&s.raw_bytes()).contains(stop_line));
+    let raw = sess.raw_bytes();
+    let tail: String = String::from_utf8_lossy(&raw)
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    assert!(
+        gone,
+        "the background agent's shell (pid {child_pid}) SURVIVED Jack's exit (#396) — a child of a \
+         dead session keeps the user's terminal.\nraw tail:\n{tail}"
+    );
+    assert!(
+        announced,
+        "the exit path stopped a live shell silently — no '{stop_line}' line reached the terminal \
+         (#396).\nraw tail:\n{tail}"
+    );
+
+    // (2) The terminal is RESTORED: the operator's shell must not be left `-echo -icanon`.
+    // SAFETY: `tcgetattr` on the pty master is a pure read.
+    let (_, after) = sess.line_flags().expect("tcgetattr on the pty");
+    let (_, pre) = sess.pre.expect("pre-launch termios");
+    assert_eq!(
+        after & (libc::ECHO | libc::ICANON),
+        pre & (libc::ECHO | libc::ICANON),
+        "ECHO/ICANON were not restored after ^D: after lflag={after:#x}, pre-launch lflag={pre:#x} \
+         — the operator's shell is left unusable (#396)"
+    );
+}
