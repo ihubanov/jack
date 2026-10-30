@@ -271,6 +271,67 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A runtime shaped like one interactive turn's: current-thread, and dropped at turn's end.
+    fn turn_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build turn runtime")
+    }
+
+    /// #392, the regression the transport rewrite exists to prevent: a server started during one
+    /// turn must still answer during a later turn, even though every turn has its own runtime and
+    /// the previous one has been shut down.
+    ///
+    /// Before the fix the transport registered its reader task and its child with the *caller's*
+    /// runtime, so the second write happened on a dead driver and failed with "A Tokio 1.x context
+    /// was found, but it is being shutdown" — the cached session was dead for the rest of the
+    /// session.
+    #[test]
+    fn a_started_server_survives_the_turn_runtime_that_started_it() {
+        let Some(server) = probe_server() else {
+            eprintln!("skipping: probe server not found");
+            return;
+        };
+        if !python_available() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+
+        let transport: Arc<dyn McpTransport> =
+            Arc::new(StdioTransport::spawn("python3", &[server.display().to_string()]).unwrap());
+
+        // Turn 1: handshake + discovery, exactly as `Lazy` does on the first call.
+        let session = {
+            let turn = turn_runtime();
+            turn.block_on(async { connect("probe", transport).await.unwrap() })
+        }; // turn 1's runtime is shut down here.
+
+        // Turn 2: a brand-new runtime, and the cached server must still answer on it.
+        let turn = turn_runtime();
+        let outcome = turn.block_on(async {
+            use jack_tools::{Tool, ToolContext};
+            let tool = session
+                .tool("mcp__probe__probe_echo")
+                .expect("probe_echo advertised");
+            tool.call(
+                json!({ "text": "second turn" }),
+                &ToolContext {
+                    workspace_root: "/".into(),
+                    cwd: "/".into(),
+                    call_id: "tu_2".into(),
+                    allowed_roots: Vec::new(),
+                    output: None,
+                },
+            )
+            .await
+        });
+        match outcome {
+            jack_tools::Outcome::Ok { content, .. } => assert_eq!(content, "echo:second turn"),
+            other => panic!("a cached server must answer on a later turn, got {other:?}"),
+        }
+    }
+
     /// Minimal line-delimited JSON-RPC stub: the Squire 1.31.x capability profile, one tool, and
     /// -32601 for every optional list it does not serve.
     const STUB_392: &str = r#"

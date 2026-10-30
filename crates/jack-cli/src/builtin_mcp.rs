@@ -12,9 +12,9 @@
 //! So the manifest below is committed with the tree: a session gets the descriptors for free, and
 //! the child process starts only when a call actually arrives. `Lazy::tool` is that seam.
 //!
-//! The launch spec is the one the operator's own install runs (`npx -y @sniffski/squire`,
-//! unpinned — `bundle.lock` carries no `SQUIRE_TAG`). The manifest claims no version of its own,
-//! and a test reds if the lock gains a tag without this module being revisited.
+//! The launch spec pins the release Squire's owner confirmed (`npx -y @sniffski/squire@1.31.2`).
+//! The pin lives here because `bundle.lock` carries no `SQUIRE_TAG`; a test reds if the lock gains
+//! one, so the two cannot drift apart silently. The manifest claims no version of its own.
 //!
 //! ## What is NOT here yet
 //!
@@ -30,10 +30,99 @@ use serde_json::Value;
 /// The built-in server's name; also the `mcpServers` key a user config overrides.
 pub(crate) const SQUIRE: &str = "squire";
 
-/// The npm package the server ships as. Unpinned on purpose: `bundle.lock` carries no
-/// `SQUIRE_TAG` yet, and the operator's own install launches exactly this spec, so a pin here
-/// would be an invented value rather than a reproducible one. The pin arrives with the bundle.
+/// The npm package the server ships as.
 pub(crate) const SQUIRE_PACKAGE: &str = "@sniffski/squire";
+
+/// The release pinned in the launch, confirmed by Squire's owner.
+///
+/// An unpinned `npx -y` resolves `latest` on every cold cache, which is what turned a working
+/// launch into the `Invalid Version` failure on the operator's laptop. `bundle.lock` carries no
+/// `SQUIRE_TAG`, so the pin lives here and a test reds if the two ever disagree.
+pub(crate) const SQUIRE_VERSION: &str = "1.31.2";
+
+/// The exact npm spec the launch hands `npx`.
+#[must_use]
+pub(crate) fn pinned_package() -> String {
+    format!("{SQUIRE_PACKAGE}@{SQUIRE_VERSION}")
+}
+
+/// The lowest Node the pinned package runs on. `npx` *is* Node, so a launch below the floor fails
+/// as an npm `EBADENGINE` several layers down unless it is named here first.
+const NODE_FLOOR: (u32, u32) = (22, 12);
+
+/// The first call spawns the server, and a **cold** `npx` install of the package took 157 s on the
+/// operator's laptop. The timeout has to clear that, or a slow first run reads as a hang.
+const FIRST_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Shown on the first call, because a 157-second silence looks exactly like a hung tool. Built from
+/// [`pinned_package`] so the note cannot name a different release than the launch.
+pub(crate) fn starting_squire_note() -> String {
+    format!(
+        "starting Squire (first run installs {}; this can take a few minutes)",
+        pinned_package()
+    )
+}
+
+/// The requirement as it appears in every floor error, so a named error always says what to
+/// install rather than only that something went wrong.
+fn node_floor_requirement() -> String {
+    format!("needs Node >= {}.{}", NODE_FLOOR.0, NODE_FLOOR.1)
+}
+
+/// The floor belongs to the `npx` launch, not to every [`Lazy`] spawn: `npx` *is* Node, so the
+/// check makes sense only where the child is npm resolving the pinned package. A built-in that
+/// launches some other command (a stub in tests, an operator override) is not held to it.
+fn launches_through_npx(config: &McpServerConfig) -> bool {
+    match &config.transport {
+        TransportConfig::Stdio { command, .. } => std::path::Path::new(command)
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("npx")),
+        TransportConfig::Remote { .. } => false,
+    }
+}
+
+/// Judge the `node --version` output against [`NODE_FLOOR`]. Pure, so the verdict can be pinned
+/// without depending on the Node the test runner happens to have.
+fn check_node_version(raw: &str) -> Result<(), String> {
+    let requirement = node_floor_requirement();
+    let version = raw.trim().trim_start_matches('v');
+    let mut parts = version.split('.');
+    let major: u32 = parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(|| {
+            format!(
+                "could not read a Node version from `{}`; {requirement}",
+                raw.trim()
+            )
+        })?;
+    let minor: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    if (major, minor) < NODE_FLOOR {
+        return Err(format!("Node {version} is too old; {requirement}"));
+    }
+    Ok(())
+}
+
+/// Name the Node floor before `npx` fails deep inside npm with an `EBADENGINE` that reads as a
+/// mysterious install error. `npx` is Node, so there is no launch at all below the floor.
+fn ensure_node_floor() -> Result<(), String> {
+    ensure_node_floor_with("node")
+}
+
+/// [`ensure_node_floor`] over a named binary, so the absent-Node arm is testable with a command
+/// that cannot exist instead of trusting the runner's toolchain.
+fn ensure_node_floor_with(node: &str) -> Result<(), String> {
+    let output = std::process::Command::new(node)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            format!(
+                "`node` was not runnable ({err}); Jack's built-in Squire {}",
+                node_floor_requirement()
+            )
+        })?;
+    check_node_version(&String::from_utf8_lossy(&output.stdout))
+}
 
 /// The manifest `include_str!` — descriptors only, never a connection.
 const SQUIRE_MANIFEST: &str = include_str!("../builtin/squire-tools.json");
@@ -114,7 +203,7 @@ pub(crate) fn squire() -> Builtin {
             name: SQUIRE.to_string(),
             transport: TransportConfig::Stdio {
                 command: "npx".to_string(),
-                args: vec!["-y".to_string(), SQUIRE_PACKAGE.to_string()],
+                args: vec!["-y".to_string(), pinned_package()],
             },
         },
         defs,
@@ -160,16 +249,31 @@ impl Lazy {
     /// The spawn/handshake failure, verbatim, so the tool result names the real cause (a missing
     /// `npx` reads as such rather than as an empty tool list).
     pub(crate) async fn tool(&self, wire_name: &str) -> Result<&McpTool, String> {
+        let name = self.builtin.name.clone();
         let session = self
             .session
             .get_or_init(|| async {
-                let session: ServerSession = crate::turn::spawn_and_connect(&self.builtin.config)
+                // The floor is about `npx` being Node, so it gates only that launch; every other
+                // stdio child spawns exactly as it did before the check existed.
+                if launches_through_npx(&self.builtin.config) {
+                    ensure_node_floor().map_err(|err| {
+                        format!("built-in MCP server `{name}` could not start: {err}")
+                    })?;
+                    eprintln!("{}", starting_squire_note());
+                }
+                let connect = crate::turn::spawn_and_connect(&self.builtin.config);
+                let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
                     .await
-                    .map_err(|err| {
+                    .map_err(|_| {
                         format!(
-                            "built-in MCP server `{}` could not start: {err}",
-                            self.builtin.name
+                            "built-in MCP server `{name}` did not finish starting within {}s \
+                             (a cold `npx` install of {} can take minutes; check the network or proxy)",
+                            FIRST_CALL_TIMEOUT.as_secs(),
+                            pinned_package()
                         )
+                    })?
+                    .map_err(|err| {
+                        format!("built-in MCP server `{name}` could not start: {err}")
                     })?;
                 Ok(session)
             })
@@ -189,10 +293,11 @@ mod tests {
     use super::*;
     use jack_tools::Tool;
 
-    /// The launch spec is the one the operator's own install runs, and the manifest claims no
-    /// version of its own — `bundle.lock` carries no `SQUIRE_TAG`, so a pin here would be invented.
+    /// The launch spec is pinned to the release Squire's owner named. `bundle.lock` carries no
+    /// `SQUIRE_TAG`, so the pin lives in this crate and the guard below reds if the two disagree —
+    /// an unpinned `npx -y` resolves `latest` on a cold cache, which is what broke the launch.
     #[test]
-    fn the_launch_is_the_unpinned_package_the_operator_installs() {
+    fn the_launch_is_the_pinned_package() {
         let manifest: Value = serde_json::from_str(SQUIRE_MANIFEST).unwrap();
         assert!(manifest.get("version").is_none(), "no invented version");
         let lock = include_str!("../../../bundle.lock");
@@ -200,13 +305,26 @@ mod tests {
             !lock.contains("SQUIRE_TAG="),
             "revisit the pin when the lock gains one"
         );
+        assert_eq!(
+            pinned_package(),
+            "@sniffski/squire@1.31.2",
+            "the owner's pin"
+        );
         match &squire().config.transport {
             TransportConfig::Stdio { command, args } => {
                 assert_eq!(command, "npx");
-                assert_eq!(args, &["-y".to_string(), SQUIRE_PACKAGE.to_string()]);
+                assert_eq!(args, &["-y".to_string(), pinned_package()]);
+                assert_ne!(
+                    args[1], SQUIRE_PACKAGE,
+                    "a bare package name resolves `latest` on every cold cache"
+                );
             }
             other => panic!("the built-in launches over stdio, got {other:?}"),
         }
+        assert!(
+            starting_squire_note().contains(SQUIRE_VERSION),
+            "the note names the release the launch installs"
+        );
     }
 
     /// Every descriptor is in the server's namespace, unique, and carries a schema + description.
@@ -263,6 +381,43 @@ mod tests {
         assert!(!lazy.owns("mcp__squireling__playwright_navigate"));
         assert!(!lazy.owns("mcp__other__squire"));
         assert!(!lazy.owns("WebFetch"));
+    }
+
+    /// The floor keeps its teeth, and every below-floor arm names the version to install. The
+    /// verdict is judged from a supplied version string, so it does not depend on the runner's
+    /// Node (which is exactly what broke the stub tests when the check was unconditional).
+    #[test]
+    fn the_floor_rejects_an_old_node_and_names_the_requirement() {
+        let err = check_node_version("v22.11.0").unwrap_err();
+        assert!(err.contains("22.11.0"), "{err}");
+        assert!(err.contains(">= 22.12"), "{err}");
+        // No Node at all is the other under-the-floor arm: it must still name the requirement,
+        // not just the OS error.
+        let err = ensure_node_floor_with("/nonexistent-jack-392-node").unwrap_err();
+        assert!(err.contains("not runnable"), "{err}");
+        assert!(err.contains(">= 22.12"), "{err}");
+    }
+
+    #[test]
+    fn the_floor_accepts_the_floor_and_above() {
+        check_node_version("v22.12.0").unwrap();
+        check_node_version("v24.4.1\n").unwrap();
+        assert!(check_node_version("nonsense").is_err());
+    }
+
+    /// The floor is about `npx` being Node, so only that launch consults it; the stub transports
+    /// in the `Lazy` tests below must spawn exactly as they did before the check landed.
+    #[test]
+    fn the_floor_gates_only_the_npx_launch() {
+        assert!(launches_through_npx(&squire().config));
+        let stub = McpServerConfig {
+            name: SQUIRE.to_string(),
+            transport: TransportConfig::Stdio {
+                command: "python3".to_string(),
+                args: Vec::new(),
+            },
+        };
+        assert!(!launches_through_npx(&stub));
     }
 
     /// The core witness of item 1: constructing the built-in starts NOTHING, the first call
