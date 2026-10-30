@@ -80,7 +80,10 @@ fn ensure_node_floor() -> Result<(), String> {
         .next()
         .and_then(|part| part.parse().ok())
         .ok_or_else(|| {
-            format!("could not read a Node version from `{}`; needs Node {floor}", raw.trim())
+            format!(
+                "could not read a Node version from `{}`; needs Node {floor}",
+                raw.trim()
+            )
         })?;
     let minor: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
     if (major, minor) < NODE_FLOOR {
@@ -265,7 +268,11 @@ mod tests {
             !lock.contains("SQUIRE_TAG="),
             "revisit the pin when the lock gains one"
         );
-        assert_eq!(pinned_package(), "@sniffski/squire@1.31.2", "the owner's pin");
+        assert_eq!(
+            pinned_package(),
+            "@sniffski/squire@1.31.2",
+            "the owner's pin"
+        );
         match &squire().config.transport {
             TransportConfig::Stdio { command, args } => {
                 assert_eq!(command, "npx");
