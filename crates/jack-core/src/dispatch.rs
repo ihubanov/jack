@@ -478,6 +478,17 @@ pub fn explicit_self_doing(text: &str) -> bool {
         "fix this yourself",
         "take it yourself",
         "work on it yourself",
+        // #383(b): the same orders with `one` inserted after the demonstrative. A live turn
+        // worded "Do this one yourself, no workers" (`f1b2e1dd`, lane J2) matched nothing in
+        // this table, so the guard never fired and the turn dispatched anyway.
+        "do this one yourself",
+        "do that one yourself",
+        "handle this one yourself",
+        "handle that one yourself",
+        "implement this one yourself",
+        "implement that one yourself",
+        "fix this one yourself",
+        "fix that one yourself",
     ];
     // Equally explicit, but as bare substrings these also occur in ordinary requests
     // ("can you do it?" / "could you fix it?"), which must still hand off.
@@ -487,6 +498,16 @@ pub fn explicit_self_doing(text: &str) -> bool {
         "you fix it",
         "you implement it",
         "you take it",
+        // The demonstrative `one` forms; `NOT_AN_ORDER` still vetoes the questions
+        // ("can you do this one for me"), which must keep handing off.
+        "you do this one",
+        "you do that one",
+        "you handle this one",
+        "you handle that one",
+        "you implement this one",
+        "you implement that one",
+        "you fix this one",
+        "you fix that one",
     ];
     // Words that make the phrase a question, a condition, or a prohibition rather than an order:
     // "can you do it", "if you do it", "do not do it yourself". Anywhere in the three words before
@@ -923,6 +944,27 @@ mod tests {
         assert!(explicit_self_doing(
             "implement this yourself and report the diff"
         ));
+        // #383(b): the `one`-insertion family is an order, not a question.
+        assert!(explicit_self_doing("do this one yourself, no workers"));
+        assert!(explicit_self_doing(
+            "do that one yourself and report the diff"
+        ));
+        assert!(explicit_self_doing("you do this one, no team this time"));
+        // ...and the same words as a question still hand off.
+        assert!(!explicit_self_doing("can you do this one for me"));
+        assert!(!explicit_self_doing("could you fix this one yourself"));
+    }
+
+    #[test]
+    fn the_live_do_this_one_yourself_turn_no_longer_dispatches() {
+        // The wording the operator actually used (`f1b2e1dd`, lane J2, 14:45Z). Every phrase in
+        // the table had the plain `this`/`it` form, so `one` broke the match and the turn was
+        // dispatched anyway. This pins #383(b)'s live witness: the guard now fires in `always`.
+        let text = "Do this one yourself, no workers";
+        assert!(explicit_self_doing(text));
+        let always = decide(&settings(DispatchMode::Always), &turn(text), None);
+        assert!(!always.dispatch);
+        assert_eq!(always.reason, DispatchReason::SelfDoing);
     }
 
     #[test]
