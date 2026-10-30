@@ -56,8 +56,11 @@ refuse() { echo "vendor-voice-gate: $1" >&2; exit 2; }
 # THE ALLOWLIST — vendor tokens that MAY appear in the binary. `token<TAB>reason`; the reason is
 # REQUIRED (an allowlist without reasons rots into "whatever was there when someone last ran it").
 # It is #153 CLASS 4 — the wire protocol, the egress denylist, and the egress purpose label — PLUS
-# class 5, an INPUT MATCHER: a vendor string the code COMPARES AGAINST but never emits (a value on
-# the left of a `match` arm). The operator ruled the former "reserved interop keys" (claudecode/
+# class 5, an EXTERNAL NAME: a vendor string the code COMPARES AGAINST, EXPANDS, or HANDS TO A CHILD
+# PROCESS BY NAME, but never emits to the user (a value on the left of a `match` arm, a plugin
+# directory name, a plugin-root env-var name). The test is what the token IS, not how it looks: a
+# name the user's own manifest or the vendor's wire format fixes is not text Jack says about itself.
+# The operator ruled the former "reserved interop keys" (claudecode/
 # toolUseId, claude_code_version) IN: they are scrubbed like any other vendor name, so they are NOT
 # listed here (docs/operator-decisions.md, `52ea409`). `anthropic.com` is the only denylist host
 # carrying a vendor word.
@@ -65,9 +68,10 @@ ALLOW_STR=$'anthropic-version\tMessages API wire-format header name — delete i
 ALLOW_STR+=$'anthropic-beta\tMessages API wire-format header name — delete it and EVERY request fails (#153 class 4)\n'
 ALLOW_STR+=$'anthropic.com\tdenylist host — the string exists to BLOCK it; scrub it and Jack can phone home again (#153 class 4)\n'
 ALLOW_STR+=$'inference:anthropic-sdk-client\tegress purpose label used for call-site matching (#153 class 4)\n'
-# class 5 — an INPUT MATCHER: a string the code COMPARES AGAINST, never emits. Direction A's claim is
-# "Jack's OWN emitted text must not name the vendor"; a value on the left of a `match` arm is not
-# emitted text. `claude-takeover` is an observed reference agent-type (jack-core/src/agents.rs:167).
+# class 5 — an EXTERNAL NAME: a string the code COMPARES AGAINST, EXPANDS, or EXPORTS BY NAME to a
+# child process, never emits to the user. Direction A's claim is "Jack's OWN emitted text must not
+# name the vendor"; a value on the left of a `match` arm is not emitted text. `claude-takeover` is
+# an observed reference agent-type (jack-core/src/agents.rs:167).
 ALLOW_STR+=$'claude-takeover\tobserved reference agent-type name, matched as input, never emitted\n'
 # The SAME matcher, as the compiler actually stores it: LLVM splits the 15-byte literal into two
 # 8-byte immediates (`claude-t` + `takeover`), so `strings` emits `claude-t` glued to the following
@@ -80,6 +84,16 @@ ALLOW_STR+=$'claude-plugin\tinterop manifest directory name — a name in the us
 # same class-5 kind as `claude-plugin`. The sibling SOURCE gate excuses the same line for the same
 # reason (ops/publish-voice-allow.txt), so the two gates cannot disagree about this one literal.
 ALLOW_STR+=$'claude-code\ttool-name namespace of a third-party MCP server — compared against by the auto-dispatch pre-filter, never emitted (class 5)\n'
+# A PLUGIN-ROOT ENV-VAR NAME — the same class-5 kind as `claude-plugin`, one level down: not a path
+# the loader opens but the NAME of the variable a plugin's own manifest addresses its scripts with.
+# Jack never prints it. It (a) expands `$CLAUDE_PLUGIN_ROOT`/`${CLAUDE_PLUGIN_ROOT}` inside a hook
+# command and (b) exports the variable, under that name, into the hook child's environment
+# (crates/jack-core/src/hooks.rs:313, #388). Both halves are external contract identifiers: the
+# manifest is the USER's file, so the spelling cannot be renamed without breaking every reference
+# plugin. DISTINCTION this entry rests on — an external NAME handed to a child process is not vendor
+# VOICE, which is text Jack emits about itself; the operator's ruling on reserved interop keys
+# (scrubbed, `52ea409`) was about wire values Jack SENDS, which is the emitted side of that line.
+ALLOW_STR+=$'CLAUDE_PLUGIN_ROOT\tplugin-root env-var name from the plugin contract — expanded in a hook command and exported to the hook child, never emitted to the user (#388 class 5)\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'
@@ -341,7 +355,7 @@ do_self_test() {
   n_entries="$(printf '%s' "$ALLOW_STR" | grep -c .)"
   n_reasons="$(printf '%s' "$ALLOW_STR" | grep -c $'\t..')"
   if [ "$n_entries" = "$n_reasons" ] && [ "$n_entries" -ge 3 ]; then
-    ok "allowlist: all $n_entries tokens carry a reason (class 4 only)"
+    ok "allowlist: all $n_entries tokens carry a reason (class 4/5)"
   else
     bad "allowlist: $n_entries tokens, $n_reasons with a reason (need >=3, each with a reason)"
   fi
