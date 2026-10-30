@@ -636,7 +636,7 @@ mod tests {
         root.write(&manifest, r#"{"name":"jack-dev"}"#);
         root.write("agents/jack-core.md", AGENT_MD);
 
-        let defs = plugin_agent_definitions(&[root.0.clone()]);
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
         assert_eq!(defs.len(), 1, "one agent payload");
         let agent = &defs[0];
         assert_eq!(agent.name, "jack-dev:jack-core");
@@ -660,7 +660,7 @@ mod tests {
         assert!(!agent.system.contains("tools:"));
         // The roster row still names the same entry (the model defaults to `inherit`).
         assert_eq!(
-            plugin_agents(&[root.0.clone()]),
+            plugin_agents(std::slice::from_ref(&root.0)),
             vec![("jack-dev:jack-core".to_string(), "inherit".to_string())]
         );
     }
@@ -671,7 +671,7 @@ mod tests {
         let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
         root.write(&manifest, r#"{"name":"demo"}"#);
         root.write("agents/helper.md", HELPER_MD);
-        let defs = plugin_agent_definitions(&[root.0.clone()]);
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
         assert_eq!(defs.len(), 1);
         assert!(defs[0].tools.is_none(), "no tools key → None (All)");
         assert_eq!(defs[0].allowlist(), jack_core::ToolAllowlist::All);

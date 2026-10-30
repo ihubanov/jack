@@ -2215,7 +2215,7 @@ mod tests {
     #[test]
     fn reminder_advertises_a_plugin_agent_by_qualified_name_and_description() {
         let plugin = plugin_agent_fixture();
-        let text = agent_types_reminder_text_with_plugins(&[plugin.clone()]);
+        let text = agent_types_reminder_text_with_plugins(std::slice::from_ref(&plugin));
         // The built-ins are still there …
         assert!(text.contains(AGENT_TYPES_REMINDER_HEADER));
         assert!(text.contains("- Explore:"));
@@ -2243,8 +2243,11 @@ mod tests {
             tool_allowlist_resolved(name, std::slice::from_ref(&plugin)),
             ToolAllowlist::Only(plugin.tools.clone().unwrap())
         );
-        assert!(!is_read_only_subagent_resolved(name, &[plugin.clone()]));
-        let prompt = subagent_system_prompt_resolved(name, &[plugin.clone()], "");
+        assert!(!is_read_only_subagent_resolved(
+            name,
+            std::slice::from_ref(&plugin)
+        ));
+        let prompt = subagent_system_prompt_resolved(name, std::slice::from_ref(&plugin), "");
         assert!(
             prompt.starts_with("You are **jack-core**."),
             "the plugin body must be the child's own prompt:\n{prompt}"
@@ -2257,7 +2260,7 @@ mod tests {
     fn unknown_name_still_falls_back_to_general_purpose() {
         let plugin = plugin_agent_fixture();
         assert_eq!(
-            tool_allowlist_resolved(Some("no-such-agent"), &[plugin.clone()]),
+            tool_allowlist_resolved(Some("no-such-agent"), std::slice::from_ref(&plugin)),
             ToolAllowlist::All
         );
         // Byte-identical to the built-in builder for an unknown name (the general-purpose
@@ -2279,7 +2282,7 @@ mod tests {
         };
         assert!(plugin_agent(Some("Explore"), std::slice::from_ref(&shadow)).is_none());
         assert_eq!(
-            tool_allowlist_resolved(Some("Explore"), &[shadow.clone()]),
+            tool_allowlist_resolved(Some("Explore"), std::slice::from_ref(&shadow)),
             tool_allowlist(Some("Explore"))
         );
         let prompt = subagent_system_prompt_resolved(Some("Explore"), &[shadow], "");
