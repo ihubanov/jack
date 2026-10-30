@@ -148,6 +148,52 @@ fi
 echo "publish-gate GREEN: no excluded path in the publish tree."
 
 # ---------------------------------------------------------------------------
+# EMBEDDED-FIXTURE check (#376). Exclusion cannot rewrite a file, so a product integration test
+# that `include_str!`s a path under a PRUNED tree (`conformance/`, `docs/spec/`) compiles in the
+# source repo and CANNOT compile in the export. The mechanism for that is the list above — drop
+# the test file too — but the list is hand-kept and it missed one: `crates/jack-cli/tests/
+# slash_dispatch.rs` was pruned-out of the export while the file stayed, so the Windows mirror's
+# `cargo test --no-run -p jack-cli` died with os error 3 on a fixture that was not there and the
+# jack-cli test target never reached a verdict (run 41065539198, windows-2022). Integration tests
+# (crates/*/tests/) are separate cargo targets, so the fix is always the same — list the file.
+# Out of scope by construction: `#[cfg(test)]` pins inside LIBRARY src modules (jack-provider,
+# jack-tui), documented in the list as a #242 follow-up; they compile only when that crate's own
+# test target is built, which the export never does.
+embed_check() {
+  python3 - "$TREE" <<'PY'
+import os, re, sys
+root = os.path.abspath(sys.argv[1])
+pat = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)')
+bad, seen = [], 0
+for dirpath, dirnames, filenames in os.walk(os.path.join(root, "crates")):
+    if os.path.basename(dirpath) != "tests":
+        continue
+    for name in sorted(filenames):
+        if not name.endswith(".rs"):
+            continue
+        path = os.path.join(dirpath, name)
+        seen += 1
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                for m in pat.finditer(line):
+                    target = os.path.normpath(os.path.join(os.path.dirname(path), m.group(1)))
+                    if not os.path.exists(target):
+                        bad.append((os.path.relpath(path, root), lineno, m.group(1)))
+for rel, lineno, target in bad:
+    print(f"FAIL: product test embeds a path that the export pruned: {rel}:{lineno} -> {target}")
+    print(f"      remedy: add {rel} to ops/publish-exclude.txt (the test cannot compile against a pruned tree).")
+print(f"CHECKED {seen}")
+sys.exit(1 if bad else 0)
+PY
+}
+if ! embed_out="$(embed_check)"; then
+  printf '%s\n' "$embed_out" | grep -v '^CHECKED ' || true
+  echo "publish-gate RED: an exported product test embeds a pruned path — it cannot compile."
+  exit 1
+fi
+echo "publish-gate: embedded-fixture check clean (${embed_out##*CHECKED } product integration test file(s))."
+
+# ---------------------------------------------------------------------------
 # STALE-ENTRY check (#242). The loop above only proves that excluded paths are ABSENT from the
 # tree — an entry that matches nothing (because a lane RENAMED the file and left the old name
 # here) is trivially "absent" too, so the renamed path SHIPS unpruned and un-scanned. That leak
