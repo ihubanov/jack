@@ -287,6 +287,21 @@ pub trait TurnObserver: Send + Sync {
     /// A sub-agent requested a tool call (#319): the child's own call, tagged with its spawn id so
     /// a live tree can attribute it. Defaulted to a no-op.
     fn subagent_tool(&self, _id: &str, _call_id: &str, _name: &str, _input: &Value) {}
+    /// A sub-agent streamed a chunk of assistant text (#387), tagged with its spawn id so a renderer
+    /// can keep a transcript per agent and show it on demand. The lead's transcript still receives
+    /// only the folded report — this callback exists for the child's **own** view. Defaulted to a
+    /// no-op.
+    fn subagent_text(&self, _id: &str, _text: &str) {}
+    /// A sub-agent streamed a chunk of model thinking (#387), tagged with its spawn id. Display-only
+    /// and never part of the child's content, exactly as for the lead (T-24). Defaulted to a no-op.
+    fn subagent_thinking(&self, _id: &str, _text: &str) {}
+    /// A sub-agent's tool call finished executing (#387): its result, tagged with the spawn id and
+    /// the child's own `call_id`, so a per-agent transcript can render the output beneath the call.
+    /// Defaulted to a no-op.
+    fn subagent_tool_output(&self, _id: &str, _call_id: &str, _content: &Value, _is_error: bool) {}
+    /// A sub-agent completed a **tool round** (#387): the child's live transcript is in `messages`.
+    /// The per-agent view treats this as a message boundary. Defaulted to a no-op.
+    fn subagent_tool_finished(&self, _id: &str, _messages: &[Message]) {}
     /// A sub-agent reached a terminal state (#319): `ok` is whether it produced a report. Fired at
     /// the join, never derived from the lead's stream. Defaulted to a no-op.
     fn subagent_finished(&self, _id: &str, _ok: bool) {}

@@ -315,6 +315,41 @@ pub enum UiEvent {
         /// What happened.
         outcome: ToolOutcome,
     },
+    /// A sub-agent streamed assistant text (#387). Displayed only in that agent's own view; the
+    /// lead's transcript receives the folded report, never this text.
+    AgentTextDelta {
+        /// The sub-agent this chunk belongs to.
+        agent_id: String,
+        /// The text chunk, in arrival order.
+        text: String,
+    },
+    /// A sub-agent streamed model thinking (#387). Display-only, exactly as for the lead (T-24).
+    AgentThinkingDelta {
+        /// The sub-agent this chunk belongs to.
+        agent_id: String,
+        /// The reasoning chunk.
+        text: String,
+    },
+    /// A sub-agent's tool call produced its result (#387) — rendered beneath the call in that
+    /// agent's own view.
+    AgentToolOutput {
+        /// The sub-agent this call belongs to.
+        agent_id: String,
+        /// Call identifier within the child's own run.
+        call_id: CallId,
+        /// The result content.
+        content: Value,
+        /// Whether the call failed.
+        is_error: bool,
+    },
+    /// A sub-agent completed a tool round (#387): the boundary between one model call and the
+    /// next in that agent's own transcript. (The design note called this `AgentToolResult`; the
+    /// core callback carries the whole message list and no call id, so a round boundary is what
+    /// the renderer can actually use. The result itself rides `AgentToolOutput`.)
+    AgentRoundFinished {
+        /// The sub-agent whose round completed.
+        agent_id: String,
+    },
     /// A sub-agent finished (the tree row collapses to its one-line result, #319).
     AgentFinished {
         /// The spawned agent's id.

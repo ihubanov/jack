@@ -36,8 +36,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui::Terminal;
+use serde_json::Value;
 use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -283,6 +284,176 @@ impl AgentRow {
     }
 }
 
+/// How many output rows one child tool call may add to its agent's transcript (#387). The view is
+/// scrollable, but an unbounded capture is a memory leak in a long session; the head is what an
+/// operator reads first and the full output is still in the session log.
+const AGENT_OUTPUT_CAP: usize = 200;
+
+/// One active agent's **own** transcript (#387), captured from the child's stream so the agent
+/// cycle view can render it on demand. It is deliberately independent of the lead's transcript:
+/// a child's text is never folded into main's conversation (the #180 folded-report contract).
+///
+/// The streaming model mirrors main's — an assistant message and a reasoning block are re-rendered
+/// in place from their anchor row — but kept small: the agent view needs text, reasoning, tool rows
+/// and their output, not main's full markdown cache or collapsible run table.
+#[derive(Debug, Default)]
+struct AgentTranscript {
+    /// Committed rows, in arrival order.
+    lines: Vec<Line<'static>>,
+    /// The assistant message streaming now, re-rendered from `assistant_start`.
+    assistant_buf: String,
+    assistant_start: usize,
+    /// The reasoning block streaming now, re-rendered from `thinking_start`.
+    thinking_buf: String,
+    thinking_start: usize,
+    /// The header row index of each child tool call, so its result lands beneath it.
+    tool_rows: HashMap<String, usize>,
+}
+
+impl AgentTranscript {
+    /// Commit the streaming assistant message (if any) and point the next one at the tail.
+    fn finish_assistant(&mut self, theme: &Theme) {
+        if self.assistant_buf.is_empty() {
+            return;
+        }
+        self.render_assistant(theme, false);
+        self.assistant_buf.clear();
+        self.assistant_start = self.lines.len();
+    }
+
+    /// Commit the streaming reasoning block (if any) and point the assistant at the tail.
+    fn finish_thinking(&mut self, theme: &Theme) {
+        if self.thinking_buf.is_empty() {
+            return;
+        }
+        self.render_thinking(theme, false);
+        self.thinking_buf.clear();
+        self.assistant_start = self.lines.len();
+    }
+
+    /// Re-render the assistant buffer in place (main's #189 progressive model), attributed with
+    /// Jack's label and gutter so a child's answer reads like any other answer.
+    fn render_assistant(&mut self, theme: &Theme, clipped: bool) {
+        if self.assistant_buf.is_empty() {
+            return;
+        }
+        let message = if clipped {
+            clip_streaming_tail(&self.assistant_buf)
+        } else {
+            self.assistant_buf.as_str()
+        };
+        if message.is_empty() {
+            return;
+        }
+        // The production renderer (T-29); `render_markdown` is `#[cfg(test)]`-only. The agent
+        // view keeps no block cache by design, so hand it a throwaway one.
+        let body = render_markdown_cached(message, theme, &mut MarkdownCache::default());
+        if body.is_empty() {
+            return;
+        }
+        let mut out: Vec<Line<'static>> = Vec::with_capacity(body.len() + 1);
+        out.push(Line::from(Span::styled(
+            JACK_LABEL,
+            Style::default()
+                .fg(theme.resolve(Token::SpeakerJack))
+                .add_modifier(Modifier::BOLD),
+        )));
+        let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
+        for line in body {
+            let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
+        }
+        if self.assistant_start <= self.lines.len() {
+            self.lines.truncate(self.assistant_start);
+        }
+        self.lines.extend(out);
+    }
+
+    /// Re-render the reasoning buffer in place, dimmed (T-24), expanded so the view shows what the
+    /// child actually thought rather than a collapsed placeholder.
+    fn render_thinking(&mut self, theme: &Theme, clipped: bool) {
+        if self.thinking_buf.is_empty() {
+            return;
+        }
+        let text = if clipped {
+            clip_streaming_tail(&self.thinking_buf)
+        } else {
+            self.thinking_buf.as_str()
+        };
+        if text.is_empty() {
+            return;
+        }
+        let lines = thinking_lines(text, false, theme, None);
+        if self.thinking_start <= self.lines.len() {
+            self.lines.truncate(self.thinking_start);
+        }
+        self.lines.extend(lines);
+    }
+
+    /// Commit a tool call header row (the same one-line summary the pinned tree uses) and remember
+    /// where it is, so the result can be appended directly beneath it.
+    fn push_tool_call(&mut self, call_id: &str, summary: &str, theme: &Theme) {
+        self.finish_thinking(theme);
+        self.finish_assistant(theme);
+        let style = Style::default().fg(theme.resolve(Token::DimDetail));
+        self.lines
+            .push(Line::from(Span::styled(format!("  {summary}"), style)));
+        self.tool_rows
+            .insert(call_id.to_string(), self.lines.len() - 1);
+        self.assistant_start = self.lines.len();
+    }
+
+    /// Append a tool call's result beneath its header. The call header is the last row of the
+    /// block (the child is paused while the tool runs), so truncating there drops any previous
+    /// rendering of this result rather than duplicating it.
+    fn push_tool_output(&mut self, call_id: &str, content: &Value, is_error: bool, theme: &Theme) {
+        let Some(&row) = self.tool_rows.get(call_id) else {
+            return;
+        };
+        if row >= self.lines.len() {
+            return;
+        }
+        self.lines.truncate(row + 1);
+        self.lines
+            .extend(agent_output_lines(content, is_error, theme));
+        self.assistant_start = self.lines.len();
+    }
+}
+
+/// Render a child tool call's result as `⎿` rows, dimmed on success and red on failure. Bounded by
+/// [`AGENT_OUTPUT_CAP`]; the final row says how many lines it did not draw.
+fn agent_output_lines(content: &Value, is_error: bool, theme: &Theme) -> Vec<Line<'static>> {
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let style = Style::default().fg(if is_error {
+        theme.resolve(Token::Error)
+    } else {
+        theme.resolve(Token::DimDetail)
+    });
+    let prefix = tool_render::TOOL_RESULT;
+    let mut logical: Vec<&str> = text.lines().collect();
+    if logical.is_empty() {
+        logical.push("");
+    }
+    let total = logical.len();
+    let keep = total.min(AGENT_OUTPUT_CAP);
+    let mut out: Vec<Line<'static>> = logical[..keep]
+        .iter()
+        .map(|line| Line::from(Span::styled(format!("{prefix}{line}"), style)))
+        .collect();
+    if total > keep {
+        out.push(Line::from(Span::styled(
+            format!("{prefix}\u{2026} {} more lines", total - keep),
+            style,
+        )));
+    }
+    out
+}
+
 /// The full output of one finished card, open in the expand pager (#319).
 #[derive(Debug, Clone)]
 struct CardPager {
@@ -507,6 +678,11 @@ pub struct TuiUi<B: Backend> {
     card_pager_scroll: Mutex<u16>,
     /// Sub-agent activity rows for the pinned tree (#319), in start order.
     agent_rows: Mutex<Vec<AgentRow>>,
+    /// Each active agent's own captured transcript (#387), keyed by spawn id. Kept beside the rows
+    /// so the cycle view can render the selected agent from the same identity the tree uses. An
+    /// agent that finishes stays here until the next user turn (its row does the same); a vanished
+    /// id simply falls back to main.
+    agent_transcripts: Mutex<BTreeMap<String, AgentTranscript>>,
     /// The permission dialog currently awaiting an answer, if any (#75) — drawn as an overlay.
     pending_dialog: Mutex<Option<PermissionDialog>>,
     /// Scripted answers for [`Ui::request_permission`], drained in order (#75/#77). The live key
@@ -650,6 +826,7 @@ impl<B: Backend> TuiUi<B> {
             card_pager: Mutex::new(None),
             card_pager_scroll: Mutex::new(0),
             agent_rows: Mutex::new(Vec::new()),
+            agent_transcripts: Mutex::new(BTreeMap::new()),
             pending_dialog: Mutex::new(None),
             scripted_decisions: Mutex::new(VecDeque::new()),
             scripted_trust: Mutex::new(VecDeque::new()),
@@ -1725,7 +1902,7 @@ impl<B: Backend> TuiUi<B> {
         // Scope the theme/cache guards so no transcript or draw lock is taken while they are
         // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
         let theme = self.theme.lock().unwrap().clone();
-        let mut lines = {
+        let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, &mut cache)
         };
@@ -2523,7 +2700,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 out.push(Line::from(Span::styled(
                     format!(
-                        "\u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
+                        "{mark} \u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
                         ok,
                         agents.len()
                     ),
@@ -4271,6 +4448,20 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .retain(|a| a.finished.is_none());
+                // #387: a finished agent's transcript stays viewable until this next user turn,
+                // matching its row. Drop the dead ones together so neither table outlives the
+                // other (a transcript with no row could never be selected anyway).
+                let live: Vec<String> = self
+                    .agent_rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.agent_id.clone())
+                    .collect();
+                self.agent_transcripts
+                    .lock()
+                    .unwrap()
+                    .retain(|id, _| live.contains(id));
                 self.seal_assistant_block();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
@@ -4407,45 +4598,119 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 kind,
                 label,
             } => {
-                let mut agents = self.agent_rows.lock().unwrap();
-                // #370: the child's own start is the row's ONLY producer, and its spawn id is the
-                // identity every later child event carries — so this is also the row's clock: the
-                // elapsed figure measures this run, not the age of a dispatch line.
-                // A repeated lifecycle event for a child already in the tree changes nothing.
-                if !agents.iter().any(|a| a.agent_id == agent_id) {
-                    agents.push(AgentRow {
-                        agent_id,
-                        kind,
-                        label: truncate_label(&label),
-                        started: Instant::now(),
-                        finished_at: None,
-                        finished: None,
-                        children: Vec::new(),
-                        tools: 0,
-                    });
+                {
+                    let mut agents = self.agent_rows.lock().unwrap();
+                    // #370: the child's own start is the row's ONLY producer, and its spawn id is
+                    // the identity every later child event carries — so this is also the row's
+                    // clock: the elapsed figure measures this run, not the age of a dispatch line.
+                    // A repeated lifecycle event for a child already in the tree changes nothing.
+                    if !agents.iter().any(|a| a.agent_id == agent_id) {
+                        agents.push(AgentRow {
+                            agent_id: agent_id.clone(),
+                            kind: kind.clone(),
+                            label: truncate_label(&label),
+                            started: Instant::now(),
+                            finished_at: None,
+                            finished: None,
+                            children: Vec::new(),
+                            tools: 0,
+                        });
+                    }
+                }
+                // #387: open the child's own transcript with its brief, so the cycle view names
+                // what the agent was asked to do before its first token arrives.
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                let transcript = transcripts.entry(agent_id).or_default();
+                if transcript.lines.is_empty() {
+                    transcript.lines.push(Line::from(vec![
+                        Span::styled(
+                            kind,
+                            Style::default()
+                                .fg(theme.resolve(Token::SpeakerJack))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("\u{b7} {label}"),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ),
+                    ]));
+                    transcript.assistant_start = transcript.lines.len();
                 }
             }
             UiEvent::AgentToolCall {
                 agent_id,
-                call_id: _,
+                call_id,
                 name,
                 input,
             } => {
-                let mut agents = self.agent_rows.lock().unwrap();
-                if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
-                    agent.tools += 1;
-                    agent
-                        .children
-                        .push(tool_render::card_summary(&name, &input));
-                    // Keep the tree's child list short; the count figure still tells the whole
-                    // story and the tree is a liveness cue, not a log.
-                    let excess = agent.children.len().saturating_sub(2);
-                    if excess > 0 {
-                        agent.children.drain(0..excess);
+                let summary = tool_render::card_summary(&name, &input);
+                {
+                    let mut agents = self.agent_rows.lock().unwrap();
+                    if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                        agent.tools += 1;
+                        agent.children.push(summary.clone());
+                        // Keep the tree's child list short; the count figure still tells the whole
+                        // story and the tree is a liveness cue, not a log.
+                        let excess = agent.children.len().saturating_sub(2);
+                        if excess > 0 {
+                            agent.children.drain(0..excess);
+                        }
                     }
                 }
+                // #387: the same call is a row in the child's own transcript, where its output
+                // will land beneath it.
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                transcripts
+                    .entry(agent_id)
+                    .or_default()
+                    .push_tool_call(&call_id, &summary, &theme);
             }
             UiEvent::AgentToolFinished { .. } => {}
+            UiEvent::AgentTextDelta { agent_id, text } => {
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                let transcript = transcripts.entry(agent_id).or_default();
+                transcript.finish_thinking(&theme);
+                if transcript.assistant_buf.is_empty() {
+                    transcript.assistant_start = transcript.lines.len();
+                }
+                transcript.assistant_buf.push_str(&text);
+                transcript.render_assistant(&theme, true);
+            }
+            UiEvent::AgentThinkingDelta { agent_id, text } => {
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                let transcript = transcripts.entry(agent_id).or_default();
+                if transcript.thinking_buf.is_empty() {
+                    transcript.finish_assistant(&theme);
+                    transcript.thinking_start = transcript.lines.len();
+                }
+                transcript.thinking_buf.push_str(&text);
+                transcript.render_thinking(&theme, true);
+            }
+            UiEvent::AgentToolOutput {
+                agent_id,
+                call_id,
+                content,
+                is_error,
+            } => {
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                transcripts
+                    .entry(agent_id)
+                    .or_default()
+                    .push_tool_output(&call_id, &content, is_error, &theme);
+            }
+            UiEvent::AgentRoundFinished { agent_id } => {
+                let theme = self.theme.lock().unwrap().clone();
+                let mut transcripts = self.agent_transcripts.lock().unwrap();
+                if let Some(transcript) = transcripts.get_mut(&agent_id) {
+                    transcript.finish_thinking(&theme);
+                    transcript.finish_assistant(&theme);
+                }
+            }
             UiEvent::AgentFinished { agent_id, ok } => {
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
@@ -5607,6 +5872,180 @@ mod tests {
         assert!(
             !done.contains("waiting on"),
             "the wait segment goes when the child finishes: \n{done}"
+        );
+    }
+
+    /// Flatten one agent's captured transcript to text, so a test can assert its content without
+    /// depending on styling or the pane it would be drawn in.
+    fn transcript_text(ui: &TuiUi<TestBackend>, agent_id: &str) -> String {
+        let transcripts = ui.agent_transcripts.lock().unwrap();
+        let transcript = transcripts
+            .get(agent_id)
+            .unwrap_or_else(|| panic!("no captured transcript for {agent_id}"));
+        transcript
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The MAIN transcript flattened to text (the lead's conversation the operator reads).
+    fn main_transcript_text(ui: &TuiUi<TestBackend>) -> String {
+        ui.transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// #387 slice 1: a child's text, reasoning and tool output are captured in that agent's OWN
+    /// transcript, tagged by spawn id — and none of it reaches main's transcript, which keeps the
+    /// folded-report contract (#180).
+    #[tokio::test]
+    async fn a_child_stream_is_captured_in_its_own_transcript_and_not_in_main() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-a".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentThinkingDelta {
+            agent_id: "spawn-a".into(),
+            text: "THINK_A_MARK".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-a".into(),
+            text: "AGENT_A_MARK".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-a".into(),
+            call_id: "c1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolOutput {
+            agent_id: "spawn-a".into(),
+            call_id: "c1".into(),
+            content: serde_json::json!("AGENT_A_OUT"),
+            is_error: false,
+        })
+        .await;
+        ui.emit(UiEvent::AgentRoundFinished {
+            agent_id: "spawn-a".into(),
+        })
+        .await;
+
+        let own = transcript_text(&ui, "spawn-a");
+        assert!(
+            own.contains("Explore"),
+            "the brief's kind is missing: \n{own}"
+        );
+        assert!(
+            own.contains("map jack-core"),
+            "the brief's label is missing: \n{own}"
+        );
+        assert!(
+            own.contains("THINK_A_MARK"),
+            "reasoning not captured: \n{own}"
+        );
+        assert!(
+            own.contains("AGENT_A_MARK"),
+            "child text not captured: \n{own}"
+        );
+        assert!(
+            own.contains("AGENT_A_OUT"),
+            "child tool output not captured beneath its call: \n{own}"
+        );
+
+        let main = main_transcript_text(&ui);
+        for leak in ["AGENT_A_MARK", "THINK_A_MARK", "AGENT_A_OUT"] {
+            assert!(
+                !main.contains(leak),
+                "a child stream leaked into MAIN's transcript ({leak}): \n{main}"
+            );
+        }
+    }
+
+    /// #387 slice 1: two concurrent agents keep two independent transcripts — the substrate the
+    /// cycle view selects from. Interleaved deltas must not cross-contaminate.
+    #[tokio::test]
+    async fn two_agents_keep_separate_transcripts() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for (id, label) in [("spawn-a", "agent a"), ("spawn-b", "agent b")] {
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "general-purpose".into(),
+                label: label.into(),
+            })
+            .await;
+        }
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-a".into(),
+            text: "A_ONLY".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-b".into(),
+            text: "B_ONLY".into(),
+        })
+        .await;
+
+        let a = transcript_text(&ui, "spawn-a");
+        let b = transcript_text(&ui, "spawn-b");
+        assert!(a.contains("A_ONLY") && !a.contains("B_ONLY"), "a: \n{a}");
+        assert!(b.contains("B_ONLY") && !b.contains("A_ONLY"), "b: \n{b}");
+    }
+
+    /// #387 slice 1: a finished agent's transcript survives until the NEXT user turn (the same
+    /// lifetime as its row), so the cycle view can still open it after the agent is done.
+    #[tokio::test]
+    async fn a_finished_agent_transcript_survives_until_the_next_turn() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-done".into(),
+            kind: "Explore".into(),
+            label: "finished work".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-done".into(),
+            text: "DONE_MARK".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-done".into(),
+            ok: true,
+        })
+        .await;
+        assert!(
+            transcript_text(&ui, "spawn-done").contains("DONE_MARK"),
+            "a finished agent lost its transcript before the next turn"
+        );
+        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
+        let transcripts = ui.agent_transcripts.lock().unwrap();
+        assert!(
+            !transcripts.contains_key("spawn-done"),
+            "a finished agent's transcript outlived its turn"
         );
     }
 

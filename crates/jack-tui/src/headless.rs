@@ -215,6 +215,10 @@ impl HeadlessUi {
             | UiEvent::AgentStarted { .. }
             | UiEvent::AgentToolCall { .. }
             | UiEvent::AgentToolFinished { .. }
+            | UiEvent::AgentTextDelta { .. }
+            | UiEvent::AgentThinkingDelta { .. }
+            | UiEvent::AgentToolOutput { .. }
+            | UiEvent::AgentRoundFinished { .. }
             | UiEvent::AgentFinished { .. }
             | UiEvent::Notice { .. }
             | UiEvent::Error { .. } => {}
@@ -274,6 +278,10 @@ impl HeadlessUi {
             | UiEvent::AgentStarted { .. }
             | UiEvent::AgentToolCall { .. }
             | UiEvent::AgentToolFinished { .. }
+            | UiEvent::AgentTextDelta { .. }
+            | UiEvent::AgentThinkingDelta { .. }
+            | UiEvent::AgentToolOutput { .. }
+            | UiEvent::AgentRoundFinished { .. }
             | UiEvent::AgentFinished { .. }
             | UiEvent::RunResult { .. } => {}
         }

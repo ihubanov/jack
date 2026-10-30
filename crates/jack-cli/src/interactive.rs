@@ -1949,6 +1949,38 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
+    // #387: the child's own stream, distinct from the lead's and never folded into it. Each
+    // callback carries the spawn id, so the renderer can keep one transcript per agent and show
+    // the selected one on demand.
+    fn subagent_text(&self, id: &str, text: &str) {
+        self.send(UiEvent::AgentTextDelta {
+            agent_id: id.to_string(),
+            text: text.to_string(),
+        });
+    }
+
+    fn subagent_thinking(&self, id: &str, text: &str) {
+        self.send(UiEvent::AgentThinkingDelta {
+            agent_id: id.to_string(),
+            text: text.to_string(),
+        });
+    }
+
+    fn subagent_tool_output(&self, id: &str, call_id: &str, content: &Value, is_error: bool) {
+        self.send(UiEvent::AgentToolOutput {
+            agent_id: id.to_string(),
+            call_id: call_id.to_string(),
+            content: content.clone(),
+            is_error,
+        });
+    }
+
+    fn subagent_tool_finished(&self, id: &str, _messages: &[Message]) {
+        self.send(UiEvent::AgentRoundFinished {
+            agent_id: id.to_string(),
+        });
+    }
+
     fn subagent_finished(&self, id: &str, ok: bool) {
         self.send(UiEvent::AgentFinished {
             agent_id: id.to_string(),
