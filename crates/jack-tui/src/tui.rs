@@ -2905,11 +2905,12 @@ impl<B: Backend> TuiUi<B> {
                 })
                 .collect();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
-            // #395: the frame buffer is NOT reset between draws — ratatui diffs each frame against
-            // the previous one — and `Paragraph` writes only the graphemes it has, so a row that
-            // shrinks after a `[note]` line leaves the tail of the longer previous row on screen
-            // (`state: budgope`, `…resultsult`). Clear the transcript area before painting so every
-            // hidden cell reverts to blank, whatever the previous frame left there.
+            // #395: clear the transcript region before painting it. `Paragraph` writes only the
+            // graphemes it has, so on any render path that reuses a frame buffer without resetting,
+            // a row that shrinks after a `[note]` line would leave the tail of the longer previous
+            // row on screen (`state: budgope`, `…resultsult`). `Terminal::swap_buffers` resets the
+            // stock backend's next buffer, so there this is defense-in-depth; the regression test
+            // pins the invariant on any backend.
             f.render_widget(Clear, chunks[2]);
             f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
