@@ -48,8 +48,13 @@
 //!      and the whole message is drawn on completion.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
+//!
+//! Also unix-only: the gate drives the binary through `forkpty`/`termios` (libc), which has no
+//! MSVC counterpart. Declared here rather than left to a CI filter, so the Windows test-target
+//! compile (#376) builds every target it claims to build instead of one silently vanishing.
+//! A ConPTY arm for Windows is a later change.
 
-#![cfg(feature = "tui")]
+#![cfg(all(feature = "tui", unix))]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

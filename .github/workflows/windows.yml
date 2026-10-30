@@ -103,6 +103,17 @@ jobs:
         timeout-minutes: 35
         run: cargo build --release --workspace --all-features
 
+      # `cargo build` never compiles test targets, so without this step a test file that is
+      # Unix-only (`std::os::unix`, a pty helper, `#![cfg(unix)]` at the crate root of the test)
+      # could land and this workflow would stay green while the jack-cli test target does not
+      # build on MSVC at all. `--no-run` compiles without executing: the close condition is that
+      # the target builds, and running the suite on Windows is a later change. The feature set
+      # matches the build step above so the artifacts (and the cfg paths) are the same ones the
+      # shipped binary is built from.
+      - name: test target (jack-cli test binaries compile; not run)
+        timeout-minutes: 25
+        run: cargo test --release --no-run -p jack-cli --all-features
+
       - name: stage the bundle
         shell: pwsh
         run: |
