@@ -446,7 +446,19 @@ pub fn do_it_here(text: &str) -> bool {
         "no subagents",
         "no sub-agent",
         "no teammates",
+        "no workers",
         "without a team",
+        // `#409`: the `one`-insertion family the hard table gained in `#383(b)`. Without these the
+        // live sentence "Do this one yourself, no workers" matched neither matcher, so the turn
+        // bought no judge call and fell straight through to the default delegate directive.
+        "do this one yourself",
+        "do that one yourself",
+        "handle this one yourself",
+        "handle that one yourself",
+        "implement this one yourself",
+        "implement that one yourself",
+        "fix this one yourself",
+        "fix that one yourself",
     ];
     let lower = text.to_ascii_lowercase();
     PHRASES.iter().any(|phrase| lower.contains(phrase))
@@ -921,6 +933,24 @@ mod tests {
         assert!(!decide(&s, &turn(text), Some(&FakeJudge(Some(0.1)))).dispatch);
         // A null verdict keeps dispatch armed.
         assert!(decide(&s, &turn(text), Some(&FakeJudge(None))).dispatch);
+    }
+
+    #[test]
+    fn soft_matcher_covers_the_one_insertion_and_no_workers() {
+        // #409: the soft table was blind to the same sentence the hard table missed. It must now
+        // match, so the turn is at least classified by the judge instead of falling through to
+        // the default delegate directive.
+        let s = settings(DispatchMode::Always);
+        assert!(do_it_here("Do this one yourself, no workers"));
+        assert!(do_it_here("handle that one yourself"));
+        assert!(do_it_here("do this yourself, no workers"));
+        assert!(do_it_here("no workers on this one"));
+        // Still soft, never an override: `no workers` alone buys one judge call and nothing more.
+        let text = "no workers, please fix the failing pty test";
+        assert!(!decide(&s, &turn(text), Some(&FakeJudge(Some(0.1)))).dispatch);
+        assert!(decide(&s, &turn(text), Some(&FakeJudge(None))).dispatch);
+        // ...and plain question phrasing stays false, so the soft path does not creep outward.
+        assert!(!do_it_here("can you do this one for me"));
     }
 
     #[test]
