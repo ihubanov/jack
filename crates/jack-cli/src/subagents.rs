@@ -645,7 +645,7 @@ mod tests {
             .flat_map(|m| m.content.iter())
             .find_map(|block| match block {
                 ContentBlock::ToolResult { content, .. } => {
-                    Some(content.as_str().map_or_else(|| content.to_string(), |s| s.to_string()))
+                    Some(content.as_str().map_or_else(|| content.to_string(), str::to_string))
                 }
                 _ => None,
             })
