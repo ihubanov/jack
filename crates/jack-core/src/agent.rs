@@ -5255,7 +5255,14 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 agent_id: Some("sub-read-forever".into()),
-                max_turns: Some(60),
+                // A read-forever child spends one turn per executed read, then one turn per
+                // refusal, and the harness wants its report once REFUSAL_LIMIT refusals are in.
+                // The cap must exceed that sum, or the run stops before the refusals this test
+                // exists to count can be observed. Derived from the constants — a literal here
+                // silently went stale when the budget was raised from 20 to 40.
+                max_turns: Some(
+                    crate::read_budget::READ_ONLY_BUDGET + crate::read_budget::REFUSAL_LIMIT + 2,
+                ),
                 ..Default::default()
             },
         )
