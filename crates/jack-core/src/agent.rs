@@ -2018,7 +2018,7 @@ impl Agent {
                                 observer,
                                 &mut hinted,
                             )
-                                .await
+                            .await
                         }
                     };
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
@@ -11080,13 +11080,17 @@ mod tests {
             if name == "web_search" {
                 if self.stubborn.as_deref() == Some(name) {
                     // Refuse and promise, but never load: the promise cannot come true.
-                    return Some(format!("`{name}` is not loaded this turn — call find_tools, then retry"));
+                    return Some(format!(
+                        "`{name}` is not loaded this turn — call find_tools, then retry"
+                    ));
                 }
                 let mut live = self.live.lock_ok();
                 if !live.iter().any(|n| n == name) {
                     live.push(name.to_string());
                 }
-                return Some(format!("`{name}` is not loaded this turn — call find_tools, then retry"));
+                return Some(format!(
+                    "`{name}` is not loaded this turn — call find_tools, then retry"
+                ));
             }
             None
         }
@@ -11385,7 +11389,11 @@ mod tests {
         );
 
         let requests = provider.requests();
-        assert_eq!(requests.len(), 3, "expected refusal, bounded error, then end");
+        assert_eq!(
+            requests.len(),
+            3,
+            "expected refusal, bounded error, then end"
+        );
 
         let tool_text = |i: usize| -> String {
             requests

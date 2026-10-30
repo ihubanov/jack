@@ -993,7 +993,11 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), 3, "one turn, three model calls");
         let names = |i: usize| -> Vec<String> {
-            requests[i].tools.iter().map(|def| def.name.clone()).collect()
+            requests[i]
+                .tools
+                .iter()
+                .map(|def| def.name.clone())
+                .collect()
         };
         assert!(
             !names(0).iter().any(|name| name == "pdf_merge"),
