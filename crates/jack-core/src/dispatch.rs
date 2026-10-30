@@ -168,6 +168,9 @@ pub enum DispatchReason {
     Short,
     /// The request already asks for a team.
     AsksTeam,
+    /// The user's own message explicitly told Jack to do it personally (`#383`). The user's
+    /// instruction outranks the harness directive, so the turn is never armed.
+    SelfDoing,
     /// `always` mode, no exemption.
     Always,
     /// The judge said real work.
@@ -192,6 +195,7 @@ impl DispatchReason {
             Self::Ack => "ack",
             Self::Short => "short",
             Self::AsksTeam => "asks-team",
+            Self::SelfDoing => "self-doing",
             Self::Always => "always",
             Self::Judged => "judged",
             Self::JudgeUnavailable => "judge-unavailable",
@@ -277,6 +281,12 @@ pub fn decide(
     }
     if asks_for_team(text) {
         return DispatchDecision::skip(mode, DispatchReason::AsksTeam);
+    }
+    // #383: the person who asked for the work outranks the harness. An explicit "do it yourself"
+    // is a hard skip in every mode, before any judge call — there is nothing to classify once the
+    // user has named Jack as the doer.
+    if explicit_self_doing(text) {
+        return DispatchDecision::skip(mode, DispatchReason::SelfDoing);
     }
 
     match mode {
@@ -416,6 +426,10 @@ pub fn asks_for_team(text: &str) -> bool {
 
 /// Whether the user asked for the work to stay local. Such a turn still buys one judge call
 /// (spec :424) — the model's phrasing is not the decision.
+///
+/// `#383(b)`: this is the **soft** signal. It also matches "do it yourself", which used to mean
+/// nothing more than "buy a judge call"; the hard, user-outranks-the-harness signal is
+/// [`explicit_self_doing`], which is checked in [`decide`] before any judge call.
 #[must_use]
 pub fn do_it_here(text: &str) -> bool {
     const PHRASES: &[&str] = &[
@@ -436,6 +450,68 @@ pub fn do_it_here(text: &str) -> bool {
     ];
     let lower = text.to_ascii_lowercase();
     PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// Whether the user **explicitly told Jack to do the work personally** (`#383`).
+///
+/// This is deliberately narrower than [`do_it_here`]. `do_it_here` also matches softer phrasing
+/// ("don't delegate", "handle it here", "without a team") which buys a single judge call so the
+/// model can still decide it is real work. Here the user has named Jack as the doer — "do this
+/// yourself", "you do it" — and per `#383` that outranks the harness directive in every mode.
+///
+/// Kept narrow on purpose (spec §11.5: real work must still be handed off). Every phrase below
+/// puts the imperative on *yourself* / *you*; generic requests ("can you fix the build", "please
+/// look into the flaky test") are deliberately NOT matched.
+#[must_use]
+pub fn explicit_self_doing(text: &str) -> bool {
+    // Unambiguous: the reflexive "… it yourself/personally" family.
+    const PHRASES: &[&str] = &[
+        "do this yourself",
+        "do it yourself",
+        "do this personally",
+        "do it personally",
+        "handle it yourself",
+        "handle this yourself",
+        "implement it yourself",
+        "implement this yourself",
+        "fix it yourself",
+        "fix this yourself",
+        "take it yourself",
+        "work on it yourself",
+    ];
+    // Equally explicit, but as bare substrings these also occur in ordinary requests
+    // ("can you do it?" / "could you fix it?"), which must still hand off.
+    const ASSIGNING: &[&str] = &[
+        "you do it",
+        "you handle it",
+        "you fix it",
+        "you implement it",
+        "you take it",
+    ];
+    // Words that make the phrase a question, a condition, or a prohibition rather than an order:
+    // "can you do it", "if you do it", "do not do it yourself". Anywhere in the three words before
+    // the phrase is enough — the modal is not always adjacent ("could you please do it yourself").
+    const NOT_AN_ORDER: &[&str] = &[
+        "can", "could", "would", "will", "shall", "should", "may", "might", "if", "whether", "not",
+        "don't", "won't",
+    ];
+    let lower = text.to_ascii_lowercase();
+    PHRASES.iter().chain(ASSIGNING).any(|phrase| {
+        lower.match_indices(phrase).any(|(at, _)| {
+            // Only the words in the same clause may veto the phrase. Without this, "we don't
+            // need a team for this. do it yourself" would be missed because `not` sits in the
+            // previous sentence; an order after a full stop is still an order.
+            let clause_start = lower[..at]
+                .rfind(['.', ',', ';', '!', '?', ':', '\n'])
+                .map_or(0, |boundary| boundary + 1);
+            !lower[clause_start..at]
+                .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+                .filter(|word| !word.is_empty())
+                .rev()
+                .take(3)
+                .any(|word| NOT_AN_ORDER.contains(&word))
+        })
+    })
 }
 
 /// Split into lowercase alphanumeric words, treating every non-alphanumeric as a separator.
@@ -488,8 +564,9 @@ pub fn directive(settings: &DispatchSettings, decision: &DispatchDecision) -> Op
         )
     };
     let gate = if settings.gate {
-        "\n- While this directive is armed, tools that do the work here — reads, searches, shell, \
-         edits — are REFUSED. Delegation, board, memory, and to-do tools stay open."
+        "\n- While this directive is armed, tools that do the work here — edits and work-running \
+         shell — are REFUSED. Read-only inspection (Read/Grep/Glob, read-only shell) is allowed \
+         for writing the brief. Delegation, board, memory, and to-do tools stay open."
     } else {
         ""
     };
@@ -497,8 +574,9 @@ pub fn directive(settings: &DispatchSettings, decision: &DispatchDecision) -> Op
         "# Auto-dispatch armed\n\
          This request is work. Hand it off — do NOT start it yourself.\n\
          {first}\n\
-         - Do not investigate first. Write a brief that stands on its own: the goal, the paths, \
-         and the check that proves it done. A worker inherits none of this conversation.\n\
+         - Do not start the work. You may read just enough to write a brief that stands on its \
+         own: the goal, the paths, and the check that proves it done. A worker inherits none of \
+         this conversation.\n\
          - Tell each teammate to verify its own work and to state how it verified.\n\
          - Put one board entry per teammate, and paste that entry's id into the teammate's brief.\n\
          - Then tell the user in one line who is doing what, and END THE TURN. Do not start, \
@@ -512,9 +590,10 @@ pub fn is_handoff_tool(name: &str) -> bool {
     matches!(name, "Agent" | "SendMessage" | "Task")
 }
 
-/// Whether a tool call constitutes "doing it here" (spec :428). **Investigation is the work**, so
-/// reads and searches are refused alongside edits and shell. Unknown tools are allowed: the gate
-/// refuses the known doing-it-here set rather than turning into a universal deny.
+/// Whether a tool call belongs to the known doing-it-here set (spec :428). Edits and work-running
+/// shell are refused; read-only inspection is in this set for historical reasons but is exempted
+/// by [`tool_is_refused`] (`#383`), because a status check is not work to delegate. Unknown tools
+/// are allowed: the gate refuses the known set rather than turning into a universal deny.
 #[must_use]
 pub fn is_doing_it_here(name: &str) -> bool {
     matches!(
@@ -545,9 +624,9 @@ pub fn is_doing_it_here(name: &str) -> bool {
 pub fn refusal_reason(count: usize) -> String {
     format!(
         "auto-dispatch is armed for this turn, so this tool was refused ({count} of \
-         {MAX_REFUSALS}): investigation and edits ARE the work you were asked to hand off. \
+         {MAX_REFUSALS}): edits and work-running shell ARE the work you were asked to hand off. \
          Delegate now with the Agent tool (or message an idle teammate), then end your turn. \
-         Board, memory, and to-do tools remain available."
+         Read-only inspection, board, memory, and to-do tools remain available."
     )
 }
 
@@ -652,8 +731,22 @@ impl DispatchState {
 /// The gate is inert unless it is enabled and the directive is armed. A hand-off tool is never
 /// refused; once the refusal budget is spent the gate is already failed open and every call runs.
 #[must_use]
-pub fn tool_is_refused(state: &DispatchState, gate: bool, name: &str) -> Option<String> {
+pub fn tool_is_refused(
+    state: &DispatchState,
+    gate: bool,
+    name: &str,
+    input: &serde_json::Value,
+) -> Option<String> {
     if !gate || !state.is_armed() || is_handoff_tool(name) || !is_doing_it_here(name) {
+        return None;
+    }
+    // #383(a): a short read-only status check is not work to delegate. Reuse the read-budget
+    // classifier rather than a hand-rolled list: it already rejects redirections, command
+    // substitutions and write-capable `find` predicates, so while the directive is armed the
+    // lead may still *look* (Read/Grep/Glob, read-only shell) before it hands the work off.
+    // Anything that can write is still refused and still counts toward fail-open, so §11.5's
+    // purpose — real work gets handed off — is intact.
+    if crate::read_budget::is_read_only_call(name, input) {
         return None;
     }
     if state.refusals() >= MAX_REFUSALS {
@@ -795,6 +888,61 @@ mod tests {
     }
 
     #[test]
+    fn explicit_self_doing_overrides_the_directive_in_every_mode() {
+        // #383(b): when the user's own message names Jack as the doer, the harness does not get
+        // to hand the work off — in `always` mode, and even when the judge would call it work.
+        let text = "please do it yourself this time and fix the failing pty test";
+        assert!(explicit_self_doing(text));
+        let always = decide(&settings(DispatchMode::Always), &turn(text), None);
+        assert!(!always.dispatch);
+        assert_eq!(always.reason, DispatchReason::SelfDoing);
+        let judged = decide(
+            &settings(DispatchMode::Judged),
+            &turn(text),
+            Some(&FakeJudge(Some(0.99))),
+        );
+        assert!(!judged.dispatch, "a 0.99 judge must not beat the user");
+        assert_eq!(judged.reason, DispatchReason::SelfDoing);
+        assert_eq!(
+            judged.score, None,
+            "the judge is not consulted once the user named the doer"
+        );
+    }
+
+    #[test]
+    fn explicit_self_doing_is_narrow() {
+        // The soft "do it here" family must not become an override: only phrasing that puts the
+        // imperative on Jack himself counts, so a polite question still hands off.
+        assert!(!explicit_self_doing(
+            "can you do it and fix the failing test"
+        ));
+        assert!(!explicit_self_doing(
+            "please fix the flaky test and report back"
+        ));
+        assert!(explicit_self_doing("you do it, no team this time please"));
+        assert!(explicit_self_doing(
+            "implement this yourself and report the diff"
+        ));
+    }
+
+    #[test]
+    fn plain_work_still_hands_off() {
+        // #383 must not neuter auto-dispatch: absent an explicit self-doing instruction, a real
+        // work request arms the directive exactly as before.
+        let text = "refactor the session store and run the failing tests";
+        let always = decide(&settings(DispatchMode::Always), &turn(text), None);
+        assert!(always.dispatch);
+        assert_eq!(always.reason, DispatchReason::Always);
+        let judged = decide(
+            &settings(DispatchMode::Judged),
+            &turn(text),
+            Some(&FakeJudge(Some(0.9))),
+        );
+        assert!(judged.dispatch);
+        assert_eq!(judged.reason, DispatchReason::Judged);
+    }
+
+    #[test]
     fn directive_names_handoff_and_never_reads_first() {
         let s = DispatchSettings {
             gate: true,
@@ -806,7 +954,7 @@ mod tests {
         )
         .expect("armed");
         assert!(d.contains("Hand it off"));
-        assert!(d.contains("Do not investigate first"));
+        assert!(d.contains("Do not start the work"));
         assert!(d.contains("agent tools are open") || d.contains("stay open"));
         assert!(d.contains("REFUSED"));
     }
@@ -832,25 +980,58 @@ mod tests {
     }
 
     #[test]
-    fn gate_refuses_reading_but_not_delegation_and_fails_open() {
+    fn read_only_inspection_stays_open_while_armed() {
+        // #383(a): a short status check is not work to delegate. The lead may still look while
+        // the directive is armed — named read tools and read-only shell — because it cannot
+        // change anything, so §11.5's purpose (real work is handed off) is intact.
         let state = DispatchState::default();
         state.arm("always", None, Some("directive".into()));
-        assert!(tool_is_refused(&state, true, "Read").is_some());
-        assert!(tool_is_refused(&state, true, "Grep").is_some());
-        assert!(tool_is_refused(&state, true, "Agent").is_none());
-        assert!(tool_is_refused(&state, true, "SendMessage").is_none());
-        assert!(tool_is_refused(&state, true, "TaskCreate").is_none());
-        assert!(tool_is_refused(&state, true, "remember_fact").is_none());
-        assert!(tool_is_refused(&state, true, "some_future_tool").is_none());
-        assert!(tool_is_refused(&state, false, "Read").is_none());
-        assert!(tool_is_refused(&DispatchState::default(), true, "Read").is_none());
+        let empty = serde_json::json!({});
+        for name in ["Read", "Grep", "Glob", "LS", "NotebookRead"] {
+            assert!(
+                tool_is_refused(&state, true, name, &empty).is_none(),
+                "{name} is read-only and must stay open while armed"
+            );
+        }
+        let ls = serde_json::json!({"command": "ls crates/jack-core/src"});
+        assert!(tool_is_refused(&state, true, "Bash", &ls).is_none());
+        let status = serde_json::json!({"command": "git status --short"});
+        assert!(tool_is_refused(&state, true, "Bash", &status).is_none());
+        // Looking is not a hand-off, and it does not spend the refusal budget.
+        assert!(state.is_armed());
+        assert_eq!(state.refusals(), 0);
+    }
+
+    #[test]
+    fn real_work_is_still_refused_and_the_gate_fails_open() {
+        // #383 must not neuter auto-dispatch: an edit, a work-running shell command, or any
+        // write channel hidden in a read-shaped command is still refused.
+        let state = DispatchState::default();
+        state.arm("always", None, Some("directive".into()));
+        let empty = serde_json::json!({});
+        assert!(tool_is_refused(&state, true, "Write", &empty).is_some());
+        assert!(tool_is_refused(&state, true, "Edit", &empty).is_some());
+        let test = serde_json::json!({"command": "cargo test -p jack-core"});
+        assert!(tool_is_refused(&state, true, "Bash", &test).is_some());
+        // A redirection is not a read, even when the leading command is read-shaped.
+        let redirect = serde_json::json!({"command": "cat a > b"});
+        assert!(tool_is_refused(&state, true, "Bash", &redirect).is_some());
+
+        // Hand-off tools and unknown tools stay open: the gate refuses doing-it-here only.
+        assert!(tool_is_refused(&state, true, "Agent", &empty).is_none());
+        assert!(tool_is_refused(&state, true, "SendMessage", &empty).is_none());
+        assert!(tool_is_refused(&state, true, "TaskCreate", &empty).is_none());
+        assert!(tool_is_refused(&state, true, "remember_fact", &empty).is_none());
+        assert!(tool_is_refused(&state, true, "some_future_tool", &empty).is_none());
+        assert!(tool_is_refused(&state, false, "Write", &empty).is_none());
+        assert!(tool_is_refused(&DispatchState::default(), true, "Write", &empty).is_none());
 
         for _ in 0..MAX_REFUSALS {
-            assert!(tool_is_refused(&state, true, "Read").is_some());
+            assert!(tool_is_refused(&state, true, "Write", &empty).is_some());
             state.note_refusal();
         }
-        // Budget spent: the next call executes (fail open) and the directive is not armed.
-        assert!(tool_is_refused(&state, true, "Read").is_none());
+        // Budget spent: the next call executes (fail open) and the directive stands down.
+        assert!(tool_is_refused(&state, true, "Write", &empty).is_none());
         state.fail_open();
         assert!(!state.is_armed());
         assert!(state.directive().is_none());
@@ -864,7 +1045,7 @@ mod tests {
         assert!(!state.is_armed());
         assert!(state.handed_off());
         assert!(state.directive().is_none());
-        assert!(tool_is_refused(&state, true, "Read").is_none());
+        assert!(tool_is_refused(&state, true, "Read", &serde_json::json!({})).is_none());
         state.reset();
         assert!(!state.handed_off());
     }

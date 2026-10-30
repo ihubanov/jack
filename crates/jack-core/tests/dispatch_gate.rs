@@ -107,16 +107,21 @@ fn tool_result(message: &Message) -> (&str, bool) {
 }
 
 #[tokio::test]
-async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
+async fn a_refused_edit_then_a_real_delegation_lands_a_child_in_the_registry() {
     let child_brief = "trace the archive gate and report how you verified the cause";
-    // turn 1: a Read (must be refused) · turn 2: the delegation · turn 3: the wrap-up
-    // turn 4: the next (unarmed) turn, to show the one-shot directive does not leak
+    // turn 1: an Edit (must be refused — it changes the tree) · turn 2: the delegation
+    // turn 3: the wrap-up · turn 4: the next (unarmed) turn, to show the one-shot directive
+    // does not leak. #383(a) leaves reads open, so the refused call must be real work.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn(
                 "r1",
-                "Read",
-                serde_json::json!({ "file_path": "/tmp/ops/release-gate.sh" }),
+                "Edit",
+                serde_json::json!({
+                    "file_path": "/tmp/ops/release-gate.sh",
+                    "old_string": "set -e",
+                    "new_string": "set -eu",
+                }),
             ))
             .with_script(tool_turn(
                 "a1",
@@ -152,7 +157,11 @@ async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
         },
     )
     .with_tools(
-        vec![tool_definition("Read"), agent_tool_definition()],
+        vec![
+            tool_definition("Read"),
+            tool_definition("Edit"),
+            agent_tool_definition(),
+        ],
         Box::new(runner),
     )
     .with_task_registry(tasks.clone());

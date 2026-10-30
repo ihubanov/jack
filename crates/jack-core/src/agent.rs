@@ -2110,7 +2110,8 @@ impl Agent {
     /// Run one tool call under the §11.5 enforcement gate.
     ///
     /// While the directive is armed and no hand-off has happened, the gate refuses a
-    /// doing-it-here tool (reads and searches included) and counts the refusal. After
+    /// doing-it-here tool (edits and work-running shell; read-only inspection stays open, #383)
+    /// and counts the refusal. After
     /// [`dispatch::MAX_REFUSALS`] the gate **fails open**: the next call executes, the directive
     /// is cleared, and the observer gets a plain-language notice. A successful hand-off stands the
     /// directive down permanently for this turn.
@@ -2122,7 +2123,7 @@ impl Agent {
         selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
     ) -> ToolOutput {
-        if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name)
+        if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
             .is_some()
         {
             let count = self.dispatch_state.note_refusal();
@@ -4519,6 +4520,16 @@ mod tests {
         }
     }
 
+    /// A doing-it-here tool, for the §11.5 gate tests. #383 leaves reads open while the
+    /// directive is armed, so a test that needs a refusal must script real work instead.
+    fn edit_file_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "Edit".into(),
+            description: "Edit a file".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
     /// The model-facing text of a tool result. A result's content is a JSON string or an array of
     /// content blocks (#94); the dispatch tests only assert on the plain-string form.
     fn result_text(content: &Value) -> &str {
@@ -5760,9 +5771,10 @@ mod tests {
         }
     }
 
-    /// #303 S1 acceptance: a scripted provider's FIRST action is a Read. The armed gate refuses
+    /// #303 S1 acceptance: a scripted provider's FIRST action is an edit. The armed gate refuses
     /// it with the harness's own reason (naming the way out), and the following delegation call
-    /// stands the directive down — the gate is a counter, not a wall.
+    /// stands the directive down — the gate is a counter, not a wall. (#383: a read is no longer
+    /// refused here; the doing-it-here call under test is the write.)
     #[tokio::test]
     async fn the_gate_refuses_a_first_read_and_a_handoff_stands_it_down() {
         fn call(id: &str, name: &str, args: &str) -> Vec<Event> {
@@ -5779,7 +5791,7 @@ mod tests {
         }
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_script(call("c1", "Read", r#"{"file_path":"a.rs"}"#))
+                .with_script(call("c1", "Edit", r#"{"file_path":"a.rs"}"#))
                 .with_script(call(
                     "c2",
                     "Agent",
@@ -5807,7 +5819,7 @@ mod tests {
             },
         )
         .with_tools(
-            vec![read_file_tool(), crate::agents::agent_tool_definition()],
+            vec![edit_file_tool(), crate::agents::agent_tool_definition()],
             Box::new(StubToolRunner::returning("line 1")),
         );
         let result = agent
@@ -5896,11 +5908,13 @@ mod tests {
     /// be the wall the spec refuses.
     #[tokio::test]
     async fn the_gate_fails_open_after_three_refusals_and_says_so() {
-        fn read(id: &str) -> Vec<Event> {
+        // #383 leaves reads open while the directive is armed, so the counter is spent on real
+        // work: an Edit is refused, a Read would not be.
+        fn edit(id: &str) -> Vec<Event> {
             vec![
                 Event::ToolCallDelta {
                     id: id.into(),
-                    name: Some("Read".into()),
+                    name: Some("Edit".into()),
                     arguments_json: r#"{"file_path":"a.rs"}"#.into(),
                 },
                 Event::MessageStop {
@@ -5910,10 +5924,10 @@ mod tests {
         }
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_script(read("c1"))
-                .with_script(read("c2"))
-                .with_script(read("c3"))
-                .with_script(read("c4"))
+                .with_script(edit("c1"))
+                .with_script(edit("c2"))
+                .with_script(edit("c3"))
+                .with_script(edit("c4"))
                 .with_script(vec![
                     Event::TextDelta {
                         text: "worked locally".into(),
@@ -5935,7 +5949,7 @@ mod tests {
             },
         )
         .with_tools(
-            vec![read_file_tool()],
+            vec![read_file_tool(), edit_file_tool()],
             Box::new(StubToolRunner::returning("line 1")),
         );
         let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
