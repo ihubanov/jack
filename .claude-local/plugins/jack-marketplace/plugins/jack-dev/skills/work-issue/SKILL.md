@@ -6,9 +6,13 @@ description: The full work loop for a claimed issue — implement in Rust from t
 
 1. **Implement from `docs/spec/` + `conformance/fixtures/` only.** Never read the reference
    source tree (the clean-room guard will block you anyway).
-2. Write Rust in the crate(s) the issue names. `cargo check` / `cargo clippy` locally for fast
-   feedback; the authoritative build+test is **CI** (§13) — do not produce artifacts locally.
-3. Run the conformance suite locally if available; if not, let CI run it.
+2. Write Rust in the crate(s) the issue names. **Do not build, test or format locally**: the
+   `no-local-build` hook denies every `cargo build|check|test|bench|clippy|fmt|run|doc`, plus
+   `rustc`/`rustfmt`, on this laptop (#412) — it is power-capped and the operator is working on
+   it. A read-only `cargo metadata` / `cargo tree` is still fine. The authoritative build+test is
+   **CI** (§13); push and read the job, and download the artifact from it.
+3. Run the conformance suite locally only against an **already-built** binary; if CI has not
+   produced one, let CI run the suite. Never build one here to run it.
 4. Commit on your feature branch; push; **open an MR** (never commit to `main`).
    **Arm it immediately** — `PUT /projects/:id/merge_requests/:iid/merge` with
    `merge_when_pipeline_succeeds=true` — so it lands on green; an unarmed MR waits for a human
