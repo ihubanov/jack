@@ -2905,6 +2905,13 @@ impl<B: Backend> TuiUi<B> {
                 })
                 .collect();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
+            // #395: clear the transcript region before painting it. `Paragraph` writes only the
+            // graphemes it has, so on any render path that reuses a frame buffer without resetting,
+            // a row that shrinks after a `[note]` line would leave the tail of the longer previous
+            // row on screen (`state: budgope`, `…resultsult`). `Terminal::swap_buffers` resets the
+            // stock backend's next buffer, so there this is defense-in-depth; the regression test
+            // pins the invariant on any backend.
+            f.render_widget(Clear, chunks[2]);
             f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
@@ -4562,6 +4569,45 @@ mod tests {
     fn witness(line: &str) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// #395: a transcript row that SHRINKS between frames must not leave the tail of the longer
+    /// previous row in the pane. This is the exact defect the issue reports (`state: budgope`,
+    /// `…resultsult`): a `[note]` line lands, and the rows after it are drawn shorter than the
+    /// previous frame's, so the tail cells of the old row survive unless the pane is cleared
+    /// before it is painted.
+    ///
+    /// The assertion is about the DRAWN FRAME (`frame()` reads the real `TestBackend` buffer), so
+    /// it checks what the operator sees, not a helper's return value. It is deliberately sensitive
+    /// to ANY surviving character of the old tail: `!contains("ZZZ")` fails on a partial merge,
+    /// not only on the whole marker.
+    #[test]
+    fn a_shrunk_transcript_row_leaves_no_stale_cells() {
+        let ui = TuiUi::new(TestBackend::new(40, 10));
+        // Frame 1: one long row, far wider than the row that replaces it.
+        ui.push_line("first row that is long ZZZSTALEZZZ");
+        let long = frame(&ui);
+        assert!(
+            long.contains("ZZZSTALEZZZ"),
+            "the long row must be drawn first:\n{long}"
+        );
+
+        // Frame 2: the SAME top row, now much shorter. Only `short` may appear on it.
+        {
+            let mut t = ui.transcript.lock().unwrap();
+            t.clear();
+            t.push(Line::from("short"));
+        }
+        ui.bump_transcript();
+        let short = frame(&ui);
+        assert!(
+            short.contains("short"),
+            "the short row must be drawn:\n{short}"
+        );
+        assert!(
+            !short.contains("ZZZ"),
+            "a shrunk row left the previous row's tail on screen (#395):\n{short}"
+        );
     }
 
     /// #358: the keyboard focus marker replaces the focused row's OWN lead glyph in every form a
