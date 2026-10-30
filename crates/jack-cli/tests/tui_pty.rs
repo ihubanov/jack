@@ -6633,71 +6633,57 @@ fn accept_370_each_running_agent_is_one_row_with_its_own_elapsed() {
     }
 }
 
-/// A scripted `Agent` tool call that runs its child in the FOREGROUND (#387), so the finished
-/// child's row and transcript survive in the SAME turn. A background child's report opens a
-/// follow-up turn, and `TurnStarted` clears finished agents — which would remove the views.
-fn foreground_agent_call(id: &str, description: &str, prompt: &str, child_model: &str) -> String {
-    tool_use_turn_body(
-        id,
-        "Agent",
-        &serde_json::json!({
-            "description": description,
-            "prompt": prompt,
-            "run_in_background": false,
-            "model": child_model,
-        })
-        .to_string(),
-    )
-}
-
-/// ACCEPT #387 slice 2 — `shift+↓` cycles main → agent A → agent B → main; each view renders THAT
-/// agent's own stream under its header; main keeps collecting while another view is open and its
-/// output is present on return; `Esc` returns from any view.
+/// ACCEPT #387 slice 2 — `shift+↓` cycles main → agent A → agent B → main while BOTH agents are
+/// still RUNNING; each view renders THAT agent's own stream under its header; main keeps
+/// collecting while another view is open and its output is present on return; `Esc` returns from
+/// any view.
 #[test]
 fn accept_387_cycles_agent_views_and_returns_to_main() {
     let _serial = pty_lock();
     const MAIN_MARK: &str = "MAIN_DURING_AGENT_VIEW";
-    const AGENT_A_MARK: &str = "AGENT_A_SAYS";
-    const AGENT_B_MARK: &str = "AGENT_B_SAYS";
+    const AGENT_A_MARK: &str = "AGENT_A_TOOL_MARK";
+    const AGENT_B_MARK: &str = "AGENT_B_TOOL_MARK";
+    // Each child makes one Read call whose argument carries a unique marker, then is HELD: the
+    // agent stays live (its row says `running` and its transcript grows) for the whole gate.
+    let child_script = |mark: &str| {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": format!("/tmp/{mark}") }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(20)),
+        ]
+    };
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
-            GatewayReply::now(foreground_agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Survey the parser.",
-                "child-a",
-            )),
-            GatewayReply::now(foreground_agent_call(
-                "agent-b",
-                BRIEF_B,
-                "Watch CI.",
-                "child-b",
-            )),
+            GatewayReply::now(agent_call("agent-a", BRIEF_A, "Survey the parser.", "child-a")),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
             // Held, so the lead's final output arrives while an agent view is on screen.
             GatewayReply::held(text_turn_body(MAIN_MARK), Duration::from_secs(4)),
         ],
         children: vec![
-            (
-                "child-a".to_string(),
-                vec![GatewayReply::now(text_turn_body(AGENT_A_MARK))],
-            ),
-            (
-                "child-b".to_string(),
-                vec![GatewayReply::now(text_turn_body(AGENT_B_MARK))],
-            ),
+            ("child-a".to_string(), child_script(AGENT_A_MARK)),
+            ("child-b".to_string(), child_script(AGENT_B_MARK)),
         ],
     });
     let home = private_home("387-cycle");
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI");
 
-    // Both foreground children completed, so their rows and transcripts exist in this turn.
+    // Both children are live: each made its tool call, so both rows and transcripts exist.
     await_or_block!(
-        sess.wait_until(|_| {
+        sess.wait_until(|s| {
             let log = log.lock().unwrap();
-            log.child_served("child-a") >= 1 && log.child_served("child-b") >= 1
+            log.child_calls("child-a") >= 1
+                && log.child_calls("child-b") >= 1
+                && s.grid_text()
+                    .lines()
+                    .filter(|l| l.contains("\u{21e2} agent:"))
+                    .count()
+                    == 2
         }),
-        "the two scripted children never both finished:\n{}",
+        "the two scripted agents never both went live:\n{}",
         sess.grid_text()
     );
 
@@ -6714,6 +6700,10 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         sess.grid_text()
     );
     let a = sess.grid_text();
+    assert!(
+        a.contains("running"),
+        "A's header does not say the agent is running:\n{a}"
+    );
     assert!(!a.contains(AGENT_B_MARK), "A's view showed B's transcript:\n{a}");
 
     // agent A -> agent B
