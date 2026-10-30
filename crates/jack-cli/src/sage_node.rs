@@ -81,7 +81,7 @@ use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -954,9 +954,32 @@ fn read_sentinel_json(home: &Path) -> Option<serde_json::Value> {
 }
 
 /// Write the sentinel JSON back (used by attach/detach to update the `attachers` list).
+///
+/// #402: the write is **all-or-nothing** for readers. A plain `fs::write` truncates first, so a
+/// concurrent [`read_sentinel_json`] can catch a zero-length or half-written file and read "no
+/// sentinel" from a sentinel that exists — the bare EOF that made the decision-tier test flake
+/// on both of its undrafted runs. Write a same-directory temp file, fsync it, then `rename` it
+/// over the sentinel: rename is atomic, so every reader opens either the old inode or the new
+/// one, never a torn file.
 fn write_sentinel_json(home: &Path, v: &serde_json::Value) -> Result<(), String> {
-    std::fs::write(sentinel(home), v.to_string())
-        .map_err(|e| format!("write sentinel {}: {e}", sentinel(home).display()))
+    use std::io::Write as _;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let path = sentinel(home);
+    let tmp = path.with_file_name(format!(
+        "jack-node.json.tmp.{}.{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(v.to_string().as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write sentinel {}: {e}", path.display())
+    })
 }
 
 /// Is anything answering on the address Jack recorded in its own sentinel (else the fallback)?
@@ -2336,6 +2359,56 @@ mod tests {
             sentinel(Path::new(".jack/sage")),
             PathBuf::from(".jack/sage/jack-node.json")
         );
+    }
+
+    /// #402: a sentinel rewrite is all-or-nothing for a reader that is mid-read. The reader opens
+    /// the sentinel, the writer replaces it, and the ALREADY-OPEN handle must still read the
+    /// complete OLD document. With `fs::write` (the same inode truncated in place) that handle
+    /// reads the new bytes — or, caught between truncate and payload, an empty or partial body,
+    /// which is the bare EOF the decision-tier test flaked on. Write-temp-then-rename leaves the
+    /// old inode untouched. Deterministic: no sleeps and no timing window.
+    #[test]
+    fn a_sentinel_rewrite_never_tears_an_open_read() {
+        use std::io::Read as _;
+        let home = std::env::temp_dir().join(format!(
+            "jack-sentinel-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).expect("temp home");
+        let old = serde_json::json!({"pid": 11, "attachers": [{"pid": 11, "starttime": 1}]});
+        let new = serde_json::json!({"pid": 22, "attachers": []});
+        write_sentinel_json(&home, &old).expect("seed sentinel");
+
+        // A reader that opened the sentinel just before the rewrite.
+        let mut open_reader = std::fs::File::open(sentinel(&home)).expect("open sentinel");
+        write_sentinel_json(&home, &new).expect("rewrite sentinel");
+
+        let mut seen = String::new();
+        open_reader
+            .read_to_string(&mut seen)
+            .expect("read via the pre-rewrite handle");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&seen).expect("a COMPLETE document"),
+            old,
+            "an open handle must read the complete OLD sentinel, never the new body or a torn one"
+        );
+        // A fresh open sees the new document, and the temp file is gone.
+        assert_eq!(read_sentinel_json(&home), Some(new));
+        let leftovers: Vec<String> = std::fs::read_dir(&home)
+            .expect("read temp home")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "jack-node.json")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left beside the sentinel: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// Pure form of [`sage_home`] for a given config home (the env-free part).
