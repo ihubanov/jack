@@ -1862,7 +1862,10 @@ impl Agent {
                     "blank-reply cause=whitespace-only-final-message action=retry",
                 );
                 if let Some(obs) = observer {
-                    obs.notice(&format!("{} — retrying once", EmptyTurn::BlankReply.reason()));
+                    obs.notice(&format!(
+                        "{} — retrying once",
+                        EmptyTurn::BlankReply.reason()
+                    ));
                 }
                 messages.push(Message {
                     role: Role::User,
