@@ -658,8 +658,14 @@ mod tests {
     fn shift_arrows_cycle_agent_views() {
         assert_eq!(composer_key(Key::SHIFT_DOWN), Some(ComposerKey::NextAgent));
         assert_eq!(composer_key(Key::SHIFT_UP), Some(ComposerKey::PrevAgent));
-        assert_eq!(ComposerKey::parse("next-agent"), Some(ComposerKey::NextAgent));
-        assert_eq!(ComposerKey::parse("prev-agent"), Some(ComposerKey::PrevAgent));
+        assert_eq!(
+            ComposerKey::parse("next-agent"),
+            Some(ComposerKey::NextAgent)
+        );
+        assert_eq!(
+            ComposerKey::parse("prev-agent"),
+            Some(ComposerKey::PrevAgent)
+        );
         assert_eq!(Key::parse("shift+down"), Some(Key::SHIFT_DOWN));
         assert_eq!(Key::parse("shift+up"), Some(Key::SHIFT_UP));
         assert_eq!(Key::SHIFT_DOWN.label(), "shift+\u{2193}");

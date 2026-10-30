@@ -3259,8 +3259,8 @@ impl<B: Backend> TuiUi<B> {
             // Output that arrived while the view is pinned raises the pill; the frame itself does
             // not move, because the offset above is absolute.
             {
-                let version = agent_version
-                    .unwrap_or_else(|| *self.transcript_version.lock().unwrap());
+                let version =
+                    agent_version.unwrap_or_else(|| *self.transcript_version.lock().unwrap());
                 let mut seen = self.seen_version.lock().unwrap();
                 if version != *seen {
                     let pinned = self.scroll_offset.lock().unwrap().is_some();

@@ -6657,7 +6657,12 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     };
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
-            GatewayReply::now(agent_call("agent-a", BRIEF_A, "Survey the parser.", "child-a")),
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
             GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
             // Held, so the lead's final output arrives while an agent view is on screen.
             GatewayReply::held(text_turn_body(MAIN_MARK), Duration::from_secs(4)),
@@ -6704,7 +6709,10 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         a.contains("running"),
         "A's header does not say the agent is running:\n{a}"
     );
-    assert!(!a.contains(AGENT_B_MARK), "A's view showed B's transcript:\n{a}");
+    assert!(
+        !a.contains(AGENT_B_MARK),
+        "A's view showed B's transcript:\n{a}"
+    );
 
     // agent A -> agent B
     sess.send(b"\x1b[1;2B");
@@ -6717,7 +6725,10 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         sess.grid_text()
     );
     let b = sess.grid_text();
-    assert!(!b.contains(AGENT_A_MARK), "B's view showed A's transcript:\n{b}");
+    assert!(
+        !b.contains(AGENT_A_MARK),
+        "B's view showed A's transcript:\n{b}"
+    );
 
     // Main keeps collecting while B is on screen: the lead's reply is held server-side, so after
     // the hold expires its text must still NOT be drawn into the agent view.
