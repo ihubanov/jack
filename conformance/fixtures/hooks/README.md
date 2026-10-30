@@ -16,6 +16,7 @@ reference source was read.
 | `dump-hooks-via-config.meta.json` | **Active** case (`kind: cli`): the same via a config-home `settings.json` |
 | `subagent-start.meta.json` | **Pending** case (`kind: cli`, source `reference`): the firing contract above, tracked here because Jack's bus does not yet FIRE `SubagentStart` on a real spawn — the residual is #174 (jack-core). Listed and counted by the runner, never dropped |
 | `child-seam-sequence.json` | **Jack-side** observation, not a reference capture: the `PreToolUse`/`PostToolUse` sequence Jack's dispatch seam fires at the child process boundary, plus the control arm's absence (`docs/spec/hooks/dispatch-seam.md`). Tagged with the Jack sha it was observed at (`bfd3b6bf`); provenance in `docs/provenance/hooks/256-turn-events.md` |
+| `credential-argv-guard.json` | **Jack-side contract**, not a reference capture: the shipped `credential-argv-guard.sh` deny/allow matrix (`docs/spec/hooks/credential-argv-guard.md`, #401). Replayed through the shipped `jack-dev` plugin root by `the_shipped_credential_guard_refuses_credential_argv_in_a_real_turn` (`crates/jack-core/src/hooks.rs`); tokens in the cases are obvious fakes |
 
 ## Capture instrument
 
