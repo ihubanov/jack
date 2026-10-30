@@ -1812,6 +1812,65 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
     cmd
 }
 
+/// Spawn the long-lived node so it cannot hold this process's stdio (#404).
+///
+/// On Windows `Command::spawn` calls `CreateProcessW` with `bInheritHandles = TRUE` and **no**
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (std 1.86 `sys::pal::windows::process::spawn_with_attributes`
+/// passes `None`), so every *inheritable* handle in this process is duplicated into the child. The
+/// handle a terminal or CI runner hands us for stdin/stdout/stderr is inheritable, so the node gets
+/// an extra copy of that pipe even though its own stdio is `NUL`. That was harmless while the last
+/// attacher stopped the node on exit; since #364 a node still in first-time setup OUTLIVES the
+/// `jack -p` turn, and the orphan then keeps the pipe's write end open. A caller that reads our
+/// stdout to EOF — the Windows smoke's `(& $bin … 2>&1 | Out-String)` — never sees EOF, so the step
+/// hangs with no output until its timeout kills it.
+///
+/// Clearing `HANDLE_FLAG_INHERIT` on our own standard handles for the instant of the spawn stops the
+/// daemon inheriting them; the flags are restored immediately after, and every probe failure is
+/// ignored so the spawn itself remains the only thing that decides success.
+#[cfg(windows)]
+fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    let mut restore: Vec<HANDLE> = Vec::new();
+    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: all three calls act on this process's own standard handles; a failed probe or set
+        // is skipped, never unwrapped, so no invalid handle is ever passed on.
+        unsafe {
+            let handle = GetStdHandle(std_handle);
+            if handle.is_null() {
+                continue;
+            }
+            let mut flags: u32 = 0;
+            if GetHandleInformation(handle, &mut flags) != 0
+                && (flags & HANDLE_FLAG_INHERIT) != 0
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+            {
+                restore.push(handle);
+            }
+        }
+    }
+    let spawned = command.spawn();
+    for handle in restore {
+        // SAFETY: we cleared exactly this flag on these handles just above; put it back.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+    }
+    spawned
+}
+
+/// Non-Windows has no inheritable-handle duplication to defeat: `fork`/`exec` passes only the stdio
+/// this command was given, so a plain spawn already leaves the daemon unable to hold our stdio.
+#[cfg(not(windows))]
+fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
 /// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a
 /// readiness failure the child is killed and REAPED so the next attempt can re-select ports
 /// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
@@ -1821,11 +1880,12 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
-    let child = spawn_command(bin, home, ports)
+    let mut node_cmd = spawn_command(bin, home, ports);
+    node_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let child = spawn_detached(&mut node_cmd)
         .map_err(|e| format!("start {}: {e}", bin.display()))?;
 
     // The sentinel is the ownership record: only a node Jack started has one, and it records the
