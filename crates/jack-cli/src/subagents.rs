@@ -226,10 +226,8 @@ impl ChildAgentFactory for ChildFactory {
     fn build(&self, spec: &SubagentSpec) -> Agent {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
-        let allowlist = jack_core::tool_allowlist_resolved(
-            spec.subagent_type.as_deref(),
-            &self.plugin_agents,
-        );
+        let allowlist =
+            jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);
         // #219: the allowlist must gate the RUNTIME, not only the advert. Remove every tool this
         // type may not use **from the set itself**, so the SAME set builds both the advertised
         // definitions and the `ToolRuntime`. Filtering only the advert left the runtime holding

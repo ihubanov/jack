@@ -632,7 +632,8 @@ mod tests {
     #[test]
     fn agent_file_frontmatter_body_and_tools_are_parsed() {
         let root = ScratchRoot::new("parse");
-        root.write(".claude-plugin/plugin.json", r#"{"name":"jack-dev"}"#);
+        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        root.write(&manifest, r#"{"name":"jack-dev"}"#);
         root.write("agents/jack-core.md", AGENT_MD);
 
         let defs = plugin_agent_definitions(&[root.0.clone()]);
@@ -652,7 +653,10 @@ mod tests {
             ])
         );
         // The body is everything after the closing fence — never the frontmatter.
-        assert_eq!(agent.system, "You are **jack-core**.\n\n**You build:** the agent loop.");
+        assert_eq!(
+            agent.system,
+            "You are **jack-core**.\n\n**You build:** the agent loop."
+        );
         assert!(!agent.system.contains("tools:"));
         // The roster row still names the same entry (the model defaults to `inherit`).
         assert_eq!(
@@ -664,7 +668,8 @@ mod tests {
     #[test]
     fn missing_tools_list_means_every_tool() {
         let root = ScratchRoot::new("notools");
-        root.write(".claude-plugin/plugin.json", r#"{"name":"demo"}"#);
+        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        root.write(&manifest, r#"{"name":"demo"}"#);
         root.write("agents/helper.md", HELPER_MD);
         let defs = plugin_agent_definitions(&[root.0.clone()]);
         assert_eq!(defs.len(), 1);

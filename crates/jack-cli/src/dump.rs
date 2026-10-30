@@ -861,7 +861,10 @@ pub fn dump_agents(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     } else {
         // #304: the exact reminder text a session sends at start, printed from the same builder —
         // the dumped bytes and the sent bytes are the same by construction.
-        println!("{}", jack_core::agent_types_reminder_text_with_plugins(&plugin_agents));
+        println!(
+            "{}",
+            jack_core::agent_types_reminder_text_with_plugins(&plugin_agents)
+        );
         println!();
         for def in &defs {
             println!(

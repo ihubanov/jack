@@ -1184,7 +1184,11 @@ pub fn subagent_system_prompt_resolved(
     environment_block: &str,
 ) -> String {
     match plugin_agent(agent_type, plugin_agents) {
-        Some(agent) => format!("{}\n\n{}", agent.system, subagent_trailer(environment_block)),
+        Some(agent) => format!(
+            "{}\n\n{}",
+            agent.system,
+            subagent_trailer(environment_block)
+        ),
         None => subagent_system_prompt(agent_type, environment_block),
     }
 }
@@ -2225,7 +2229,10 @@ mod tests {
             "the plugin tools list must be rendered:\n{text}"
         );
         // With no plugins the text is the built-in-only reminder, byte for byte.
-        assert_eq!(agent_types_reminder_text_with_plugins(&[]), agent_types_reminder_text());
+        assert_eq!(
+            agent_types_reminder_text_with_plugins(&[]),
+            agent_types_reminder_text()
+        );
     }
 
     #[test]
@@ -2288,7 +2295,10 @@ mod tests {
             system: "body".into(),
             tools: Some(vec!["Read".into(), "Grep".into(), "Glob".into()]),
         };
-        assert!(is_read_only_subagent_resolved(Some("jack-dev:jack-readonly"), &[read_only]));
+        assert!(is_read_only_subagent_resolved(
+            Some("jack-dev:jack-readonly"),
+            &[read_only]
+        ));
     }
 
     #[test]
