@@ -2586,7 +2586,7 @@ impl Agent {
             _ => messages,
         };
         let reads = crate::read_budget::reads_since_edit(prior);
-        if reads < crate::read_budget::READ_ONLY_BUDGET {
+        if reads < crate::read_budget::budget() {
             return None;
         }
         let refused = self.read_budget_refusals.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2617,7 +2617,7 @@ impl Agent {
     /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
     fn read_budget_should_report(&self) -> bool {
         if self.config.agent_id.is_none()
-            || self.read_budget_refusals.load(Ordering::Relaxed) < crate::read_budget::REFUSAL_LIMIT
+            || self.read_budget_refusals.load(Ordering::Relaxed) < crate::read_budget::refusal_limit()
         {
             return false;
         }

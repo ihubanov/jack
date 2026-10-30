@@ -25,15 +25,53 @@ use jack_provider::{ContentBlock, Message, Role, ToolDefinition};
 use serde_json::Value;
 
 /// How many read-only tool calls a sub-agent may make since its last edit before the harness
-/// tells it to produce something. Twelve is past a thorough survey (several file views and a
-/// search or two) and short of a run that has plainly stopped converging on an answer; it is a
-/// nudge to report, never a hard stop — the child may still read more if it says why.
-pub(crate) const READ_ONLY_BUDGET: usize = 12;
+/// tells it to produce something. This is the compile-time **default**; the live value comes from
+/// [`budget`], which honours the operator override `JACK_READ_BUDGET`.
+///
+/// The value was 12 when only the named read tools counted. #378 then made counting cover
+/// read-only **shell** calls too (`cat`, `grep`, `sed -n`, …), and a live child — which surveys
+/// through the shell far more than through `Read` — reached twelve after three or four real
+/// steps, so the nudge fired mid-survey rather than after it. Forty lets a thorough child view a
+/// dozen files, run a search or two, and read the surrounding tests before it is asked to write;
+/// it is still far below the hundreds of calls a non-converging run racks up, so #373 stays
+/// stopped. It remains a nudge, never a hard stop by itself — past it reads are refused, and
+/// after [`REFUSAL_LIMIT`] refusals a report is demanded.
+pub(crate) const READ_ONLY_BUDGET: usize = 40;
 
 /// How many refused read-only calls a child may make before the loop asks for the report in its
 /// own words. Each refusal is already an instruction; a model that ignores this many of them has
 /// stopped reading the tool results, and the harness takes over the "say why" half of the deal.
 pub(crate) const REFUSAL_LIMIT: usize = READ_ONLY_BUDGET;
+
+/// The environment variable an operator sets to override [`READ_ONLY_BUDGET`] for a run.
+pub(crate) const BUDGET_ENV: &str = "JACK_READ_BUDGET";
+
+/// The live read budget: [`READ_ONLY_BUDGET`] unless `JACK_READ_BUDGET` holds a positive integer.
+/// Unset, unparseable and zero all keep the default — a bad override must never disarm #373, and a
+/// zero budget would refuse the child's very first read.
+///
+/// Read per call, not cached: the tests that set the variable in-process (and any caller that
+/// changes it between runs) must see their value. Parsing one small env var per read-only
+/// dispatch is not a cost worth a static for.
+pub(crate) fn budget() -> usize {
+    budget_from(std::env::var(BUDGET_ENV).ok().as_deref())
+}
+
+/// The pure half of [`budget`], so the fallback rules are testable without touching the process
+/// environment.
+pub(crate) fn budget_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => READ_ONLY_BUDGET,
+    }
+}
+
+/// The live refusal limit: [`REFUSAL_LIMIT`] scaled with the effective budget, so an operator who
+/// raises (or lowers) the budget keeps "then demand a report" at the same relationship to it
+/// rather than pinning it at the default's value.
+pub(crate) fn refusal_limit() -> usize {
+    REFUSAL_LIMIT * budget() / READ_ONLY_BUDGET
+}
 
 /// The tools that only inspect the workspace: they cannot change it.
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
@@ -137,7 +175,7 @@ pub(crate) fn is_write_call(name: &str) -> bool {
 /// under. Pure: derived from the transcript on every request, so it can never go stale.
 pub(crate) fn nudge_message(messages: &[Message]) -> Option<Message> {
     let reads = reads_since_edit(messages);
-    (reads >= READ_ONLY_BUDGET).then(|| nudge(reads))
+    (reads >= budget()).then(|| nudge(reads))
 }
 
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
@@ -366,5 +404,41 @@ mod tests {
             nudge_message(&messages).is_none(),
             "an edit resets the read count"
         );
+    }
+
+    // The override rules are exercised through [`budget_from`], the pure half, not by setting the
+    // variable: other tests in this crate call `budget()` from parallel threads, so a test that
+    // set `JACK_READ_BUDGET` would change their effective budget mid-run. This mirrors the repo's
+    // existing pattern (`tasks::secs_from_env`); `budget()` is the one-line `env::var` bridge.
+    #[test]
+    fn the_budget_defaults_when_the_variable_is_unset() {
+        assert_eq!(budget_from(None), READ_ONLY_BUDGET);
+    }
+
+    #[test]
+    fn a_positive_override_replaces_the_default() {
+        assert_eq!(budget_from(Some("7")), 7);
+        assert_eq!(budget_from(Some(" 120 ")), 120, "surrounding space is trimmed");
+        assert_eq!(budget_from(Some("1")), 1, "any positive integer is honoured");
+    }
+
+    #[test]
+    fn garbage_and_zero_keep_the_default() {
+        // A bad override must never disarm #373, and zero would refuse the very first read.
+        for raw in ["", "  ", "zero", "40x", "-5", "0", "0.5"] {
+            assert_eq!(
+                budget_from(Some(raw)),
+                READ_ONLY_BUDGET,
+                "`{raw}` must keep the default budget"
+            );
+        }
+    }
+
+    /// `REFUSAL_LIMIT` is derived from `READ_ONLY_BUDGET`, so the live "then demand a report"
+    /// threshold follows the effective budget instead of pinning at the default's value.
+    #[test]
+    fn the_refusal_limit_tracks_the_effective_budget() {
+        assert!(refusal_limit() > 0);
+        assert_eq!(refusal_limit(), budget());
     }
 }
