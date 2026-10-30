@@ -229,6 +229,11 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         mcp_servers: cfg.connected_mcp.clone(),
         scratchpad: scratchpad(&cfg.layers, &cfg.config_home),
         clearing_kept: clearing_kept(&cfg.layers),
+        // #391: no tier switch is reachable at this site yet — `SessionConfig` carries no memory/SAGE
+        // toggle and `Facts` has no tier of its own. The base tier is unconditional, so the memory-tier
+        // overlay stays off until a real switch exists; inventing a settings key for it is a separate
+        // decision. The two states are pinned by `prompt.rs`'s unit tests meanwhile.
+        memory_tier: false,
     }
 }
 

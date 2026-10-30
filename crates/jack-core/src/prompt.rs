@@ -33,12 +33,20 @@
 //! binary, everything else byte-for-byte. The document names no vendor, so the `vendor-voice` /
 //! vendor-trace gates stay quiet.
 //!
-//! **One section is Jack's own, not the document's:** `self_description` (issue #312, operator
+//! **Two sections are Jack's own, not the document's.** `self_description` (issue #312, operator
 //! requirement 2026-10-25) states positively what Jack is and how it works — its own design, the
 //! built-in SAGE brain for long-term memory, dynamic per-turn memory and the hunch judge, and the
 //! user's own models. It rides immediately after the §2.1 identity line and is `Static`, so it sits
 //! above the cache boundary with the rest of the identity. The fence tests cover the document's
 //! sections; `the_self_description_names_jacks_design` pins this one.
+//!
+//! The second is `operating_discipline` (issue #391): the harness spec §2 requires the agent to run a
+//! verification loop, revise beliefs on evidence and calibrate, but states those as **behavioural
+//! requirements, not prompt copy**, so the words are written fresh rather than fenced from the
+//! document. It is `Static` (identical in every session) and closes the always-on half; its
+//! memory-tier half, `memory_discipline`, is `Dynamic` and appears only when
+//! [`Facts::memory_tier`] is set. `the_operating_discipline_is_always_present` and
+//! `the_memory_tier_discipline_is_gated_on_the_memory_tier` pin both halves.
 
 /// Which side of the cache boundary a section belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +97,9 @@ pub struct Facts {
     /// **P-18** — `Some(n)` when tool-result clearing is ON and always keeps the `n` most recent
     /// results. `None` → the section is absent.
     pub clearing_kept: Option<u32>,
+    /// **#391** — the session runs with the memory tier on, so [`memory_discipline`] is appended
+    /// below the boundary. `false` → the section is absent (the same emptiness gate as P-14..P-18).
+    pub memory_tier: bool,
 }
 
 /// One memory / persistent-instruction file (**P-12**), injected verbatim under a path marker.
@@ -114,6 +125,7 @@ mod function_result_clearing;
 mod language;
 mod mcp_instructions;
 mod memory;
+mod memory_discipline;
 mod output_style;
 mod scratchpad;
 mod summarize_reminder;
@@ -178,10 +190,19 @@ pub fn registry() -> Vec<Section> {
             side: Side::Static,
             render: output_efficiency,
         },
+        // #391: the operating-discipline overlay is ALWAYS on and is Jack's own text, so it sits
+        // last in the static block — after the document's behaviour sections and immediately above
+        // the boundary. It is the closer of the always-on half, read just before the session tail.
+        Section {
+            name: "operating_discipline",
+            side: Side::Static,
+            render: operating_discipline,
+        },
         // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
         // Order follows the spec's assembly (§1): # Session-specific guidance, then MEMORY, then
         // # Environment, then the conditional tail sections P-14..P-18, then the always-on closing
-        // summarize reminder (P-19) last.
+        // summarize reminder (P-19) last. The #391 memory-tier discipline sits after the MEMORY
+        // files it governs, so "guidance -> MEMORY -> Environment" stays intact.
         Section {
             name: "session_guidance",
             side: Side::Dynamic,
@@ -191,6 +212,14 @@ pub fn registry() -> Vec<Section> {
             name: "memory",
             side: Side::Dynamic,
             render: memory::render,
+        },
+        // #391: the memory-tier half of the operating discipline. It is an ADDITION to the static
+        // base tier, so it rides beside the memory files (P-12) it governs, and it is `Dynamic`
+        // because the tier is a per-session fact — off by default, absent when off.
+        Section {
+            name: "memory_discipline",
+            side: Side::Dynamic,
+            render: memory_discipline::render,
         },
         Section {
             name: "environment",
@@ -502,6 +531,31 @@ Focus text output on:
 If you can say it in one sentence, don't use three. Prefer short, direct sentences over long
 explanations. This does not apply to code or tool calls."##;
 
+/// **#391 — the base-tier operating discipline** (harness spec §2). Jack's own text: the spec states
+/// these behaviours as requirements, not as prompt copy, so the words are written fresh. Always on
+/// and identical across sessions, hence `Static`. The memory-tier half is
+/// [`memory_discipline::render`], appended below the boundary only when [`Facts::memory_tier`] is set.
+const SPEC_OPERATING_DISCIPLINE: &str = r##"# Operating discipline
+
+- **Confirm before you change.** A non-trivial change gets a plan first: state what you will change
+and why, then stop and yield the turn for approval. Skip the pause only for a trivial, reversible,
+unambiguous edit; if you are unsure whether a change qualifies, it is not trivial.
+- **Produce -> Check -> Correct.** Verification means checking against ground truth: run the test,
+the build, the linter, and read the real output — the exit code, the failing assertion, the number it
+printed. Never check against what you expected to happen; expectation is not evidence. If a check
+cannot run here, say so and name what is therefore unverified — a check you did not see is not a
+check that passed.
+- **Belief revision.** State your hypotheses explicitly, as hypotheses, before you act on them. When
+evidence contradicts one, discard it: do not defend it, and do not quietly weaken the claim that
+rested on it. When a result surprises you, delegate it to a fresh-context auditor rather than
+reasoning further inside the same assumption.
+- **Graceful recovery.** A failure is information, not an invitation to repeat yourself. Re-plan from
+the new evidence, and never retry the identical call verbatim: change the input, the tool, or the
+logic first.
+- **Calibration.** Say how confident you are, and why. Keep separate what you verified against ground
+truth, what you inferred, and what you assumed. Do not let the tone of a claim outrun the evidence
+behind it."##;
+
 /// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
 /// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
 /// the "common" bullets shown are the active set, so the section is always present.
@@ -584,6 +638,12 @@ fn tone_and_style(_: &Facts) -> String {
 /// §2.8 `# Output efficiency`. Static.
 fn output_efficiency(_: &Facts) -> String {
     SPEC_OUTPUT_EFFICIENCY.to_string()
+}
+
+/// **#391** `# Operating discipline`. Static — identical in every session, so it must stay above the
+/// cache boundary. Jack's own text (see [`SPEC_OPERATING_DISCIPLINE`]).
+fn operating_discipline(_: &Facts) -> String {
+    SPEC_OPERATING_DISCIPLINE.to_string()
 }
 
 /// §2.9 `# Session-specific guidance`. Dynamic (assembled from the applicable bullets); the standard
@@ -741,7 +801,8 @@ mod tests {
 
     /// THE GOLDEN TEST. The assembled bytes equal the operator's document **with the voice rename
     /// applied**: each §2 section is its fence byte-for-byte except the stand-ins, in the spec's
-    /// assembly order (§1) — the eight static sections, then the §2.9 `# Session-specific guidance`
+    /// assembly order (§1) — the document's eight static sections plus Jack's own two overlays
+    /// (`self_description`, `operating_discipline`), then the §2.9 `# Session-specific guidance`
     /// section, then the `# Environment` block, then the always-on §2.12 summarize reminder (P-19).
     /// `want` is READ from the document, so the two can never drift, and a section that stops
     /// tracking the document — or a stray section added to the registry — is caught here.
@@ -755,6 +816,7 @@ mod tests {
             .map(|(_, anchor)| spec_fence_voiced(anchor))
             .collect();
         statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
+        statics.push(SPEC_OPERATING_DISCIPLINE.to_string()); // #391, the always-on overlay
         let want = format!(
             "{}\n\n{}\n\n{}\n\n{}",
             statics.join("\n\n"),
@@ -1049,6 +1111,7 @@ mod tests {
             "# MCP Server Instructions",
             "# Scratchpad Directory",
             "# Function Result Clearing",
+            "Large data via scripts",
         ] {
             assert!(
                 !got.contains(marker),
@@ -1075,11 +1138,13 @@ mod tests {
             }],
             scratchpad: "/u/.jack/scratchpad/s1".into(),
             clearing_kept: Some(5),
+            memory_tier: true,
             ..facts()
         };
         let got = assemble(&facts);
         let order = [
             "Contents of /w/JACK.md:",
+            "# Memory-tier discipline",
             "# Environment",
             "# Language",
             "# Output Style: Explanatory",
@@ -1100,6 +1165,93 @@ mod tests {
                 "`{marker}` is out of the spec's assembly order in:\n{got}"
             );
             last = at;
+        }
+    }
+
+    /// #391: the base-tier operating discipline is ALWAYS on — every behaviour the spec (§2)
+    /// mandates is present in the assembled prompt. Pins the behaviour names and the measured words,
+    /// not the prose, so a reflow that keeps the behaviour does not red this test.
+    #[test]
+    fn the_operating_discipline_is_always_present() {
+        let got = assemble(&facts());
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "# Operating discipline",
+            "Confirm before you change",
+            "Produce -> Check -> Correct",
+            "ground truth",
+            "hypothesis",
+            "evidence",
+            "Belief revision",
+            "Graceful recovery",
+            "Calibration",
+            "verification",
+            "unverified",
+            "logic",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "the operating-discipline overlay is missing `{expected}`:\n{got}"
+            );
+        }
+    }
+
+    /// #391: the memory-tier half is appended ONLY in the memory tier — absent when the fact is off,
+    /// present when on, while the base tier is never gated on it.
+    #[test]
+    fn the_memory_tier_discipline_is_gated_on_the_memory_tier() {
+        let mut on = facts();
+        on.memory_tier = true;
+
+        let off_prompt = assemble(&facts());
+        let on_prompt = assemble(&on);
+
+        for marker in [
+            "Large data via scripts",
+            "long-horizon",
+            "Memory discipline",
+            "describer",
+        ] {
+            assert!(
+                !off_prompt.contains(marker),
+                "`{marker}` must be absent outside the memory tier, but the prompt was:\n{off_prompt}"
+            );
+            assert!(
+                on_prompt.contains(marker),
+                "`{marker}` must be present in the memory tier, but the prompt was:\n{on_prompt}"
+            );
+        }
+        assert!(
+            off_prompt.contains("# Operating discipline")
+                && on_prompt.contains("# Operating discipline"),
+            "the base tier must be unconditional"
+        );
+    }
+
+    /// #391: Jack's own prose names no vendor, and carries no scrub stand-in (the voice table would
+    /// otherwise rewrite it at assembly and hide the slip).
+    #[test]
+    fn the_operating_discipline_names_no_vendor() {
+        let mut on = facts();
+        on.memory_tier = true;
+        let lower = assemble(&on).to_ascii_lowercase();
+        for forbidden in ["anthropic", "claude", "openai"] {
+            assert!(
+                !lower.contains(forbidden),
+                "vendor wording `{forbidden}` reached the prompt"
+            );
+        }
+        for text in [
+            SPEC_OPERATING_DISCIPLINE,
+            crate::prompt::memory_discipline::SPEC_MEMORY_DISCIPLINE,
+        ] {
+            let lower = text.to_ascii_lowercase();
+            for stand_in in ["the assistant", "the cli"] {
+                assert!(
+                    !lower.contains(stand_in),
+                    "scrub stand-in `{stand_in}` in the overlay: it would be renamed at assembly"
+                );
+            }
         }
     }
 }
