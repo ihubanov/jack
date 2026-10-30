@@ -186,6 +186,9 @@ impl Pin {
             id: format!("pin:{}", self.id),
             text: self.text.clone(),
             source: RecallSource::Pin,
+            // A pin is the user's own objective-defining turn text, verbatim — a stored prompt
+            // (#407). The renderer labels it history, never the live instruction.
+            is_prompt: true,
             links: Vec::new(),
         }
     }
@@ -786,6 +789,9 @@ pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
             format_resolved(resolved, RESOLVED_WIDTH)
         ),
         source: RecallSource::Resolved,
+        // A derived done-ledger (asks already delivered), framed as delivered history — not a raw
+        // stored prompt (#407).
+        is_prompt: false,
         links: Vec::new(),
     })
 }
@@ -813,6 +819,8 @@ pub fn standing_ledger(standing: &[Pin]) -> Option<RecalledItem> {
         id: "thread://standing".to_string(),
         text: format!("{STANDING_HEADER}\n{body}"),
         source: RecallSource::Standing,
+        // Standing rules/identity are the session frame, not a stored user prompt (#407).
+        is_prompt: false,
         links: Vec::new(),
     })
 }
@@ -999,6 +1007,7 @@ mod tests {
             id: "r".into(),
             text: "recalled".into(),
             source: RecallSource::Transcript,
+            is_prompt: false,
             links: Vec::new(),
         }];
         let out = inject_heads_first(
@@ -1189,12 +1198,14 @@ mod tests {
                 id: "d1".into(),
                 text: "a decision".into(),
                 source: RecallSource::Decision,
+                is_prompt: false,
                 links: Vec::new(),
             },
             RecalledItem {
                 id: "x1".into(),
                 text: "a transcript".into(),
                 source: RecallSource::Transcript,
+                is_prompt: false,
                 links: Vec::new(),
             },
         ];
@@ -1223,6 +1234,7 @@ mod tests {
             id: "d1".into(),
             text: "a".into(),
             source: RecallSource::Decision,
+            is_prompt: false,
             links: Vec::new(),
         }];
         assert!(inject_pins_first("cue", &[], &[], &[], &recalled, 0).is_empty());
@@ -1276,6 +1288,7 @@ mod tests {
             id: "d1".into(),
             text: "a decision".into(),
             source: RecallSource::Decision,
+            is_prompt: false,
             links: Vec::new(),
         }];
         let out = inject_pins_first(
@@ -1394,6 +1407,7 @@ mod tests {
             id: "d1".into(),
             text: "a decision".into(),
             source: RecallSource::Decision,
+            is_prompt: false,
             links: Vec::new(),
         }];
         let out = inject_pins_first(

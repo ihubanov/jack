@@ -210,6 +210,9 @@ pub fn render_groups(
             id: "thread://handles".to_string(),
             text: format!("{GROUP_HANDLES_HEADER}\n{}", handles.join("\n")),
             source: RecallSource::Pin,
+            // The one-line handles are a derived index of other objectives, not a single stored
+            // prompt; the individual pins above carry the prompt flag (#407).
+            is_prompt: false,
             links: Vec::new(),
         });
     }
