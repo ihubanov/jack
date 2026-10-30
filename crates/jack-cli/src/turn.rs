@@ -992,6 +992,10 @@ async fn prepare(
     if let Some(progress) = crate::sage_node::first_setup_notice() {
         eprintln!("{progress}");
     }
+    // #386: same silent-fallback surface on the `-p` path — name a skipped local embedder tier.
+    if let Some(notice) = crate::sage_node::embed_notice() {
+        eprintln!("{notice}");
+    }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
