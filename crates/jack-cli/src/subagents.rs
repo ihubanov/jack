@@ -730,6 +730,138 @@ mod tests {
         }
     }
 
+    /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
+    /// that must not appear in publishable source (the export's voice gate denies it), so the root
+    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
+    /// absent so a moved/renamed fixture fails loudly instead of making the test vacuous.
+    fn shipped_jack_dev_root() -> PathBuf {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors().skip(1).take(4) {
+            let Ok(entries) = std::fs::read_dir(ancestor) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let candidate = entry
+                    .path()
+                    .join("plugins/jack-marketplace/plugins/jack-dev");
+                if candidate.join("hooks/hooks.json").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "the shipped jack-dev plugin root must sit under a workspace ancestor of {}",
+            manifest.display()
+        );
+    }
+
+    /// Spawn a child of `subagent_type` with the given plugin definitions loaded, and return the
+    /// requests the child actually sent. The scripted provider answers without a tool call, so the
+    /// only observable is the child's prompt and advertised tool set.
+    async fn run_child_with_plugin_agents(
+        subagent_type: &str,
+        plugin_agents: Vec<jack_core::PluginAgent>,
+    ) -> Vec<Request> {
+        let stub = Arc::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: std::env::temp_dir(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents,
+        };
+        let spec = SubagentSpec {
+            description: "plugin probe".into(),
+            prompt: "say done".into(),
+            subagent_type: Some(subagent_type.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let _ = child.run(messages).await.expect("child run");
+        stub.requests()
+    }
+
+    /// #388 item 3 acceptance at the **spawn** seam: loading the SHIPPED `jack-dev` root and
+    /// spawning `jack-dev:jack-core` must run the child on that plugin agent's own markdown body and
+    /// its own `tools:` list — not the built-in default prompt/tool set. The `general-purpose`
+    /// control is built from the SAME definitions, so a spawn that falls through to the default body
+    /// cannot pass this test (that is the vacuous-pass shape: "the spawn succeeded" is not the claim).
+    #[tokio::test]
+    async fn a_spawned_plugin_agent_runs_on_its_own_body_and_tools() {
+        let defs = crate::plugin_cmd::plugin_agent_definitions(&[shipped_jack_dev_root()]);
+        assert!(
+            defs.iter().any(|agent| agent.name == "jack-dev:jack-core"),
+            "the shipped jack-dev root must advertise jack-dev:jack-core, saw {:?}",
+            defs.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()
+        );
+
+        let plugin = run_child_with_plugin_agents("jack-dev:jack-core", defs.clone()).await;
+        let system = plugin[0].system.clone().unwrap_or_default();
+        assert!(
+            system.contains("You are **jack-core**. You own `jack-core` and `jack-provider`."),
+            "the child's prompt must be the plugin agent's own body, got: {system}"
+        );
+        let advertised: BTreeSet<&str> = plugin[0].tools.iter().map(|t| t.name.as_str()).collect();
+        let declared: BTreeSet<&str> = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
+            .into_iter()
+            .collect();
+        assert!(
+            advertised.is_subset(&declared),
+            "the child must be offered only the plugin agent's declared tools, saw {advertised:?}"
+        );
+        for tool in ["Bash", "Read", "Edit", "Write"] {
+            assert!(
+                advertised.contains(tool),
+                "the plugin agent's `tools:` list names {tool}, saw {advertised:?}"
+            );
+        }
+
+        let control = run_child_with_plugin_agents("general-purpose", defs).await;
+        let control_system = control[0].system.clone().unwrap_or_default();
+        assert!(
+            !control_system.contains("You are **jack-core**"),
+            "control: a built-in type must not carry the plugin body"
+        );
+        let control_tools: BTreeSet<&str> =
+            control[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            control_tools.contains("TodoWrite") || control_tools.contains("WebFetch"),
+            "control: the built-in default set must advertise its own tools, saw {control_tools:?}"
+        );
+        assert_ne!(
+            advertised, control_tools,
+            "the plugin spawn's advertised set must differ from the built-in default"
+        );
+    }
+
     /// A sink that records every fired hook event synchronously.
     #[derive(Default)]
     struct RecordingEmitter(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
