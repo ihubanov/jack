@@ -29,7 +29,7 @@
 //!   decision is **not** established (§7 / jack-spec #70) and is not parsed.
 //! - **Matcher grammar beyond the supported forms** — absent matcher and `"*"` match every tool
 //!   (§2.3, measured); an exact tool name matches that tool (§8.1); `A|B` alternation is a
-//!   **declared extension** (the reference's grammar beyond exact tool names is unmeasured —
+//!   **declared extension** (the observed CLI's grammar beyond exact tool names is unmeasured —
 //!   §8.1 "not reproduced"). General wildcards/regex are not implemented.
 //! - **Hook types beyond `command`** (prompt/agent/http, §7/§8) — a non-`command` entry yields
 //!   [`HookOutcome::Skipped`].
@@ -441,7 +441,7 @@ pub fn run_command_hooks(
 /// `"*"`, and `"Bash"` — all fired for one `Bash` call; absent means match-all). An exact tool name
 /// restricting the hook is **measured** too (§8.1). The `A|B` **alternation** is a **declared
 /// extension**: the shipped plugin configs use forms like `"Read|Grep|Glob|NotebookRead"` and
-/// `"Write|Edit"`, which exact-only matching never fires; the reference's matcher grammar beyond an
+/// `"Write|Edit"`, which exact-only matching never fires; the observed CLI's matcher grammar beyond
 /// exact tool name is **unmeasured** (§8.1 "not reproduced"). An empty alternative matches nothing;
 /// a payload with no `tool_name` (e.g. `SessionStart`) matches only an absent/`"*"` matcher.
 #[must_use]
@@ -450,12 +450,10 @@ fn matcher_matches(matcher: Option<&str>, tool: Option<&str>) -> bool {
         None | Some("*") => true,
         Some(spec) => match tool {
             None => false,
-            Some(name) => spec
-                .split('|')
-                .any(|alt| {
-                    let alt = alt.trim();
-                    !alt.is_empty() && alt == name
-                }),
+            Some(name) => spec.split('|').any(|alt| {
+                let alt = alt.trim();
+                !alt.is_empty() && alt == name
+            }),
         },
     }
 }
@@ -499,7 +497,10 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .or_else(|| {
-                                value.get("reason").and_then(Value::as_str).map(str::to_owned)
+                                value
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
                             })
                             .unwrap_or_else(|| "denied by hook".to_string());
                         return Some(HookOutcome::Blocked { reason });
@@ -536,10 +537,10 @@ fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
 /// The timeout is a parameter rather than read here so a test can drive the timeout path with a
 /// short, deterministic deadline instead of waiting on a production-length one.
 ///
-/// **Exit-code handling — measured vs declared.** The reference capture measured **`exit 1`** as
+/// **Exit-code handling — measured vs declared.** The capture measured **`exit 1`** as
 /// **fail-open**: the tool ran, so a non-zero exit that is not `2` yields [`HookOutcome::Failed`]
 /// (a warn-and-continue, never a block). Treating **exit code `2`** as **blocking** is a
-/// **declared extension**, *not* an observation — it is the reference CLI's documented convention,
+/// **declared extension**, *not* an observation — it is the observed CLI's documented convention,
 /// and this project does not present an inference as a measurement. On exit `2` the child's
 /// **stderr**, trimmed, becomes the denial reason (`"blocked by hook (exit 2)"` when empty).
 fn run_one_with_timeout(
@@ -771,7 +772,9 @@ mod tests {
             interpret_control(
                 r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"nope"}}"#
             ),
-            Some(HookOutcome::Blocked { reason: "nope".into() })
+            Some(HookOutcome::Blocked {
+                reason: "nope".into()
+            })
         );
         // A `deny` with no permissionDecisionReason falls back to a top-level `reason`.
         assert_eq!(
@@ -798,9 +801,7 @@ mod tests {
             interpret_control(
                 r#"{"hookSpecificOutput":{"permissionDecision":"maybe","additionalContext":"ctx"}}"#
             ),
-            Some(HookOutcome::ContextAdded {
-                text: "ctx".into()
-            })
+            Some(HookOutcome::ContextAdded { text: "ctx".into() })
         );
     }
 
@@ -822,11 +823,17 @@ mod tests {
         let grep = json!({"tool_name": "Grep"});
 
         // `"*"` matches every tool (§2.3, measured).
-        assert_eq!(run_command_hooks(&with_matcher(Some("*")), &bash, &dir).len(), 1);
+        assert_eq!(
+            run_command_hooks(&with_matcher(Some("*")), &bash, &dir).len(),
+            1
+        );
 
         // Alternation (declared extension): matches Grep, not Bash.
         let alt = "Read|Grep|Glob|NotebookRead";
-        assert_eq!(run_command_hooks(&with_matcher(Some(alt)), &grep, &dir).len(), 1);
+        assert_eq!(
+            run_command_hooks(&with_matcher(Some(alt)), &grep, &dir).len(),
+            1
+        );
         assert!(run_command_hooks(&with_matcher(Some(alt)), &bash, &dir).is_empty());
 
         // Whitespace-trimmed alternatives; an empty alternative matches nothing.
