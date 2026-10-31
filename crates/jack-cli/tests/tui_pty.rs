@@ -6859,6 +6859,130 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     );
 }
 
+/// ACCEPT #387 (LIVE SHAPE, note 21798) — the operator's session, not the mid-turn one above: a
+/// `run_in_background` child is dispatched, the LEAD'S OWN TURN ENDS, and only then does
+/// `shift+↓` arrive. The sibling gate above holds the lead's reply open for the whole scenario, so
+/// it can never see this state; the live session failed HERE, so this row drives exactly it.
+///
+/// Green means the agent ring and the key path do not depend on a turn being in flight: the child
+/// row outlives the turn, `shift+↓` opens its own transcript with the header, and `Esc` returns to
+/// a Main pane that still shows the lead's finished turn.
+#[test]
+fn accept_387_background_agent_cycle_while_lead_idle() {
+    let _serial = pty_lock();
+    const LEAD_IDLE_MARK: &str = "LEAD_IDLE_TURN_ENDED";
+    const CHILD_MARK: &str = "AGENT_IDLE_TOOL_MARK";
+    // The child makes one Read call whose argument carries a unique marker, then its final reply
+    // is HELD for the whole gate, so "still running" is measured, not assumed: exactly ONE child
+    // reply is written (the tool-use turn), and the held final reply never is.
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            // Same helper the gates above use: `run_in_background: true`.
+            GatewayReply::now(agent_call(
+                "agent-bg",
+                "Survey the parser in the background.",
+                "Run the long job.",
+                "child-bg",
+            )),
+            // The lead's SECOND reply is a plain end_turn — this is where its turn ends.
+            GatewayReply::now(text_turn_body(LEAD_IDLE_MARK)),
+        ],
+        children: vec![(
+            "child-bg".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "read-1",
+                    "Read",
+                    &serde_json::json!({ "file_path": format!("/tmp/{CHILD_MARK}") }).to_string(),
+                )),
+                GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(120)),
+            ],
+        )],
+    });
+    let home = private_home("387-bg-idle");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "start the background survey");
+
+    // The LEAD is idle (its finished turn is on the grid) while the child is still on the pane.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains(LEAD_IDLE_MARK) && grid.lines().any(|l| l.contains("\u{21e2} agent:"))
+        }),
+        "the lead's turn never ended with the background child still on the pane:\n{}",
+        sess.grid_text()
+    );
+    // Measured, not inferred: the child's tool-use reply has been written (so the child really
+    // started), its held final reply has NOT been served (so it is really still running), and the
+    // lead has made exactly its two scripted requests (no relaying turn started).
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_served("child-bg") >= 1),
+        "the background child never started at the assertion point"
+    );
+    assert_eq!(
+        log.lock().unwrap().child_served("child-bg"),
+        1,
+        "the background child finished before the assertion point (its held final reply was served)"
+    );
+    assert_eq!(
+        log.lock().unwrap().lead_count(),
+        2,
+        "the lead's turn had not settled at the idle prompt"
+    );
+
+    // The live gap: `shift+↓` on the IDLE prompt with a background agent running.
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("agent 1/1")),
+        "shift+down on an IDLE lead did not open the background agent's view:\n{}",
+        sess.grid_text()
+    );
+    let header = transcript_pane(&sess.grid_text());
+    assert!(
+        header.contains("running") && header.contains("Survey the parser in the background."),
+        "the background agent's header does not name the run:\n{header}"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.transcript_region().contains(CHILD_MARK)),
+        "the background agent's own transcript is not rendered:\n{}",
+        sess.grid_text()
+    );
+
+    // Esc returns to a Main pane that still carries the lead's finished turn.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            !grid.contains("agent 1/1") && grid.contains(LEAD_IDLE_MARK)
+        }),
+        "Esc from the background agent's view did not return to main:\n{}",
+        sess.grid_text()
+    );
+
+    // The ALTERNATE chord (#387 live shape): a terminal that drops `shift` from an arrow emits
+    // `CSI 1;5B` (ctrl+↓) instead of `CSI 1;2B`. It must reach the same view — this arm is the
+    // one a landing fix adds, so the gate proves the fallback on the wire, not just in the table.
+    sess.send(b"\x1b[1;5B");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("agent 1/1") && grid.contains("ctrl+\u{2193}")
+        }),
+        "ctrl+down on an IDLE lead did not open the background agent's view, or the header \
+         does not advertise the alternate chord:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            !grid.contains("agent 1/1") && grid.contains(LEAD_IDLE_MARK)
+        }),
+        "Esc after the ctrl+down view did not return to main:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.
