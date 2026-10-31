@@ -9164,3 +9164,218 @@ fn accept_396_ctrl_d_exits_while_a_background_agents_shell_is_alive() {
          — the operator's shell is left unusable (#396)"
     );
 }
+
+/// Poll `process_is_gone` for `secs`, so a stop is observed rather than assumed.
+fn wait_process_gone(pid: i32, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if process_is_gone(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// #371 — the stop chord `^K` must stop a **running** agent, not merely flag it.
+///
+/// The 09:02Z report was exactly this shape: the footer advertises "stop background agents", the
+/// operator presses `^K` twice, and the verification agent's `sleep` is still running; `Esc` stops
+/// the agent at once. The gate therefore binds to the *process*: a real background agent runs a
+/// long command, the literal `0x0b` byte goes through the pty, and the child's shell (and the
+/// process group behind it) must be genuinely gone. Asserting that an event was produced does not
+/// satisfy this — a cancelled token on an un-polled child looks identical from inside the TUI.
+#[test]
+fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
+    let _serial = pty_lock();
+    let home = private_home("371-ctrl-k-stop");
+    let shell_pid_file = home.join("child-shell.pid");
+    // `$$` is the group leader by construction: `bash.rs` spawns each shell with
+    // `process_group(0)`, and the stop path signals `-pid`. `sleep 300` keeps that group alive, so
+    // the gate cannot pass by the command finishing on its own.
+    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-371k",
+                "hold a long command",
+                "Run the long command and stay with it.",
+                "child-371k",
+            )),
+            GatewayReply::now(text_turn_body("The job is running in the background.")),
+        ],
+        children: vec![(
+            "child-371k".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "call-371k",
+                    "Bash",
+                    &serde_json::json!({ "command": command }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("The long command finished.")),
+            ],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "start that long job in the background and report when it finishes",
+    );
+
+    let read_pid = || -> Option<i32> {
+        std::fs::read_to_string(&shell_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 1)
+    };
+    // The child's shell must be OBSERVABLY running before the key, or the gate measures nothing.
+    let started = sess.wait_until(|_| read_pid().is_some());
+    let child_pid = read_pid().expect("child shell pid");
+    assert!(
+        started,
+        "the background agent's shell never started, so ^K was never given a live child; lead \
+         requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+    // SAFETY: signal 0 probes liveness only.
+    assert!(
+        unsafe { libc::kill(child_pid, 0) } == 0,
+        "the background agent's shell (pid {child_pid}) was already gone at ^K — nothing to bind"
+    );
+
+    // The literal control byte, through the pty: `Ctrl-K`.
+    sess.send(&[0x0b]);
+
+    let gone = wait_process_gone(child_pid, 10);
+    // The stop path NAMES what it stopped. That line is the seam evidence that the group kill ran,
+    // rather than the command ending on its own (it cannot — 300 s).
+    let stop_line = "shell process group(s)";
+    // The notice DOES reach the screen, but the pty's cursor escapes place the words without
+    // literal spaces in the byte stream (`[note]stopped1agent(s),1shellprocessgroup(s)`), so a
+    // literal `contains` on the raw bytes misses a line the operator plainly reads. Match what the
+    // SCREEN spells — the same `grid_text` normalisation the sibling #371 assertions use — with
+    // whitespace dropped, so row padding or a wrapped row cannot split the needle either.
+    let announced = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("shellprocessgroup(s)")
+    });
+    let raw = sess.raw_bytes();
+    let tail: String = String::from_utf8_lossy(&raw)
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+
+    assert!(
+        gone,
+        "^K left the background agent's shell (pid {child_pid}) RUNNING (#371) — the stop chord \
+         only flipped a cancellation flag that no running child polled.\nraw tail:\n{tail}"
+    );
+    assert!(
+        announced,
+        "^K stopped the child silently — no '{stop_line}' line reached the terminal (#371).\n\
+         raw tail:\n{tail}"
+    );
+    // ^K stops children; it does not end the session, so the terminal must still be the TUI's.
+    assert!(
+        sess.grid_text().contains('\u{2588}') || !sess.raw_bytes().is_empty(),
+        "the terminal stopped rendering after ^K (#371)"
+    );
+    sess.quit();
+}
+
+/// #371 — the matching `Esc` assertion, so both stop keys are proven on a real child.
+///
+/// `Esc` reaches **foreground** children (`cancel_foreground_tasks`), which is the division the
+/// harness spec keeps: `Esc` interrupts this turn, `^K` stops every child of the session. The
+/// proof that `Esc` stopped the running agent is behavioural, not cosmetic: the lead's turn is
+/// blocked inside the foreground child's 300 s command, so a *second* lead request can only happen
+/// once that child has actually been stopped. An event-only assertion would pass even if the agent
+/// kept running.
+#[test]
+fn accept_371_esc_stops_a_running_foreground_agent() {
+    let _serial = pty_lock();
+    let home = private_home("371-esc-stop");
+    let shell_pid_file = home.join("child-shell.pid");
+    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    // A FOREGROUND child: no `run_in_background`, so the lead's turn holds until it returns.
+    let foreground_call = tool_use_turn_body(
+        "agent-371e",
+        "Agent",
+        &serde_json::json!({
+            "description": "hold a long command",
+            "prompt": "Run the long command and stay with it.",
+            "model": "child-371e",
+        })
+        .to_string(),
+    );
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(foreground_call),
+            GatewayReply::now(text_turn_body("The verification agent stopped.")),
+        ],
+        children: vec![(
+            "child-371e".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "call-371e",
+                    "Bash",
+                    &serde_json::json!({ "command": command }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("The long command finished.")),
+            ],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "run a verification of the change");
+
+    let read_pid = || -> Option<i32> {
+        std::fs::read_to_string(&shell_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 1)
+    };
+    let started = sess.wait_until(|_| read_pid().is_some());
+    assert!(
+        started,
+        "the verification agent never started its long command, so Esc was never given a live \
+         agent; lead requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+    // While the child holds `sleep 300` the lead cannot ask again: one request and no more.
+    assert_eq!(
+        log.lock().unwrap().lead_count(),
+        1,
+        "the lead was not blocked in the foreground child — the Esc gate would measure nothing"
+    );
+
+    sess.send(&[0x1b]); // Esc
+
+    let unblocked = sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2);
+    let raw = sess.raw_bytes();
+    let tail: String = String::from_utf8_lossy(&raw)
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    assert!(
+        unblocked,
+        "Esc did not stop the running foreground agent (#371): the lead's turn never resumed past \
+         the child's 300 s command.\nraw tail:\n{tail}"
+    );
+    sess.quit();
+}

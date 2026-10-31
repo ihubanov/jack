@@ -1501,10 +1501,11 @@ pub async fn run_interactive(
                                 cancel_foreground_tasks(&tasks);
                                 break None
                             }
-                            // #371: Ctrl-K deliberately stops the detached background children;
-                            // the turn itself keeps running.
+                            // #371: Ctrl-K stops every live child of this session — foreground
+                            // ones too, because that is what a user pressing it mid-turn means.
+                            // The turn itself keeps running.
                             Some(InputEvent::StopAgents) => {
-                                stop_background_agents(&*ui, &tasks).await;
+                                stop_running_agents(&*ui, &tasks).await;
                             }
                             // #247: the permission dialog was answered — release the asking turn.
                             Some(InputEvent::PermissionResolved { decision }) => {
@@ -1753,10 +1754,10 @@ pub async fn run_interactive(
                 })
                 .await;
             }
-            // #371: Ctrl-K at the idle composer stops the detached background children — the
-            // turn's interrupt keys never reach them by design.
+            // #371: Ctrl-K at the idle composer stops every live child — background children the
+            // turn's interrupt keys never reach, and any foreground child left over.
             InputEvent::StopAgents => {
-                stop_background_agents(&*ui, &tasks).await;
+                stop_running_agents(&*ui, &tasks).await;
             }
             InputEvent::Quit => break,
             // #329: the input stream died. Record the cause and leave; the status is decided
@@ -1840,32 +1841,63 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
 /// cancelling the lead's select only stops the lead's own loop, and before this the child's
 /// per-spawn token was never polled on the foreground path. Background children are deliberately
 /// detached (#371 / harness spec §11.1) and are NOT touched here — they end with
-/// [`stop_background_agents`] or by completing.
+/// [`stop_running_agents`] or by completing.
 fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
+    let mut cancelled = 0usize;
     for entry in tasks.snapshot() {
-        if !entry.background && entry.status.is_live() {
-            tasks.cancel(&entry.id);
+        if !entry.background && entry.status.is_live() && tasks.cancel(&entry.id) {
+            cancelled += 1;
         }
+    }
+    // #371: a token stops the child's *loop*, but a foreground child is normally blocked INSIDE a
+    // shell command when Esc arrives, so that loop is never reached and the child outlived the
+    // cancelled turn. `stop_running_agents` below states the same defect for ^K; the primitive that
+    // fixes it is the existing exit-path killer (#396), so reuse it here rather than inventing a
+    // second one. The granularity is session-wide because a group is not attributed to the child
+    // that started it — the coarseness the MR already states. Nothing is signalled when no
+    // foreground child was live, so a plain Esc stays exactly what it was.
+    if cancelled > 0 {
+        #[cfg(unix)]
+        jack_tools::kill_live_children();
     }
 }
 
-/// #371: stop every live **background** child and say what was stopped.
+/// #371: stop every live child of this session and say what was stopped.
 ///
 /// Ctrl-K reaches this from the idle composer or mid-turn. A stop is per-registry rather than
 /// per-row: the activity tree lists the children but carries no selection, so the one key stops
-/// every background child of this session. The notice is the feedback — including the honest
+/// every live child of this session. The notice is the feedback — including the honest
 /// "nothing was running" arm, so a dead key is never silently dead.
-async fn stop_background_agents(ui: &dyn Ui, tasks: &jack_core::TaskRegistry) {
+///
+/// #371 follow-up: this used to filter on `entry.background`, which made the key a no-op for the
+/// case users actually press it in — a `general-purpose`/verification child spawned *during* the
+/// turn is foreground, so ^K found nothing live while the footer advertised the chord and Esc
+/// killed that same child instantly. The stop chord now covers both kinds: it is the superset of
+/// Esc, and the harness spec is silent on which kind the chord is allowed to reach, so matching
+/// Esc's reach (which already stops foreground children) is the only defensible reading.
+async fn stop_running_agents(ui: &dyn Ui, tasks: &jack_core::TaskRegistry) {
     let mut stopped = 0usize;
     for entry in tasks.snapshot() {
-        if entry.background && entry.status.is_live() && tasks.cancel(&entry.id) {
+        if entry.status.is_live() && tasks.cancel(&entry.id) {
             stopped += 1;
         }
     }
-    let message = if stopped == 0 {
-        "no background agents are running".to_string()
+    // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
+    // blocked in. `tasks.cancel` alone therefore flipped a flag while a live `bash` child kept
+    // running — the 09:02Z symptom was exactly that (`sleep 300` still alive after ^K twice).
+    // The exit path (#396) already owns the kill primitive: SIGKILL per live shell process group,
+    // descendants included. The granularity is session-wide because a group is not attributed to
+    // the child that started it yet; that coarseness is stated in the MR rather than hidden.
+    #[cfg(unix)]
+    let killed = jack_tools::kill_live_children();
+    #[cfg(not(unix))]
+    let killed = 0usize;
+    let message = if stopped == 0 && killed == 0 {
+        "no agents are running".to_string()
+    } else if killed > 0 {
+        format!("stopped {stopped} agent(s), {killed} shell process group(s)")
     } else {
-        format!("stopped {stopped} background agent(s)")
+        format!("stopped {stopped} agent(s)")
     };
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,
