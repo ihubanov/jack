@@ -1915,7 +1915,36 @@ test-macos-census:
         echo "UNMEASURED: no python3 — sage_later_agent / sage_node_signal / sage_setup / sage_wipe_empties did not run"
         UNMEASURED=$((UNMEASURED+4))
       fi
-      if [ "$FAIL" -ne 0 ]; then verdict=some-suite-red
+      # #366 Done-when: this census must FAIL when a stand-in sage-gui survives the run. The reaper
+      # in `crates/jack-cli/tests/common/mod.rs` (TEST_REAPER) is a 0.5 s poll loop armed on darwin
+      # only, so a stand-in may legitimately outlive its test binary by up to one interval — hence a
+      # grace ladder rather than a single sample, which would flake red on a slow runner and, worse,
+      # flake green if the verdict were taken before the reaper had a chance to fire.
+      # macOS has no /proc and no `pgrep -a`, so `ps -axo` is the portable enumeration: `-x` is
+      # required or a stand-in detached from any controlling terminal is simply not listed, which
+      # would make this check pass by measuring nothing. The four `jackNNN-` prefixes are the
+      # scratch dirs those four suites install `sage-gui` into (`jack260` later, `jack239` signal,
+      # `jack259` setup, `jack261` wipe); a non-stand-in `sage-gui` on the runner is not ours to grade.
+      standins() {
+        ps -axo pid=,command= 2>/dev/null \
+          | grep -E '/jack(239|259|260|261)-[^ ]*/sage-gui' \
+          | grep -v grep || true
+      }
+      SURVIVORS=0
+      found=''
+      for grace in 0 2 4 6 8 10; do
+        [ "$grace" -eq 0 ] || sleep 2
+        found=$(standins)
+        SURVIVORS=$(printf '%s\n' "$found" | grep -c '[0-9]' || true)
+        echo "=== CENSUS-STANDINS t+${grace}s survivors=$SURVIVORS ==="
+        [ "$SURVIVORS" -eq 0 ] && break
+      done
+      if [ "$SURVIVORS" -ne 0 ]; then
+        echo "=== CENSUS-STANDINS SURVIVED THE RUN ($SURVIVORS) — the darwin reaper did not fire ==="
+        printf '%s\n' "$found"
+      fi
+      if [ "$SURVIVORS" -ne 0 ]; then verdict=standin-survivors
+      elif [ "$FAIL" -ne 0 ]; then verdict=some-suite-red
       elif [ "$UNMEASURED" -ne 0 ]; then verdict=unmeasured
       else verdict=all-suites-green; fi
       echo "=== CENSUS-VERDICT $verdict (fail=$FAIL unmeasured=$UNMEASURED) ==="
