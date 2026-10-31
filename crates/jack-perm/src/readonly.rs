@@ -383,16 +383,55 @@ fn command_program(segment: &str) -> Option<String> {
     }
 }
 
-/// Whether `command` starts Jack at a command position in any of its segments.
+/// Shells whose `-c` argument is itself a command line, so `bash -c 'jack -p …'` runs Jack even
+/// though the segment's program is `bash` (issue #394).
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// How many nested shells deep [`runs_jack`] will look. Each pass dequotes one level, so a worker
+/// gains nothing from nesting further: the level that spells `jack` is reached by pass three.
+const NESTED_SCAN_DEPTH: usize = 3;
+
+/// The script a segment hands to a shell, when that shell is the segment's program and takes a
+/// `-c`-style flag (`-c`, `-lc`, `-ec`…).
 ///
-/// Deliberately not a cage: a nested shell (`bash -c 'jack -p …'`) or a command substitution hides
-/// the program inside another program's argument, where this test does not look. What it does
-/// cover is the observed route — a worker shelling out to `jack -p` directly or behind a wrapper.
+/// Returning the script rather than a verdict lets [`runs_jack`] apply the same command-position
+/// test to it that it applies to the outer line, instead of looking for `jack` as a substring.
+fn shell_script(segment: &str) -> Option<String> {
+    let program = command_program(segment)?;
+    let file = program.rsplit('/').next().unwrap_or(&program);
+    if !SHELLS.contains(&file) {
+        return None;
+    }
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    // Skip past the program's own token, then past its flags until the one carrying the script.
+    // `--norc` and friends are skipped: only the single-dash forms take a command.
+    let start = tokens.iter().position(|token| *token == program)? + 1;
+    let flag = tokens[start..].iter().position(|token| {
+        token.starts_with('-') && !token.starts_with("--") && token.contains('c')
+    })?;
+    let script = tokens[start + flag + 1..].join(" ");
+    (!script.is_empty()).then_some(script)
+}
+
+/// Whether `command` starts Jack at a command position in any of its segments, or in the script a
+/// shell in one of them is told to run.
+///
+/// Bounded, not a cage: a command substitution (`$(jack -p …)`) still hides the program inside
+/// another program's argument, where this test does not look. What it covers is the route a worker
+/// actually takes — `jack -p` directly, behind a wrapper, or inside a shell's `-c` script.
 fn runs_jack(command: &str) -> bool {
+    runs_jack_nested(command, 0)
+}
+
+fn runs_jack_nested(command: &str, depth: usize) -> bool {
     command
         .split(|c| matches!(c, '|' | '&' | ';' | '\n'))
-        .filter_map(command_program)
-        .any(|program| embedded_jack_program(&program))
+        .any(|segment| {
+            command_program(segment).is_some_and(|program| embedded_jack_program(&program))
+                || (depth < NESTED_SCAN_DEPTH
+                    && shell_script(segment)
+                        .is_some_and(|script| runs_jack_nested(&script, depth + 1)))
+        })
 }
 
 /// The refusal a worker sees when it tries to start a nested Jack (issue #394). It names the route
@@ -751,10 +790,34 @@ mod tests {
             "cd /tmp && jack -p x",
             "git status; jack -p x",
             "cargo build | jack -p x",
+            // A shell told to run the line is still a nested Jack, not an ordinary `bash` call.
+            "bash -c 'jack -p x'",
+            "sh -lc 'jack -p x'",
+            "bash -c \"cd /tmp && jack -p x\"",
+            "/bin/bash -c 'timeout 420 jack -p x'",
+            "bash -c 'bash -c ''jack -p x'''",
         ] {
             assert!(
                 runs_jack(command),
                 "expected a nested Jack to be caught at a command position: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_scripts_that_do_not_run_jack_are_not_nested_runs() {
+        // Closing the `bash -c` route must not refuse every shell call: only the script's program
+        // decides, so a worker's ordinary shell use survives.
+        for command in [
+            "bash -c 'cargo test'",
+            "sh -c 'grep -rn jack src/'",
+            "bash -lc 'git status'",
+            "bash --norc script.sh",
+            "bash -l",
+        ] {
+            assert!(
+                !runs_jack(command),
+                "expected an ordinary shell call to stay allowed: {command:?}"
             );
         }
     }
