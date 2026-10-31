@@ -229,11 +229,11 @@ fn close_inherited_fds() -> io::Result<()> {
     if rc == 0 {
         return Ok(());
     }
-    // `ENOSYS` (kernel has no `close_range`) and `EINVAL` (an older kernel rejecting the
-    // `CLOSE_RANGE_CLOEXEC` flag) are the "walk instead" signals. Every other errno — e.g.
-    // `EPERM` under a seccomp policy that refuses the syscall — also falls through to the walk,
-    // which is strictly less privileged, so the errno itself is not inspected. `EINTR` is not
-    // retried: `close_range` is not interruptible.
+    // Any non-zero return takes the same path, with no errno inspection: `ENOSYS` (kernel has no
+    // `close_range`) and `EINVAL` (an older kernel rejecting `CLOSE_RANGE_CLOEXEC`) are the
+    // expected older-kernel cases, and every other errno — e.g. `EPERM` under a seccomp policy
+    // that refuses the syscall — deliberately falls through too, because the walk is strictly
+    // less privileged. `EINTR` is not retried: `close_range` is not interruptible.
 
     // Fallback: walk the table with `fcntl`. Both calls are async-signal-safe and allocation-free,
     // so this is legal in `pre_exec`.
@@ -245,14 +245,23 @@ fn close_inherited_fds() -> io::Result<()> {
         // SAFETY: `fcntl` on a possibly-unopened descriptor is well-defined; `EBADF` is expected
         // for gaps and is ignored.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+        if flags < 0 {
+            // `EBADF` is an unopened descriptor — the normal case, and ignored. Any other errno
+            // means the host refused `fcntl` itself, so nothing in this walk has been marked:
+            // fail closed rather than exec a child still holding the parent's descriptors.
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EBADF) {
+                return Err(err);
+            }
+        } else if flags & libc::FD_CLOEXEC == 0 {
             // SAFETY: as above; a racing close just yields `EBADF`, which is harmless here.
             unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
         }
         fd += 1;
     }
-    // The walk has covered stdio's neighbours; report success rather than the `close_range` errno,
-    // since its failure is exactly what the walk exists to absorb.
+    // The walk returns `Ok` only when it ran to completion, so every descriptor it visited was
+    // marked. The `close_range` errno is absorbed rather than reported because the walk is the
+    // strictly less privileged path — its failure is exactly what the walk exists to absorb.
     Ok(())
 }
 
