@@ -9253,8 +9253,19 @@ fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
     // The stop path NAMES what it stopped. That line is the seam evidence that the group kill ran,
     // rather than the command ending on its own (it cannot — 300 s).
     let stop_line = "shell process group(s)";
-    let announced =
-        sess.wait_until(|s| String::from_utf8_lossy(&s.raw_bytes()).contains(stop_line));
+    // The notice DOES reach the screen, but the pty's cursor escapes place the words without
+    // literal spaces in the byte stream (`[note]stopped1agent(s),1shellprocessgroup(s)`), so a
+    // literal `contains` on the raw bytes misses a line the operator plainly reads. Match what the
+    // SCREEN spells — the same `grid_text` normalisation the sibling #371 assertions use — with
+    // whitespace dropped, so row padding or a wrapped row cannot split the needle either.
+    let announced = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("shellprocessgroup(s)")
+    });
     let raw = sess.raw_bytes();
     let tail: String = String::from_utf8_lossy(&raw)
         .chars()
