@@ -1869,11 +1869,17 @@ async fn run_child_for_report(
                 ..second
             })
         }
+        // #313: the nudge pass failed, but the child's first run is still a real report. The error
+        // is not dropped: it rides the result as `nudge_error`, so `final_report` names it and the
+        // lead sees why the report stops where it does instead of a silent, truncated answer.
         Err(err) => {
             jack_provider::debug::log(&format!(
                 "subagent-end label={label:?} pass=nudge error={err}"
             ));
-            Ok(first)
+            Ok(RunResult {
+                nudge_error: Some(err.to_string()),
+                ..first
+            })
         }
     }
 }
@@ -1965,40 +1971,60 @@ fn end_reason(result: &RunResult) -> String {
 /// all, the report NAMES why (outcome, rounds, final-message shape), so the lead and the user
 /// can see the cause instead of a bare "no report".
 fn final_report(result: &RunResult) -> String {
-    let text = last_assistant_text(&result.messages);
-    if !text.trim().is_empty() {
-        return text;
+    let report = match last_assistant_text(&result.messages) {
+        text if !text.trim().is_empty() => text,
+        _ => {
+            let earlier = result
+                .messages
+                .iter()
+                .rev()
+                .filter(|message| message.role == Role::Assistant)
+                .map(text_of)
+                .find(|text| !text.trim().is_empty());
+            match earlier {
+                Some(earlier) => format!(
+                    "{SALVAGED_PREFIX} ({}); this is the last text it wrote]\n\n{earlier}",
+                    end_reason(result)
+                ),
+                // #313: when the last message itself is empty, the provider's own account of that
+                // turn is the reason. Without it the lead sees `0 blocks` and re-dispatches the
+                // same child.
+                None => match final_is_empty(&result.messages) {
+                    true => format!(
+                        "subagent ended without a report: {} after {} rounds; its last message \
+                         held {} — {}",
+                        end_reason(result),
+                        result.turns,
+                        final_shape(&result.messages),
+                        result.last_turn.empty_cause()
+                    ),
+                    false => format!(
+                        "subagent ended without a report: {} after {} rounds; its last message \
+                         held {}",
+                        end_reason(result),
+                        result.turns,
+                        final_shape(&result.messages)
+                    ),
+                },
+            }
+        }
+    };
+    // #313: the report is what the lead receives, so a nudge pass that *failed* must be named
+    // here. Previously the error reached only the debug log: the child was never asked for its
+    // report, and the lead read the truncated first answer as the whole story.
+    match &result.nudge_error {
+        Some(err) => format!("{report}\n\n{}", nudge_failure_note(err)),
+        None => report,
     }
-    let earlier = result
-        .messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == Role::Assistant)
-        .map(text_of)
-        .find(|text| !text.trim().is_empty());
-    match earlier {
-        Some(earlier) => format!(
-            "{SALVAGED_PREFIX} ({}); this is the last text it wrote]\n\n{earlier}",
-            end_reason(result)
-        ),
-        // #313: when the last message itself is empty, the provider's own account of that turn is
-        // the reason. Without it the lead sees `0 blocks` and re-dispatches the same child.
-        None => match final_is_empty(&result.messages) {
-            true => format!(
-                "subagent ended without a report: {} after {} rounds; its last message held {} — {}",
-                end_reason(result),
-                result.turns,
-                final_shape(&result.messages),
-                result.last_turn.empty_cause()
-            ),
-            false => format!(
-                "subagent ended without a report: {} after {} rounds; its last message held {}",
-                end_reason(result),
-                result.turns,
-                final_shape(&result.messages)
-            ),
-        },
-    }
+}
+
+/// #313: the sentence appended to a report whose follow-up pass failed, in the same plain shape
+/// as the other named reasons: what happened, and what it means for the text above.
+fn nudge_failure_note(err: &str) -> String {
+    format!(
+        "[subagent follow-up failed, so this report may be incomplete: the pass that asks for a \
+         report errored — {err}]"
+    )
 }
 
 /// #313: whether the final assistant message carries no content block at all.
@@ -3713,6 +3739,7 @@ mod report_313_tests {
             turns,
             verified: false,
             last_turn: Default::default(),
+            nudge_error: None,
         }
     }
 
@@ -3917,6 +3944,45 @@ mod report_313_tests {
         assert!(
             !out.content.contains("produced no report"),
             "{}",
+            out.content
+        );
+    }
+
+    /// #313: when the pass that ASKS for the report fails, the lead must read why. The first pass
+    /// still ended empty, but the report is not left as a bare "no report": the follow-up pass's
+    /// error rides the result and is named in the tool result the lead receives.
+    #[tokio::test]
+    async fn a_failed_report_pass_is_named_in_what_the_lead_receives() {
+        let factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(vec![Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }])
+                        .with_frames(vec![Err(ProviderError::Protocol(
+                            "nudge pass rejected".into(),
+                        ))]),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "map the crate",
+            "subagent_type": "Explore",
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(
+            out.content.contains("follow-up failed"),
+            "the lead is told the report pass failed: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("nudge pass rejected"),
+            "and reads the error itself: {}",
             out.content
         );
     }
