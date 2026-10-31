@@ -1925,23 +1925,59 @@ test-macos-census:
       # would make this check pass by measuring nothing. The four `jackNNN-` prefixes are the
       # scratch dirs those four suites install `sage-gui` into (`jack260` later, `jack239` signal,
       # `jack259` setup, `jack261` wipe); a non-stand-in `sage-gui` on the runner is not ours to grade.
+      #
+      # A survivor only counts if THIS JOB started it. The mac mini is a PERSISTENT runner, so a
+      # stand-in abandoned by an older job is indistinguishable from a fresh one by command line
+      # alone — job 141469 reported 2 survivors that had been alive 3d and 2d10h, which is the same
+      # false positive #366 was filed about. So every line carries the process start time and its
+      # elapsed age, the verdict compares that start against CI_JOB_STARTED_AT, and a process older
+      # than the job is PRINTED as a left-over without failing the job. macOS has no `ps -o etimes=`
+      # and no `date -d`, hence `ps -o lstart=` parsed with BSD `date -j -f`; a start time that will
+      # not parse is tagged UNKNOWN and counted as this-run's, so an unreadable clock fails closed
+      # rather than greening the check (as does an unset CI_JOB_STARTED_AT, which is 0).
+      job_start_epoch=0
+      case "${CI_JOB_STARTED_AT:-}" in
+        [0-9][0-9][0-9][0-9]-*)
+          job_start_epoch=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' \
+            "${CI_JOB_STARTED_AT%%.*}Z" +%s 2>/dev/null) || job_start_epoch=0 ;;
+      esac
+      case "$job_start_epoch" in
+        ''|*[!0-9]*) job_start_epoch=0 ;;
+      esac
       standins() {
-        ps -axo pid=,command= 2>/dev/null \
+        ps -axo pid=,lstart=,command= 2>/dev/null \
           | grep -E '/jack(239|259|260|261)-[^ ]*/sage-gui' \
-          | grep -v grep || true
+          | grep -v grep \
+          | tr -s ' ' \
+          | while read -r pid dow mon day at year _cmd; do
+              started=$(date -j -f '%a %b %d %T %Y' "$dow $mon $day $at $year" +%s 2>/dev/null) || started=0
+              case "$started" in ''|*[!0-9]*) started=0 ;; esac
+              age=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
+              if   [ "$started" -eq 0 ];            then tag=UNKNOWN
+              elif [ "$started" -lt "$job_start_epoch" ]; then tag=LEFT-OVER
+              else                                       tag=THIS-RUN
+              fi
+              printf '%s pid=%s started=%s age=%s\n' \
+                "$tag" "$pid" "$dow-$mon-$day-$at-$year" "${age:-?}"
+            done
       }
       SURVIVORS=0
       found=''
       for grace in 0 2 4 6 8 10; do
         [ "$grace" -eq 0 ] || sleep 2
         found=$(standins)
-        SURVIVORS=$(printf '%s\n' "$found" | grep -c '[0-9]' || true)
-        echo "=== CENSUS-STANDINS t+${grace}s survivors=$SURVIVORS ==="
+        SURVIVORS=$(printf '%s\n' "$found" | grep -cE '^(THIS-RUN|UNKNOWN) pid=' || true)
+        LEFTOVERS=$(printf '%s\n' "$found" | grep -cE '^LEFT-OVER pid=' || true)
+        echo "=== CENSUS-STANDINS t+${grace}s this-run=$SURVIVORS left-over=$LEFTOVERS ==="
         [ "$SURVIVORS" -eq 0 ] && break
       done
+      if [ "$LEFTOVERS" -ne 0 ]; then
+        echo "=== CENSUS-STANDINS OLDER THAN THIS JOB ($LEFTOVERS) — printed, not counted: not started by job ${CI_JOB_ID:-?} (started ${CI_JOB_STARTED_AT:-unknown}) ==="
+        printf '%s\n' "$found" | grep -E '^LEFT-OVER pid=' || true
+      fi
       if [ "$SURVIVORS" -ne 0 ]; then
-        echo "=== CENSUS-STANDINS SURVIVED THE RUN ($SURVIVORS) — the darwin reaper did not fire ==="
-        printf '%s\n' "$found"
+        echo "=== CENSUS-STANDINS SURVIVED THE RUN ($SURVIVORS) — started by this job, and the darwin reaper did not fire ==="
+        printf '%s\n' "$found" | grep -E '^(THIS-RUN|UNKNOWN) pid=' || true
       fi
       if [ "$SURVIVORS" -ne 0 ]; then verdict=standin-survivors
       elif [ "$FAIL" -ne 0 ]; then verdict=some-suite-red
