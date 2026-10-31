@@ -728,6 +728,12 @@ mod tests {
     /// lock a sibling test's `fork()` can copy the write fd and hold the inode open past `drop` —
     /// the flake jobs 76722/76724 measured — so a tail here would be a probabilistic assertion,
     /// and a probabilistic control is worse than none.
+    ///
+    /// **Linux/Android only.** The open-for-write `ETXTBSY` rule is a Linux kernel contract that
+    /// darwin does not implement — measured, not assumed: on the macos-arm64 census (job 114659)
+    /// darwin's own exec with the writer held returned `Ok`. There is no darwin arm here: the
+    /// control carries no darwin expectation to invert, so on darwin it is simply not compiled.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_write_handle_on_the_herdr_binary_fails_the_spawn_with_executable_file_busy() {
         /// `ETXTBSY` from `execve` — the write fd reaching the exec.
