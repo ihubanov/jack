@@ -6392,11 +6392,30 @@ mod tests {
     }
 
     /// Counts the calls that actually EXECUTED — the refused ones never reach the runner. Counts
-    /// every tool, so the verification-budget test can prove its checks were bounded too.
+    /// only `Read`, the read-budget tests' unit.
     struct CountingRunner(Arc<AtomicUsize>);
 
     #[async_trait]
     impl ToolRunner for CountingRunner {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            if tool == "Read" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    /// Counts every tool that actually EXECUTED — the verification-budget test's unit, where a
+    /// check (`Bash`) counts as well as a read.
+    struct AnyCountingRunner(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ToolRunner for AnyCountingRunner {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
@@ -6820,7 +6839,7 @@ mod tests {
         )
         .with_tools(
             vec![budget_tool("Bash")],
-            Box::new(CountingRunner(executed.clone())),
+            Box::new(AnyCountingRunner(executed.clone())),
         );
         let result = agent
             .run(vec![budget_ask()])
@@ -6919,7 +6938,7 @@ mod tests {
         )
         .with_tools(
             vec![budget_tool("Bash")],
-            Box::new(CountingRunner(executed.clone())),
+            Box::new(AnyCountingRunner(executed.clone())),
         );
         let result = agent
             .run(vec![budget_ask()])
