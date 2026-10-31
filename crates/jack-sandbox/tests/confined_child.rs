@@ -22,6 +22,15 @@
 //!   for the namespace flags of `clone`)
 //! - an inherited descriptor → **close-on-exec** (`close_inherited_fds` in `linux.rs`)
 //!
+//! ## Spawns are serialized
+//!
+//! `cargo test` runs these cases in parallel threads of one process, and the inherited-descriptor
+//! case opens a raw `pipe(2)`, which is deliberately **not** close-on-exec (see `Pipe::new`). A
+//! child spawned by another case could therefore inherit that write end: it would let the
+//! control's `PWNED` pass for the wrong reason, and leave the confined read without EOF (`EAGAIN`,
+//! not zero bytes) — a correct sandbox looking broken. Every test holds `SPAWN_LOCK` for its whole
+//! body, so no child is mid-spawn or alive while another case's inheritable descriptor exists.
+//!
 //! Run: `cargo test -p jack-sandbox --features linux-sandbox --test confined_child -- --nocapture`
 #![cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 
@@ -29,10 +38,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use jack_sandbox::{LinuxSandbox, Sandbox, SandboxSpec};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Serializes every spawn in this file; see "Spawns are serialized" above.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 fn tmp_root(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -96,6 +109,10 @@ fn evidence(class: &str, attack: &str, result: &str, signal: &str, mechanism: &s
 
 #[test]
 fn socket_creation_is_denied_in_confined_child() {
+    // The lock only serializes descriptor tables; a panicking sibling leaves nothing to protect.
+    let _spawn = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = tmp_root("sock");
     let helper = helper_in(&root);
 
@@ -140,6 +157,10 @@ fn socket_creation_is_denied_in_confined_child() {
 
 #[test]
 fn namespace_creation_is_denied_in_confined_child() {
+    // The lock only serializes descriptor tables; a panicking sibling leaves nothing to protect.
+    let _spawn = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = tmp_root("ns");
     let helper = helper_in(&root);
 
@@ -250,6 +271,10 @@ impl Drop for Pipe {
 
 #[test]
 fn inherited_descriptor_is_unusable_in_confined_child() {
+    // The lock only serializes descriptor tables; a panicking sibling leaves nothing to protect.
+    let _spawn = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = tmp_root("fd");
     let helper = helper_in(&root);
 
