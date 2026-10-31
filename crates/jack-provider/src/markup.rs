@@ -239,6 +239,81 @@ pub(crate) fn scan(text: &str) -> Scan {
     out
 }
 
+/// #417: a looser marker vocabulary than [`KNOWN`] — what a model emits when it **narrates** a
+/// tool call instead of issuing one. Observed on the wire (session 11202186, build g86a69197) as
+/// the *entire* reply `\n</ invoke>\n</calls>`: a space inside the close tag, and the shorter
+/// `calls` wrapper. Neither is recognised by [`scan`], so the reply used to be stored as the final
+/// answer.
+const NARRATED: [&str; 6] = [
+    "function_calls",
+    "function_call",
+    "calls",
+    "invoke",
+    "invocation",
+    "parameter",
+];
+
+/// Consume one **marker-shaped** token at `start` (which must be a `<`), returning the index just
+/// past its `>`.
+///
+/// Looser than [`parse_tag`] on purpose: the close slash may be followed by spaces (`</ invoke>`)
+/// and the vocabulary includes the narrated forms ([`NARRATED`]). A well-formed open tag carries
+/// attributes, so everything up to the first `>` is skipped. `None` for anything that is not one
+/// of these tokens — so ordinary prose is never consumed.
+fn parse_narrated_marker(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    // The observed shape had a space between the slash and the name: `</ invoke>`.
+    while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
+        i += 1;
+    }
+    if text[i..].starts_with("antml:") {
+        i += "antml:".len();
+    }
+    let name_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let name = &text[name_start..i];
+    if !NARRATED.contains(&name) {
+        return None;
+    }
+    let gt = text[i..].find('>')?;
+    Some(i + gt + 1)
+}
+
+/// #417: `true` when `text` consists **only** of tool-call marker tokens and whitespace.
+///
+/// This is the shape of a reply that narrates a call that never arrived on the structured channel:
+/// there is no prose to show and no call to run, so the reply is not a final answer. Ordinary prose
+/// — even prose that mentions a tag — fails this test, and so does whitespace alone (that is the
+/// blank-reply case, #384).
+pub(crate) fn is_bare_marker_reply(text: &str) -> bool {
+    let mut i = 0;
+    let mut saw_marker = false;
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("i is a char boundary");
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        match parse_narrated_marker(text, i) {
+            Some(end) => {
+                saw_marker = true;
+                i = end;
+            }
+            None => return false,
+        }
+    }
+    saw_marker
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +411,27 @@ mod tests {
         assert!(!scan.malformed);
         assert!(scan.calls.is_empty());
         assert_eq!(scan.cleaned, "hi  there");
+    }
+
+    #[test]
+    fn the_recorded_narrated_reply_is_marker_only() {
+        // #417: the whole reply recorded in session 11202186 (build g86a69197). The space inside
+        // `</ invoke>` and the `calls` wrapper are why #398's parser never saw markup here.
+        assert!(is_bare_marker_reply("\n</ invoke>\n</calls>"));
+        assert!(is_bare_marker_reply("</invoke>"));
+        assert!(is_bare_marker_reply(
+            " <function_calls>\n<invoke name=\"bash\"></invoke></function_calls> "
+        ));
+    }
+
+    #[test]
+    fn prose_a_word_or_whitespace_is_never_marker_only() {
+        // The #416 shape ("Excel", or a sentence) and the #384 shape (whitespace) must not be
+        // caught: this predicate exists to keep a *marker-only* reply from ending the turn.
+        assert!(!is_bare_marker_reply("Excel"));
+        assert!(!is_bare_marker_reply("the tag is </calls>"));
+        assert!(!is_bare_marker_reply("   \n\t"));
+        assert!(!is_bare_marker_reply(""));
+        assert!(!is_bare_marker_reply("</unknown>"));
     }
 }

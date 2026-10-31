@@ -436,6 +436,14 @@ const MARKUP_RETRY: &str = "[tool-markup] Your last reply contained tool-call ma
      text that could not be parsed, so it was discarded. Issue the tool call through the normal \
      tool-call channel, or answer in plain text without markup.";
 
+/// #417: the one-shot continuation injected when a reply was **only** tool-call markers in the
+/// plain-text channel and carried no call at all — the model narrated an invocation that never
+/// arrived on the structured channel (observed whole reply: `</ invoke>` / `</calls>`). The text is
+/// never stored or shown; the model is asked once to re-issue the call or answer in plain text.
+const NARRATED_CALL_RETRY: &str = "[tool-markup] Your last reply was only tool-call markers in \
+     plain text and contained no answer, so it was discarded. Issue the tool call through the \
+     normal tool-call channel, or answer in plain text without markup.";
+
 /// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
 /// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
 ///
@@ -1721,6 +1729,9 @@ impl Agent {
         // the fragment is stripped (never stored as text). One retry per run; if the model keeps
         // emitting markup, the cleaned turn is kept so the run still ends.
         let mut markup_retried = false;
+        // #417: a reply whose whole text is tool-call markers (and which carries no call) is a
+        // narrated call, not an answer. One retry per run; the text is never stored or shown.
+        let mut narrated_retried = false;
         // #392: how many times a direct call to each unloaded tool has been answered with the
         // "loaded now, retry" promise this run. One retry is granted. A second call to the SAME
         // tool that still finds it unadvertised is answered with the real state instead of
@@ -1875,6 +1886,56 @@ impl Agent {
                     is_meta: true,
                 });
                 continue;
+            }
+
+            // #417: a reply whose ENTIRE text is tool-call markers (no prose, no call) is a
+            // narrated invocation, not a final answer. Observed on the wire as `</ invoke>` and
+            // `</calls>` — a vocabulary #398's parser does not recognise, so the text used to be
+            // stored and surfaced as the answer. Retry the model ONCE; never store or show it.
+            if turn.marker_only_reply {
+                let marker_chars: usize = turn
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.chars().count()),
+                        _ => None,
+                    })
+                    .sum();
+                if !narrated_retried {
+                    narrated_retried = true;
+                    jack_provider::debug::log(&format!(
+                        "narrated-tool-markers round={turns} chars={marker_chars} action=retry"
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(
+                            "a reply made only of tool-call markers was discarded — retrying once",
+                        );
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: NARRATED_CALL_RETRY.to_string(),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    continue;
+                }
+                // The retry came back as bare markers again. It is still not an answer, and its
+                // text is never surfaced: reduce each marker block to whitespace so the existing
+                // #384 verdict names the turn as blank (the same stored shape that path keeps).
+                // That nudge is a different one-shot, so mark it used — this run already spent its
+                // marker retry, and "retry once" must stay once.
+                jack_provider::debug::log(&format!(
+                    "narrated-tool-markers round={turns} chars={marker_chars} action=end"
+                ));
+                for block in &mut turn.blocks {
+                    if let ContentBlock::Text { text } = block {
+                        text.clear();
+                        text.push(' ');
+                    }
+                }
+                blank_retried = true;
             }
 
             // #313: keep the provider's own account of this turn. A zero-block turn is the one
