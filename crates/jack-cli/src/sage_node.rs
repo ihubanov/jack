@@ -624,6 +624,17 @@ const SETUP_CAP_SECS: u64 = 30 * 60;
 /// vote) must not pin the node's four ports indefinitely.
 const VOTE_HOLD_CAP_SECS: u64 = 5 * 60;
 
+/// How long the teardown polls the node's voter block before deciding whether to keep the node up
+/// (#364). `pending_proposed` is a per-tick SNAPSHOT (`internal/metrics/health.go` `VoterStatus`,
+/// refreshed every `voter.PollInterval` = 2 s), not a live count, and the teardown of the very turn
+/// that wrote a memory runs milliseconds after that write — so a single read almost always reports
+/// the count from a tick that ran BEFORE the row existed. Polling across more than one interval is
+/// what lets the next tick see the row. 3 s covers one 2 s tick plus scheduling slack.
+const VOTE_SETTLE: Duration = Duration::from_millis(3000);
+
+/// Poll granularity inside [`VOTE_SETTLE`].
+const VOTE_SETTLE_POLL: Duration = Duration::from_millis(250);
+
 /// Probe timeout for the two loopback reads. Both are tiny JSON answers from the node Jack started;
 /// a slow answer is "not observable", never a reason to hang a turn.
 const SETUP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -855,20 +866,63 @@ fn pending_votes(home: &Path) -> Option<VoterStatus> {
     parse_voter_block(&http_get_json(addr, "/ready", SETUP_PROBE_TIMEOUT)?)
 }
 
-/// Whether the last attacher's teardown must LEAVE the node running so its own voter can finish
-/// (#364), given the node's voter block and when a vote hold already began (`None` = start one).
+/// One decision step over a `GET /ready` voter read during teardown (#364).
 ///
-/// All three must hold: the voter is running, it has taken at least one tick (`checked` — before
-/// that, `pending_proposed` is an unread default, not a measurement), and something is proposed.
-/// The cap is what keeps a backlog that can NEVER drain from pinning the node's four ports.
-fn should_hold_for_votes(voter: Option<&VoterStatus>, hold_since: Option<u64>, now: u64) -> bool {
-    let Some(v) = voter else { return false };
-    if !(v.running && v.checked && v.pending_proposed > 0) {
-        return false;
+/// `pending_proposed` is a per-tick SNAPSHOT, so a zero is ambiguous: it can be a stale read taken
+/// before the row this turn wrote, or a genuinely drained queue. A zero must therefore NOT stop the
+/// node — it means "poll across one more tick". Job 141339 is exactly the stale-zero shape: the row
+/// was present and indexed (`memories_fts` carried the phrase) with `votes=(0,'')`, while the node
+/// was already gone 0.5 s after the store turn and the voter never took a tick with the row in
+/// front of it. Only a running voter that reports a backlog holds immediately, and a voter that is
+/// not running stops (nothing can drain it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VotePoll {
+    /// A running voter reports a proposed backlog it can commit — leave the node up.
+    Hold,
+    /// The node reports its voter is NOT running — nothing can drain it, so stop.
+    Stop,
+    /// Unreadable, unticked, or a stale zero — wait for the next tick.
+    KeepPolling,
+}
+
+fn vote_poll_step(voter: Option<&VoterStatus>) -> VotePoll {
+    match voter {
+        Some(v) if !v.running => VotePoll::Stop,
+        // `checked` is false only before the voter's first report; until then `pending_proposed`
+        // is the zero default, indistinguishable from a stale or drained count.
+        Some(v) if v.checked && v.pending_proposed > 0 => VotePoll::Hold,
+        _ => VotePoll::KeepPolling,
     }
+}
+
+/// Whether a vote hold already running may continue (#364). Measured from the FIRST hold so a
+/// backlog that can never drain (an app that refuses legacy `proposed` rows, a config-disabled
+/// voter) cannot pin the node's four ports forever.
+fn vote_hold_within_cap(hold_since: Option<u64>, now: u64) -> bool {
     match hold_since {
         None => true,
         Some(at) => now.saturating_sub(at) < VOTE_HOLD_CAP_SECS,
+    }
+}
+
+/// Whether the last attacher's teardown must LEAVE the node running so its own voter can commit
+/// what this turn just stored (#364). Polls `/ready` across at least one voter tick, because the
+/// block is a snapshot the store's own write has not yet reached.
+fn hold_for_votes(home: &Path, hold_since: Option<u64>, now: u64) -> bool {
+    if !vote_hold_within_cap(hold_since, now) {
+        return false;
+    }
+    let deadline = Instant::now() + VOTE_SETTLE;
+    loop {
+        match vote_poll_step(pending_votes(home).as_ref()) {
+            VotePoll::Hold => return true,
+            VotePoll::Stop => return false,
+            VotePoll::KeepPolling => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(VOTE_SETTLE_POLL);
     }
 }
 
@@ -1490,10 +1544,13 @@ pub(crate) fn detach_on_exit() {
         // cold-boots one node per attempt, each shorter-lived than a single poll tick, so the row
         // strands at `proposed` and the read-back's `status='committed'` filter hides it (job
         // 141023: `row=(..., 'proposed', ...)`, `votes=(0,'')`, and the node already gone when
-        // the gate probed it). Keep the node up while its voter reports a backlog it can drain.
+        // the gate probed it). Job 141339 shows why a single read is not enough: `pending_proposed`
+        // is the voter's last 2 s SNAPSHOT, and the store turn's own write lands milliseconds
+        // before this decision, so the read is 0 for a row that exists. `hold_for_votes` polls
+        // across a tick before deciding, so a backlog written by THIS turn is seen.
         let now = unix_now();
         let hold_since = v.get("vote_hold_since").and_then(serde_json::Value::as_u64);
-        if should_hold_for_votes(pending_votes(&home).as_ref(), hold_since, now) {
+        if hold_for_votes(&home, hold_since, now) {
             hold_node(&home, v, Some(hold_since.unwrap_or(now)));
             return;
         }
@@ -2441,49 +2498,43 @@ mod tests {
         );
     }
 
-    /// #364: the teardown holds ONLY for a voter that is running, has taken a tick, and reports a
-    /// proposed backlog. Every one of those missing must fall back to the ordinary stop, or a node
-    /// with a config-disabled voter (or no voter block at all) would be held open forever.
+    /// #364: a ZERO from the voter block is not "drained", because `pending_proposed` is a per-tick
+    /// snapshot and the teardown of the writing turn runs before the next tick can see the row
+    /// (job 141339: row present + indexed, `votes=(0,'')`, node gone 0.5 s after the store turn).
+    /// So a zero, an unticked block and an unreadable block all keep polling; only a voter that is
+    /// NOT running stops (nothing can drain it), and a running voter's positive backlog holds.
     #[test]
-    fn the_vote_hold_requires_a_running_ticked_voter_with_a_backlog() {
-        let running = |checked, pending_proposed| VoterStatus {
-            running: true,
+    fn a_stale_zero_from_the_voter_block_keeps_polling_instead_of_stopping() {
+        let v = |running, checked, pending_proposed| VoterStatus {
+            running,
             checked,
             pending_proposed,
         };
-        assert!(should_hold_for_votes(Some(&running(true, 1)), None, 1_000));
-        assert!(!should_hold_for_votes(None, None, 1_000));
-        assert!(!should_hold_for_votes(
-            Some(&running(false, 1)),
-            None,
-            1_000
-        ));
-        assert!(!should_hold_for_votes(Some(&running(true, 0)), None, 1_000));
-        let disabled = VoterStatus {
-            running: false,
-            checked: false,
-            pending_proposed: 0,
-        };
-        assert!(!should_hold_for_votes(Some(&disabled), None, 1_000));
+        assert_eq!(vote_poll_step(Some(&v(true, true, 1))), VotePoll::Hold);
+        assert_eq!(
+            vote_poll_step(Some(&v(true, true, 0))),
+            VotePoll::KeepPolling
+        );
+        assert_eq!(
+            vote_poll_step(Some(&v(true, false, 0))),
+            VotePoll::KeepPolling
+        );
+        assert_eq!(vote_poll_step(None), VotePoll::KeepPolling);
+        assert_eq!(vote_poll_step(Some(&v(false, true, 1))), VotePoll::Stop);
+        assert_eq!(vote_poll_step(Some(&v(false, false, 0))), VotePoll::Stop);
     }
 
     /// #364: the hold is measured from the FIRST hold, so a backlog that can never drain (an app
     /// that refuses legacy `proposed` rows) stops pinning the node's four ports after the cap.
     #[test]
     fn the_vote_hold_is_bounded_from_the_first_hold() {
-        let v = VoterStatus {
-            running: true,
-            checked: true,
-            pending_proposed: 3,
-        };
-        assert!(should_hold_for_votes(Some(&v), Some(1_000), 1_000));
-        assert!(should_hold_for_votes(
-            Some(&v),
+        assert!(vote_hold_within_cap(None, 1_000));
+        assert!(vote_hold_within_cap(Some(1_000), 1_000));
+        assert!(vote_hold_within_cap(
             Some(1_000),
             1_000 + VOTE_HOLD_CAP_SECS - 1
         ));
-        assert!(!should_hold_for_votes(
-            Some(&v),
+        assert!(!vote_hold_within_cap(
             Some(1_000),
             1_000 + VOTE_HOLD_CAP_SECS
         ));

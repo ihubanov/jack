@@ -735,10 +735,11 @@ tok "FRESH-NODE: A HOLD ok — $HOLD_WITNESS"
 # --- 2. wait for the node's OWN verdict to become ready --------------------------------------
 say "wait    polling the node's own /ready until it reports vendored_agent.state=ready (bound ${BOUND}s; the verdict is the node's, not the clock's)"
 deadline=$((SECONDS + BOUND))
-last_state=""; last_height=""
+last_state=""; last_height=""; last_voter="absent"
 while [ "$SECONDS" -lt "$deadline" ]; do
     p="$(probe_node)"
     last_state="$(pfield "$p" state)"; last_height="$(pfield "$p" height)"
+    last_voter="$(voter_line "$p")"
     if is_ready "$last_state"; then
         break
     fi
@@ -757,7 +758,7 @@ if ! is_ready "$last_state"; then
 fi
 height="$(pfield "$(probe_node)" height)"
 [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
-say "ready   vendored_agent.state=ready at block $height"
+say "ready   vendored_agent.state=ready at block $height voter=$last_voter"
 
 # --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
 out="$SB/store.out"; err="$SB/store.err"
@@ -811,6 +812,9 @@ while :; do
             # `voter=absent` here once read as "the node has no auto-voter" (job 141023), which is
             # the wrong diagnosis: a node that does not answer says NOTHING about its voter.
             printf '  node.ready: UNOBSERVABLE — no /ready answer (the node was not running; says NOTHING about its voter)\n' >&2
+            # The block the node DID report while it was answering (the ready probe) — so a dead node
+            # never erases whether its voter was running, ticked, or blind to the row.
+            printf '  node.ready: last voter seen while ready=%s\n' "${last_voter:-absent}" >&2
         else
             printf '  node.ready: status=%s voter=%s\n' "${pst:-none}" "$(voter_line "$pv")" >&2
         fi
