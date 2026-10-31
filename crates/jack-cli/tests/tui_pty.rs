@@ -6752,7 +6752,9 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     // agent A -> agent B
     sess.send(b"\x1b[1;2B");
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)),
+        sess.wait_until(
+            |s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)
+        ),
         "the second agent's view did not open with its own output in its transcript:\n{}",
         sess.grid_text()
     );
@@ -6803,7 +6805,9 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     send_mouse(&sess, 0, 0, row_b as u16, true);
     send_mouse(&sess, 0, 0, row_b as u16, false);
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)),
+        sess.wait_until(
+            |s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)
+        ),
         "a click at column 0, grid row {} (agent B's row) did not open B's transcript:\n{}",
         row_b,
         sess.grid_text()
