@@ -57,26 +57,29 @@ while True:
     held.append(c)  # keep it open, never respond -> the client waits
 "#;
 
-/// How long a spawned jack may take to START and record its own claim in the sentinel.
+/// How long a spawned jack may take to START or ATTACH and record its own claim in the sentinel.
 ///
-/// The product bounds the attach itself by `START_TIMEOUT` (30 s in `sage_node.rs`) — the deadline
-/// after which `ensure` fails with a named error instead of hanging. This doubles it, because the
-/// span measured here is wider than one product deadline: process spawn, the agent-key read,
-/// start-or-attach of the node, and the sentinel write, all on a loaded CI runner. It is a
-/// DEADLINE, not a sleep — a green run returns on the first poll that sees the claim, so the
-/// ceiling costs nothing.
-const ATTACH_DEADLINE: Duration = Duration::from_secs(60);
+/// Derived from the product's own worst case, not picked as a round number. The FIRST spawn in
+/// [`sigkill_leaves_the_node_for_the_next_attacher`] is on the START path: `start_locked` retries
+/// `START_ATTEMPTS` (3) times, and each attempt waits up to `START_TIMEOUT` (30 s) for readiness
+/// (`sage_node.rs`), so a loaded runner that recovers on its third attempt legitimately takes 90 s
+/// before `register_attacher` runs at all. Sizing this below that would fail the test on a product
+/// behaving exactly as specified — the same red-CI-no-bug class this issue is about — so the
+/// ceiling is that product worst case (3 x 30 s) plus margin for spawn, the agent-key read, and
+/// the embed tier. Later spawns only ATTACH and are far inside it. It is a DEADLINE, not a sleep:
+/// a green run returns on the first poll that sees the claim, so the ceiling costs nothing.
+const ATTACH_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long the sentinel may take to show the dead claim gone, once the next attacher's own claim
 /// is recorded.
 ///
-/// Short by design (#418). `live_attachers` drops every claim whose process is gone the moment the
-/// next attacher reads the sentinel, and `register_attacher` writes that pruned list back in the
-/// SAME write that adds the new claim — so when [`spawn_attached`] returns, the dead claim is
-/// already gone and this bound covers a re-read, not a wait. The load-tolerant ceiling belongs on
-/// [`ATTACH_DEADLINE`]. Putting a long one here instead would make a product that STOPPED pruning
-/// sit silent for that long before failing, and a claim that never ages out is precisely the bug
-/// this test exists to catch — so the failure must stay prompt as well as real.
+/// Short by design (#418). `register_attacher` prunes with `live_attachers` — which drops every
+/// claim whose process is gone — and writes that pruned list back in the SAME write that adds the
+/// new claim, so when [`spawn_attached`] returns, the dead claim is already gone and this bound
+/// covers a re-read, not a wait. The load-tolerant ceiling belongs on [`ATTACH_DEADLINE`]. Putting
+/// a long one here instead would make a product that STOPPED pruning sit silent for that long
+/// before failing, and a claim that never ages out is precisely the bug this test exists to catch
+/// — so the failure must stay prompt as well as real.
 const RECLAIM_BOUND: Duration = Duration::from_secs(5);
 
 fn scratch(tag: &str) -> PathBuf {
