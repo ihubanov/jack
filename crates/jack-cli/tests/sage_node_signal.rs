@@ -11,9 +11,11 @@
 //!   the node is stopped AND the sentinel removed ([`sigterm_runs_the_teardown`]);
 //! * a `SIGKILL` runs NO handler, so its claim simply stays in the sentinel and is AGED OUT by the
 //!   next attacher; the node keeps running until that attacher's own exit stops it as the last one
-//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]). The reclaim is asserted within a **10 s
-//!   bound measured from the attach**, not "eventually": a claim that never ages out is an orphan
-//!   node plus a sentinel the gates reading `jack-node.json` after jack exits would call healthy.
+//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]). The reclaim is asserted within a bound
+//!   measured from the attach, not "eventually": a claim that never ages out is an orphan node
+//!   plus a sentinel the gates reading `jack-node.json` after jack exits would call healthy. The
+//!   bound is [`RECLAIM_BOUND`], derived from the product's own attach deadline rather than picked
+//!   as a round number — see the constant's comment for the derivation.
 //!
 //! `PR_SET_PDEATHSIG` used to be the SIGKILL backstop and is deliberately GONE (#260): the kernel
 //! delivers that signal when the parent *thread* terminates for **any** reason — a clean exit
@@ -100,6 +102,10 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
         .spawn()
         .expect("spawn jack");
 
+    // This session's own claim is the identity of "the attach" the module doc measures from: a
+    // stale claim left by a SIGKILLed predecessor also makes `attachers` non-empty, so waiting for
+    // merely a non-empty list would start the reclaim clock before this jack had attached at all.
+    let child_pid = u64::from(child.id());
     let path = sentinel(dir);
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
@@ -109,7 +115,7 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
                 let attached = v
                     .get("attachers")
                     .and_then(serde_json::Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
+                    .is_some_and(|a| a.iter().any(|a| a.get("pid").and_then(serde_json::Value::as_u64) == Some(child_pid)));
                 if let (Some(pid), true) = (pid, attached) {
                     // Give ensure() the instant it needs to set ATTACHED after writing the claim.
                     std::thread::sleep(Duration::from_millis(250));
@@ -285,7 +291,16 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
     // live sentinel that the gates reading `jack-node.json` after jack exits (kanban-e2e,
     // sage-url-ownership) would accept as healthy. The reclaim must complete within this bound
     // MEASURED FROM THE ATTACH; the test fails if it does not.
-    const RECLAIM_BOUND: Duration = Duration::from_secs(10);
+    // Derivation, not a round number (#418). The reclaim itself is INSTANT: `live_attachers` in
+// `sage_node.rs` drops any claim whose pid is gone the moment the next attacher reads the
+// sentinel, and `register_attacher` writes the pruned list under the start lock. There is no
+// aging timer whose period could dominate a 10 s window. The only slow term is the NEXT
+// attacher's own attach, and the product bounds that by `START_TIMEOUT` (30 s, `sage_node.rs`)
+// — the deadline after which `ensure` is supposed to fail with a named error instead of
+// hanging. So the assertion's ceiling is that product deadline plus a straggler margin for a
+// loaded runner; it costs nothing on a green run because this is a DEADLINE, not a sleep —
+// the poll returns as soon as the claim is reclaimed.
+const RECLAIM_BOUND: Duration = Duration::from_secs(35);
     let (mut second, same_node_pid) = spawn_attached(&dir, &node);
     let second_pid = u64::from(second.id());
     assert!(
