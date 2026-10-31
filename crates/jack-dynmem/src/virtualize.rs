@@ -1678,12 +1678,24 @@ mod tests {
     fn fold_limits_scale_with_the_context_window() {
         let wide = FoldLimits::for_window(200_000);
         assert_eq!(wide.budget, 100_000, "the fold engages at half the window");
-        assert_eq!(wide.tail_token_cap, 50_000, "the tail is trimmed at a quarter");
-        assert_eq!(wide.tail_count, DEFAULT_TAIL, "the message bound does not scale");
+        assert_eq!(
+            wide.tail_token_cap, 50_000,
+            "the tail is trimmed at a quarter"
+        );
+        assert_eq!(
+            wide.tail_count, DEFAULT_TAIL,
+            "the message bound does not scale"
+        );
 
         let reference = FoldLimits::for_window(32_000);
-        assert_eq!(reference.budget, 16_000, "the old fixed budget is the 32k case");
-        assert_eq!(reference.tail_token_cap, 8_000, "the old fixed cap is the 32k case");
+        assert_eq!(
+            reference.budget, 16_000,
+            "the old fixed budget is the 32k case"
+        );
+        assert_eq!(
+            reference.tail_token_cap, 8_000,
+            "the old fixed cap is the 32k case"
+        );
 
         assert_eq!(
             FoldLimits::for_window(0),
@@ -1711,7 +1723,9 @@ mod tests {
         for _ in 0..20 {
             history.push(TItem::AssistantText("settled work"));
         }
-        history.push(TItem::UserText("read the eight reports and write one summary"));
+        history.push(TItem::UserText(
+            "read the eight reports and write one summary",
+        ));
         for id in READS {
             history.push(TItem::ToolUse(id));
             history.push(TItem::ToolResult(id));
@@ -1770,8 +1784,8 @@ mod tests {
     #[test]
     fn a_twenty_turn_session_does_not_grow_turn_on_turn() {
         const IDS: [&str; 20] = [
-            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12",
-            "t13", "t14", "t15", "t16", "t17", "t18", "t19",
+            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13",
+            "t14", "t15", "t16", "t17", "t18", "t19",
         ];
         let limits = FoldLimits::for_window(80_000); // budget 40k, tail cap 20k
         let estimate = |m: &TItem| match m {
