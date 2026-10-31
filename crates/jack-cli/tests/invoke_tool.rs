@@ -99,7 +99,10 @@ fn bad_input_json_is_a_harness_error_exit_two() {
 fn invoke_tool_commit_without_invoke_tool_is_refused() {
     let (code, stdout, stderr) = jack(&["--invoke-tool-commit"]);
     assert_eq!(code, Some(2));
-    assert!(stdout.is_empty(), "a refused flag must print no tool object");
+    assert!(
+        stdout.is_empty(),
+        "a refused flag must print no tool object"
+    );
     assert!(
         stderr.contains("--invoke-tool-commit only applies to --invoke-tool"),
         "the refusal must name the flag it needs: {stderr}"

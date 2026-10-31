@@ -1224,9 +1224,11 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<usize, String> {
     #[cfg(not(feature = "live-transport"))]
     {
         let _ = surface;
-        Err("this build has no `live-transport` feature, so nothing can be committed — build the \
+        Err(
+            "this build has no `live-transport` feature, so nothing can be committed — build the \
              witness with `--features live-transport`"
-            .to_string())
+                .to_string(),
+        )
     }
 }
 
