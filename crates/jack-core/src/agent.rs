@@ -6105,7 +6105,10 @@ mod tests {
                 )
             })
             .expect("the fold must engage on this history (a run without it is not the shape)");
-        assert!(recalled_at < out.len() - 1, "the recalled block rides above the ask");
+        assert!(
+            recalled_at < out.len() - 1,
+            "the recalled block rides above the ask"
+        );
         witness("WITNESS #416 arm=fold ask=final_user_block copies=1 recalled_block=above");
     }
 
