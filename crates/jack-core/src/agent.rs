@@ -12001,23 +12001,6 @@ mod tests {
         };
         eprintln!("LAYOUT request1: {}", layout(&first));
         eprintln!("LAYOUT request2: {}", layout(&second));
-        // TEMP DIAGNOSTIC: turn 2's OPENING request — does the ask-final shape apply again, and
-        // does a turn boundary heal the prefix break or repeat it?
-        tier.lock_ok().observe_turn(
-            "sess-201:u2",
-            "second ask: emit the report",
-            &ObjectiveJudge,
-        );
-        let mut turn_two = history.clone();
-        turn_two.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "second ask: emit the report".into(),
-            }],
-            is_meta: false,
-        });
-        let turn_two_first = agent.request_messages(&turn_two);
-        eprintln!("LAYOUT turn2 request1: {}", layout(&turn_two_first));
         assert_eq!(
             second[0], first[0],
             "the injected transcript prefix is byte-identical across the two requests"
