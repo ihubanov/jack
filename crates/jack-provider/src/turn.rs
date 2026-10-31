@@ -47,6 +47,10 @@ pub struct AssistantTurn {
     /// #398: set when such markup was present but could not be parsed. The caller drops the turn,
     /// says so, and retries rather than store a fragment as text.
     pub malformed_markup: bool,
+    /// #417: set when the turn's **entire** visible text is tool-call markers and the turn carries
+    /// no call at all — the reply *narrated* a call that never arrived on the structured channel.
+    /// It is not a final answer: the caller retries the model once and never surfaces the text.
+    pub marker_only_reply: bool,
 }
 
 /// In-progress accumulation for one content block.
@@ -150,6 +154,10 @@ impl TurnAssembler {
         let mut stripped_markup = false;
         let mut malformed_markup = false;
         let mut markup_calls = 0usize;
+        // #417: the visible text this turn would carry, gathered across its text blocks so a
+        // reply that is only markers can be recognised as such before it is stored anywhere.
+        let mut visible_text = String::new();
+        let mut has_tool_use = false;
         for acc in self.blocks {
             match acc {
                 Acc::Text(text) => {
@@ -165,9 +173,11 @@ impl TurnAssembler {
                         stripped_markup = true;
                     }
                     if !scan.cleaned.is_empty() {
+                        visible_text.push_str(&scan.cleaned);
                         blocks.push(ContentBlock::Text { text: scan.cleaned });
                     }
                     for call in scan.calls {
+                        has_tool_use = true;
                         blocks.push(ContentBlock::ToolUse {
                             id: format!("markup_{markup_calls}"),
                             name: call.name,
@@ -180,13 +190,20 @@ impl TurnAssembler {
                     id,
                     name,
                     arguments_json,
-                } => blocks.push(ContentBlock::ToolUse {
-                    id,
-                    name,
-                    input: parse_arguments(&arguments_json),
-                }),
+                } => {
+                    has_tool_use = true;
+                    blocks.push(ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input: parse_arguments(&arguments_json),
+                    });
+                }
             }
         }
+        // #417: a reply with no call whose whole visible text is tool-call markers is a *narrated*
+        // call, never a final answer. The predicate is deliberately exact (markers and whitespace
+        // only), so ordinary prose — including a one-word answer — is never caught.
+        let marker_only_reply = !has_tool_use && crate::markup::is_bare_marker_reply(&visible_text);
         AssistantTurn {
             message_id: self.message_id,
             blocks,
@@ -196,6 +213,7 @@ impl TurnAssembler {
             thinking_chars: self.thinking_chars,
             stripped_markup,
             malformed_markup,
+            marker_only_reply,
         }
     }
 
@@ -408,6 +426,64 @@ mod tests {
             }
             other => panic!("expected tool use, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_recorded_marker_only_reply_is_flagged_as_not_an_answer() {
+        // #417: recorded verbatim in session 11202186 (build g86a69197) — the entire reply, which
+        // the loop used to store and show as the final answer.
+        let turn = assemble(&[
+            start(),
+            Event::TextDelta {
+                text: "\n</ invoke>\n</calls>".into(),
+            },
+            stop(StopReason::EndTurn),
+        ]);
+        assert!(
+            turn.marker_only_reply,
+            "a reply that is only tool-call markers is not a final answer"
+        );
+        // #398 never flagged this one: neither token is in its vocabulary, so the retry could not
+        // have fired from that path — this flag is what keeps the text from being an answer.
+        assert!(!turn.malformed_markup);
+    }
+
+    #[test]
+    fn a_short_answer_or_prose_with_a_tag_is_not_marker_only() {
+        for text in ["Excel", "the tag is </calls>", "   \n"] {
+            let turn = assemble(&[
+                start(),
+                Event::TextDelta { text: text.into() },
+                stop(StopReason::EndTurn),
+            ]);
+            assert!(
+                !turn.marker_only_reply,
+                "{text:?} must stay an ordinary reply"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recovered_call_is_a_tool_turn_not_a_narrated_reply() {
+        let turn = assemble(&[
+            start(),
+            Event::TextDelta {
+                text: "</calls>\n<invoke name=\"bash\"><parameter name=\"cmd\">ls</parameter>\
+                       </invoke>"
+                    .into(),
+            },
+            stop(StopReason::ToolUse),
+        ]);
+        assert!(
+            !turn.marker_only_reply,
+            "a turn that carries a call is not marker-only"
+        );
+        assert!(
+            turn.blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
+            "the well-formed call was recovered"
+        );
     }
 
     #[test]
