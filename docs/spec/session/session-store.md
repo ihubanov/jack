@@ -206,6 +206,15 @@ Observed alongside the transcript under the config home:
   (`sha256(path)[:16]`), the `file-history-snapshot` checkpoint record, and why it is
   interactive-only — is pinned in `rewind.md`.
 - `projects/<slug>/memory/` — per-project memory directory (created even when empty on a fresh run).
+- `projects/<slug>/<session-id>.reports.ndjson` — **Jack's own durable finished-report log; not
+  observed in the reference (#383).** One JSON object per line — `{"id","description","report",
+  "is_error"}` — appended and fsynced when a background child deposits its terminal report, and
+  read back on the first run of a resumed session: a report the transcript does not yet carry (no
+  `Reported` record for that spawn) is delivered to the lead in that first turn, while a spawn with
+  no log record keeps the "ended … will not report" note. The extension is deliberately not
+  `.jsonl`: `-c` treats every `*.jsonl` in the project dir as a transcript. A `--fork-session` copy
+  does not carry the log (the fork is a byte copy of the transcript), so a fork whose parent held an
+  unfolded report still reports that teammate as ended.
 - `backups/.claude.json.backup.<epoch-ms>` — main-config backup (see `config-resolution.md` §5).
 
 **Observation:** listings of the two scratch config homes and the established home.

@@ -513,10 +513,18 @@ impl CompletionNotification {
 /// to [`crate::TaskRegistry::on_change`] — the registry is the one wake decision point, because it
 /// is also what `register`/`finish` (and the S2 activity updates) already own. Keeping a second
 /// waker here would let a relay be decided in two places.
+///
+/// #383: the queue is memory, so a report that lands and is never drained dies with the process.
+/// An **armed report log** ([`Self::with_log`]) makes each deposit durable and lets a resumed
+/// session put the report back on the queue ([`Self::restore_owed`]) — see [`ReportLog`].
 #[derive(Clone, Default)]
 pub struct NotificationChannel {
     queue: Arc<Mutex<Vec<CompletionNotification>>>,
     evidence: Arc<Mutex<Vec<CompletionNotification>>>,
+    /// #383: this session's durable report log. `None` (the default, and every in-memory test's
+    /// shape) keeps the channel a pure queue. The mutex makes the idempotence check and the
+    /// append one step, so two channels sharing one log cannot interleave them.
+    log: Option<Arc<Mutex<ReportLog>>>,
 }
 
 impl std::fmt::Debug for NotificationChannel {
@@ -524,8 +532,99 @@ impl std::fmt::Debug for NotificationChannel {
         let pending = self.queue.lock_ok().len();
         f.debug_struct("NotificationChannel")
             .field("pending", &pending)
+            .field("durable", &self.log.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// #383: one session's **finished sub-agent reports**, one JSON record per line, fsynced at the
+/// deposit — so a report that landed before the process died is still readable when the session
+/// resumes.
+///
+/// The transcript cannot carry this. A report is written to it (as
+/// [`TranscriptEvent::Reported`]) only once the lead has **folded** it, and #383's window is
+/// exactly the opposite: the child finished, the report was deposited, and the process ended
+/// before the lead's next turn could drain it. Without this file the resumed lead is told the
+/// teammate ended and "will not report" (`teams_ended_note`) although its work is complete.
+///
+/// Naming: the file is `<session-id>.reports.ndjson`, deliberately **not** `.jsonl` —
+/// `SessionStore::latest_session_id` scans the project dir for `*.jsonl` stems, so a report file
+/// with that extension would be offered as a session by `--continue`.
+#[derive(Debug)]
+struct ReportLog {
+    path: std::path::PathBuf,
+}
+
+impl ReportLog {
+    fn open(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Append `notification` unless the log already holds a record for its spawn.
+    ///
+    /// Idempotent by spawn id: one completion can be offered to the channel twice — the
+    /// interactive driver relays a pending report onto the lead's channel, and every channel clone
+    /// shares one log — and one child must contribute one line. Fail-open: a report that cannot be
+    /// written is still delivered in memory, so an unwritable config home degrades to the
+    /// memory-only behaviour instead of failing the turn.
+    fn append_unique(&self, notification: &CompletionNotification) {
+        if self
+            .records()
+            .iter()
+            .any(|held| held.handle.id == notification.handle.id)
+        {
+            return;
+        }
+        if let Err(err) = self.append(notification) {
+            jack_provider::debug::log(&format!(
+                "jack-reports: could not persist report for {}: {err}",
+                notification.handle.id
+            ));
+        }
+    }
+
+    fn append(&self, notification: &CompletionNotification) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let record = serde_json::json!({
+            "id": notification.handle.id,
+            "description": notification.handle.description,
+            "report": notification.report,
+            "is_error": notification.is_error,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        // One `write` per record, then fsync: a report on disk is the whole point of the seam, so
+        // it gets the transcript's durability rule (session.rs).
+        file.write_all(record.to_string().as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_data()
+    }
+
+    /// Every record the log holds, oldest first. Fail-open: a missing or unreadable file is an
+    /// empty log — durability degrades, the session does not.
+    fn records(&self) -> Vec<CompletionNotification> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        text.lines().filter_map(decode_report).collect()
+    }
+}
+
+fn decode_report(line: &str) -> Option<CompletionNotification> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    Some(CompletionNotification {
+        handle: SpawnHandle::new(
+            value.get("id")?.as_str()?.to_owned(),
+            value.get("description")?.as_str()?.to_owned(),
+        ),
+        report: value.get("report")?.as_str()?.to_owned(),
+        is_error: value.get("is_error")?.as_bool()?,
+    })
 }
 
 impl NotificationChannel {
@@ -535,14 +634,48 @@ impl NotificationChannel {
         Self::default()
     }
 
+    /// #383: arm the durable report log at `path`. Every deposit is then appended to it (once per
+    /// spawn id) and [`Self::restore_owed`] can put a pre-restart report back on the queue.
+    #[must_use]
+    pub fn with_log(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.log = Some(Arc::new(Mutex::new(ReportLog::open(path))));
+        self
+    }
+
     /// Deposit a completed child's report (called by the background scheduler). The report joins
     /// both the pending queue (folded into the lead's context) **and** the retained evidence log.
     ///
     /// #306 S2: no wake fires here. The dispatcher calls [`crate::TaskRegistry::finish`] **after**
     /// this deposit, and the registry's one waker wakes the driver once the report is queued.
+    ///
+    /// #383: with a log armed the deposit is persisted first, so the report outlives this process.
     pub fn notify(&self, notification: CompletionNotification) {
+        if let Some(log) = &self.log {
+            log.lock_ok().append_unique(&notification);
+        }
         self.queue.lock_ok().push(notification.clone());
         self.evidence.lock_ok().push(notification);
+    }
+
+    /// #383: re-queue every report this session's log holds for a spawn the **restored history**
+    /// still owes, returning the restored spawn ids.
+    ///
+    /// A spawn whose report already folded back before the previous process ended (a `Reported`
+    /// event in the history) is skipped — replaying it would deliver the same result twice — and
+    /// so is a log record for a spawn this transcript never made. The caller runs this on the
+    /// process's first run only, over the same restored history [`fold_teams_ended`] reads, so the
+    /// reports restored here and the teammates named there partition one spawn set.
+    pub fn restore_owed(&self, messages: &[Message]) -> Vec<String> {
+        let Some(log) = &self.log else {
+            return Vec::new();
+        };
+        let owed = owed_reports(&log.lock_ok(), messages);
+        let ids: Vec<String> = owed.iter().map(|n| n.handle.id.clone()).collect();
+        for notification in owed {
+            self.queue.lock_ok().push(notification.clone());
+            self.evidence.lock_ok().push(notification);
+        }
+        ids
     }
 
     /// Take every pending notification, oldest first (called by the lead). Does **not** clear the
@@ -1661,7 +1794,15 @@ impl Agent {
         // (second prompt, relay turn) sees spawns the same process made — their reports are still
         // in flight or queued, and declaring them dead attributes a cause nobody observed.
         if self.first_run.swap(false, Ordering::Relaxed) {
-            self.fold_teams_ended(&mut messages);
+            // #383: a child that finished before the restart left its report on this session's
+            // log. Queue it now — `fold_background_reports` below delivers it in this same first
+            // turn, exactly as a live report would be — and keep those ids out of the "will not
+            // report" note, which would otherwise contradict the report beside it.
+            let restored = self
+                .reports
+                .as_ref()
+                .map_or_else(Vec::new, |channel| channel.restore_owed(&messages));
+            self.fold_teams_ended(&mut messages, &restored);
         }
         // §11.5 (#303 S1): decide once per user turn whether this request is handed off, and
         // set-or-clear the directive so a previous turn's never leaks forward.
@@ -3649,7 +3790,11 @@ impl Agent {
     /// #393: the caller runs this on the process's **first** run only. The predicate below cannot
     /// tell "spawned by a dead process" from "spawned by this process, report still queued", and
     /// the second is the common case — a live teammate must never be declared dead.
-    fn fold_teams_ended(&self, messages: &mut Vec<Message>) {
+    ///
+    /// #383: `restored_now` names the spawns whose finished report the same turn is about to fold
+    /// in ([`NotificationChannel::restore_owed`]). They are **not** named here: the work is done,
+    /// and a "will not report" line beside its report would contradict the message it rides in.
+    fn fold_teams_ended(&self, messages: &mut Vec<Message>, restored_now: &[String]) {
         let typed_any = messages
             .iter()
             .flat_map(|message| &message.content)
@@ -3670,7 +3815,10 @@ impl Agent {
         if already_typed || already_text {
             return;
         }
-        let ended = ended_teammates(messages);
+        let ended: Vec<EndedTeammate> = ended_teammates(messages)
+            .into_iter()
+            .filter(|teammate| !restored_now.contains(&teammate.id))
+            .collect();
         if ended.is_empty() {
             return;
         }
@@ -3796,6 +3944,48 @@ pub struct EndedTeammate {
 /// *during* this run can never be mistaken for an ended one.
 #[must_use]
 pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
+    let (spawned, reported) = spawn_report_state(messages);
+    spawned
+        .into_iter()
+        .filter(|(id, _)| !reported.contains(id))
+        .map(|(id, description)| EndedTeammate { id, description })
+        .collect()
+}
+
+/// #383: the reports `log` holds for spawns the restored `messages` still owe — the spawns this
+/// transcript recorded whose report never folded back, filtered to those that finished.
+///
+/// Derived from the same [`spawn_report_state`] as [`ended_teammates`], so the two sets partition
+/// one spawn list and cannot disagree about a child: a teammate is either named as lost or handed
+/// back its report, never both and never neither.
+fn owed_reports(log: &ReportLog, messages: &[Message]) -> Vec<CompletionNotification> {
+    let (spawned, reported) = spawn_report_state(messages);
+    let mut owed: Vec<CompletionNotification> = Vec::new();
+    for record in log.records() {
+        let id = &record.handle.id;
+        if !spawned.iter().any(|(spawn, _)| spawn == id) || reported.contains(id) {
+            continue;
+        }
+        match owed.iter_mut().find(|held| &held.handle.id == id) {
+            // One line per spawn is the log's contract; a hand-edited file keeps the last record.
+            Some(slot) => *slot = record,
+            None => owed.push(record),
+        }
+    }
+    // The spawn order the transcript recorded, so a resumed lead reads reports oldest first —
+    // the order the live channel would have delivered them in.
+    owed.sort_by_key(|notification| {
+        spawned
+            .iter()
+            .position(|(id, _)| id == &notification.handle.id)
+            .unwrap_or(usize::MAX)
+    });
+    owed
+}
+
+/// The spawn ids a restored transcript recorded, and the ids whose report already folded back.
+/// One extraction, because #383's resume decision and #253's "ended" note must read the same state.
+fn spawn_report_state(messages: &[Message]) -> (Vec<(String, String)>, Vec<String>) {
     let mut spawned: Vec<(String, String)> = Vec::new();
     let mut reported: Vec<String> = Vec::new();
     // #328: typed records are authoritative. Once *any* typed event exists, this transcript is
@@ -3834,11 +4024,7 @@ pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
             }
         }
     }
-    spawned
-        .into_iter()
-        .filter(|(id, _)| !reported.contains(id))
-        .map(|(id, description)| EndedTeammate { id, description })
-        .collect()
+    (spawned, reported)
 }
 
 /// The text of a tool result's payload: a bare string, or the concatenated `text` of its array
@@ -7971,6 +8157,203 @@ mod tests {
             !first.messages.iter().any(carries_teams_ended),
             "a teammate that reported did not end early"
         );
+    }
+
+    /// A scratch report log for one test: the pid and a label keep the in-process test workers
+    /// from sharing one file, and the stale file from a previous run is removed first.
+    fn scratch_report_log(label: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "jack-report-log-{}-{label}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Whether `messages` carry a text block containing `needle` — one request's view.
+    fn carriage(messages: &[Message], needle: &str) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                message.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text { text } if text.contains(needle)),
+                )
+            })
+            .count()
+    }
+
+    /// How many times `needle` appears across every text block. `carriage` counts messages, so it
+    /// cannot see one report folded twice into the same message.
+    fn mentions(messages: &[Message], needle: &str) -> usize {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.matches(needle).count()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn a_report_that_finished_before_the_restart_is_folded_into_the_resumed_turn() {
+        // #383: the child completed and its report was deposited, then the process ended before
+        // the lead's next turn could drain it. The report is on the session log; the resumed lead
+        // must read it in its FIRST turn, and must not also be told the teammate "will not report"
+        // — the two lines would contradict each other in one request.
+        let path = scratch_report_log("restored");
+        // The previous process deposited the finished report and then ended — the deposit reaches
+        // the log, and the in-memory queue dies with it. The channel below is the *next* process:
+        // a fresh queue over the same log, so the only carrier of the report is the log.
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-7", "find the bug"),
+                report: "the bug is on line 7".into(),
+                is_error: false,
+            });
+        let channel = NotificationChannel::new().with_log(&path);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel);
+
+        agent.run(typed_resumed_history(false)).await.unwrap();
+
+        let first = &provider.requests()[0];
+        assert_eq!(
+            mentions(&first.messages, "the bug is on line 7"),
+            1,
+            "the resumed request must carry the finished report exactly once"
+        );
+        assert!(
+            !first.messages.iter().any(carries_teams_ended),
+            "the teammate did report; calling it lost would contradict the report beside it"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_report_lost_before_the_restart_is_still_declared_ended() {
+        // The control arm for the test above: no durable log, so the same restart produces
+        // today's behaviour — the note, and no report text.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(NotificationChannel::new());
+
+        agent.run(typed_resumed_history(false)).await.unwrap();
+
+        let first = &provider.requests()[0];
+        assert!(
+            first.messages.iter().any(carries_teams_ended),
+            "without a log the teammate is still declared ended"
+        );
+        assert_eq!(
+            carriage(&first.messages, "the bug is on line 7"),
+            0,
+            "and its report is nowhere on the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_already_in_the_transcript_is_not_restored_again() {
+        // The report folded back before the previous process ended, so the transcript already
+        // carries it (text + `Reported` event). Replaying the log record would say it twice.
+        let path = scratch_report_log("already");
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-7", "find the bug"),
+                report: "the bug is on line 7".into(),
+                is_error: false,
+            });
+        // The restart's fresh queue; the log still holds spawn-7's record.
+        let channel = NotificationChannel::new().with_log(&path);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel);
+
+        agent.run(typed_resumed_history(true)).await.unwrap();
+
+        let first = &provider.requests()[0];
+        assert_eq!(
+            mentions(&first.messages, "the bug is on line 7"),
+            1,
+            "the transcript's own copy only — the log record is not replayed"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_report_log_holds_one_record_per_spawn() {
+        // The idempotence contract: the interactive driver relays a pending report onto the lead's
+        // channel, and every channel clone shares one log — one child must still be one line.
+        let path = scratch_report_log("unique");
+        let channel = NotificationChannel::new().with_log(&path);
+        for report in ["first", "second"] {
+            channel.notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-1", "a"),
+                report: report.into(),
+                is_error: false,
+            });
+        }
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-2", "b"),
+            report: "other".into(),
+            is_error: true,
+        });
+
+        let records = ReportLog::open(&path).records();
+        assert_eq!(records.len(), 2, "one line per spawn id");
+        assert_eq!(records[0].report, "first", "the first deposit is kept");
+        assert!(records[1].is_error, "the failure flag round-trips");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_record_for_a_spawn_this_transcript_never_made_is_not_owed() {
+        // The log is session-scoped on paper, but a hand-copied or stale file must not inject a
+        // report for a spawn the restored history never recorded.
+        let path = scratch_report_log("foreign");
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-99", "another session's child"),
+                report: "not yours".into(),
+                is_error: false,
+            });
+
+        let log = ReportLog::open(&path);
+        assert!(
+            owed_reports(&log, &typed_resumed_history(false)).is_empty(),
+            "a spawn the transcript never made owes nothing"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

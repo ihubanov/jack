@@ -684,6 +684,10 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
+    // The session store is resolved here (it was opened beside the transcript below) because the
+    // report channels need this session's log path (#383); it is the same store either way.
+    let store = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
     // The free-lead wiring (#181): the `Agent`-tool runner deposits a child's report on a
     // `NotificationChannel`, and the lead (`Agent::with_background_reports`) drains it at the top
     // of a turn. The interactive loop reuses one `Agent` across turns.
@@ -693,8 +697,21 @@ pub async fn run_interactive(
     // driver fills at the instant it starts an autonomous turn. A report landing during a user
     // turn therefore cannot be folded into that turn's mid-run tool loop — it waits for the turn
     // to end — and a burst is drained into ONE relay request (coalescing).
-    let reports_inbox = NotificationChannel::new();
-    let relay_reports = NotificationChannel::new();
+    //
+    // #383: both channels carry this session's durable report log. Only the inbox ever *writes*
+    // it (the dispatcher deposits there), and the log is idempotent per spawn id, so the driver's
+    // relay onto `relay_reports` cannot duplicate a line. The lead folds `relay_reports`, so a
+    // report that finished before the restart is restored onto the channel this loop already
+    // reads — no third path.
+    let (reports_inbox, relay_reports) = if plan.persist {
+        let log = store.report_log_path(&plan.id);
+        (
+            NotificationChannel::new().with_log(log.clone()),
+            NotificationChannel::new().with_log(log),
+        )
+    } else {
+        (NotificationChannel::new(), NotificationChannel::new())
+    };
     // The idle REPL waits for a keystroke OR a lifecycle change. `Notify` stores a permit, so a
     // change between two waits is never missed (no polling).
     let report_wake = Arc::new(tokio::sync::Notify::new());
@@ -853,8 +870,6 @@ pub async fn run_interactive(
     let agent = Arc::new(agent);
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
-    let store = SessionStore::from_env(cwd.clone())
-        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
     // #290: the transcript handle is shared with the turn's observer, which journals each completed
     // tool round from the TURN thread (synchronously, before the next model call). A `Mutex` keeps
     // the single append handle's chain state coherent across the driver and that seam.
