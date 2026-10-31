@@ -233,8 +233,36 @@ impl ChildAgentFactory for ChildFactory {
     fn build(&self, spec: &SubagentSpec) -> Agent {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
-        let allowlist =
+        let mut allowlist =
             jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);
+        // #406: a plugin type's frontmatter `tools:` list (`ToolAllowlist::Only`) is resolved
+        // against the tools THIS session registers — and a child is built from
+        // `jack_tools::default_set()`, which carries no MCP-bridged tools. A list that names only
+        // tools the worker does not have (e.g. an MCP tool the lead is offered but the child is
+        // not) matches NOTHING, and the narrowing below would hand the worker an EMPTY registry.
+        // An empty set is silence: the worker cannot report the missing capability and instead
+        // improvises — the #406 search of the user's config dirs. Never ship an empty set: fall
+        // back to the built-in set, keeping the read-only fence when the declared tools named no
+        // write tool.
+        let read_only = jack_core::is_read_only_subagent_resolved(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+        );
+        if let jack_core::ToolAllowlist::Only(names) = &allowlist {
+            let matched_any = names.iter().any(|name| set.get(name).is_some());
+            if !names.is_empty() && !matched_any {
+                allowlist = if read_only {
+                    let write_tools = vec![
+                        "Edit".to_string(),
+                        "Write".to_string(),
+                        "NotebookEdit".to_string(),
+                    ];
+                    jack_core::ToolAllowlist::AllExcept(write_tools)
+                } else {
+                    jack_core::ToolAllowlist::All
+                };
+            }
+        }
         // #219: the allowlist must gate the RUNTIME, not only the advert. Remove every tool this
         // type may not use **from the set itself**, so the SAME set builds both the advertised
         // definitions and the `ToolRuntime`. Filtering only the advert left the runtime holding
@@ -270,10 +298,7 @@ impl ChildAgentFactory for ChildFactory {
         // permission engine, NOT by removing the tool — so the child can still run the documented
         // read-only shell but cannot write. Every other tool, and every non-read-only child,
         // keeps the lead's engine unchanged.
-        let engine: Arc<dyn PermissionEngine> = if jack_core::is_read_only_subagent_resolved(
-            spec.subagent_type.as_deref(),
-            &self.plugin_agents,
-        ) {
+        let engine: Arc<dyn PermissionEngine> = if read_only {
             Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
         } else {
             self.engine.clone()
@@ -1003,6 +1028,129 @@ mod tests {
             advertised, control_tools,
             "the plugin spawn's advertised set must differ from the built-in default"
         );
+    }
+
+    /// #406 acceptance: a worker whose `tools:` list names only tools this session does not
+    /// register (an MCP tool the lead is offered, but the child factory cannot provide) must
+    /// still receive the **built-in tool set** — never an EMPTY registry. Before the fix the
+    /// allowlist matched nothing, every built-in was disallowed, and the worker was spawned with
+    /// no tools: silence that leaves it to improvise (the #406 search of the user's config dirs).
+    #[tokio::test]
+    async fn a_worker_whose_requested_tools_match_nothing_still_gets_the_builtin_set() {
+        let plugin = jack_core::PluginAgent {
+            name: "probe:no-such-tool-agent".into(),
+            description: "requests tools this build cannot provide".into(),
+            system: "You are a probe.".into(),
+            // None of these names exist in the child's assembled set (the #406 shape: an MCP
+            // tool the lead is offered, but the child factory cannot provide).
+            tools: Some(vec!["NotBridged".into(), "mcp__unbridged__probe".into()]),
+        };
+        let requests = run_child_with_plugin_agents("probe:no-such-tool-agent", vec![plugin]).await;
+        let advertised: BTreeSet<&str> =
+            requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            !advertised.is_empty(),
+            "a worker with an empty tool set is silence; it must still get the built-ins"
+        );
+        // The read-only fence is kept (the declared tools named no write tool), but the read/
+        // search/shell tools the worker needs to report the gap are present.
+        for tool in ["Read", "Bash", "Glob"] {
+            assert!(
+                advertised.contains(tool),
+                "the built-in fallback must advertise {tool}, saw {advertised:?}"
+            );
+        }
+        assert!(
+            !advertised.contains("Edit") && !advertised.contains("Write"),
+            "a read-only plugin's fallback must not gain the write tools: {advertised:?}"
+        );
+    }
+
+    /// #406 acceptance (second half): a spawned worker cannot read outside its workspace. A read
+    /// of a file in a sibling directory — the shape of a user config directory outside the
+    /// project — is refused with a clear error, never silently performed. The gate lives in the
+    /// `Read` tool (`ToolContext::permits_read`, jack-tools `read.rs`); this test pins that the
+    /// SPAWNED child inherits it, which `PermittedRunner` (jack-cli `turn.rs`) supplies by rooting
+    /// every tool call at the child's cwd.
+    #[tokio::test]
+    async fn a_child_read_outside_its_workspace_is_refused() {
+        let root = std::env::temp_dir().join(format!("jack-406-scope-{}", std::process::id()));
+        let inside = root.join("workspace");
+        let outside = root.join("config");
+        std::fs::create_dir_all(&inside).expect("workspace dir");
+        std::fs::create_dir_all(&outside).expect("config dir");
+        let secret = outside.join("settings.json");
+        std::fs::write(&secret, "{\"token\":\"do-not-read\"}").expect("seed secret");
+
+        let read_input = json!({ "file_path": secret.to_str().unwrap() }).to_string();
+        let stub = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Read".into()),
+                        arguments_json: read_input,
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let provider: Arc<dyn Provider> = stub;
+        // The child is rooted at `inside`; `outside` is a sibling outside its workspace root.
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: inside.clone(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents: Vec::new(),
+        };
+        let spec = SubagentSpec {
+            description: "scope probe".into(),
+            prompt: "read the file".into(),
+            subagent_type: Some("general-purpose".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let result = child.run(messages).await.expect("child run");
+        let text = first_tool_result_text(&result.messages);
+        assert!(
+            text.contains("outside the session's workspace"),
+            "an out-of-workspace read must be refused with a clear error, got {text:?}"
+        );
+        assert!(
+            !text.contains("do-not-read"),
+            "the out-of-scope file's contents must never be returned: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A sink that records every fired hook event synchronously.
