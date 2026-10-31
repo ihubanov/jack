@@ -7961,6 +7961,19 @@ mod tests {
             .count()
     }
 
+    /// How many times `needle` appears across every text block. `carriage` counts messages, so it
+    /// cannot see one report folded twice into the same message.
+    fn mentions(messages: &[Message], needle: &str) -> usize {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.matches(needle).count()),
+                _ => None,
+            })
+            .sum()
+    }
+
     #[tokio::test]
     async fn a_report_that_finished_before_the_restart_is_folded_into_the_resumed_turn() {
         // #383: the child completed and its report was deposited, then the process ended before
@@ -7968,12 +7981,17 @@ mod tests {
         // must read it in its FIRST turn, and must not also be told the teammate "will not report"
         // — the two lines would contradict each other in one request.
         let path = scratch_report_log("restored");
+        // The previous process deposited the finished report and then ended — the deposit reaches
+        // the log, and the in-memory queue dies with it. The channel below is the *next* process:
+        // a fresh queue over the same log, so the only carrier of the report is the log.
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-7", "find the bug"),
+                report: "the bug is on line 7".into(),
+                is_error: false,
+            });
         let channel = NotificationChannel::new().with_log(&path);
-        channel.notify(CompletionNotification {
-            handle: SpawnHandle::new("spawn-7", "find the bug"),
-            report: "the bug is on line 7".into(),
-            is_error: false,
-        });
 
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
@@ -7991,9 +8009,9 @@ mod tests {
 
         let first = &provider.requests()[0];
         assert_eq!(
-            carriage(&first.messages, "the bug is on line 7"),
+            mentions(&first.messages, "the bug is on line 7"),
             1,
-            "the resumed request must carry the finished report"
+            "the resumed request must carry the finished report exactly once"
         );
         assert!(
             !first.messages.iter().any(carries_teams_ended),
@@ -8037,12 +8055,15 @@ mod tests {
         // The report folded back before the previous process ended, so the transcript already
         // carries it (text + `Reported` event). Replaying the log record would say it twice.
         let path = scratch_report_log("already");
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-7", "find the bug"),
+                report: "the bug is on line 7".into(),
+                is_error: false,
+            });
+        // The restart's fresh queue; the log still holds spawn-7's record.
         let channel = NotificationChannel::new().with_log(&path);
-        channel.notify(CompletionNotification {
-            handle: SpawnHandle::new("spawn-7", "find the bug"),
-            report: "the bug is on line 7".into(),
-            is_error: false,
-        });
 
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
@@ -8060,7 +8081,7 @@ mod tests {
 
         let first = &provider.requests()[0];
         assert_eq!(
-            carriage(&first.messages, "the bug is on line 7"),
+            mentions(&first.messages, "the bug is on line 7"),
             1,
             "the transcript's own copy only — the log record is not replayed"
         );
