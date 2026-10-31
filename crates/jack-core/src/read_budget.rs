@@ -78,6 +78,64 @@ pub(crate) fn refusal_limit() -> usize {
     REFUSAL_LIMIT * budget() / READ_ONLY_BUDGET
 }
 
+/// #390: the **verification** child's tool budget. It bounds the WHOLE run, not a read-only
+/// window: a verifier's calls are checks (`cargo test`, a gate script) as well as reads, and the
+/// read counter deliberately counts only the latter — so a verifier could run hundreds of checks
+/// and never meet it (#390 measured 220 tool uses against a 40-read budget). The ceiling is the
+/// same as the read budget, but this one is a hard stop: a verifier has no write tool, so "write
+/// it now" is unactionable. When it is spent the run ends budget-exhausted, reporting what it
+/// checked rather than trailing off or declaring "all clear".
+pub(crate) const VERIFICATION_BUDGET: usize = READ_ONLY_BUDGET;
+
+/// Every tool call the transcript records, whatever the tool. The verification budget's unit:
+/// unlike a read, a check counts too.
+pub(crate) fn tool_uses(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                .count()
+        })
+        .sum()
+}
+
+/// The tool result a verification call carries once the run's budget is spent. It is not an
+/// invitation to write — the verifier has no write tool and the run is ending — it states plainly
+/// that the call did not run and that everything unchecked is unverified, so a later report can
+/// never read as "all clear".
+pub(crate) fn verification_exhausted_text(uses: usize, tool: &str) -> String {
+    format!(
+        "<verification-budget>\n\
+         Budget exhausted: this verification run has already made {uses} tool calls and may not \
+         make more. This `{tool}` call was NOT run. The run ends now and reports what it checked — \
+         anything it did not check is UNVERIFIED, never a pass.\n\
+         </verification-budget>"
+    )
+}
+
+/// The harness's own request for the verification report, made once when the budget is spent. It
+/// asks for what was checked, in words, and forbids the one wrong answer: a pass for a check that
+/// did not run.
+pub(crate) fn verification_report_request(uses: usize) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "<verification-budget>\n\
+                 The tool budget is spent: {uses} calls. Stop using tools now and reply in plain \
+                 text with the report — what you checked and the exact result of each check, and \
+                 what you did NOT check. Do not claim a pass for a check that did not run: anything \
+                 unchecked is UNVERIFIED.\n\
+                 </verification-budget>"
+            ),
+        }],
+        is_meta: true,
+    }
+}
+
 /// The tools that only inspect the workspace: they cannot change it.
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
 
@@ -490,5 +548,54 @@ mod tests {
     fn the_refusal_limit_tracks_the_effective_budget() {
         assert!(refusal_limit() > 0);
         assert_eq!(refusal_limit(), budget());
+    }
+
+    /// #390: a verifier's calls are checks, not only reads. A `Bash` gate/build invocation is
+    /// invisible to the read counter, which is how a 40-read budget let one run reach 220 tool
+    /// uses; the verification budget counts every tool call.
+    #[test]
+    fn every_tool_call_counts_toward_the_verification_budget() {
+        let messages = vec![
+            shell("cargo test --workspace"),
+            shell("conformance/gates/x/check.sh"),
+            call("Read"), // a read counts too
+        ];
+        assert_eq!(tool_uses(&messages), 3);
+        assert!(tool_uses(&messages) < VERIFICATION_BUDGET);
+
+        let full: Vec<Message> = (0..VERIFICATION_BUDGET)
+            .map(|_| shell("cargo test --workspace"))
+            .collect();
+        assert!(
+            tool_uses(&full) >= VERIFICATION_BUDGET,
+            "checks alone must reach the verification budget"
+        );
+    }
+
+    /// #390: the budget-spent report must say the call did not run and nothing unchecked is a
+    /// pass, so the run cannot be read as "all clear".
+    #[test]
+    fn the_exhausted_report_names_the_unrun_call_and_forbids_a_pass() {
+        let text = verification_exhausted_text(VERIFICATION_BUDGET, "Bash");
+        assert!(text.contains("Budget exhausted"), "{text}");
+        assert!(text.contains("was NOT run"), "{text}");
+        assert!(text.contains("UNVERIFIED"), "{text}");
+
+        let request = verification_report_request(VERIFICATION_BUDGET);
+        assert!(
+            request.is_meta,
+            "the request is harness feedback, never a cue"
+        );
+        let body: String = request
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(body.contains("what you did NOT check"), "{body}");
+        assert!(body.contains("Do not claim a pass"), "{body}");
+        assert!(body.contains("UNVERIFIED"), "{body}");
     }
 }

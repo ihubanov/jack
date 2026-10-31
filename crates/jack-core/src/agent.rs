@@ -99,6 +99,11 @@ pub struct AgentConfig {
     /// the lead's while the session-scoped seams — the store write, the pin/done tier and the
     /// mid-turn memo — stay main-only ([`jack_dynmem::ThreadKey::is_main`] is that guard).
     pub agent_id: Option<String>,
+    /// The **sub-agent type** this run belongs to (`Explore`, `Plan`, `verification`, …) when it is
+    /// a child (#390). `None` on the lead and on any child whose type is unknown. The verification
+    /// budget keys on this: a verifier's calls are checks, not reads, so the read budget cannot
+    /// bound it, and this one hard-stops the run instead.
+    pub agent_type: Option<String>,
     /// The **recall scope** the dynmem fold reads under (#220 slice 4; ledger #228 row 21, the read
     /// half). [`crate::dynmem::ScopeMode::Session`] (the default) restricts recall to this session's
     /// chunks (plus live ids), so two sessions sharing one cwd/store never recall each other;
@@ -152,6 +157,7 @@ impl Default for AgentConfig {
             effort: None,
             session_id: None,
             agent_id: None,
+            agent_type: None,
             dynmem_scope: crate::dynmem::ScopeMode::Session,
             fallback_model: None,
             resident_stats_kib: None,
@@ -1197,6 +1203,11 @@ pub struct Agent {
     /// #378: the once-per-window report request. Set when the loop asks the child to report; a
     /// write clears it so a later budget exhaustion can ask again.
     read_budget_report_asked: AtomicBool,
+    /// #390: the verification child's tool budget latches. `verification_exhausted` is set the
+    /// moment a call is refused because the budget is spent; `verification_report_asked` marks the
+    /// single report request the loop makes before it terminates the run `BudgetExhausted`.
+    verification_exhausted: AtomicBool,
+    verification_report_asked: AtomicBool,
     /// #393: true until this agent's first `run`. The teams-ended note is a statement about a
     /// **process boundary** (#253), and only the first run in a process can observe one — every
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
@@ -1261,6 +1272,8 @@ impl Agent {
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
+            verification_exhausted: AtomicBool::new(false),
+            verification_report_asked: AtomicBool::new(false),
             first_run: AtomicBool::new(true),
         }
     }
@@ -2292,6 +2305,34 @@ impl Agent {
                         nudge_error: None,
                     });
                 }
+                // #390: a verification child that has spent its tool budget gets ONE turn to
+                // report what it checked, then the run ends `BudgetExhausted` — it cannot keep
+                // running checks, and its text cannot be read as an "all clear".
+                if self.verification_exhausted.load(Ordering::Relaxed) {
+                    if self.verification_report_asked.swap(true, Ordering::Relaxed) {
+                        return Ok(RunResult {
+                            messages,
+                            outcome: TurnOutcome::BudgetExhausted,
+                            turns,
+                            verified: false,
+                            last_turn,
+                            nudge_error: None,
+                        });
+                    }
+                    let uses = crate::read_budget::tool_uses(&messages);
+                    messages.push(crate::read_budget::verification_report_request(uses));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "verification budget exhausted: {uses} tool calls — asked the \
+                             verifier to report what it checked"
+                        ));
+                    }
+                    jack_provider::debug::log(&format!(
+                        "jack-verification-budget: report asked agent={} uses={uses}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                    ));
+                    continue;
+                }
                 // #378: the refusals are being ignored. The harness now asks for the "say why"
                 // half in words, once per budget window, and tells the user on the pane — a
                 // child that is only being refused must not look like a child that is working.
@@ -2313,6 +2354,19 @@ impl Agent {
                 continue;
             }
 
+            // #390: a verification run that spent its tool budget is NOT a clean end. The model
+            // replied after the budget stop, so its text is the report; the outcome still says
+            // budget-exhausted, and the caller must not read the report as an "all clear".
+            if self.verification_exhausted.load(Ordering::Relaxed) {
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::BudgetExhausted,
+                    turns,
+                    verified: false,
+                    last_turn,
+                    nudge_error: None,
+                });
+            }
             // #223 report-back gate: a tool-free turn driven by a finished background work report
             // must tell the user the outcome. If the model's final message did not, force exactly one
             // more turn — once per folded report, main thread only, fail-open. The pending report is
@@ -2925,6 +2979,12 @@ impl Agent {
         messages: &[Message],
         observer: Option<&dyn TurnObserver>,
     ) -> Option<ToolOutput> {
+        // #390: the verification child's budget has a different unit (every tool call, not only
+        // reads) and a different way out (a report, not an edit). It runs first and is
+        // authoritative; `None` falls through to the read-only rule below.
+        if let Some(refused) = self.verification_refusal(name, input, messages, observer) {
+            return Some(refused);
+        }
         // A lead (`agent_id: None`) is never gated.
         self.config.agent_id.as_ref()?;
         // A read-only child (`Explore`/`Plan`) has no edit to make and no write tool to make it
@@ -2980,6 +3040,58 @@ impl Agent {
         }
         Some(ToolOutput {
             content: crate::read_budget::refusal_text(reads, name),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+        })
+    }
+
+    /// #390: the hard bound on a **verification** child. Every tool call counts — a verifier's
+    /// work is checks (`cargo test`, a gate script), and the read budget never sees them. Once
+    /// [`crate::read_budget::VERIFICATION_BUDGET`] calls have been made, the next call is refused
+    /// unexecuted and the loop turns the run into a `BudgetExhausted` report: it cannot exceed the
+    /// budget, and it cannot end as `EndTurn`.
+    fn verification_refusal(
+        &self,
+        name: &str,
+        _input: &Value,
+        messages: &[Message],
+        observer: Option<&dyn TurnObserver>,
+    ) -> Option<ToolOutput> {
+        if self.config.agent_type.as_deref() != Some("verification") {
+            return None;
+        }
+        // The transcript already carries THIS round's assistant message, so counting it would
+        // charge a batched round against itself; count the rounds before it (the read budget's
+        // rule), so the budget's calls execute and the next round is refused.
+        let prior = match messages.split_last() {
+            Some((last, rest))
+                if last.role == Role::Assistant
+                    && last
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. })) =>
+            {
+                rest
+            }
+            _ => messages,
+        };
+        let uses = crate::read_budget::tool_uses(prior);
+        if uses < crate::read_budget::VERIFICATION_BUDGET {
+            return None;
+        }
+        self.verification_exhausted.store(true, Ordering::Relaxed);
+        let agent = self.config.agent_id.as_deref().unwrap_or_default();
+        jack_provider::debug::log(&format!(
+            "jack-verification-budget: refused call agent={agent} tool={name} uses={uses}"
+        ));
+        if let Some(obs) = observer {
+            obs.notice(&format!(
+                "verification budget reached: {uses} tool calls — refusing further checks"
+            ));
+        }
+        Some(ToolOutput {
+            content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
             is_error: true,
@@ -6279,7 +6391,8 @@ mod tests {
         }
     }
 
-    /// Counts the calls that actually EXECUTED — the refused ones never reach the runner.
+    /// Counts the calls that actually EXECUTED — the refused ones never reach the runner. Counts
+    /// only `Read`, the read-budget tests' unit.
     struct CountingRunner(Arc<AtomicUsize>);
 
     #[async_trait]
@@ -6288,6 +6401,23 @@ mod tests {
             if tool == "Read" {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
+            ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    /// Counts every tool that actually EXECUTED — the verification-budget test's unit, where a
+    /// check (`Bash`) counts as well as a read.
+    struct AnyCountingRunner(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ToolRunner for AnyCountingRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
                 content: "ok".into(),
                 blocks: None,
@@ -6657,6 +6787,179 @@ mod tests {
                 .iter()
                 .any(|message| message_text(message).contains("edited the file")),
             "the child must end with its report"
+        );
+    }
+
+    /// #390: a verification child whose calls are CHECKS (not reads) is hard-stopped at the tool
+    /// budget. Exactly `VERIFICATION_BUDGET` calls execute, the rest are refused unexecuted, and
+    /// the run ends `BudgetExhausted` — not `EndTurn`, which the lead would read as "all clear".
+    #[tokio::test]
+    async fn a_verification_child_that_hits_the_tool_budget_ends_budget_exhausted() {
+        struct CheckForever;
+
+        impl Provider for CheckForever {
+            fn name(&self) -> &str {
+                "check-forever"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // The child's only tool is `Bash`, so every call in the transcript is a check.
+                let checks = crate::read_budget::tool_uses(&request.messages);
+                let frames = vec![
+                    Event::ToolCallDelta {
+                        id: format!("check-{checks}"),
+                        name: Some("Bash".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ];
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(CheckForever),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-verifier".into()),
+                agent_type: Some("verification".into()),
+                // The budget is the bound; a turn cap would mask a budget that never fires.
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the bounded verification run completes");
+
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            crate::read_budget::VERIFICATION_BUDGET,
+            "checks past the budget must be refused, never executed"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::BudgetExhausted,
+            "a spent verification budget is not a clean end"
+        );
+        let refused = result
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult {
+                        content,
+                        is_error: true,
+                        ..
+                    } if content.to_string().contains("Budget exhausted")
+                )
+            })
+            .count();
+        assert!(refused >= 1, "the over-budget check must be refused");
+        let text = request_text(&result.messages);
+        assert!(text.contains("what you did NOT check"), "{text}");
+        assert!(text.contains("UNVERIFIED"), "{text}");
+    }
+
+    /// #390, the other direction: within budget, verification runs normally and ends on its own
+    /// report. The budget must not cut a short verification short, and a normal end is not
+    /// `BudgetExhausted`.
+    #[tokio::test]
+    async fn a_verification_child_within_its_budget_completes_normally() {
+        const CHECKS: usize = 5;
+
+        struct ChecksThenPass;
+
+        impl Provider for ChecksThenPass {
+            fn name(&self) -> &str {
+                "checks-then-pass"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // The child's only tool is `Bash`, so every call in the transcript is a check.
+                let checks = crate::read_budget::tool_uses(&request.messages);
+                let frames = if checks >= CHECKS {
+                    vec![
+                        Event::TextDelta {
+                            text: "VERDICT: PASS — 5 checks ran".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("check-{checks}"),
+                            name: Some("Bash".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(ChecksThenPass),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-verifier-ok".into()),
+                agent_type: Some("verification".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("a within-budget verification completes");
+
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            CHECKS,
+            "every within-budget check must run"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "an in-budget verification ends on its own report"
+        );
+        let text = request_text(&result.messages);
+        assert!(text.contains("VERDICT: PASS"), "{text}");
+        assert!(
+            !text.contains("Budget exhausted"),
+            "an in-budget run must not report a spent budget:\n{text}"
         );
     }
 

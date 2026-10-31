@@ -31,6 +31,10 @@ pub enum TurnOutcome {
     /// self-correction turn, and the gate blocked it again — honored as prevent-continuation so a
     /// stubborn model cannot loop. The turn is **not** verified: staged facts are dropped.
     StopGatePrevented,
+    /// #390: a **verification** child spent its whole tool budget. The run is hard-stopped rather
+    /// than allowed to keep running checks or to end on a text reply that could read as "all
+    /// clear": whatever the verifier did not check is unverified, never a pass.
+    BudgetExhausted,
 }
 
 impl TurnOutcome {
@@ -49,6 +53,11 @@ impl TurnOutcome {
             TurnOutcome::StopCondition(condition) => Some(condition.plain_english().to_string()),
             TurnOutcome::StopGatePrevented => Some(
                 "the turn was ended by the verification gate (it blocked the turn twice)"
+                    .to_string(),
+            ),
+            TurnOutcome::BudgetExhausted => Some(
+                "the verification run spent its tool budget; anything it did not check is \
+                 unverified"
                     .to_string(),
             ),
         }
