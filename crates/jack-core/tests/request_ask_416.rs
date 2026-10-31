@@ -113,7 +113,10 @@ async fn the_debug_line_names_the_requests_final_user_block() {
         Box::new(StubToolRunner::returning("fn export() {}")),
     );
 
-    let result = agent.run(vec![user(REQUEST)]).await.expect("the turn completes");
+    let result = agent
+        .run(vec![user(REQUEST)])
+        .await
+        .expect("the turn completes");
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
     let lines = sink.request_lines();
