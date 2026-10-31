@@ -3368,15 +3368,7 @@ impl<B: Backend> TuiUi<B> {
                     }
                 })
                 .collect();
-            let body = Paragraph::new(window).wrap(Wrap { trim: false });
-            // #395: clear the transcript region before painting it. `Paragraph` writes only the
-            // graphemes it has, so on any render path that reuses a frame buffer without resetting,
-            // a row that shrinks after a `[note]` line would leave the tail of the longer previous
-            // row on screen (`state: budgope`, `…resultsult`). `Terminal::swap_buffers` resets the
-            // stock backend's next buffer, so there this is defense-in-depth; the regression test
-            // pins the invariant on any backend.
-            f.render_widget(Clear, chunks[2]);
-            f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
+            paint_transcript_pane(f.buffer_mut(), chunks[2], window, inner_scroll);
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
             // before the pill/chrome overlays, so those never leak into a copy.
@@ -3632,6 +3624,24 @@ impl<B: Backend> TuiUi<B> {
             }
         });
     }
+}
+
+/// #395: paint the transcript pane into `buf`. The region is CLEARED before the body is drawn:
+/// `Paragraph` writes only the graphemes it has, so on a render path that reuses a frame buffer
+/// without resetting it, a row that shrinks after a `[note]` line would leave the tail of the
+/// longer previous row on screen (`state: budgope`, `…resultsult`).
+///
+/// `Terminal::swap_buffers` resets the stock backend's next buffer (ratatui 0.29
+/// `terminal/terminal.rs`, `swap_buffers`), so on the default `Terminal::draw` path the clear is
+/// defense-in-depth and cannot be observed through a `TestBackend` — each frame starts blank there.
+/// The regression test therefore drives this function directly with a buffer that already holds a
+/// longer row, which is the non-resetting render path this clear defends.
+fn paint_transcript_pane(buf: &mut Buffer, area: Rect, rows: Vec<Line<'static>>, scroll: u16) {
+    Clear.render(area, buf);
+    Paragraph::new(rows)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0))
+        .render(area, buf);
 }
 
 /// Draw `lines` as a centered, bordered overlay titled `title`, bounded by the frame (spec §5
@@ -5108,12 +5118,8 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    /// The current frame as text (one string per terminal row) — reads the `TestBackend` buffer
-    /// directly (the generic `Backend` trait exposes no `buffer()`; the concrete one does).
-    fn frame(ui: &TuiUi<TestBackend>) -> String {
-        ui.draw();
-        let term = ui.terminal.lock().unwrap();
-        let buf = term.backend().buffer();
+    /// A buffer as text (one string per row, no trailing spaces trimmed).
+    fn buffer_text(buf: &Buffer) -> String {
         let mut out = String::new();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -5122,6 +5128,14 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// The current frame as text (one string per terminal row) — reads the `TestBackend` buffer
+    /// directly (the generic `Backend` trait exposes no `buffer()`; the concrete one does).
+    fn frame(ui: &TuiUi<TestBackend>) -> String {
+        ui.draw();
+        let term = ui.terminal.lock().unwrap();
+        buffer_text(term.backend().buffer())
     }
 
     /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
@@ -5141,6 +5155,12 @@ mod tests {
     /// it checks what the operator sees, not a helper's return value. It is deliberately sensitive
     /// to ANY surviving character of the old tail: `!contains("ZZZ")` fails on a partial merge,
     /// not only on the whole marker.
+    ///
+    /// LIMIT, measured (issue #395 reopen): this arm does NOT discriminate. `Terminal::swap_buffers`
+    /// resets the back buffer, so each `Terminal::draw` frame starts blank and the shrunk row's
+    /// tail cells are already blank before `paint_transcript_pane` runs. The discriminating arm is
+    /// [`a_reused_frame_buffer_never_keeps_a_shrunk_rows_tail`], which paints into a buffer that is
+    /// not reset — the path the pane's clear defends.
     #[test]
     fn a_shrunk_transcript_row_leaves_no_stale_cells() {
         let ui = TuiUi::new(TestBackend::new(40, 10));
@@ -5167,6 +5187,46 @@ mod tests {
         assert!(
             !short.contains("ZZZ"),
             "a shrunk row left the previous row's tail on screen (#395):\n{short}"
+        );
+    }
+
+    /// #395 (reopen, note 21915): the DISCRIMINATING arm. The issue's defect needs a pane painted
+    /// into a frame buffer that still holds the longer previous row — the non-resetting render
+    /// path `paint_transcript_pane`'s clear defends, and the one the two-frame `TestBackend` arm
+    /// above cannot reach (a `Terminal::draw` frame starts blank).
+    ///
+    /// This drives the PRODUCTION paint path (the same `paint_transcript_pane` `draw()` calls) over
+    /// a buffer that already holds `ZZZSTALEZZZ`. Pre-fix code (body only, no `Clear`) leaves the
+    /// tail in the buffer and this test fails on the `!contains("ZZZ")` assertion; the fixed code
+    /// wipes the region first and it passes. The witness line names both markers for the CI trace.
+    #[test]
+    fn a_reused_frame_buffer_never_keeps_a_shrunk_rows_tail() {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        // The stale frame, as a non-resetting render path leaves it: the long row is already in
+        // the buffer when the pane paints again.
+        Paragraph::new(Line::from("first row that is long ZZZSTALEZZZ")).render(area, &mut buf);
+        assert!(
+            buffer_text(&buf).contains("ZZZSTALEZZZ"),
+            "the long row must be in the reused buffer first:\n{}",
+            buffer_text(&buf)
+        );
+
+        // The shrink: the SAME pane row is now "short", painted through the production path.
+        paint_transcript_pane(&mut buf, area, vec![Line::from("short")], 0);
+        let text = buffer_text(&buf);
+        witness(&format!(
+            "395-reused-buffer: short={} zzz_survived={}",
+            text.contains("short"),
+            text.contains("ZZZ")
+        ));
+        assert!(
+            text.contains("short"),
+            "the short row must be painted:\n{text}"
+        );
+        assert!(
+            !text.contains("ZZZ"),
+            "a reused frame buffer kept the previous row's tail (#395):\n{text}"
         );
     }
 
