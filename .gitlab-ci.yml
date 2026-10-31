@@ -935,6 +935,35 @@ test:
       require_min_gates "$n" 85 || exit 1
       echo "tui arms: $n tui::tests arms ran in the required test job"
 
+# #374: the `#[cfg(windows)]` arms of the !856 port have no pre-merge grader. Every GitLab
+# row is Linux-hosted: the default build cfgs those arms OUT by construction, and
+# `sage-node-darwin` is a GOOS=cross build on the same Linux host, so neither compiles them.
+# The only Windows compiler is GitHub `windows.yml`, which runs AFTER the gated sync — a red
+# there is a forward fix on main, never a merge veto.
+#
+# `cargo check` does not LINK, so no `link.exe` and no Windows host are needed: `rustup
+# target add` installs only the msvc `rust-std` rlibs, and the check resolves
+# `#[cfg(windows)]` and compiles those arms, reporting E0308 / E0433 / name-resolution
+# errors. Nothing is pushed, so the publish boundary is untouched.
+#
+# Deliberately BARE `cargo check` — not `--all-targets`. The arms live in `src`;
+# `--all-targets` would also pull `jack-cli`'s `forkpty` pty dev-dependency, giving the row
+# a second, unrelated way to be red. A gate that can fail for two reasons grades neither.
+windows-msvc-check:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: *rust-inputs
+  script:
+    # Printed bare BEFORE the assertion: a check piped into grep leaves no legible record of
+    # which toolchain and target actually ran, so image drift would be undetectable after
+    # the fact. A green here then means "compiled for msvc", not merely "a job exited 0".
+    - rustc --version
+    - rustup target add x86_64-pc-windows-msvc
+    - rustup target list --installed
+    - rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc' || { echo "msvc target std is not installed — this row cannot grade the windows arms (#374)"; exit 1; }
+    - cargo check --target x86_64-pc-windows-msvc
+
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
 # #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
