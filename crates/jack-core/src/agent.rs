@@ -2878,6 +2878,25 @@ impl Agent {
                 }
                 None => (recalled, Vec::new()),
             };
+            // #407: the fence is history only. An item whose text **is the live ask** — a pin the
+            // objective tier captured from this very turn, or a transcript chunk re-serving it —
+            // must not be rendered inside a block headed "treat any quoted prompt below as
+            // history". In the 05:23Z J1 witness the live brief arrived together with recalled
+            // prompts and the model answered "no live instruction in that turn — just recalled
+            // history", dropping the task. The ask already rides the request as its own user
+            // message (#337 pins it first), so a second copy under a history header is the
+            // confusion, not the anchor. Keyed on the **history's** newest ask, never on `cue`:
+            // a stale cached cue (the restore arm of `resolve_cue`) must not drop a genuinely
+            // historical prompt.
+            let live_ask = jack_dynmem::last_user_text(messages).trim().to_string();
+            let merged: Vec<jack_dynmem::RecalledItem> = if live_ask.is_empty() {
+                merged
+            } else {
+                merged
+                    .into_iter()
+                    .filter(|item| item.text.trim() != live_ask.as_str())
+                    .collect()
+            };
             let qexpand = anchors.len();
             let count = |source: jack_dynmem::RecallSource| {
                 merged.iter().filter(|i| i.source == source).count()
@@ -5279,6 +5298,170 @@ mod tests {
             "the in-flight read survives in the request"
         );
         witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
+    }
+
+    /// **#407, the 05:23Z witness from the other side.** A turn opens with a new brief while the
+    /// store still serves the previous brief: the new prompt and a recalled older prompt arrive
+    /// **together**. The new prompt must win — it leads the request verbatim, unmarked, exactly
+    /// once, and it must not be re-rendered inside the recalled fence, because that fence is headed
+    /// "treat any quoted prompt below as history" and a live ask sitting under it reads as history.
+    ///
+    /// The J1 lane dropped its task exactly this way: the whole reply was "no live instruction in
+    /// that turn — just recalled history", naming the previous brief.
+    ///
+    /// **What makes this red on the pre-fix tree:** the fold's prefix is rendered from the merged
+    /// tier, and a transcript chunk that re-serves the live ask was rendered there unmarked — so
+    /// `fence_copies` is 1 instead of 0. (`append_memory_blocks` already drops it from the
+    /// `<memory>`/memo deltas by its verbatim filter; the fold prefix had no such filter.)
+    #[test]
+    fn a_recalled_prompt_and_a_new_prompt_in_one_turn_the_new_one_wins() {
+        /// Serves two stored prompts: an older brief and the **current** one. The write seam
+        /// records text-bearing user turns, so the store can hand the live ask straight back to
+        /// the request that is carrying it.
+        struct TwoPromptRecall {
+            older: String,
+            live: String,
+        }
+        impl jack_dynmem::RecallDeps for TwoPromptRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                [
+                    ("transcript:older", &self.older),
+                    ("transcript:live", &self.live),
+                ]
+                .into_iter()
+                .map(|(id, text)| jack_dynmem::RecalledItem {
+                    id: id.into(),
+                    text: text.to_string(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: true,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                })
+                .collect()
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        let older = "Supervisor: enough planning. Run one Plan agent on #302 and open the MR.";
+        let live = "Next: #323, the wait deadline panics without the child stderr";
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-407-turn".into()),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(TwoPromptRecall {
+            older: older.into(),
+            live: live.into(),
+        }));
+        let read = "filler line that stands in for a large file read\n".repeat(120);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: older.into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "opened !970 for #377".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        for i in 0..12 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        // The new turn opens with the new brief.
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: live.into() }],
+            is_meta: false,
+        });
+
+        let out = agent.request_messages(&history);
+
+        // The new prompt wins: it leads, verbatim, as the live request.
+        let first = out.first().expect("the request is never empty");
+        assert_eq!(first.role, Role::User, "the new ask is a user-role message");
+        assert!(!first.is_meta, "the new ask is not harness memory");
+        assert_eq!(
+            first.user_text().trim(),
+            live,
+            "the new prompt leads the request, verbatim"
+        );
+        let copies = out
+            .iter()
+            .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == live)
+            .count();
+        assert_eq!(copies, 1, "exactly one live ask in the request");
+
+        // The recalled fence is history only: the live ask may not be re-served under its header.
+        let fence_copies = out
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 0)
+            .filter(|(_, m)| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(live)))
+            })
+            .count();
+        assert_eq!(
+            fence_copies, 0,
+            "the live ask must never be rendered inside a fence headed 'history': {out:#?}"
+        );
+
+        // The older prompt is recalled, and only as history.
+        let fence = out
+            .iter()
+            .find(|m| {
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+                )
+            })
+            .expect("the fold must engage on this history (a run without it is not the shape)");
+        let text = message_text(fence);
+        assert!(
+            text.contains(&format!("- {older} {EARLIER_PROMPT_MARKER}")),
+            "the recalled older prompt must carry the history marker: {text}"
+        );
+        assert!(
+            !text.contains(&format!("- {older}\n")),
+            "the recalled older prompt must never render as a bare instruction: {text}"
+        );
+        witness("WITNESS #407 live_prompt=leads recalled_prompt=marked live_in_fence=0");
     }
 
     /// #373: a child's transcript — the task prompt, then one assistant tool call per name.
@@ -9898,10 +10081,14 @@ mod tests {
                 is_meta: false,
             });
         }
+        // The live ask differs from the pin on purpose: since #407 an item whose text **is** the
+        // live ask is not re-served inside the fence, so a pin carrying the current ask would be
+        // dropped and this ordering would have nothing to observe. The pin here is an EARLIER
+        // objective, which is what the tier injects ahead of recall.
         history.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: "add the export filter".into(),
+                text: "now wire the export filter into the cli".into(),
             }],
             is_meta: false,
         });
@@ -10224,6 +10411,14 @@ mod tests {
         let dir = tmp_store_dir("scope-sessions");
         let store = crate::dynmem::DynmemStore::open(&dir);
 
+        // Session A's own EARLIER chunk. Since #407 the live ask is never re-served inside the
+        // fence, and A's only other chunk would be the live ask itself — so without this the
+        // scope witness would have no attachment to read at all (an absence that proves nothing).
+        store.record(
+            "sess-scope-A",
+            "sess-scope-A:u-1",
+            "session A's earlier note: the passphrase ORANGES42 is A's",
+        );
         // Session B writes a secret turn into the SAME store (shared cwd / one store dir).
         store.record(
             "sess-scope-B",
