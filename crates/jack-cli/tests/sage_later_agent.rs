@@ -185,6 +185,18 @@ while True:
 /// Bounded window for one `jack` run. A hang must fail the test, not the job.
 const RUN_DEADLINE: Duration = Duration::from_secs(60);
 
+/// Bounded window for the child to show the progress a test is waiting on — start its node,
+/// attach a peer — before the test fails.
+///
+/// #323: separate from [`RUN_DEADLINE`] because the two clocks measure different things. `collect`
+/// bounds a run that is already under way; this bounds a *start* on a shared host. The datum is
+/// p6657 (job 100533, `msrv-floor`): six test-stage jobs overlapped on one runner for the same
+/// 06:22–06:31 window, and this wait was still unsatisfied at 60 s while the same commit's own
+/// `test` job ran the same case green. So 60 s did not survive a measured loaded-host window; the
+/// value here is three times the observation that failed, and still far inside the ~9-minute job.
+/// A genuine hang is not laundered by that: it fails at this bound, with the child's own words.
+const PROGRESS_DEADLINE: Duration = Duration::from_secs(180);
+
 /// The task addressed to the shared identity. Rendered by BOTH sessions of it.
 const TASK: &str = "task addressed to the shared identity";
 
@@ -317,11 +329,21 @@ fn drain_within<R: std::io::Read + Send + 'static>(pipe: Option<R>, bound: Durat
 }
 
 /// What `child` said, for a panic that must show it. Kills the child first so its pipes close.
+///
+/// #323: the raw `{status:?}` on unix is `ExitStatus(unix_wait_status(1792))`, which names no exit
+/// code — so the report also spells out `code()`/signal, which is what a reader needs to tell
+/// "exited 7 because the node refused the board" from "killed by our own `kill()`".
 fn child_report(child: &mut Child) -> String {
     let _ = child.kill();
-    let status = child.wait();
+    let status = match child.wait() {
+        Ok(status) => match status.code() {
+            Some(code) => format!("{status:?} (exit code {code})"),
+            None => format!("{status:?} (no exit code: terminated by a signal)"),
+        },
+        Err(e) => format!("<wait failed: {e}>"),
+    };
     format!(
-        "exit state: {status:?}\nchild stderr (tail):\n{}\nchild stdout (tail):\n{}",
+        "exit state: {status}\nchild stderr (tail):\n{}\nchild stdout (tail):\n{}",
         drain(child.stderr.take()),
         drain(child.stdout.take())
     )
@@ -474,8 +496,35 @@ fn wait_for_addr(path: &Path) -> String {
 }
 
 /// Poll the sentinel until `pred` holds, returning its last observation.
-fn wait_sentinel(dir: &Path, pred: impl Fn(u64, usize) -> bool, what: &str) -> (u64, usize) {
-    let deadline = Instant::now() + RUN_DEADLINE;
+///
+/// #323: the child is handed in, not just the directory it writes to. The red this issue was filed
+/// on printed only `last sentinel: Some((13280, 0))` — how long it waited, nothing about why — even
+/// though both of the child's streams were captured and in hand. Two shapes now fail differently:
+///
+/// - **the child exited** — its node never came up, it crashed, or it finished before doing what
+///   the test waits for: the wait ends AT ONCE with the exit status and its own stderr/stdout,
+///   instead of sitting out the deadline and reporting a timeout;
+/// - **the child is still running at the bound** — the panic carries the same report, so "slow on
+///   a loaded host" and "stuck" can be told apart by the child's own words.
+fn wait_sentinel(
+    child: &mut Child,
+    dir: &Path,
+    pred: impl Fn(u64, usize) -> bool,
+    what: &str,
+) -> (u64, usize) {
+    wait_sentinel_within(child, dir, pred, what, PROGRESS_DEADLINE)
+}
+
+/// [`wait_sentinel`] under an explicit bound — the deadline and exit paths need short ones to be
+/// testable.
+fn wait_sentinel_within(
+    child: &mut Child,
+    dir: &Path,
+    pred: impl Fn(u64, usize) -> bool,
+    what: &str,
+    bound: Duration,
+) -> (u64, usize) {
+    let deadline = Instant::now() + bound;
     let mut last = None;
     loop {
         if let Some(state) = sentinel_state(dir) {
@@ -484,8 +533,29 @@ fn wait_sentinel(dir: &Path, pred: impl Fn(u64, usize) -> bool, what: &str) -> (
                 return state;
             }
         }
+        // The child leaving without doing this is a failure NOW, not a timeout later: waiting out
+        // the bound would report the wrong cause and burn the job's minutes doing it.
+        if let Some(status) = child.try_wait().expect("poll child") {
+            // One last look before calling it a failure: the child can reach the awaited state and
+            // exit between two polls (setup is quick on an idle host). The STATE is what the test
+            // waits for, not the child's continued life — and this recheck keeps the new fail-fast
+            // from minting a race the old sit-out happened to absorb.
+            if let Some(state) = sentinel_state(dir) {
+                last = Some(state);
+                if pred(state.0, state.1) {
+                    return state;
+                }
+            }
+            panic!(
+                "{what} never happened: the child exited ({status:?}) first; last sentinel: {last:?}\n{}",
+                child_report(child)
+            );
+        }
         if Instant::now() >= deadline {
-            panic!("timed out waiting for {what}; last sentinel: {last:?}");
+            panic!(
+                "timed out waiting for {what} within {bound:?}; last sentinel: {last:?}\n{}",
+                child_report(child)
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -505,14 +575,19 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         !key.exists(),
         "the test must start from no identity to observe the mint"
     );
-    let fresh = spawn_jack({
+    let mut fresh = spawn_jack({
         let mut cmd = jack_cmd(&dir, &node, &io, false);
         cmd.arg("--dump-tasks");
         cmd
     });
     // Observe the live node + this jack's claim WHILE setup runs (teardown removes the sentinel).
     let fresh_live = |pid: u64, n: usize| n >= 1 && common::pid_alive(pid);
-    let _ = wait_sentinel(&dir, fresh_live, "the first run to start its node");
+    let _ = wait_sentinel(
+        &mut fresh,
+        &dir,
+        fresh_live,
+        "the first run to start its node",
+    );
     let fresh_out = collect(fresh);
     assert_eq!(
         fresh_out.status.code(),
@@ -552,19 +627,24 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     let _ = std::fs::remove_file(&io.release);
 
     // 2. Session A: the board probe, held on its read so it stays attached.
-    let session_a = {
+    let mut session_a = {
         let mut cmd = jack_cmd(&dir, &node, &io, true);
         cmd.arg("--sage-board");
         spawn_jack(cmd)
     };
     // 3. Session B joins LATER while A is still attached: plain `--dump-tasks`, no setup re-run.
-    let (a_pid, _) = wait_sentinel(&dir, |_, n| n >= 1, "session A to attach");
-    let session_b = {
+    let (a_pid, _) = wait_sentinel(&mut session_a, &dir, |_, n| n >= 1, "session A to attach");
+    let mut session_b = {
         let mut cmd = jack_cmd(&dir, &node, &io, true);
         cmd.arg("--dump-tasks");
         spawn_jack(cmd)
     };
-    let (ab_pid, attachers) = wait_sentinel(&dir, |_, n| n >= 2, "session B to attach beside A");
+    let (ab_pid, attachers) = wait_sentinel(
+        &mut session_b,
+        &dir,
+        |_, n| n >= 2,
+        "session B to attach beside A",
+    );
     assert_eq!(
         a_pid, ab_pid,
         "B must attach to A's node, not restart the brain (#5.2 / #218)"
@@ -848,5 +928,98 @@ fn a_pipe_held_open_still_yields_the_lines_the_child_already_wrote() {
     assert!(
         report.contains("the pipe stayed open"),
         "the report must say why it stopped reading; got:\n{report}"
+    );
+}
+
+/// The panic message a `catch_unwind` caught, as text.
+#[cfg(unix)]
+fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// #323 (clause 1) at the wait site: the red this issue was filed on was a `wait_sentinel`
+/// timeout, and that path printed only the sentinel tuple. The child in hand had already written
+/// why. This is the positive control: the child outlives a short bound, and the panic must carry
+/// the child's own words and exit state.
+#[cfg(unix)]
+#[test]
+fn a_sentinel_wait_that_misses_its_deadline_panics_with_the_childs_stderr() {
+    let dir = scratch("wait-deadline");
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'the child said: the node never came up\\n' >&2; printf 'child stdout: still attaching\\n'; exec sleep 30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a child that outlives the wait bound");
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_sentinel_within(
+            &mut child,
+            &dir,
+            |_, _| false,
+            "the node to start",
+            Duration::from_millis(300),
+        )
+    }))
+    .expect_err("a child still running at the bound must panic");
+
+    let message = panic_text(panic);
+    assert!(
+        message.contains("the child said: the node never came up"),
+        "the wait panic must print what the child wrote; got:\n{message}"
+    );
+    assert!(
+        message.contains("child stderr") && message.contains("child stdout: still attaching"),
+        "the panic must show both streams the child wrote to; got:\n{message}"
+    );
+    assert!(
+        message.contains("the node to start") && message.contains("timed out waiting"),
+        "the panic must name what was awaited; got:\n{message}"
+    );
+}
+
+/// #323 (clause 2): a child that dies during the wait used to sit out the whole bound and report a
+/// timeout — the wrong cause, and the job's minutes spent learning nothing. It must end the wait
+/// immediately, with its exit status and its own words.
+#[cfg(unix)]
+#[test]
+fn a_child_that_dies_while_waited_for_ends_the_wait_at_once_with_its_status() {
+    let dir = scratch("wait-exit");
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'the child said: the node refused the board\\n' >&2; exit 7")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a child that exits before the awaited state");
+
+    let bound = Duration::from_secs(30);
+    let started = Instant::now();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_sentinel_within(&mut child, &dir, |_, _| false, "the node to start", bound)
+    }))
+    .expect_err("a child that exits before the awaited state must panic");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the wait must end when the child exits, not at the {bound:?} bound; took {elapsed:?}"
+    );
+
+    let message = panic_text(panic);
+    assert!(
+        message.contains("the child exited") && message.contains("exit code 7"),
+        "the panic must say the child exited and with what status; got:\n{message}"
+    );
+    assert!(
+        message.contains("the child said: the node refused the board"),
+        "the panic must still show the child's own words; got:\n{message}"
     );
 }
