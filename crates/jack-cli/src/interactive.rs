@@ -805,6 +805,9 @@ pub async fn run_interactive(
         // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
         // body/tools through the child factory. The reminder below re-derives the same list.
         plugin_agents,
+        // #420: this surface advertises no `SendMessage` (#216), so there is no way to continue a
+        // name here and nothing is recorded; the name still reads as a FRESH agent in the result.
+        None,
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,

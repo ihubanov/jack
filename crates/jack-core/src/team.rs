@@ -19,6 +19,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use jack_provider::ToolDefinition;
 use serde_json::{json, Value};
 
 use crate::agent::{ToolOutput, ToolRunner};
+use crate::agents::SpawnedAgents;
 
 /// The team a bare-name message lands in when no team context is set.
 pub const DEFAULT_TEAM: &str = "default";
@@ -289,17 +291,33 @@ impl TeamInbox {
 pub struct SendMessageRunner {
     bus: TeammateBus,
     inner: Option<Box<dyn ToolRunner>>,
+    /// #420: the named spawns this session can continue. `None` routes every name to the inbox
+    /// (the pre-#420 behaviour).
+    spawned: Option<Arc<SpawnedAgents>>,
 }
 
 impl SendMessageRunner {
     /// Build a runner over `bus`.
     pub fn new(bus: TeammateBus) -> Self {
-        Self { bus, inner: None }
+        Self {
+            bus,
+            inner: None,
+            spawned: None,
+        }
     }
 
     /// Hand every non-`SendMessage` tool to `inner`, so this runner can front a full tool set.
     pub fn with_inner(mut self, inner: Box<dyn ToolRunner>) -> Self {
         self.inner = Some(inner);
+        self
+    }
+
+    /// Make the session's named spawns continuable (#420): `SendMessage {to: name}` then resumes
+    /// the child the `Agent` tool spawned under that name — the captured description's "The agent
+    /// resumes with its full context preserved". A name no spawn owns keeps the inbox route.
+    #[must_use]
+    pub fn with_spawned(mut self, spawned: Arc<SpawnedAgents>) -> Self {
+        self.spawned = Some(spawned);
         self
     }
 }
@@ -349,6 +367,16 @@ impl ToolRunner for SendMessageRunner {
                 }
             }
         };
+        // #420: a name this session spawned is **continued**, not mailed. The captured Agent
+        // description promises exactly this ("To continue a previously spawned agent, use
+        // SendMessage … The agent resumes with its full context preserved"), and before this the
+        // name reached only a file inbox no child ever read — a success result for work that could
+        // not happen. A name no spawn owns keeps the observed inbox route.
+        if let (Some(spawned), Address::Teammate(name)) = (&self.spawned, Address::parse(to)) {
+            if let Some(output) = spawned.continue_named(&name, &message).await {
+                return output;
+            }
+        }
         self.bus.send(to, summary, &message)
     }
 }
