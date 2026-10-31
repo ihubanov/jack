@@ -5637,9 +5637,9 @@ mod tests {
         );
     }
 
-    /// #385 (b): an edit resets the streak, so a lead whose total read count is past the soft limit
-    /// but whose reads since its last edit are not is NOT reminded. Driven through ONE agent, so it
-    /// also proves the edit moves the latch's streak and the reminder becomes eligible again.
+    /// #385 (b): an edit resets the streak. The reminder fires FIRST, so the latch really is set —
+    /// otherwise "quiet after the edit" would pass for an implementation that never re-arms, which
+    /// is exactly the regression this arm has to catch.
     #[test]
     fn an_edit_resets_the_leads_soft_limit() {
         let lead = Agent::new(
@@ -5647,30 +5647,35 @@ mod tests {
             AgentConfig::default(),
         );
         let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
-        let half = budget / 2;
 
-        // Streak 1: half the budget, no reminder.
-        let mut history = read_only_history(half);
-        let quiet = request_text(&lead.request_messages(&history));
-        assert!(!quiet.contains("<read-budget>"), "under budget:\n{quiet}");
+        // Streak 0 past the limit: the reminder fires and the latch is now bound to this streak.
+        let mut history = read_only_history(budget);
+        let first = request_text(&lead.request_messages(&history));
+        assert!(first.contains("<read-budget>"), "no lead reminder:\n{first}");
 
-        // The edit, then the other half: raw reads equal the budget, streak is `half`.
+        // The edit starts a new streak; the raw read total is already far past the soft limit.
         history.extend(child_calls(&["Edit"]));
-        history.extend(read_only_history(half));
+        history.extend(read_only_history(budget - 1));
         let reads = history
             .iter()
             .flat_map(|m| m.content.iter())
             .filter(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name.as_str() == "Read"))
             .count();
-        assert_eq!(reads, budget, "the arm is vacuous unless raw reads reach the limit");
+        assert_eq!(
+            reads,
+            budget * 2 - 1,
+            "the arm is vacuous unless the raw reads are well past the limit"
+        );
+        // ...yet the new streak is one short of it: the reset, not the old total, decides.
         let after_edit = request_text(&lead.request_messages(&history));
         assert!(
             !after_edit.contains("<read-budget>"),
             "an edit restarts the streak — no reminder:\n{after_edit}"
         );
 
-        // A fresh streak that does pass the limit fires again: the reset re-arms the reminder.
-        history.extend(read_only_history(budget));
+        // One more read passes the limit on the new streak: the edit re-armed the latch and it fires
+        // again. A one-shot latch for the whole session would stay silent here.
+        history.extend(read_only_history(1));
         let rearmed = request_text(&lead.request_messages(&history));
         assert!(
             rearmed.contains("<read-budget>"),
