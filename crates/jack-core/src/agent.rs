@@ -2693,7 +2693,11 @@ impl Agent {
     /// #385: the lead's soft budget. One reminder per streak — `lead_nudged_streak` holds the edit
     /// count the reminder was fired at, so an edit (a new streak) makes it eligible again while a
     /// streak already reminded stays silent. A lead is never refused; nothing here gates a call.
-    fn append_lead_read_nudge(&self, transcript: &[Message], mut out: Vec<Message>) -> Vec<Message> {
+    fn append_lead_read_nudge(
+        &self,
+        transcript: &[Message],
+        mut out: Vec<Message>,
+    ) -> Vec<Message> {
         let streak = crate::read_budget::edit_streak(transcript);
         if self.lead_nudged_streak.load(Ordering::Relaxed) == streak {
             return out;
@@ -2702,9 +2706,7 @@ impl Agent {
             return out;
         };
         self.lead_nudged_streak.store(streak, Ordering::Relaxed);
-        jack_provider::debug::log(&format!(
-            "jack-read-budget: nudged lead streak={streak}"
-        ));
+        jack_provider::debug::log(&format!("jack-read-budget: nudged lead streak={streak}"));
         out.push(nudge);
         out
     }
@@ -5669,7 +5671,10 @@ mod tests {
         // Streak 0 past the limit: the reminder fires and the latch is now bound to this streak.
         let mut history = read_only_history(budget);
         let first = request_text(&lead.request_messages(&history));
-        assert!(first.contains("<read-budget>"), "no lead reminder:\n{first}");
+        assert!(
+            first.contains("<read-budget>"),
+            "no lead reminder:\n{first}"
+        );
 
         // The edit starts a new streak; the raw read total is already far past the soft limit.
         history.extend(child_calls(&["Edit"]));
