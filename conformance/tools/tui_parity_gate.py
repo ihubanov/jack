@@ -150,6 +150,30 @@ _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
 # a reply swallowed as process noise would hide a real content difference (the self-test's
 # negative arm watches exactly that).
 _SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*…\s*$")
+# #421: the status row that marks a turn STILL RUNNING. Both products paint "esc to interrupt"
+# there while a turn streams (measured: Jack's `jack ▸ ▖ Thinking… · esc to interrupt`, job 138994
+# @ 9c1deea2; the reference's working row / status bar), and an IDLE composer replaces it with the
+# hint row (`↑↓ scroll …` on Jack, `? for shortcuts` on the reference). The `submit` step must
+# settle on this STATE, not on a quiet window: a Ctrl-C delivered while the row is up INTERRUPTS
+# the turn instead of triggering the idle first-press `[note]`, so two re-records of ONE binary
+# disagreed on the `ctrl-c` frame (measured: same job, `capture` showed the note, `capture-b` did
+# not, and its `submit` snapshot still carried this row).
+_TURN_IN_FLIGHT = re.compile(
+    r"esc to interrupt|^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+\u2026"
+)
+
+
+def turn_in_flight(grid: str) -> bool:
+    """True while a turn is still running, i.e. the frame has not reached the idle composer.
+
+    Reads the RAW grid (one line per row), never the normalised one: `_HINTS` collapses BOTH the
+    in-flight row and the idle hint row to `<HINTS>`, so the normalised comparison cannot tell
+    the two states apart — which is exactly why a pre-`submit` sample could look equal while the
+    following Ctrl-C raced (the #421 defect).
+    """
+    return any(_TURN_IN_FLIGHT.search(ln) for ln in grid.split("\n"))
+
+
 # The assistant's REPLY wording is MODEL OUTPUT, not UI. The gate's mock cannot intercept the
 # local reference (measured: 0 mock hits and a live-model greeting, because the reference's own
 # configured endpoint wins over ANTHROPIC_BASE_URL), so the words differ run to run and would make
@@ -535,6 +559,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # Wait for the deterministic mock reply to land, so the post-turn grid is settled
             # rather than caught mid-stream (the timing-dependent divergence).
             wait_for(lambda g: MOCK_REPLY in g, turn_wait)
+            # #421: the reply TEXT is not the end of the turn. Until the in-flight row is gone a
+            # later Ctrl-C is consumed as an INTERRUPT (no `[note]`), so a quiet window alone is
+            # not enough: the frame can be silent, match after normalisation (both states mask to
+            # `<HINTS>`), and still be a RUNNING turn. Settle on the TURN STATE before snapshotting
+            # and before the next keystroke; the bound is best-effort (a live reference turn may
+            # never idle), so a timeout proceeds exactly as before.
+            wait_for(lambda g: not turn_in_flight(g), turn_wait)
             quiet(settle)
         elif cmd_name == "wait":
             pump(float(arg))
@@ -551,6 +582,12 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                     exited = True
                     break
                 pump(0.1)
+            if not exited:
+                # #421: sample the SETTLED frame, not whatever was mid-paint when the fixed wait
+                # above expired. A correct idle Ctrl-C paints its `[note]` row asynchronously;
+                # the exit window can end during that paint. (When the unit exits, the loop has
+                # already broken and there is nothing left to settle.)
+                quiet(settle)
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
 
     if not exited:
@@ -1622,14 +1659,57 @@ def self_test():
     else:
         bad("a clock-only pin set must be rejected: the status row would step with capture timing")
 
+    # --- #421: the `submit` step settles on the TURN STATE, not on silence. A Ctrl-C sent while
+    # the in-flight status row is still up INTERRUPTS the turn (no `[note]`); the idle first press
+    # paints one. Two re-records of ONE binary disagreed on exactly that row because the harness
+    # sampled before the turn finished. The predicate must read BOTH products' running shapes as
+    # running and both idle shapes as finished — otherwise the gate would either hang or settle
+    # early on a still-running turn.
+    jack_active = "jack · m · /x · main\n❯\njack ▸ ▖ Thinking… · esc to interrupt"
+    ref_active = "❯\n✻ Cogitating…\n  ? for shortcuts"
+    jack_idle = "jack · m · /x · main\n❯\n↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit"
+    ref_idle = "❯\n  ? for shortcuts                ● high ·"
+    if turn_in_flight(jack_active) and turn_in_flight(ref_active):
+        ok("#421: an in-flight status row reads as a RUNNING turn (Jack and reference)")
+    else:
+        bad(f"an in-flight turn must read as running: "
+            f"{turn_in_flight(jack_active)}/{turn_in_flight(ref_active)}")
+    if not turn_in_flight(jack_idle) and not turn_in_flight(ref_idle):
+        ok("#421: an idle composer reads as FINISHED (both products)")
+    else:
+        bad(f"an idle composer must read as finished: "
+            f"{turn_in_flight(jack_idle)}/{turn_in_flight(ref_idle)}")
+    # The idle gate is a SETTLE predicate, not a comparison bypass: a settled frame that genuinely
+    # drops the `[note]` row must still report DIFFERENT, so the re-record arm keeps failing a
+    # broken capture after the race is removed.
+    with tempfile.TemporaryDirectory() as td:
+        settle_a, settle_b = os.path.join(td, "a"), os.path.join(td, "b")
+        st = [("ctrl-c", "")]
+        settled = ("jack · m · /x · main\n❯\n"
+                   "↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit\n"
+                   "[note] Press Ctrl-C again to exit")
+        record_baseline(settle_a, st, [("ctrl-c", settled)], "jack", True, cols=160, rows=40)
+        record_baseline(settle_b, st, [("ctrl-c", settled)], "jack", True, cols=160, rows=40)
+        if all(not d for _, _, d in compare_captures(settle_a, settle_b)[1]):
+            ok("#421: two settled ctrl-c frames of one binary compare IDENTICAL")
+        else:
+            bad("two settled ctrl-c frames of one binary must compare identical")
+        no_note = settled.replace("\n[note] Press Ctrl-C again to exit", "")
+        record_baseline(settle_b, st, [("ctrl-c", no_note)], "jack", True, cols=160, rows=40)
+        if any(d for _, _, d in compare_captures(settle_a, settle_b)[1]):
+            ok("#421: a settled frame that DROPS the [note] row still reads DIFFERENT")
+        else:
+            bad("a settled frame missing the [note] row must still be a detectable difference")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
         return 1
     print("SELF-TEST PASS: normalisation masks legible noise and keeps content; the diff fires on a "
           "diverged step, an empty grid, and an exit mismatch; the U6 tool turn emits a tool_use "
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
-          "that keeps the call row normalisation erases, --diff ignores the sidecar, and the "
-          "render pin set carries both the header clock and the elapsed spinner frame.")
+          "that keeps the call row normalisation erases, --diff ignores the sidecar, the "
+          "render pin set carries both the header clock and the elapsed spinner frame, and the "
+          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421).")
     return 0
 
 

@@ -65,6 +65,14 @@ step files and the manifest). Verified for the chain root: `root-a` and `root-b`
 dirs, same binary, same label — `cmp` identical on every file. If this stops holding, fix the
 seeding/preconditions; do not commit a capture until two runs agree.
 
+**The `submit` step settles on the TURN STATE, not on silence (#421).** A Ctrl-C sent while the
+turn is still running is an **interrupt** (no `[note]`), while the idle first press paints
+`[note] Press Ctrl-C again to exit`. Normalisation collapses the in-flight row and the idle hint
+row to the same `<HINTS>` marker, so a frame sampled mid-turn can look equal at `submit` and then
+disagree at `ctrl-c`. The harness therefore waits on the raw-grid in-flight marker
+(`esc to interrupt` / the spinner row) before snapshotting `submit` and before sending the next
+keystroke; the `ctrl-c` frame is then settled with `quiet()` before it is sampled.
+
 ## Before/after diff
 
 ```
