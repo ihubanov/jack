@@ -6983,6 +6983,139 @@ fn accept_387_background_agent_cycle_while_lead_idle() {
     );
 }
 
+/// ACCEPT #387 (MODAL SHAPE, note 21915) — the operator's second live report: the agent view did
+/// not open while a DIALOG was on screen. The gate above runs with `--no-guardrails`, so no modal
+/// can ever be open there; a live session prompts, and the modal key router consumed
+/// `shift+↓`/`ctrl+↓` as dialog navigation in EVERY modifier state, so both chords were dead
+/// exactly when a background child was waiting for an answer.
+///
+/// This gate is the live shape: default permissions (no `--no-guardrails`), a background child
+/// running, the lead's turn ended, and the permissive-mode opt-in dialog open (`shift+tab`, a
+/// modal a user really can have up). Both cycle chords must still reach the composer, the dialog
+/// must still own its own keys, and `Esc` must still answer it.
+#[test]
+fn accept_387_cycle_chords_reach_the_composer_with_a_dialog_open() {
+    let _serial = pty_lock();
+    const LEAD_IDLE_MARK: &str = "LEAD_IDLE_TURN_ENDED";
+    const CHILD_MARK: &str = "AGENT_IDLE_TOOL_MARK";
+    // The same scripted shape as the gate above: a `run_in_background` child that makes one `Read`
+    // call and then holds its final reply, so "still running" is measured, not assumed.
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-bg",
+                "Survey the parser in the background.",
+                "Run the long job.",
+                "child-bg",
+            )),
+            GatewayReply::now(text_turn_body(LEAD_IDLE_MARK)),
+        ],
+        children: vec![(
+            "child-bg".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "read-1",
+                    "Read",
+                    &serde_json::json!({ "file_path": format!("/tmp/{CHILD_MARK}") }).to_string(),
+                )),
+                GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(120)),
+            ],
+        )],
+    });
+    let home = private_home("387-modal");
+    // `guardrails = false` — the shipped default: `--no-guardrails` is NOT passed, so `shift+tab`
+    // asks before entering bypass. That opt-in dialog is a real modal the operator can be looking
+    // at while the child runs; it is the state this gate needs and `boot_accept` cannot produce.
+    let sess = Session::start_full(
+        &url,
+        &home,
+        &[],
+        false,
+        &[("JACK_DYN_MEM_THREAD", "0")],
+        true,
+    );
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared"
+    );
+    submit(&sess, "start the background survey");
+
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains(LEAD_IDLE_MARK) && grid.lines().any(|l| l.contains("\u{21e2} agent:"))
+        }),
+        "the lead's turn never ended with the background child still on the pane:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_served("child-bg") >= 1),
+        "the background child never started at the assertion point"
+    );
+
+    // Open the modal. The dialog draws its two options; the arms assert on that text, so a chord
+    // that "worked" by closing the dialog is not mistaken for one that reached the composer.
+    sess.send(b"\x1b[Z");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("2. No, keep asking")),
+        "shift+tab did not open the permissive-mode opt-in dialog:\n{}",
+        sess.grid_text()
+    );
+
+    // ARM 1 — the primary chord with the dialog OPEN.
+    sess.send(b"\x1b[1;2B");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("agent 1/1")),
+        "shift+down was swallowed by the open dialog instead of reaching the composer:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("2. No, keep asking"),
+        "the view switch answered or dismissed the dialog:\n{}",
+        sess.grid_text()
+    );
+
+    // `Esc` still belongs to the dialog (it denies the opt-in), not to the view.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("2. No, keep asking")),
+        "Esc did not answer the open dialog:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("agent 1/1"),
+        "answering the dialog also left the agent view:\n{}",
+        sess.grid_text()
+    );
+    // A second `Esc`, with no modal open, returns to main.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            !grid.contains("agent 1/1") && grid.contains(LEAD_IDLE_MARK)
+        }),
+        "Esc from the agent view did not return to main:\n{}",
+        sess.grid_text()
+    );
+
+    // ARM 2 — the alternate chord, same modal state.
+    sess.send(b"\x1b[Z");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("2. No, keep asking")),
+        "the opt-in dialog did not reopen:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[1;5B");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("agent 1/1") && grid.contains("ctrl+\u{2193}")
+        }),
+        "ctrl+down was swallowed by the open dialog instead of reaching the composer:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.

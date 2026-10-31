@@ -979,6 +979,22 @@ pub async fn run_interactive(
             }
         },
         move |code, mods| -> ModalRoute {
+            // #387: a modal owns the PLAIN arrows, but the agent-cycle chords are composer
+            // bindings, not dialog verbs. `shift+↓`/`ctrl+↓` (and their `↑` forms) were consumed
+            // here in EVERY modifier state, so a prompt on screen made the agent view unreachable
+            // — the operator's live report: both chords dead while a background child ran and the
+            // lead was idle, and the same chord working the moment `Esc` answered the dialog.
+            // Decline those four chords so the composer path below runs; with no modal open this
+            // closure answers `NotOpen` anyway, so only the modal case changes.
+            let cycle_arrow = matches!(
+                code,
+                crossterm::event::KeyCode::Up | crossterm::event::KeyCode::Down
+            );
+            let cycle_mod = mods.contains(crossterm::event::KeyModifiers::SHIFT)
+                || mods.contains(crossterm::event::KeyModifiers::CONTROL);
+            if cycle_arrow && cycle_mod {
+                return ModalRoute::NotOpen;
+            }
             // #247: a MODAL owns the keyboard while it is open. `Up`/`Down` navigate, `Enter`
             // confirms, `Esc` cancels; anything else is swallowed so it cannot leak into the composer
             // behind the overlay. Esc always gets the user out. Resolution is reported to the driver
