@@ -3731,6 +3731,7 @@ mod report_313_tests {
             turns,
             verified: false,
             last_turn: Default::default(),
+            nudge_error: None,
         }
     }
 

@@ -2182,6 +2182,7 @@ impl Agent {
                 turns,
                 verified,
                 last_turn,
+                nudge_error: None,
             });
         }
     }
