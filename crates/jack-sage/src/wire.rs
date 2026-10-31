@@ -1119,10 +1119,7 @@ impl HttpSageTransport {
     /// node's SHA-256 pseudo-embedder) can never match a stored vector against different text,
     /// so posting one returns a cosine of ~0 and an empty result that reads as "nothing matched".
     /// There the text lane is the only lane that can answer; it is what `keyword_only` claims.
-    fn recall_lane(
-        &self,
-        request: &RecallRequest,
-    ) -> Result<(WireQueryResponse, bool), SageError> {
+    fn recall_lane(&self, request: &RecallRequest) -> Result<(WireQueryResponse, bool), SageError> {
         let (embedding, space) = if self.config.embedder_configured {
             (self.embed_openai(&request.query)?, None)
         } else {
@@ -1934,7 +1931,11 @@ mod egress_tests {
             "the note must say WHY the text lane ran: {out}"
         );
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "one embed, one text-lane recall — no /ready probe");
+        assert_eq!(
+            seen.len(),
+            2,
+            "one embed, one text-lane recall — no /ready probe"
+        );
         assert!(
             seen[0].starts_with("POST /v1/embed "),
             "the stamp comes from the embed the recall had to make anyway: {}",
