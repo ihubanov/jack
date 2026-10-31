@@ -2825,12 +2825,26 @@ impl<B: Backend> TuiUi<B> {
             Some(false) => "failed",
         };
         let keymap = self.keymap.lock().unwrap();
-        let next = keymap
-            .composer_binding(ComposerKey::NextAgent)
-            .map_or_else(String::new, |k| k.label());
-        let prev = keymap
-            .composer_binding(ComposerKey::PrevAgent)
-            .map_or_else(String::new, |k| k.label());
+        // #387 live shape: name EVERY chord for the cycle, not only the primary — a terminal that
+        // swallows `shift+↓` must still show the operator the chord that works (ctrl+↓).
+        let cycle_label = |action: ComposerKey| {
+            let keys = keymap.composer_bindings(action);
+            if keys.len() > 1 {
+                format!(
+                    "{} ({})",
+                    keys[0].label(),
+                    keys[1..]
+                        .iter()
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                )
+            } else {
+                keys.first().map_or_else(String::new, |k| k.label())
+            }
+        };
+        let next = cycle_label(ComposerKey::NextAgent);
+        let prev = cycle_label(ComposerKey::PrevAgent);
         let esc = keymap
             .composer_binding(ComposerKey::Interrupt)
             .map_or_else(String::new, |k| k.label());

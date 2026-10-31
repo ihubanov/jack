@@ -2215,6 +2215,11 @@ fn to_keymap_key(
         // instead of falling through to the raw shift+arrow scroll path.
         KeyCode::Up if shift => Some(Key::SHIFT_UP),
         KeyCode::Down if shift => Some(Key::SHIFT_DOWN),
+        // #387 live shape: ctrl+arrows are the alternate cycle chords. A terminal that drops
+        // `shift` from an arrow (or a multiplexer that claims it) still emits `CSI 1;5A`/`CSI 1;5B`,
+        // so these must resolve through the table too rather than being swallowed as plain moves.
+        KeyCode::Up if ctrl => Some(Key::CTRL_UP),
+        KeyCode::Down if ctrl => Some(Key::CTRL_DOWN),
         _ => None,
     };
     if named.is_some() {

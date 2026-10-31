@@ -114,6 +114,22 @@ impl Key {
         alt: false,
         shift: true,
     };
+    /// Ctrl+Up — the **alternate** previous-agent chord (#387 live shape). A terminal that drops
+    /// `shift` from an arrow (or a multiplexer that claims it) still sends `CSI 1;5A` for this, so
+    /// the view stays reachable; it is a second binding on the same action, never a new action.
+    pub const CTRL_UP: Self = Self {
+        code: KeyCode::Up,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    /// Ctrl+Down — the alternate next-agent chord (#387 live shape); see [`Key::CTRL_UP`].
+    pub const CTRL_DOWN: Self = Self {
+        code: KeyCode::Down,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
     /// Ctrl+C — interrupt a running turn (§9.5/§10); double-press to exit on an idle composer.
     pub const CTRL_C: Self = Self::ctrl_char('c');
     /// Ctrl+D — exit on an empty composer (§9.5/§10).
@@ -220,6 +236,10 @@ impl Key {
             KeyCode::Tab => "\u{21e5}".to_string(),
             KeyCode::Up if self.shift => "shift+\u{2191}".to_string(),
             KeyCode::Down if self.shift => "shift+\u{2193}".to_string(),
+            // #387 live shape: a ctrl+arrow must not render as a bare arrow — the header would
+            // then advertise a chord it cannot distinguish from the plain move.
+            KeyCode::Up if self.ctrl => "ctrl+\u{2191}".to_string(),
+            KeyCode::Down if self.ctrl => "ctrl+\u{2193}".to_string(),
             KeyCode::Up => "\u{2191}".to_string(),
             KeyCode::Down => "\u{2193}".to_string(),
             KeyCode::Enter => "enter".to_string(),
@@ -425,6 +445,11 @@ impl Keymap {
                 (Key::CTRL_K, ComposerKey::StopAgents),
                 (Key::SHIFT_DOWN, ComposerKey::NextAgent),
                 (Key::SHIFT_UP, ComposerKey::PrevAgent),
+                // #387 live shape: the same two actions reachable on an alternate chord. These
+                // are second bindings in the SAME table (not a new action or table); `shift+↓`
+                // stays primary so the header hint and override docs do not change order.
+                (Key::CTRL_DOWN, ComposerKey::NextAgent),
+                (Key::CTRL_UP, ComposerKey::PrevAgent),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),
@@ -456,6 +481,18 @@ impl Keymap {
             .iter()
             .find(|(_, bound)| *bound == action)
             .map(|(key, _)| *key)
+    }
+
+    /// Every key bound to a composer `action`, in table order — the first is the primary that a
+    /// hint advertises, the rest are alternates (#387: one action, two chords, so a terminal that
+    /// drops `shift` from an arrow still reaches the view).
+    #[must_use]
+    pub fn composer_bindings(&self, action: ComposerKey) -> Vec<Key> {
+        self.composer
+            .iter()
+            .filter(|(_, bound)| *bound == action)
+            .map(|(key, _)| *key)
+            .collect()
     }
 
     /// The dialog action bound to `key`, if any.
@@ -671,6 +708,30 @@ mod tests {
         assert_eq!(Key::SHIFT_DOWN.label(), "shift+\u{2193}");
         assert_eq!(dialog_key(Key::SHIFT_DOWN), None);
         assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));
+        // #387 live shape: the alternate chords are second bindings on the same two actions —
+        // parseable as overrides, labelled distinctly, and primary stays first for the hint.
+        assert_eq!(composer_key(Key::CTRL_DOWN), Some(ComposerKey::NextAgent));
+        assert_eq!(composer_key(Key::CTRL_UP), Some(ComposerKey::PrevAgent));
+        assert_eq!(Key::parse("ctrl+down"), Some(Key::CTRL_DOWN));
+        assert_eq!(Key::parse("ctrl+up"), Some(Key::CTRL_UP));
+        assert_eq!(Key::CTRL_DOWN.label(), "ctrl+\u{2193}");
+        assert_eq!(Key::CTRL_UP.label(), "ctrl+\u{2191}");
+        let km = Keymap::defaults();
+        assert_eq!(
+            km.composer_bindings(ComposerKey::NextAgent),
+            vec![Key::SHIFT_DOWN, Key::CTRL_DOWN]
+        );
+        assert_eq!(
+            km.composer_bindings(ComposerKey::PrevAgent),
+            vec![Key::SHIFT_UP, Key::CTRL_UP]
+        );
+        // A user override REPLACES the whole action, alternates included (one key per action).
+        let mut overridden = Keymap::defaults();
+        overridden.bind_composer(ComposerKey::NextAgent, Key::CTRL_T);
+        assert_eq!(
+            overridden.composer_bindings(ComposerKey::NextAgent),
+            vec![Key::CTRL_T]
+        );
     }
 
     /// T-40: the cycle moves between exactly the two modes that have a real engine meaning, and
