@@ -975,7 +975,10 @@ mod tests {
         // (`Judged` never calls it, so a `Judged` assertion could not fail).
         let always = settings(DispatchMode::Always);
         let no = decide(&always, &turn(text), Some(&FakeJudge(Some(0.1))));
-        assert!(!no.dispatch, "a low judge verdict must be able to stop the turn");
+        assert!(
+            !no.dispatch,
+            "a low judge verdict must be able to stop the turn"
+        );
         assert_eq!(no.reason, DispatchReason::JudgeNo);
 
         // A null verdict still arms — assert the reason word, not `dispatch`, because the
