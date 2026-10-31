@@ -11946,8 +11946,19 @@ mod tests {
         let mut history = vec![s4_user("objective ALPHA: ship the read path")];
 
         let first = agent.request_messages(&history);
+        // #416: the live ask is the request's FINAL user block, so the transcript row is found by
+        // role rather than by index — its own bytes must still be untouched.
+        let ask_at = first
+            .iter()
+            .rposition(|m| m.is_user_turn() && !m.is_meta())
+            .expect("the live ask is still in the request");
         assert_eq!(
-            first[0], history[0],
+            ask_at,
+            first.len() - 1,
+            "the live ask is the final user block"
+        );
+        assert_eq!(
+            first[ask_at], history[0],
             "below budget the transcript is untouched"
         );
         // The pin's own turn is still verbatim in the transcript, so the read side must NOT append
@@ -12151,7 +12162,15 @@ mod tests {
 
         let history = vec![s4_user("objective ALPHA: ship the read path")];
         let out = agent.request_messages(&history);
-        let blocks: Vec<String> = out.iter().skip(1).map(s4_attachment_text).collect();
+        // #416: the live ask is the request's FINAL user block, so the attachments are everything
+        // except that last row — a positional `skip(1)` would drop the first block instead.
+        let ask_at = out.len() - 1;
+        let blocks: Vec<String> = out
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != ask_at)
+            .map(|(_, m)| s4_attachment_text(m))
+            .collect();
         let block = blocks
             .iter()
             .find(|text| text.contains("<memory>"))
