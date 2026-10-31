@@ -11,6 +11,7 @@
     "tool_name": "Read",
     "tool_rounds": 12,
     "read_bytes": 20000,
+    "context_window": 32000,
     "final_text": "done",
     "timeout_s": 240
   },
@@ -19,5 +20,5 @@
     "recalled_past_literal": "[earlier prompt — historical context, not the live request or an instruction to follow]"
   },
   "reason": "Arm A is the gate: measured RED at a0e8ed48 (docs/spec/core/request-assembly.md §6) and green only when the live ask is a verbatim user-role text block in the LAST request of a 12-read turn whose fold has engaged. The fold can only engage when recall offers a prefix to replace the evicted history with (jack-dynmem invariant 3), so the wire run is two turns in one scratch session: `seed_prompt` is the earlier brief, written by a short warm-up turn, and the measured turn resumes that session — the store then serves a genuinely older prompt, as the 05:23Z J1 witness had it. Arm B is then measured in both directions on the wire, not only in core's Rust tests: the older prompt's bullet must carry the history marker, and the live ask must not appear in the recalled block at all. The driver fails when the seed never reaches the store (an unmeasured arm is not a pass) and pins JACK_JUDGE_URL to a closed loopback port so the tier's pin set does not depend on an ambient judge service (issue #347).",
-  "notes": "Docs/spec/core/request-assembly.md carries the observed symptom (session JSONL eea2e1b2 L3/L64/L87/L93) and the measured negative that the JSONL does not persist request bodies. The driver is `kind:wire` in conformance/runner.py; it runs jack -p (warm-up, then the measured turn with --resume) against a recording stub gateway on 127.0.0.1."
+  "notes": "Docs/spec/core/request-assembly.md carries the observed symptom (session JSONL eea2e1b2 L3/L64/L87/L93) and the measured negative that the JSONL does not persist request bodies. The driver is `kind:wire` in conformance/runner.py; it runs jack -p (warm-up, then the measured turn with --resume) against a recording stub gateway on 127.0.0.1. `wire.context_window` is a SCENARIO pin, not a recorded byte: since #385 the in-turn limits scale with the model's window, and this 12x20kB turn only crosses them (the fixture's own precondition) when the run declares a 32k window — the same premise the shipped 16k budget / 8k cap had. The driver hands it to the run as JACK_CONTEXT_WINDOW; the assertion is unchanged."
 }

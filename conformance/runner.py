@@ -815,6 +815,11 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
     read_bytes = int(wire.get("read_bytes", 20_000))
     final_text = wire.get("final_text", "ok")
     timeout = int(wire.get("timeout_s", 180))
+    # #385: the in-turn token limits are derived from the model's window, so a fixture whose
+    # scenario exists to MAKE the fold engage has to name the window it was sized for. Pinning it
+    # here (JACK_CONTEXT_WINDOW, the same knob a narrow deployment sets) fixes the scenario's
+    # premise without touching any recorded bytes; absent, the shipped window assumption applies.
+    context_window = wire.get("context_window")
 
     tmp = tempfile.mkdtemp(prefix="jack-wire-")
     try:
@@ -850,6 +855,8 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
                     "JACK_JUDGE_URL": "http://127.0.0.1:1",
                 }
             )
+            if context_window is not None:
+                env["JACK_CONTEXT_WINDOW"] = str(int(context_window))
             return env
 
         # A fresh scratch cwd is untrusted on first run; record the trust so the turns can run.
