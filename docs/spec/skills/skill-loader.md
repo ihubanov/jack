@@ -148,12 +148,14 @@ authoring convenience (all four target kinds exist in Jack).
 
 ---
 
-## 7. Jack's bundled skills — `board`, `team`, `peers` (#176)
+## 7. Jack's bundled skills — `board`, `team`, `peers`, `review`, `security-review` (#176, #302)
 
-**Scope.** This section records **Jack's shipped tree**, not a reference capture. All three skills
+**Scope.** This section records **Jack's shipped tree**, not a reference capture. All five skills
 are Jack-authored (classified OURS in the live fork diff, `docs/claude-local-inventory.md` §2) and
 were re-authored in Jack's voice from Jack's OWN surfaces. Nothing here is a parity claim against the
-reference's own board/team/peers commands, and no reference source was read.
+reference's own board/team/peers/review commands, and no reference source was read.
+`review` and `security-review` were added by #302 as the backing of the `/review` and
+`/security-review` slash commands, whose bodies are the same skill text delivered to the model.
 
 ### 7.1 Where they ship (observed)
 
@@ -162,12 +164,14 @@ reference's own board/team/peers commands, and no reference source was read.
 | `board` | `crates/jack-skills/bundled/board/SKILL.md` | `crates/jack-skills/src/bundled.rs` — the `BUNDLED` array |
 | `team` | `crates/jack-skills/bundled/team/SKILL.md` | same |
 | `peers` | `crates/jack-skills/bundled/peers/SKILL.md` | same |
+| `review` | `crates/jack-skills/bundled/review/SKILL.md` | same |
+| `security-review` | `crates/jack-skills/bundled/security-review/SKILL.md` | same |
 
 Each entry is `BundledSkill { name, body }`, the body compiled in with `include_str!`. **None is
-DECLARED-MISSING**: all three directories are tracked on `origin/main` and all three are registered.
+DECLARED-MISSING**: all five directories are tracked and all five are registered.
 Jack has **no runtime extraction directory** — the `<tmp>/bundled-skills/<version>/<hash>/<skill>/`
 mechanism observed for the reference in §6 does not exist here, because Jack's bundled layer carries
-no companion files (and these three need none).
+no companion files (and these five need none).
 
 Exposure has two surfaces, both observed:
 
@@ -193,6 +197,8 @@ is implemented.
 | `board` | Treat the board as SAGE-backed: a task is a **memory**, never deleted, moving by `status` (`planned` → `in_progress` → `done`, or `dropped`). Read with `sage_backlog`; create/advance with `sage_task` (omit `memory_id` to create; pass it + a status to advance); recall/record mid-turn with `sage_turn`; reflect with `sage_reflect` (`dos`/`donts`). States the **empty-vs-broken** contract: a read that succeeded and found nothing is distinct from one that could not be made, and a failure must be reported, never "no tasks". Forbids a second board on disk. | `sage_backlog`, `sage_task`, `sage_turn`, `sage_reflect` | `crates/jack-cli/src/sage.rs` — the four tools' descriptions/schemas; the `status` enum matches the skill's create/advance wording |
 | `team` | You are one **named session** in a team. Send with the `SendMessage` tool, targeting a teammate's name or a `uds:` address; the receiver sees the sender's identity and can reply on the same channel. Keep your name stable; address one teammate at a time (no implicit broadcast); when coordinating, hand out self-contained work. Not for subagents or other machines. | `SendMessage` | `crates/jack-core/src/team.rs` — `SEND_MESSAGE_TOOL_NAME`, address parsing, `SendMessageRunner` over the file inbox |
 | `peers` | Other Jack sessions on this machine publish a registry entry `sessions/<pid>.json` under the config home carrying `name` and `messagingSocketPath`; every live-pid entry is a peer. Message one with `SendMessage` to `uds:<messagingSocketPath>`; the peer may reply to the sender's advertised socket. A dead pid is not a peer; a live pid without a socket is listed but not addressable. | `SendMessage` + the peer registry fields | `crates/jack-cli/src/peer.rs` — `<config-home>/sessions/<pid>.json` with `messagingSocketPath`, and the `uds:<path>` transport |
+| `review` | Review a change and report correctness findings by severity. The argument is the **target** — a path, a branch or commit range, or nothing for the working diff. Establish the actual bytes first (`git diff` plus `git diff --cached` when no target), and state the target in the first line. Rank findings **blocking** / **should-fix** / **nit**, each with `file:line`, the mechanism, and the smallest fix; a finding with no mechanism is dropped. Delegates the read-only lookups to `Explore` and the adversarial pass to `verification`, passing the diff as text (the Agent tool has no diff parameter). Reports, does not fix. | `Explore`, `verification` sub-agents; `git diff` | `crates/jack-skills/bundled/review/SKILL.md`; `/review` needs no separate command file — it resolves as a slash command through the `built-ins ∪ skills` resolver in `crates/jack-cli/src/interactive.rs`, over the layer that `crate::skills::discovered` builds (`crates/jack-cli/src/skills.rs`) |
+| `security-review` | Same target convention as `review`, reviewed for security defects instead of correctness. Checklist: **secrets** (a pushed secret is compromised — blocking, fix is rotation), **injection** (shell/SQL/XSS/traversal; fix is a parameterised call or allowlist, not escaping), **permissions and trust boundaries**, **data exposure** in logs and artifacts, **destructive operations**. Each finding gives `file:line`, the concrete attack it enables, severity, and the smallest fix; an unproven category stays "worth checking", never a confirmed finding. Reports, does not exploit. | `Explore`, `verification` sub-agents; `git diff` | `crates/jack-skills/bundled/security-review/SKILL.md`; `/security-review` resolves by the same `built-ins ∪ skills` path as `review` |
 
 **`board`'s contract is the implemented one.** The row that first shipped `board` recorded #185 as an
 open defect (a process-local store answering an absent node as an empty board). The fix is now
@@ -206,13 +212,16 @@ is an error. Issue #185 remains board-open; closure is the architect's.
 
 The operator ruled on 2026-10-13 (`1a37ce3`) that `board`, `team`, `peers` ship; recorded in
 `docs/operator-decisions.md` and `docs/claude-local-inventory.md` §5. The tree matches the ruling:
-all three are tracked and registered. This is **not AWAITING a ruling** — the placement decision is
-the operator's and predates this examination. `takeover`/`herdr-browser` are nice-to-have and
-`scaffold` is architect-ruled nice-to-have (§6); none are in this section's scope.
+all three are tracked and registered. That ruling predates `review`/`security-review`, which #302
+added under the same classification (OURS, Jack-authored, no parity claim); they ship for the same
+reason the other three do — the body is Jack's own text over Jack's own surfaces. This is **not
+AWAITING a ruling** — the placement decision is the operator's and predates this examination.
+`takeover`/`herdr-browser` are nice-to-have and `scaffold` is architect-ruled nice-to-have (§6);
+none are in this section's scope.
 
 ### 7.4 Acceptance cases
 
-Four **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, replayed by the
+Six **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, replayed by the
 `conformance` CI job against the built binary:
 
 | Fixture | Asserts |
@@ -220,14 +229,17 @@ Four **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, repl
 | `bundled-board.meta.json` | the delivered system prompt contains `### board (bundled)` and the body's `sage_backlog` |
 | `bundled-team.meta.json` | the delivered system prompt contains `### team (bundled)` and the body's `SendMessage` |
 | `bundled-peers.meta.json` | the delivered system prompt contains `### peers (bundled)` and the body's `messagingSocketPath` |
-| `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","peers","team"]` |
+| `bundled-review.meta.json` | the delivered system prompt contains `### review (bundled)` and the body's `git diff --cached` target rule |
+| `bundled-security-review.meta.json` | the delivered system prompt contains `### security-review (bundled)` and the body's `parameterised call` fix rule |
+| `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","peers","review","security-review","team"]` |
 
-All four run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
+All six run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
 They are **Jack-surface smoke cases**, not reference parity (`source: jack-internal`,
 `captured_against_commit: n/a`). They verify **registration + delivery**; they do **not** verify that
-`sage_backlog` reaches a live SAGE node, that `SendMessage` delivers to a real teammate, or that a
-peer socket answers — those belong to their own subsystem tests (`crates/jack-cli/tests/sage_board.rs`,
-the `jack-core` team tests, and the peer/messaging tests).
+`sage_backlog` reaches a live SAGE node, that `SendMessage` delivers to a real teammate, that a
+peer socket answers, or that `/review` dispatches a real sub-agent — those belong to their own
+subsystem tests (`crates/jack-cli/tests/sage_board.rs`, the `jack-core` team tests, the
+peer/messaging tests, and the `crates/jack-cli/tests/slash_dispatch.rs` resolver cases).
 
 ### 7.5 Declared limits
 
