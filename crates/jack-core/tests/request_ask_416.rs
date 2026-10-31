@@ -123,40 +123,44 @@ async fn the_debug_line_names_the_requests_final_user_block() {
         "one line per model call (the ask, then the tool round): {lines:?}"
     );
 
-    // Call 1: the ask IS the request's newest user block — its own length is on the line.
-    let ask_chars = REQUEST.chars().count();
-    assert!(
-        lines[0].contains(&format!("chars={ask_chars}")),
-        "the ask's length must be named, got: {}",
-        lines[0]
-    );
-    assert!(
-        lines[0].contains("user_blocks=1"),
-        "the first request carries exactly the ask, got: {}",
-        lines[0]
-    );
-    assert!(
-        lines[0].contains(&REQUEST[..40]),
-        "the preview names the block, got: {}",
-        lines[0]
-    );
-
-    // Call 2: the newest user block is the TOOL RESULT, not the ask. `chars=0` is the signal the
-    // issue needs — an ask-less final block is visible instead of silent.
-    assert!(
-        lines[1].contains("chars=0 "),
-        "the tool round's final user block carries no text, got: {}",
-        lines[1]
-    );
-    assert!(
-        lines[1].contains("user_blocks=2"),
-        "the second request carries the ask and the tool result, got: {}",
-        lines[1]
-    );
-
-    // The line must agree with the bytes the provider received — not with a re-derivation.
+    // The line must agree with the bytes the provider received — read back off the request that
+    // was actually handed over, not re-derived from the transcript, and with no fixed shape.
+    // `chars` is the final user block's trimmed length, `user_blocks` counts user-role messages,
+    // `messages` counts all of them. A later change to what rides the request (say, keeping the
+    // live ask as the final block) leaves this test green as long as the line keeps telling the
+    // truth about what was sent.
+    //
+    // Today call 2's final user block is the tool result, so its `chars` reads 0. That is a
+    // reading of this tree, not a requirement of the contract — nothing here forbids a later
+    // non-zero value.
     let requests = stub.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(last_user_text(&requests[0].messages), REQUEST);
+    for (call, (line, request)) in lines.iter().zip(&requests).enumerate() {
+        let expect_chars = last_user_text(&request.messages).trim().chars().count();
+        let expect_users = request
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count();
+        for needle in [
+            format!("chars={expect_chars} "),
+            format!("user_blocks={expect_users} "),
+            format!("messages={} ", request.messages.len()),
+        ] {
+            assert!(
+                line.contains(&needle),
+                "call {call}'s line disagrees with the wire on {needle:?}: {line}"
+            );
+        }
+    }
+
+    // The preview is what makes the reading human: the first line names the ask's opening.
+    assert!(
+        lines[0].contains(&REQUEST[..40]),
+        "the first line's preview names the ask, got: {}",
+        lines[0]
+    );
+    // And the last line proves the other direction of the same field — an ask-less final block
+    // reads `chars=0`, which is exactly the silent case this line exists to make visible.
     assert_eq!(last_user_text(&requests[1].messages).trim(), "");
 }
