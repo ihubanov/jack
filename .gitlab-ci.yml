@@ -850,8 +850,29 @@ fmt-clippy:
     # before_script). Do NOT tolerate a failed component add: a genuine toolchain failure
     # must fail loudly here, not surface later as a confusing "cargo-fmt is not installed".
     - rustup component add rustfmt clippy
-    - cargo fmt --all --check
+    # #423: a lane cannot run rustfmt (#412 bans the toolchain locally), so a fmt miss used to
+    # cost a blind hand-edit and a full push-and-wait before the next red — six times in one
+    # day, one of them breaking the build. `--check` still decides pass/fail and still runs
+    # FIRST, so the gate stays honest; only after it fails do we format and hand the exact
+    # delta back as a patch the lane applies with `git apply` (no rustfmt needed).
+    - |
+      if cargo fmt --all --check; then
+        echo "rustfmt: clean"
+      else
+        mkdir -p artifacts
+        cargo fmt --all
+        git diff -- '*.rs' > artifacts/rustfmt.patch
+        echo "rustfmt: MISFORMATTED - the fix is the artifact, do not hand-edit"
+        echo "  download: $CI_PROJECT_URL/-/jobs/$CI_JOB_ID/artifacts/raw/artifacts/rustfmt.patch"
+        echo "  apply:    git apply artifacts/rustfmt.patch"
+        exit 1
+      fi
     - cargo clippy --workspace --all-targets -- -D warnings
+  artifacts:
+    # on_failure: the patch exists only when fmt failed, and a green job has nothing to send.
+    when: on_failure
+    expire_in: 1 week
+    paths: [artifacts/rustfmt.patch]
 
 test:
   extends: .cargo-job
