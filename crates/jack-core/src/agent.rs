@@ -11987,9 +11987,15 @@ mod tests {
             is_meta: false,
         });
         let second = agent.request_messages(&history);
+        // #416: the opening request's ask is its FINAL block (asserted above — the ruled shape is
+        // that synthesized blocks go before it, carried, not dropped), so the two requests no
+        // longer share an index-0 message; that one reorder per turn is the accepted uncached
+        // prefill. The #201 property is the transcript rows themselves: both requests carry them
+        // byte-for-byte, in transcript order, never rewritten by the read side.
         assert_eq!(
-            second[0], first[0],
-            "the injected transcript prefix is byte-identical across the two requests"
+            second[..2],
+            history[..2],
+            "both transcript rows reach request 2 byte-for-byte, in order"
         );
         // The transcript itself carries the objective, so the dropped pin loses nothing: a later
         // request inside the same turn still sees ALPHA in the user turn above.
