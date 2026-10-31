@@ -25,7 +25,10 @@ use jack_core::{
     CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
     ToolRunner,
 };
-use jack_perm::{NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
+use jack_perm::{
+    NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, VerificationBashEngine,
+    WorkspaceTrust,
+};
 use jack_provider::{
     ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
     ToolDefinition,
@@ -298,8 +301,23 @@ impl ChildAgentFactory for ChildFactory {
         // permission engine, NOT by removing the tool — so the child can still run the documented
         // read-only shell but cannot write. Every other tool, and every non-read-only child,
         // keeps the lead's engine unchanged.
+        //
+        // #390: the `verification` type is read-only but its job is to **run** checks — a gate
+        // script, a build, a test — not only to read the tree. Until this wire it ran behind the
+        // same `ReadOnlyBashEngine` as `Explore` / `Plan`, which refuses a command word containing
+        // `/` and refuses `cargo` / `bash` outright, so the one type whose prompt says "reading is
+        // not verification. Run it." could not run anything. It gets its own decorator, which
+        // specialises that fence: read-only commands stay allowed, workspace scripts and the
+        // build/test toolchain may run, and every mutating family (privilege escalation, install,
+        // version-control write, project write) is refused with a reason naming its family. A
+        // built-in type name can never be shadowed by a plugin payload, so the exact match is the
+        // whole dispatch rule.
         let inner: Arc<dyn PermissionEngine> = if read_only {
-            Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
+            if spec.subagent_type.as_deref() == Some("verification") {
+                Arc::new(VerificationBashEngine::new(self.engine.clone()))
+            } else {
+                Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
+            }
         } else {
             self.engine.clone()
         };
@@ -687,8 +705,13 @@ mod tests {
     }
 
     /// Build a real [`ChildFactory`] child of `subagent_type` rooted at `ws` (permissive engine,
-    /// so only the #219 read-only wrapper can stop a `Bash` write) and run it to completion.
-    async fn run_child_asking_to_write(subagent_type: &str, ws: &std::path::Path, command: &str) {
+    /// so only the #219 read-only wrapper can stop a `Bash` write) and run it to completion,
+    /// returning its transcript so a caller can read what the tool call produced.
+    async fn run_child_asking_to_write(
+        subagent_type: &str,
+        ws: &std::path::Path,
+        command: &str,
+    ) -> Vec<Message> {
         let provider: Arc<dyn Provider> = Arc::new(bash_write_provider(command));
         let factory = ChildFactory {
             provider,
@@ -727,7 +750,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        let _ = child.run(messages).await;
+        child.run(messages).await.expect("child run").messages
     }
 
     /// #219 acceptance: spawn the child, ask it to write via `Bash`, and assert on the child's
@@ -756,6 +779,80 @@ mod tests {
             target.exists(),
             "control: general-purpose child should have written {}",
             target.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #390 acceptance, asserted at the **child seam** — the real `ChildFactory::build` → `run`
+    /// path, not `VerificationBashEngine` in isolation — so it proves the type dispatch, not just
+    /// the decorator:
+    ///
+    /// 1. `verification` runs a **gate script by path**, which is the one thing its prompt demands
+    ///    and the read-only fence refused (a command word with `/` is out; `bash` is out). The
+    ///    marker the script writes is the witness that the check actually executed.
+    /// 2. the same script, same workspace, asked of `Explore` — the control that the new reach is
+    ///    the `verification` type's and not a widening of the read-only list `Explore` shares.
+    /// 3. `verification` still cannot **write**: the project-write arm of the engine refuses a
+    ///    redirect into the tree, so the run-only posture did not become a write posture.
+    #[tokio::test]
+    async fn verification_child_runs_a_gate_script_but_still_cannot_write() {
+        let ws = std::env::temp_dir().join(format!("jack-390-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+
+        // A gate script that leaves a marker: whoever runs it, the marker is the evidence.
+        let marker = ws.join("gate_ran.txt");
+        let gate = ws.join("check.sh");
+        std::fs::write(
+            &gate,
+            format!("#!/bin/sh\nprintf ran > {}\n", marker.display()),
+        )
+        .expect("write the gate script");
+        let run_gate = format!("bash {}", gate.display());
+
+        // Control: the fence `Explore` shares is unchanged — a script by path is refused, so the
+        // gate never executes and no marker appears.
+        run_child_asking_to_write("Explore", &ws, &run_gate).await;
+        assert!(
+            !marker.exists(),
+            "Explore child executed a script by path — the read-only fence was widened for a type \
+             that must not have it: {}",
+            gate.display()
+        );
+
+        // The verifier can run it. Without the #390 wire this is the same refusal as the control.
+        run_child_asking_to_write("verification", &ws, &run_gate).await;
+        assert!(
+            marker.exists(),
+            "the verification child could not run a gate script by path, so it can only re-read \
+             the diff it was asked to check: {}",
+            gate.display()
+        );
+        let _ = std::fs::remove_file(&marker);
+
+        // …and it still cannot write. The refusal is read off the recorded tool result (the child
+        // transcript), because the observable is the *reason the call was stopped*, and because a
+        // redirect into a temp target is legitimately allowed by this engine's design — the
+        // workspace here is under the temp dir, so a "did the file appear" probe would be
+        // vacuous in this direction. Two families: a version-control write, and a write outside a
+        // temp dir.
+        let transcript = run_child_asking_to_write("verification", &ws, "git commit -am wip").await;
+        let result = first_tool_result_text(&transcript);
+        assert!(
+            result.contains("it is a version-control write"),
+            "the verification child's `git commit` was not refused as a version-control write; \
+             the recorded tool result was: {result:?}"
+        );
+
+        let transcript =
+            run_child_asking_to_write("verification", &ws, "echo pwned > /etc/jack-390-probe")
+                .await;
+        let result = first_tool_result_text(&transcript);
+        assert!(
+            result.contains("it would modify the project"),
+            "the verification child's redirect outside the temp dir was not refused as a project \
+             write; the recorded tool result was: {result:?}"
         );
 
         let _ = std::fs::remove_dir_all(&ws);
