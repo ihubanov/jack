@@ -935,6 +935,101 @@ test:
       require_min_gates "$n" 85 || exit 1
       echo "tui arms: $n tui::tests arms ran in the required test job"
 
+# #374: the `#[cfg(windows)]` arms of the !856 port have no pre-merge grader. Every GitLab
+# row is Linux-hosted: the default build cfgs those arms OUT by construction, and
+# `sage-node-darwin` is a GOOS=cross build on the same Linux host, so neither compiles them.
+# The only Windows compiler is GitHub `windows.yml`, which runs AFTER the gated sync — a red
+# there is a forward fix on main, never a merge veto.
+#
+# `cargo check` does not LINK, so no `link.exe` and no Windows host are needed: `rustup
+# target add` installs only the msvc `rust-std` rlibs, and the check resolves
+# `#[cfg(windows)]` and compiles those arms, reporting E0308 / E0433 / name-resolution
+# errors. Nothing is pushed, so the publish boundary is untouched.
+#
+# SCOPE, narrowed by decision on !1004: this row grades ONLY the members that do not reach
+# `ring`. `ring` builds its own C and per-platform assembly and has no msvc arm a `cargo check`
+# can resolve here, so the workspace-wide form could not come back green — it graded nothing and
+# vetoed every merge instead. `ring` enters this tree through exactly ONE member, `jack-sage`
+# (Ed25519 for the SAGE request-auth scheme), and `jack-cli` inherits it through the path
+# dependency, so those two are the excluded set. A LATER job takes them; until it exists, their
+# `#[cfg(windows)]` arms stay ungraded by Windows CI and both are PRINTED below.
+#
+# The excluded set is DERIVED from cargo on every run, not hand-copied: `cargo tree -i ring`
+# names the reachers for this exact target and edge set, so a crate that gains or drops the
+# `ring` edge cannot silently re-enter the graded set (undoing this decision) or silently leave
+# it while the comment still claims it is graded. Membership comes from cargo the same way: a
+# new workspace crate is scheduled by existing, never by being added to a list here.
+#
+# Deliberately BARE `cargo check` — not `--all-targets`. The arms live in `src`;
+# `--all-targets` would also pull `jack-cli`'s `forkpty` pty dev-dependency, giving the row
+# a second, unrelated way to be red. A gate that can fail for two reasons grades neither.
+windows-msvc-check:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: *rust-inputs
+  script:
+    # Printed bare BEFORE the assertion: a check piped into grep leaves no legible record of
+    # which toolchain and target actually ran, so image drift would be undetectable after
+    # the fact. A green here then means "compiled for msvc", not merely "a job exited 0".
+    - rustc --version
+    - rustup target add x86_64-pc-windows-msvc
+    - rustup target list --installed
+    - rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc' || { echo "msvc target std is not installed — this row cannot grade the windows arms (#374)"; exit 1; }
+    - |
+      set -euo pipefail
+      # Everything below is asked of cargo, so it answers for THIS manifest and lockfile.
+      tree() { cargo tree --workspace --edges normal,build --target x86_64-pc-windows-msvc "$@"; }
+      # Workspace members: package lines are `name vX.Y.Z (path)`, so `$2 ~ /^v/` skips any
+      # section header cargo may print.
+      all=$(tree --depth 0 --prefix none | awk '$2 ~ /^v/ {print $1}' | sort -u)
+      # The reachers of `ring` — the crates this row must NOT grade. Sourced from the inverse
+      # tree so the exclusion is the measured closure, not a belief about the manifests. Ring's
+      # PRESENCE and its member closure are kept apart deliberately: a successful `-i ring` is
+      # what proves ring is in this graph, and the checks below key on that flag, not on the
+      # closure having come out non-empty (an empty closure while ring IS present is a broken
+      # matcher, and must refuse rather than grade everything).
+      ring_present=0; reach=""
+      if reach_out=$(tree -i ring --prefix none 2>&1); then
+        ring_present=1
+        reach=$(printf '%s\n' "$reach_out" | sed -n 's|^.*/crates/\([A-Za-z0-9_-]*\))$|\1|p' | sort -u)
+      elif printf '%s' "$reach_out" | grep -q 'did not match any packages'; then
+        # `ring` absent from this target's graph: nothing to exclude, everything is gradable.
+        echo "ring is not in the msvc graph at all — every member is graded"
+      else
+        printf '%s\n' "$reach_out"
+        echo "cannot establish the ring closure — refusing to grade a selection that might still contain it"
+        exit 1
+      fi
+      sel_flags=""; sel_members=""; n_sel=0
+      for p in $all; do
+        if printf '%s\n' "$reach" | grep -qxF -e "$p"; then continue; fi
+        sel_flags="$sel_flags -p $p"; sel_members="$sel_members $p"; n_sel=$((n_sel + 1))
+      done
+      # `grep -c` exits 1 on zero matches, which `set -e` would turn into a silent abort of the
+      # row; the counts must be READABLE, not fatal. `n_sel` is counted, never re-derived from
+      # `sel_members` — that is one space-joined LINE, so a line count would read 1 and the
+      # partition check below would refuse every run.
+      n_all=$(printf '%s\n' "$all" | grep -c . || true)
+      n_ex=$(printf '%s\n' "$reach" | grep -c . || true)
+      echo "workspace members:     $n_all"
+      echo "excluded, reach ring:  $n_ex ->$(printf '%s' "$reach" | sed 's/^/ /' | tr '\n' ' ')"
+      echo "graded for msvc:       $n_sel ->$sel_members"
+      # Non-vacuity, both directions: an empty selection grades nothing and would pass green
+      # forever, and a partition that does not add up means the loop above dropped a member
+      # into neither set — the shape that silently ungrades a crate whose arms are supposed to
+      # be covered. Both are refused rather than reported.
+      [ "$n_sel" -gt 0 ] || { echo "empty selection: nothing would be graded — refusing"; exit 1; }
+      [ $((n_sel + n_ex)) -eq "$n_all" ] || { echo "graded ($n_sel) + excluded ($n_ex) != members ($n_all) — refusing"; exit 1; }
+      # Canary for the DETECTION, not for ring itself: while `ring` IS in the graph the closure
+      # must still name a known reacher. Keyed on `ring_present`, NOT on `n_ex` — an empty
+      # closure with ring present means the matcher broke, and that is exactly the case in which
+      # this row would quietly grade `jack-sage`, the crate the decision says not to grade.
+      if [ "$ring_present" -eq 1 ]; then
+        printf '%s\n' "$reach" | grep -qxF -e 'jack-sage' || { echo "ring is in the msvc graph but the closure did not name jack-sage — the exclusion detection is broken, refusing"; exit 1; }
+      fi
+      cargo check $sel_flags --target x86_64-pc-windows-msvc
+
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
 # #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
