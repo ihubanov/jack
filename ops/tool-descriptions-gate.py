@@ -69,6 +69,14 @@ CAPTURE_ENV: dict[str, str] = {
 # else must still match the capture byte for byte.
 CORE_DESCRIPTIONS = Path("crates/jack-core/src/descriptions")
 CORE_SRC = Path("crates/jack-core/src")
+# The `jack-cli` crate's adopted tools (#304). A named set, not a directory sweep: this crate
+# also ships Jack's OWN SAGE tool descriptions, which have no capture in the fixture and so can
+# never be held verbatim. Naming the adopted set keeps them out of the arm instead of forcing a
+# placeholder file per tool — and `check_verbatim` still calls out any stray `.txt` here, so a
+# future description cannot ride in unchecked.
+CLI_DESCRIPTIONS = Path("crates/jack-cli/src/descriptions")
+CLI_SRC = Path("crates/jack-cli/src")
+CLI_ADOPTED: tuple[str, ...] = ("remember_fact",)
 AGENT_LIST_HEADER = "Available agent types and the tools they have access to:\n"
 AGENT_LIST_END = "\n\nWhen using the Agent tool"
 AGENT_POINTER = (
@@ -257,28 +265,53 @@ def check_generated(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[
     return failures
 
 
-def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
-    """Check the `jack-core` descriptions that are the capture verbatim (everything but `Agent`).
+def check_verbatim(
+    fixture_path: Path,
+    desc_dir: Path,
+    src_root: Path,
+    names: tuple[str, ...],
+    *,
+    exempt: tuple[str, ...] = (),
+    strict: bool = True,
+) -> list[str]:
+    """Check the named descriptions that are the capture verbatim (#307, #304).
 
-    `Agent.txt` is generated (see `check_generated`); every other `*.txt` under
-    `crates/jack-core/src/descriptions/` must equal the capture after the declared voice
-    substitutions, exactly as the `jack-tools` files do (#307). The embedded check below is the
-    arm that stops a stand-in coming back: a module that reverts to inline prose while leaving the
-    captured file on disk no longer `include_str!`s it, so the file would pass the byte compare
-    while no model reads it — a failure, not a silent pass.
+    A NAMED set, not a directory sweep: a crate that also ships descriptions with no capture
+    to compare against (Jack's own SAGE tools in `jack-cli`) cannot use a sweep without
+    inventing a placeholder per tool. Naming the adopted set is what makes the arm reusable.
+
+    Two vacuity guards, because a whitelist that names the wrong tool checks nothing and a
+    sweep that misses a file compares nothing: `names` must be non-empty, and every name must
+    actually appear in the capture. `strict` keeps the original sweep's remaining teeth — any
+    `*.txt` in the directory that is neither adopted nor exempt is called out rather than
+    shipping unchecked. The embedded check is the arm that stops a stand-in coming back: a
+    module that reverts to inline prose while leaving the captured file on disk no longer
+    `include_str!`s it, so the file would pass the byte compare while no model reads it — a
+    failure, not a silent pass.
     """
     observed = load_fixture(fixture_path)
     failures: list[str] = []
-    shipped_files = sorted(p for p in desc_dir.glob("*.txt") if p.name != "Agent.txt")
-    if not shipped_files:
-        return [
-            f"no *.txt under {desc_dir} besides the generated Agent.txt — nothing was checked"
-        ]
+    if not names:
+        return [f"no adopted description named for {desc_dir} — nothing was checked"]
+    if strict:
+        allowed = {f"{name}.txt" for name in names} | set(exempt)
+        for stray in sorted(p for p in desc_dir.glob("*.txt") if p.name not in allowed):
+            failures.append(
+                f"{stray}: shipped description is neither adopted nor exempt — name it in"
+                f" the adopted set or delete it"
+            )
     embedded = embedded_descriptions(src_root)
-    for path in shipped_files:
-        name = path.stem
+    for name in names:
         if name not in observed:
-            failures.append(f"{path}: no description for tool `{name}` in the capture")
+            failures.append(
+                f"{name}: adopted for {desc_dir} but absent from {fixture_path}"
+            )
+            continue
+        path = desc_dir / f"{name}.txt"
+        if not path.exists():
+            failures.append(
+                f"{path}: adopted description {name!r} has no shipped file"
+            )
             continue
         expected = apply_substitutions(observed[name])
         shipped = path.read_text(encoding="utf-8")
@@ -294,8 +327,28 @@ def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> l
                 f"{shipped[offset:offset + 40]!r} != {expected[offset:offset + 40]!r}"
             )
         if path.name not in embedded:
-            failures.append(f"{path.name}: no `include_str!` of it under {src_root}")
+            failures.append(
+                f"{path.name}: no `include_str!` of it under {src_root} — a reverted inline"
+                f" copy cannot pass"
+            )
     return failures
+
+
+def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
+    """`jack-core`: the shipped `SendMessage` file is the capture after declared voice swaps.
+
+    `Agent.txt` is generated, so it is exempt here and checked by `check_generated` instead.
+    `strict` stays on, as it was when this arm swept the directory: any other `*.txt` appearing
+    under `crates/jack-core/src/descriptions/` is a failure, not an unchecked extra.
+    """
+    return check_verbatim(
+        fixture_path,
+        desc_dir,
+        src_root,
+        ("SendMessage",),
+        exempt=("Agent.txt",),
+        strict=True,
+    )
 
 
 def embedded_descriptions(root: Path) -> set[str]:
@@ -473,6 +526,71 @@ def self_test() -> int:
             embed=False,
         )
 
+    # The `jack-cli` verbatim arm (#304): a named adopted set rather than a directory sweep,
+    # because that crate also ships Jack's own SAGE descriptions, which have no capture and so
+    # cannot be held verbatim. The controls go through the new entry point so the whitelist
+    # itself is exercised: a stray un-captured file must not be swept in, and an adopted name
+    # with no capture must fail rather than pass vacuously.
+    cli_capture = "Stage a durable project fact.\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        desc = tmpdir / "descriptions"
+        desc.mkdir()
+        fixture = tmpdir / "tools.json"
+        fixture.write_text(
+            json.dumps(
+                [
+                    {"name": "remember_fact", "description": cli_capture},
+                    {"name": "SendMessage", "description": core_capture},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # A resident SAGE description with no capture in `tools.json`. It must stay out of the
+        # arm: a sweep would compare it against nothing, a whitelist ignores it.
+        (desc / "sage_recall.txt").write_text("Recall memories.\n", encoding="utf-8")
+
+        def case_cli(
+            label: str,
+            expected_failures: int,
+            shipped: str | None,
+            embed: bool,
+            adopted: tuple[str, ...] = ("remember_fact",),
+            strict: bool = False,
+        ) -> None:
+            if shipped is None:
+                (desc / "remember_fact.txt").unlink(missing_ok=True)
+            else:
+                (desc / "remember_fact.txt").write_text(shipped, encoding="utf-8")
+            (tmpdir / "sage.rs").write_text(
+                'const D: &str = include_str!("descriptions/remember_fact.txt");\n'
+                if embed
+                else 'const D: &str = "Stage a durable project fact.";\n',
+                encoding="utf-8",
+            )
+            failures = check_verbatim(fixture, desc, tmpdir, adopted, strict=strict)
+            results.append((label, len(failures) == expected_failures, failures))
+
+        case_cli("cli verbatim copy passes", 0, cli_capture, embed=True)
+        case_cli(
+            "cli paraphrase fails", 1, cli_capture.replace("durable", "lasting"), embed=True
+        )
+        case_cli("cli file nothing embeds fails", 1, cli_capture, embed=False)
+        # Vacuous-pass guards: a forgotten name checks no file, and a named tool with no capture
+        # must be red — not silently skipped, and not `KeyError`.
+        case_cli("cli adopted name with no capture fails", 1, cli_capture, embed=True,
+                 adopted=("remember_fact", "sage_recall"))
+        case_cli("cli empty adopted set fails", 1, cli_capture, embed=True, adopted=())
+        case_cli(
+            "cli adopted name with no shipped file fails", 1, None, embed=True
+        )
+        # The sweep's remaining teeth survive as `strict`: an unadopted, unexempt description
+        # in the directory is called out instead of shipping unchecked.
+        case_cli(
+            "cli stray unadopted description fails when strict", 1, cli_capture, embed=True,
+            strict=True,
+        )
+
     # The environment-built scaffold arm (#304). Both directions are exercised: a
     # capture-environment expansion passes; a drifted static char, an unexpanded slot, a frozen
     # (slot-free) scaffold, a capture from a DIFFERENT environment and an un-embedded part block
@@ -585,6 +703,9 @@ def main(argv: list[str]) -> int:
     failures = check(ROOT / FIXTURE, ROOT / DESCRIPTIONS)
     failures += check_generated(ROOT / FIXTURE, ROOT / CORE_DESCRIPTIONS, ROOT / CORE_SRC)
     failures += check_core_verbatim(ROOT / FIXTURE, ROOT / CORE_DESCRIPTIONS, ROOT / CORE_SRC)
+    failures += check_verbatim(
+        ROOT / FIXTURE, ROOT / CLI_DESCRIPTIONS, ROOT / CLI_SRC, CLI_ADOPTED
+    )
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
@@ -593,7 +714,8 @@ def main(argv: list[str]) -> int:
     print(
         "TOOL-DESCRIPTIONS: PASS — every shipped description is the captured text"
         " after the declared voice substitutions (including the `jack-core` verbatim"
-        " SendMessage description); the generated Agent description is the capture with"
+        " SendMessage description and the `jack-cli` adopted set: remember_fact); the"
+        " generated Agent description is the capture with"
         " the per-machine agent list replaced by the declared pointer; and the"
         " environment-built Bash/Read/Edit scaffolds expand, in the capture environment, to"
         " the captured bytes with every slot resolved."
