@@ -1118,23 +1118,44 @@ impl HttpSageTransport {
     }
 
     /// #364: pick the recall lane from the node's **own stamp** on the embed the recall had to
-    /// make anyway, and run it. The embedding error stays HARD (`?`): a dead embedder is its own
-    /// named dependency, not an empty answer (see #345). A non-semantic space (`hash`, the
-    /// node's SHA-256 pseudo-embedder) can never match a stored vector against different text,
-    /// so posting one returns a cosine of ~0 and an empty result that reads as "nothing matched".
-    /// There the text lane is the only lane that can answer; it is what `keyword_only` claims.
-    fn recall_lane(&self, request: &RecallRequest) -> Result<(WireQueryResponse, bool), SageError> {
+    /// make anyway. A non-semantic space (`hash`, the node's SHA-256 pseudo-embedder) can never
+    /// match a stored vector against different text, so posting one returns a cosine of ~0 and an
+    /// empty result that reads as "nothing matched". There the text lane is the only lane that can
+    /// answer; it is what `keyword_only` claims.
+    ///
+    /// Kept **separate** from [`Self::recall_fetch`] so the embedding error stays HARD at the
+    /// `sage_recall` call site (#345): a dead embedder is its own named dependency, not an empty
+    /// answer. Folding both steps into one `Result` handed the embed error to the #345 degradation
+    /// arm, which reported a dead embedder as `keyword_only` with no memories.
+    fn recall_embed(&self, request: &RecallRequest) -> Result<(Vec<f64>, bool), SageError> {
         let (embedding, space) = if self.config.embedder_configured {
             (self.embed_openai(&request.query)?, None)
         } else {
             self.embed_node(&request.query)?
         };
         let text_lane = space.as_deref() == Some(NON_SEMANTIC_EMBEDDING_SPACE);
-        let response = if text_lane {
-            self.search_text(request)?
+        Ok((embedding, text_lane))
+    }
+
+    /// #364: run the lane [`Self::recall_embed`] chose — the node's text lane on a non-semantic
+    /// stamp, the vector query otherwise.
+    fn recall_fetch(
+        &self,
+        request: &RecallRequest,
+        embedding: Vec<f64>,
+        text_lane: bool,
+    ) -> Result<WireQueryResponse, SageError> {
+        if text_lane {
+            self.search_text(request)
         } else {
-            self.query(request, embedding)?
-        };
+            self.query(request, embedding)
+        }
+    }
+
+    /// Both steps, for callers that treat any failure the same way (the write-visibility probe).
+    fn recall_lane(&self, request: &RecallRequest) -> Result<(WireQueryResponse, bool), SageError> {
+        let (embedding, text_lane) = self.recall_embed(request)?;
+        let response = self.recall_fetch(request, embedding, text_lane)?;
         Ok((response, text_lane))
     }
 
@@ -1618,13 +1639,15 @@ impl SageTransport for HttpSageTransport {
                         tool: tool.to_string(),
                         detail: e.to_string(),
                     })?;
-                let (response, text_lane) = match self.recall_lane(&request) {
+                // The embed is a named dependency: its failure is this call's error, never a
+                // degraded empty answer (#345).
+                let (embedding, text_lane) = self.recall_embed(&request)?;
+                let response = match self.recall_fetch(&request, embedding, text_lane) {
                     Ok(fetched) => fetched,
                     // #345: a failed semantic query degrades THIS recall instead of aborting the
                     // tool call. The mode fields are the existing channel: `semantic_degraded`
                     // plus `keyword_only` says this answer is not a semantic-lane "nothing
-                    // matched", and the note carries the node's reason. An EMBEDDING failure is a
-                    // different dependency and still surfaces as its own named error above.
+                    // matched", and the note carries the node's reason.
                     Err(err) => {
                         let envelope = RecallEnvelope {
                             memories: Vec::new(),
