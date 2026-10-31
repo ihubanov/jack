@@ -6873,7 +6873,8 @@ fn accept_387_background_agent_cycle_while_lead_idle() {
     const LEAD_IDLE_MARK: &str = "LEAD_IDLE_TURN_ENDED";
     const CHILD_MARK: &str = "AGENT_IDLE_TOOL_MARK";
     // The child makes one Read call whose argument carries a unique marker, then its final reply
-    // is HELD for the whole gate, so "still running" is measured (`child_served == 0`), not assumed.
+    // is HELD for the whole gate, so "still running" is measured, not assumed: exactly ONE child
+    // reply is written (the tool-use turn), and the held final reply never is.
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             // Same helper the gates above use: `run_in_background: true`.
@@ -6911,12 +6912,17 @@ fn accept_387_background_agent_cycle_while_lead_idle() {
         "the lead's turn never ended with the background child still on the pane:\n{}",
         sess.grid_text()
     );
-    // Measured, not inferred: the child's held final reply has NOT been served, and the lead has
-    // made exactly its two scripted requests (no relaying turn started).
+    // Measured, not inferred: the child's tool-use reply has been written (so the child really
+    // started), its held final reply has NOT been served (so it is really still running), and the
+    // lead has made exactly its two scripted requests (no relaying turn started).
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_served("child-bg") >= 1),
+        "the background child never started at the assertion point"
+    );
     assert_eq!(
         log.lock().unwrap().child_served("child-bg"),
-        0,
-        "the background child was no longer running at the assertion point"
+        1,
+        "the background child finished before the assertion point (its held final reply was served)"
     );
     assert_eq!(
         log.lock().unwrap().lead_count(),
