@@ -482,6 +482,14 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
+    // #364: end a `--invoke-tool` run the way a real turn ends — commit what the tool staged.
+    // Without this, `--invoke-tool remember_fact` only STAGES (the production config is
+    // stage-at-call, commit-at-verified-turn-end), and the record dies with the process, so a
+    // store-then-recall witness over two processes grades a buffer that was never written.
+    /// Commit any fact a `--invoke-tool` run staged (a verified turn end).
+    #[arg(long = "invoke-tool-commit", hide = true)]
+    invoke_tool_commit: bool,
+
     // Jack's own test surface (#277): sample the resident tool-result payload on both sides of the
     // per-run release, one `RESIDENT-STATS` line per run (per user prompt in the REPL), and use
     // `<budget_kib>` as the release budget instead of the shipped 64 MiB. Hidden, opt-in, and
@@ -1443,8 +1451,21 @@ async fn run(cli: Cli) -> ExitCode {
         return sage_recall(&query, cli.sage_response.as_deref(), cli.json);
     }
 
+    // #364: `--invoke-tool-commit` modifies the single-tool surface, it is never a mode of its
+    // own — refused rather than silently ignored when it arrives without `--invoke-tool`.
+    if cli.invoke_tool_commit && cli.invoke_tool.is_none() {
+        eprintln!("error: --invoke-tool-commit only applies to --invoke-tool");
+        return ExitCode::from(2);
+    }
+
     if let Some(name) = cli.invoke_tool.clone() {
-        return invoke_tool(&name, cli.input.as_deref(), &cli.add_dir).await;
+        return invoke_tool(
+            &name,
+            cli.input.as_deref(),
+            &cli.add_dir,
+            cli.invoke_tool_commit,
+        )
+        .await;
     }
 
     // #170 S8: an `--mcp-config` that names a file which does not exist is refused with the
@@ -1863,7 +1884,17 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
 /// content, `data` the record-level `toolUseResult` (an object on success, a string `"Error: …"`
 /// otherwise). Exit 0 for **any completed call** (`ok`/`error`/`denied`); exit 2 only on a harness
 /// error (bad `--input` JSON / unknown tool). Not part of Jack's user-facing CLI.
-async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) -> ExitCode {
+///
+/// `commit` (#364) adds the verified turn end a real turn has: the object then also carries
+/// `turn_end: {status, committed | detail}`, and exit is 1 when the tool completed but that commit
+/// did not. A caller that asked for a node write must not read a staged-and-dropped record as
+/// success — that silent drop is the defect the store witness exists to catch.
+async fn invoke_tool(
+    name: &str,
+    input_json: Option<&str>,
+    add_dir: &[PathBuf],
+    commit: bool,
+) -> ExitCode {
     let input: Value = match input_json {
         None => json!({}),
         Some(raw) => match serde_json::from_str(raw) {
@@ -1877,7 +1908,10 @@ async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) 
     // The built-ins plus the SAGE model tools (#103) — so `--invoke-tool remember_fact`
     // exercises the observed record surface with no gateway.
     let mut set = jack_tools::default_set();
-    sage::register(&mut set);
+    // #364: hold the surface so a `--invoke-tool-commit` run can end over the SAME surface the
+    // tool staged into (`register` would build one nobody else can see).
+    let surface = sage::SageSurface::for_session();
+    sage::register_with(&mut set, surface.clone());
     let Some(tool) = set.get(name) else {
         println!(
             "{}",
@@ -1914,11 +1948,36 @@ async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) 
             ))),
         ),
     };
-    println!(
-        "{}",
-        json!({ "tool": name, "status": status, "content": content, "data": data })
-    );
-    ExitCode::SUCCESS
+    let mut out = json!({ "tool": name, "status": status, "content": content, "data": data });
+    if !commit {
+        println!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    // #364: the verified turn end. `remember_fact` staged its record on this surface's buffer;
+    // without this the process would exit and the buffer would die unwritten.
+    let code = match sage::finish_tool_run(&surface) {
+        Ok(committed) => {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "turn_end".into(),
+                    json!({ "status": "ok", "committed": committed }),
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(detail) => {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "turn_end".into(),
+                    json!({ "status": "error", "detail": detail.clone() }),
+                );
+            }
+            eprintln!("error: the tool completed but the turn-end commit did not: {detail}");
+            ExitCode::from(1)
+        }
+    };
+    println!("{out}");
+    code
 }
 
 /// Jack's own recall surface (#103): drive a SAGE recall through the SAGE client and print the

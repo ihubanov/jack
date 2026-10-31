@@ -16,8 +16,11 @@
 #   A HOLD        after a short run exits while the node still says it is waiting for app-v24, the
 #                 sentinel must still name the SAME live pid — the node outlived its last attacher.
 #   B ACTIVATION  the node's own verdict must become `vendored_agent.state == "ready"` with a
-#                 non-zero `latest_block_height`, and a fact stored after that must NOT be refused by
-#                 the first-time-setup grace, and must come back from a recall.
+#                 non-zero `latest_block_height`, and a fact COMMITTED after that must NOT be refused
+#                 by the first-time-setup grace, and must come back from a recall in a separate
+#                 process. `--invoke-tool-commit` is what makes the store a node write: without it
+#                 `remember_fact` only stages on the exiting process's buffer (§13.8), so the recall
+#                 half could never see it.
 #
 # A run that never sees the waiting state (a chain that activated instantly) REFUSES rather than
 # passing: the hold arm would be vacuous, and a vacuous green is worse than a refusal.
@@ -129,6 +132,32 @@ pfield() {
 # `waiting` covers both "waiting_for_app_v24" and "checking" (sage_node's own classification).
 is_waiting() { case "${1:-}" in waiting_for_app_v24|checking) return 0 ;; *) return 1 ;; esac; }
 is_ready()   { [ "${1:-}" = ready ]; }
+
+# The B-arm store predicate over one `--invoke-tool` JSON object: the tool reported ok, it was NOT
+# a first-time-setup grace refusal, and the turn-end commit landed at least one record. Kept as a
+# function so `--self-test` can prove it REJECTS a staged-only result — rc 0 + status ok +
+# `committed: 0` is precisely the vacuous green #364 is about (a stage that dies with its process).
+grade_store() {
+    python3 - "$1" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+try:
+    doc = json.loads(raw)
+except Exception:
+    print("  (tool output is not JSON, cannot be graded as a store)")
+    raise SystemExit(1)
+status = doc.get("status")
+note = doc.get("content") or ""
+grace = "NOT YET STORED" in note
+end = doc.get("turn_end") or {}
+committed = end.get("committed")
+print("  store: status=%s grace_refusal=%s turn_end=%s note=%r"
+      % (status, grace, end, note[:200]))
+ok = (status == "ok" and not grace
+      and end.get("status") == "ok" and isinstance(committed, int) and committed >= 1)
+raise SystemExit(0 if ok else 1)
+PY
+}
 
 # --- self-test: grades the GRADER, and never prints the activation PASS token ---------------
 # Promotion precondition for removing `allow_failure:` on the CI row. This mode feeds the probe and
@@ -287,13 +316,22 @@ PY
     expect "503+non-JSON -> /ready.state" "none:$(pfield "$p" state)" "none:"
     expect "503+non-JSON -> is_waiting"   "$(yn is_waiting "$(pfield "$p" state)")" "no"
 
+    # 10. the B-arm store predicate must FAIL a staged-only result — rc 0, status ok, and nothing
+    #    committed is exactly the uncommitted stage that dies with its process (#364).
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0}}' > "$st/store-staged.json"
+    expect "staged-only store -> grade_store"  "$(yn grade_store "$st/store-staged.json")" "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-grace.json"
+    expect "grace refusal -> grade_store"      "$(yn grade_store "$st/store-grace.json")"  "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"stored","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-ok.json"
+    expect "committed store -> grade_store"    "$(yn grade_store "$st/store-ok.json")"    "yes"
+
     stop_fake
     selftest_cleanup
     if [ "$fails" -ne 0 ]; then
         say "SELF-TEST FAIL — $fails of $total check(s) failed"
         return 1
     fi
-    say "SELF-TEST ok — $total checks graded the probe + classifiers against synthetic node state (no jack, loopback HTTP only)"
+    say "SELF-TEST ok — $total checks graded the probe, the classifiers and the store predicate against synthetic node state (no jack, loopback HTTP only)"
     return 0
 }
 
@@ -315,7 +353,7 @@ while [ $# -gt 0 ]; do
         --turn-bound)  TURN_BOUND="${2:-}"; shift 2 ;;
         --keep)        KEEP=1; shift ;;
         --self-test)   SELF_TEST=1; shift ;;
-        -h|--help)     sed -n '2,46p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '2,49p' "$0"; exit 0 ;;
         *) refuse "unknown argument: $1" ;;
     esac
 done
@@ -469,68 +507,36 @@ height="$(pfield "$(probe_node)" height)"
 [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
 say "ready   vendored_agent.state=ready at block $height"
 
-# --- 3. the payoff: a write that STICKS, and a read-back that returns it ---------------------
-# The write is a `sage_task` CREATE, not `remember_fact`: a one-shot `remember_fact` always answers
-# status=ok, staged=true, stored=false and the fact never lands (#303's verified turn-end deferral,
-# which no amount of node readiness changes — measured at job 128866 and reproduced on a scratch
-# node), so grading the store on it passed vacuously. A task create submits through the node's own
-# route and is committed by the call (#382), so a `memory_id` from a READY node is a store that
-# stuck, and `$PHRASE` (a UTC-stamped, run-unique string) is the record that must be readable.
-#
-# The read-back is a function of the WRITE KIND (job 131605): a task is a task-typed record, and
-# the memory `recall` route puts `status_filter="committed"` on the wire (`wire.rs`
-# OBSERVED_STATUS_FILTER), so recall cannot surface it — job 131605's recall returned 0 for a task
-# the store had just acknowledged with an id. The board READ (`sage_backlog`, a signed
-# `GET /v1/memory/tasks`) is the route that sees the record kind the write produced. A `recall`
-# read is legitimate only after a `remember_fact` write, which this arm no longer performs.
+# --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
 out="$SB/store.out"; err="$SB/store.err"
-run_jack --invoke-tool sage_task --input "{\"content\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "sage_task did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null))"
+# `--invoke-tool-commit` is what makes this a STORE and not a stage: `remember_fact` alone only
+# buffers the record on the client (the production config is stage-at-call, commit-at-verified-
+# turn-end), and this process exits immediately — so an uncommitted stage can never be read back
+# by the separate recall process below. The flag takes the same turn end a real turn takes.
+run_jack --invoke-tool remember_fact --invoke-tool-commit --input "{\"fact\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "remember_fact did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null); output: $(head -c 400 "$out" 2>/dev/null))"
 # `--invoke-tool` exits 0 for ANY completed call (#46), so the tool's own `status` is what decides —
-# a rc of 0 with status "error" is a refusal, not a store.
-python3 - "$out" <<'PY' || die "B ACTIVATION" "sage_task did not commit a task after the node reported ready (tool output above) — a node that says ready but refuses the write is the silent drop #364 reports"
-import json, sys
-raw = open(sys.argv[1]).read()
-try:
-    doc = json.loads(raw)
-except Exception:
-    print("  (tool output is not JSON, cannot be graded as a store)")
-    raise SystemExit(1)
-status = doc.get("status")
-data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
-mid = data.get("memory_id")
-task_status = data.get("task_status")
-print("  store: status=%s memory_id=%r task_status=%r note=%r"
-      % (status, mid, task_status, (doc.get("content") or "")[:200]))
-ok = status == "ok" and isinstance(mid, str) and mid not in ("", "?") and task_status == "planned"
-raise SystemExit(0 if ok else 1)
-PY
-# Quote the committed id in the token: the witness must be readable in one line of the trace.
-mid="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=(d.get("data") or {}).get("memory_id"); print(v if isinstance(v,str) else "?")' "$out")"
+# a rc of 0 with status "error" is a refusal, not a store. The predicate itself lives in
+# `grade_store` so `--self-test` can prove it REJECTS a staged-only result.
+grade_store "$out" || die "B ACTIVATION" "remember_fact did not COMMIT a record after the node reported ready (tool output above) — a staged-but-uncommitted fact is the silent drop #364 reports"
 
-rec="$SB/board.out"; rerr="$SB/board.err"
-run_jack --invoke-tool sage_backlog --input '{}' >"$rec" 2>"$rerr"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "the sage_backlog read-back after a committed task was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
-# `sage_backlog` answers {tool,status,content,data}: `data` is the task array as the node returned it,
-# `content` its rendered lines. The hit test is on the ROW the write named — the returned `memory_id`
-# WITH this run's phrase present in its content — never on "an id-shaped row exists": a read that
-# only checks the id passes on any pre-existing planned task and is vacuous.
-python3 - "$rec" "$PHRASE" "$mid" <<'PY' || die "B ACTIVATION" "the committed task $mid did not come back from sage_backlog carrying this run's phrase (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
+rec="$SB/recall.out"; rerr="$SB/recall.err"
+run_jack --sage-recall "$PHRASE" --json >"$rec" 2>"$rerr"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "the recall after a successful store was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
+# `--sage-recall --json` prints {status, sentinel, content[, recall_mode, semantic_degraded]} — the
+# records live in the RENDERED `content` (that shape is pinned in `recall_json`), so the hit test is
+# on `content`, not on a records array that does not exist.
+python3 - "$rec" "$PHRASE" <<'PY' || die "B ACTIVATION" "the stored fact did not come back from recall (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
 import json, sys
 doc = json.load(open(sys.argv[1]))
-phrase, mid = sys.argv[2], sys.argv[3]
+phrase = sys.argv[2]
 status = doc.get("status") or ""
 content = doc.get("content") or ""
-rows = doc.get("data") if isinstance(doc.get("data"), list) else []
-match = next((r for r in rows if isinstance(r, dict) and r.get("memory_id") == mid), None)
-row = match or {}
-hit = phrase in (row.get("content") or "")
-print("  read: route=sage_backlog status=%s rows=%d id_match=%s phrase_present=%s task_status=%r"
-      % (status, len(rows), match is not None, hit, row.get("task_status")))
-print("  phrase: %r" % phrase)
-print("\n".join("    " + ln for ln in content.splitlines()[:8]))
-raise SystemExit(0 if (status == "ok" and hit and row.get("task_status")) else 1)
+hit = phrase in content
+print("  recall: status=%s sentinel=%s phrase_present=%s\n%s"
+      % (status, doc.get("sentinel"), hit, "\n".join("    " + ln for ln in content.splitlines()[:8])))
+raise SystemExit(0 if (status == "records" and hit) else 1)
 PY
 
-tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; sage_task create committed (memory_id $mid) and sage_backlog returned it with this run's phrase ($PHRASE)"
-tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a task created after activation came back from the board read"
+tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact COMMITTED (no grace refusal, turn_end ok) and a separate process's recall returned it"
+tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a fact stored after activation came back from recall"

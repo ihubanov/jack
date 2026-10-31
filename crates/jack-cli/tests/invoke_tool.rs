@@ -91,3 +91,17 @@ fn bad_input_json_is_a_harness_error_exit_two() {
     let (code, _, _) = jack(&["--invoke-tool", "Read", "--input", "not json"]);
     assert_eq!(code, Some(2));
 }
+
+// #364: `--invoke-tool-commit` modifies the single-tool surface; alone it is a harness error,
+// never a silently ignored flag (a caller that asked for a commit must not exit 0 having run
+// nothing).
+#[test]
+fn invoke_tool_commit_without_invoke_tool_is_refused() {
+    let (code, stdout, stderr) = jack(&["--invoke-tool-commit"]);
+    assert_eq!(code, Some(2));
+    assert!(stdout.is_empty(), "a refused flag must print no tool object");
+    assert!(
+        stderr.contains("--invoke-tool-commit only applies to --invoke-tool"),
+        "the refusal must name the flag it needs: {stderr}"
+    );
+}
