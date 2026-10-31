@@ -11,9 +11,12 @@
 //!   the node is stopped AND the sentinel removed ([`sigterm_runs_the_teardown`]);
 //! * a `SIGKILL` runs NO handler, so its claim simply stays in the sentinel and is AGED OUT by the
 //!   next attacher; the node keeps running until that attacher's own exit stops it as the last one
-//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]). The reclaim is asserted within a **10 s
-//!   bound measured from the attach**, not "eventually": a claim that never ages out is an orphan
-//!   node plus a sentinel the gates reading `jack-node.json` after jack exits would call healthy.
+//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]). The reclaim is asserted within
+//!   [`RECLAIM_BOUND`], not "eventually": a claim that never ages out is an orphan node plus a
+//!   sentinel the gates reading `jack-node.json` after jack exits would call healthy. That bound is
+//!   measured from THIS session's attach, which [`spawn_attached`] waits for — waiting merely
+//!   for a non-empty `attachers` list let a predecessor's stale claim start the clock before the
+//!   attach it is meant to bound (#418).
 //!
 //! `PR_SET_PDEATHSIG` used to be the SIGKILL backstop and is deliberately GONE (#260): the kernel
 //! delivers that signal when the parent *thread* terminates for **any** reason — a clean exit
@@ -54,6 +57,31 @@ while True:
     held.append(c)  # keep it open, never respond -> the client waits
 "#;
 
+/// How long a spawned jack may take to START or ATTACH and record its own claim in the sentinel.
+///
+/// Derived from the product's own worst case, not picked as a round number. The FIRST spawn in
+/// [`sigkill_leaves_the_node_for_the_next_attacher`] is on the START path: `start_locked` retries
+/// `START_ATTEMPTS` (3) times, and each attempt waits up to `START_TIMEOUT` (30 s) for readiness
+/// (`sage_node.rs`), so a loaded runner that recovers on its third attempt legitimately takes 90 s
+/// before `register_attacher` runs at all. Sizing this below that would fail the test on a product
+/// behaving exactly as specified — the same red-CI-no-bug class this issue is about — so the
+/// ceiling is that product worst case (3 x 30 s) plus margin for spawn, the agent-key read, and
+/// the embed tier. Later spawns only ATTACH and are far inside it. It is a DEADLINE, not a sleep:
+/// a green run returns on the first poll that sees the claim, so the ceiling costs nothing.
+const ATTACH_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long the sentinel may take to show the dead claim gone, once the next attacher's own claim
+/// is recorded.
+///
+/// Short by design (#418). `register_attacher` prunes with `live_attachers` — which drops every
+/// claim whose process is gone — and writes that pruned list back in the SAME write that adds the
+/// new claim, so when [`spawn_attached`] returns, the dead claim is already gone and this bound
+/// covers a re-read, not a wait. The load-tolerant ceiling belongs on [`ATTACH_DEADLINE`]. Putting
+/// a long one here instead would make a product that STOPPED pruning sit silent for that long
+/// before failing, and a claim that never ages out is precisely the bug this test exists to catch
+/// — so the failure must stay prompt as well as real.
+const RECLAIM_BOUND: Duration = Duration::from_secs(5);
+
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("jack239-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -69,9 +97,41 @@ fn sentinel(dir: &Path) -> PathBuf {
     dir.join("sage").join("jack-node.json")
 }
 
-/// Spawn `jack --dump-tasks` (which starts/attaches Jack's node) and wait until the sentinel records
-/// a live node with THIS jack registered as an attacher — i.e. jack is attached and about to block
-/// on the SAGE call. Returns the child and the node's pid.
+/// The sentinel's node `pid` and its `attachers` pids, from ONE read: the file is rewritten by two
+/// processes, so parsing it twice could pair a fresh `pid` with a stale attacher list.
+fn sentinel_state(dir: &Path) -> (Option<u64>, Vec<u64>) {
+    let Ok(raw) = std::fs::read_to_string(sentinel(dir)) else {
+        return (None, Vec::new());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, Vec::new());
+    };
+    let pid = v.get("pid").and_then(serde_json::Value::as_u64);
+    let pids = v
+        .get("attachers")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("pid").and_then(serde_json::Value::as_u64))
+                .collect()
+        })
+        .unwrap_or_default();
+    (pid, pids)
+}
+
+/// The pids recorded in the sentinel's `attachers` list.
+fn attacher_pids(dir: &Path) -> Vec<u64> {
+    sentinel_state(dir).1
+}
+
+/// Spawn `jack --dump-tasks` (which starts/attaches Jack's node) and wait until the sentinel
+/// records a live node with THIS jack registered as an attacher — i.e. jack is attached and about to
+/// block on the SAGE call. Returns the child and the node's pid.
+///
+/// The wait is for **this child's own pid**, not merely for a non-empty `attachers` list (#418): a
+/// predecessor's stale claim also makes the list non-empty, so "any attacher" returned before the
+/// new jack had attached at all — and started [`RECLAIM_BOUND`]'s clock before the attach it is
+/// meant to bound. Bounded by [`ATTACH_DEADLINE`].
 // The spawned `Child` is either returned to the caller (which waits on it) or reaped on the
 // deadline path below; clippy's lint cannot see the handoff across the function boundary.
 #[allow(clippy::zombie_processes)]
@@ -100,29 +160,24 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
         .spawn()
         .expect("spawn jack");
 
-    let path = sentinel(dir);
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let child_pid = u64::from(child.id());
+    let deadline = Instant::now() + ATTACH_DEADLINE;
     loop {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let pid = v.get("pid").and_then(serde_json::Value::as_u64);
-                let attached = v
-                    .get("attachers")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
-                if let (Some(pid), true) = (pid, attached) {
-                    // Give ensure() the instant it needs to set ATTACHED after writing the claim.
-                    std::thread::sleep(Duration::from_millis(250));
-                    return (child, pid);
-                }
-            }
+        let (node_pid, pids) = sentinel_state(dir);
+        if let (Some(pid), true) = (node_pid, pids.contains(&child_pid)) {
+            // Give ensure() the instant it needs to set ATTACHED after writing the claim.
+            std::thread::sleep(Duration::from_millis(250));
+            return (child, pid);
         }
         if Instant::now() >= deadline {
             // Reap on the failure path so no `Child` is dropped unwaited
             // (clippy::zombie_processes).
             let _ = child.kill();
             let _ = child.wait();
-            panic!("jack never attached its node (no live sentinel with an attacher)");
+            panic!(
+                "jack (pid {child_pid}) did not record its own claim within {ATTACH_DEADLINE:?} \
+                 (sentinel attachers: {pids:?})"
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -177,6 +232,78 @@ fn signal(pid: u64, sig: libc::c_int) {
     }
 }
 
+/// Poll `cond` every 100 ms until it holds, or `bound` elapses. Returns whether it held.
+///
+/// The one poll primitive behind the sentinel waits, kept separate so the contract that matters —
+/// "the bound is a REAL failure, not a hang and not a pass" — is testable in milliseconds by
+/// [`poll_until_reports_a_deadline_and_a_late_success`] instead of by waiting out a real bound.
+fn poll_until(bound: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The never-reclaimed path of [`sigkill_leaves_the_node_for_the_next_attacher`] must still FAIL,
+/// not merely take longer (#418). A condition that never holds returns `false` at the deadline; one
+/// that starts holding on a later poll still returns `true` — so [`poll_until`] is a real poll and
+/// not a disguised one-shot check.
+#[test]
+fn poll_until_reports_a_deadline_and_a_late_success() {
+    let start = Instant::now();
+    assert!(
+        !poll_until(Duration::from_millis(150), || false),
+        "a condition that never holds must report failure at the deadline"
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(150),
+        "the deadline must actually be waited out, not skipped"
+    );
+
+    let mut calls = 0;
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            calls += 1;
+            calls > 1
+        }),
+        "a condition that holds on a later poll must succeed"
+    );
+}
+
+/// Poll the sentinel until `present` is recorded as an attacher and `absent` is not.
+fn wait_attachers(dir: &Path, present: u64, absent: u64, bound: Duration) -> bool {
+    poll_until(bound, || {
+        let pids = attacher_pids(dir);
+        pids.contains(&present) && !pids.contains(&absent)
+    })
+}
+
+/// The state of the reclaim, for the failure message only: the sentinel's attachers, whether the
+/// node is alive, whether the second jack is, and the tail of jack's stderr. Evaluated inside
+/// `panic!`'s argument list, so its `try_wait` reap can never affect a passing run.
+fn reclaim_report(dir: &Path, second: &mut Child, dead: u64, node_pid: u64) -> String {
+    let second_state = match second.try_wait() {
+        Ok(Some(status)) => format!("exited ({status})"),
+        Ok(None) => "still running".to_string(),
+        Err(e) => format!("try_wait failed: {e}"),
+    };
+    let jack_err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let lines: Vec<&str> = jack_err.lines().collect();
+    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+    format!(
+        "sentinel attachers: {:?} (dead claim {dead}, node {node_pid} alive={}); \
+         second jack: {second_state}; jack.err (last 8 lines):\n{tail}",
+        attacher_pids(dir),
+        alive(node_pid)
+    )
+}
+
 #[test]
 fn sigterm_runs_the_teardown() {
     let dir = scratch("term");
@@ -221,36 +348,6 @@ fn sigterm_runs_the_teardown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The pids recorded in the sentinel's `attachers` list.
-fn attacher_pids(dir: &Path) -> Vec<u64> {
-    std::fs::read_to_string(sentinel(dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("attachers").cloned())
-        .and_then(|a| a.as_array().cloned())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| a.get("pid").and_then(serde_json::Value::as_u64))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Poll the sentinel until `present` is recorded as an attacher and `absent` is not.
-fn wait_attachers(dir: &Path, present: u64, absent: u64, secs: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let pids = attacher_pids(dir);
-        if pids.contains(&present) && !pids.contains(&absent) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// A `SIGKILL`ed jack runs no hook: its claim is left in the sentinel and AGES OUT. The node must
 /// NOT die with it — a later session of the same identity may still be using the brain (#260) —
 /// and the next attacher takes the SAME node and stops it on its own exit as the last one (#218).
@@ -283,16 +380,17 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
     // The next attacher reclaims the SAME node and the SIGKILLed claim ages out of the sentinel.
     // BOUNDED, not "eventually": a claim that never ages out would leave an orphan node plus a
     // live sentinel that the gates reading `jack-node.json` after jack exits (kanban-e2e,
-    // sage-url-ownership) would accept as healthy. The reclaim must complete within this bound
-    // MEASURED FROM THE ATTACH; the test fails if it does not.
-    const RECLAIM_BOUND: Duration = Duration::from_secs(10);
+    // sage-url-ownership) would accept as healthy. MEASURED FROM THE ATTACH — `spawn_attached`
+    // below returns only once THIS jack's own claim is recorded (#418; before that it accepted a
+    // predecessor's stale claim as "attached" and started the clock early on a loaded runner).
     let (mut second, same_node_pid) = spawn_attached(&dir, &node);
     let second_pid = u64::from(second.id());
     assert!(
-        wait_attachers(&dir, second_pid, first_pid, RECLAIM_BOUND.as_secs()),
-        "the dead claim must be reclaimed within {RECLAIM_BOUND:?} of the next attach \
-         (recorded = new attacher present, dead one absent); sentinel attachers: {:?}",
-        attacher_pids(&dir)
+        wait_attachers(&dir, second_pid, first_pid, RECLAIM_BOUND),
+        "the dead claim was not reclaimed within {RECLAIM_BOUND:?} of the next attach (expected: \
+         new attacher present, dead one absent) — a claim that never ages out orphans the node \
+         behind a sentinel the gates would call healthy; {}",
+        reclaim_report(&dir, &mut second, first_pid, node_pid)
     );
     assert_eq!(
         same_node_pid, node_pid,
