@@ -265,6 +265,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_CONTEXT_WINDOW",
+          "path": "crates/jack-core/src/dynmem.rs"
+        },
+        {
           "name": "JACK_DYNMEM_SCOPE",
           "path": "crates/jack-config/src/lib.rs"
         },
