@@ -867,7 +867,8 @@
         "max_turns",
         "stop_condition",
         "aborted",
-        "stop_gate_prevented"
+        "stop_gate_prevented",
+        "budget_exhausted"
       ]
     },
     "tools": {

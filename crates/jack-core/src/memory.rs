@@ -363,11 +363,12 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
     match outcome {
         TurnOutcome::EndTurn => "end-turn".to_string(),
         TurnOutcome::Aborted => "aborted".to_string(),
-        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) | TurnOutcome::StopGatePrevented => {
-            outcome
-                .failure_detail(turns)
-                .unwrap_or_else(|| format!("{outcome:?}"))
-        }
+        TurnOutcome::MaxTurns
+        | TurnOutcome::StopCondition(_)
+        | TurnOutcome::StopGatePrevented
+        | TurnOutcome::BudgetExhausted => outcome
+            .failure_detail(turns)
+            .unwrap_or_else(|| format!("{outcome:?}")),
     }
 }
 

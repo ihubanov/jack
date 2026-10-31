@@ -577,7 +577,13 @@ command it ran, not a re-read of your diff, and your own checks do not substitut
 fix the finding and resume the verifier with the finding and the fix; on PASS, spot-check one of its
 commands yourself; on PARTIAL, say what could not be verified. Check a worker's output against
 ground truth: a same-model worker shares your blind spots, so its value is fresh context, not
-agreement."##;
+agreement.
+- **One verification per change.** Verify each change once. A second verification of the same
+change must first name what changed since the last run; if nothing has, the earlier verification
+still stands, and running it again proves nothing new.
+- **Failing CI goes first.** An MR with a red pipeline is fixed before it is verified: a tree the
+pipeline has already rejected is not a tree to verify, and a green check of a red branch reports
+the wrong thing. Fix the red, then verify."##;
 
 /// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
 /// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
@@ -1260,6 +1266,27 @@ mod tests {
             assert!(
                 !flat.to_ascii_lowercase().contains(forbidden),
                 "the delegation guidance over-corrects into a checklist: `{forbidden}`"
+            );
+        }
+    }
+
+    /// #390: the lead over-verifies — one small MR drew four verification agents and never saw its
+    /// own fmt failure. The discipline must bound verification to one run per change and put a red
+    /// pipeline ahead of verification. The two rules are asserted on the ASSEMBLED prompt, so a
+    /// constant that no live turn sends cannot satisfy them.
+    #[test]
+    fn the_operating_discipline_bounds_verification_and_puts_red_ci_first() {
+        let got = assemble(&facts());
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "One verification per change.",
+            "A second verification of the same change must first name what changed since the last run",
+            "Failing CI goes first.",
+            "An MR with a red pipeline is fixed before it is verified",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "the operating discipline is missing the #390 rule `{expected}`:\n{got}"
             );
         }
     }

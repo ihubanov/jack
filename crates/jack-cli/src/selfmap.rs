@@ -407,6 +407,7 @@ fn stop_section() -> Value {
             TurnOutcome::StopCondition(_) => "stop_condition",
             TurnOutcome::Aborted => "aborted",
             TurnOutcome::StopGatePrevented => "stop_gate_prevented",
+            TurnOutcome::BudgetExhausted => "budget_exhausted",
         }
     }
     fn condition_name(c: &StopCondition) -> &'static str {
@@ -421,6 +422,7 @@ fn stop_section() -> Value {
         TurnOutcome::StopCondition(StopCondition::NarratedToolCall),
         TurnOutcome::Aborted,
         TurnOutcome::StopGatePrevented,
+        TurnOutcome::BudgetExhausted,
     ];
     let conditions = [
         StopCondition::StreamedToolCallLost,

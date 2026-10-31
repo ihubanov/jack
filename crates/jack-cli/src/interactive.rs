@@ -1827,9 +1827,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     match outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
-        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) | TurnOutcome::StopGatePrevented => {
-            StopReason::Error
-        }
+        TurnOutcome::MaxTurns
+        | TurnOutcome::StopCondition(_)
+        | TurnOutcome::StopGatePrevented
+        | TurnOutcome::BudgetExhausted => StopReason::Error,
     }
 }
 

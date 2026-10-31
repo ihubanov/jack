@@ -340,6 +340,9 @@ impl ChildAgentFactory for ChildFactory {
             "subagent-{}",
             SUBAGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        // #390: the child carries its type into the loop. The verification budget keys on it — a
+        // verifier's calls are checks, not reads, so the read budget cannot bound it.
+        config.agent_type = spec.subagent_type.clone();
         // #397: an `isolation: "worktree"` spawn runs in its own checkout. The child's whole tool
         // runtime is rooted at that worktree, so two parallel editing workers can neither switch
         // each other's branch nor see each other's working tree — the J2 collision, where both
