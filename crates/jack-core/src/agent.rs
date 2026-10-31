@@ -2967,6 +2967,17 @@ impl Agent {
                 // `stable_prefix_witness_reds_when_the_fresh_attachment_wins` in
                 // `jack-dynmem/src/virtualize.rs` — perturb `fold_history`'s `Some(p) => p` arm
                 // to prefer the passed `prefix` and that test reds.
+                // #417: name the engaging fold in the `--debug` log. The FIRST fold of a session
+                // logged nothing here — `re-recall` fires only on a rebuild, and the read ledger
+                // only when a read parses — so a request that dropped from 62 messages to 15 in
+                // one step left no line to explain it.
+                jack_provider::debug::log(&format!(
+                    "jack-fold: folded sid={} older={} tail={} items={}",
+                    thread.session_id(),
+                    messages.len().saturating_sub(tail.len()),
+                    tail.len(),
+                    recalled_items(&prefix)
+                ));
                 // #201: record what this prefix carries. `None` means the cached prefix was reused
                 // — the ids recorded when it was built are still the right delta baseline.
                 if let Some(ids) = prefix_ids {
@@ -3018,11 +3029,25 @@ impl Agent {
                 // cached value from an earlier turn (the restore arm of `resolve_cue`), and
                 // matching on it would let a stale cue promote an older prompt to the head of the
                 // request — the very confusion this fix exists to remove.
+                // #417: the same pin `fold_history` applies — and it must agree with it. A
+                // **results-bearing** ask (the queued-prompt seam appends the new prompt to the
+                // newest user message, which in a tool loop carries the last round's
+                // `tool_result` blocks) is left where the fold put it: hoisting it above the
+                // recalled block would carry its results above the `tool_use` that answers them.
                 if let Some(idx) = jack_dynmem::live_ask_index(messages) {
                     let ask_text = messages[idx].user_text().trim().to_string();
-                    if let Some(pos) = out.iter().position(|m| {
-                        m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
-                    }) {
+                    let movable = !messages[idx]
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+                    let pos = if movable {
+                        out.iter().position(|m| {
+                            m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = pos {
                         let ask = out.remove(pos);
                         out.insert(0, ask);
                     }
@@ -5298,6 +5323,142 @@ mod tests {
             "the in-flight read survives in the request"
         );
         witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
+    }
+
+    /// #417: the queued-prompt seam appends the operator's prompt to the newest **user** message
+    /// (`peek_queued_prompts`), and in a tool loop that message carries the last round's
+    /// `tool_result` blocks. The message then IS the live ask — it carries text — so the fold's
+    /// #337 pin used to hoist it to the head of the request, lifting its `tool_result` blocks
+    /// above the `tool_use` that answers them. The 08:13Z J2 turn is exactly this shape: a queued
+    /// prompt arrived, the request dropped from 62 messages to 15 in one step, and the model
+    /// replied with bare `</invoke>` markers instead of a turn.
+    ///
+    /// **What makes this red before the fix:** the results-bearing ask sits at `out[0]` while its
+    /// `tool_use` is still in the tail below it, so the orphan scan finds a `tool_result` with no
+    /// preceding call.
+    #[test]
+    fn a_queued_prompt_riding_a_tool_result_never_orphans_that_result() {
+        struct OneHitRecall;
+        impl jack_dynmem::RecallDeps for OneHitRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:1".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-417".into()),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+
+        let queued = "Supervisor: !981 failed to compile — fix dispatch.rs and push";
+        let read = "filler line that stands in for a large file read\n".repeat(120);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        for i in 0..12 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            // The final round's result message also carries the queued prompt: the exact shape
+            // `peek_queued_prompts` produces when it appends to `messages.last_mut()`.
+            let mut content = vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: Value::String(read.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }];
+            if i == 11 {
+                content.push(ContentBlock::Text {
+                    text: queued.into(),
+                });
+            }
+            history.push(Message {
+                role: Role::User,
+                content,
+                is_meta: false,
+            });
+        }
+
+        let out = agent.request_messages(&history);
+
+        // The fold engaged: this is the folded-request shape, not the full history.
+        let _recalled_at = out
+            .iter()
+            .position(|m| {
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+                )
+            })
+            .expect("the fold must engage on this history (a run without it is not the shape)");
+        // Every `tool_result` in the request must follow the `tool_use` it answers.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (at, message) in out.iter().enumerate() {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolUse { id, .. } => {
+                        seen.insert(id.as_str());
+                    }
+                    ContentBlock::ToolResult { tool_use_id, .. } => {
+                        assert!(
+                            seen.contains(tool_use_id.as_str()),
+                            "tool_result {tool_use_id} at index {at} has no preceding tool_use — \
+                             the request answers a call the model never made"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The queued prompt still rides the request, exactly once.
+        let copies = out
+            .iter()
+            .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == queued)
+            .count();
+        assert_eq!(copies, 1, "the queued prompt rides the request exactly once");
+        witness("WITNESS #417 queued_prompt=rides orphan_tool_results=0 ask_copies=1");
     }
 
     /// **#407, the 05:23Z witness from the other side.** A turn opens with a new brief while the

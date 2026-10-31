@@ -1029,8 +1029,19 @@ pub fn fold_history<T: HistoryItem + Clone>(
     // `older`, exactly once (a copy the cut left in the tail is removed first), and below the cap's
     // reach (`trim_tail_to_cap` has already run). The tail may therefore exceed `tail_token_cap` by
     // this one message; that is the contract, not an overtake to trim.
-    if let Some(idx) = live_ask_index(history) {
-        let ask = history[idx].clone();
+    //
+    // #417: a **results-bearing** ask is not movable. The queued-prompt seam
+    // (`peek_queued_prompts`) appends the operator's new prompt to the newest user message, which
+    // in a tool loop is the message carrying the last round's `tool_result` blocks. That message
+    // then IS the live ask (it carries text), so hoisting it to the head — or letting
+    // `trim_tail_to_cap` evict its `tool_use` pair while the re-insert keeps the results — sends a
+    // `tool_result` above the call that answers it: the request reads as an answer to a call the
+    // model never made. The message is the tail's final item and keeps its text, so leaving it in
+    // place keeps the ask visible with the pair whole.
+    let pinned_ask = live_ask_index(history)
+        .map(|idx| history[idx].clone())
+        .filter(|ask| ask.tool_result_ids().is_empty());
+    if let Some(ask) = pinned_ask {
         let ask_text = ask.user_text().trim().to_string();
         tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
         tail.insert(0, ask);
