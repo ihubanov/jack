@@ -2543,10 +2543,17 @@ mod tests {
             "JACK_CONFIG_DIR is the config home and needs no $HOME"
         );
         // The fallback still needs a home, and still resolves through the single rule (#153).
-        assert_eq!(config_home_from(None, None), None, "no dir and no home: None");
+        assert_eq!(
+            config_home_from(None, None),
+            None,
+            "no dir and no home: None"
+        );
         assert_eq!(
             config_home_from(None, Some(Path::new(".jack-377-home"))),
-            Some(jack_config::resolve_config_home(None, Path::new(".jack-377-home")))
+            Some(jack_config::resolve_config_home(
+                None,
+                Path::new(".jack-377-home")
+            ))
         );
         // A blank/space-only dir is NOT an explicit dir — it must fall through to the home.
         for blank in ["", "   "] {
