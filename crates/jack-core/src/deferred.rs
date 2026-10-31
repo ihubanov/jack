@@ -7,9 +7,9 @@
 //! core does not depend on `jack-tools`.
 //!
 //! Every method is **fail-open at the seam**: a selector that cannot answer returns the
-//! currently loaded set (or, for [`ToolSelector::direct_call_hint`], `None`), and the turn
-//! proceeds with the catalogue it had. A deferral layer must never be the reason a turn
-//! cannot run.
+//! currently loaded set (or, for [`ToolSelector::direct_call_hint`], `None`, and for
+//! [`ToolSelector::loaded_now`], `None` meaning "keep the snapshot"), and the turn proceeds
+//! with the catalogue it had. A deferral layer must never be the reason a turn cannot run.
 
 use std::collections::BTreeSet;
 
@@ -59,6 +59,20 @@ pub trait ToolSelector: Send + Sync {
     /// and the implementation loads the tool so the retry succeeds (the safety net — the turn
     /// does not stall). `None` means the name is not pooled, so normal dispatch applies.
     fn direct_call_hint(&self, name: &str) -> Option<String>;
+
+    /// The selector's currently loaded set, re-read mid-turn (#392).
+    ///
+    /// [`ToolSelector::begin_turn`] answers with a snapshot taken before the first model call,
+    /// but a tool can join the loaded set *during* the turn: `find_tools` loads every match it
+    /// reports, and [`ToolSelector::direct_call_hint`] loads the tool it refuses. Without this
+    /// the snapshot stays stale for every remaining step — the loaded tool keeps being refused
+    /// as unadvertised, and its schema never reaches the next request.
+    ///
+    /// `None` means the selector cannot answer, and the turn keeps the snapshot it has. Like
+    /// every method in this seam it is fail-open: a deferral layer must never stall a turn.
+    fn loaded_now(&self) -> Option<BTreeSet<String>> {
+        None
+    }
 
     /// Age every loaded tool by one completed turn, evicting those past the idle window.
     fn end_turn(&self);

@@ -99,6 +99,10 @@ impl ToolSelector for DeferredSelector {
         self.state.direct_call_hint(name)
     }
 
+    fn loaded_now(&self) -> Option<std::collections::BTreeSet<String>> {
+        Some(self.state.loaded())
+    }
+
     fn end_turn(&self) {
         self.state.end_turn();
     }
@@ -902,6 +906,141 @@ mod tests {
         witness(
             "WITNESS #310-D2 provider=stub turn1_tools=find_tools turn2_tools=pdf_merge \
              loader_ran=true deferred_call_executed=true",
+        );
+    }
+
+    /// #392: the bug was MID-TURN, and the production wiring is exactly where it lived — the
+    /// stale-set read was in core, but what core re-reads is this selector. A test that drives a
+    /// stub selector proves the core seam and not the fix, so this drives the REAL
+    /// [`DeferredSelector`] (whose `loaded_now` reads [`DeferredState::loaded`]) through a real
+    /// turn over the real `find_tools` loader.
+    ///
+    /// One turn, three model calls: step 1 loads `pdf_merge`, step 2 calls it. Before the fix the
+    /// call is refused against the turn-start snapshot — the runner never sees `pdf_merge`, and
+    /// the second request advertises no schema for it. After the fix both follow the load.
+    #[tokio::test]
+    async fn a_deferred_tool_loaded_mid_turn_is_callable_on_the_next_step() {
+        use jack_core::testing::{SharedStub, StubProvider};
+        use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &defs(), None);
+        let set = Arc::new(set);
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Step 1: the model loads the deferred tool by keyword.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "m1".into(),
+                        name: Some(FIND_TOOLS.into()),
+                        arguments_json: r#"{"query":"merge pdf files"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // Step 2: the SAME turn calls the tool it just loaded — this is #392.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "m2".into(),
+                        name: Some("pdf_merge".into()),
+                        arguments_json: r#"{"files":[]}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // Step 3: the call completed, so the turn closes on its own text.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "merged".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = jack_core::Agent::new(
+            Box::new(provider.clone()),
+            jack_core::AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            defs(),
+            Box::new(SetRunner {
+                set,
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let user = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        };
+
+        // The request shares no token with the pooled tool when the turn STARTS, so only the
+        // mid-turn load can explain `pdf_merge` becoming advertised.
+        let turn = agent
+            .run(vec![user("look at the attachment")])
+            .await
+            .expect("the turn runs");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "one turn, three model calls");
+        let names = |i: usize| -> Vec<String> {
+            requests[i]
+                .tools
+                .iter()
+                .map(|def| def.name.clone())
+                .collect()
+        };
+        assert!(
+            !names(0).iter().any(|name| name == "pdf_merge"),
+            "the deferred tool starts as a stub, not a definition: {:?}",
+            names(0)
+        );
+        assert!(
+            names(1).iter().any(|name| name == "pdf_merge"),
+            "the schema reaches the next request of the SAME turn: {:?}",
+            names(1)
+        );
+
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            calls
+                .iter()
+                .any(|(tool, content)| tool == FIND_TOOLS && content.contains("pdf_merge")),
+            "the real loader loaded the tool: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(tool, content)| tool == "pdf_merge" && content == "merged"),
+            "the tool loaded mid-turn executed on the next step instead of being refused: {calls:?}"
+        );
+        drop(calls);
+
+        let ran = turn.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text == "merged"))
+        });
+        assert!(
+            ran,
+            "the deferred call completed inside the same turn: {:?}",
+            turn.messages
+        );
+        witness(
+            "WITNESS #392 selector=DeferredSelector provider=stub turn=1 step1=find_tools \
+             step2=pdf_merge executed=true schema_on_next_request=true",
         );
     }
 }
