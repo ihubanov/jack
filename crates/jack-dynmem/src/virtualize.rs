@@ -23,9 +23,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-/// The **context window** the in-turn limits are derived from when the caller does not know the
-/// model's real one (#385). It is the same 200k window the rest of Jack already assumes for its own
-/// status and accounting paths, and it is the ceiling an operator may override per deployment.
+/// The **context window** the in-turn limits are derived from when the caller does not declare one
+/// (#385). Nothing in Jack measures a model's window today, so this is a shipped **assumption**,
+/// not an observation: a deployment whose model is narrower sets `AgentConfig::context_window`
+/// (the CLI reads `JACK_CONTEXT_WINDOW`), and `0` — "unknown" — also lands here.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 
 /// History-token budget above which the fold engages: **half the context window**

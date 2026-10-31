@@ -88,6 +88,24 @@ pub fn scope_mode_from_env() -> ScopeMode {
     ScopeMode::from_config(jack_config::env_first_set(jack_config::DYNMEM_SCOPE_KEYS).as_deref())
 }
 
+/// Parse a declared **context window** value. Absent, unparsable or zero → `None`; the caller then
+/// keeps the shipped assumption (`jack_dynmem::DEFAULT_CONTEXT_WINDOW`). Split out from the env
+/// read so the parse path is testable without mutating process env.
+#[must_use]
+pub fn context_window_from_config(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|window| *window > 0)
+}
+
+/// Resolve the model's **context window** from the process environment (`JACK_CONTEXT_WINDOW`),
+/// which the fold's in-turn limits are derived from (#385). This is the knob a deployment whose
+/// model is narrower than the shipped assumption sets; no code path measures a window.
+#[must_use]
+pub fn context_window_from_env() -> Option<usize> {
+    context_window_from_config(jack_config::env_first_set(&["JACK_CONTEXT_WINDOW"]).as_deref())
+}
+
 /// The candidate filter for one recall: a session id (plus always-recallable live ids), or the
 /// whole store.
 #[derive(Debug, Clone, Default)]
@@ -789,6 +807,16 @@ mod tests {
             ScopeMode::from_config(Some(" PROJect ")),
             ScopeMode::Project
         );
+    }
+
+    #[test]
+    fn context_window_parses_a_declared_value_and_ignores_junk() {
+        assert_eq!(context_window_from_config(None), None);
+        assert_eq!(context_window_from_config(Some("")), None);
+        assert_eq!(context_window_from_config(Some("   ")), None);
+        assert_eq!(context_window_from_config(Some("0")), None);
+        assert_eq!(context_window_from_config(Some("not-a-number")), None);
+        assert_eq!(context_window_from_config(Some(" 131072 ")), Some(131_072));
     }
 
     /// #303 S4 write side: the store, not a fixture, carries the relation the read path will

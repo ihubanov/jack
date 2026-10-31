@@ -1156,6 +1156,9 @@ async fn prepare(
     // sessions sharing this cwd/store never recall each other. `JACK_DYNMEM_SCOPE=project` opts the
     // deployment back into whole-cwd recall.
     agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
+    // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
+    // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
+    agent_config.context_window = jack_core::dynmem::context_window_from_env();
     // §11.5 auto-dispatch (#303 S1): the directive switch and the enforcement gate resolve from
     // the environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`); the two hard skips the
     // harness cannot infer are this run's shape — `-p` is headless (the process exits and would

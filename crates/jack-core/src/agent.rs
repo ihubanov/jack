@@ -138,8 +138,10 @@ pub struct AgentConfig {
     /// limits from it ([`jack_dynmem::FoldLimits::for_window`]: the verbatim tail is trimmed at a
     /// quarter of the window and the fold engages at half), so a wide-window model keeps a working
     /// turn verbatim while a narrow one still folds tightly. `None` (the default) uses
-    /// [`jack_dynmem::DEFAULT_CONTEXT_WINDOW`], the window the rest of Jack already assumes; a
-    /// caller that knows the model's real window sets it here.
+    /// [`jack_dynmem::DEFAULT_CONTEXT_WINDOW`], which is a **shipped assumption** — nothing
+    /// measures a model's window. Both CLI paths set this from `JACK_CONTEXT_WINDOW`
+    /// (`crate::dynmem::context_window_from_env`); a deployment whose model is narrower than the
+    /// assumption should set that variable.
     pub context_window: Option<usize>,
 }
 
@@ -3436,7 +3438,7 @@ impl Agent {
                             older,
                             tail.len(),
                             recalled_items(&prefix),
-                            jack_dynmem::DEFAULT_TOKEN_CAP,
+                            limits.tail_token_cap,
                         ),
                     );
                     if let Some((total, pins, done, inject, qexpand)) = counts {
