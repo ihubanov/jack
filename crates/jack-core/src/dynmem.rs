@@ -842,9 +842,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&armed);
         let store = DynmemStore::open(&armed).with_workspace("/srv/alpha");
         store.record("sess-w", "w1", "the alpha deploy port is 8080");
-        let items = store
-            .recall_deps(RecallScope::project())
-            .search_transcript(None, "alpha deploy port", 5);
+        let items = store.recall_deps(RecallScope::project()).search_transcript(
+            None,
+            "alpha deploy port",
+            5,
+        );
         let item = items
             .iter()
             .find(|item| item.id == "w1")
@@ -860,9 +862,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&unarmed);
         let store = DynmemStore::open(&unarmed);
         store.record("sess-u", "u1", "the beta deploy port is 9090");
-        let items = store
-            .recall_deps(RecallScope::project())
-            .search_transcript(None, "beta deploy port", 5);
+        let items = store.recall_deps(RecallScope::project()).search_transcript(
+            None,
+            "beta deploy port",
+            5,
+        );
         let item = items
             .iter()
             .find(|item| item.id == "u1")
