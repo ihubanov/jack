@@ -295,11 +295,15 @@ fn parse_narrated_marker(text: &str, start: usize) -> Option<NarratedMarker> {
             && rest[4..].starts_with(BAR)
         {
             i += BAR.len_utf8() + "DSML".len() + BAR.len_utf8();
+            // The namespace spelling carries a space before the name: `|DSML| parameter`. Scoped
+            // to the BAR spelling on purpose: a general skip would let `<antml: invoke>` (a space
+            // right after the `antml:` prefix) parse where it never did before — widening a fix
+            // whose whole value is narrowness. `< invoke>` already parsed at base, via the
+            // unconditional post-`<` skip above.
+            while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
+                i += 1;
+            }
         }
-    }
-    // The namespace spelling carries a space before the name: `|DSML| parameter`.
-    while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
-        i += 1;
     }
     let name_start = i;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -329,6 +333,11 @@ fn parse_narrated_marker(text: &str, start: usize) -> Option<NarratedMarker> {
 /// Prose *outside* a marker fails this test — including prose that quotes one, e.g. `the tag is
 /// </calls>` — so an ordinary answer that mentions markup is never withheld. Whitespace alone
 /// also fails (that is the blank-reply case, #384).
+///
+/// The marker depth must also be balanced at the end: an opener with no matching close would
+/// otherwise swallow every later character as "inside the body", so a truncated narration would
+/// hide the model's real answer and, if reproduced, end the turn blank. Requiring a level end
+/// shows that fragment as text instead — both recorded witnesses land at depth 0.
 pub(crate) fn is_bare_marker_reply(text: &str) -> bool {
     let mut i = 0;
     let mut saw_marker = false;
@@ -350,7 +359,8 @@ pub(crate) fn is_bare_marker_reply(text: &str) -> bool {
         }
         i += ch.len_utf8();
     }
-    saw_marker
+    // A balanced end state (see the doc comment): an unclosed opener is shown, not swallowed.
+    saw_marker && depth == 0
 }
 
 #[cfg(test)]
@@ -480,6 +490,24 @@ mod tests {
         assert!(!is_bare_marker_reply(
             "This reply carries a <\u{FF5C}DSML\u{FF5C} parameter> marker."
         ));
+    }
+
+    #[test]
+    fn an_unclosed_marker_does_not_swallow_the_answer() {
+        // #417 (a): a truncated narration must not hide the model's real answer. The opener has no
+        // matching close, so the depth ends unbalanced and the fragment is shown as text rather
+        // than withheld — a shown truncated marker beats a swallowed answer retried into a blank
+        // turn.
+        assert!(!is_bare_marker_reply(
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"cancel\" string=\"true\">yes, the fix is in."
+        ));
+    }
+
+    #[test]
+    fn the_namespace_space_is_only_accepted_after_the_ff5c_bars() {
+        // #417 (b): the whitespace skip before the name is scoped to the U+FF5C spelling, so a
+        // space right after the `antml:` prefix stays prose — as it was before this fix.
+        assert!(!is_bare_marker_reply("<antml: invoke>"));
     }
 
     #[test]

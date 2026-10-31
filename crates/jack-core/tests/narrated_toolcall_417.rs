@@ -24,7 +24,8 @@ const RECORDED_REPLY: &str = "\n</ invoke>\n</calls>";
 /// Two properties the occurrence-2 reply above does not have: the namespace is spelled between
 /// U+FF5C fullwidth bars, and the `<parameter>` **body holds prose** — so neither the ASCII name
 /// scan nor a "whitespace-only body" rule can see it. The model narrated a cancelled call.
-const RECORDED_REPLY_FF5C: &str = "<\u{FF5C}DSML\u{FF5C} parameter name=\"cancel\" string=\"true\">\
+const RECORDED_REPLY_FF5C: &str =
+    "<\u{FF5C}DSML\u{FF5C} parameter name=\"cancel\" string=\"true\">\
      The user interrupted the tool calls.</\u{FF5C}DSML\u{FF5C} parameter>\n\
      </\u{FF5C}DSML\u{FF5C} invoke>\n\
      </\u{FF5C}DSML\u{FF5C} calls>";
