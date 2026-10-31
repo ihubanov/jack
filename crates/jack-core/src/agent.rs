@@ -134,6 +134,13 @@ pub struct AgentConfig {
     /// ([`Agent::with_verify_judge`]) because it is not comparable. Default **off**: the turn path
     /// is byte-identical until a caller or the environment turns it on.
     pub verify: crate::verify::VerificationSettings,
+    /// The model's **context window** in tokens (#385). The dynmem fold derives its **in-turn**
+    /// limits from it ([`jack_dynmem::FoldLimits::for_window`]: the verbatim tail is trimmed at a
+    /// quarter of the window and the fold engages at half), so a wide-window model keeps a working
+    /// turn verbatim while a narrow one still folds tightly. `None` (the default) uses
+    /// [`jack_dynmem::DEFAULT_CONTEXT_WINDOW`], the window the rest of Jack already assumes; a
+    /// caller that knows the model's real window sets it here.
+    pub context_window: Option<usize>,
 }
 
 impl AgentConfig {
@@ -163,6 +170,7 @@ impl Default for AgentConfig {
             resident_stats_kib: None,
             dispatch: DispatchSettings::default(),
             verify: crate::verify::VerificationSettings::default(),
+            context_window: None,
         }
     }
 }
@@ -3199,7 +3207,13 @@ impl Agent {
             return (messages.to_vec(), false);
         };
         let tokens = history_tokens(messages);
-        let limits = jack_dynmem::FoldLimits::default();
+        // #385: the in-turn limits scale with the model's context window (tail at a quarter, fold
+        // at half), so a wide-window model does not fold away the reads its current turn needs.
+        let limits = jack_dynmem::FoldLimits::for_window(
+            self.config
+                .context_window
+                .unwrap_or(jack_dynmem::DEFAULT_CONTEXT_WINDOW),
+        );
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
             self.set_prefix_ids(thread, Vec::new());
             return (messages.to_vec(), false);
@@ -10384,6 +10398,9 @@ mod tests {
         // grows by one assistant tool_use + one fat tool result per round.
         const TURNS: u32 = 10;
         const ROUNDS: u32 = 4;
+        // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap
+        // (`for_window(32_000)`), independent of the shipped default window.
+        const WINDOW: usize = 32_000;
         let big = "x".repeat(2_400); // ~600 estimated tokens per tool result
         let mut provider = StubProvider::new(Quirks::VANILLA);
         for turn in 0..TURNS {
@@ -10411,6 +10428,7 @@ mod tests {
                 model: "stub-model".into(),
                 max_turns: Some(ROUNDS + 1),
                 session_id: Some("sess-220".into()),
+                context_window: Some(WINDOW),
                 ..Default::default()
             },
         )
@@ -10478,8 +10496,9 @@ mod tests {
             }
         }
 
+        let budget = jack_dynmem::FoldLimits::for_window(WINDOW).budget;
         assert!(
-            transcript > jack_dynmem::DEFAULT_BUDGET,
+            transcript > budget,
             "the transcript must grow past the budget for the fold to be exercised (got {transcript})"
         );
         assert!(
@@ -10490,10 +10509,9 @@ mod tests {
         // BOUNDED, not monotone: every folded request stays under the trigger budget even though the
         // transcript has grown well past it.
         assert!(
-            folded.iter().all(|t| *t <= jack_dynmem::DEFAULT_BUDGET),
-            "post-fold requests must stay bounded (max={:?}, budget={})",
-            folded.iter().max(),
-            jack_dynmem::DEFAULT_BUDGET
+            folded.iter().all(|t| *t <= budget),
+            "post-fold requests must stay bounded (max={:?}, budget={budget})",
+            folded.iter().max()
         );
         // The last sent request is folded far below the full transcript it came from.
         let last = *sent.last().unwrap();
@@ -10555,6 +10573,8 @@ mod tests {
 
         const READS: u32 = 12;
         const BODY: &str = "REPORT-BODY-7f3c";
+        // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+        const WINDOW: usize = 32_000;
         // ~5,000 estimated tokens per read: one is over half the 8,000-token cap, two are over it.
         let big = format!("{BODY} {}", "x".repeat(20_000));
 
@@ -10587,6 +10607,7 @@ mod tests {
                 model: "stub-model".into(),
                 max_turns: Some(READS + 1),
                 session_id: Some("sess-333".into()),
+                context_window: Some(WINDOW),
                 ..Default::default()
             },
         )
@@ -10625,7 +10646,7 @@ mod tests {
             .expect("stub turn runs");
 
         assert!(
-            history_tokens(&result.messages) > jack_dynmem::DEFAULT_BUDGET,
+            history_tokens(&result.messages) > jack_dynmem::FoldLimits::for_window(WINDOW).budget,
             "the turn must outgrow the fold budget for the cap to be exercised"
         );
 
@@ -10820,6 +10841,7 @@ mod tests {
                 model: "stub-model".into(),
                 max_turns: Some(20),
                 session_id: Some("sess-339".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -11058,6 +11080,7 @@ mod tests {
                 model: "stub-model".into(),
                 max_turns: Some(20),
                 session_id: Some("sess-339-ledger".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -11185,6 +11208,8 @@ mod tests {
 
         const READS: u32 = 12;
         const BODY: &str = "SUB-REPORT-9a1";
+        // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+        const WINDOW: usize = 32_000;
         // ~1,500 estimated tokens per read: twelve of them take the transcript well past the
         // 16,000-token budget, so the fold has real `older` to replace.
         let big = format!("{BODY} {}", "x".repeat(6_000));
@@ -11218,6 +11243,7 @@ mod tests {
                 max_turns: Some(READS + 1),
                 session_id: Some("sess-shared".into()),
                 agent_id: Some("agent-7".into()),
+                context_window: Some(WINDOW),
                 ..Default::default()
             },
         )
@@ -11239,7 +11265,7 @@ mod tests {
             .expect("stub turn runs");
 
         assert!(
-            history_tokens(&result.messages) > jack_dynmem::DEFAULT_BUDGET,
+            history_tokens(&result.messages) > jack_dynmem::FoldLimits::for_window(WINDOW).budget,
             "the child's turn must outgrow the fold budget, or the bound below is vacuous"
         );
         let transcript_tokens = history_tokens(&result.messages);
@@ -11285,7 +11311,7 @@ mod tests {
         // bounds the in-flight window; the fold is what keeps this from tracking the transcript.
         let request_tokens = history_tokens(&last.messages);
         assert!(
-            request_tokens <= jack_dynmem::DEFAULT_BUDGET,
+            request_tokens <= jack_dynmem::FoldLimits::for_window(WINDOW).budget,
             "the folded sub-agent request must stay under the fold budget: got {request_tokens} \
              tokens for a {transcript_tokens}-token transcript"
         );
@@ -11438,6 +11464,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-221".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -11544,6 +11571,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-222".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12048,6 +12076,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-s4".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12130,6 +12159,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-324".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12229,6 +12259,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-s4p".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12294,6 +12325,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-201".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12442,6 +12474,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-419".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12604,6 +12637,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-201-verbatim".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12711,6 +12745,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-201-tail".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12789,6 +12824,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-201-once".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12840,6 +12876,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-201-key".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
@@ -12924,6 +12961,7 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-s4r".into()),
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )

@@ -56,7 +56,8 @@ the supervisor's own text in L64, not from the file's metadata).
 | L93 | 17:52:50 | the final answer is the answer to **L3** ("1) `sage_backlog` **works** now …") |
 
 Total message content across the transcript is 267,988 characters (≈67k tokens), well above the
-fold budget of 16,000 (`virtualize.rs` `DEFAULT_BUDGET`), so the fold engaged during this turn.
+fold budget of 16,000 (`virtualize.rs` `DEFAULT_BUDGET` at `a0e8ed48`; the constant is now derived
+from the model's context window — half of it — under #385), so the fold engaged during this turn.
 
 ## §3 Measured negative — the JSONL does not persist request bodies
 
