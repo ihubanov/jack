@@ -76,7 +76,7 @@ import json, os, sys, urllib.error, urllib.request
 sent = sys.argv[1]
 out = {"sentinel": False, "pid": None, "alive": False, "state": None,
        "required": None, "height": None, "attachers": None,
-       "ready_status": None, "voter": None}
+       "ready_status": None, "voter": None, "answered": False}
 try:
     with open(sent) as fh:
         doc = json.load(fh)
@@ -115,6 +115,7 @@ def get(url):
 
 addr = doc.get("addr")
 body = get("http://%s/ready" % addr) if isinstance(addr, str) else None
+out["answered"] = body is not None
 if body is not None:
     v = body.get("vendored_agent") or {}
     out["required"] = v.get("required")
@@ -805,7 +806,14 @@ while :; do
         # is still live at this point; if it does not, the block reads `absent`, never "off".
         pv="$(probe_node)"
         pst="$(pfield "$pv" ready_status)"
-        printf '  node.ready: status=%s voter=%s\n' "${pst:-none}" "$(voter_line "$pv")" >&2
+        if [ "$(pfield "$pv" answered)" = "False" ]; then
+            # #364: no `/ready` answer at all — the node was not running when this probed. Printing
+            # `voter=absent` here once read as "the node has no auto-voter" (job 141023), which is
+            # the wrong diagnosis: a node that does not answer says NOTHING about its voter.
+            printf '  node.ready: UNOBSERVABLE — no /ready answer (the node was not running; says NOTHING about its voter)\n' >&2
+        else
+            printf '  node.ready: status=%s voter=%s\n' "${pst:-none}" "$(voter_line "$pv")" >&2
+        fi
         probe_sage_db
         probe_node_identity
         die "B ACTIVATION" "the committed record NEVER surfaced from recall within ${elapsed}s (${attempt} attempt(s), bound ${RECALL_BOUND}s) — a store that cannot be read back inside a bounded window is the silent drop #364 reports"

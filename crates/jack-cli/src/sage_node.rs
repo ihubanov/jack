@@ -35,6 +35,15 @@
 //!   the node running until the node itself reports the companion admitted; the node's own
 //!   pending-plan pump advances the chain with no client attached. The hold is bounded by
 //!   [`SETUP_CAP_SECS`] and every not-yet-active turn reports the node's real block height.
+//! - **The hold also covers the vote, not just the climb (#364).** The instant app-v24 activates
+//!   the setup hold ends, so the very turn that stored a memory stopped the node — and the node's
+//!   own memory auto-voter (2 s poll) never got a live chain to vote in. The row stayed `proposed`,
+//!   recall's `status='committed'` filter hid it, and every later short process cold-booted a node
+//!   that died before its first poll (job 141023: `votes=(0,'')`, `voter=absent` because there was
+//!   no node to answer). The last attacher therefore also leaves the node running while the
+//!   node's OWN `/ready` voter block reports a proposed backlog it can still drain. Bounded by
+//!   [`VOTE_HOLD_CAP_SECS`] from the FIRST hold, so a backlog that can never drain cannot pin the
+//!   node's ports.
 //! - **A dead attacher's claim AGES OUT.** Liveness is `pid` **plus** `starttime` (Linux
 //!   `/proc/<pid>/stat` field 22; macOS the Mach process start time, #357 S3), so a RECYCLED pid
 //!   never counts and a Jack that was **SIGKILLed** — which runs no
@@ -608,6 +617,13 @@ pub(crate) const STARTUP_GRACE_MSG: &str = "SAGE is still starting (one-time, ~1
 /// activate.
 const SETUP_CAP_SECS: u64 = 30 * 60;
 
+/// How long the teardown may keep a node alive so its OWN voter can drain memories this turn just
+/// committed (#364). The voter polls every 2 s (`internal/voter/voter.go`, `PollInterval`) and a
+/// vote needs a block, so a drain needs seconds — not minutes. The cap exists because a backlog
+/// that can NEVER drain (a config-disabled voter, or legacy `proposed` rows the app refuses to
+/// vote) must not pin the node's four ports indefinitely.
+const VOTE_HOLD_CAP_SECS: u64 = 5 * 60;
+
 /// Probe timeout for the two loopback reads. Both are tiny JSON answers from the node Jack started;
 /// a slow answer is "not observable", never a reason to hang a turn.
 const SETUP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -801,6 +817,59 @@ fn first_setup_pending(home: &Path) -> Option<SetupProgress> {
 /// one, and the message must stop claiming otherwise.
 fn setup_window_open(bootstrap_at: u64, now: u64) -> bool {
     now.saturating_sub(bootstrap_at) < SETUP_CAP_SECS
+}
+
+/// The node's own `voter` block from `GET /ready` (#364) — the per-tick snapshot
+/// `internal/voter` mirrors into `internal/metrics` `VoterStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoterStatus {
+    running: bool,
+    checked: bool,
+    pending_proposed: u64,
+}
+
+/// The `voter` block inside a `GET /ready` body. `None` when the body carries no block: a node
+/// that does not report its voter says NOTHING about it, so the caller must not read that as
+/// "idle". Job 141023 is exactly this trap — its `voter=absent` line was printed while no node
+/// was answering at all, and it read as "the auto-voter is missing".
+fn parse_voter_block(body: &serde_json::Value) -> Option<VoterStatus> {
+    let v = body.get("voter")?.as_object()?;
+    Some(VoterStatus {
+        running: v.get("running").and_then(serde_json::Value::as_bool)?,
+        checked: v
+            .get("checked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        pending_proposed: v
+            .get("pending_proposed")
+            .and_then(serde_json::Value::as_u64)?,
+    })
+}
+
+/// Ask Jack's node whether it still has proposed memories its own voter can commit. `None` is
+/// UNOBSERVABLE (no sentinel/address, the node did not answer, or a body with no voter block) —
+/// never "drained".
+fn pending_votes(home: &Path) -> Option<VoterStatus> {
+    let sentinel = read_sentinel_json(home)?;
+    let addr = sentinel.get("addr").and_then(serde_json::Value::as_str)?;
+    parse_voter_block(&http_get_json(addr, "/ready", SETUP_PROBE_TIMEOUT)?)
+}
+
+/// Whether the last attacher's teardown must LEAVE the node running so its own voter can finish
+/// (#364), given the node's voter block and when a vote hold already began (`None` = start one).
+///
+/// All three must hold: the voter is running, it has taken at least one tick (`checked` — before
+/// that, `pending_proposed` is an unread default, not a measurement), and something is proposed.
+/// The cap is what keeps a backlog that can NEVER drain from pinning the node's four ports.
+fn should_hold_for_votes(voter: Option<&VoterStatus>, hold_since: Option<u64>, now: u64) -> bool {
+    let Some(v) = voter else { return false };
+    if !(v.running && v.checked && v.pending_proposed > 0) {
+        return false;
+    }
+    match hold_since {
+        None => true,
+        Some(at) => now.saturating_sub(at) < VOTE_HOLD_CAP_SECS,
+    }
 }
 
 /// #335/#364: is the companion still waiting for app-v24 activation? True only for a node Jack
@@ -1360,12 +1429,27 @@ fn into_object(v: serde_json::Value) -> serde_json::Map<String, serde_json::Valu
     }
 }
 
+/// Drop this process's claim but KEEP the node and its sentinel (#364's two teardown holds): the
+/// setup hold leaves the climb running, the vote hold leaves the voter running. `vote_hold_since`
+/// is written only for the vote hold, so its budget is measured from the FIRST hold and a later
+/// teardown cannot restart the clock by forgetting it.
+fn hold_node(home: &Path, v: serde_json::Value, vote_hold_since: Option<u64>) {
+    let mut obj = into_object(v);
+    obj.insert("attachers".into(), serde_json::Value::Array(Vec::new()));
+    if let Some(at) = vote_hold_since {
+        obj.insert("vote_hold_since".into(), serde_json::Value::from(at));
+    }
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(obj));
+}
+
 /// Stop Jack's node on the LAST attacher's exit, and remove the sentinel (#218 item 1).
 ///
 /// A no-op unless THIS process attached ([`ensure`]). Under the start lock it drops this process's
 /// own claim, prunes claims whose process has exited, and — **only if no live attacher remains** —
 /// stops the node (reaping it with `kill` + `wait` when this process started it) and removes the
-/// sentinel. It never fires while another live instance still uses the node.
+/// sentinel — EXCEPT while the node is still in first-time setup or its own voter still has a
+/// backlog to drain (#364), where the claim is dropped and the node is left running instead. It
+/// never fires while another live instance still uses the node.
 ///
 /// Called once from `main` after the session ends. A Jack that is **SIGKILLed** runs no hook at
 /// all; its claim then ages out via [`live_attachers`] and the node is reclaimable by the next
@@ -1395,11 +1479,24 @@ pub(crate) fn detach_on_exit() {
         // next turn attaches to the same brain. Normal teardown resumes the moment the node reports
         // the companion admitted (or the setup cap expires, or the node stops answering).
         if first_setup_pending(&home).is_some() {
-            let mut obj = into_object(v);
-            obj.insert("attachers".into(), serde_json::Value::Array(Vec::new()));
-            let _ = write_sentinel_json(&home, &serde_json::Value::Object(obj));
             // This process is exiting; the child was spawned stdio-null with no parent-death
             // signal (#260), so it survives on its own until the next attacher's exit.
+            hold_node(&home, v, None);
+            return;
+        }
+        // #364, the second hold: app-v24 has activated, so the node's OWN memory auto-voter can
+        // commit what this turn just stored — but it polls every 2 s, and stopping the node the
+        // instant this process exits leaves it nothing to vote in. A recall seconds later then
+        // cold-boots one node per attempt, each shorter-lived than a single poll tick, so the row
+        // strands at `proposed` and the read-back's `status='committed'` filter hides it (job
+        // 141023: `row=(..., 'proposed', ...)`, `votes=(0,'')`, and the node already gone when
+        // the gate probed it). Keep the node up while its voter reports a backlog it can drain.
+        let now = unix_now();
+        let hold_since = v
+            .get("vote_hold_since")
+            .and_then(serde_json::Value::as_u64);
+        if should_hold_for_votes(pending_votes(&home).as_ref(), hold_since, now) {
+            hold_node(&home, v, Some(hold_since.unwrap_or(now)));
             return;
         }
         stop_locked(&home, &v);
@@ -2304,6 +2401,90 @@ mod tests {
             msg.to_ascii_lowercase().contains("not stored"),
             "the wait must say the memory was NOT stored, got {msg:?}"
         );
+    }
+
+    /// #364: the voter block is the pinned node's own `VoterStatus` (`internal/metrics/health.go`
+    /// → `internal/voter/voter.go`), and a body WITHOUT it must read as unobservable, never as
+    /// "the voter is idle". That misread is what made job 141023's `voter=absent` look like a
+    /// missing auto-voter when the node itself was not answering.
+    #[test]
+    fn the_voter_block_is_read_from_ready_and_never_invented() {
+        let reported = serde_json::json!({
+            "status": "ready",
+            "vendored_agent": {"checked": true, "required": true, "ok": true, "state": "ready"},
+            "voter": {"checked": true, "running": true, "validator_id": "ab12cd34",
+                      "last_vote_unix": 0, "pending_proposed": 1,
+                      "oldest_proposed_age_seconds": 61.2},
+        });
+        assert_eq!(
+            parse_voter_block(&reported),
+            Some(VoterStatus {
+                running: true,
+                checked: true,
+                pending_proposed: 1
+            })
+        );
+
+        // The 141023 shape: the node answered nothing at all, so the gate printed `voter=absent`.
+        let no_block = serde_json::json!({"status": "ready"});
+        assert_eq!(parse_voter_block(&no_block), None);
+        // A block that never took a tick reports no measurement — checked=false is not "idle".
+        let unticked = serde_json::json!({
+            "voter": {"checked": false, "running": true, "validator_id": "ab12cd34",
+                      "last_vote_unix": 0, "pending_proposed": 0},
+        });
+        assert_eq!(
+            parse_voter_block(&unticked),
+            Some(VoterStatus {
+                running: true,
+                checked: false,
+                pending_proposed: 0
+            })
+        );
+    }
+
+    /// #364: the teardown holds ONLY for a voter that is running, has taken a tick, and reports a
+    /// proposed backlog. Every one of those missing must fall back to the ordinary stop, or a node
+    /// with a config-disabled voter (or no voter block at all) would be held open forever.
+    #[test]
+    fn the_vote_hold_requires_a_running_ticked_voter_with_a_backlog() {
+        let running = |checked, pending_proposed| VoterStatus {
+            running: true,
+            checked,
+            pending_proposed,
+        };
+        assert!(should_hold_for_votes(Some(&running(true, 1)), None, 1_000));
+        assert!(!should_hold_for_votes(None, None, 1_000));
+        assert!(!should_hold_for_votes(Some(&running(false, 1)), None, 1_000));
+        assert!(!should_hold_for_votes(Some(&running(true, 0)), None, 1_000));
+        let disabled = VoterStatus {
+            running: false,
+            checked: false,
+            pending_proposed: 0,
+        };
+        assert!(!should_hold_for_votes(Some(&disabled), None, 1_000));
+    }
+
+    /// #364: the hold is measured from the FIRST hold, so a backlog that can never drain (an app
+    /// that refuses legacy `proposed` rows) stops pinning the node's four ports after the cap.
+    #[test]
+    fn the_vote_hold_is_bounded_from_the_first_hold() {
+        let v = VoterStatus {
+            running: true,
+            checked: true,
+            pending_proposed: 3,
+        };
+        assert!(should_hold_for_votes(Some(&v), Some(1_000), 1_000));
+        assert!(should_hold_for_votes(
+            Some(&v),
+            Some(1_000),
+            1_000 + VOTE_HOLD_CAP_SECS - 1
+        ));
+        assert!(!should_hold_for_votes(
+            Some(&v),
+            Some(1_000),
+            1_000 + VOTE_HOLD_CAP_SECS
+        ));
     }
 
     /// #364: the readiness shapes are the pinned node's own, lifted from its source
