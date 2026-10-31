@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -789,24 +790,23 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
     **Arm A** (#337): the current user message is present **verbatim as a user-role text block** in
     the last request. A run whose fold did not engage is a failure, not a pass — and the fold is
     witnessed by the request shape (the stub saw `tool_rounds + 1` requests, and the last one no
-    longer carries every earlier message), never by the recalled block: #407 slice 2 folds an
-    EMPTY recalled set on a fresh HOME by design.
+    longer carries every earlier message), never by the recalled block alone.
 
-    **Arm B** is split by what this surface can honestly measure. A single-turn run has exactly one
-    prompt — the live ask — so a *positive* "an older prompt is marked past" cannot be witnessed
-    here; that positive lives in `crates/jack-core/src/agent.rs`
-    (`an_older_prompt_is_marked_past_and_the_live_ask_is_not`). What this driver can check is the
-    guard: the live ask's own bullet must never carry the past literal. Three outcomes, all printed
-    to the job trace (a JSON field nobody greps is not measurable):
+    **Arm B** (#337/#407) is measured in both directions when the fixture names a ``wire.seed_prompt``
+    (the earlier objective). The seed is written by one short warm-up turn in a fresh session, and
+    the measured turn resumes that session: the store then serves a genuinely older prompt, the fold
+    has a prefix to replace `older` with (invariant 3), and the recalled block must mark the older
+    prompt as history while the live ask — which the request-side fence keeps out — never appears in
+    it. Without a seed the surface has exactly one prompt and can only report which outcome it
+    reached; that state is a printed line, never a pass:
 
-    * ``arm B: exercised (positive)`` — some bullet carries the literal;
+    * ``arm B: exercised (positive)`` — the older prompt's bullet carries the literal;
     * ``arm B: exercised (fail-closed)`` — a bullet is exactly the live ask and carries no literal;
     * ``arm B: not exercised (no pin bullet in this run)`` — no bullet is the live ask at all.
 
-    The third is the honest state when the objective tier pins nothing: the tier's judge is dialled
-    at ``JACK_JUDGE_URL``, which this driver pins to a **closed loopback port**, so the outcome never
-    depends on whether a judge service happens to be listening on the default 127.0.0.1:8791 (that
-    ambient dependency is filed as its own issue, #347).
+    The judge is dialled at ``JACK_JUDGE_URL``, which this driver pins to a **closed loopback port**,
+    so the outcome never depends on whether a judge service happens to be listening on the default
+    127.0.0.1:8791 (that ambient dependency is filed as its own issue, #347).
     """
     wire = meta["wire"]
     prompt = wire["prompt"]
@@ -831,39 +831,100 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
         else:
             tool_args = json.loads(json.dumps(tool_args).replace("$WIRE_FILE", str(work / "read-target.txt")))
 
-        stub = _WireStub(rounds, tool_name, tool_args, final_text)
-        stub.start()
-        env = dict(os.environ)
-        env.update(
-            {
-                "JACK_CONFIG_DIR": str(cfg),
-                "HOME": str(home),
-                "JACK_BASE_URL": f"http://127.0.0.1:{stub.port}",
-                "JACK_API_KEY": "wire-stub-key",
-                "JACK_MODEL": "wire-stub-model",
-                "JACK_PROVIDER": "anthropic-wire",
-                # Determinism, not luck: the objective tier's judge resolves its own URL
-                # (`DEFAULT_JUDGE_URL` = 127.0.0.1:8791), NOT `JACK_BASE_URL`. Left unset, whether
-                # this run produces pin bullets depends on an ambient service being up, and a
-                # case's status would be decided by the machine. A closed loopback port makes the
-                # judge fail fast and deterministically (connection refused), leaving the tier
-                # armed in its production shape but pinning nothing — see issue #347.
-                "JACK_JUDGE_URL": "http://127.0.0.1:1",
-            }
-        )
-        # A fresh scratch cwd is untrusted on first run; record the trust so the turn can run.
+        def wire_env(port: int) -> dict:
+            env = dict(os.environ)
+            env.update(
+                {
+                    "JACK_CONFIG_DIR": str(cfg),
+                    "HOME": str(home),
+                    "JACK_BASE_URL": f"http://127.0.0.1:{port}",
+                    "JACK_API_KEY": "wire-stub-key",
+                    "JACK_MODEL": "wire-stub-model",
+                    "JACK_PROVIDER": "anthropic-wire",
+                    # Determinism, not luck: the objective tier's judge resolves its own URL
+                    # (`DEFAULT_JUDGE_URL` = 127.0.0.1:8791), NOT `JACK_BASE_URL`. Left unset,
+                    # whether this run produces pin bullets depends on an ambient service being up,
+                    # and a case's status would be decided by the machine. A closed loopback port
+                    # makes the judge fail fast and deterministically (connection refused), leaving
+                    # the tier armed in its production shape but pinning nothing — see issue #347.
+                    "JACK_JUDGE_URL": "http://127.0.0.1:1",
+                }
+            )
+            return env
+
+        # A fresh scratch cwd is untrusted on first run; record the trust so the turns can run.
+        # Port 1 (the closed judge port) is all the trust command needs: it makes no model call.
         subprocess.run(
             [bin_path, "--trust-workspace"],
             cwd=work,
-            env=env,
+            env=wire_env(1),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=60,
         )
+
+        # ---- the earlier objective (#337/#407) ----------------------------------------------
+        # A fresh HOME drains the transcript store, so a single-turn run can recall nothing but
+        # its own live ask — which the request-side fence discards — leaving the fold with no
+        # prefix to hang `older` on (invariant 3: never drop `older` without a replacement). The
+        # fold then legitimately does not engage, and the case would red for want of a *scenario*,
+        # not for a defence. So the fixture opens a session with one short seed turn (the earlier
+        # brief), and the measured turn resumes that session: the store now serves a genuinely
+        # older prompt, exactly as the 05:23Z J1 witness had it. Session scope stays the
+        # production default; nothing here widens recall.
+        seed_prompt = wire.get("seed_prompt")
+        seed_session: str | None = None
+        if isinstance(seed_prompt, str) and seed_prompt:
+            seed_session = str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"jack-conformance-wire-seed/{Path(meta_path).name}"
+                )
+            )
+            warm = _WireStub(0, tool_name, tool_args, final_text)
+            warm.start()
+            try:
+                subprocess.run(
+                    [
+                        bin_path,
+                        "-p",
+                        seed_prompt,
+                        "--no-guardrails",
+                        "--session-id",
+                        seed_session,
+                    ],
+                    cwd=work,
+                    env=wire_env(warm.port),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                )
+            finally:
+                warm.stop()
+            store = cfg / "dynmem" / "chunks.jsonl"
+            if not store.is_file() or seed_prompt.strip() not in store.read_text(
+                "utf-8", "replace"
+            ):
+                # Not a pass: without the seed the older-prompt arm is unmeasured, and a fold that
+                # never engaged would be graded as if the guard had been exercised.
+                return (
+                    False,
+                    [
+                        "the seed turn did not reach the dynmem store "
+                        f"({store}): the earlier-objective arm is unmeasured, not green"
+                    ],
+                )
+
+        stub = _WireStub(rounds, tool_name, tool_args, final_text)
+        stub.start()
+        env = wire_env(stub.port)
+        main_argv = [bin_path, "-p", prompt, "--no-guardrails"]
+        if seed_session is not None:
+            main_argv += ["--resume", seed_session]
         try:
             subprocess.run(
-                [bin_path, "-p", prompt, "--no-guardrails"],
+                main_argv,
                 cwd=work,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -932,9 +993,9 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
                 f"{len(blocks)} text block(s))"
             )
 
-        # ---- arm B (#337): the guard that the past marker never lands on the live ask. ----
-        # The positive half ("an older prompt carries the marker") is the Rust test's job; this
-        # surface can only see one prompt, so it states which of the three outcomes it reached.
+        # ---- arm B (#337/#407): the live ask must never render as history, and an older prompt
+        # must be marked as history. With a seeded earlier objective this surface can measure BOTH
+        # directions; without one it can only state which of the three outcomes it reached.
         past_literal = (meta.get("expect") or {}).get("recalled_past_literal")
         if isinstance(past_literal, str) and past_literal:
             bullets = [
@@ -952,7 +1013,28 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
                     f"({past_literal!r}), so the model is told its current instruction is past: "
                     f"{ask_marked[0][:160]}"
                 )
-            if marked:
+            if seed_session is not None:
+                # Both directions, now that an earlier objective exists: the fence must have kept
+                # the live ask out of the recalled block entirely, and the older prompt must be in
+                # it carrying the marker.
+                if ask_bullets:
+                    problems.append(
+                        "arm B: the live ask is rendered inside the recalled block "
+                        f"({ask_bullets[0][:160]}), so a second copy of the instruction reads as "
+                        "history"
+                    )
+                if not marked:
+                    problems.append(
+                        "arm B: the seeded earlier objective does not appear as a marked history "
+                        f"bullet in the recalled block ({len(bullets)} bullet(s)); the guard is "
+                        "unmeasured, not green"
+                    )
+                else:
+                    print(
+                        "arm B: exercised (positive) — the older prompt carries the past marker and "
+                        "the live ask is not in the recalled block"
+                    )
+            elif marked:
                 print(
                     "arm B: exercised (positive) — an older prompt bullet carries the past marker"
                 )
