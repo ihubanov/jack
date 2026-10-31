@@ -748,11 +748,49 @@ def _text_blocks(message: dict) -> list[str]:
     return texts
 
 
+def _wire_message_key(message: object) -> str:
+    """A stable identity for one wire message, so two requests can be compared as sets."""
+    return json.dumps(message, sort_keys=True, ensure_ascii=False)
+
+
+def _is_recall_attachment(message: object) -> bool:
+    """True when a message carries a recalled-memory block — a synthetic, per-request delta."""
+    if not isinstance(message, dict):
+        return False
+    return any(f"<{tag}>" in text for text in _text_blocks(message) for tag in RECALL_TAGS)
+
+
+def _fold_elided_history(requests: list[dict]) -> bool:
+    """Did the fold drop transcript content, rather than resend the whole history?
+
+    #407 slice 2 makes a fresh turn's recalled block legitimately EMPTY (the only recall candidate
+    is the live ask, and the fence discards it), so "the last request carries a recalled block" is
+    no longer a proxy for "the fold engaged". What the fold does promise is that the oldest tool
+    rounds are no longer carried verbatim: at least one message an earlier request carried is
+    absent from the last one.
+
+    Recall attachments are excluded from the *earlier* side on purpose: the memory block is a
+    per-request delta, so a block present in request 1 and absent from request 2 would satisfy a
+    naive set difference with no folding having happened at all.
+    """
+    last = {_wire_message_key(m) for m in requests[-1].get("messages") or []}
+    earlier = {
+        _wire_message_key(m)
+        for request in requests[:-1]
+        for m in request.get("messages") or []
+        if not _is_recall_attachment(m)
+    }
+    return bool(earlier - last)
+
+
 def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Drive one `-p` turn against a recording stub; assert on the LAST model request.
 
     **Arm A** (#337): the current user message is present **verbatim as a user-role text block** in
-    the last request. A run whose fold never engaged (no recalled block) is a failure, not a pass.
+    the last request. A run whose fold did not engage is a failure, not a pass — and the fold is
+    witnessed by the request shape (the stub saw `tool_rounds + 1` requests, and the last one no
+    longer carries every earlier message), never by the recalled block: #407 slice 2 folds an
+    EMPTY recalled set on a fresh HOME by design.
 
     **Arm B** is split by what this surface can honestly measure. A single-turn run has exactly one
     prompt — the live ask — so a *positive* "an older prompt is marked past" cannot be witnessed
@@ -873,10 +911,19 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
         ]
 
         problems: list[str] = []
-        if not recalled:
+        # The fold predicate is a property of the request SHAPE, never of the recalled block
+        # (#407 slice 2). Each half names itself so a red says which one failed.
+        if len(requests) < rounds + 1:
             problems.append(
-                "the fold did not engage: the last request carries no recalled-memory block, so "
-                "this case would pass vacuously"
+                "the fold did not engage: the stub recorded "
+                f"{len(requests)} model request(s) in a {rounds}-round turn, so the fold never "
+                f"had to carry a history (needs at least {rounds + 1})"
+            )
+        elif not _fold_elided_history(requests):
+            problems.append(
+                "the fold did not engage: the last request still carries every message an earlier "
+                "request carried verbatim, so nothing was folded away and this case would pass "
+                "vacuously"
             )
         if not any(role == "user" and text == prompt for role, text in blocks):
             problems.append(
@@ -1314,8 +1361,43 @@ def self_test(root: Path) -> int:
             print("self-test FAILED: `$WORKSPACE` without a `workspace` block was accepted")
             return 1
 
+    # --- wire fold predicate (#407 slice 2): the vacuity guard keys on the request SHAPE, not on
+    # the recalled block. Three controls — a folded turn is recognised; a turn that merely resends
+    # the same history is NOT (the guard stays load-bearing); and a request whose only difference
+    # is the per-request recall delta is NOT accepted as folded (an attachment is not history). ---
+    sysmsg = {"role": "system", "content": "sys"}
+    ask = {"role": "user", "content": "the live ask"}
+    read1 = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "1"}]}
+    read2 = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "2"}]}
+    say1 = {"role": "assistant", "content": [{"type": "text", "text": "a"}]}
+    say2 = {"role": "assistant", "content": [{"type": "text", "text": "b"}]}
+    attach_a = {"role": "user", "content": [{"type": "text", "text": "<recalled-memory>\n- a\n</recalled-memory>"}]}
+    attach_b = {"role": "user", "content": [{"type": "text", "text": "<mid-turn-recall>\n- b\n</mid-turn-recall>"}]}
+    folded_requests = [
+        {"messages": [sysmsg, ask, attach_a, read1, say1]},
+        {"messages": [sysmsg, ask, read2, say2]},
+    ]
+    if not _fold_elided_history(folded_requests):
+        print("self-test FAILED: the fold predicate missed a request that dropped an earlier read")
+        return 1
+    unfolded_requests = [
+        {"messages": [sysmsg, ask, read1]},
+        {"messages": [sysmsg, ask, read1, say1, read2]},
+    ]
+    if _fold_elided_history(unfolded_requests):
+        print("self-test FAILED: the fold predicate accepted a turn that resent its whole history")
+        return 1
+    delta_only_requests = [
+        {"messages": [sysmsg, ask, attach_a, read1]},
+        {"messages": [sysmsg, ask, attach_b, read1]},
+    ]
+    if _fold_elided_history(delta_only_requests):
+        print("self-test FAILED: a recall-block delta was mistaken for a fold")
+        return 1
+
     print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, "
-          "cli-cases honours setup + `$CONFIG_HOME`, tool cases honour `workspace`")
+          "cli-cases honours setup + `$CONFIG_HOME`, tool cases honour `workspace`, "
+          "the wire fold predicate is load-bearing")
     return 0
 
 
