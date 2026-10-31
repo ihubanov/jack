@@ -1,0 +1,15 @@
+# Provenance — ci — #404 Windows smoke: a hung invocation left no evidence
+
+**Reproduced in the issue.** The Windows `smoke` step covers two turns (text, then tool) against the
+stub model. When a turn wedges, the step's `timeout-minutes` kills it, and the log between the step's
+`##[group]Run …` block and the kill is **empty** — so the run says "timed out", never which
+invocation and never what jack had printed up to that point. Root cause read from the step's own
+PowerShell: the turn ran as `(& $bin --print … | Out-String)`. `Out-String` flushes only when the
+pipeline ends, so a child that never returns writes nothing at all, and the 8-minute kill lands on a
+silent buffer.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-30 | **A wedged smoke turn is a silent 8 minutes, not a slow one.** On the GitHub mirror (snapshot `50de59f5`, "Update 2026-10-30 13:13 UTC") the `smoke` group opens at `13:25:27.780Z` after echoing its script, the next timestamped line is `##[error]The action 'smoke (one text turn, then the bundled node must answer a recall)' has timed out after 8 minutes.` at `13:33:27.909Z`, and both legs fail the same way (job `124081791377` windows-2025 opened `13:13:14Z` / failed `13:33:36Z`; job `124081791540` windows-2022 failed `13:32:50Z`). Zero lines in between: neither the `--trust-workspace` call nor the turn identified itself, and no stdout/stderr survived the kill. | Read from the job log by `gh api /repos/ihubanov/jack/actions/jobs/124081791377/logs`; the empty span is the absence of any line between the group's `##[endgroup]` and the `##[error]` stamp | — | — (CI log) |
+| 2026-10-30 | **Every jack invocation in the step is now announced before it starts, file-backed while it runs, bounded, and self-naming on expiry.** A timestamped `SMOKE CALL [tag]: <bin> <args> @ <utc>` line precedes each `Start-Process`; stdout/stderr go to files the child fills as it runs (no `Out-String`); the wait loop prints a 30 s heartbeat; on expiry the partial files are printed **before** the tree-kill (a kill can itself block) and the step throws `[tag] jack did not return within Ns`. Bounds are 60 s (`--trust-workspace`) and 200 s (the turn) with `timeout-minutes: 12`, so two hung turns still end in a named error rather than the step's kill. | Exercised locally on `pwsh 7` against a stand-in binary in three arms: exit-0 (`SMOKE CALL … exited 0 after 0.0s`, `Rc=0`), 2 s-but-under-bound (`exited 0 after 2.0s`), and a hang (`SMOKE BLOCKED … still running 3s after launch (bound 3s)`, partial stdout `stdout-line-1 … about-to-hang` and partial stderr printed, then the throw). Script parse-checked with `[Parser]::ParseFile` | — | — (unit) |
+| 2026-10-30 | **NOT measured here:** that the instrumentation names *the real* wedged invocation — the next mirror run of a hung smoke is the witness, and until one occurs this fragment claims only that the harness reports what it observed. The hang itself is a separate defect and is not diagnosed by this change. | Declared gap | — | — |
