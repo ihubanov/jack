@@ -582,7 +582,10 @@ mod tests {
         assert!(text.contains("UNVERIFIED"), "{text}");
 
         let request = verification_report_request(VERIFICATION_BUDGET);
-        assert!(request.is_meta, "the request is harness feedback, never a cue");
+        assert!(
+            request.is_meta,
+            "the request is harness feedback, never a cue"
+        );
         let body: String = request
             .content
             .iter()
