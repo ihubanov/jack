@@ -1042,8 +1042,9 @@ pub struct Agent {
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// #373: the sub-agent read-budget latch. Set once the one-time "stop reading, produce"
-    /// instruction has ridden a request, so a child is nudged once and never every round. A lead
-    /// is never nudged, so this stays `false` on the main thread.
+    /// instruction has ridden a request, so a child is nudged once and never every round. The
+    /// lead's soft reminder is a separate latch ([`Self::lead_nudged_streak`], #385), so this
+    /// stays `false` on the main thread.
     read_budget_nudged: AtomicBool,
     /// #385: the edit-streak index the lead's soft read reminder was fired at; `usize::MAX` means
     /// no streak has been reminded yet.
@@ -5625,14 +5626,21 @@ mod tests {
         let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
         let mut history = read_only_history(budget);
         let first = request_text(&lead.request_messages(&history));
-        assert!(first.contains("<read-budget>"), "no lead reminder:\n{first}");
+        // Exactly once, not merely once-or-more: an implementation that appended the reminder twice
+        // in one round would still satisfy a `contains` check.
+        assert_eq!(
+            first.matches("<read-budget>").count(),
+            1,
+            "the lead reminder must ride once, not once per call:\n{first}"
+        );
         assert!(first.contains("hand the work to a sub-agent"), "{first}");
         assert!(first.contains("what is blocking you"), "{first}");
         // One more read: still past the soft limit, so only the latch keeps it out.
         history.extend(read_only_history(1));
         let second = request_text(&lead.request_messages(&history));
-        assert!(
-            !second.contains("<read-budget>"),
+        assert_eq!(
+            second.matches("<read-budget>").count(),
+            0,
             "the lead reminder must not ride every round:\n{second}"
         );
     }
