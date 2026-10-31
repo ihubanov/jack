@@ -57,16 +57,19 @@ def is_byjack(m):
 # was never a window for "arm, then a fresh pipeline gates it" — a terminal-green pipeline merges
 # on the PUT.
 #
-# The witness is the job SET against the DIFF, not a timestamp: the API exposes no "draft at
-# pipeline creation" flag (measured — `GET /pipelines/7665/variables` returns []). On a
-# merge_request_event pipeline the anchor's OWN `changes:` list decides whether `build` exists:
-#   * `build` PRESENT -> the anchor ran (the `run-build` label is such a case: a Draft MR with it
-#     DOES get the full release set) -> not Draft-scoped.
-#   * `build` absent, diff touches nothing the anchor lists -> correctly absent (docs/ops-only MR).
-#   * `build` absent, diff DOES touch an anchor path -> only the Draft rule could have suppressed it.
-# The list is READ from `.gitlab-ci.yml` AT THE PIPELINE'S OWN SHA — the config that actually ran —
-# never transcribed here: a copied list rots silently (#204) and the rot would show up as "arm a
-# Draft pipeline", not as a red.
+# The witness is the JOB SET, not a timestamp: the API exposes no "draft at pipeline creation" flag
+# (measured — `GET /pipelines/7665/variables` returns []). Arming requires a POSITIVE marker: at
+# least one `.release-inputs` job present in the head pipeline's job list. Such a job is never
+# created for a Draft pipeline (the anchor's first rule is `when: never`), so its presence proves
+# the pipeline was assembled under the non-Draft regime. The marker set is READ from
+# `.gitlab-ci.yml` AT THE PIPELINE'S OWN SHA — the config that actually ran — never transcribed
+# here: a copied list rots silently (#204).
+#
+# The DIFF only explains a MISSING marker (it cannot supply the witness): a docs/ops-only diff
+# yields no marker even when non-Draft, so its regime is unwitnessed and it is refused too — that
+# is the fail-closed cost of a positive witness, and the remedy is a CI-side unconditional
+# non-Draft marker job, not a looser reconciler. `run-build` on a Draft MR produces the full
+# release set, so it is armable like any other marker-bearing pipeline.
 def raw_file(path):
     r = subprocess.run(["curl", "-sk", "-m", "25", "-K", j.curl_cfg(TOKEN),
                         "%s/projects/%s%s" % (API, PROJ, path)],
@@ -130,16 +133,96 @@ def diff_touches_release_inputs(paths, patterns):
     return False
 
 
-def draft_scoped_pipeline(source, job_names, paths, patterns):
-    """'yes' | 'no' | 'unknown' — did the head pipeline run as a DRAFT pipeline?"""
-    if source != "merge_request_event":
-        return "no"          # push/tag pipelines carry no CI_MERGE_REQUEST_DRAFT: no muzzle
-    if "build" in job_names:
-        return "no"          # the anchor ran, so this pipeline was not muzzled
-    if patterns is None:
-        return "unknown"     # no `build` AND the anchor is unreadable: cannot exonerate it
-    t = diff_touches_release_inputs(paths, patterns)
-    return "unknown" if t is None else ("yes" if t else "no")
+# --- the marker-witness gate ------------------------------------------------------------------
+# The diff-based inference above can say "this ABSENCE of build is explainable", but it cannot
+# PROVE the pipeline was assembled under the non-Draft regime: a docs/ops pipeline carries no
+# release row whether it was drafted or not, so its regime is unwitnessed. So arming now requires
+# a POSITIVE witness: at least one `.release-inputs` job present in the head pipeline's job list.
+# A job under that anchor is created ONLY by a non-Draft pipeline (its first rule is
+# `when: never` on `CI_MERGE_REQUEST_DRAFT == "true"`), so its presence is proof the pipeline was
+# not muzzled. The set is READ from `.gitlab-ci.yml` at the pipeline's own sha, never transcribed.
+_RJ = {}
+
+
+def _marker_names(txt):
+    """Job NAMES that inherit `.release-inputs`: every top-level job whose block carries
+    `rules: *release-inputs` or `extends: .artifact-gate` (the one template that carries it).
+    Anchors/templates (`.foo`) are dropped — they are never real jobs. None when nothing matched."""
+    names, cur = set(), None
+    for line in (txt or "").splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            cur = line[:-1].strip()
+            continue
+        if (re.match(r"\s*rules:\s*\*release-inputs\b", line)
+                or re.match(r"\s*extends:\s*\.artifact-gate\b", line)):
+            if cur and not cur.startswith("."):
+                names.add(cur)
+    return names or None
+
+
+def release_input_markers(sha):
+    """The `.release-inputs` job-name set at `sha`; None when the config cannot be read."""
+    if sha in _RJ:
+        return _RJ[sha]
+    txt = raw_file("/repository/files/.gitlab-ci.yml/raw?ref=%s" % sha) if sha else None
+    _RJ[sha] = _marker_names(txt) if txt else None
+    return _RJ[sha]
+
+
+def head_pipeline_verdict(mr_sha, hp, job_names, markers):
+    """('ok', why) | ('refuse', why). Checks 1-3 of the required head_pipeline gate; EVERY
+    unknown refuses — an unreadable field is not a pass."""
+    if not hp or hp.get("id") is None:
+        return "refuse", "head_pipeline is ABSENT — no pipeline evidence to arm on"
+    hid, hsha, hst = hp.get("id"), hp.get("sha"), hp.get("status")
+    if not hsha or hsha != mr_sha:
+        return "refuse", ("head_pipeline %s sha=%s != MR sha=%s — an armed MWPS does not follow a "
+                          "head rewrite" % (hid, (hsha or "?")[:8], (mr_sha or "?")[:8]))
+    if hst != "success":
+        return "refuse", ("head_pipeline %s is %r, not terminal success — refusing to arm on a "
+                          "pipeline that has not run to green" % (hid, hst))
+    if job_names is None:
+        return "refuse", "head_pipeline %s job list UNREADABLE — refusing to arm blind" % hid
+    if markers is None:
+        return "refuse", ("release-inputs marker set unreadable at %s — cannot witness that the "
+                          "pipeline was non-Draft" % (hsha or "?")[:8])
+    present = sorted(set(job_names) & markers)
+    if present:
+        return "ok", "release-inputs marker present: " + ",".join(present)
+    return "refuse", ("head_pipeline %s carries NO release-inputs marker job (a non-Draft pipeline "
+                      "creates one of: %s) — the pipeline was assembled as a DRAFT pipeline"
+                      % (hid, ",".join(sorted(markers))))
+
+
+def marker_refusal_reason(iid, mr_sha, markers):
+    """Enrich the missing-marker refusal with whether the MR's diff touches the anchor: that
+    distinguishes 'certainly Draft-scoped' from 'docs/ops-only — regime unwitnessable'."""
+    base = ("head_pipeline carries NO release-inputs marker job (a non-Draft pipeline creates one "
+            "of: %s)" % ",".join(sorted(markers or [])))
+    pats = release_input_patterns(mr_sha)
+    if pats is None:
+        return base + "; release-inputs anchor unreadable at %s — cannot exonerate; refusing" \
+                      % (mr_sha or "?")[:8]
+    return base + "; " + _diff_note(iid, pats)
+
+
+def _diff_note(iid, pats):
+    ch = j.gl("/merge_requests/%s/changes" % iid)
+    if ch is None:
+        return "diff fetch FAILED — cannot show the negative, refusing (fail closed)"
+    if ch.get("overflow"):
+        return "diff is TRUNCATED (%s files) — cannot show the negative, refusing" % ch.get("changes_count")
+    rows = ch.get("changes") or []
+    paths = sorted({p for x in rows for p in (x.get("old_path"), x.get("new_path")) if p})
+    t = diff_touches_release_inputs(paths, pats)
+    if t is None:
+        return "diff matches an anchor glob this checker cannot evaluate — refusing"
+    if t:
+        return ("the diff touches a release input, so a non-Draft pipeline WOULD have created one "
+                "— this pipeline was assembled as a DRAFT pipeline")
+    return ("docs/ops-only diff yields no marker even non-Draft, so the pipeline's regime cannot be "
+            "witnessed — refusing (fail closed; an unconditional non-Draft marker job in "
+            ".gitlab-ci.yml is the CI-side fix)")
 
 
 if "--self-test" in sys.argv:
@@ -149,33 +232,39 @@ if "--self-test" in sys.argv:
     assert is_byjack({"labels": ["by-jack"]})
     assert not is_byjack({"labels": ["P1", "dogfood"]})
     assert not is_byjack({"labels": None})
-    # The Draft-scope guard, on the shapes measured today. A filter nobody watches fire is not a
-    # filter, so every arm of the decision is exercised here, including the two that must refuse.
+    # The diff-matching helper still explains a missing marker (anchor list is read at the
+    # pipeline sha, never transcribed). One unfamiliar glob is "cannot decide", never "no match".
     CRATES = ["crates/**/*", "Cargo.toml", "install.sh"]          # the anchor, abbreviated
     assert diff_touches_release_inputs(["crates/jack-core/src/dispatch.rs"], CRATES) is True
     assert diff_touches_release_inputs(["Cargo.toml"], CRATES) is True
     assert diff_touches_release_inputs(["docs/provenance/core.md"], CRATES) is False
-    # THIS MR's own diff: the ops script is not a release input, so a build-less pipeline over it
-    # must still be armable — the naive "require build in every MR pipeline" rule deadlocks here.
-    assert diff_touches_release_inputs(["ops/arm-eligible-mrs.sh"], CRATES) is False
-    # An unfamiliar glob is "cannot decide", never "no match".
     assert diff_touches_release_inputs(["a"], ["ops/*gate*.sh"]) is None
-    # !933's actual shape: MR pipeline, no `build`, diff touches crates -> refuse.
-    assert draft_scoped_pipeline("merge_request_event", ["test", "conformance"],
-                                 ["crates/jack-core/src/dispatch.rs"], CRATES) == "yes"
-    # A docs-only MR pipeline legitimately has no `build` -> arm.
-    assert draft_scoped_pipeline("merge_request_event", ["test"],
-                                 ["docs/provenance/core.md"], CRATES) == "no"
-    # A Draft MR carrying `run-build` DOES get the release set -> arm (the anchor's own escape).
-    assert draft_scoped_pipeline("merge_request_event", ["build", "sage-node"],
-                                 ["crates/x.rs"], CRATES) == "no"
-    # A push pipeline has no draft flag at all -> never judged by this guard.
-    assert draft_scoped_pipeline("push", ["test"], ["crates/x.rs"], CRATES) == "no"
-    # No `build` and the anchor unreadable -> refuse, do not guess.
-    assert draft_scoped_pipeline("merge_request_event", ["test"], ["crates/x.rs"], None) == "unknown"
-    print("SELF-TEST PASS: an MR carrying the by-jack label is refused by the train; an MR "
-          "without it is not. A head pipeline with no `build` row is refused only when the MR's "
-          "diff touches a release input (Draft-scoped), and is armable when it does not.")
+    # The marker-set parser: a job with `rules: *release-inputs` AND a `.artifact-gate` consumer
+    # are markers; a plain job is not; templates (`.foo`) are dropped.
+    YML = ("build:\n  stage: build\n  rules: *release-inputs\n"
+           "vendor-voice-gate:\n  extends: .artifact-gate\n"
+           "test:\n  script: [echo hi]\n"
+           ".artifact-gate:\n  rules: *release-inputs\n")
+    M = _marker_names(YML)
+    assert M == {"build", "vendor-voice-gate"}, M
+    # The head_pipeline gate. Every unknown refuses; only a green, sha-matched pipeline carrying a
+    # marker passes. `M` is the marker set; `HP` is a green head sha-matched to "abc".
+    HP = {"id": 7665, "status": "success", "sha": "abc"}
+    assert head_pipeline_verdict("abc", HP, ["test", "build"], M)[0] == "ok"
+    assert head_pipeline_verdict("abc", HP, ["test"], None)[0] == "refuse"        # markers unreadable
+    assert head_pipeline_verdict("abc", HP, None, M)[0] == "refuse"               # jobs unreadable
+    assert head_pipeline_verdict("def", HP, ["build"], M)[0] == "refuse"          # sha rewrite
+    assert head_pipeline_verdict("abc", dict(HP, status="running"), ["build"], M)[0] == "refuse"
+    assert head_pipeline_verdict("abc", dict(HP, status="failed"), ["build"], M)[0] == "refuse"
+    assert head_pipeline_verdict("abc", None, ["build"], M)[0] == "refuse"        # head absent
+    # !933's exact measured shape: green, sha-matched, 20 non-release jobs, no marker -> refuse,
+    # and the reason NAMES the missing marker.
+    v, why = head_pipeline_verdict("abc", HP, ["test", "conformance", "lint"], M)
+    assert v == "refuse" and "NO release-inputs marker" in why and "build" in why, why
+    print("SELF-TEST PASS: a by-jack MR is refused; an MR without the label is not. A head "
+          "pipeline is armable ONLY when it is terminal-success, sha-matched to the MR, and "
+          "carries a `.release-inputs` marker job; a green pipeline with no marker (the !933 "
+          "shape) is refused, naming the missing marker. Every unreadable field refuses.")
     raise SystemExit(0)
 
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
@@ -341,47 +430,34 @@ for m in mrs:
                              "(an MR pipeline can be green while the branch pipeline is red)"
                         % ",".join(str(x) for x in failed)))
         continue
-    head = pls[0]
-    if head.get("status") in ("skipped", "canceled"):
-        skipped.append((iid, "head pipeline %s is %s (0-job pipelines merge instantly under MWPS) "
-                             "— refusing to arm" % (head["id"], head["status"])))
+    # --- head_pipeline gate (required behaviour; incident !933 / #411) -------------------------
+    # The LIST endpoint omits `head_pipeline`, so read the single MR. Fail-closed: EVERY unreadable
+    # field refuses. The gate needs (1) a terminal-success head, (2) head_pipeline.sha == MR sha
+    # (an armed MWPS does not follow a head rewrite), and (3) at least one `.release-inputs` marker
+    # job in the job list — the POSITIVE witness that the pipeline was assembled as a non-Draft
+    # pipeline. A 20-job build/conformance/lint-only pipeline (p7665's exact shape) has no marker
+    # and is refused; its green is not the release gate no matter how clean it looks.
+    det = j.gl("/merge_requests/%s" % iid)
+    if det is None:
+        skipped.append((iid, "MR detail fetch FAILED — cannot read head_pipeline; refusing to arm "
+                             "blind"))
         continue
-    names = pipeline_job_names(head["id"])
-    if names is None:
-        skipped.append((iid, "head pipeline %s job fetch FAILED — refusing to arm blind" % head["id"]))
+    mr_sha = det.get("sha")
+    hp = det.get("head_pipeline")
+    names = pipeline_job_names(hp["id"]) if hp and hp.get("id") is not None else None
+    markers = release_input_markers(hp.get("sha")) if hp else None
+    verdict, why = head_pipeline_verdict(mr_sha, hp, names, markers)
+    if verdict != "ok":
+        # Enrich ONLY the no-marker refusal (sha+status already passed) with whether the diff
+        # explains the absence; every other refusal's reason is already specific.
+        if (hp and hp.get("id") is not None and hp.get("sha") == mr_sha
+                and hp.get("status") == "success" and names is not None
+                and markers and not (set(names) & markers)):
+            why = "head pipeline %s: %s" % (hp["id"], marker_refusal_reason(iid, mr_sha, markers))
+        skipped.append((iid, why))
         continue
-    if not names:
-        skipped.append((iid, "head pipeline %s has ZERO jobs — refusing to arm" % head["id"]))
-        continue
-    if head.get("source") == "merge_request_event" and "build" not in names:
-        # No `build` on an MR pipeline is normal for a docs/ops-only diff and a red flag for
-        # everything else. The diff decides which — see the guard's comment at the top.
-        ch = j.gl("/merge_requests/%s/changes" % iid)
-        if ch is None:
-            skipped.append((iid, "diff fetch FAILED — cannot prove the head pipeline is not "
-                                 "Draft-scoped; refusing to arm blind"))
-            continue
-        if ch.get("overflow"):
-            skipped.append((iid, "diff is TRUNCATED (%s files) — cannot prove the head pipeline "
-                                 "is not Draft-scoped; refusing to arm" % ch.get("changes_count")))
-            continue
-        rows = ch.get("changes") or []
-        paths = sorted({p for x in rows for p in (x.get("old_path"), x.get("new_path")) if p})
-        scope = draft_scoped_pipeline(head.get("source"), names, paths,
-                                      release_input_patterns(head.get("sha")))
-        if scope != "no":
-            skipped.append((iid, "head pipeline %s ran as a DRAFT pipeline (%s) — no release-inputs "
-                                 "row was ever created, so its green is not the merge gate; NOT "
-                                 "arming. Undraft creates no pipeline: POST a fresh one (or add "
-                                 "the run-build label while still Draft) and let build/install-smoke/"
-                                 "kanban-e2e run first"
-                            % (head["id"],
-                               "diff touches a release input" if scope == "yes"
-                               else "release-inputs anchor unreadable at %s"
-                                    % (head.get("sha") or "?")[:8])))
-            continue
     if DRY:
-        arm2d.append((iid, "WOULD ARM", ds))
+        arm2d.append((iid, "WOULD ARM [witness: %s]" % why, ds))
         continue
     # A decline is only worth retrying while GitLab is still COMPUTING mergeability
     # (detailed_merge_status == "checking"). Observed 2026-10-05: !159 and !161 were declined
