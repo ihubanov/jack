@@ -4491,7 +4491,7 @@ fn log_final_user_block(messages: &[Message]) {
     let trimmed = text.trim();
     let chars = trimmed.chars().count();
     let preview: String = trimmed.chars().take(PREVIEW_CHARS).collect();
-    let preview = preview.replace('\n', " ").replace('\r', " ");
+    let preview = preview.replace(['\n', '\r'], " ");
     jack_provider::debug::log(&format!(
         "request final_user chars={chars} user_blocks={user_blocks} messages={total} preview={preview:?}"
     ));
