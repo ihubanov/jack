@@ -269,10 +269,11 @@ fn drained(seen: &std::sync::Mutex<Vec<u8>>) -> String {
 
 /// Read one of a dead child's pipes without risking the job.
 ///
-/// #323: the child may leave a grandchild (the stand-in node) holding the write end, so a plain
-/// `read_to_end` could block forever. The read is bounded, and it publishes into a shared buffer so
-/// that a pipe which never reaches EOF still hands back the lines the child already wrote — the
-/// held-open pipe is the very case this diagnostic exists for, so it must not come back empty.
+/// #323: a child that forked, or was itself still running at the deadline, can keep the write end
+/// open past its own exit, so a plain `read_to_end` could block forever. The read is bounded, and it
+/// publishes into a shared buffer so that a pipe which never reaches EOF still hands back the lines
+/// the child already wrote — the held-open pipe is the very case this diagnostic exists for, so it
+/// must not come back empty.
 fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> String {
     drain_within(pipe, Duration::from_secs(5))
 }
@@ -309,7 +310,7 @@ fn drain_within<R: std::io::Read + Send + 'static>(pipe: Option<R>, bound: Durat
             drained(&seen)
         ),
         Err(_) => format!(
-            "{}\n<the pipe stayed open: a grandchild is still holding it>",
+            "{}\n<the pipe stayed open: a process that outlived the child still holds it>",
             drained(&seen)
         ),
     }
@@ -814,9 +815,9 @@ fn a_wait_that_misses_its_deadline_panics_with_the_childs_stderr() {
     );
 }
 
-/// #323: the child may leave a grandchild holding the write end, so the pipe never reaches EOF.
-/// That is precisely the case the diagnostic exists for, so the lines the child already wrote must
-/// survive the deadline instead of the drain coming back empty.
+/// #323: a pipe can stay open past the child's exit when a process it forked still holds the write
+/// end, so the stream never reaches EOF. That is precisely the case the diagnostic exists for, so the
+/// lines the child already wrote must survive the deadline instead of the drain coming back empty.
 #[cfg(unix)]
 #[test]
 fn a_pipe_held_open_still_yields_the_lines_the_child_already_wrote() {
