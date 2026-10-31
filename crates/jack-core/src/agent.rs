@@ -11987,6 +11987,20 @@ mod tests {
             is_meta: false,
         });
         let second = agent.request_messages(&history);
+        // TEMP DIAGNOSTIC (#416 red 138302): print both request layouts — role + first 40 chars per
+        // index — so the shape is read off a run, not inferred. Reverted in the follow-up commit.
+        let layout = |req: &[Message]| -> String {
+            req.iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let head: String = message_text(m).chars().take(40).collect();
+                    format!("[{i}] role={:?} meta={} {head:?}", m.role, m.is_meta)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        eprintln!("LAYOUT request1: {}", layout(&first));
+        eprintln!("LAYOUT request2: {}", layout(&second));
         assert_eq!(
             second[0], first[0],
             "the injected transcript prefix is byte-identical across the two requests"
