@@ -35,8 +35,76 @@ use std::process::Command;
 /// negative control `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, which
 /// proves the failure this helper prevents is reachable in the environment running the suite.
 pub fn write_executable(path: &Path, body: &str) -> PathBuf {
-    write_executable_with_guard(path, body, || ())
+    write_executable_with_guard(path, &with_test_reaper(body), || ())
 }
+
+/// Python source that makes a stand-in exit when the TEST that owns it is gone (#366).
+///
+/// The anchor is the pid of THIS process — the integration test binary that calls
+/// [`write_executable`] — baked into the script text at install time. It cannot be `os.getppid()`:
+/// most stand-ins are spawned by `jack` (`crates/jack-cli/src/sage_node.rs`, `spawn_command`), not
+/// by the test, so their immediate parent is jack. Watching that would kill the node when JACK
+/// exits, which is precisely what #218's attacher lease and #260 forbid:
+/// `sigkill_leaves_the_node_for_the_next_attacher` asserts the node survives one attacher's death.
+/// A pid is also used rather than an inherited env var because every spawn here calls
+/// `env_clear()`, so an exported variable would never reach the stand-in.
+///
+/// The reaper is armed on macOS ONLY. That is also the platform without `PR_SET_PDEATHSIG`, so a
+/// stdlib-only poll loop is the one mechanism available there. Linux is skipped outright even
+/// though `PR_SET_PDEATHSIG` exists there: the `census` job in `.gitlab-ci.yml` runs these same
+/// four binaries and measures what the Linux bars depend on, so a reaper firing there would
+/// silently change the measurement. A stand-in started parented to pid 1 (the CI verifier
+/// relaunched by launchd) has no owning test and must not kill itself.
+///
+/// Nothing here touches `sage/jack-node.json`: the reaper only kills this process. The sentinel
+/// may already exist before a stand-in starts and may linger after a kill, exactly as before.
+///
+/// Only shebang-python stand-ins are touched; anything else is installed byte for byte.
+pub fn with_test_reaper(body: &str) -> String {
+    if !body.starts_with("#!/usr/bin/env python3") {
+        return body.to_string();
+    }
+    let split = body.find('\n').map_or(0, |i| i + 1);
+    let (shebang, rest) = body.split_at(split);
+    let reaper = TEST_REAPER.replace(TEST_PID_PLACEHOLDER, &std::process::id().to_string());
+    format!("{shebang}{reaper}{rest}")
+}
+
+/// Replaced with the installing process's pid; kept as a token so the literal script stays readable.
+const TEST_PID_PLACEHOLDER: &str = "@@JACK_TEST_PID@@";
+
+/// The reaper body spliced in by [`with_test_reaper`]. Stdlib only: the runner has plain `python3`.
+const TEST_REAPER: &str = r#"# --- #366: die with the test that owns this stand-in -------------------------
+import os, platform, signal, threading, time
+
+def _jack_test_reaper():
+    # Never arm on Linux. The `census` job runs these same binaries and measures what the Linux
+    # bars depend on; a reaper firing there would silently stop measuring it. macOS has no
+    # PR_SET_PDEATHSIG, so this poll loop is the only portable stand-in for it.
+    if platform.system() != "Darwin":
+        return
+    # Parented to launchd (pid 1): the CI runner starts the verifier this way and there is no
+    # owning test to follow, so killing ourselves here would be wrong.
+    if os.getppid() <= 1:
+        return
+    anchor = @@JACK_TEST_PID@@
+    if anchor <= 1:
+        return
+    def _watch():
+        while True:
+            time.sleep(0.5)
+            try:
+                os.kill(anchor, 0)
+            except ProcessLookupError:
+                os.kill(os.getpid(), signal.SIGKILL)
+            except PermissionError:
+                pass
+    threading.Thread(target=_watch, daemon=True).start()
+
+_jack_test_reaper()
+del _jack_test_reaper
+# ---------------------------------------------------------------------------
+"#;
 
 /// [`write_executable`], with a caller-supplied guard held from just before the installing
 /// child is spawned until the install has completed.
