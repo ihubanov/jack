@@ -82,6 +82,8 @@ before running, or the oracle wrapper will try to rebuild itself on launch.
 Exit: 0 all steps equal; 1 a step diverged; 2 usage/precondition error (never a vacuous pass).
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -1701,6 +1703,57 @@ def self_test():
         else:
             bad("a settled frame missing the [note] row must still be a detectable difference")
 
+    # --- #422: the committed chain's NEWEST entry is the operand the CI slice-diff arm scores
+    # every TUI MR against (`ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort |
+    # tail -1`), so assert the two properties that make its verdict a measurement instead of a
+    # constant: the fixture LOADS, and the entry point the arm actually calls prints BOTH
+    # verdicts — IDENTICAL against itself, DIFFERENT against a one-row perturbation. The arm lost
+    # the first property silently for six days (#422): a baseline recorded at an older render made
+    # it print DIFFERENT on every run, which no reader can distinguish from a moved render.
+    fx = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "..", "fixtures", "tui", "capture-160x40")
+    chain = sorted(n for n in (os.listdir(fx) if os.path.isdir(fx) else [])
+                   if re.fullmatch(r"[0-9]+-[A-Za-z0-9._-]+", n))
+    if not chain:
+        bad(f"#422: no numbered capture chain under {fx!r} — the slice-diff arm has no operand")
+    else:
+        newest = os.path.join(fx, chain[-1])
+        got = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(got):
+                rc_same = run_capture_diff(newest, newest)
+        except SystemExit as exc:
+            rc_same = None
+            got.write(f"refused: {exc}")
+        same = got.getvalue()
+        if rc_same == 0 and "CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40." in same:
+            ok(f"#422: the newest chain entry ({chain[-1]}) loads as a 160x40 capture and diffs "
+               f"IDENTICAL against itself")
+        else:
+            bad(f"#422: {chain[-1]} must be a loadable 160x40 capture that matches itself: "
+                f"rc={rc_same} output={same[-300:]!r}")
+        with tempfile.TemporaryDirectory() as td:
+            planted = os.path.join(td, "planted")
+            shutil.copytree(newest, planted)
+            with open(os.path.join(planted, "manifest.json")) as f:
+                pman = json.load(f)
+            pstep = _step_file(planted, pman["script"][0])
+            with open(pstep) as f:
+                prows = f.read().rstrip("\n").split("\n")
+            prows[0] = prows[0][:-1] + ("X" if prows[0][-1:] != "X" else "Y")
+            with open(pstep, "w") as f:
+                f.write("\n".join(prows))
+            got = io.StringIO()
+            with contextlib.redirect_stdout(got):
+                rc_plant = run_capture_diff(newest, planted)
+            moved = got.getvalue()
+            if rc_plant == 1 and "CAPTURE DIFF: DIFFERENT — 1 of 4 step(s) differ" in moved:
+                ok("#422: the same entry point reports DIFFERENT for a one-row perturbation of "
+                   "the committed entry (both verdicts on demand)")
+            else:
+                bad(f"#422: a one-row perturbation of {chain[-1]} must read DIFFERENT: "
+                    f"rc={rc_plant} output={moved[-300:]!r}")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
         return 1
@@ -1709,7 +1762,9 @@ def self_test():
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
           "that keeps the call row normalisation erases, --diff ignores the sidecar, the "
           "render pin set carries both the header clock and the elapsed spinner frame, and the "
-          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421).")
+          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the committed "
+          "chain's newest capture loads as a 160x40 operand and the arm's entry point prints both "
+          "verdicts on it (#422).")
     return 0
 
 

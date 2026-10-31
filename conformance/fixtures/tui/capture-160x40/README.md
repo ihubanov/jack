@@ -26,12 +26,12 @@ display verbatim, with no normalisation mask and no per-line `rstrip` — beside
 in the manifest. `--diff` neither writes nor requires a sidecar (gate self-tests :1181 and
 :1229), so the before/after rules below are unchanged.
 
-**The committed `capture-160x40*` directories in this tree predate `6369ba74` and carry no
-sidecars** — they are normalised grids only, with no `raw_steps` key in their manifests, and
-they stay that way until a capture is re-recorded by a newer tree (the 120×40 baseline under
-`../parity/` is in the same epoch). Absence of a sidecar in a committed directory therefore
-says nothing about the current writer: on any tree containing `6369ba74`, a fresh `--record`
-writes one per step.
+**The chain root `000-main-gfbbb9593ac/` predates `6369ba74` and carries no sidecars** — it is
+normalised grids only, with no `raw_steps` key in its manifest (the 120×40 baseline under
+`../parity/` is in the same epoch). An entry recorded by a newer tree carries the sidecars that
+tree's writer emits: `001-main-ga9bdf5f3/` has a `<step>.raw.txt` per step and `raw_steps: true`.
+Absence of a sidecar in a committed directory therefore says nothing about the current writer:
+on any tree containing `6369ba74`, a fresh `--record` writes one per step.
 
 **The 120×40 parity oracle is NOT this.** `../parity/` is the green reference-vs-Jack gate;
 re-recording it to make a comparison pass invalidates its own controls. Nothing here reads or
@@ -46,7 +46,13 @@ lexicographic and the "previous" entry is unambiguous:
 | directory | what it is |
 |---|---|
 | `000-main-gfbbb9593ac/` | chain root: the shipped main binary from CI build job **82249** (pipeline **6111**, main **fbbb9593**), captured 2026-10-23. Later main commits at that point were docs-only, so this is the last code-changing main build. |
+| `001-main-ga9bdf5f3/` | **deliberate re-record (#422)**: main's own render at CI build job **141936** (pipeline **7991**, main **a9bdf5f3**), captured 2026-10-31. The root had gone stale — main gained the `<ART>` launch block and later chrome, so the arm read `DIFFERENT` 4/4 on every run and its verdict carried no information (job 141936's own trace, `:508`). This entry is the artifact of that job, file-for-file, not a hand-edited grid; `000-` stays in the tree as the historical root, and the `tail -1` selector makes this the operand. |
 | `<NNN>-<slice>-<sha>/` | each subsequent slice commits its capture here; `--diff <previous dir> <this dir>` is the slice's before/after summary. |
+
+The `--self-test` anchors on the NEWEST entry: it must load as a 160×40 capture, diff
+`IDENTICAL` against itself, and read `DIFFERENT` when one row of a temp copy is changed — so the
+arm's entry point is proven to print both verdicts on the committed operand (#422), not only on
+synthetic frames.
 
 CI produces the capture; the tree records it. The `tui-parity` job writes its run to
 `artifacts/tui-capture-160x40/capture` (a second `capture-b` dir is recorded only for the
