@@ -254,25 +254,64 @@ fn tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
 }
 
+/// What a [`drain`] has collected so far, as the same tail [`tail`] would print.
+fn drained(seen: &std::sync::Mutex<Vec<u8>>) -> String {
+    let text = match seen.lock() {
+        Ok(buf) => tail(buf.as_slice()),
+        Err(_) => return "<buffer poisoned by a panicking reader>".to_string(),
+    };
+    if text.is_empty() {
+        "<no output>".to_string()
+    } else {
+        text
+    }
+}
+
 /// Read one of a dead child's pipes without risking the job.
 ///
 /// #323: the child may leave a grandchild (the stand-in node) holding the write end, so a plain
-/// `read_to_end` could block forever — the drain is bounded and says so when the pipe stays open.
+/// `read_to_end` could block forever. The read is bounded, and it publishes into a shared buffer so
+/// that a pipe which never reaches EOF still hands back the lines the child already wrote — the
+/// held-open pipe is the very case this diagnostic exists for, so it must not come back empty.
 fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> String {
+    drain_within(pipe, Duration::from_secs(5))
+}
+
+/// [`drain`] under an explicit bound — the held-open-pipe case needs a short one to be testable.
+fn drain_within<R: std::io::Read + Send + 'static>(pipe: Option<R>, bound: Duration) -> String {
     let mut pipe = match pipe {
         Some(pipe) => pipe,
         None => return "<not captured>".to_string(),
     };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&seen);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let read = pipe.read_to_end(&mut buf);
-        let _ = tx.send(read.map(|_| buf));
+        let mut chunk = [0u8; 4096];
+        let outcome = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(outcome);
     });
-    match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(buf)) => tail(&buf),
-        Ok(Err(e)) => format!("<unreadable: {e}>"),
-        Err(_) => "<still open: a grandchild holds the pipe>".to_string(),
+    match rx.recv_timeout(bound) {
+        Ok(Ok(())) => drained(&seen),
+        Ok(Err(e)) => format!(
+            "{}\n<unreadable after the lines above: {e}>",
+            drained(&seen)
+        ),
+        Err(_) => format!(
+            "{}\n<the pipe stayed open: a grandchild is still holding it>",
+            drained(&seen)
+        ),
     }
 }
 
@@ -748,7 +787,7 @@ fn stand_in_node_keys_the_board_on_the_agent_header() {
 fn a_wait_that_misses_its_deadline_panics_with_the_childs_stderr() {
     let child = Command::new("/bin/sh")
         .arg("-c")
-        .arg("printf 'the child said: node refused the board\\n' >&2; exec sleep 30")
+        .arg("printf 'the child said: node refused the board\\n' >&2; printf 'child stdout: the board refused\\n'; exec sleep 30")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -772,5 +811,41 @@ fn a_wait_that_misses_its_deadline_panics_with_the_childs_stderr() {
     assert!(
         message.contains("the timed-out child") && message.contains("child stderr"),
         "the panic must name the run and the stream it is showing; got:\n{message}"
+    );
+}
+
+/// #323: the child may leave a grandchild holding the write end, so the pipe never reaches EOF.
+/// That is precisely the case the diagnostic exists for, so the lines the child already wrote must
+/// survive the deadline instead of the drain coming back empty.
+#[cfg(unix)]
+#[test]
+fn a_pipe_held_open_still_yields_the_lines_the_child_already_wrote() {
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'kept open: the node never answered\\n'; exec sleep 30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn a child that holds its stdout open");
+
+    let mut child = child;
+    let taken = child
+        .stdout
+        .take()
+        .expect("stdout was piped, so there is something to drain");
+
+    let report = drain_within(Some(taken), Duration::from_millis(300));
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        report.contains("kept open: the node never answered"),
+        "a pipe that stays open must still yield what the child wrote; got:\n{report}"
+    );
+    assert!(
+        report.contains("the pipe stayed open"),
+        "the report must say why it stopped reading; got:\n{report}"
     );
 }
