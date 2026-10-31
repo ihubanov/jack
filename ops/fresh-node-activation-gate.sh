@@ -16,14 +16,24 @@
 #   A HOLD        after a short run exits while the node still says it is waiting for app-v24, the
 #                 sentinel must still name the SAME live pid — the node outlived its last attacher.
 #   B ACTIVATION  the node's own verdict must become `vendored_agent.state == "ready"` with a
-#                 non-zero `latest_block_height`, and a fact stored after that must NOT be refused by
-#                 the first-time-setup grace, and must come back from a recall.
+#                 non-zero `latest_block_height`, and a fact COMMITTED after that must NOT be refused
+#                 by the first-time-setup grace, and must come back from a recall in a separate
+#                 process. `--invoke-tool-commit` is what makes the store a node write: without it
+#                 `remember_fact` only stages on the exiting process's buffer (§13.8), so the recall
+#                 half could never see it. The READ-BACK is a BOUNDED POLL to the recall verdict
+#                 (#414), not a one-shot sample: the commit ACK is jack-layer but recall reads
+#                 consensus-committed memory, so a record can lag by a block or two (#209's rule —
+#                 a deadline, not a tick). It prints the time-to-surface, and a NEVER-STORED phrase
+#                 is the negative control in the same window: without that control a phrase-present
+#                 hit would prove nothing.
 #
 # A run that never sees the waiting state (a chain that activated instantly) REFUSES rather than
 # passing: the hold arm would be vacuous, and a vacuous green is worse than a refusal.
 #
 # This is deliberately NOT a wall-clock verdict. No line says "we waited N minutes". The failure
 # word carries the node's last own state and height, because "it timed out" is not an observation.
+# The read-back deadline (#414) only BOUNDS a poll — the verdict remains the record's presence, and
+# the printed `surfaced after Ns` is a measurement of lag, never the verdict itself.
 #
 # The default --bound (1200s) sits inside `sage_node::SETUP_CAP_SECS` (1800s) on purpose: the hold is
 # only armed while that window is open, so a bound at or past the cap would grade a lockout rather
@@ -31,7 +41,7 @@
 #
 # Usage:
 #   bash ops/fresh-node-activation-gate.sh --jack path/to/jack [--sage-bin path/to/sage-gui]
-#        [--bound 1200] [--turns 3] [--turn-bound 120] [--keep]
+#        [--bound 1200] [--turns 3] [--turn-bound 120] [--recall-bound 60] [--keep]
 #   bash ops/fresh-node-activation-gate.sh --self-test    # grades the grader; needs no jack, no node
 #
 # Entry points (tokens; the CI job greps these and nothing else):
@@ -129,6 +139,62 @@ pfield() {
 # `waiting` covers both "waiting_for_app_v24" and "checking" (sage_node's own classification).
 is_waiting() { case "${1:-}" in waiting_for_app_v24|checking) return 0 ;; *) return 1 ;; esac; }
 is_ready()   { [ "${1:-}" = ready ]; }
+
+# The B-arm store predicate over one `--invoke-tool` JSON object. Under the production config
+# (`commit_on_remember: false`) the tool's `content` is rendered AT CALL TIME, so on the SUCCESS
+# path it still reads "Staged, NOT YET STORED …" — the commit happens at the verified end of the
+# turn and is reported ONLY in `turn_end`. The verdict is therefore the turn end's, never the
+# note's: `status == ok` + `turn_end.status == ok` + `turn_end.committed >= 1`. Reading the note
+# as a refusal is what made a committed store grade as a drop (133429 line 110 had
+# `grace_refusal=True` and `committed: 1` on the same line). Kept as a function so `--self-test`
+# can prove it REJECTS the vacuous shapes #364 is about — a stage that dies with its process
+# (`committed: 0`) and the pre-deferral wire shape that carried no `turn_end` at all.
+grade_store() {
+    python3 - "$1" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+try:
+    doc = json.loads(raw)
+except Exception:
+    print("  (tool output is not JSON, cannot be graded as a store)")
+    raise SystemExit(1)
+status = doc.get("status")
+note = doc.get("content") or ""
+end = doc.get("turn_end") or {}
+committed = end.get("committed")
+print("  store: status=%s call_note_staged=%s turn_end=%s note=%r"
+      % (status, "NOT YET STORED" in note, end, note[:200]))
+ok = (status == "ok"
+      and end.get("status") == "ok" and isinstance(committed, int) and committed >= 1)
+raise SystemExit(0 if ok else 1)
+PY
+}
+
+# Grade one `--sage-recall --json` envelope against the exact phrase. `positive` exits 0 iff the
+# node returned records AND the phrase appears in the rendered content (the read-back hit).
+# `absent` exits 0 iff the phrase does NOT appear — the negative control's property, so a poll can
+# never pass on a matcher that returns a record for any query. The hit test is on `content` (the
+# shape pinned in `recall_json`), never a records array that does not exist. Kept as a function so
+# `--self-test` can prove BOTH branches (a present hit, and the anti-mask absence).
+recall_check() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+mode, path, phrase = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    doc = json.load(open(path))
+except Exception:
+    print("  recall: (envelope is not JSON, cannot be graded)")
+    raise SystemExit(1)
+status = doc.get("status") or ""
+content = doc.get("content") or ""
+hit = phrase in content
+print("  recall: status=%s sentinel=%s phrase_present=%s"
+      % (status, doc.get("sentinel"), hit))
+if mode == "positive":
+    raise SystemExit(0 if (status == "records" and hit) else 1)
+raise SystemExit(0 if not hit else 1)   # absent: the phrase must NOT appear
+PY
+}
 
 # --- self-test: grades the GRADER, and never prints the activation PASS token ---------------
 # Promotion precondition for removing `allow_failure:` on the CI row. This mode feeds the probe and
@@ -287,13 +353,42 @@ PY
     expect "503+non-JSON -> /ready.state" "none:$(pfield "$p" state)" "none:"
     expect "503+non-JSON -> is_waiting"   "$(yn is_waiting "$(pfield "$p" state)")" "no"
 
+    # 10. the B-arm store predicate grades the TURN END, never the call-time note. The live success
+    #    line (trace 133429 line 110) carries "Staged, NOT YET STORED" in `content` AND
+    #    `turn_end.committed: 1` — grading the note read a committed store as a drop. Both a pass
+    #    and a fail are proven here so the corrected grader is never seen only green.
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0}}' > "$st/store-staged.json"
+    expect "staged-only store (committed 0) -> grade_store"        "$(yn grade_store "$st/store-staged.json")" "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{}}' > "$st/store-no-turn-end.json"
+    expect "no turn_end (pre-deferral wire) -> grade_store"        "$(yn grade_store "$st/store-no-turn-end.json")" "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-deferred.json"
+    expect "deferred store committed (live shape) -> grade_store"  "$(yn grade_store "$st/store-deferred.json")" "yes"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"stored","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-ok.json"
+    expect "committed store -> grade_store"                        "$(yn grade_store "$st/store-ok.json")"    "yes"
+
+    # 11. the read-back predicate grades the recall VERDICT, not a single sample (#414). `positive`
+    #    passes only on a records envelope whose rendered content carries the exact phrase;
+    #    `absent` (the negative control) passes only when the phrase is NOT present — so the poll
+    #    can never go green on a matcher that returns a record for any query. Both branches proven.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m1] fresh-node activation gate SELF-TEST-ABC (0.900, general)\n"}' > "$st/recall-hit.json"
+    expect "records+phrase -> recall_check positive" "$(yn recall_check positive "$st/recall-hit.json" "fresh-node activation gate SELF-TEST-ABC")" "yes"
+    expect "records+phrase -> recall_check absent"   "$(yn recall_check absent   "$st/recall-hit.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
+    printf '%s' '{"status":"empty","sentinel":null,"content":"SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n"}' > "$st/recall-empty.json"
+    expect "empty -> recall_check positive"          "$(yn recall_check positive "$st/recall-empty.json" "never-stored SELF-TEST-XYZ")" "no"
+    expect "empty -> recall_check absent (control)"  "$(yn recall_check absent   "$st/recall-empty.json" "never-stored SELF-TEST-XYZ")" "yes"
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m2] an unrelated fact (0.700, general)\n"}' > "$st/recall-near.json"
+    expect "records, phrase absent -> positive"      "$(yn recall_check positive "$st/recall-near.json" "never-stored SELF-TEST-XYZ")" "no"
+    expect "records, phrase absent -> absent(ctrl)"  "$(yn recall_check absent   "$st/recall-near.json" "never-stored SELF-TEST-XYZ")" "yes"
+    printf '%s' '{"status":"withheld","sentinel":"sage-memory","content":"SAGE MEMORY\n0 memory record(s); 3 withheld below floor 0.50\n"}' > "$st/recall-withheld.json"
+    expect "withheld -> recall_check positive"       "$(yn recall_check positive "$st/recall-withheld.json" "never-stored SELF-TEST-XYZ")" "no"
+
     stop_fake
     selftest_cleanup
     if [ "$fails" -ne 0 ]; then
         say "SELF-TEST FAIL — $fails of $total check(s) failed"
         return 1
     fi
-    say "SELF-TEST ok — $total checks graded the probe + classifiers against synthetic node state (no jack, loopback HTTP only)"
+    say "SELF-TEST ok — $total checks graded the probe, the classifiers and the store predicate against synthetic node state (no jack, loopback HTTP only)"
     return 0
 }
 
@@ -302,6 +397,10 @@ SAGE_BIN="${JACK_SAGE_BIN:-}"
 BOUND=1200
 TURNS=3
 TURN_BOUND=120
+# Deadline on the read-back poll (#414). The commit ACK is jack-layer; recall reads consensus-
+# committed memory, so a committed record can lag visibility by a block or two. 60 s spans many
+# blocks — long enough for normal finality, short enough that a true drop reds well inside the job.
+RECALL_BOUND=60
 KEEP=0
 SELF_TEST=0
 PHRASE="fresh-node activation gate $(date -u +%Y%m%dT%H%M%SZ)"
@@ -313,9 +412,10 @@ while [ $# -gt 0 ]; do
         --bound)       BOUND="${2:-}"; shift 2 ;;
         --turns)       TURNS="${2:-}"; shift 2 ;;
         --turn-bound)  TURN_BOUND="${2:-}"; shift 2 ;;
+        --recall-bound) RECALL_BOUND="${2:-}"; shift 2 ;;
         --keep)        KEEP=1; shift ;;
         --self-test)   SELF_TEST=1; shift ;;
-        -h|--help)     sed -n '2,46p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '2,49p' "$0"; exit 0 ;;
         *) refuse "unknown argument: $1" ;;
     esac
 done
@@ -368,7 +468,7 @@ trap cleanup EXIT
 say "jack    $JACK"
 say "sage    $SAGE_BIN"
 say "home    $HOME_DIR (fresh; sentinel $SENTINEL must not pre-exist)"
-say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each"
+say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each, ${RECALL_BOUND}s read-back poll"
 [ -e "$SENTINEL" ] && refuse "a sentinel already exists at $SENTINEL — this home is not fresh, so the start path is not the one #364 is about"
 
 # Everything runs in a scrubbed env: no inherited JACK_SAGE_URL/JACK_NODE_* can point the client at
@@ -469,68 +569,60 @@ height="$(pfield "$(probe_node)" height)"
 [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
 say "ready   vendored_agent.state=ready at block $height"
 
-# --- 3. the payoff: a write that STICKS, and a read-back that returns it ---------------------
-# The write is a `sage_task` CREATE, not `remember_fact`: a one-shot `remember_fact` always answers
-# status=ok, staged=true, stored=false and the fact never lands (#303's verified turn-end deferral,
-# which no amount of node readiness changes — measured at job 128866 and reproduced on a scratch
-# node), so grading the store on it passed vacuously. A task create submits through the node's own
-# route and is committed by the call (#382), so a `memory_id` from a READY node is a store that
-# stuck, and `$PHRASE` (a UTC-stamped, run-unique string) is the record that must be readable.
-#
-# The read-back is a function of the WRITE KIND (job 131605): a task is a task-typed record, and
-# the memory `recall` route puts `status_filter="committed"` on the wire (`wire.rs`
-# OBSERVED_STATUS_FILTER), so recall cannot surface it — job 131605's recall returned 0 for a task
-# the store had just acknowledged with an id. The board READ (`sage_backlog`, a signed
-# `GET /v1/memory/tasks`) is the route that sees the record kind the write produced. A `recall`
-# read is legitimate only after a `remember_fact` write, which this arm no longer performs.
+# --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
 out="$SB/store.out"; err="$SB/store.err"
-run_jack --invoke-tool sage_task --input "{\"content\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "sage_task did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null))"
+# `--invoke-tool-commit` is what makes this a STORE and not a stage: `remember_fact` alone only
+# buffers the record on the client (the production config is stage-at-call, commit-at-verified-
+# turn-end), and this process exits immediately — so an uncommitted stage can never be read back
+# by the separate recall process below. The flag takes the same turn end a real turn takes.
+run_jack --invoke-tool remember_fact --invoke-tool-commit --input "{\"fact\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "remember_fact did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null); output: $(head -c 400 "$out" 2>/dev/null))"
 # `--invoke-tool` exits 0 for ANY completed call (#46), so the tool's own `status` is what decides —
-# a rc of 0 with status "error" is a refusal, not a store.
-python3 - "$out" <<'PY' || die "B ACTIVATION" "sage_task did not commit a task after the node reported ready (tool output above) — a node that says ready but refuses the write is the silent drop #364 reports"
-import json, sys
-raw = open(sys.argv[1]).read()
-try:
-    doc = json.loads(raw)
-except Exception:
-    print("  (tool output is not JSON, cannot be graded as a store)")
-    raise SystemExit(1)
-status = doc.get("status")
-data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
-mid = data.get("memory_id")
-task_status = data.get("task_status")
-print("  store: status=%s memory_id=%r task_status=%r note=%r"
-      % (status, mid, task_status, (doc.get("content") or "")[:200]))
-ok = status == "ok" and isinstance(mid, str) and mid not in ("", "?") and task_status == "planned"
-raise SystemExit(0 if ok else 1)
-PY
-# Quote the committed id in the token: the witness must be readable in one line of the trace.
-mid="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=(d.get("data") or {}).get("memory_id"); print(v if isinstance(v,str) else "?")' "$out")"
+# a rc of 0 with status "error" is a refusal, not a store. The predicate itself lives in
+# `grade_store` so `--self-test` can prove it REJECTS a staged-only result.
+grade_store "$out" || die "B ACTIVATION" "remember_fact did not COMMIT a record after the node reported ready (tool output above) — a staged-but-uncommitted fact is the silent drop #364 reports"
 
-rec="$SB/board.out"; rerr="$SB/board.err"
-run_jack --invoke-tool sage_backlog --input '{}' >"$rec" 2>"$rerr"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "the sage_backlog read-back after a committed task was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
-# `sage_backlog` answers {tool,status,content,data}: `data` is the task array as the node returned it,
-# `content` its rendered lines. The hit test is on the ROW the write named — the returned `memory_id`
-# WITH this run's phrase present in its content — never on "an id-shaped row exists": a read that
-# only checks the id passes on any pre-existing planned task and is vacuous.
-python3 - "$rec" "$PHRASE" "$mid" <<'PY' || die "B ACTIVATION" "the committed task $mid did not come back from sage_backlog carrying this run's phrase (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
-import json, sys
-doc = json.load(open(sys.argv[1]))
-phrase, mid = sys.argv[2], sys.argv[3]
-status = doc.get("status") or ""
-content = doc.get("content") or ""
-rows = doc.get("data") if isinstance(doc.get("data"), list) else []
-match = next((r for r in rows if isinstance(r, dict) and r.get("memory_id") == mid), None)
-row = match or {}
-hit = phrase in (row.get("content") or "")
-print("  read: route=sage_backlog status=%s rows=%d id_match=%s phrase_present=%s task_status=%r"
-      % (status, len(rows), match is not None, hit, row.get("task_status")))
-print("  phrase: %r" % phrase)
-print("\n".join("    " + ln for ln in content.splitlines()[:8]))
-raise SystemExit(0 if (status == "ok" and hit and row.get("task_status")) else 1)
-PY
+# READ-BACK IS A BOUNDED POLL TO THE RECALL VERDICT, NOT A ONE-SHOT SAMPLE (#414).
+#
+# `turn_end.committed: 1` above is a jack-layer commit ACK; `--sage-recall` reads CONSENSUS-
+# COMMITTED memory. A record can be committed at the turn end and not yet queryable 0.5 s later,
+# so a single-shot read cannot separate a lag from a drop — and the arm that refuses to trust a
+# clock for readiness (`polling the node's own /ready ... the verdict is the node's, not the
+# clock's`, observed polling 12 min) must not trust a 0.5 s clock for read-back either (job 133561
+# sampled once at +0.514 s and failed). So we poll the recall verdict under a deadline — the same
+# discipline as the /ready arm — and print the time-to-surface. The verdict is still the record's
+# PRESENCE, never the clock: surfaces -> lag (the store is fine, the read was early); never
+# surfaces inside the deadline -> a real #364 drop.
+rec="$SB/recall.out"; rerr="$SB/recall.err"
+t0="$(python3 -c 'import time; print(time.monotonic())')"
+attempt=0
+while :; do
+    attempt=$((attempt + 1))
+    run_jack --sage-recall "$PHRASE" --json >"$rec" 2>"$rerr"; rc=$?
+    [ "$rc" -ne 0 ] && die "B ACTIVATION" "the recall after a successful store was BROKEN, not empty (rc=$rc on attempt $attempt; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
+    if recall_check positive "$rec" "$PHRASE"; then
+        break
+    fi
+    now="$(python3 -c 'import time; print(time.monotonic())')"
+    if python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[2])-float(sys.argv[1]) >= float(sys.argv[3]) else 1)' "$t0" "$now" "$RECALL_BOUND"; then
+        elapsed="$(python3 -c 'import sys; print(round(float(sys.argv[2])-float(sys.argv[1]),3))' "$t0" "$now")"
+        die "B ACTIVATION" "the committed record NEVER surfaced from recall within ${elapsed}s (${attempt} attempt(s), bound ${RECALL_BOUND}s) — a store that cannot be read back inside a bounded window is the silent drop #364 reports"
+    fi
+    sleep 1
+done
+elapsed="$(python3 -c 'import sys; print(round(float(sys.argv[2])-float(sys.argv[1]),3))' "$t0" "$(python3 -c 'import time; print(time.monotonic())')")"
+printf '  recall: surfaced after %ss (attempt %d; bound %ss)\n' "$elapsed" "$attempt" "$RECALL_BOUND" >&2
 
-tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; sage_task create committed (memory_id $mid) and sage_backlog returned it with this run's phrase ($PHRASE)"
-tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a task created after activation came back from the board read"
+# NEGATIVE CONTROL, in the same arm and the same window: a phrase that was NEVER stored must not
+# surface. Without it the poll is a mask — a matcher that returns a record for any query would look
+# green. This runs at the moment the real phrase IS visible, so "the real phrase is present" is only
+# credible because the never-stored phrase is absent from the same route.
+never="never-stored control $(date -u +%Y%m%dT%H%M%S%NZ)-$RANDOM"
+nrec="$SB/recall-control.out"; nerr="$SB/recall-control.err"
+run_jack --sage-recall "$never" --json >"$nrec" 2>"$nerr"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "the negative-control recall (a never-stored phrase) was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$nerr" 2>/dev/null))"
+recall_check absent "$nrec" "$never" || die "B ACTIVATION" "the negative control MATCHED a phrase that was never stored — the recall returns the exact text for absent input, so a phrase-present hit on the real phrase proves nothing (the read-back poll is a mask)"
+printf '  recall[control]: never-stored phrase absent inside the window (the hit test discriminates)\n' >&2
+
+tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact COMMITTED (turn_end ok, committed >= 1 — the call-time note reads 'staged' BY DESIGN) and a separate process's recall SURFACED the fact after ${elapsed}s (bounded poll to the verdict, #414; the never-stored control stayed absent)"
+tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height); a fact stored after activation came back from recall (surfaced after ${elapsed}s) and a never-stored phrase did not"

@@ -1194,6 +1194,44 @@ impl MemorySink for SageMemorySink {
     }
 }
 
+/// The verified turn end for a single-tool run (`--invoke-tool --invoke-tool-commit`, #364).
+///
+/// `--invoke-tool remember_fact` on its own only **stages**: with `commit_on_remember` off (the
+/// production config) the request lands in this process's buffer and dies with it, so a
+/// store-then-recall witness — two processes, one store and one read — can never observe a node
+/// write. This is the same end a real turn takes (`SageMemorySink::finish_turn` with
+/// `verified = true`): commit what the tool staged, over the **same** surface the tool staged into.
+/// It is deliberately not a second write route.
+///
+/// # Errors
+///
+/// [`String`] when the run has no live node (nothing can be committed from a process buffer) or
+/// when the node refuses the write — both named in words that say the facts were NOT stored.
+pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<usize, String> {
+    #[cfg(feature = "live-transport")]
+    {
+        if !surface.is_live() {
+            return Err(
+                "this run has no live SAGE node, so the staged record cannot be committed — a \
+                 store-and-recall witness needs a node write, not a process buffer"
+                    .to_string(),
+            );
+        }
+        surface
+            .commit_staged()
+            .map_err(|err| commit_failure_reason(&err.to_string()))
+    }
+    #[cfg(not(feature = "live-transport"))]
+    {
+        let _ = surface;
+        Err(
+            "this build has no `live-transport` feature, so nothing can be committed — build the \
+             witness with `--features live-transport`"
+                .to_string(),
+        )
+    }
+}
+
 /// #364: why a turn-end memory commit failed, in words that name the real cause. While the node
 /// reports first-time setup, the pinned node refuses companion writes until app-v24 activates
 /// (`internal/abci/appv24_memory_lifecycle.go`), so the transport string is a symptom of a wait —
@@ -2014,5 +2052,23 @@ mod tests {
             ),
             "sage_turn drifted from its authored usage guide (#415)"
         );
+    }
+
+    /// #364: an offline surface must NOT report a successful turn end. `CliTransport::commit_staged`
+    /// answers `Ok(0)` off the live wire, so a caller that read that as "stored" would certify a
+    /// staged record that dies with its process — the vacuous green the store arm exists to prevent.
+    #[test]
+    fn finish_tool_run_refuses_an_offline_surface() {
+        let surface = SageSurface::new(None);
+        match finish_tool_run(&surface) {
+            Err(reason) => assert!(
+                reason.contains("committed"),
+                "the refusal must say what was NOT committed: {reason}"
+            ),
+            Ok(n) => panic!(
+                "an offline surface reported {n} committed record(s) — a stage that dies with its \
+                 process is not a store"
+            ),
+        }
     }
 }
