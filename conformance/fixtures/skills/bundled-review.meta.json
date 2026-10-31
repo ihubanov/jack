@@ -1,0 +1,23 @@
+{
+  "name": "bundled-review",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a77.2, \u00a77.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "regex",
+      "value": "### review \\(bundled\\)[\\s\\S]*git diff --cached"
+    }
+  },
+  "notes": "Jack-internal acceptance for the `review` bundled skill (#302): the delivered system prompt names the skill as bundled and carries its body, which instructs the model to establish the change from `git diff` plus `git diff --cached` when no target is given. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends. NOT a reference-parity case: `review` is Jack-authored."
+}

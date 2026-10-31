@@ -29,6 +29,11 @@ refuse() { echo "skills-advertised-gate: $1" >&2; exit 2; }
 PROBE="probe-skill"
 TOKEN="PROBE_BODY_TOKEN_187"
 
+# The bundled skills the gate requires the shipped binary to advertise. Keep this in step with
+# `bundled::BUNDLED` in crates/jack-skills/src/bundled.rs (whose names `bundled_names()` reports):
+# each name here is asserted as the exact heading `### <name> (bundled)`.
+BUNDLED_SKILLS="board team peers review security-review"
+
 # gate <bin> [<config-home>] — plant the probe skill, then check the model-facing surface.
 gate() {
   local bin="$1" cfg="$2"
@@ -48,12 +53,17 @@ gate() {
     || { echo "  MISSING: a skill ON DISK ($PROBE) is absent from what the model is sent" >&2; fail=1; }
   printf '%s' "$out" | grep -qF "$TOKEN" \
     || { echo "  MISSING: the probe skill's BODY did not reach the model" >&2; fail=1; }
-  printf '%s' "$out" | grep -qF 'peers' \
-    || { echo "  MISSING: the bundled skill 'peers' is not advertised" >&2; fail=1; }
-  printf '%s' "$out" | grep -qF 'team' \
-    || { echo "  MISSING: the bundled skill 'team' is not advertised" >&2; fail=1; }
+  # EVERY bundled skill, not a sample: this gate's premise is "the model is told the skills the
+  # binary HAS", so a skill added to BUNDLED and forgotten here would leave the gate green while
+  # shipping something invisible. Assert the exact heading `skills_section` emits
+  # (`### <name> (bundled)`, crates/jack-cli/src/skills.rs), not a bare substring, so a match
+  # cannot come from skill BODY prose that merely mentions the word.
+  for s in $BUNDLED_SKILLS; do
+    printf '%s' "$out" | grep -qF "### $s (bundled)" \
+      || { echo "  MISSING: the bundled skill '$s' is not advertised" >&2; fail=1; }
+  done
   if [ "$fail" -eq 0 ]; then
-    echo "skills-advertised-gate: GREEN — the on-disk skill and both bundled skills reach the model."
+    echo "skills-advertised-gate: GREEN — the on-disk skill and every bundled skill ($BUNDLED_SKILLS) reach the model."
     return 0
   fi
   echo "skills-advertised-gate: RED — a present skill was not advertised to the model." >&2
@@ -76,9 +86,13 @@ do_self_test() {
   # layer the same way the real one does (so planting a skill changes its answer).
   cat > "$tmp/jack-reads" <<'FAKE'
 #!/usr/bin/env bash
-printf 'You are Jack.\n\n## Skills\n\n### peers\npeer guidance\n### team\nteam guidance\n'
+# Mirrors skills_section's real shape: `### <name> (<source>)` per skill, body beneath (#187).
+printf 'You are Jack.\n\n## Skills\n\n'
+for s in board peers review security-review team; do
+  printf '### %s (bundled)\n%s guidance\n' "$s" "$s"
+done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
-for s in "$d"/*/SKILL.md; do [ -e "$s" ] && { printf '### %s\n' "$(basename "$(dirname "$s")")"; cat "$s"; }; done
+for s in "$d"/*/SKILL.md; do [ -e "$s" ] && { printf '### %s (user)\n' "$(basename "$(dirname "$s")")"; cat "$s"; }; done
 FAKE
   chmod +x "$tmp/jack-reads"
   # The UN-INJECTED stand-in: it never reads the skills layer — the #187 defect as a binary.

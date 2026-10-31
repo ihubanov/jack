@@ -448,8 +448,8 @@ mod tests {
         let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["board", "peers", "team"],
-            "the compiled-in bundled set (#176)"
+            vec!["board", "peers", "review", "security-review", "team"],
+            "the compiled-in bundled set (#176, #302)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -471,6 +471,9 @@ mod tests {
         assert!(set.count_from(SkillSource::Bundled) >= 2);
         let mut names = bundled_names();
         names.sort_unstable();
-        assert_eq!(names, vec!["board", "peers", "team"]);
+        assert_eq!(
+            names,
+            vec!["board", "peers", "review", "security-review", "team"]
+        );
     }
 }
