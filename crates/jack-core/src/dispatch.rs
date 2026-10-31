@@ -863,6 +863,7 @@ fn is_status_curl(args: &[String]) -> bool {
             if STATUS_URL_FRAGMENTS
                 .iter()
                 .any(|fragment| arg.contains(fragment))
+            {
                 status_url = true;
             }
         }
