@@ -2727,12 +2727,16 @@ mod tests {
             "{}",
             first.content
         );
-        assert!(first.content.contains("FIRST: the lexer lives at src/lex.rs"));
+        assert!(first
+            .content
+            .contains("FIRST: the lexer lives at src/lex.rs"));
 
         // `SendMessage` to the name continues THAT child, with its full context.
         let scratch = std::env::temp_dir().join(format!("jack-420-{}", uuid::Uuid::new_v4()));
         let sender = crate::team::SendMessageRunner::new(crate::team::TeammateBus::new(
-            &scratch, "team-lead", "default",
+            &scratch,
+            "team-lead",
+            "default",
         ))
         .with_spawned(spawned.clone());
         let continued = sender
@@ -2743,7 +2747,10 @@ mod tests {
             )
             .await;
         assert!(!continued.is_error, "{}", continued.content);
-        assert_eq!(continued.content, "SECOND: the fix is in src/lex.rs line 12");
+        assert_eq!(
+            continued.content,
+            "SECOND: the fix is in src/lex.rs line 12"
+        );
         let requests = first_child.requests();
         assert_eq!(requests.len(), 2, "the same child ran a second turn");
         let resumed = &requests[1].messages;
