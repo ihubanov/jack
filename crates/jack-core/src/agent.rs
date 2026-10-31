@@ -2886,7 +2886,10 @@ impl Agent {
             let merged: Vec<jack_dynmem::RecalledItem> = if live_ask.is_empty() {
                 merged
             } else {
-                merged.into_iter().filter(|item| item.text.trim() != live_ask.as_str()).collect()
+                merged
+                    .into_iter()
+                    .filter(|item| item.text.trim() != live_ask.as_str())
+                    .collect()
             };
             let qexpand = anchors.len();
             let count = |source: jack_dynmem::RecallSource| {
@@ -5291,17 +5294,20 @@ mod tests {
                 _query_text: &str,
                 _k: usize,
             ) -> Vec<jack_dynmem::RecalledItem> {
-                [("transcript:older", &self.older), ("transcript:live", &self.live)]
-                    .into_iter()
-                    .map(|(id, text)| jack_dynmem::RecalledItem {
-                        id: id.into(),
-                        text: text.to_string(),
-                        source: jack_dynmem::RecallSource::Transcript,
-                        is_prompt: true,
-                        provenance: jack_dynmem::RecallProvenance::default(),
-                        links: Vec::new(),
-                    })
-                    .collect()
+                [
+                    ("transcript:older", &self.older),
+                    ("transcript:live", &self.live),
+                ]
+                .into_iter()
+                .map(|(id, text)| jack_dynmem::RecalledItem {
+                    id: id.into(),
+                    text: text.to_string(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: true,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                })
+                .collect()
             }
             fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
                 Vec::new()
@@ -5389,9 +5395,9 @@ mod tests {
             .enumerate()
             .filter(|(i, _)| *i != 0)
             .filter(|(_, m)| {
-                m.content.iter().any(
-                    |b| matches!(b, ContentBlock::Text { text } if text.contains(live)),
-                )
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(live)))
             })
             .count();
         assert_eq!(
