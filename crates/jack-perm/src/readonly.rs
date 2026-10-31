@@ -424,14 +424,11 @@ fn runs_jack(command: &str) -> bool {
 }
 
 fn runs_jack_nested(command: &str, depth: usize) -> bool {
-    command
-        .split(['|', '&', ';', '\n'])
-        .any(|segment| {
-            command_program(segment).is_some_and(|program| embedded_jack_program(&program))
-                || (depth < NESTED_SCAN_DEPTH
-                    && shell_script(segment)
-                        .is_some_and(|script| runs_jack_nested(&script, depth + 1)))
-        })
+    command.split(['|', '&', ';', '\n']).any(|segment| {
+        command_program(segment).is_some_and(|program| embedded_jack_program(&program))
+            || (depth < NESTED_SCAN_DEPTH
+                && shell_script(segment).is_some_and(|script| runs_jack_nested(&script, depth + 1)))
+    })
 }
 
 /// The refusal a worker sees when it tries to start a nested Jack (issue #394). It names the route
