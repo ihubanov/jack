@@ -110,10 +110,20 @@ const REMEMBER_FACT_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The `sage_backlog` description (SAGE kanban, #140; the request fields are spec §5's).
-pub(crate) const SAGE_BACKLOG_DESCRIPTION: &str = "List the SAGE kanban board: the OPEN tasks assigned to \
-your agent. Only the calling agent's tasks are returned — unassigned and other agents' work is never \
-shown.";
+/// The `sage_backlog` description (#415: an authored usage guide).
+///
+/// This tool has no entry in `conformance/fixtures/tools/tools.json`, so the capture arm of
+/// `ops/tool-descriptions-gate.py` cannot hold it. That absence is recorded here and in
+/// `docs/provenance/tools.md`; the text is pinned by the `sage.rs` tests below.
+pub(crate) const SAGE_BACKLOG_DESCRIPTION: &str = concat!(
+    "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with ",
+    "its status, content and id. Only the calling agent's tasks are returned — unassigned and ",
+    "other agents' work is never shown. Use it at the start of work to pick up what you have ",
+    "been assigned, and before creating a task so you advance an existing one instead of ",
+    "duplicating it. Do not use it to look for other agents' or unassigned work, or as a general ",
+    "memory search — use sage_recall for that. An empty board means no open tasks are assigned ",
+    "to you; it is not a failure."
+);
 
 /// The `sage_backlog` input schema (spec §5: `domain`/`limit`/`offset`, all optional).
 const SAGE_BACKLOG_SCHEMA: &str = r#"{
@@ -127,10 +137,17 @@ const SAGE_BACKLOG_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The `sage_task` description (SAGE kanban, #140).
-pub(crate) const SAGE_TASK_DESCRIPTION: &str = "Create or update a SAGE kanban task. Omit `memory_id` to \
-create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance \
-an existing task's `status`. Move work planned -> in_progress -> done.";
+/// The `sage_task` description (#415: an authored usage guide; no capture — see
+/// `SAGE_BACKLOG_DESCRIPTION` for the recorded decision and the pin).
+pub(crate) const SAGE_TASK_DESCRIPTION: &str = concat!(
+    "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` ",
+    "to make creation permanent-idempotent); pass `memory_id` to advance an existing task's ",
+    "`status`. The result reports the task id and its new status. Use it for a unit of work that ",
+    "outlives this turn: record it as `planned`, move it to `in_progress` when you start, and ",
+    "`done` when it lands. Do not use it for ephemeral in-turn steps (track those with the todo ",
+    "list), and never to delete work — a task is dropped by moving it to `dropped`, not removed. ",
+    "Read the board back with sage_backlog, and close the task with a fitness note via sage_reflect."
+);
 
 /// The `sage_task` input schema (spec §1/§5).
 const SAGE_TASK_SCHEMA: &str = r#"{
@@ -151,10 +168,16 @@ const SAGE_TASK_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The `sage_reflect` description (SAGE fitness feedback, #140).
-pub(crate) const SAGE_REFLECT_DESCRIPTION: &str =
-    "Record a per-task fitness reflection after a task: what \
-went right (`dos`) and wrong (`donts`). One task_summary per call.";
+/// The `sage_reflect` description (#415: an authored usage guide; no capture — see
+/// `SAGE_BACKLOG_DESCRIPTION` for the recorded decision and the pin).
+pub(crate) const SAGE_REFLECT_DESCRIPTION: &str = concat!(
+    "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong ",
+    "(`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use ",
+    "it right after you finish or abandon a task, so the next attempt on similar work starts ",
+    "from what worked and avoids what did not. Do not use it mid-task, as a substitute for a ",
+    "sage_task status update, or for one-off chatter — a reflection is the closing half of a ",
+    "task, not a progress log."
+);
 
 /// The `sage_reflect` input schema (spec §4; `dos`/`donts` type is OPEN — unconstrained).
 const SAGE_REFLECT_SCHEMA: &str = r#"{
@@ -170,10 +193,18 @@ const SAGE_REFLECT_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The `sage_turn` description (SAGE mid-turn recall+store, #140).
-pub(crate) const SAGE_TURN_DESCRIPTION: &str =
-    "Run the SAGE mid-turn cycle for a topic: recall what is \
-known and, when an `observation` is given, store it. One topic per call.";
+/// The `sage_turn` description (#415: an authored usage guide; no capture — see
+/// `SAGE_BACKLOG_DESCRIPTION` for the recorded decision and the pin).
+pub(crate) const SAGE_TURN_DESCRIPTION: &str = concat!(
+    "Run the SAGE mid-turn cycle for a topic: recall what is known about it and, when an ",
+    "`observation` is given, store that observation alongside the recall; the result names the ",
+    "topic it recorded. Use it at the start of a turn when you need both a read and a write in ",
+    "one call — the topic frames the recall, the observation captures what this turn just ",
+    "learned. Do not use it when you only need to read (use sage_recall) or only need to record ",
+    "a durable fact (use remember_fact); and the write half needs a node that serves the turn ",
+    "route — when it does not, the call reports the failure rather than silently dropping the ",
+    "observation."
+);
 
 /// The `sage_turn` input schema (spec §1/§6).
 const SAGE_TURN_SCHEMA: &str = r#"{
@@ -188,14 +219,21 @@ const SAGE_TURN_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The `sage_recall` description (#322 point 1). This is the observed recall tool name (spec
-/// §2.1), exposed to the main agent so it can read the store without the absent kanban write RPC.
-/// Empty-vs-broken is preserved: "nothing matched" and "the node could not be asked" are different
-/// results.
-pub(crate) const SAGE_RECALL_DESCRIPTION: &str = "Recall memories from SAGE by semantic query. \
-Returns the memory records the node ranks for the query, plus the node's confidence floor and how \
-many matches it withheld below that floor. A zero-result answer is distinct from an error: only a \
-node that could not be reached is reported as a failure.";
+/// The `sage_recall` description (#322 point 1; #415 turns it into a full authored usage guide).
+///
+/// This is the observed recall tool name (spec §2.1), exposed to the main agent so it can read the
+/// store without the absent kanban write RPC. Empty-vs-broken is preserved: "nothing matched" and
+/// "the node could not be asked" are different results. There is no capture entry for it, so the
+/// text is authored and pinned by the `sage.rs` tests below (see `SAGE_BACKLOG_DESCRIPTION`).
+pub(crate) const SAGE_RECALL_DESCRIPTION: &str = concat!(
+    "Recall memories from SAGE by semantic query. Returns the memory records the node ranks for ",
+    "the query, plus the node's confidence floor and how many matches it withheld below that ",
+    "floor. Use it before acting on a stated decision, constraint, or earlier finding, so you ",
+    "build on what is already known instead of re-deriving it. Do not use it for in-turn state ",
+    "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
+    "only at the turn end, so they are not recallable yet. A zero-result answer is a distinct ",
+    "empty store; only a node that could not be asked is reported as an error."
+);
 
 /// The `sage_recall` input schema (spec §2.1).
 const SAGE_RECALL_SCHEMA: &str = r#"{
@@ -1851,5 +1889,123 @@ mod tests {
                 "a broken node must fail every kanban tool: {outcome:?}"
             );
         }
+    }
+
+    // ---- #415: the authored SAGE usage guides are pinned ------------------------------------
+    //
+    // The five SAGE tools Jack authors have no entry in `conformance/fixtures/tools/tools.json`,
+    // so the capture arm of `ops/tool-descriptions-gate.py` can never hold them. The recorded
+    // decision that they have none lives on the description consts and in
+    // `docs/provenance/tools.md`; these tests are the pin that replaces the capture, so a drift
+    // in any guide is a red exactly as a paraphrase of a captured description would be.
+
+    /// A tool set carrying the six SAGE tools a live session registers (`remember_fact` plus the
+    /// five authored guides), over the offline staging surface.
+    fn advertised_sage_set() -> ToolSet {
+        let mut set = ToolSet::new();
+        register_with(&mut set, SageSurface::new(None));
+        set
+    }
+
+    #[test]
+    fn every_advertised_sage_tool_has_a_description_source() {
+        let set = advertised_sage_set();
+        let mut advertised: Vec<&str> = set.names().collect();
+        advertised.sort_unstable();
+        assert_eq!(
+            advertised.join(","),
+            "remember_fact,sage_backlog,sage_recall,sage_reflect,sage_task,sage_turn",
+            "a new SAGE tool must arrive with a captured description or its own authored pin (#415)"
+        );
+    }
+
+    #[test]
+    fn sage_recall_description_is_pinned() {
+        let set = advertised_sage_set();
+        assert_eq!(
+            set.get("sage_recall").expect("advertised").description(),
+            concat!(
+                "Recall memories from SAGE by semantic query. Returns the memory records the node ranks for ",
+                "the query, plus the node's confidence floor and how many matches it withheld below that ",
+                "floor. Use it before acting on a stated decision, constraint, or earlier finding, so you ",
+                "build on what is already known instead of re-deriving it. Do not use it for in-turn state ",
+                "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
+                "only at the turn end, so they are not recallable yet. A zero-result answer is a distinct ",
+                "empty store; only a node that could not be asked is reported as an error."
+            ),
+            "sage_recall drifted from its authored usage guide (#415)"
+        );
+    }
+
+    #[test]
+    fn sage_backlog_description_is_pinned() {
+        let set = advertised_sage_set();
+        assert_eq!(
+            set.get("sage_backlog").expect("advertised").description(),
+            concat!(
+                "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with ",
+                "its status, content and id. Only the calling agent's tasks are returned — unassigned and ",
+                "other agents' work is never shown. Use it at the start of work to pick up what you have ",
+                "been assigned, and before creating a task so you advance an existing one instead of ",
+                "duplicating it. Do not use it to look for other agents' or unassigned work, or as a general ",
+                "memory search — use sage_recall for that. An empty board means no open tasks are assigned ",
+                "to you; it is not a failure."
+            ),
+            "sage_backlog drifted from its authored usage guide (#415)"
+        );
+    }
+
+    #[test]
+    fn sage_task_description_is_pinned() {
+        let set = advertised_sage_set();
+        assert_eq!(
+            set.get("sage_task").expect("advertised").description(),
+            concat!(
+                "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` ",
+                "to make creation permanent-idempotent); pass `memory_id` to advance an existing task's ",
+                "`status`. The result reports the task id and its new status. Use it for a unit of work that ",
+                "outlives this turn: record it as `planned`, move it to `in_progress` when you start, and ",
+                "`done` when it lands. Do not use it for ephemeral in-turn steps (track those with the todo ",
+                "list), and never to delete work — a task is dropped by moving it to `dropped`, not removed. ",
+                "Read the board back with sage_backlog, and close the task with a fitness note via sage_reflect."
+            ),
+            "sage_task drifted from its authored usage guide (#415)"
+        );
+    }
+
+    #[test]
+    fn sage_reflect_description_is_pinned() {
+        let set = advertised_sage_set();
+        assert_eq!(
+            set.get("sage_reflect").expect("advertised").description(),
+            concat!(
+                "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong ",
+                "(`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use ",
+                "it right after you finish or abandon a task, so the next attempt on similar work starts ",
+                "from what worked and avoids what did not. Do not use it mid-task, as a substitute for a ",
+                "sage_task status update, or for one-off chatter — a reflection is the closing half of a ",
+                "task, not a progress log."
+            ),
+            "sage_reflect drifted from its authored usage guide (#415)"
+        );
+    }
+
+    #[test]
+    fn sage_turn_description_is_pinned() {
+        let set = advertised_sage_set();
+        assert_eq!(
+            set.get("sage_turn").expect("advertised").description(),
+            concat!(
+                "Run the SAGE mid-turn cycle for a topic: recall what is known about it and, when an ",
+                "`observation` is given, store that observation alongside the recall; the result names the ",
+                "topic it recorded. Use it at the start of a turn when you need both a read and a write in ",
+                "one call — the topic frames the recall, the observation captures what this turn just ",
+                "learned. Do not use it when you only need to read (use sage_recall) or only need to record ",
+                "a durable fact (use remember_fact); and the write half needs a node that serves the turn ",
+                "route — when it does not, the call reports the failure rather than silently dropping the ",
+                "observation."
+            ),
+            "sage_turn drifted from its authored usage guide (#415)"
+        );
     }
 }
