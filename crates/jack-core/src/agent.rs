@@ -12458,8 +12458,11 @@ mod tests {
             .thread_state
             .clone()
             .expect("the thread tier is armed");
-        tier.lock_ok()
-            .observe_turn("sess-419:u1", "objective ALPHA: ship the read path", &ObjectiveJudge);
+        tier.lock_ok().observe_turn(
+            "sess-419:u1",
+            "objective ALPHA: ship the read path",
+            &ObjectiveJudge,
+        );
 
         // Turn 1: the prompt, then one in-turn tool result — the same shape as the #201 test.
         let mut history = vec![s4_user("objective ALPHA: ship the read path")];
