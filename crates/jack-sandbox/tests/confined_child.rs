@@ -218,7 +218,7 @@ struct Pipe {
 
 impl Pipe {
     fn new() -> Self {
-        let mut fds = [0 as libc::c_int; 2];
+        let mut fds: [libc::c_int; 2] = [0; 2];
         // SAFETY: `fds` is a valid two-element array. `pipe(2)` deliberately leaves both ends
         // without `FD_CLOEXEC` — `UnixStream::pair` would mark them close-on-exec and the case
         // under test would vanish.
@@ -252,9 +252,9 @@ impl Pipe {
         let mut buf = [0u8; 16];
         // SAFETY: a 16-byte buffer; the kernel writes at most its length.
         let n = unsafe { libc::read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
-        assert!(n >= 0, "read after close: errno {}", unsafe {
-            *libc::__errno_location()
-        });
+        if n < 0 {
+            panic!("read after close: {}", std::io::Error::last_os_error());
+        }
         buf[..n as usize].to_vec()
     }
 }

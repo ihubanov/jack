@@ -98,7 +98,7 @@ mod probe {
     }
 
     fn socket_pair() -> i32 {
-        let mut fds = [0 as libc::c_int; 2];
+        let mut fds: [libc::c_int; 2] = [0; 2];
         // SAFETY: `fds` is a valid two-element array; the call writes exactly two descriptors.
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         if rc != 0 {
