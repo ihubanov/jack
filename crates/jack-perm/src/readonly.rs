@@ -845,14 +845,25 @@ mod tests {
     async fn no_nested_jack_engine_denies_and_names_the_route() {
         // The inner engine allows everything, so only the decorator can produce this Deny.
         let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::allow_all()));
-        let decision = engine.evaluate(&req("jack -p 'do the thing'"), &ctx()).await;
+        let decision = engine
+            .evaluate(&req("jack -p 'do the thing'"), &ctx())
+            .await;
         let Decision::Deny { reason } = decision else {
             panic!("a nested Jack from a worker must be refused, got {decision:?}");
         };
         // The reason must name the supported route, or the worker has no next step and retries.
-        assert!(reason.contains("Agent"), "route missing from reason: {reason}");
-        assert!(reason.contains("Plan"), "route missing from reason: {reason}");
-        assert!(reason.contains("nested"), "cause missing from reason: {reason}");
+        assert!(
+            reason.contains("Agent"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("Plan"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("nested"),
+            "cause missing from reason: {reason}"
+        );
     }
 
     #[tokio::test]
