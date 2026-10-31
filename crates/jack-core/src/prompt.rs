@@ -554,7 +554,11 @@ the new evidence, and never retry the identical call verbatim: change the input,
 logic first.
 - **Calibration.** Say how confident you are, and why. Keep separate what you verified against ground
 truth, what you inferred, and what you assumed. Do not let the tone of a claim outrun the evidence
-behind it."##;
+behind it.
+- **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
+session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
+and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
+continue later: nothing will wake you, and that promise cannot be kept."##;
 
 /// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
 /// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
@@ -1256,5 +1260,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #381: when the turn depends on an outside event (a CI pipeline, another session, a merge),
+    /// Jack either keeps watching it inside the turn or plainly declares that it is stopping and
+    /// names who must resume — it never promises a resume nothing will wake it for. Pins the
+    /// operative phrases and the forbidden promise by substring, so a reflow cannot rot the test.
+    #[test]
+    fn the_operating_discipline_never_promises_a_resume_it_cannot_make() {
+        let flat = SPEC_OPERATING_DISCIPLINE
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        for expected in [
+            "stop, or keep watching",
+            "event outside it",
+            "ci pipeline",
+            "another session",
+            "keep watching that event inside the turn",
+            "say plainly that you are stopping",
+            "who must resume it",
+            "nothing will wake you",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "the operating-discipline overlay is missing `{expected}`"
+            );
+        }
+        for forbidden in [
+            "resume when",
+            "i will resume",
+            "resume once",
+            "will pick this up later",
+        ] {
+            assert!(
+                !flat.contains(forbidden),
+                "the overlay promises a resume it cannot make: `{forbidden}`"
+            );
+        }
+        // The overlay must actually reach the assembled prompt, not just exist in the source.
+        let assembled = assemble(&facts())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        assert!(
+            assembled.contains("never end the turn promising to continue later"),
+            "the new bullet must reach the assembled prompt"
+        );
     }
 }
