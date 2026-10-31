@@ -25,7 +25,9 @@
 #                 consensus-committed memory, so a record can lag by a block or two (#209's rule —
 #                 a deadline, not a tick). It prints the time-to-surface, and a NEVER-STORED phrase
 #                 is the negative control in the same window: without that control a phrase-present
-#                 hit would prove nothing.
+#                 hit would prove nothing. An empty read-back prints the node's own evidence: the
+#                 `/ready` voter block (does this node have the only thing that can make a memory
+#                 `committed`), and the mirror row (status, age, FTS membership, validator votes).
 #
 # A run that never sees the waiting state (a chain that activated instantly) REFUSES rather than
 # passing: the hold arm would be vacuous, and a vacuous green is worse than a refusal.
@@ -73,7 +75,8 @@ probe_node() {
 import json, os, sys, urllib.error, urllib.request
 sent = sys.argv[1]
 out = {"sentinel": False, "pid": None, "alive": False, "state": None,
-       "required": None, "height": None, "attachers": None}
+       "required": None, "height": None, "attachers": None,
+       "ready_status": None, "voter": None}
 try:
     with open(sent) as fh:
         doc = json.load(fh)
@@ -116,6 +119,17 @@ if body is not None:
     v = body.get("vendored_agent") or {}
     out["required"] = v.get("required")
     out["state"] = v.get("state")
+    out["ready_status"] = body.get("status")
+    # #364: the node's OWN voter verdict. A memory leaves status='proposed' only when this
+    # node's memory auto-voter casts a vote that reaches quorum; with no voter running every
+    # submission strands at `proposed` and the recall's status='committed' filter hides it.
+    # /ready reports this block on every pinned node (internal/metrics/health.go VoterStatus).
+    # A body WITHOUT the block stays None — never "running", never "not running".
+    vt = body.get("voter")
+    if isinstance(vt, dict):
+        out["voter"] = {k: vt.get(k) for k in (
+            "checked", "running", "validator_id", "last_vote_unix",
+            "pending_proposed", "oldest_proposed_age_seconds")}
 
 port = (doc.get("ports") or {}).get("cmt_rpc")
 status = get("http://127.0.0.1:%d/status" % port) if isinstance(port, int) else None
@@ -134,6 +148,13 @@ PY
 pfield() {
     python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' \
         "$1" "$2"
+}
+
+# The node's /ready `voter` block as one JSON object, or `absent` when the node did not report
+# one. `absent` is not `running:false`: an old node that has no block says nothing about its voter.
+voter_line() {
+    python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get("voter"); print("absent" if v is None else json.dumps(v, sort_keys=True))' \
+        "$1"
 }
 
 # `waiting` covers both "waiting_for_app_v24" and "checking" (sage_node's own classification).
@@ -226,12 +247,77 @@ def one(sql, args=()):
 total = one("SELECT count(*) FROM memories")
 fts = one("SELECT count(*) FROM memories_fts")
 row = one("SELECT memory_id, status, domain_tag, provider, confidence_score, memory_type, "
-          "COALESCE(embedding_provider, ''), substr(content, 1, 100) "
+          "COALESCE(embedding_provider, ''), created_at, substr(content, 1, 100) "
           "FROM memories WHERE content LIKE ?", ("%" + phrase + "%",))
 indexed = one("SELECT count(*) FROM memories_fts WHERE content LIKE ?", ("%" + phrase + "%",))
 print("  node.db: memories=%s memories_fts=%s" % (total, fts))
 print("  node.db: row=%s" % (row,))
 print("  node.db: fts_rows_matching_phrase=%s" % (indexed,))
+# #364: the recall filters `status='committed'` in SQL, so a row that is PRESENT and INDEXED but
+# still `proposed` returns zero records without any text matching ever running. How long it has
+# been proposed, and whether ANY validator vote exists for it, is what separates "the voter never
+# ran" (no rows) from "the voter voted but quorum never applied it" (a row, status still proposed).
+def age_seconds(created_at):
+    try:
+        from datetime import datetime, timezone
+        s = str(created_at).replace("Z", "+00:00")
+        t = datetime.fromisoformat(s)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return round((datetime.now(timezone.utc) - t).total_seconds(), 1)
+    except Exception:
+        return "?"
+if isinstance(row, tuple) and len(row) > 1:
+    mid = row[0]
+    print("  node.db: row_age_since_created=%ss" % age_seconds(row[7]))
+    votes = one("SELECT count(*), COALESCE(group_concat(validator_id || ':' || decision), '') "
+                "FROM validation_votes WHERE memory_id = ?", (mid,))
+    print("  node.db: votes=%s" % (votes,))
+PY
+}
+
+# The node's own consensus identity vs the validator set it bootstrapped with (#364). A vote signed
+# by a key that is not in the genesis set carries ZERO weight, so quorum can never be reached and
+# the memory strands at `proposed` — which the DB alone cannot distinguish from "no vote was cast".
+# Both halves are plain files under SAGE_HOME. Read-only; prints `absent` when a file is not there.
+probe_node_identity() {
+    python3 - "${SAGE_HOME:-}" <<'PY' >&2
+import base64, json, os, sys
+home = (sys.argv[1] or "").rstrip("/")
+print("  node.id: home=%s" % (home or "?"))
+def find(name, maxdepth=3):
+    for d, dirs, files in os.walk(home):
+        depth = d[len(home):].count(os.sep)
+        if depth >= maxdepth:
+            dirs[:] = []
+        if name in files:
+            return os.path.join(d, name)
+    return None
+for name in ("priv_validator_key.json", "genesis.json"):
+    path = find(name) if home else None
+    if not path:
+        print("  node.id: %s absent under home" % name)
+        continue
+    try:
+        doc = json.load(open(path))
+    except Exception as exc:
+        print("  node.id: %s unreadable: %s" % (name, exc))
+        continue
+    if name == "priv_validator_key.json":
+        try:
+            raw = base64.b64decode(((doc.get("priv_key") or {}).get("value") or ""))
+            print("  node.id: consensus_signer=%s (path %s, %d bytes)" % (raw[32:64].hex(), path, len(raw)))
+        except Exception as exc:
+            print("  node.id: priv_validator_key unparsable: %s" % exc)
+    else:
+        vals = []
+        for v in (doc.get("validators") or []):
+            try:
+                hexid = base64.b64decode(((v.get("pub_key") or {}).get("value") or "")).hex()
+            except Exception:
+                hexid = "?"
+            vals.append({"id": hexid, "power": v.get("power"), "name": v.get("name")})
+        print("  node.id: genesis_validators=%s" % json.dumps(vals, sort_keys=True))
 PY
 }
 
@@ -391,6 +477,70 @@ PY
     say "  probe[html@503] parsed: $p"
     expect "503+non-JSON -> /ready.state" "none:$(pfield "$p" state)" "none:"
     expect "503+non-JSON -> is_waiting"   "$(yn is_waiting "$(pfield "$p" state)")" "no"
+
+    # 9b. #364 — the node's /ready `voter` block is carried through the probe, and its ABSENCE
+    #     reads as `absent`, never as "off": an old node that never reported a voter says nothing
+    #     about one. Both branches are graded so the timeout line can be trusted either way.
+    stop_fake
+    start_fake '{"status":"ready","vendored_agent":{"required":"app-v24","state":"ready"},"voter":{"checked":true,"running":true,"validator_id":"ab12cd34","last_vote_unix":0,"pending_proposed":1,"oldest_proposed_age_seconds":61.2}}' \
+               '{"result":{"sync_info":{"latest_block_height":"207"}}}'
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/voter.json"
+    p="$(probe_node "$st/voter.json")"
+    say "  probe[ready+voter] parsed: $p"
+    expect "voter block -> ready_status"     "$(pfield "$p" ready_status)" "ready"
+    expect "voter block -> running"          "$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["voter"]["running"])' "$p" 2>/dev/null)" "True"
+    expect "voter block -> pending_proposed" "$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["voter"]["pending_proposed"])' "$p" 2>/dev/null)" "1"
+    expect "voter block -> voter_line has it" "$(voter_line "$p" | grep -c 'last_vote_unix' || true)" "1"
+    stop_fake
+    start_fake '{"status":"ready","vendored_agent":{"required":"app-v24","state":"ready"}}' \
+               '{"result":{"sync_info":{"latest_block_height":"207"}}}'
+    printf '{"pid":%d,"addr":"127.0.0.1:%s","ports":{"cmt_rpc":%s},"attachers":[]}' \
+        "$$" "$FAKE_PORT" "${FAKE_PORT:-0}" > "$st/novoter.json"
+    p="$(probe_node "$st/novoter.json")"
+    say "  probe[ready, no voter block] parsed: $p"
+    expect "no voter block -> voter is None" "$(pfield "$p" voter)" ""
+    expect "no voter block -> voter_line"    "$(voter_line "$p")" "absent"
+
+    # 9c. #364 — the DB probe names the facts that separate the empty-recall shapes: the row's
+    #     STATUS, its age, whether the phrase is in memories_fts, and whether any validator VOTE
+    #     exists. A row that is present and indexed but `proposed` is excluded by the recall's
+    #     `status='committed'` filter before any text matching runs; a vote row with the status
+    #     still `proposed` is the different shape "voted but never applied". Both graded here.
+    stop_fake
+    mkdir -p "$st/dbhome/data"
+    python3 - "$st/dbhome/data/sage.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.executescript("""
+CREATE TABLE memories (memory_id TEXT PRIMARY KEY, status TEXT, domain_tag TEXT, provider TEXT,
+  confidence_score REAL, memory_type TEXT, embedding_provider TEXT, created_at TEXT, content TEXT);
+CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, content, domain_tag UNINDEXED);
+CREATE TABLE validation_votes (memory_id TEXT, validator_id TEXT, decision TEXT);
+""")
+con.execute("INSERT INTO memories VALUES ('m-1','proposed','d','beast-sage',0.8,'fact','hash',"
+            "strftime('%Y-%m-%dT%H:%M:%fZ','now','-61 seconds'),'SELF-TEST-PHRASE-XYZ body')")
+con.execute("INSERT INTO memories_fts VALUES ('m-1','SELF-TEST-PHRASE-XYZ body','d')")
+con.commit()
+PY
+    local saved_phrase="$PHRASE" saved_home="${SAGE_HOME:-}"
+    PHRASE="SELF-TEST-PHRASE-XYZ"; SAGE_HOME="$st/dbhome"
+    local dbout; dbout="$(probe_sage_db 2>&1)"
+    say "  db-probe: $(printf '%s' "$dbout" | tr '\n' ' ')"
+    expect "db probe -> row status proposed" "$(printf '%s' "$dbout" | grep -c "'proposed'" || true)" "1"
+    expect "db probe -> phrase in FTS"       "$(printf '%s' "$dbout" | grep -c 'fts_rows_matching_phrase=(1,)' || true)" "1"
+    expect "db probe -> age is reported"     "$(printf '%s' "$dbout" | grep -c 'row_age_since_created=' || true)" "1"
+    expect "db probe -> no votes yet"        "$(printf '%s' "$dbout" | grep -c 'votes=(0, ' || true)" "1"
+    python3 - "$st/dbhome/data/sage.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("INSERT INTO validation_votes VALUES ('m-1','ab12cd34','accept')")
+con.commit()
+PY
+    dbout="$(probe_sage_db 2>&1)"
+    expect "db probe -> a vote is named"     "$(printf '%s' "$dbout" | grep -c 'votes=(1, .ab12cd34:accept' || true)" "1"
+    expect "db probe -> still proposed"      "$(printf '%s' "$dbout" | grep -c "'proposed'" || true)" "1"
+    PHRASE="$saved_phrase"; SAGE_HOME="$saved_home"
 
     # 10. the B-arm store predicate grades the TURN END, never the call-time note. The live success
     #    line (trace 133429 line 110) carries "Staged, NOT YET STORED" in `content` AND
@@ -650,7 +800,14 @@ while :; do
         # read-back is one symptom with four indistinguishable causes.
         printf '  store: %s\n' "$(head -c 800 "$out" 2>/dev/null)" >&2
         printf '  recall: %s\n' "$(head -c 800 "$rec" 2>/dev/null)" >&2
+        # #364: the node's OWN account of whether it can advance a memory past `proposed`.
+        # `/ready` carries the voter block (running / last_vote_unix / pending_proposed), and it
+        # is still live at this point; if it does not, the block reads `absent`, never "off".
+        pv="$(probe_node)"
+        pst="$(pfield "$pv" ready_status)"
+        printf '  node.ready: status=%s voter=%s\n' "${pst:-none}" "$(voter_line "$pv")" >&2
         probe_sage_db
+        probe_node_identity
         die "B ACTIVATION" "the committed record NEVER surfaced from recall within ${elapsed}s (${attempt} attempt(s), bound ${RECALL_BOUND}s) — a store that cannot be read back inside a bounded window is the silent drop #364 reports"
     fi
     sleep 1
