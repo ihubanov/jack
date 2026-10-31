@@ -140,7 +140,11 @@ fn socket_creation_is_denied_in_confined_child() {
         evidence(
             "socket",
             mode,
-            if code(&confined) == 2 { "DENIED" } else { "ALLOWED" },
+            if code(&confined) == 2 {
+                "DENIED"
+            } else {
+                "ALLOWED"
+            },
             &format!("exit {}; {}", code(&confined), stderr(&confined)),
             "seccomp",
         );
@@ -194,7 +198,11 @@ fn namespace_creation_is_denied_in_confined_child() {
         evidence(
             "namespace",
             mode,
-            if code(&confined) == 2 { "DENIED" } else { "ALLOWED" },
+            if code(&confined) == 2 {
+                "DENIED"
+            } else {
+                "ALLOWED"
+            },
             &format!("exit {}; {}", code(&confined), stderr(&confined)),
             "seccomp",
         );

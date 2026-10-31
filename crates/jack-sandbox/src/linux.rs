@@ -239,7 +239,11 @@ fn close_inherited_fds() -> io::Result<()> {
     // so this is legal in `pre_exec`.
     // SAFETY: `sysconf` has no side effects.
     let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    let max = if max <= 0 { MAX_FD_WALK } else { max.min(MAX_FD_WALK) };
+    let max = if max <= 0 {
+        MAX_FD_WALK
+    } else {
+        max.min(MAX_FD_WALK)
+    };
     let mut fd: libc::c_int = 3;
     while libc::c_long::from(fd) < max {
         // SAFETY: `fcntl` on a possibly-unopened descriptor is well-defined; `EBADF` is expected

@@ -102,7 +102,10 @@ mod probe {
         // SAFETY: `fds` is a valid two-element array; the call writes exactly two descriptors.
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         if rc != 0 {
-            return denied("socketpair(AF_UNIX, SOCK_STREAM)", io::Error::last_os_error());
+            return denied(
+                "socketpair(AF_UNIX, SOCK_STREAM)",
+                io::Error::last_os_error(),
+            );
         }
         // SAFETY: both descriptors were just created by this process.
         unsafe {
