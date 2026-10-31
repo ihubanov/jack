@@ -144,9 +144,17 @@ async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
     assert_eq!(records[0].kind, MemoryKind::Observation);
     assert_eq!(records[0].kind.as_str(), "observation");
     assert_eq!(records[0].domain, "project.test");
+    // #407: the request is NOT carried into shared memory; the session that holds the transcript
+    // is named instead. The `!contains` half is the fail-capable side — it reds on the pre-#407
+    // tree, where this record quoted the prompt verbatim.
     assert!(
-        records[0].content.contains(REQUEST),
-        "the record names the turn's request: {}",
+        !records[0].content.contains(REQUEST),
+        "the request must not reach shared memory: {}",
+        records[0].content
+    );
+    assert!(
+        records[0].content.contains("session s2"),
+        "the record names the session whose transcript holds the request: {}",
         records[0].content
     );
     assert_eq!(
