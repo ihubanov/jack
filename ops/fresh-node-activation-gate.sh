@@ -133,10 +133,15 @@ pfield() {
 is_waiting() { case "${1:-}" in waiting_for_app_v24|checking) return 0 ;; *) return 1 ;; esac; }
 is_ready()   { [ "${1:-}" = ready ]; }
 
-# The B-arm store predicate over one `--invoke-tool` JSON object: the tool reported ok, it was NOT
-# a first-time-setup grace refusal, and the turn-end commit landed at least one record. Kept as a
-# function so `--self-test` can prove it REJECTS a staged-only result — rc 0 + status ok +
-# `committed: 0` is precisely the vacuous green #364 is about (a stage that dies with its process).
+# The B-arm store predicate over one `--invoke-tool` JSON object. Under the production config
+# (`commit_on_remember: false`) the tool's `content` is rendered AT CALL TIME, so on the SUCCESS
+# path it still reads "Staged, NOT YET STORED …" — the commit happens at the verified end of the
+# turn and is reported ONLY in `turn_end`. The verdict is therefore the turn end's, never the
+# note's: `status == ok` + `turn_end.status == ok` + `turn_end.committed >= 1`. Reading the note
+# as a refusal is what made a committed store grade as a drop (133429 line 110 had
+# `grace_refusal=True` and `committed: 1` on the same line). Kept as a function so `--self-test`
+# can prove it REJECTS the vacuous shapes #364 is about — a stage that dies with its process
+# (`committed: 0`) and the pre-deferral wire shape that carried no `turn_end` at all.
 grade_store() {
     python3 - "$1" <<'PY'
 import json, sys
@@ -148,12 +153,11 @@ except Exception:
     raise SystemExit(1)
 status = doc.get("status")
 note = doc.get("content") or ""
-grace = "NOT YET STORED" in note
 end = doc.get("turn_end") or {}
 committed = end.get("committed")
-print("  store: status=%s grace_refusal=%s turn_end=%s note=%r"
-      % (status, grace, end, note[:200]))
-ok = (status == "ok" and not grace
+print("  store: status=%s call_note_staged=%s turn_end=%s note=%r"
+      % (status, "NOT YET STORED" in note, end, note[:200]))
+ok = (status == "ok"
       and end.get("status") == "ok" and isinstance(committed, int) and committed >= 1)
 raise SystemExit(0 if ok else 1)
 PY
@@ -316,14 +320,18 @@ PY
     expect "503+non-JSON -> /ready.state" "none:$(pfield "$p" state)" "none:"
     expect "503+non-JSON -> is_waiting"   "$(yn is_waiting "$(pfield "$p" state)")" "no"
 
-    # 10. the B-arm store predicate must FAIL a staged-only result — rc 0, status ok, and nothing
-    #    committed is exactly the uncommitted stage that dies with its process (#364).
+    # 10. the B-arm store predicate grades the TURN END, never the call-time note. The live success
+    #    line (trace 133429 line 110) carries "Staged, NOT YET STORED" in `content` AND
+    #    `turn_end.committed: 1` — grading the note read a committed store as a drop. Both a pass
+    #    and a fail are proven here so the corrected grader is never seen only green.
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0}}' > "$st/store-staged.json"
-    expect "staged-only store -> grade_store"  "$(yn grade_store "$st/store-staged.json")" "no"
-    printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-grace.json"
-    expect "grace refusal -> grade_store"      "$(yn grade_store "$st/store-grace.json")"  "no"
+    expect "staged-only store (committed 0) -> grade_store"        "$(yn grade_store "$st/store-staged.json")" "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{}}' > "$st/store-no-turn-end.json"
+    expect "no turn_end (pre-deferral wire) -> grade_store"        "$(yn grade_store "$st/store-no-turn-end.json")" "no"
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-deferred.json"
+    expect "deferred store committed (live shape) -> grade_store"  "$(yn grade_store "$st/store-deferred.json")" "yes"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"stored","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-ok.json"
-    expect "committed store -> grade_store"    "$(yn grade_store "$st/store-ok.json")"    "yes"
+    expect "committed store -> grade_store"                        "$(yn grade_store "$st/store-ok.json")"    "yes"
 
     stop_fake
     selftest_cleanup
@@ -538,5 +546,5 @@ print("  recall: status=%s sentinel=%s phrase_present=%s\n%s"
 raise SystemExit(0 if (status == "records" and hit) else 1)
 PY
 
-tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact COMMITTED (no grace refusal, turn_end ok) and a separate process's recall returned it"
+tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact COMMITTED (turn_end ok, committed >= 1 — the call-time note reads 'staged' BY DESIGN) and a separate process's recall returned it"
 tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a fact stored after activation came back from recall"
