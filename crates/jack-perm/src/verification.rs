@@ -795,7 +795,10 @@ mod tests {
                 "the read-only predicate already allows {command:?}; the proof would be vacuous"
             );
             assert!(
-                matches!(today.evaluate(&req(command), &ctx()).await, Decision::Deny { .. }),
+                matches!(
+                    today.evaluate(&req(command), &ctx()).await,
+                    Decision::Deny { .. }
+                ),
                 "today's read-only engine must refuse {command:?}"
             );
             assert_eq!(
@@ -812,7 +815,12 @@ mod tests {
         let engine = verification();
         // project write — redirect into a source path, in-place edit, clobber
         assert_refused(&engine, "echo pwned > src/main.rs", "modify the project").await;
-        assert_refused(&engine, "cat x > conformance/check.sh", "modify the project").await;
+        assert_refused(
+            &engine,
+            "cat x > conformance/check.sh",
+            "modify the project",
+        )
+        .await;
         assert_refused(&engine, "sed -i 's/a/b/' src/main.rs", "modify the project").await;
         assert_refused(&engine, "tee src/main.rs", "modify the project").await;
         assert_refused(&engine, "rm -f src/main.rs", "modify the project").await;
@@ -846,13 +854,18 @@ mod tests {
             "apt-get install curl",
         ] {
             assert!(
-                matches!(today.evaluate(&req(command), &ctx()).await, Decision::Deny { .. }),
+                matches!(
+                    today.evaluate(&req(command), &ctx()).await,
+                    Decision::Deny { .. }
+                ),
                 "a read-only agent must still be refused {command:?}"
             );
         }
         // Widening READ_ONLY_COMMANDS would hand Explore arbitrary shell — the escalation this
         // design exists to avoid. None of these may be in the shared list.
-        for name in ["cargo", "bash", "sh", "sudo", "sed", "tee", "pip", "npm", "make"] {
+        for name in [
+            "cargo", "bash", "sh", "sudo", "sed", "tee", "pip", "npm", "make",
+        ] {
             assert!(
                 !crate::READ_ONLY_COMMANDS.contains(&name),
                 "{name:?} must NOT be in READ_ONLY_COMMANDS (it would widen Explore/Plan)"
@@ -946,7 +959,10 @@ mod tests {
             "bash ~/evil.sh",
             "bash '$HOME/evil.sh'",
         ] {
-            assert!(classify(command, root).is_err(), "should refuse: {command:?}");
+            assert!(
+                classify(command, root).is_err(),
+                "should refuse: {command:?}"
+            );
         }
     }
 }
