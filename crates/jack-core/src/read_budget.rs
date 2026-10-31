@@ -38,6 +38,11 @@ use serde_json::Value;
 /// after [`REFUSAL_LIMIT`] refusals a report is demanded.
 pub(crate) const READ_ONLY_BUDGET: usize = 40;
 
+/// #385: the lead's SOFT read budget. A lead is never refused — reading widely is part of its job —
+/// but after this many read-only calls since its last edit it gets one reminder per streak that it
+/// has read enough to act. Higher than the child's hard budget for exactly that reason.
+pub(crate) const LEAD_NUDGE_BUDGET: usize = 60;
+
 /// How many refused read-only calls a child may make before the loop asks for the report in its
 /// own words. Each refusal is already an instruction; a model that ignores this many of them has
 /// stopped reading the tool results, and the harness takes over the "say why" half of the deal.
@@ -178,6 +183,24 @@ pub(crate) fn nudge_message(messages: &[Message]) -> Option<Message> {
     (reads >= budget()).then(|| nudge(reads))
 }
 
+/// #385: the lead's SOFT budget. A lead is never refused — reading widely is part of its job — but
+/// after [`LEAD_NUDGE_BUDGET`] read-only calls with no edit it gets one reminder that it has read
+/// enough to act. Pure, like [`nudge_message`]: derived from the transcript on every request.
+pub(crate) fn lead_nudge_message(messages: &[Message]) -> Option<Message> {
+    let reads = reads_since_edit(messages);
+    (reads >= LEAD_NUDGE_BUDGET).then(|| lead_nudge(reads))
+}
+
+/// The streak an edit starts: how many write calls the transcript holds. The lead's latch keys on
+/// this, so a reminder fired once stays fired until an edit begins a new streak.
+pub(crate) fn edit_streak(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if is_write_call(name)))
+        .count()
+}
+
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
 /// spent budget and the call that did not run; the rest is the operator's two ways out.
 pub(crate) fn refusal_text(reads: usize, tool: &str) -> String {
@@ -264,6 +287,25 @@ fn unquote(token: &str) -> String {
         .chars()
         .filter(|c| !matches!(c, '\'' | '"' | '\\'))
         .collect()
+}
+
+/// The lead's reminder. Soft: it refuses nothing and names no budget to spend — it says the reading
+/// has gone on long enough and gives the lead the three ways on that the operator named.
+fn lead_nudge(reads: usize) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "<read-budget>\n\
+                 You have made {reads} read-only tool calls since your last edit. You have read \
+                 enough to act on what you have. Edit the change now, hand the work to a sub-agent, \
+                 or say in plain text what is blocking you. Further reading is unlikely to add \
+                 anything you do not already have.\n\
+                 </read-budget>"
+            ),
+        }],
+        is_meta: true,
+    }
 }
 
 /// The instruction itself. It counts the reads so the child can see the budget was measured, and

@@ -1183,9 +1183,13 @@ pub struct Agent {
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// #373: the sub-agent read-budget latch. Set once the one-time "stop reading, produce"
-    /// instruction has ridden a request, so a child is nudged once and never every round. A lead
-    /// is never nudged, so this stays `false` on the main thread.
+    /// instruction has ridden a request, so a child is nudged once and never every round. The
+    /// lead's soft reminder is a separate latch ([`Self::lead_nudged_streak`], #385), so this
+    /// stays `false` on the main thread.
     read_budget_nudged: AtomicBool,
+    /// #385: the edit-streak index the lead's soft read reminder was fired at; `usize::MAX` means
+    /// no streak has been reminded yet.
+    lead_nudged_streak: AtomicUsize,
     /// #378: read-only calls this child has had **refused** (its budget was spent) since its last
     /// edit. Past [`crate::read_budget::REFUSAL_LIMIT`] the loop stops asking and takes over the
     /// report. A write resets it, like the budget itself.
@@ -1254,6 +1258,7 @@ impl Agent {
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
             read_budget_nudged: AtomicBool::new(false),
+            lead_nudged_streak: AtomicUsize::new(usize::MAX),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
             first_run: AtomicBool::new(true),
@@ -2862,9 +2867,17 @@ impl Agent {
     /// #373: append the one-time read-budget instruction to a **sub-agent's** request. A child
     /// that has made [`crate::read_budget::READ_ONLY_BUDGET`] read-only tool calls since its last
     /// edit is told to produce or say why it cannot. The latch makes it fire once, not once per
-    /// round; a lead (`agent_id: None`) never sees it — the budget is a child-run guard.
+    /// round.
+    ///
+    /// #385: the **lead** gets a soft counterpart at
+    /// [`crate::read_budget::LEAD_NUDGE_BUDGET`] — a reminder, never a refusal. It fires once per
+    /// streak and an edit begins a new streak, so the latch is keyed on the number of edits rather
+    /// than being a one-shot for the session.
     fn append_read_budget(&self, transcript: &[Message], mut out: Vec<Message>) -> Vec<Message> {
-        if self.config.agent_id.is_none() || self.read_budget_nudged.load(Ordering::Relaxed) {
+        if self.config.agent_id.is_none() {
+            return self.append_lead_read_nudge(transcript, out);
+        }
+        if self.read_budget_nudged.load(Ordering::Relaxed) {
             return out;
         }
         let Some(nudge) = crate::read_budget::nudge_message(transcript) else {
@@ -2875,6 +2888,27 @@ impl Agent {
             "jack-read-budget: nudged child agent={}",
             self.config.agent_id.as_deref().unwrap_or_default()
         ));
+        out.push(nudge);
+        out
+    }
+
+    /// #385: the lead's soft budget. One reminder per streak — `lead_nudged_streak` holds the edit
+    /// count the reminder was fired at, so an edit (a new streak) makes it eligible again while a
+    /// streak already reminded stays silent. A lead is never refused; nothing here gates a call.
+    fn append_lead_read_nudge(
+        &self,
+        transcript: &[Message],
+        mut out: Vec<Message>,
+    ) -> Vec<Message> {
+        let streak = crate::read_budget::edit_streak(transcript);
+        if self.lead_nudged_streak.load(Ordering::Relaxed) == streak {
+            return out;
+        }
+        let Some(nudge) = crate::read_budget::lead_nudge_message(transcript) else {
+            return out;
+        };
+        self.lead_nudged_streak.store(streak, Ordering::Relaxed);
+        jack_provider::debug::log(&format!("jack-read-budget: nudged lead streak={streak}"));
         out.push(nudge);
         out
     }
@@ -5977,9 +6011,11 @@ mod tests {
         );
     }
 
-    /// #373: the budget guards a child run only. The lead's own request is never nudged.
+    /// #373: the child budget never reaches the lead. Forty reads is the child's hard limit; the
+    /// lead's own soft limit is [`crate::read_budget::LEAD_NUDGE_BUDGET`] (#385), so nothing fires
+    /// here.
     #[test]
-    fn the_read_budget_never_nudges_the_lead() {
+    fn the_child_read_budget_never_reaches_the_lead() {
         let lead = Agent::new(
             Box::new(StubProvider::new(Quirks::VANILLA)),
             AgentConfig::default(),
@@ -5989,6 +6025,95 @@ mod tests {
         assert!(
             !text.contains("<read-budget>"),
             "the lead is not a child:\n{text}"
+        );
+    }
+
+    /// #385 (a): the lead's soft budget fires ONE reminder at the limit, and the latch keeps it off
+    /// the next round even though the streak is still past the budget.
+    #[test]
+    fn the_lead_is_reminded_once_at_the_soft_limit() {
+        let lead = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
+        let mut history = read_only_history(budget);
+        let first = request_text(&lead.request_messages(&history));
+        // Exactly once, not merely once-or-more: an implementation that appended the reminder twice
+        // in one round would still satisfy a `contains` check.
+        assert_eq!(
+            first.matches("<read-budget>").count(),
+            1,
+            "the lead reminder must ride once, not once per call:\n{first}"
+        );
+        assert!(first.contains("hand the work to a sub-agent"), "{first}");
+        assert!(first.contains("what is blocking you"), "{first}");
+        // One more read: still past the soft limit, so only the latch keeps it out.
+        history.extend(read_only_history(1));
+        let second = request_text(&lead.request_messages(&history));
+        assert_eq!(
+            second.matches("<read-budget>").count(),
+            0,
+            "the lead reminder must not ride every round:\n{second}"
+        );
+    }
+
+    /// #385: the budgets themselves are the decision, not an implementation detail. Every other arm
+    /// asserts against the constant, so a drift (say 60 -> 50) would keep them all green and change
+    /// behaviour silently. Pin the numbers the decision named: 60 soft for the lead, 40 hard for
+    /// children.
+    #[test]
+    fn the_read_budgets_are_the_numbers_that_were_decided() {
+        assert_eq!(crate::read_budget::LEAD_NUDGE_BUDGET, 60, "lead soft limit");
+        assert_eq!(crate::read_budget::READ_ONLY_BUDGET, 40, "child hard limit");
+    }
+
+    /// #385 (b): an edit resets the streak. The reminder fires FIRST, so the latch really is set —
+    /// otherwise "quiet after the edit" would pass for an implementation that never re-arms, which
+    /// is exactly the regression this arm has to catch.
+    #[test]
+    fn an_edit_resets_the_leads_soft_limit() {
+        let lead = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
+
+        // Streak 0 past the limit: the reminder fires and the latch is now bound to this streak.
+        let mut history = read_only_history(budget);
+        let first = request_text(&lead.request_messages(&history));
+        assert!(
+            first.contains("<read-budget>"),
+            "no lead reminder:\n{first}"
+        );
+
+        // The edit starts a new streak; the raw read total is already far past the soft limit.
+        history.extend(child_calls(&["Edit"]));
+        history.extend(read_only_history(budget - 1));
+        let reads = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name.as_str() == "Read"))
+            .count();
+        assert_eq!(
+            reads,
+            budget * 2 - 1,
+            "the arm is vacuous unless the raw reads are well past the limit"
+        );
+        // ...yet the new streak is one short of it: the reset, not the old total, decides.
+        let after_edit = request_text(&lead.request_messages(&history));
+        assert!(
+            !after_edit.contains("<read-budget>"),
+            "an edit restarts the streak — no reminder:\n{after_edit}"
+        );
+
+        // One more read passes the limit on the new streak: the edit re-armed the latch and it fires
+        // again. A one-shot latch for the whole session would stay silent here.
+        history.extend(read_only_history(1));
+        let rearmed = request_text(&lead.request_messages(&history));
+        assert!(
+            rearmed.contains("<read-budget>"),
+            "a new streak past the limit must remind again:\n{rearmed}"
         );
     }
 
