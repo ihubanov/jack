@@ -5601,7 +5601,7 @@ mod tests {
     /// lead's own soft limit is [`crate::read_budget::LEAD_NUDGE_BUDGET`] (#385), so nothing fires
     /// here.
     #[test]
-    fn the_read_budget_never_nudges_the_lead() {
+    fn the_child_read_budget_never_reaches_the_lead() {
         let lead = Agent::new(
             Box::new(StubProvider::new(Quirks::VANILLA)),
             AgentConfig::default(),
