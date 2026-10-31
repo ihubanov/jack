@@ -33,6 +33,13 @@ landlock = { version = "0.4", optional = true }
 seccompiler = { version = "0.5", optional = true }
 libc = { version = "0.2", optional = true }
 
+# The confined-child probe used by `tests/confined_child.rs` (#354). It only makes sense with the
+# Linux backend, and its `libc` dependency is optional, so it carries the same feature guard.
+[[bin]]
+name = "sandbox-child"
+path = "src/bin/sandbox-child.rs"
+required-features = ["linux-sandbox"]
+
 [features]
 default = []
 # The native backend: namespaces/Landlock/seccomp confinement of a child process.

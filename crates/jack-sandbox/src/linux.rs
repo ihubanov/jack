@@ -34,6 +34,16 @@
 //! `apply_landlock`'s ruleset builder allocates in the forked child (discouraged for
 //! async-signal-safety). A fork/restrict/exec helper would avoid it; tracked as an M2 follow-up.
 //!
+//! ## Inherited descriptors (issue #354)
+//!
+//! `pre_exec` inherits the parent's whole descriptor table. Stdio is the caller's business, but a
+//! non-stdio descriptor — an open log file, a pipe, a *connected socket* — would otherwise cross
+//! fork+exec into the confined child. The seccomp filter denies *creating* a socket when the spec
+//! forbids network, yet an inherited connected socket stays fully readable and writable. So
+//! [`close_inherited_fds`] marks every descriptor above stdio close-on-exec as the **first** step
+//! of [`confine`], before any layer runs, so descriptors those layers open themselves are
+//! untouched.
+//!
 //! Because the whole module is behind `feature = "linux-sandbox"` and `target_os = "linux"`,
 //! none of these dependencies enter the default workspace build.
 
@@ -68,6 +78,16 @@ const SYSTEM_READ_EXEC_ROOTS: &[&str] = &[
 
 /// `LANDLOCK_CREATE_RULESET_VERSION` flag for the ABI-probe syscall.
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+
+/// `close_range(2)` flag: set close-on-exec across the range instead of closing it (#354).
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+/// Bound on the `fcntl` fallback walk when `_SC_OPEN_MAX` is huge (#354).
+///
+/// A container may report an enormous `_SC_OPEN_MAX`; walking it fd by fd in the child would
+/// delay or hang the exec, so the walk stops here. Descriptors above the bound are unrealistic
+/// for a spawned child and remain covered by `close_range` on any kernel that has it.
+const MAX_FD_WALK: libc::c_long = 65_536;
 
 /// The Linux confinement backend (spike).
 ///
@@ -163,6 +183,10 @@ fn confine(
     deny_network: bool,
     with_namespaces: bool,
 ) -> io::Result<()> {
+    // #354: first, before any layer runs, so descriptors opened by the namespace/Landlock/seccomp
+    // layers below are never marked. An inherited connected socket would otherwise still read and
+    // write the wire even though seccomp denies creating one.
+    close_inherited_fds()?;
     // The namespace layer engages only when the parent probe found it permitted. When permitted,
     // a failure here is a hard error — we must not run believing a layer engaged when it did
     // not. When not permitted, Landlock + seccomp remain in force (see `mechanisms()`).
@@ -176,6 +200,59 @@ fn confine(
     // filter, so the order is a readability choice rather than a semantic one.
     apply_filter(clone3_bpf).map_err(io_err)?;
     apply_filter(bpf).map_err(io_err)?;
+    Ok(())
+}
+
+/// Mark every descriptor above stdio close-on-exec, so it does not survive into the exec'd child
+/// (#354).
+///
+/// Close-on-exec rather than a hard close is deliberate: for a successful exec the two reach the
+/// same end state, but if the exec itself fails the descriptors are still open, so std's own
+/// exec-error reporting (which may write to a pipe it holds) still works. Std's `Command` pipes
+/// are already close-on-exec, so this is a no-op for them; it is everything else the parent owns
+/// that this closes off.
+///
+/// Runs in `pre_exec`: no allocation, async-signal-safe. Descriptors 0, 1 and 2 are never
+/// touched.
+fn close_inherited_fds() -> io::Result<()> {
+    // `close_range` is the whole-table path (Linux 5.9+). `CLOSE_RANGE_CLOEXEC` avoids the
+    // hard-close semantics discussed above.
+    // SAFETY: plain syscall with scalar arguments; it opens, closes and allocates nothing.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            CLOSE_RANGE_CLOEXEC as libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    // `ENOSYS` (kernel has no `close_range`) and `EINVAL` (an older kernel rejecting the
+    // `CLOSE_RANGE_CLOEXEC` flag) are the "walk instead" signals. Every other errno — e.g.
+    // `EPERM` under a seccomp policy that refuses the syscall — also falls through to the walk,
+    // which is strictly less privileged, so the errno itself is not inspected. `EINTR` is not
+    // retried: `close_range` is not interruptible.
+
+    // Fallback: walk the table with `fcntl`. Both calls are async-signal-safe and allocation-free,
+    // so this is legal in `pre_exec`.
+    // SAFETY: `sysconf` has no side effects.
+    let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let max = if max <= 0 { MAX_FD_WALK } else { max.min(MAX_FD_WALK) };
+    let mut fd: libc::c_int = 3;
+    while libc::c_long::from(fd) < max {
+        // SAFETY: `fcntl` on a possibly-unopened descriptor is well-defined; `EBADF` is expected
+        // for gaps and is ignored.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above; a racing close just yields `EBADF`, which is harmless here.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+        fd += 1;
+    }
+    // The walk has covered stdio's neighbours; report success rather than the `close_range` errno,
+    // since its failure is exactly what the walk exists to absorb.
     Ok(())
 }
 
