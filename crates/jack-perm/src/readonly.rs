@@ -425,7 +425,7 @@ fn runs_jack(command: &str) -> bool {
 
 fn runs_jack_nested(command: &str, depth: usize) -> bool {
     command
-        .split(|c| matches!(c, '|' | '&' | ';' | '\n'))
+        .split(['|', '&', ';', '\n'])
         .any(|segment| {
             command_program(segment).is_some_and(|program| embedded_jack_program(&program))
                 || (depth < NESTED_SCAN_DEPTH
