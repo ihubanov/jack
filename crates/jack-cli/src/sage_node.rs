@@ -1492,9 +1492,7 @@ pub(crate) fn detach_on_exit() {
         // 141023: `row=(..., 'proposed', ...)`, `votes=(0,'')`, and the node already gone when
         // the gate probed it). Keep the node up while its voter reports a backlog it can drain.
         let now = unix_now();
-        let hold_since = v
-            .get("vote_hold_since")
-            .and_then(serde_json::Value::as_u64);
+        let hold_since = v.get("vote_hold_since").and_then(serde_json::Value::as_u64);
         if should_hold_for_votes(pending_votes(&home).as_ref(), hold_since, now) {
             hold_node(&home, v, Some(hold_since.unwrap_or(now)));
             return;
@@ -2455,7 +2453,11 @@ mod tests {
         };
         assert!(should_hold_for_votes(Some(&running(true, 1)), None, 1_000));
         assert!(!should_hold_for_votes(None, None, 1_000));
-        assert!(!should_hold_for_votes(Some(&running(false, 1)), None, 1_000));
+        assert!(!should_hold_for_votes(
+            Some(&running(false, 1)),
+            None,
+            1_000
+        ));
         assert!(!should_hold_for_votes(Some(&running(true, 0)), None, 1_000));
         let disabled = VoterStatus {
             running: false,
