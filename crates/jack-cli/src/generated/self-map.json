@@ -974,31 +974,31 @@
           "eager": false,
           "kind": "sage",
           "name": "sage_backlog",
-          "summary": "List the SAGE kanban board: the OPEN tasks assigned to your agent. Only the calling agent's tasks are returned — unassigned and other agents' work is never shown."
+          "summary": "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with its status, content and id. Only the calling agent's tasks are returned — unassigned and other agents' work is never shown. Use it at the start of wor"
         },
         {
           "eager": false,
           "kind": "sage",
           "name": "sage_recall",
-          "summary": "Recall memories from SAGE by semantic query. Returns the memory records the node ranks for the query, plus the node's confidence floor and how many matches it withheld below that floor. A zero-result answer is distinct from an error: only a"
+          "summary": "Recall memories from SAGE by semantic query. Returns the memory records the node ranks for the query, plus the node's confidence floor and how many matches it withheld below that floor. Use it before acting on a stated decision, constraint,"
         },
         {
           "eager": false,
           "kind": "sage",
           "name": "sage_reflect",
-          "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`). One task_summary per call."
+          "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use it right after you finish or abandon a task, so the next attempt"
         },
         {
           "eager": false,
           "kind": "sage",
           "name": "sage_task",
-          "summary": "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance an existing task's `status`. Move work planned -> in_progress -> done."
+          "summary": "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance an existing task's `status`. The result reports the task id and its new status. U"
         },
         {
           "eager": false,
           "kind": "sage",
           "name": "sage_turn",
-          "summary": "Run the SAGE mid-turn cycle for a topic: recall what is known and, when an `observation` is given, store it. One topic per call."
+          "summary": "Run the SAGE mid-turn cycle for a topic: recall what is known about it and, when an `observation` is given, store that observation alongside the recall; the result names the topic it recorded. Use it at the start of a turn when you need bot"
         }
       ]
     }
