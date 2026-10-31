@@ -328,6 +328,158 @@ fn unquote(token: &str) -> String {
         .collect()
 }
 
+/// Program names that ARE Jack: the `jack` binary this crate's own CLI builds, and its `jack-cli`
+/// alias.
+///
+/// A worker may not start a second Jack through the shell (issue #394). The child it starts is
+/// absent from the lead's agent rows, attaches its own node and reports nothing back, so the work
+/// silently leaves the session that owns it. The supported route is the `Agent` tool: the lead
+/// dispatches `Plan` (`subagent_type: "Plan"`) before the hand-off.
+const JACK_PROGRAMS: &[&str] = &["jack", "jack-cli"];
+
+/// Shell wrappers that run the rest of their segment as a command, with the number of non-option
+/// arguments each consumes before that command. The program after a wrapper is still the segment's
+/// program, so `timeout 420 jack -p …` is a nested Jack while `timeout 420 cargo test` is not.
+const WRAPPERS: &[(&str, usize)] = &[
+    ("timeout", 1),
+    ("env", 0),
+    ("nice", 0),
+    ("nohup", 0),
+    ("setsid", 0),
+    ("command", 0),
+    ("exec", 0),
+    ("stdbuf", 0),
+];
+
+/// Whether `word` names a Jack to run — by bare name, or by a path whose final component is one.
+///
+/// Paths are accepted in every form a worker actually spells the binary (`./jack`,
+/// `target/debug/jack`, `/usr/local/bin/jack`): the directory it sits in says nothing about
+/// whether running it starts a second Jack, so the final component alone decides. Refusing a
+/// directory's worth of lookalikes is the safe direction — the only false positive is another
+/// program literally named `jack`, which a worker should not be running either.
+fn embedded_jack_program(word: &str) -> bool {
+    let file = word.rsplit('/').next().unwrap_or(word);
+    JACK_PROGRAMS.contains(&file)
+}
+
+/// The program a shell segment runs: its first token that is neither a leading `VAR=value`
+/// assignment, an option, nor one of [`WRAPPERS`] (or a wrapper's own argument).
+///
+/// This is a *command position* test, not a substring test: `grep -rn jack src` names Jack in an
+/// argument and must stay allowed, while `timeout 420 jack -p …` runs it.
+fn command_program(segment: &str) -> Option<String> {
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    let mut i = 0;
+    loop {
+        while i < tokens.len() && (is_assignment(&tokens[i]) || tokens[i].starts_with('-')) {
+            i += 1;
+        }
+        let word = tokens.get(i)?;
+        match WRAPPERS.iter().find(|(name, _)| *name == word.as_str()) {
+            Some((_, nargs)) => i += 1 + nargs,
+            None => return Some(word.clone()),
+        }
+    }
+}
+
+/// Shells whose `-c` argument is itself a command line, so `bash -c 'jack -p …'` runs Jack even
+/// though the segment's program is `bash` (issue #394).
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// How many nested shells deep [`runs_jack`] will look. Each pass dequotes one level, so a worker
+/// gains nothing from nesting further: the level that spells `jack` is reached by pass three.
+const NESTED_SCAN_DEPTH: usize = 3;
+
+/// The script a segment hands to a shell, when that shell is the segment's program and takes a
+/// `-c`-style flag (`-c`, `-lc`, `-ec`…).
+///
+/// Returning the script rather than a verdict lets [`runs_jack`] apply the same command-position
+/// test to it that it applies to the outer line, instead of looking for `jack` as a substring.
+fn shell_script(segment: &str) -> Option<String> {
+    let program = command_program(segment)?;
+    let file = program.rsplit('/').next().unwrap_or(&program);
+    if !SHELLS.contains(&file) {
+        return None;
+    }
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    // Skip past the program's own token, then past its flags until the one carrying the script.
+    // `--norc` and friends are skipped: only the single-dash forms take a command.
+    let start = tokens.iter().position(|token| *token == program)? + 1;
+    let flag = tokens[start..].iter().position(|token| {
+        token.starts_with('-') && !token.starts_with("--") && token.contains('c')
+    })?;
+    let script = tokens[start + flag + 1..].join(" ");
+    (!script.is_empty()).then_some(script)
+}
+
+/// Whether `command` starts Jack at a command position in any of its segments, or in the script a
+/// shell in one of them is told to run.
+///
+/// Bounded, not a cage: a command substitution (`$(jack -p …)`) still hides the program inside
+/// another program's argument, where this test does not look. What it covers is the route a worker
+/// actually takes — `jack -p` directly, behind a wrapper, or inside a shell's `-c` script.
+fn runs_jack(command: &str) -> bool {
+    runs_jack_nested(command, 0)
+}
+
+fn runs_jack_nested(command: &str, depth: usize) -> bool {
+    command.split(['|', '&', ';', '\n']).any(|segment| {
+        command_program(segment).is_some_and(|program| embedded_jack_program(&program))
+            || (depth < NESTED_SCAN_DEPTH
+                && shell_script(segment).is_some_and(|script| runs_jack_nested(&script, depth + 1)))
+    })
+}
+
+/// The refusal a worker sees when it tries to start a nested Jack (issue #394). It names the route
+/// to take instead, because a refusal that only says "no" leaves the worker with no next step and
+/// it retries the same shell call.
+pub const NESTED_JACK_REFUSAL: &str = "Permission to use Bash has been denied: a worker may not \
+     start a nested Jack through the shell (`jack -p …`). That child runs outside this session — \
+     it is invisible to the agent rows, attaches its own node and reports nothing back. The lead \
+     dispatches Plan through the `Agent` tool (`subagent_type: \"Plan\"`) before the hand-off; ask \
+     the lead for that step instead of starting a second Jack.";
+
+/// Refuse a `Bash` request that would start a second Jack, in place of [`runs_jack`]'s own reason.
+///
+/// Wrap every worker sub-agent's runtime with this. It denies only Jack at a command position and
+/// defers everything else to the inner engine, so it is a narrow guard rather than a write check
+/// (that is [`ReadOnlyBashEngine`]'s job).
+pub struct NoNestedJackEngine {
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl NoNestedJackEngine {
+    /// Wrap `inner` so a `Bash` request running Jack is denied with [`NESTED_JACK_REFUSAL`].
+    #[must_use]
+    pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for NoNestedJackEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        // A `Bash` request with no readable `command` cannot be judged here; unlike the
+        // read-only decorator, deferring it is safe — this decorator is not a write guard, so
+        // the inner engine still decides it.
+        let command = request
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str);
+        if request.tool == "Bash" && command.is_some_and(runs_jack) {
+            return Decision::Deny {
+                reason: NESTED_JACK_REFUSAL.to_string(),
+            };
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
 /// Whether one pipeline / sequence segment is a read-only invocation.
 fn segment_is_read_only(segment: &str) -> bool {
     // Compare the dequoted token, or quoting one character defeats every equality rule below
@@ -616,6 +768,134 @@ mod tests {
         };
         assert!(matches!(
             engine.evaluate(&read, &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    // #394: a worker must not start a nested Jack through the shell.
+    #[test]
+    fn jack_at_a_command_position_is_a_nested_run() {
+        for command in [
+            "jack -p 'do the thing'",
+            "jack",
+            "./jack -p x",
+            "target/debug/jack -p x",
+            "/usr/local/bin/jack-cli --help",
+            "RUST_LOG=debug jack -p x",
+            "timeout 420 jack -p x",
+            "env FOO=1 jack -p x",
+            "cd /tmp && jack -p x",
+            "git status; jack -p x",
+            "cargo build | jack -p x",
+            // A shell told to run the line is still a nested Jack, not an ordinary `bash` call.
+            "bash -c 'jack -p x'",
+            "sh -lc 'jack -p x'",
+            "bash -c \"cd /tmp && jack -p x\"",
+            "/bin/bash -c 'timeout 420 jack -p x'",
+            "bash -c 'bash -c ''jack -p x'''",
+        ] {
+            assert!(
+                runs_jack(command),
+                "expected a nested Jack to be caught at a command position: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_scripts_that_do_not_run_jack_are_not_nested_runs() {
+        // Closing the `bash -c` route must not refuse every shell call: only the script's program
+        // decides, so a worker's ordinary shell use survives.
+        for command in [
+            "bash -c 'cargo test'",
+            "sh -c 'grep -rn jack src/'",
+            "bash -lc 'git status'",
+            "bash --norc script.sh",
+            "bash -l",
+        ] {
+            assert!(
+                !runs_jack(command),
+                "expected an ordinary shell call to stay allowed: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jack_inside_an_argument_is_not_a_nested_run() {
+        // The guard is a command-position test, not a substring test: naming Jack is not running it.
+        for command in [
+            "grep -rn jack src/",
+            "git log --grep jack",
+            "rg 'jack -p' docs/",
+            "echo 'start jack'",
+            "timeout 420 cargo test",
+            "cat jack.md",
+            "ls target/debug",
+        ] {
+            assert!(
+                !runs_jack(command),
+                "expected no nested Jack at a command position: {command:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_denies_and_names_the_route() {
+        // The inner engine allows everything, so only the decorator can produce this Deny.
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::allow_all()));
+        let decision = engine
+            .evaluate(&req("jack -p 'do the thing'"), &ctx())
+            .await;
+        let Decision::Deny { reason } = decision else {
+            panic!("a nested Jack from a worker must be refused, got {decision:?}");
+        };
+        // The reason must name the supported route, or the worker has no next step and retries.
+        assert!(
+            reason.contains("Agent"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("Plan"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("nested"),
+            "cause missing from reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_defers_everything_else() {
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::allow_all()));
+        for command in ["cargo test", "grep -rn jack src/", "git status"] {
+            assert_eq!(
+                engine.evaluate(&req(command), &ctx()).await,
+                Decision::Allow,
+                "an ordinary command must be left to the inner engine: {command:?}"
+            );
+        }
+        // Another tool naming Jack in its input is not a shell call at all.
+        let read = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": "jack -p x" }),
+        };
+        assert_eq!(engine.evaluate(&read, &ctx()).await, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_still_honours_an_inner_deny() {
+        // A guard that swallowed the inner engine would turn a policy deny into an allow.
+        let mut rules = Ruleset::default();
+        rules.rules.push(PermissionRule {
+            tool: "Bash".into(),
+            action: Decision::Deny {
+                reason: "policy".into(),
+            },
+            note: None,
+        });
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::new(rules)));
+        assert!(matches!(
+            engine.evaluate(&req("cargo test"), &ctx()).await,
             Decision::Deny { .. }
         ));
     }

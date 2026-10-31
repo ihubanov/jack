@@ -25,7 +25,7 @@ use jack_core::{
     CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
     ToolRunner,
 };
-use jack_perm::{PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
+use jack_perm::{NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
 use jack_provider::{
     ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
     ToolDefinition,
@@ -298,11 +298,18 @@ impl ChildAgentFactory for ChildFactory {
         // permission engine, NOT by removing the tool — so the child can still run the documented
         // read-only shell but cannot write. Every other tool, and every non-read-only child,
         // keeps the lead's engine unchanged.
-        let engine: Arc<dyn PermissionEngine> = if read_only {
+        let inner: Arc<dyn PermissionEngine> = if read_only {
             Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
         } else {
             self.engine.clone()
         };
+        // #394: a worker may not start a nested Jack through the shell. `jack -p` from a worker
+        // escapes the session that owns the work — the child is absent from the agent rows,
+        // attaches its own node and reports nothing back — so the request is refused with a
+        // reason naming the supported route (the lead dispatches `Plan` via `Agent`). This is the
+        // outermost decorator for EVERY child, read-only included: the read-only engine would
+        // refuse `jack` anyway, but with a reason that names no route, so the worker retries.
+        let engine: Arc<dyn PermissionEngine> = Arc::new(NoNestedJackEngine::new(inner));
         let mut config = self.config.clone();
         if let Some(model) = &spec.model {
             config.model = model.clone();
