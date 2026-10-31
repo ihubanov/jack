@@ -1124,6 +1124,26 @@ impl Session {
         self.grid_text().lines().map(str::to_string).collect()
     }
 
+    /// The grid text ABOVE the pinned activity pane — the transcript region only.
+    ///
+    /// The activity pane (#319) is a fleet-wide component that the design keeps on screen in every
+    /// view (note 21368 §4–§5; its rect drives click hit-testing), and it deliberately lists EVERY
+    /// live agent with a child tool-summary. So a "this view shows only agent X" assertion must read
+    /// the transcript region, not the whole screen: the whole screen legitimately carries the other
+    /// agents' summaries in the pane. The pane opens at the first `⇢`-led row (`⇢ agent: …`) or the
+    /// `^K stop background agents` hint, whichever comes first; everything above is transcript.
+    fn transcript_region(&self) -> String {
+        let rows = self.grid_rows();
+        let cut = rows
+            .iter()
+            .position(|l| {
+                let t = l.trim_start();
+                t.starts_with('\u{21e2}') || t.starts_with("^K")
+            })
+            .unwrap_or(rows.len());
+        rows[..cut].join("\n")
+    }
+
     /// The 0-based grid rows currently holding reverse-video cells (#363) — the selection's tint
     /// as the screen shows it. Empty means no highlight is drawn anywhere.
     fn reversed_rows(&self) -> Vec<usize> {
@@ -6713,8 +6733,8 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         sess.grid_text()
     );
     await_or_block!(
-        sess.wait_until(|s| transcript_pane(&s.grid_text()).contains(AGENT_A_MARK)),
-        "the first agent's own output is not in its view:\n{}",
+        sess.wait_until(|s| s.transcript_region().contains(AGENT_A_MARK)),
+        "the first agent's own output is not in its transcript:\n{}",
         sess.grid_text()
     );
     let a = transcript_pane(&sess.grid_text());
@@ -6722,25 +6742,27 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         a.contains("running"),
         "A's header does not say the agent is running:\n{a}"
     );
+    let a_transcript = sess.transcript_region();
     assert!(
-        !a.contains(AGENT_B_MARK),
-        "A's view showed B's transcript:\n{a}"
+        !a_transcript.contains(AGENT_B_MARK),
+        "A's transcript showed B's stream (the pinned pane is a fleet view and may list B, \
+         but A's transcript pane must not):\n{a}"
     );
 
     // agent A -> agent B
     sess.send(b"\x1b[1;2B");
     await_or_block!(
-        sess.wait_until(|s| {
-            let grid = s.grid_text();
-            grid.contains("agent 2/2") && transcript_pane(&grid).contains(AGENT_B_MARK)
-        }),
-        "the second agent's view did not open with its own output:\n{}",
+        sess.wait_until(
+            |s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)
+        ),
+        "the second agent's view did not open with its own output in its transcript:\n{}",
         sess.grid_text()
     );
-    let b = transcript_pane(&sess.grid_text());
+    let b = sess.grid_text();
+    let b_transcript = sess.transcript_region();
     assert!(
-        !b.contains(AGENT_A_MARK),
-        "B's view showed A's transcript:\n{b}"
+        !b_transcript.contains(AGENT_A_MARK),
+        "B's transcript showed A's stream:\n{b}"
     );
 
     // Main keeps collecting while B is on screen: the lead's reply is held server-side, so after
@@ -6764,10 +6786,49 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         "main's output produced while another view was open is missing on return:\n{}",
         sess.grid_text()
     );
-    let main = transcript_pane(&sess.grid_text());
+    let main = sess.grid_text();
+    let main_transcript = sess.transcript_region();
     assert!(
-        !main.contains(AGENT_A_MARK) && !main.contains(AGENT_B_MARK),
+        !main_transcript.contains(AGENT_A_MARK) && !main_transcript.contains(AGENT_B_MARK),
         "an agent's stream leaked into main's transcript:\n{main}"
+    );
+
+    // Slice 3: a mouse press on agent B's own row in the pinned activity pane opens B's
+    // transcript. `send_mouse` takes 0-based coordinates and encodes them 1-based; `grid_rows` is
+    // 0-based, and the pane is full width, so column 0 is inside it. The row index is stated in
+    // the failure text so a red names the cell that was clicked.
+    let rows = sess.grid_rows();
+    let row_b = rows
+        .iter()
+        .position(|line| line.contains("\u{21e2} agent:") && line.contains(BRIEF_B))
+        .unwrap_or_else(|| panic!("no activity row for agent B:\n{}", sess.grid_text()));
+    send_mouse(&sess, 0, 0, row_b as u16, true);
+    send_mouse(&sess, 0, 0, row_b as u16, false);
+    await_or_block!(
+        sess.wait_until(
+            |s| s.grid_text().contains("agent 2/2") && s.transcript_region().contains(AGENT_B_MARK)
+        ),
+        "a click at column 0, grid row {} (agent B's row) did not open B's transcript:\n{}",
+        row_b,
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("copied "),
+        "an agent-row click also started a selection/copy at grid row {}:\n{}",
+        row_b,
+        sess.grid_text()
+    );
+    // Esc returns to main: the click is a view switch, not a one-way trip, and main's output
+    // produced while B was on screen is still there.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            !grid.contains("agent 2/2") && grid.contains(MAIN_MARK)
+        }),
+        "Esc after the click at grid row {} did not return to main:\n{}",
+        row_b,
+        sess.grid_text()
     );
 
     // Esc returns from ANY view: open A and escape, then open B and escape.
