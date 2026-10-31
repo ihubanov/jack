@@ -8595,6 +8595,82 @@ fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
     sess.quit();
 }
 
+/// GATE 76 (#358, done-when (e)) — a FAILED call is visible on the collapsed **run** summary, not
+/// only on a solo call's header (`gate60` grades that solo case). Three commands run in one turn
+/// and the middle one exits non-zero: the run collapses to ONE row that counts the failure
+/// (`· 1 failed`) and keeps the failed call's first error lines, so the operator learns something
+/// broke without expanding the run.
+///
+/// The command text is generated (`G76_ERR_$n`) so the literal `G76_ERR_ONE`/`G76_ERR_TWO` appears
+/// only in the captured BODY, never in the header a shell command echoes — otherwise the visible
+/// error lines below could be the command line rather than the failure's evidence.
+#[test]
+fn gate76_a_failed_call_is_visible_on_the_collapsed_run_summary() {
+    let _serial = pty_lock();
+    let ok = |id: &str, marker: &str| {
+        tool_use_turn_body(id, "Bash", &format!("{{\"command\":\"echo {marker}\"}}"))
+    };
+    let boom = serde_json::json!({
+        "command": "for n in ONE TWO; do echo G76_ERR_$n >&2; done; exit 7",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        ok("g76_a", "G76_OK_A"),
+        tool_use_turn_body("g76_b", "Bash", &boom),
+        ok("g76_c", "G76_OK_C"),
+        text_turn_body("G76_ANSWER"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G76_ANSWER")),
+        "the mixed run never completed (#358):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert_eq!(
+        grid.matches("3 commands").count(),
+        1,
+        "three calls must collapse to ONE summary row (#358):\n{grid}"
+    );
+    assert!(
+        grid.contains("1 failed"),
+        "the collapsed summary does not name the failed call (#358 done-when (e)):\n{grid}"
+    );
+    assert!(
+        grid.contains("G76_ERR_ONE") && grid.contains("G76_ERR_TWO"),
+        "a failed call must keep its first error lines visible while the run is collapsed \
+         (#358 done-when (e)):\n{grid}"
+    );
+    assert!(
+        !grid.contains("G76_OK_A") && !grid.contains("G76_OK_C"),
+        "the collapsed run streamed a successful call's body (#358):\n{grid}"
+    );
+
+    // Ctrl+O is the expanded form: the per-call headers and bodies come back, which is what makes
+    // the collapsed run above a fold rather than a run whose output never rendered.
+    sess.send(&[0x0f]); // Ctrl+O — the full-detail view
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "the full-detail view did not open (#358):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("echo G76_OK_A"),
+        "the expanded run did not bring its per-call headers back (#358):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// The 1-based column of `needle` inside a grid row, in **characters** (a terminal column), not
 /// bytes — the gutter glyph is multi-byte UTF-8, so `str::find`'s byte index would be wrong.
 fn char_col(row: &str, needle: &str) -> Option<u16> {
