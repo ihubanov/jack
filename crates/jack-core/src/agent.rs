@@ -2727,13 +2727,13 @@ impl Agent {
         if let Some(obs) = observer {
             obs.model_call_start();
         }
-        // #372: a setup failure emitted nothing, so it is always safe to retry.
+        // #372: a setup failure never started streaming, so no tool call began — always retryable.
         let stream = self
             .provider
             .stream_attempt(request, attempt)
             .map_err(|error| ModelCallFailure {
                 error,
-                emitted: false,
+                tool_started: false,
             })?;
         drive(stream, observer).await
     }
@@ -2752,11 +2752,11 @@ impl Agent {
     /// Deterministic failures (other protocol errors, egress refusals, client-construction
     /// errors) are never retried: a retry would only delay the same answer.
     ///
-    /// #372: an **idle-stream abort** ([`is_idle_stream_abort`]) is retried on the same ladder
-    /// **only while nothing has been rendered**. Before the first assistant token a retry is
-    /// invisible and correct; once text or thinking has reached the observer a retry would emit
-    /// the beginning of the reply a second time, so the abort stands and the caller renders the
-    /// one error line.
+    /// #372: an **idle-stream abort** ([`is_idle_stream_abort`]) is retried on the same ladder,
+    /// including the incident's **mid-reply** shape (text already rendered). Text and thinking are
+    /// display-only, so re-asking only repeats rendered prose — the retry notice names that. The
+    /// one stop is the **action boundary**: once a tool call has started streaming the abort stands
+    /// and the caller renders the one error line, because an action is not replayed.
     ///
     /// The sleep is a plain thread sleep deliberately: jack-core is runtime-agnostic (the crate
     /// carries no `tokio` dependency). It runs on the turn's own thread, on an error path, and
@@ -2786,14 +2786,14 @@ impl Agent {
                 Ok(turn) => return Ok(turn),
                 Err(ModelCallFailure {
                     error: err,
-                    emitted,
+                    tool_started,
                 }) => {
-                    // #372: an idle-stream abort re-asks the same request. That is invisible only
-                    // while nothing has been rendered; after text or thinking has been shown a
-                    // retry would emit the start of the reply twice, so the abort stands and the
-                    // caller renders the one error line.
+                    // #372: an idle-stream abort re-asks the same request, mid-reply included.
+                    // Rendered text/thinking is display-only, so its cost is repeated prose (the
+                    // retry notice says so). A started tool call is the action boundary: the abort
+                    // stands and the caller renders the one error line instead of replaying it.
                     if is_idle_stream_abort(&err) {
-                        if emitted {
+                        if tool_started {
                             return Err(err);
                         }
                         const IDLE_LABEL: &str = "stream went silent";
@@ -4454,9 +4454,10 @@ fn jitter_ms() -> u64 {
 /// started, then sent no bytes for the idle deadline. The transport's sentence carries the shared
 /// [`jack_provider::IDLE_STREAM_MARKER`], so the producer and this classifier cannot drift.
 ///
-/// This is classified separately from [`is_transient_error`] because the retry is safe only while
-/// nothing has been rendered: a cut connection is retried unconditionally today, but a stall that
-/// arrives mid-reply must not re-emit the half of the reply the user already saw.
+/// This is classified separately from [`is_transient_error`] because its retry is bounded by the
+/// **action boundary**, not by whether prose was shown: a mid-reply stall is re-asked (the retry
+/// notice already says text may repeat), but once a tool call has started streaming the abort
+/// stands — an action is not replayed (#372).
 fn is_idle_stream_abort(err: &ProviderError) -> bool {
     matches!(
         err,
@@ -4582,13 +4583,15 @@ impl ToolRunner for NoToolRunner {
     }
 }
 
-/// A model call that failed (#372), carrying whether any assistant-visible content had already
-/// been handed to the observer. A retry re-asks the same request from scratch, so it is safe
-/// **only** when this is `false`: re-requesting after text or thinking was shown would emit the
-/// beginning of the reply twice on screen.
+/// A model call that failed (#372), carrying whether the aborted attempt had already started
+/// streaming a **tool call**. A retry re-asks the same request from scratch. Assistant text and
+/// thinking are display-only (`text_delta`/`thinking_delta`; the interactive retry notice already
+/// says "text may repeat"), so re-asking after they were shown costs repeated prose, not state. A
+/// tool call is the **action boundary**: once its first frame has started streaming the turn has
+/// begun to act, so the abort stands rather than replay an action (#372).
 struct ModelCallFailure {
     error: ProviderError,
-    emitted: bool,
+    tool_started: bool,
 }
 
 /// Drain a turn's event stream into an assembled turn, surfacing any mid-stream error.
@@ -4606,9 +4609,15 @@ async fn drive(
     // the thinking run is *the transition* — signalled before the first non-thinking event.
     let mut saw_thinking = false;
     let mut thinking_closed = false;
+    // #372: a tool call's first frame is the action boundary. Text/thinking are display-only and
+    // may be re-rendered on a retry; a started tool call stops the retry instead.
+    let mut saw_tool_call = false;
     while let Some(frame) = stream.next().await {
         match frame {
             Ok(event) => {
+                if matches!(&event, Event::ToolCallDelta { .. }) {
+                    saw_tool_call = true;
+                }
                 if let Some(obs) = observer {
                     if let Event::ThinkingDelta { text } = &event {
                         obs.thinking_delta(text);
@@ -4633,12 +4642,13 @@ async fn drive(
                 }
                 assembler.push(&event);
             }
-            // #372: report whether anything the user could see had already been rendered, so the
-            // caller can decide whether a retry would duplicate output.
+            // #372: report whether the action boundary was crossed (a tool call started), so the
+            // caller can decide whether re-asking would replay an action. Rendered text alone does
+            // not block a retry — repeated prose is named by the retry notice.
             Err(error) => {
                 return Err(ModelCallFailure {
                     error,
-                    emitted: saw_text || saw_thinking,
+                    tool_started: saw_tool_call,
                 })
             }
         }
@@ -8229,14 +8239,76 @@ mod tests {
         );
     }
 
-    /// #372 (the design rule): once assistant text has been rendered, a mid-reply stall must NOT
-    /// retry — re-asking would emit the beginning of the reply twice. The abort stands and the
-    /// caller renders the one error line.
+    /// #372 (the issue's own shape): a stream that renders assistant text and THEN goes silent —
+    /// the `↓ 2.6k tokens` freeze — is retried, and the retry completes the turn. Re-asking re-emits
+    /// the prefix, which the notice owns ("text may repeat"); nothing is executed, so no state is
+    /// touched. This test asserts the retry, the completed turn, and exactly one visible line.
     #[tokio::test]
-    async fn a_mid_reply_idle_stall_aborts_without_retrying() {
+    async fn a_mid_reply_idle_stall_retries_once_and_completes() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![
+                    Ok(Event::TextDelta {
+                        text: "half a reply".into(),
+                    }),
+                    Err(idle_stall_error()),
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "half a reply, now complete".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let observer = RetryObserver::default();
+
+        let result = agent
+            .run_with(vec![user_says("hi")], Some(&observer))
+            .await
+            .expect("a mid-reply retry completes the turn");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the mid-reply stall must be retried exactly once"
+        );
+        let notices = observer.0.lock_ok();
+        assert_eq!(notices.len(), 1, "exactly one visible retry line, no spew");
+        assert_eq!(
+            notices[0], "stream went silent 2/10",
+            "the line must name the stall and the attempt"
+        );
+        assert!(
+            assistant_text(&result.messages).contains("half a reply, now complete"),
+            "the completed turn's text must land: {:?}",
+            assistant_text(&result.messages)
+        );
+    }
+
+    /// #372 (the safety rule): once a tool call has STARTED streaming, a stall must not retry. The
+    /// action boundary is the line — a replay would re-render a tool call, and an action is never
+    /// replayed. Nothing has executed yet (the turn never assembled), but the abort stands with one
+    /// request and one error line.
+    #[tokio::test]
+    async fn a_stall_after_a_tool_call_starts_does_not_retry() {
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![
             Ok(Event::TextDelta {
-                text: "half a reply".into(),
+                text: "let me look".into(),
+            }),
+            Ok(Event::ToolCallDelta {
+                id: "call_1".into(),
+                name: Some("Read".into()),
+                arguments_json: "{\"path\":".into(),
             }),
             Err(idle_stall_error()),
         ]));
@@ -8258,7 +8330,7 @@ mod tests {
         assert_eq!(
             provider.requests().len(),
             1,
-            "a mid-reply stall must not re-ask the request"
+            "a stall after a tool call has started must not re-ask the request"
         );
         assert!(
             observer.0.lock_ok().is_empty(),
