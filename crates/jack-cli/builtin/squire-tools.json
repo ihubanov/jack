@@ -35,6 +35,9 @@
       "type": "string"
      }
     },
+    "required": [
+     "platform"
+    ],
     "additionalProperties": true
    }
   },
@@ -86,10 +89,7 @@
        "down"
       ]
      }
-    },
-    "required": [
-     "direction"
-    ]
+    }
    }
   },
   {
@@ -326,9 +326,6 @@
       "type": "string"
      }
     },
-    "required": [
-     "steps"
-    ],
     "additionalProperties": true
    }
   },
@@ -363,9 +360,6 @@
       "type": "string"
      }
     },
-    "required": [
-     "steps"
-    ],
     "additionalProperties": true
    }
   },
