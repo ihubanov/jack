@@ -53,7 +53,7 @@ use std::collections::HashSet;
 
 use crate::debug;
 use crate::hybrid::tokenize;
-use crate::virtualize::{combine_recall, RecallSource, RecalledItem};
+use crate::virtualize::{combine_recall, RecallProvenance, RecallSource, RecalledItem};
 
 /// The cap on the live pin set (the operator's `MAX_PINS = 8`).
 pub const MAX_PINS: usize = 8;
@@ -189,6 +189,7 @@ impl Pin {
             // A pin is the user's own objective-defining turn text, verbatim — a stored prompt
             // (#407). The renderer labels it history, never the live instruction.
             is_prompt: true,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }
     }
@@ -792,6 +793,7 @@ pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
         // A derived done-ledger (asks already delivered), framed as delivered history — not a raw
         // stored prompt (#407).
         is_prompt: false,
+        provenance: RecallProvenance::default(),
         links: Vec::new(),
     })
 }
@@ -821,6 +823,7 @@ pub fn standing_ledger(standing: &[Pin]) -> Option<RecalledItem> {
         source: RecallSource::Standing,
         // Standing rules/identity are the session frame, not a stored user prompt (#407).
         is_prompt: false,
+        provenance: RecallProvenance::default(),
         links: Vec::new(),
     })
 }
@@ -1008,6 +1011,7 @@ mod tests {
             text: "recalled".into(),
             source: RecallSource::Transcript,
             is_prompt: false,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }];
         let out = inject_heads_first(
@@ -1199,6 +1203,7 @@ mod tests {
                 text: "a decision".into(),
                 source: RecallSource::Decision,
                 is_prompt: false,
+                provenance: RecallProvenance::default(),
                 links: Vec::new(),
             },
             RecalledItem {
@@ -1206,6 +1211,7 @@ mod tests {
                 text: "a transcript".into(),
                 source: RecallSource::Transcript,
                 is_prompt: false,
+                provenance: RecallProvenance::default(),
                 links: Vec::new(),
             },
         ];
@@ -1235,6 +1241,7 @@ mod tests {
             text: "a".into(),
             source: RecallSource::Decision,
             is_prompt: false,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }];
         assert!(inject_pins_first("cue", &[], &[], &[], &recalled, 0).is_empty());
@@ -1289,6 +1296,7 @@ mod tests {
             text: "a decision".into(),
             source: RecallSource::Decision,
             is_prompt: false,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }];
         let out = inject_pins_first(
@@ -1408,6 +1416,7 @@ mod tests {
             text: "a decision".into(),
             source: RecallSource::Decision,
             is_prompt: false,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }];
         let out = inject_pins_first(

@@ -741,7 +741,8 @@ pub async fn run_interactive(
     let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
-    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
+    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
+        .with_workspace(cwd.to_string_lossy().into_owned());
     // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
     // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
     // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so

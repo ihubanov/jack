@@ -96,6 +96,7 @@ impl RecallDeps for CountingRecall {
                 text: format!("RECALLED ITEM {query}.{i}"),
                 source: RecallSource::Transcript,
                 is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             })
             .collect()

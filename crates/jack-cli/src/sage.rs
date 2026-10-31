@@ -919,6 +919,14 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                 source: jack_dynmem::RecallSource::Decision,
                 // A SAGE memory record is a decision/fact, not a stored user prompt (#407).
                 is_prompt: false,
+                // #407: a SAGE memory records who submitted it, never a session or a folder — the
+                // wire carries neither. Naming the agent is what that tier can honestly say about
+                // where the text came from.
+                provenance: jack_dynmem::RecallProvenance {
+                    session: None,
+                    workspace: None,
+                    agent: Some(record.submitting_agent.clone()),
+                },
                 links: Vec::new(),
             })
             .collect()

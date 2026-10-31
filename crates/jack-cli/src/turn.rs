@@ -1218,7 +1218,8 @@ async fn prepare(
     let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
-    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home);
+    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
+        .with_workspace(cwd.to_string_lossy().into_owned());
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
