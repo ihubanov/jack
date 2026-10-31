@@ -244,22 +244,111 @@ fn spawn_jack(mut cmd: Command) -> Child {
         .expect("spawn jack")
 }
 
+/// How many trailing lines of a child's output a diagnostic panic keeps.
+const TAIL_LINES: usize = 40;
+
+/// The last [`TAIL_LINES`] lines of `bytes`.
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
+}
+
+/// What a [`drain`] has collected so far, as the same tail [`tail`] would print.
+fn drained(seen: &std::sync::Mutex<Vec<u8>>) -> String {
+    let text = match seen.lock() {
+        Ok(buf) => tail(buf.as_slice()),
+        Err(_) => return "<buffer poisoned by a panicking reader>".to_string(),
+    };
+    if text.is_empty() {
+        "<no output>".to_string()
+    } else {
+        text
+    }
+}
+
+/// Read one of a dead child's pipes without risking the job.
+///
+/// #323: a child that forked, or was itself still running at the deadline, can keep the write end
+/// open past its own exit, so a plain `read_to_end` could block forever. The read is bounded, and it
+/// publishes into a shared buffer so that a pipe which never reaches EOF still hands back the lines
+/// the child already wrote — the held-open pipe is the very case this diagnostic exists for, so it
+/// must not come back empty.
+fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> String {
+    drain_within(pipe, Duration::from_secs(5))
+}
+
+/// [`drain`] under an explicit bound — the held-open-pipe case needs a short one to be testable.
+fn drain_within<R: std::io::Read + Send + 'static>(pipe: Option<R>, bound: Duration) -> String {
+    let mut pipe = match pipe {
+        Some(pipe) => pipe,
+        None => return "<not captured>".to_string(),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        let outcome = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(outcome);
+    });
+    match rx.recv_timeout(bound) {
+        Ok(Ok(())) => drained(&seen),
+        Ok(Err(e)) => format!(
+            "{}\n<unreadable after the lines above: {e}>",
+            drained(&seen)
+        ),
+        Err(_) => format!(
+            "{}\n<the pipe stayed open: a process that outlived the child still holds it>",
+            drained(&seen)
+        ),
+    }
+}
+
+/// What `child` said, for a panic that must show it. Kills the child first so its pipes close.
+fn child_report(child: &mut Child) -> String {
+    let _ = child.kill();
+    let status = child.wait();
+    format!(
+        "exit state: {status:?}\nchild stderr (tail):\n{}\nchild stdout (tail):\n{}",
+        drain(child.stderr.take()),
+        drain(child.stdout.take())
+    )
+}
+
 /// Wait for `child` to exit, but never longer than [`RUN_DEADLINE`].
 fn collect(child: Child) -> Output {
+    collect_within(child, RUN_DEADLINE, "jack")
+}
+
+/// [`collect`] under an explicit bound — the deadline's own test needs a short one.
+fn collect_within(child: Child, bound: Duration, what: &str) -> Output {
     let mut child = child;
-    let deadline = Instant::now() + RUN_DEADLINE;
+    let deadline = Instant::now() + bound;
     loop {
-        if child.try_wait().expect("poll jack").is_some() {
+        if child.try_wait().expect("poll child").is_some() {
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("jack did not finish within {RUN_DEADLINE:?}");
+            panic!(
+                "{what} did not finish within {bound:?}; {}",
+                child_report(&mut child)
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    child.wait_with_output().expect("collect jack output")
+    child.wait_with_output().expect("collect child output")
 }
 
 fn read_key(path: &Path) -> Vec<u8> {
@@ -687,4 +776,77 @@ fn stand_in_node_keys_the_board_on_the_agent_header() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #323: a wait that misses its deadline must fail with the child's own words, not a bare
+/// "jack did not finish within 60s". The flake this guards is the diagnostic, not the timing.
+///
+/// The child here is a shell that writes a distinctive line to stderr and then outlives a very
+/// short deadline, so the panic path is reached deterministically with something to report.
+#[cfg(unix)]
+#[test]
+fn a_wait_that_misses_its_deadline_panics_with_the_childs_stderr() {
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'the child said: node refused the board\\n' >&2; printf 'child stdout: the board refused\\n'; exec sleep 30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a child that outlives the deadline");
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        collect_within(child, Duration::from_millis(300), "the timed-out child")
+    }))
+    .expect_err("a child still running at the deadline must panic");
+
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("the child said: node refused the board"),
+        "the deadline panic must print what the child wrote; got:\n{message}"
+    );
+    assert!(
+        message.contains("the timed-out child") && message.contains("child stderr"),
+        "the panic must name the run and the stream it is showing; got:\n{message}"
+    );
+}
+
+/// #323: a pipe can stay open past the child's exit when a process it forked still holds the write
+/// end, so the stream never reaches EOF. That is precisely the case the diagnostic exists for, so the
+/// lines the child already wrote must survive the deadline instead of the drain coming back empty.
+#[cfg(unix)]
+#[test]
+fn a_pipe_held_open_still_yields_the_lines_the_child_already_wrote() {
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'kept open: the node never answered\\n'; exec sleep 30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn a child that holds its stdout open");
+
+    let mut child = child;
+    let taken = child
+        .stdout
+        .take()
+        .expect("stdout was piped, so there is something to drain");
+
+    let report = drain_within(Some(taken), Duration::from_millis(300));
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        report.contains("kept open: the node never answered"),
+        "a pipe that stays open must still yield what the child wrote; got:\n{report}"
+    );
+    assert!(
+        report.contains("the pipe stayed open"),
+        "the report must say why it stopped reading; got:\n{report}"
+    );
 }
