@@ -2882,7 +2882,7 @@ impl Agent {
             // confusion, not the anchor. Keyed on the **history's** newest ask, never on `cue`:
             // a stale cached cue (the restore arm of `resolve_cue`) must not drop a genuinely
             // historical prompt.
-            let live_ask = jack_dynmem::last_user_text(messages);
+            let live_ask = jack_dynmem::last_user_text(messages).trim().to_string();
             let merged: Vec<jack_dynmem::RecalledItem> = if live_ask.is_empty() {
                 merged
             } else {
@@ -10043,10 +10043,14 @@ mod tests {
                 is_meta: false,
             });
         }
+        // The live ask differs from the pin on purpose: since #407 an item whose text **is** the
+        // live ask is not re-served inside the fence, so a pin carrying the current ask would be
+        // dropped and this ordering would have nothing to observe. The pin here is an EARLIER
+        // objective, which is what the tier injects ahead of recall.
         history.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: "add the export filter".into(),
+                text: "now wire the export filter into the cli".into(),
             }],
             is_meta: false,
         });
@@ -10369,6 +10373,14 @@ mod tests {
         let dir = tmp_store_dir("scope-sessions");
         let store = crate::dynmem::DynmemStore::open(&dir);
 
+        // Session A's own EARLIER chunk. Since #407 the live ask is never re-served inside the
+        // fence, and A's only other chunk would be the live ask itself — so without this the
+        // scope witness would have no attachment to read at all (an absence that proves nothing).
+        store.record(
+            "sess-scope-A",
+            "sess-scope-A:u-1",
+            "session A's earlier note: the passphrase ORANGES42 is A's",
+        );
         // Session B writes a secret turn into the SAME store (shared cwd / one store dir).
         store.record(
             "sess-scope-B",
