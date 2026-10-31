@@ -274,11 +274,17 @@ impl MemoryCapture {
         // Everything below is scoped to **this turn**: `messages` is the whole conversation, so
         // counting tool uses over it (or reading the newest assistant text) would let an earlier
         // turn's work mislabel every later turn as multi-step, and would replay the previous
-        // turn's reply as this one's. `turn_start` is where this turn's appended messages begin;
-        // the request it answered sits in the history, because the prompt was part of the input.
+        // turn's reply as this one's. `turn_start` is where this turn's appended messages begin.
+        // The history half is deliberately not read: the prompt it holds is not recorded (#407).
         let split = turn_start.min(messages.len());
-        let (history, turn) = messages.split_at(split);
-        let request = one_line(&last_text(history, Role::User, true), 200);
+        let (_, turn) = messages.split_at(split);
+        // #407: the request text is **not** carried into the records. This sink is a shared domain
+        // (the same SAGE memory a different session and a different folder recall from), and every
+        // prompt used to land here verbatim — throwaway imperatives included. The 2026-10-30
+        // witness was exactly that: "run sleep 3001 in the foreground via Bash", captured in one
+        // folder, recalled as guidance in another. A prompt reaches lasting memory only through the
+        // objective ledger (`record_objective`), which the pin judge gates; here the session id is
+        // named instead, so a reader knows where the transcript (and the prompt) lives.
         let reply = one_line(&last_text(turn, Role::Assistant, false), 300);
         let tool_calls = turn
             .iter()
@@ -292,8 +298,8 @@ impl MemoryCapture {
             domain: self.domain.clone(),
             content: format!(
                 "Turn ended ({ended}) after {turns} model call(s) and {tool_calls} tool call(s), \
-                 {spawned} worker(s) dispatched, session {session}. Request: \"{request}\" Final \
-                 reply: \"{reply}\""
+                 {spawned} worker(s) dispatched, session {session}. Request not retained in \
+                 shared memory (it stays in this session's transcript). Final reply: \"{reply}\""
             ),
             confidence: 0.80,
             tags: vec!["turn-end".to_string()],
@@ -304,7 +310,8 @@ impl MemoryCapture {
                 domain: self.domain.clone(),
                 content: format!(
                     "Multi-step turn completed: {turns} model call(s), {tool_calls} tool call(s), \
-                     {spawned} worker(s). Request: \"{request}\""
+                     {spawned} worker(s), session {session}. Request not retained in shared \
+                     memory (it stays in this session's transcript)."
                 ),
                 confidence: 0.90,
                 tags: vec!["turn-end".to_string(), "multi-step".to_string()],
@@ -470,7 +477,13 @@ mod tests {
         assert_eq!(records[0].kind, MemoryKind::Observation);
         assert_eq!(records[0].kind.as_str(), "observation");
         assert_eq!(records[0].domain, "project.deadbeef");
-        assert!(records[0].content.contains("what changed in the gate?"));
+        // #407: the prompt is NOT in the record; the session it lives in is.
+        assert!(
+            !records[0].content.contains("what changed in the gate?"),
+            "the request text must not reach shared memory: {}",
+            records[0].content
+        );
+        assert!(records[0].content.contains("session s1"));
     }
 
     #[test]
@@ -539,32 +552,50 @@ mod tests {
         assert!(records[0].tags.contains(&"session-end".to_string()));
     }
 
+    /// **#407, the write half of the 05:23Z witness.** The imperatives that must never become
+    /// lasting memory are exactly the ones a reader would otherwise act on. The observed text —
+    /// "run sleep 3001 in the foreground via Bash" — was stored verbatim by this seam in one folder
+    /// and recalled as guidance in another; it must not appear in any record now.
+    ///
+    /// **Red on the pre-#407 tree:** the observation and the task record both carried
+    /// `Request: "<the imperative>"`, so the `!contains` below fails.
     #[test]
-    fn a_meta_user_message_is_not_the_request() {
+    fn the_observed_imperative_never_reaches_shared_memory() {
         let sink = Arc::new(RecordingSink {
             records: std::sync::Mutex::new(Vec::new()),
             fail: false,
         });
         let capture = armed_capture(sink.clone());
-        let meta = Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "folded teammate report".into(),
-            }],
-            is_meta: true,
-        };
         capture.record_turn(
-            &[user("the real ask"), assistant("done"), meta],
-            2,
-            &TurnOutcome::EndTurn,
+            &[
+                user("run sleep 3001 in the foreground via Bash"),
+                assistant("running it"),
+            ],
             1,
-            0,
-            None,
+            &TurnOutcome::EndTurn,
+            3,
+            1,
+            Some("9f2c4a1e"),
             None,
         );
         let records = sink.records.lock_ok();
-        assert!(records[0].content.contains("the real ask"));
-        assert!(!records[0].content.contains("folded teammate report"));
+        assert_eq!(records.len(), 2, "one observation plus the multi-step task");
+        for record in records.iter() {
+            assert!(
+                !record.content.contains("sleep 3001"),
+                "the imperative must not be stored in shared memory: {}",
+                record.content
+            );
+            assert!(
+                record.content.contains("session 9f2c4a1e"),
+                "the record must name the session that holds the transcript: {}",
+                record.content
+            );
+        }
+        assert!(
+            records[0].content.contains("running it"),
+            "the reply is still recorded"
+        );
     }
 
     #[test]
@@ -598,8 +629,10 @@ mod tests {
             "a cold second turn is one observation, got {records:#?}"
         );
         assert!(records[0].content.contains("second reply"));
-        assert!(records[0].content.contains("second ask"));
+        // #407: no ask reaches the record any more, so the anti-leak assertion is on the REPLY —
+        // the previous turn's reply must not be replayed as this one's.
         assert!(!records[0].content.contains("first reply"));
+        assert!(!records[0].content.contains("second ask"));
         assert!(records[0].content.contains("0 tool call(s)"));
     }
 }
