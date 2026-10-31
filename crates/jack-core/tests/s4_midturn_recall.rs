@@ -163,6 +163,8 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
             model: "stub-model".into(),
             max_turns: Some(20),
             session_id: Some("sess-303-s4".into()),
+            // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+            context_window: Some(32_000),
             ..Default::default()
         },
     )

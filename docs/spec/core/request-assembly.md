@@ -56,7 +56,8 @@ the supervisor's own text in L64, not from the file's metadata).
 | L93 | 17:52:50 | the final answer is the answer to **L3** ("1) `sage_backlog` **works** now …") |
 
 Total message content across the transcript is 267,988 characters (≈67k tokens), well above the
-fold budget of 16,000 (`virtualize.rs` `DEFAULT_BUDGET`), so the fold engaged during this turn.
+fold budget of 16,000 (`virtualize.rs` `DEFAULT_BUDGET` at `a0e8ed48`; the constant is now derived
+from the model's context window — half of it — under #385), so the fold engaged during this turn.
 
 ## §3 Measured negative — the JSONL does not persist request bodies
 
@@ -119,7 +120,24 @@ bullet carries the marker (`runner.py:901-907`). The positive half is core's Rus
 `an_older_prompt_is_marked_past_and_the_live_ask_is_not` (`agent.rs:4248`, `06212ff1`), which
 renders an older pin item and the live ask in one request; no wire run can produce that pair.
 
-## §6 Evidence log
+## §6 The in-turn fold limits (#385)
+
+The fold's **in-turn** token limits are derived from the model's context window, not fixed:
+
+* The verbatim tail is trimmed at **a quarter** of the window (`tail_token_cap = window / 4`), so a
+  working turn's own reads and edits stay verbatim instead of being evicted and re-read.
+* The fold engages at **half** of the window (`budget = window / 2`).
+* An undeclared or zero window uses the shipped **assumption** `DEFAULT_CONTEXT_WINDOW` (200,000
+  today). Nothing in Jack measures a model's window: the CLI sets it from `JACK_CONTEXT_WINDOW`,
+  which reaches `AgentConfig::context_window`, and a deployment whose model is narrower sets it.
+* The message-count ceiling (`DEFAULT_TAIL = 16`) does not scale — it is a message bound, not a
+  token one.
+* **Growth across turns stays bounded.** Whatever the window, a folded request is the recalled
+  attachment plus a tail of at most a quarter-window, so a long session does not add up turn on
+  turn; older turns still fold. The old fixed pair (tail 8,000 / budget 16,000) is exactly this
+  rule at a 32,000-token window.
+
+## §7 Evidence log
 
 | arm | sha | job | result |
 |---|---|---|---|

@@ -23,9 +23,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-/// History-token budget above which the fold engages: 2x the tail cap, so a folded request still
-/// has room to regrow before the next fold.
-pub const DEFAULT_BUDGET: usize = 16_000;
+/// The **context window** the in-turn limits are derived from when the caller does not declare one
+/// (#385). Nothing in Jack measures a model's window today, so this is a shipped **assumption**,
+/// not an observation: a deployment whose model is narrower sets `AgentConfig::context_window`
+/// (the CLI reads `JACK_CONTEXT_WINDOW`), and `0` — "unknown" — also lands here.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
+
+/// History-token budget above which the fold engages: **half the context window**
+/// ([`DEFAULT_CONTEXT_WINDOW`]/2), so a folded request still has room to regrow before the next
+/// fold and across a long session the request does not add up turn on turn.
+pub const DEFAULT_BUDGET: usize = DEFAULT_CONTEXT_WINDOW / 2;
 
 /// The verbatim tail is capped at this many messages — the secondary ceiling that keeps a burst of
 /// tool traffic from refilling the window.
@@ -40,11 +47,13 @@ pub const DEFAULT_DECISIONS_K: usize = 4;
 /// Size of the merged, de-duplicated recall list injected as the attachment.
 pub const DEFAULT_CAP: usize = 8;
 
-/// The **output/tail token cap** (#220): the provider's `max_tokens` ceiling, half of
-/// [`DEFAULT_BUDGET`] so a folded request has room to regrow before the next fold. **Not** the same
-/// quantity as [`DEFAULT_CAP`] (which caps the merged recall list at 8 *items*); the two are the
-/// issue's `CAP = 8000` and `combined cap 8` respectively and are deliberately kept distinct.
-pub const DEFAULT_TOKEN_CAP: usize = 8_000;
+/// The verbatim tail's **token cap** (#220): **a quarter of the context window**
+/// ([`DEFAULT_CONTEXT_WINDOW`]/4), so the turn in flight keeps a working set the model can hold —
+/// the measured four-file, ~20k-token case (#385) — rather than evicting it and being re-read.
+/// **Not** the same quantity as [`DEFAULT_CAP`] (which caps the merged recall list at 8 *items*);
+/// the two are the issue's `CAP = 8000` and `combined cap 8` respectively and are deliberately
+/// kept distinct.
+pub const DEFAULT_TOKEN_CAP: usize = DEFAULT_CONTEXT_WINDOW / 4;
 
 /// A chunk shorter than this is not worth storing — the operator's `min-chunk 16 chars`.
 pub const MIN_CHUNK_CHARS: usize = 16;
@@ -58,19 +67,41 @@ pub struct FoldLimits {
     pub budget: usize,
     /// The verbatim tail's message-count ceiling ([`DEFAULT_TAIL`]).
     pub tail_count: usize,
-    /// The verbatim tail's **token** ceiling (#220's `CAP = 8000`) — the hard cap the count
-    /// ceiling alone cannot enforce, because a handful of tool results can carry most of the
-    /// window. `0` disables the token trim.
+    /// The verbatim tail's **token** ceiling (#220) — the hard cap the count ceiling alone cannot
+    /// enforce, because a handful of tool results can carry most of the window. Derived from the
+    /// context window by [`FoldLimits::for_window`] (`window / 4`). `0` disables the token trim.
     pub tail_token_cap: usize,
+}
+
+impl FoldLimits {
+    /// The **in-turn limits for a model whose context window is `window` tokens** (#385): the
+    /// verbatim tail is trimmed at **a quarter** of the window and the fold engages at **half**, so
+    /// a wide-window model keeps a working turn coherent instead of folding its own recent reads
+    /// away, while a narrow-window model still folds tightly. `0` means "unknown" and uses
+    /// [`DEFAULT_CONTEXT_WINDOW`].
+    ///
+    /// The cross-turn bound is unchanged: whatever the window, the request after a fold is the
+    /// recalled attachment plus at most a quarter-window tail, so a long session does not add up
+    /// turn on turn. The count ceiling ([`DEFAULT_TAIL`]) is a message bound, not a token one, and
+    /// does not scale.
+    #[must_use]
+    pub fn for_window(window: usize) -> Self {
+        let window = if window == 0 {
+            DEFAULT_CONTEXT_WINDOW
+        } else {
+            window
+        };
+        Self {
+            budget: window / 2,
+            tail_count: DEFAULT_TAIL,
+            tail_token_cap: window / 4,
+        }
+    }
 }
 
 impl Default for FoldLimits {
     fn default() -> Self {
-        Self {
-            budget: DEFAULT_BUDGET,
-            tail_count: DEFAULT_TAIL,
-            tail_token_cap: DEFAULT_TOKEN_CAP,
-        }
+        Self::for_window(DEFAULT_CONTEXT_WINDOW)
     }
 }
 
@@ -825,8 +856,8 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
     (messages[..cut].to_vec(), messages[cut..].to_vec())
 }
 
-/// Enforce the tail's **hard token cap** (#220's `CAP = 8000`) by moving the oldest tail items
-/// into `older`. Returns how many items were trimmed.
+/// Enforce the tail's **hard token cap** (#220; `window / 4` by [`FoldLimits::for_window`]) by
+/// moving the oldest tail items into `older`. Returns how many items were trimmed.
 ///
 /// The trim is monotone and pair-safe: a leading item carrying a `tool_use` is evicted **together
 /// with the tail items that answer it**, as one unit (a pair never straddles the trim boundary, so
@@ -1638,6 +1669,180 @@ mod tests {
         );
         assert!(tail.contains(&TItem::ToolResult("f1")));
         assert!(tail.contains(&TItem::ToolResult("f2")));
+    }
+
+    /// #385: the in-turn limits scale with the model's **context window** — the verbatim tail is
+    /// trimmed at **a quarter** of it and the fold engages at **half**. The old shipped pair
+    /// (16k budget / 8k cap) is this rule at a 32k window, so the fix generalises the constants
+    /// instead of replacing one guess with another.
+    #[test]
+    fn fold_limits_scale_with_the_context_window() {
+        let wide = FoldLimits::for_window(200_000);
+        assert_eq!(wide.budget, 100_000, "the fold engages at half the window");
+        assert_eq!(
+            wide.tail_token_cap, 50_000,
+            "the tail is trimmed at a quarter"
+        );
+        assert_eq!(
+            wide.tail_count, DEFAULT_TAIL,
+            "the message bound does not scale"
+        );
+
+        let reference = FoldLimits::for_window(32_000);
+        assert_eq!(
+            reference.budget, 16_000,
+            "the old fixed budget is the 32k case"
+        );
+        assert_eq!(
+            reference.tail_token_cap, 8_000,
+            "the old fixed cap is the 32k case"
+        );
+
+        assert_eq!(
+            FoldLimits::for_window(0),
+            FoldLimits::default(),
+            "an unknown window falls back to the shipped one"
+        );
+        assert_eq!(
+            FoldLimits::default(),
+            FoldLimits::for_window(DEFAULT_CONTEXT_WINDOW)
+        );
+    }
+
+    /// #385: a turn holding a ~20k-token working set keeps it **verbatim** under the window-scaled
+    /// cap; the same turn under the old 8k cap releases its oldest settled rounds. The live repro
+    /// (`sid e8ab8dc8`) held four files — 1,925 unique lines ≈ 20k tokens — in a tail measured at
+    /// 8,010–22,553 tokens against the 8,000 cap, so every new result evicted the oldest protected
+    /// one and the same reads were re-read 5.7×.
+    #[test]
+    fn a_twenty_k_working_set_survives_the_window_scaled_cap() {
+        const READS: [&str; 8] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+        let mut history = vec![
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+        ];
+        for _ in 0..20 {
+            history.push(TItem::AssistantText("settled work"));
+        }
+        history.push(TItem::UserText(
+            "read the eight reports and write one summary",
+        ));
+        for id in READS {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        // 2,500 tokens per read: the eight-round turn is ~20k, the working set the live turn held.
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 2_500,
+            _ => 1,
+        };
+        let window_limits = FoldLimits::default();
+        assert!(
+            !tail_overflows(&history, window_limits, estimate),
+            "a 20k tail is below a quarter of the shipped window and must not be trimmed"
+        );
+        let kept = kept_tail_tokens(&history, window_limits, estimate);
+        assert!(kept >= 20_000, "the whole working set is kept, got {kept}");
+
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            window_limits,
+            estimate,
+            Some(TItem::AssistantText("attachment")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                for id in READS {
+                    assert!(
+                        tail.contains(&TItem::ToolResult(id)),
+                        "read {id} must reach the model verbatim"
+                    );
+                }
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+
+        // The control: the same turn under the old fixed pair (cap 8k) still trims its oldest
+        // rounds — the defect #385 measured, reproducible on demand.
+        let old_pair = FoldLimits::for_window(32_000);
+        assert!(
+            tail_overflows(&history, old_pair, estimate),
+            "the 8k cap trims a 20k working set (the control must stay red)"
+        );
+        assert!(
+            kept_tail_tokens(&history, old_pair, estimate) < 20_000,
+            "the old cap cannot hold the working set"
+        );
+    }
+
+    /// #385: whatever the window, the request must not add up turn on turn. Twenty turns of a long
+    /// session — each carrying a 4k-token tool round — fold to a request bounded by the tail, not
+    /// by the transcript: once the fold engages, the size does not grow with the turn number. This
+    /// is the operator's standing bound, and it is the arm a "pin the whole turn" fix would red.
+    #[test]
+    fn a_twenty_turn_session_does_not_grow_turn_on_turn() {
+        const IDS: [&str; 20] = [
+            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13",
+            "t14", "t15", "t16", "t17", "t18", "t19",
+        ];
+        let limits = FoldLimits::for_window(80_000); // budget 40k, tail cap 20k
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 4_000,
+            _ => 100,
+        };
+        let thread = main_thread();
+        let mut cache = FoldCache::default();
+        let mut transcript: Vec<TItem> = Vec::new();
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut first_folded = None;
+        for (turn, id) in IDS.iter().enumerate() {
+            transcript.push(TItem::UserText("keep going"));
+            transcript.push(TItem::AssistantText("working"));
+            transcript.push(TItem::ToolUse(id));
+            transcript.push(TItem::ToolResult(id));
+            let tokens: usize = transcript.iter().map(estimate).sum();
+            let (request_tokens, folded) = match fold_history(
+                &thread,
+                &transcript,
+                tokens,
+                limits,
+                estimate,
+                Some(TItem::AssistantText("attachment")),
+                &mut cache,
+            ) {
+                FoldOutcome::Folded { prefix, tail } => (
+                    estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
+                    true,
+                ),
+                FoldOutcome::Unchanged(items) => (items.iter().map(estimate).sum(), false),
+            };
+            if folded && first_folded.is_none() {
+                first_folded = Some(turn);
+            }
+            sizes.push(request_tokens);
+        }
+        let first_folded =
+            first_folded.expect("a 20-turn session must fold once history passes the budget");
+        let folded_sizes = &sizes[first_folded..];
+        let max = *folded_sizes.iter().max().unwrap();
+        let min = *folded_sizes.iter().min().unwrap();
+        assert!(
+            max - min <= 4_201,
+            "the request must not grow turn on turn: sizes {sizes:?}"
+        );
+        assert!(
+            max <= limits.budget,
+            "the folded request stays under the budget: {max} > {}",
+            limits.budget
+        );
+        let transcript_tokens: usize = transcript.iter().map(estimate).sum();
+        assert!(
+            sizes.last().copied().unwrap() < transcript_tokens,
+            "the folded request must be smaller than the full transcript"
+        );
     }
 
     /// #337 — **inverts** `split_tail_safe_never_splits_the_round_in_flight` (the `:1551` test whose
