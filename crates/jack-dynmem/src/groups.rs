@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use crate::hybrid::tokenize;
 use crate::thread::{Pin, PinKind};
-use crate::virtualize::{RecallSource, RecalledItem};
+use crate::virtualize::{RecallProvenance, RecallSource, RecalledItem};
 
 /// The operator's `MAX_OBJECTIVES = 4`: at most this many objective-heads are held as groups.
 pub const MAX_OBJECTIVES: usize = 4;
@@ -213,6 +213,7 @@ pub fn render_groups(
             // The one-line handles are a derived index of other objectives, not a single stored
             // prompt; the individual pins above carry the prompt flag (#407).
             is_prompt: false,
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         });
     }

@@ -95,6 +95,33 @@ pub enum RecallSource {
     Resolved,
 }
 
+/// Where a recalled item came from (#407) — the origin a producer actually **stored**, so the
+/// injection boundary can say which session/workspace/agent the text belongs to instead of
+/// implying it is the reader's own.
+///
+/// Every field is the recorded value, never an inference: `None` means "this producer does not
+/// record that", not "it is the current session". A transcript chunk carries the `sessionId` it was
+/// written under and, once the write seam records one, the workspace folder; a SAGE memory carries
+/// the submitting agent and no session or workspace (the wire has no such field).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecallProvenance {
+    /// The session id the text was written under (transcript chunks carry `sessionId`).
+    pub session: Option<String>,
+    /// The workspace (folder) the text was written in, when the write seam recorded one.
+    pub workspace: Option<String>,
+    /// The agent that submitted the record (a SAGE memory carries `submitting_agent`).
+    pub agent: Option<String>,
+}
+
+impl RecallProvenance {
+    /// Nothing recorded: the renderer appends no origin tag, so a hand-built item renders
+    /// byte-identically to the pre-#407 shape.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.session.is_none() && self.workspace.is_none() && self.agent.is_none()
+    }
+}
+
 /// One piece of recalled memory to inject as a synthetic attachment before the tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecalledItem {
@@ -111,6 +138,9 @@ pub struct RecalledItem {
     /// from the text. Prompt text may still be recalled, but the injection boundary labels it as
     /// **history**, never as the current instruction or as guidance.
     pub is_prompt: bool,
+    /// Where the text came from — the session/workspace/agent the producer recorded (#407). Empty
+    /// when the producer records no origin; the renderer then appends no origin tag.
+    pub provenance: RecallProvenance,
     /// Typed-link annotations derived from stored edges (#303 S4, §13.7, note 15730 item 2); empty
     /// when the chunk has no row whose **both** endpoints were recalled. A stored row is written on
     /// the newer chunk only, so the reader contributes the reverse side itself: a carried row is
@@ -1078,6 +1108,7 @@ mod tests {
             text: format!("text-{id}"),
             source: src,
             is_prompt: matches!(src, RecallSource::Pin | RecallSource::Transcript),
+            provenance: RecallProvenance::default(),
             links: Vec::new(),
         }
     }

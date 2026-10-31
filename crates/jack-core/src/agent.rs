@@ -4281,6 +4281,38 @@ pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &
     attachment_with_context(items, tag, "")
 }
 
+/// #407: the origin tag a recalled bullet carries when its producer **recorded** where the text
+/// came from — `[recalled: session 3f9a1c2e…, workspace /srv/app]`. It exists so a stored prompt
+/// from another session or another folder cannot read as this session's own.
+///
+/// An item with no recorded origin yields `None`, which is what keeps the pre-#407 renders
+/// byte-identical. Session and agent ids are shortened to eight characters for readability only —
+/// the item still carries the full value, so this is a label, never an identity.
+fn origin_tag(provenance: &jack_dynmem::RecallProvenance) -> Option<String> {
+    if provenance.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(session) = &provenance.session {
+        parts.push(format!("session {}", short_id(session)));
+    }
+    if let Some(workspace) = &provenance.workspace {
+        parts.push(format!("workspace {workspace}"));
+    }
+    if let Some(agent) = &provenance.agent {
+        parts.push(format!("agent {}", short_id(agent)));
+    }
+    Some(format!("[recalled: {}]", parts.join(", ")))
+}
+
+/// First eight characters of an opaque id, elided when longer.
+fn short_id(id: &str) -> String {
+    match id.char_indices().nth(8) {
+        Some((cut, _)) => format!("{}…", &id[..cut]),
+        None => id.to_string(),
+    }
+}
+
 /// [`attachment_with_header`] with the request's live ask named: an older **stored prompt** item
 /// (any item whose producer set [`RecalledItem::is_prompt`] — the pin tier and the transcript tier,
 /// #407) is marked past, and the live ask is never marked ([`EARLIER_PROMPT_MARKER`]). The type is
@@ -4289,6 +4321,9 @@ pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &
 /// An EMPTY `live_ask` names nothing, so nothing is marked: the mark asserts "this is not the live
 /// request", which is not a claim to make when the caller did not resolve one (a restore path with
 /// no text-bearing turn, and every pre-#337 test render).
+///
+/// #407: an item whose producer recorded an origin also carries it, appended last on the bullet
+/// ([`origin_tag`]); an item with no recorded origin renders exactly as before.
 pub(crate) fn attachment_with_context(
     items: &[jack_dynmem::RecalledItem],
     tag: &str,
@@ -4316,6 +4351,13 @@ pub(crate) fn attachment_with_context(
             }
             seen.push(label);
             text.push_str(&format!(" [{label}]"));
+        }
+        // #407: name where the text came from when the producer recorded it. Last on the line, so
+        // the prompt marker stays adjacent to the text it qualifies and an item with no recorded
+        // origin renders byte-identically.
+        if let Some(tag) = origin_tag(&item.provenance) {
+            text.push(' ');
+            text.push_str(&tag);
         }
         text.push('\n');
     }
@@ -4792,6 +4834,7 @@ mod tests {
             text: "the deploy port is 9090".into(),
             source: jack_dynmem::RecallSource::Transcript,
             is_prompt: true,
+            provenance: jack_dynmem::RecallProvenance::default(),
             links: vec![
                 jack_dynmem::Link {
                     rel: jack_dynmem::Relation::Contradicts,
@@ -4829,6 +4872,7 @@ mod tests {
         }
 
         let plain = jack_dynmem::RecalledItem {
+            provenance: jack_dynmem::RecallProvenance::default(),
             links: Vec::new(),
             ..linked.clone()
         };
@@ -4844,6 +4888,66 @@ mod tests {
             "empty links keep the header and the bullet prefix byte-identical"
         );
         witness("WITNESS #303-M1 control no_links=true badge=none bytes=unchanged");
+    }
+
+    /// #407: a recalled item whose producer recorded an origin names it on the bullet, so a prompt
+    /// from another session or another folder cannot read as this session's own. The tag is last on
+    /// the line: the prompt marker stays adjacent to the text it qualifies, and an item with **no**
+    /// recorded origin renders byte-identically to the pre-#407 shape (the control below).
+    ///
+    /// **What makes this red:** drop the tag append → the positive assertion fails; append it before
+    /// the prompt marker → the adjacency assertion fails; render a tag for an empty origin → the
+    /// byte-identical control fails.
+    #[test]
+    fn a_recalled_item_names_the_session_and_workspace_it_came_from() {
+        use jack_dynmem::{RecallProvenance, RecallSource, RecalledItem};
+        let sourced = RecalledItem {
+            id: "other:u1".into(),
+            text: "run the migration in prod".into(),
+            source: RecallSource::Transcript,
+            is_prompt: true,
+            provenance: RecallProvenance {
+                session: Some("9f2c4a1e-7b3d-4c55-9a10-0d2e3f4a5b6c".into()),
+                workspace: Some("/srv/alpha".into()),
+                agent: None,
+            },
+            links: Vec::new(),
+        };
+        let message = attachment_with_context(&[sourced], "recalled-memory", "the live ask");
+        let ContentBlock::Text { text } = &message.content[0] else {
+            panic!("recall attachment is a text block");
+        };
+        let expected = format!(
+            "- run the migration in prod {EARLIER_PROMPT_MARKER} [recalled: session 9f2c4a1e…, workspace /srv/alpha]"
+        );
+        assert!(
+            text.contains(&expected),
+            "the origin is named, elided to 8 chars, and appended after the prompt marker: {text}"
+        );
+
+        let unsourced = RecalledItem {
+            id: "own:u2".into(),
+            text: "the deploy port is 9090".into(),
+            source: RecallSource::Transcript,
+            is_prompt: true,
+            provenance: RecallProvenance::default(),
+            links: Vec::new(),
+        };
+        let message = attachment_with_header(std::slice::from_ref(&unsourced), "recalled-memory");
+        let ContentBlock::Text { text } = &message.content[0] else {
+            panic!("recall attachment is a text block");
+        };
+        assert!(
+            !text.contains("[recalled:"),
+            "no recorded origin ⇒ no origin tag: {text}"
+        );
+        assert_eq!(
+            *text,
+            format!(
+                "<recalled-memory>\n{TRUSTED_CONTINUITY}\n- the deploy port is 9090\n</recalled-memory>"
+            ),
+            "an empty origin keeps the render byte-identical"
+        );
     }
 
     /// #337 arm B, render half — **the fail-capable positive**. A recall-carried **older prompt**
@@ -4865,6 +4969,7 @@ mod tests {
                 text: "an earlier ask".into(),
                 source: RecallSource::Pin,
                 is_prompt: true,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
             RecalledItem {
@@ -4872,6 +4977,7 @@ mod tests {
                 text: "the live ask".into(),
                 source: RecallSource::Pin,
                 is_prompt: true,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
             RecalledItem {
@@ -4879,6 +4985,7 @@ mod tests {
                 text: "a decided fact that mentions the live ask".into(),
                 source: RecallSource::Decision,
                 is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
         ];
@@ -4931,6 +5038,7 @@ mod tests {
                 text: "run sleep 3001 in the foreground via Bash".into(),
                 source: RecallSource::Transcript,
                 is_prompt: true,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
             RecalledItem {
@@ -4938,6 +5046,7 @@ mod tests {
                 text: live_ask.into(),
                 source: RecallSource::Transcript,
                 is_prompt: true,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
             RecalledItem {
@@ -4945,6 +5054,7 @@ mod tests {
                 text: "DECISION: the gate rejects archives over 64 MiB".into(),
                 source: RecallSource::Decision,
                 is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             },
         ];
@@ -5015,6 +5125,7 @@ mod tests {
                     text: "an older recalled note".into(),
                     source: jack_dynmem::RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -8641,6 +8752,7 @@ mod tests {
                     text: self.0.into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -8818,6 +8930,7 @@ mod tests {
                     text: "the recalled memory text".into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -8982,6 +9095,7 @@ mod tests {
                     text: "the recalled memory text".into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -9205,6 +9319,7 @@ mod tests {
                     text: "the recalled memory text".into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -9445,6 +9560,7 @@ mod tests {
                     text: "recalled".into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -9690,6 +9806,7 @@ mod tests {
                     text: "THE RECALLED MEMORY".into(),
                     source: RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 }]
             }
@@ -9788,6 +9905,7 @@ mod tests {
                         text: "PIN ANCHORED MEMORY".into(),
                         source: RecallSource::Transcript,
                         is_prompt: false,
+                        provenance: jack_dynmem::RecallProvenance::default(),
                         links: Vec::new(),
                     }]
                 } else {
@@ -10186,6 +10304,7 @@ mod tests {
                     text: format!("RECALL-{n} ITEM {i}"),
                     source: jack_dynmem::RecallSource::Transcript,
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 })
                 .collect()
@@ -10226,6 +10345,7 @@ mod tests {
                         jack_dynmem::RecallSource::Transcript
                     },
                     is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
                     links: Vec::new(),
                 })
                 .collect()
@@ -10740,6 +10860,7 @@ mod tests {
                 text: "DECISION: the read side ships below the fold budget".into(),
                 source: jack_dynmem::RecallSource::Decision,
                 is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
                 links: Vec::new(),
             }])),
         )))

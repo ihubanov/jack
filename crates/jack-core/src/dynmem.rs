@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
     add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, Chunk, Edge,
-    Link, RecallDeps, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
+    Link, RecallDeps, RecallProvenance, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -213,6 +213,16 @@ fn chunk_session_id(chunk: &Chunk) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// The workspace (folder) a chunk was stamped with (by
+/// [`DynmemStore::with_workspace`]), or `None` when the writer armed none — the pre-#407 case.
+fn chunk_workspace(chunk: &Chunk) -> Option<&str> {
+    chunk
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("workspace"))
+        .and_then(|v| v.as_str())
+}
+
 /// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path and a
 /// [`RecallScope`].
 #[derive(Debug, Clone)]
@@ -279,6 +289,14 @@ impl RecallDeps for StoreRecall {
                     // (#407). Carrying that fact lets the renderer label it as history rather than
                     // letting the text read as current guidance.
                     is_prompt: true,
+                    // #407: name the session and folder the turn was written under, so a prompt
+                    // from another session or workspace cannot read as this session's own. Both
+                    // are the recorded values; an old chunk with no workspace tag carries none.
+                    provenance: RecallProvenance {
+                        session: chunk_session_id(chunk).map(str::to_string),
+                        workspace: chunk_workspace(chunk).map(str::to_string),
+                        agent: None,
+                    },
                     links,
                 }
             })
@@ -306,6 +324,9 @@ impl RecallDeps for StoreRecall {
 pub struct DynmemStore {
     store: Arc<Mutex<VectorStore>>,
     dir: PathBuf,
+    /// The workspace (folder) stamped on every chunk this store writes (#407); `None` when the
+    /// caller did not arm one.
+    workspace: Option<String>,
 }
 
 impl DynmemStore {
@@ -317,7 +338,17 @@ impl DynmemStore {
         Self {
             store: Arc::new(Mutex::new(open_vector_store(&dir))),
             dir,
+            workspace: None,
         }
+    }
+
+    /// Tag every chunk this store **writes** with the workspace (folder) it was produced in, so
+    /// recall can name it (#407). Additive: a store armed without one records none, and every
+    /// chunk already on disk keeps rendering without an origin tag.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
     }
 
     /// A recall source over **this** store (shares the writer's in-memory chunks), scoped by
@@ -368,6 +399,9 @@ impl DynmemStore {
             )
         };
         let mut meta = serde_json::json!({ "sessionId": session });
+        if let Some(workspace) = self.workspace.as_deref() {
+            meta["workspace"] = serde_json::Value::from(workspace);
+        }
         if !edges.is_empty() {
             if let Ok(rows) = serde_json::to_value(&edges) {
                 meta["edges"] = rows;
@@ -794,6 +828,56 @@ mod tests {
         );
     }
 
+    /// #407: recall names where the text came from. The write seam stamps the workspace it was
+    /// armed with, and the reader carries both that folder and the session tag — the two fields a
+    /// transcript item can honestly say. A store armed with **no** workspace records none, so the
+    /// origin stays partial rather than inventing one.
+    ///
+    /// **What makes this red:** stop stamping `meta.workspace` → the armed assertion fails; read
+    /// the reader's own session instead of the chunk's tag → the session assertion fails; default
+    /// the workspace to something → the unarmed control fails.
+    #[test]
+    fn recall_carries_the_session_and_workspace_the_write_seam_recorded() {
+        let armed = std::env::temp_dir().join(format!("jack-dynmem-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&armed);
+        let store = DynmemStore::open(&armed).with_workspace("/srv/alpha");
+        store.record("sess-w", "w1", "the alpha deploy port is 8080");
+        let items = store.recall_deps(RecallScope::project()).search_transcript(
+            None,
+            "alpha deploy port",
+            5,
+        );
+        let item = items
+            .iter()
+            .find(|item| item.id == "w1")
+            .expect("the recorded turn is recallable");
+        assert_eq!(item.provenance.session.as_deref(), Some("sess-w"));
+        assert_eq!(item.provenance.workspace.as_deref(), Some("/srv/alpha"));
+        assert!(
+            item.provenance.agent.is_none(),
+            "a transcript chunk has no submitting agent"
+        );
+
+        let unarmed = std::env::temp_dir().join(format!("jack-dynmem-nows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unarmed);
+        let store = DynmemStore::open(&unarmed);
+        store.record("sess-u", "u1", "the beta deploy port is 9090");
+        let items = store.recall_deps(RecallScope::project()).search_transcript(
+            None,
+            "beta deploy port",
+            5,
+        );
+        let item = items
+            .iter()
+            .find(|item| item.id == "u1")
+            .expect("the recorded turn is recallable");
+        assert_eq!(item.provenance.session.as_deref(), Some("sess-u"));
+        assert!(
+            item.provenance.workspace.is_none(),
+            "no armed workspace ⇒ no recorded workspace, never an inferred one"
+        );
+    }
+
     fn rendered_text(items: &[RecalledItem], tag: &str) -> String {
         let message = crate::agent::attachment_with_header(items, tag);
         let ContentBlock::Text { text } = &message.content[0] else {
@@ -880,8 +964,11 @@ mod tests {
             only_top[0]
         );
         let no_badge = rendered_text(&only_top, "recalled-memory");
+        // The absence check names the badge itself, not "any bracket": a recalled item may
+        // legitimately carry a `[recalled: …]` origin tag (#407), which is not a link badge.
         assert!(
-            !no_badge.contains('['),
+            !no_badge.contains("[⚠ conflicts with another recalled memory]")
+                && !no_badge.contains("[↓ superseded by a newer memory]"),
             "no badge when the far endpoint is not recalled: {no_badge}"
         );
 
@@ -891,9 +978,11 @@ mod tests {
             .find(|item| item.id == "c")
             .expect("chunk c is recalled");
         assert!(c.links.is_empty(), "chunk c carries no stored edge");
+        let no_badge = rendered_text(std::slice::from_ref(c), "recalled-memory");
         assert!(
-            !rendered_text(std::slice::from_ref(c), "recalled-memory").contains('['),
-            "a chunk with no edge renders no badge"
+            !no_badge.contains("[⚠ conflicts with another recalled memory]")
+                && !no_badge.contains("[↓ superseded by a newer memory]"),
+            "a chunk with no edge renders no badge: {no_badge}"
         );
 
         eprintln!(
