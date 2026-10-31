@@ -666,6 +666,211 @@ pub fn is_doing_it_here(name: &str) -> bool {
         || name.starts_with("mcp__claude-code-explorer__")
 }
 
+/// The shell tools whose command may still be a status read (#383).
+const STATUS_SHELL_TOOLS: &[&str] = &["Bash", "bash", "shell", "sh", "exec", "run_command"];
+
+/// The `(program, area, verb)` triples that only read CI/MR/job state. A named set, not a
+/// pattern: anything absent here is still refused while the directive is armed.
+const STATUS_COMMANDS: &[(&str, &str, &[&str])] = &[
+    ("glab", "ci", &["status", "list", "view", "get"]),
+    ("glab", "mr", &["view", "list", "status", "checks"]),
+    ("glab", "pipeline", &["list", "view", "status"]),
+    ("glab", "job", &["list", "view", "trace", "log"]),
+    ("gh", "pr", &["view", "list", "status", "checks"]),
+    ("gh", "run", &["view", "list", "status"]),
+    ("gh", "workflow", &["view", "list"]),
+];
+
+/// The URL fragments that make a bare `curl` a status read. A URL without one is not a status
+/// check, so it stays refused.
+const STATUS_URL_FRAGMENTS: &[&str] = &[
+    "/api/v4/projects/",
+    "/merge_requests/",
+    "/pipelines",
+    "/jobs/",
+];
+
+/// The `curl` flags that only shape a read. Any other flag refuses the command.
+const SAFE_CURL_FLAGS: &[&str] = &[
+    "-s",
+    "--silent",
+    "-i",
+    "--include",
+    "--head",
+    "-l",
+    "--location",
+    "--fail",
+    "--show-error",
+];
+
+/// The single-letter `curl` flags that only shape a read. A combined short flag (`-si`) is
+/// allowed only when **every** letter is here, so `-sX` or `-sd` still refuses. The value-taking
+/// letters (`H`, `u`, `m`) are absent on purpose: they must stand alone, so a value can never be
+/// smuggled past the check inside a cluster.
+const SAFE_CURL_LETTERS: &[char] = &['s', 'S', 'i', 'l', 'f', 'L', 'g', 'k'];
+
+/// The tokens that turn a status-shaped command into a write: a method override, a request body,
+/// an output file, or a write verb. One of these anywhere refuses the whole command.
+const WRITE_MARKERS: &[&str] = &[
+    "-x",
+    "--request",
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-f",
+    "--field",
+    "--raw-field",
+    "--form",
+    "-t",
+    "--upload-file",
+    "-o",
+    "--output",
+    "--output-dir",
+    "--method",
+    "merge",
+    "push",
+    "create",
+    "close",
+    "reopen",
+    "delete",
+    "edit",
+    "update",
+    "approve",
+    "unapprove",
+    "cancel",
+    "retry",
+    "trigger",
+    "post",
+    "put",
+    "patch",
+    "comment",
+    "note",
+    "rebase",
+    "fork",
+    "checkout",
+    "switch",
+];
+
+/// Whether a shell call is a **read-only status check** — reading a CI job, a pipeline or an MR's
+/// state (#383). Exempting it keeps §11.5's purpose intact: looking at a job is not the work, so it
+/// is not a hand-off. The set is deliberately narrow: one command, a named `(program, area, verb)`
+/// triple or a status-shaped `curl`, and no write marker anywhere. A POST, a merge or a push
+/// through the same tool therefore still reaches the refusal.
+fn is_status_check(name: &str, input: &serde_json::Value) -> bool {
+    if !STATUS_SHELL_TOOLS.contains(&name) {
+        return false;
+    }
+    let Some(command) = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    // One command only, and no channel that can run a second one or write a file.
+    if command.contains('>') || command.contains('`') || command.contains("$(") {
+        return false;
+    }
+    let segments: Vec<&str> = command
+        .split(['|', '&', ';', '\n'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    matches!(segments.as_slice(), [only] if status_segment(only))
+}
+
+fn status_segment(segment: &str) -> bool {
+    let tokens: Vec<String> = segment
+        .split_whitespace()
+        .map(|token| {
+            token
+                .chars()
+                .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                .collect::<String>()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    let Some(program) = tokens.first() else {
+        return false;
+    };
+    // A path-qualified program (`/usr/bin/glab`) or a leading assignment proves nothing.
+    if program.contains('/') || program.contains('=') {
+        return false;
+    }
+    if tokens.iter().any(|t| listed(WRITE_MARKERS, t)) {
+        return false;
+    }
+    if program.eq_ignore_ascii_case("curl") {
+        return is_status_curl(&tokens[1..]);
+    }
+    let [_, area, verb, ..] = tokens.as_slice() else {
+        return false;
+    };
+    STATUS_COMMANDS.iter().any(|&(p, a, verbs)| {
+        p.eq_ignore_ascii_case(program)
+            && a.eq_ignore_ascii_case(area)
+            && verbs.iter().any(|v| v.eq_ignore_ascii_case(verb))
+    })
+}
+
+/// Case-insensitive membership, so `-X`/`-x` and `POST`/`post` are both caught.
+fn listed(list: &[&str], token: &str) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(token))
+}
+
+/// A `curl` that only reads: safe flags, exactly one URL, and that URL a status path. The
+/// value-taking flags are skipped rather than parsed, so a credential (`-H "PRIVATE-TOKEN: …"`,
+/// `-u user:token`) is neither mistaken for a URL nor for a verb — but a flag off the safe list
+/// (`-d`, `-X`, `-o`) refuses the command, and [`WRITE_MARKERS`] has already caught them.
+fn is_status_curl(args: &[String]) -> bool {
+    let mut skip_value = false;
+    let mut urls = 0usize;
+    let mut status_url = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            if listed(
+                &[
+                    "-H",
+                    "--header",
+                    "-u",
+                    "--user",
+                    "--connect-timeout",
+                    "-m",
+                    "--max-time",
+                    "--retry",
+                ],
+                arg,
+            ) {
+                skip_value = true;
+            } else if arg.starts_with("--") || arg.chars().count() <= 2 {
+                if !listed(SAFE_CURL_FLAGS, arg) {
+                    return false;
+                }
+            } else if !arg.chars().skip(1).all(|c| SAFE_CURL_LETTERS.contains(&c)) {
+                // A combined short flag (`-si`): every letter must be read-only on its own.
+                return false;
+            }
+            continue;
+        }
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            urls += 1;
+            if STATUS_URL_FRAGMENTS
+                .iter()
+                .any(|fragment| arg.contains(fragment))
+            {
+                status_url = true;
+            }
+        }
+    }
+    urls == 1 && status_url
+}
+
 /// The harness's own refusal reason, in plain language the model can act on.
 #[must_use]
 pub fn refusal_reason(count: usize) -> String {
@@ -800,6 +1005,14 @@ pub fn tool_is_refused(
     // Anything that can write is still refused and still counts toward fail-open, so §11.5's
     // purpose — real work gets handed off — is intact.
     if crate::read_budget::is_read_only_call(name, input) {
+        return None;
+    }
+    // #383: a short CI/MR status check is not work to delegate either. The read-budget
+    // classifier only knows local inspection, so a `glab ci status` or a status `curl` would
+    // otherwise reach the refusal below. [`is_status_check`] names the read-only forms and
+    // refuses any write marker, so a POST, a merge or a push through the same tool is still
+    // refused and still counts toward fail-open.
+    if is_status_check(name, input) {
         return None;
     }
     if state.refusals() >= MAX_REFUSALS {
@@ -1127,6 +1340,56 @@ mod tests {
         // Looking is not a hand-off, and it does not spend the refusal budget.
         assert!(state.is_armed());
         assert_eq!(state.refusals(), 0);
+    }
+
+    #[test]
+    fn status_check_is_open_but_a_write_through_the_same_tool_is_refused() {
+        // #383: a short CI/MR status read is not work to delegate, but the *same* tool writing
+        // through it still is. Both directions are asserted so the exemption cannot quietly
+        // widen into a hole in §11.5.
+        let state = DispatchState::default();
+        state.arm("always", None, Some("directive".into()));
+
+        for command in [
+            "glab ci status",
+            "glab mr view 123",
+            "glab pipeline list",
+            "glab job trace 456",
+            "curl -s https://gitlab.example.com/api/v4/projects/1/pipelines",
+            "curl -si https://gitlab.example.com/api/v4/projects/1/pipelines/7",
+            concat!(
+                "curl --header 'PRIVATE-TOKEN: x' ",
+                "https://gitlab.example.com/api/v4/projects/1/merge_requests/9"
+            ),
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert!(
+                tool_is_refused(&state, true, "Bash", &input).is_none(),
+                "{command} only reads CI/MR state and must stay open while armed"
+            );
+        }
+        // Reading CI state is looking, not working: it does not spend the refusal budget.
+        assert!(state.is_armed());
+        assert_eq!(state.refusals(), 0);
+
+        // The other way: the same tool, aimed at a write, is still refused.
+        for command in [
+            "glab mr merge 123",
+            "glab mr create",
+            "glab ci retry 99",
+            "curl -X POST https://gitlab.example.com/api/v4/projects/1/merge_requests/9/merge",
+            concat!(
+                r#"curl -d '{"state":"merged"}' "#,
+                "https://gitlab.example.com/api/v4/projects/1/pipelines"
+            ),
+            "git push origin jack-dev/j2-383",
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert!(
+                tool_is_refused(&state, true, "Bash", &input).is_some(),
+                "{command} writes and must still be refused while armed"
+            );
+        }
     }
 
     #[test]
