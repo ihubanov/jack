@@ -2506,11 +2506,19 @@ mod tests {
     #[test]
     fn a_stale_zero_from_the_voter_block_keeps_polling_instead_of_stopping() {
         let v = |running, checked, pending_proposed| VoterStatus {
-            running, checked, pending_proposed,
+            running,
+            checked,
+            pending_proposed,
         };
         assert_eq!(vote_poll_step(Some(&v(true, true, 1))), VotePoll::Hold);
-        assert_eq!(vote_poll_step(Some(&v(true, true, 0))), VotePoll::KeepPolling);
-        assert_eq!(vote_poll_step(Some(&v(true, false, 0))), VotePoll::KeepPolling);
+        assert_eq!(
+            vote_poll_step(Some(&v(true, true, 0))),
+            VotePoll::KeepPolling
+        );
+        assert_eq!(
+            vote_poll_step(Some(&v(true, false, 0))),
+            VotePoll::KeepPolling
+        );
         assert_eq!(vote_poll_step(None), VotePoll::KeepPolling);
         assert_eq!(vote_poll_step(Some(&v(false, true, 1))), VotePoll::Stop);
         assert_eq!(vote_poll_step(Some(&v(false, false, 0))), VotePoll::Stop);
@@ -2522,8 +2530,14 @@ mod tests {
     fn the_vote_hold_is_bounded_from_the_first_hold() {
         assert!(vote_hold_within_cap(None, 1_000));
         assert!(vote_hold_within_cap(Some(1_000), 1_000));
-        assert!(vote_hold_within_cap(Some(1_000), 1_000 + VOTE_HOLD_CAP_SECS - 1));
-        assert!(!vote_hold_within_cap(Some(1_000), 1_000 + VOTE_HOLD_CAP_SECS));
+        assert!(vote_hold_within_cap(
+            Some(1_000),
+            1_000 + VOTE_HOLD_CAP_SECS - 1
+        ));
+        assert!(!vote_hold_within_cap(
+            Some(1_000),
+            1_000 + VOTE_HOLD_CAP_SECS
+        ));
     }
 
     /// #364: the readiness shapes are the pinned node's own, lifted from its source
