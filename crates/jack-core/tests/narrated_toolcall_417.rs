@@ -52,6 +52,24 @@ impl LineRecorder {
     }
 }
 
+/// The one debug sink for this test binary.
+///
+/// `debug::install` is process-wide and first-wins, so two tests each installing their own sink
+/// makes whichever runs second fail to install (and see nothing). Both tests share this sink and
+/// assert on the line shape they themselves emit.
+fn debug_sink() -> Arc<LineRecorder> {
+    static SINK: std::sync::OnceLock<Arc<LineRecorder>> = std::sync::OnceLock::new();
+    SINK.get_or_init(|| {
+        let sink = Arc::new(LineRecorder::default());
+        assert!(
+            jack_provider::debug::install(sink.clone()),
+            "the test binary installs the debug sink once"
+        );
+        sink
+    })
+    .clone()
+}
+
 /// Every text block stored anywhere in the transcript.
 fn stored_text(messages: &[Message]) -> Vec<String> {
     messages
@@ -84,11 +102,7 @@ fn last_assistant_text(messages: &[Message]) -> String {
 
 #[tokio::test]
 async fn a_marker_only_reply_is_retried_once_and_never_shown() {
-    let sink = Arc::new(LineRecorder::default());
-    assert!(
-        jack_provider::debug::install(sink.clone()),
-        "this integration binary owns its debug sink"
-    );
+    let sink = debug_sink();
     let stub = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(text_turn(RECORDED_REPLY))
@@ -145,11 +159,7 @@ async fn a_marker_only_reply_is_retried_once_and_never_shown() {
 
 #[tokio::test]
 async fn a_second_marker_only_reply_is_not_a_success_and_is_never_shown() {
-    let sink = Arc::new(LineRecorder::default());
-    assert!(
-        jack_provider::debug::install(sink.clone()),
-        "this integration binary owns its debug sink"
-    );
+    let sink = debug_sink();
     let stub = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(text_turn(RECORDED_REPLY))
