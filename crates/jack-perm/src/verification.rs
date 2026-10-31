@@ -693,7 +693,7 @@ fn basename(word: &str) -> &str {
 }
 
 /// The first argument that is neither an option (`-…`) nor a toolchain selector (`+…`).
-fn first_positional(args: &[&str]) -> Option<&str> {
+fn first_positional<'a>(args: &[&'a str]) -> Option<&'a str> {
     for &arg in args {
         if !arg.starts_with('-') && !arg.starts_with('+') {
             return Some(arg);
