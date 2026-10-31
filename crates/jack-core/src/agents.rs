@@ -3662,15 +3662,23 @@ mod tests {
 
     #[test]
     fn the_lead_prompt_carries_the_verification_contract() {
-        // P-27: without this the verifier exists but is never called.
-        let lead = crate::JACK_SYSTEM_PROMPT;
-        assert!(lead.contains("# Verification"));
+        // P-27 / #390: without this the verifier exists but is never called. A live turn's system
+        // prompt is `prompt::assemble` (`session_facts::compose`), NOT the flat `JACK_SYSTEM_PROMPT`
+        // fallback: pinning the fallback left this test vacuous against the bytes the lead reads.
+        let lead = crate::prompt::assemble(&crate::prompt::Facts::default());
+        // The bullet is hard-wrapped, so compare on collapsed whitespace: a line break is
+        // typography, not content.
+        let flat = lead.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            lead.contains("subagent_type=\"verification\""),
-            "names the tool call that spawns it"
+            flat.contains("subagent_type=\"verification\""),
+            "the live lead prompt must name the tool call that spawns the verifier"
         );
-        assert!(lead.contains("you own the gate"));
-        assert!(lead.contains("do not substitute"));
+        assert!(flat.contains("about to be reported done"));
+        assert!(flat.contains("your own checks do not substitute"));
+        assert!(flat.contains("spot-check one of its commands"));
+        // #390: the Plan half must be reachable too — once per task, not a per-task schedule.
+        assert!(flat.contains("subagent_type=\"Plan\""));
+        assert!(flat.contains("One Plan per task"));
     }
 }
 
