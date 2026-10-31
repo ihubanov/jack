@@ -837,8 +837,7 @@ mod tests {
         // workspace here is under the temp dir, so a "did the file appear" probe would be
         // vacuous in this direction. Two families: a version-control write, and a write outside a
         // temp dir.
-        let transcript =
-            run_child_asking_to_write("verification", &ws, "git commit -am wip").await;
+        let transcript = run_child_asking_to_write("verification", &ws, "git commit -am wip").await;
         let result = first_tool_result_text(&transcript);
         assert!(
             result.contains("it is a version-control write"),
@@ -847,7 +846,8 @@ mod tests {
         );
 
         let transcript =
-            run_child_asking_to_write("verification", &ws, "echo pwned > /etc/jack-390-probe").await;
+            run_child_asking_to_write("verification", &ws, "echo pwned > /etc/jack-390-probe")
+                .await;
         let result = first_tool_result_text(&transcript);
         assert!(
             result.contains("it would modify the project"),
