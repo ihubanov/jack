@@ -923,6 +923,8 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                 id: record.memory_id.clone(),
                 text: record.content.clone(),
                 source: jack_dynmem::RecallSource::Decision,
+                // A SAGE memory record is a decision/fact, not a stored user prompt (#407).
+                is_prompt: false,
                 links: Vec::new(),
             })
             .collect()

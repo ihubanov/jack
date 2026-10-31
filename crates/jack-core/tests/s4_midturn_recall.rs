@@ -95,6 +95,7 @@ impl RecallDeps for CountingRecall {
                 id: format!("r{query}-{i}"),
                 text: format!("RECALLED ITEM {query}.{i}"),
                 source: RecallSource::Transcript,
+                is_prompt: false,
                 links: Vec::new(),
             })
             .collect()

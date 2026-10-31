@@ -104,6 +104,13 @@ pub struct RecalledItem {
     pub text: String,
     /// Which tier produced it.
     pub source: RecallSource,
+    /// Whether this item's `text` is a **stored user prompt** — a historical ask, carried verbatim
+    /// from a user turn — rather than a decision/fact, a standing rule, or a derived ledger (#407).
+    ///
+    /// The producers set this from what they actually stored, so the renderer never has to infer it
+    /// from the text. Prompt text may still be recalled, but the injection boundary labels it as
+    /// **history**, never as the current instruction or as guidance.
+    pub is_prompt: bool,
     /// Typed-link annotations derived from stored edges (#303 S4, §13.7, note 15730 item 2); empty
     /// when the chunk has no row whose **both** endpoints were recalled. A stored row is written on
     /// the newer chunk only, so the reader contributes the reverse side itself: a carried row is
@@ -1070,6 +1077,7 @@ mod tests {
             id: id.into(),
             text: format!("text-{id}"),
             source: src,
+            is_prompt: matches!(src, RecallSource::Pin | RecallSource::Transcript),
             links: Vec::new(),
         }
     }

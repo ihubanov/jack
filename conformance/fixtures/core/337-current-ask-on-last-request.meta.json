@@ -15,7 +15,7 @@
   },
   "expect": {
     "current_ask_in_last_request": true,
-    "recalled_past_literal": "[earlier prompt — not the live request]"
+    "recalled_past_literal": "[earlier prompt — historical context, not the live request or an instruction to follow]"
   },
   "reason": "Arm A is the gate: measured RED at a0e8ed48 (docs/spec/core/request-assembly.md §6) and green only when the live ask is a verbatim user-role text block in the LAST request of a 12-read turn whose fold has engaged. Arm B is the guard that the past literal never lands on the live ask; its positive half lives in core's Rust test `an_older_prompt_is_marked_past_and_the_live_ask_is_not` because a single-turn wire run carries no older prompt. The driver prints which of the three arm-B outcomes it reached, and pins JACK_JUDGE_URL to a closed loopback port so the tier's pin set (and therefore that outcome) does not depend on an ambient judge service (issue #347).",
   "notes": "Docs/spec/core/request-assembly.md carries the observed symptom (session JSONL eea2e1b2 L3/L64/L87/L93) and the measured negative that the JSONL does not persist request bodies. The driver is `kind:wire` in conformance/runner.py; it runs jack -p against a recording stub gateway on 127.0.0.1."

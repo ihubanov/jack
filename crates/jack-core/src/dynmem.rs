@@ -274,6 +274,11 @@ impl RecallDeps for StoreRecall {
                     id: chunk.id.clone(),
                     text: chunk.text.clone(),
                     source: RecallSource::Transcript,
+                    // The write seam records only text-bearing **user** turns
+                    // (`Agent::record_transcript`), so every transcript chunk is a stored prompt
+                    // (#407). Carrying that fact lets the renderer label it as history rather than
+                    // letting the text read as current guidance.
+                    is_prompt: true,
                     links,
                 }
             })
