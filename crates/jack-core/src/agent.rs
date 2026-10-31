@@ -5637,6 +5637,16 @@ mod tests {
         );
     }
 
+    /// #385: the budgets themselves are the decision, not an implementation detail. Every other arm
+    /// asserts against the constant, so a drift (say 60 -> 50) would keep them all green and change
+    /// behaviour silently. Pin the numbers the decision named: 60 soft for the lead, 40 hard for
+    /// children.
+    #[test]
+    fn the_read_budgets_are_the_numbers_that_were_decided() {
+        assert_eq!(crate::read_budget::LEAD_NUDGE_BUDGET, 60, "lead soft limit");
+        assert_eq!(crate::read_budget::READ_ONLY_BUDGET, 40, "child hard limit");
+    }
+
     /// #385 (b): an edit resets the streak. The reminder fires FIRST, so the latch really is set —
     /// otherwise "quiet after the edit" would pass for an implementation that never re-arms, which
     /// is exactly the regression this arm has to catch.
