@@ -61,6 +61,14 @@ pub const EMBED_PATH: &str = "/v1/embed";
 pub const QUERY_PATH: &str = "/v1/memory/query";
 /// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
 pub const SUBMIT_PATH: &str = "/v1/memory/submit";
+/// The node's **text** recall lane (`POST /v1/memory/search`, an FTS5 match over content rather
+/// than a cosine over vectors) — the lane `keyword_only` has always claimed to run (#364).
+pub const SEARCH_PATH: &str = "/v1/memory/search";
+/// The one embedding space in which a stored vector can **never** match a different text: the
+/// node's SHA-256 pseudo-embedder (`internal/embedding/hash.go`), whose space id is `hash`.
+/// Any difference between the written and queried text — one character, one suffix — yields an
+/// uncorrelated unit vector, so cosine is ~0 and no number of retries can surface the record.
+pub const NON_SEMANTIC_EMBEDDING_SPACE: &str = "hash";
 /// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
 /// `docs/provenance/core/140-sage-kanban-wiring.md`).
 pub const TASKS_PATH: &str = "/v1/memory/tasks";
@@ -254,6 +262,11 @@ pub struct EmbedResponse {
     /// The vector length, when the node reports it (observed `1536`).
     #[serde(default)]
     pub len: Option<u64>,
+    /// The **node's own stamp** for the space in which it just produced this vector (#364):
+    /// `hash` for its SHA-256 pseudo-embedder, else `provider:model:dimension`. Absent on an
+    /// older node — which keeps the semantic lane rather than have one guessed for it.
+    #[serde(default)]
+    pub embedding_provider: Option<String>,
 }
 
 /// A dedicated OpenAI-compatible `POST /v1/embeddings` response (#322).
@@ -963,13 +976,18 @@ impl HttpSageTransport {
         Ok(())
     }
 
-    fn embed(&self, query: &str) -> Result<Vec<f64>, SageError> {
-        // #322: a dedicated embedder speaks the OpenAI `/v1/embeddings` contract (`jack-dynmem`
-        // reads the same knobs). Only the node's own embed step uses the observed `/v1/embed`
-        // `{text}` shape.
-        if self.config.embedder_configured {
-            return self.embed_openai(query);
-        }
+    /// The node's own embed step (`POST /v1/embed`), returning the vector **and the node's stamp
+    /// for the space it produced it in** (#364).
+    ///
+    /// #322: a dedicated embedder speaks the OpenAI `/v1/embeddings` contract (`jack-dynmem`
+    /// reads the same knobs) and is handled by [`Self::embed_openai`]; only the node's own embed
+    /// step uses the observed `/v1/embed` `{text}` shape.
+    ///
+    /// The stamp is the whole difference between a recall that can answer and one that cannot: in
+    /// the SHA-256 pseudo-space (`hash`) a stored vector is uncorrelated with any other text, so a
+    /// cosine query returns nothing however long the caller waits. `None` is an older node that
+    /// reports no stamp — the semantic lane is kept rather than one guessed for it.
+    fn embed_node(&self, query: &str) -> Result<(Vec<f64>, Option<String>), SageError> {
         let body = serde_json::to_vec(&EmbedRequest {
             text: query.to_string(),
         })
@@ -1000,7 +1018,7 @@ impl HttpSageTransport {
                 tool: "sage_recall".into(),
                 detail: format!("parse embed response: {e}"),
             })?;
-        Ok(parsed.embedding)
+        Ok((parsed.embedding, parsed.embedding_provider))
     }
 
     /// Vectorise through a dedicated OpenAI-compatible embeddings endpoint (`JACK_EMBED_URL`).
@@ -1092,6 +1110,71 @@ impl HttpSageTransport {
         serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
             detail: format!("parse query response: {e}"),
+        })
+    }
+
+    /// #364: pick the recall lane from the node's **own stamp** on the embed the recall had to
+    /// make anyway, and run it. The embedding error stays HARD (`?`): a dead embedder is its own
+    /// named dependency, not an empty answer (see #345). A non-semantic space (`hash`, the
+    /// node's SHA-256 pseudo-embedder) can never match a stored vector against different text,
+    /// so posting one returns a cosine of ~0 and an empty result that reads as "nothing matched".
+    /// There the text lane is the only lane that can answer; it is what `keyword_only` claims.
+    fn recall_lane(
+        &self,
+        request: &RecallRequest,
+    ) -> Result<(WireQueryResponse, bool), SageError> {
+        let (embedding, space) = if self.config.embedder_configured {
+            (self.embed_openai(&request.query)?, None)
+        } else {
+            self.embed_node(&request.query)?
+        };
+        let text_lane = space.as_deref() == Some(NON_SEMANTIC_EMBEDDING_SPACE);
+        let response = if text_lane {
+            self.search_text(request)?
+        } else {
+            self.query(request, embedding)?
+        };
+        Ok((response, text_lane))
+    }
+
+    /// #364: the node's text lane (`POST /v1/memory/search`). Same access control, filters and
+    /// response body as the vector query — only the match is different (FTS5 over content rather
+    /// than cosine over an embedding), so it parses as [`WireQueryResponse`].
+    fn search_text(&self, request: &RecallRequest) -> Result<WireQueryResponse, SageError> {
+        let body = serde_json::to_vec(&json!({
+            "domain_tag": request
+                .domain
+                .clone()
+                .or_else(|| self.config.domain_tag.clone())
+                .unwrap_or_default(),
+            "min_confidence": request.min_confidence.unwrap_or(self.config.min_confidence),
+            "provider": self.config.provider.clone(),
+            "query": request.query.clone(),
+            "status_filter": OBSERVED_STATUS_FILTER.to_string(),
+            "top_k": request.top_k.unwrap_or(self.config.top_k),
+        }))
+        .map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("serialize search request: {e}"),
+        })?;
+        let url = format!("{}{SEARCH_PATH}", self.config.endpoint);
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        if response.status != 200 {
+            return Err(SageError::Rejected {
+                tool: "sage_recall".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("parse search response: {e}"),
         })
     }
 
@@ -1412,9 +1495,11 @@ impl HttpSageTransport {
     /// check exists to forbid. Opt-in via the config's `verify_write` (`JACK_SAGE_VERIFY_WRITE`),
     /// because it costs an embed + a query round-trip on every write.
     fn write_is_visible(&self, request: &RememberRequest) -> Result<bool, SageError> {
-        let embedding = self.embed(&request.content)?;
         let query = RecallRequest::new(request.content.clone());
-        let response = self.query(&query, embedding)?;
+        // #364: read back through the same lane a recall takes — on a hash node the vector lane
+        // can never see ANY non-identical text, so checking there would report a landed write as
+        // missing.
+        let (response, _text_lane) = self.recall_lane(&query)?;
         Ok(response
             .results
             .iter()
@@ -1532,9 +1617,8 @@ impl SageTransport for HttpSageTransport {
                         tool: tool.to_string(),
                         detail: e.to_string(),
                     })?;
-                let embedding = self.embed(&request.query)?;
-                let response = match self.query(&request, embedding) {
-                    Ok(response) => response,
+                let (response, text_lane) = match self.recall_lane(&request) {
+                    Ok(fetched) => fetched,
                     // #345: a failed semantic query degrades THIS recall instead of aborting the
                     // tool call. The mode fields are the existing channel: `semantic_degraded`
                     // plus `keyword_only` says this answer is not a semantic-lane "nothing
@@ -1560,7 +1644,23 @@ impl SageTransport for HttpSageTransport {
                         });
                     }
                 };
-                let envelope = response.into_envelope(self.config.semantic_degraded());
+                let degraded = self.config.semantic_degraded() || text_lane;
+                let mut envelope = response.into_envelope(degraded);
+                if text_lane {
+                    // The mode fields already say keyword-only; the note says **why**, so an
+                    // empty result on a hash node is diagnosable rather than looking like a
+                    // store that lost the record. Appended, never replacing the node's own
+                    // withheld-by-floor note.
+                    let why = format!(
+                        "the node's active embedding space is `{NON_SEMANTIC_EMBEDDING_SPACE}` \
+                         (non-semantic), so recall ran the node's text lane: vector similarity \
+                         cannot match different text in that space"
+                    );
+                    envelope.filter_note = Some(match envelope.filter_note.take() {
+                        Some(existing) => format!("{existing} {why}"),
+                        None => why,
+                    });
+                }
                 serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
                     tool: tool.to_string(),
                     detail: e.to_string(),
@@ -1775,6 +1875,110 @@ impl HttpSageTransport {
 #[cfg(test)]
 mod egress_tests {
     use super::*;
+
+    /// #364: the lane decision is the NODE's own stamp on the embed it just produced. A body
+    /// without the stamp is an older node and keeps the semantic lane rather than have a hash
+    /// space guessed for it.
+    #[test]
+    fn the_embed_stamp_decides_the_lane_and_absence_is_unknown() {
+        let parse = |body: &str| -> Option<String> {
+            serde_json::from_str::<EmbedResponse>(body)
+                .expect("a node embed response")
+                .embedding_provider
+        };
+        assert_eq!(
+            parse(r#"{"embedding":[0.1],"embedding_provider":"hash"}"#).as_deref(),
+            Some(NON_SEMANTIC_EMBEDDING_SPACE)
+        );
+        assert_ne!(
+            parse(r#"{"embedding":[0.1],"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#)
+                .as_deref(),
+            Some(NON_SEMANTIC_EMBEDDING_SPACE),
+            "a semantic space must not be mistaken for the non-semantic one"
+        );
+        assert_eq!(
+            parse(r#"{"embedding":[0.1]}"#),
+            None,
+            "an older node stamps nothing, so the semantic lane is kept"
+        );
+    }
+
+    /// #364: on a node whose embed stamps the SHA-256 pseudo-space, recall must POST
+    /// `/v1/memory/search` — the text lane — and must NOT touch `/v1/memory/query`, whose cosine
+    /// can only be ~0 for any non-identical text.
+    #[test]
+    fn a_hash_node_recalls_through_the_text_lane() {
+        let embed = http_response(
+            "200 OK",
+            r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"hash"}"#,
+        );
+        let search = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m1","content":"the fact","memory_type":"fact",
+                "domain_tag":"d","confidence_score":0.8,"status":"committed",
+                "created_at":"2026-10-30T08:30:00Z"}],"total_count":1}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![embed, search]);
+        let t = transport(&endpoint);
+        let out = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
+        assert_eq!(out["recall_mode"], "keyword_only");
+        assert_eq!(out["semantic_degraded"], true);
+        assert_eq!(
+            out["memories"][0]["memory_id"], "m1",
+            "the text lane's record must reach the envelope: {out}"
+        );
+        assert!(
+            out["filter_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("active embedding space")),
+            "the note must say WHY the text lane ran: {out}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one embed, one text-lane recall — no /ready probe");
+        assert!(
+            seen[0].starts_with("POST /v1/embed "),
+            "the stamp comes from the embed the recall had to make anyway: {}",
+            seen[0].lines().next().unwrap_or("")
+        );
+        assert!(
+            seen[1].starts_with("POST /v1/memory/search "),
+            "a hash node must recall through the text lane: {}",
+            seen[1].lines().next().unwrap_or("")
+        );
+        assert!(
+            !seen[1].starts_with("POST /v1/memory/query "),
+            "a hash node must not post a vector whose cosine is ~0"
+        );
+        assert_eq!(request_body(&seen[1])["query"], "the fact");
+    }
+
+    /// #364: the same recall on a node that stamps a SEMANTIC space (or no stamp at all, an older
+    /// node) keeps the vector lane — the hash workaround must never hijack a semantic node.
+    #[test]
+    fn a_semantic_or_unstamped_node_recalls_through_the_vector_lane() {
+        for embed in [
+            r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#,
+            r#"{"embedding":[0.1,0.2],"dim":2}"#,
+        ] {
+            let query = http_response(
+                "200 OK",
+                r#"{"results":[{"memory_id":"m2","content":"the fact","memory_type":"fact",
+                    "domain_tag":"d","confidence_score":0.8,"status":"committed",
+                    "created_at":"2026-10-30T08:30:00Z"}],"total_count":1}"#,
+            );
+            let (endpoint, seen) = serve_scripted(vec![http_response("200 OK", embed), query]);
+            let t = transport(&endpoint);
+            let out = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
+            assert_eq!(out["recall_mode"], RECALL_MODE_SEMANTIC, "{out}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one embed, one vector query");
+            assert!(
+                seen[1].starts_with("POST /v1/memory/query "),
+                "a semantic/stampless node must keep the vector lane: {}",
+                seen[1].lines().next().unwrap_or("")
+            );
+        }
+    }
 
     /// The **node-embed** path (no dedicated embedder): `/v1/embed` `{text}`.
     fn transport(endpoint: &str) -> HttpSageTransport {
