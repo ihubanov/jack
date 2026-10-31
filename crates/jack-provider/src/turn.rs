@@ -456,7 +456,10 @@ mod tests {
                 Event::TextDelta { text: text.into() },
                 stop(StopReason::EndTurn),
             ]);
-            assert!(!turn.marker_only_reply, "{text:?} must stay an ordinary reply");
+            assert!(
+                !turn.marker_only_reply,
+                "{text:?} must stay an ordinary reply"
+            );
         }
     }
 
@@ -471,7 +474,10 @@ mod tests {
             },
             stop(StopReason::ToolUse),
         ]);
-        assert!(!turn.marker_only_reply, "a turn that carries a call is not marker-only");
+        assert!(
+            !turn.marker_only_reply,
+            "a turn that carries a call is not marker-only"
+        );
         assert!(
             turn.blocks
                 .iter()

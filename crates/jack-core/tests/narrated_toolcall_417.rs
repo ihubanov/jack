@@ -162,12 +162,19 @@ async fn a_second_marker_only_reply_is_not_a_success_and_is_never_shown() {
         .await
         .expect("the turn completes");
 
-    assert_eq!(result.turns, 2, "the retry budget is exactly one model call");
+    assert_eq!(
+        result.turns, 2,
+        "the retry budget is exactly one model call"
+    );
     assert_eq!(stub.requests().len(), 2);
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
     // The second marker reply is not surfaced either; the turn is named as no answer.
-    assert_eq!(last_assistant_text(&result.messages).trim(), "", "no marker text is shown");
+    assert_eq!(
+        last_assistant_text(&result.messages).trim(),
+        "",
+        "no marker text is shown"
+    );
     let verdict = result.verdict("some-model");
     assert_ne!(verdict, TurnVerdict::Success);
     assert_ne!(verdict.subtype(), "success");
