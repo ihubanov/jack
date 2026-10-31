@@ -18,6 +18,10 @@
 //! - the project's **build / test / run toolchain** (`cargo`, `make`, `npm`, `python`, …) may run;
 //! - a script handed to a shell (`bash path/to/script.sh`) may run; an inline `-c` script may not;
 //! - a **redirect** is allowed only to a temp target (`/tmp`, `/var/tmp`, `$TMPDIR`, `/dev/null`);
+//! - a bare `cd` is **no-op navigation** — it reads and writes nothing, and each later segment of
+//!   a chain is classified on its own (`cd repo && git log -1 --oneline` passes; a write anywhere
+//!   in the chain still refuses it) — and a bare `git [-C dir] --version` passes, because a
+//!   version query neither reads the tree nor writes;
 //! - every **mutating** command is refused with a reason that names its family: privilege
 //!   escalation (`sudo` / `su` / `doas`), package installation (`apt…`, `pip install`,
 //!   `cargo install`, `npm install`), a version-control write (`git add` / `commit` / `push` /
@@ -493,6 +497,12 @@ fn classify_command(word: &str, args: &[String], workspace_root: &Path) -> Resul
     let base = basename(word);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
+    // `cd` reads and writes nothing: it only moves the notional cwd of the rest of the chain,
+    // and every later segment is classified on its own (`cd repo && git log -1 --oneline` is the
+    // shape models write constantly; a write anywhere in the chain is still refused there).
+    if base == "cd" {
+        return Ok(());
+    }
     if PRIVILEGE_COMMANDS.contains(&base) {
         return Err(Refusal::PrivilegeEscalation);
     }
@@ -507,6 +517,9 @@ fn classify_command(word: &str, args: &[String], workspace_root: &Path) -> Resul
         return Err(Refusal::ProjectWrite);
     }
     if base == "git" {
+        if is_git_version_query(&arg_refs) {
+            return Ok(());
+        }
         return if crate::readonly::git_is_read_only(&arg_refs) {
             Ok(())
         } else {
@@ -557,6 +570,23 @@ fn installs(base: &str, args: &[&str]) -> bool {
         "bundle" => matches!(subcommand, Some("install" | "update")),
         _ => false,
     }
+}
+
+/// Whether a `git` argument list is a bare version query (`git --version`, `git -C dir
+/// --version`). It reads nothing and writes nothing, so it is neither a read-only-git
+/// subcommand nor a version-control write — it is allowed in its own right.
+fn is_git_version_query(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            // Global options that take a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            "--version" => return args.get(i + 1).is_none(),
+            _ if args[i].starts_with('-') => i += 1,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether a `find` argument list carries a write-capable predicate (`-exec`, `-delete`, …).
@@ -786,6 +816,8 @@ mod tests {
             "bash conformance/gates/example/check.sh",
             "cargo test --workspace",
             "cargo build --release",
+            "cd /w && git log -1 --oneline",
+            "git --version",
         ] {
             assert!(
                 !crate::is_read_only_command(command),
@@ -825,6 +857,8 @@ mod tests {
         assert_refused(&engine, "git commit -m x", "version-control write").await;
         assert_refused(&engine, "git push origin main", "version-control write").await;
         assert_refused(&engine, "git checkout main", "version-control write").await;
+        // …including as the second half of a `cd` chain (#390): one write refuses the chain.
+        assert_refused(&engine, "cd /w && git commit -m x", "version-control write").await;
         // privilege escalation
         assert_refused(&engine, "sudo ls", "escalate privilege").await;
         // installs
@@ -933,10 +967,23 @@ mod tests {
             "cargo test > /tmp/out",
             "cat file < input.txt",
             "grep 'a > b' src/main.rs",
+            // #390: a chain is classified by its parts — `cd` moves the cwd and reads or writes
+            // nothing, so a navigation step plus an allowed command passes.
+            "cd /w && git log -1 --oneline",
+            "cd /w; cargo test",
+            "cd /tmp && ls | head",
+            // #390: a version query reads nothing and writes nothing; it is not a VCS write.
+            "git --version",
+            "git -C /w --version",
         ] {
             assert!(classify(command, root).is_ok(), "should allow: {command:?}");
         }
         for command in [
+            // #390: one write anywhere in the chain refuses the chain.
+            "cd /w && git commit -m x",
+            "cd /w && rm -rf src",
+            "cd /w && echo x > src/main.rs",
+            "git --version --paginate",
             "echo x > src/main.rs",
             "echo x >> /w/src/main.rs",
             "echo x >& src/main.rs",
