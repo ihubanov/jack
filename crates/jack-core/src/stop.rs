@@ -48,7 +48,7 @@ impl TurnOutcome {
         match self {
             TurnOutcome::EndTurn | TurnOutcome::Aborted => None,
             TurnOutcome::MaxTurns => {
-                  Some(format!("stopped after {turns} turns (turn limit reached)"))
+                Some(format!("stopped after {turns} turns (turn limit reached)"))
             }
             TurnOutcome::StopCondition(condition) => Some(condition.plain_english().to_string()),
             TurnOutcome::StopGatePrevented => Some(
