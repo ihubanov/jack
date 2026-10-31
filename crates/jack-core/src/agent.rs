@@ -7954,9 +7954,9 @@ mod tests {
         messages
             .iter()
             .filter(|message| {
-                message.content.iter().any(|block| {
-                    matches!(block, ContentBlock::Text { text } if text.contains(needle))
-                })
+                message.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text { text } if text.contains(needle)),
+                )
             })
             .count()
     }

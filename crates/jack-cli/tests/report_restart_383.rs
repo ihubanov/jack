@@ -182,10 +182,7 @@ fn respond(sock: &mut std::net::TcpStream, content_type: &str, body: &str) {
 
 /// A per-test scratch config home, trusted once so the turn is not refused by the workspace gate.
 fn scratch_home(label: &str) -> PathBuf {
-    let home = std::env::temp_dir().join(format!(
-        "jack-report-383-{}-{label}",
-        std::process::id()
-    ));
+    let home = std::env::temp_dir().join(format!("jack-report-383-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -232,8 +229,7 @@ fn report_logs(home: &Path) -> Vec<PathBuf> {
 /// report was folded AND persisted, which would make the second process's assertion vacuous.
 fn run_the_gap(home: &Path, session_id: &str) {
     let child_model = "stub-child-383";
-    let (base_url, _leads) =
-        serve_gateway(child_model, Duration::from_millis(1500), Some(2), true);
+    let (base_url, _leads) = serve_gateway(child_model, Duration::from_millis(1500), Some(2), true);
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
             "--print",
