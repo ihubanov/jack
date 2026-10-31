@@ -516,9 +516,22 @@ fn node_url(home: &Path) -> String {
 /// Jack's config home (`.jack` or `JACK_CONFIG_DIR`), resolved by the single `jack_config` rule
 /// (#153) — the module keeps **no** path constant of its own.
 fn config_home() -> Option<PathBuf> {
-    let home = home_dir()?;
     let dir = std::env::var("JACK_CONFIG_DIR").ok();
-    Some(jack_config::resolve_config_home(dir.as_deref(), &home))
+    let home = home_dir();
+    config_home_from(dir.as_deref(), home.as_deref())
+}
+
+/// The `jack_config` rule with the process environment lifted out, like `jack_config::first_set`:
+/// the caller supplies the values, so the rule reads no environment itself and is testable (#377).
+///
+/// An explicit `JACK_CONFIG_DIR` **is** the config home and needs no `$HOME` to resolve — requiring
+/// the fallback home first made an unset `$HOME` silently discard the caller's dir (#377). `$HOME`
+/// is only the FALLBACK, so only the fallback is delegated to the one `jack_config` rule (#153).
+fn config_home_from(dir: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    match dir.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => home.map(|home| jack_config::resolve_config_home(None, home)),
+    }
 }
 
 /// The user's home directory for the config home: `$HOME` on Unix. With `JACK_CONFIG_DIR` set,
@@ -2515,6 +2528,51 @@ mod tests {
         // Relative paths only: an absolute `/home/...` here trips the redaction scanner.
         let cfg = Path::new(".jack");
         assert_eq!(sage_home_for(cfg), PathBuf::from(".jack/sage"));
+    }
+
+    /// #377: an explicit `JACK_CONFIG_DIR` must survive an **unset** `$HOME`. The pre-fix rule
+    /// asked `home_dir()?` first, so a caller who named the dir lost it silently — on a box where
+    /// `HOME` never reaches the daemon (systemd unit, cron, bare container) the config appeared
+    /// empty. The env-free rule is the witness; a FIXED dir name keeps it parallel-safe, since
+    /// cargo runs unit tests as threads in one process (#195 noted the same constraint).
+    #[test]
+    fn an_explicit_config_dir_survives_an_unset_home() {
+        assert_eq!(
+            config_home_from(Some("jack-377-cfg"), None),
+            Some(PathBuf::from("jack-377-cfg")),
+            "JACK_CONFIG_DIR is the config home and needs no $HOME"
+        );
+        // The fallback still needs a home, and still resolves through the single rule (#153).
+        assert_eq!(
+            config_home_from(None, None),
+            None,
+            "no dir and no home: None"
+        );
+        assert_eq!(
+            config_home_from(None, Some(Path::new(".jack-377-home"))),
+            Some(jack_config::resolve_config_home(
+                None,
+                Path::new(".jack-377-home")
+            ))
+        );
+        // A blank/space-only dir is NOT an explicit dir — it must fall through to the home.
+        for blank in ["", "   "] {
+            assert_eq!(
+                config_home_from(Some(blank), Some(Path::new(".jack-377-home"))),
+                Some(PathBuf::from(".jack-377-home/.jack")),
+                "blank JACK_CONFIG_DIR={blank:?} must fall through to the home fallback"
+            );
+            assert_eq!(
+                config_home_from(Some(blank), None),
+                None,
+                "blank JACK_CONFIG_DIR with no home is still no config home"
+            );
+        }
+        // Surrounding whitespace is trimmed, as the env-first lookup elsewhere does.
+        assert_eq!(
+            config_home_from(Some("  jack-377-cfg  "), None),
+            Some(PathBuf::from("jack-377-cfg"))
+        );
     }
 
     #[test]
