@@ -120,9 +120,11 @@ pub const EMBEDDING_BASE_ENV: &str = "SAGE_EMBEDDING_BASE_URL";
 pub const EMBED_DOWN_ENV: &str = "JACK_EMBED_DOWN";
 /// The `recall_mode` reported when the client reached a real embedder (#226). The observed value.
 pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
-/// The `recall_mode` reported when **no** embedder is configured, so recall is keyword-only
-/// (#226). The spec's `recall_mode` enum is OPEN (§7); this is the honest "no" — the report is
-/// able to say recall is degraded rather than always claiming `semantic_only`.
+/// The `recall_mode` reported when recall ran the node's **text lane** — the node's active
+/// embedding space is the non-semantic `hash` pseudo-space, where a vector match against
+/// different text is impossible (#364). The spec's `recall_mode` enum is OPEN (§7); this is the
+/// honest "no" — the report names the lane that actually ran rather than always claiming
+/// `semantic_only`.
 pub const RECALL_MODE_KEYWORD: &str = "keyword_only";
 /// The observed agent-key env (an explicit override of the default key path).
 pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
@@ -409,16 +411,17 @@ impl WireQueryResponse {
     /// | `initial_confidence`, `committed_at` | **dropped** |
     /// | — | `filter_note`, `recall_mode`, `semantic_degraded` **synthesised** |
     ///
-    /// `semantic_degraded`/`recall_mode` are **not** hardcoded "semantic". They are derived from
-    /// whether the transport actually has an embedder ([`HttpSageConfig::semantic_degraded`]), so a
-    /// keyword-only install reports keyword-only — the report can say "no" (#226, the #217 defect
-    /// class: a skipped gate and a passing gate must not read identically).
+    /// `semantic_degraded`/`recall_mode` are **not** hardcoded "semantic". They name the lane
+    /// recall actually ran — `true`/`keyword_only` only when the node's embedding-space stamp
+    /// forced the text lane — so the report can say "no" (#226, the #217 defect class: a skipped
+    /// gate and a passing gate must not read identically). The caller derives the flag from that
+    /// lane (#364), not from whether a dedicated embedder is configured.
     #[must_use]
     pub fn into_envelope(self, semantic_degraded: bool) -> RecallEnvelope {
         let hidden = self.filtered.hidden_by_confidence_floor;
         let floor = self.filtered.confidence_floor;
-        // Synthesised client-side (not sent by the node); `semantic_only` is the observed value
-        // when an embedder is wired, `keyword_only` is the honest report when none is.
+        // Synthesised client-side (not sent by the node); the caller passes the lane recall ran
+        // (#364), so `keyword_only` can never describe a query that was in fact semantic.
         let recall_mode = if semantic_degraded {
             RECALL_MODE_KEYWORD
         } else {
@@ -603,12 +606,13 @@ impl HttpSageConfig {
         }))
     }
 
-    /// Whether recall is **semantically degraded** (keyword-only): no dedicated embedder is
-    /// configured (see [`Self::embedder_configured`]).
+    /// Whether **no dedicated embedder** is configured (see [`Self::embedder_configured`]).
     ///
-    /// Fed to [`WireQueryResponse::into_envelope`] so the tool envelope's `semantic_degraded` /
-    /// `recall_mode` describe the mode recall actually ran in, rather than always claiming
-    /// `semantic_only` (#226).
+    /// This is a fact about the config, **not** a verdict on the lane: since #364 a recall on the
+    /// node-embed path runs the vector lane whenever the node's `embedding_provider` stamp is not
+    /// the non-semantic one, so the envelope's `semantic_degraded` / `recall_mode` are derived
+    /// from the lane actually run (`text_lane`), not from this flag. #226 derived them from this
+    /// flag, which reported `keyword_only` over a query that was in fact semantic.
     #[must_use]
     pub fn semantic_degraded(&self) -> bool {
         !self.embedder_configured
@@ -1641,8 +1645,12 @@ impl SageTransport for HttpSageTransport {
                         });
                     }
                 };
-                let degraded = self.config.semantic_degraded() || text_lane;
-                let mut envelope = response.into_envelope(degraded);
+                // #364: the mode field names the lane recall **actually ran**. A node-embed path
+                // is not degraded merely because no *dedicated* embedder is configured — the
+                // node's own `/v1/embed` produced a real vector, and its `embedding_provider`
+                // stamp alone decides the lane. This replaces #226's inference that "no configured
+                // embedder" means keyword-only, which reported `keyword_only` over a vector query.
+                let mut envelope = response.into_envelope(text_lane);
                 if text_lane {
                     // The mode fields already say keyword-only; the note says **why**, so an
                     // empty result on a hash node is diagnosable rather than looking like a
