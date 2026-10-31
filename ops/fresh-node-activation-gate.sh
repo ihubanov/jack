@@ -188,11 +188,50 @@ except Exception:
 status = doc.get("status") or ""
 content = doc.get("content") or ""
 hit = phrase in content
-print("  recall: status=%s sentinel=%s phrase_present=%s"
-      % (status, doc.get("sentinel"), hit))
+# #364: the LANE is part of the evidence. `recall_json` reports `recall_mode` whenever the live
+# envelope carried it, so printing it separates "the read ran the wrong lane" (semantic) from
+# "the right lane found nothing" (keyword_only) — the two produce the identical `status=empty`.
+print("  recall: status=%s lane=%s degraded=%s sentinel=%s phrase_present=%s"
+      % (status, doc.get("recall_mode") or "-", doc.get("semantic_degraded"),
+         doc.get("sentinel"), hit))
 if mode == "positive":
     raise SystemExit(0 if (status == "records" and hit) else 1)
 raise SystemExit(0 if not hit else 1)   # absent: the phrase must NOT appear
+PY
+}
+
+# The node's OWN mirror, read read-only when the read-back times out (#364). An empty recall has
+# three shapes and the envelope alone cannot tell them apart: the record is absent from the
+# mirror, present but missing from `memories_fts`, or present in both and filtered by the node's
+# recall gates. This prints which. Measurement only — it never decides a verdict.
+probe_sage_db() {
+    local db="$SAGE_HOME/data/sage.db"
+    if [ ! -f "$db" ]; then
+        printf '  node.db: no SQLite mirror at %s (nothing to inspect)\n' "$db" >&2
+        return 0
+    fi
+    python3 - "$db" "$PHRASE" <<'PY' >&2
+import sqlite3, sys
+db, phrase = sys.argv[1], sys.argv[2]
+try:
+    con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+except Exception as exc:
+    print("  node.db: cannot open read-only: %s" % exc)
+    raise SystemExit(0)
+def one(sql, args=()):
+    try:
+        return con.execute(sql, args).fetchone()
+    except Exception as exc:
+        return ("ERR", str(exc))
+total = one("SELECT count(*) FROM memories")
+fts = one("SELECT count(*) FROM memories_fts")
+row = one("SELECT memory_id, status, domain_tag, provider, confidence_score, memory_type, "
+          "COALESCE(embedding_provider, ''), substr(content, 1, 100) "
+          "FROM memories WHERE content LIKE ?", ("%" + phrase + "%",))
+indexed = one("SELECT count(*) FROM memories_fts WHERE content LIKE ?", ("%" + phrase + "%",))
+print("  node.db: memories=%s memories_fts=%s" % (total, fts))
+print("  node.db: row=%s" % (row,))
+print("  node.db: fts_rows_matching_phrase=%s" % (indexed,))
 PY
 }
 
@@ -606,6 +645,12 @@ while :; do
     now="$(python3 -c 'import time; print(time.monotonic())')"
     if python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[2])-float(sys.argv[1]) >= float(sys.argv[3]) else 1)' "$t0" "$now" "$RECALL_BOUND"; then
         elapsed="$(python3 -c 'import sys; print(round(float(sys.argv[2])-float(sys.argv[1]),3))' "$t0" "$now")"
+        # #364 evidence, printed at the moment the arm fails: the exact store ACK, the last
+        # recall envelope verbatim, and the node's own row/index state. Without these an empty
+        # read-back is one symptom with four indistinguishable causes.
+        printf '  store: %s\n' "$(head -c 800 "$out" 2>/dev/null)" >&2
+        printf '  recall: %s\n' "$(head -c 800 "$rec" 2>/dev/null)" >&2
+        probe_sage_db
         die "B ACTIVATION" "the committed record NEVER surfaced from recall within ${elapsed}s (${attempt} attempt(s), bound ${RECALL_BOUND}s) — a store that cannot be read back inside a bounded window is the silent drop #364 reports"
     fi
     sleep 1
