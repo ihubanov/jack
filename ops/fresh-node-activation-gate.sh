@@ -720,7 +720,16 @@ while [ "$i" -le "$TURNS" ]; do
         # block N)`, also sage.rs). Both spell `first-time setup: block N`, so one pattern covers
         # them; a turn silent on both passes the hold arm above for reasons that have nothing to do
         # with #364, which is why the arm is only non-vacuous once this line can fail.
-        if ! grep -qE 'first-time setup: block [0-9]+' "$out" "$err" 2>/dev/null; then
+        #
+        # `block not yet reported` is the OTHER truthful form (sage_node.rs `grace_message_for`):
+        # the node answered `/ready` as waiting while its CMT `/status` had published no height yet
+        # — job 141781 read `height=0` from that same probe ~2 s later. That is a boot window, not
+        # the defect, so it passes; it is recorded in the witness so a run that only ever gets the
+        # unreported form is visible rather than silently indistinguishable from a measured height.
+        CL2_FORM="reported"
+        if grep -qE 'first-time setup: block not yet reported' "$out" "$err" 2>/dev/null; then
+            CL2_FORM="unreported"
+        elif ! grep -qE 'first-time setup: block [0-9]+' "$out" "$err" 2>/dev/null; then
             die "A HOLD" "run $i ended pre-activation ('${state_after:-$state_during}') but neither the tool-result note (stdout) nor the enrollment warning (stderr) names the node's height as 'first-time setup: block <N>' — a silent pre-activation turn would pass this arm, which is #364 clause 2 (stdout: $(head -c 300 "$out" 2>/dev/null); stderr: $(head -c 300 "$err" 2>/dev/null))"
         fi
         if [ "$(pfield "$p" sentinel)" != "True" ]; then
@@ -733,7 +742,7 @@ while [ "$i" -le "$TURNS" ]; do
             die "A HOLD" "run $i exited pre-activation and the pid CHANGED across the exit ($pid_during → $pid_after) — the node was restarted, so the climb did not continue"
         fi
         HOLD_OK=1
-        HOLD_WITNESS="run $i exited at state='${state_after:-$state_during}' height=${height_after:-?}, sentinel live with the SAME pid $pid_after"
+        HOLD_WITNESS="run $i exited at state='${state_after:-$state_during}' height=${height_after:-?}, sentinel live with the SAME pid $pid_after, setup notice height=$CL2_FORM"
     fi
     i=$((i + 1))
 done

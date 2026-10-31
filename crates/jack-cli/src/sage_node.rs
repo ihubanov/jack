@@ -971,7 +971,16 @@ fn grace_message_for(progress: Option<SetupProgress>) -> String {
         }) => format!(
             "{STARTUP_GRACE_MSG} (first-time setup: block {h}); memories are NOT stored yet"
         ),
-        _ => format!("{STARTUP_GRACE_MSG}; memories are NOT stored yet"),
+        // The node answered `/ready` as waiting but its CMT `/status` had not published a height
+        // yet — job 141781 read `height=0` from that same probe two seconds later. Say the height
+        // is UNREPORTED rather than dropping the parenthetical: a bare "still starting" sentence is
+        // the shape #364's clause 2 has to fail on, and losing the marker for a reason unrelated to
+        // the defect turns the gate red on a truthful turn (a timing case, not an arm).
+        Some(_) => format!(
+            "{STARTUP_GRACE_MSG} (first-time setup: block not yet reported); memories are NOT \
+             stored yet"
+        ),
+        None => format!("{STARTUP_GRACE_MSG}; memories are NOT stored yet"),
     }
 }
 
@@ -2451,6 +2460,21 @@ mod tests {
         assert!(
             with_height.contains("block 8"),
             "the wait must carry the real height, got {with_height:?}"
+        );
+        // Job 141781: `/ready` said waiting while the CMT `/status` had published no height yet.
+        // The parenthetical must survive as "block not yet reported" — dropping it leaves the bare
+        // "still starting" sentence the hold arm cannot tell apart from a turn that says nothing.
+        let no_height = grace_message_for(Some(SetupProgress {
+            state: SetupState::Waiting,
+            height: None,
+        }));
+        assert!(
+            no_height.contains("(first-time setup: block not yet reported)"),
+            "an unreported height must still be named as unreported, got {no_height:?}"
+        );
+        assert!(
+            no_height.to_ascii_lowercase().contains("not stored"),
+            "the wait must say the memory was NOT stored, got {no_height:?}"
         );
         assert!(
             msg.to_ascii_lowercase().contains("not stored"),
