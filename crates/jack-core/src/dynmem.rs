@@ -964,8 +964,11 @@ mod tests {
             only_top[0]
         );
         let no_badge = rendered_text(&only_top, "recalled-memory");
+        // The absence check names the badge itself, not "any bracket": a recalled item may
+        // legitimately carry a `[recalled: …]` origin tag (#407), which is not a link badge.
         assert!(
-            !no_badge.contains('['),
+            !no_badge.contains("[⚠ conflicts with another recalled memory]")
+                && !no_badge.contains("[↓ superseded by a newer memory]"),
             "no badge when the far endpoint is not recalled: {no_badge}"
         );
 
@@ -975,9 +978,11 @@ mod tests {
             .find(|item| item.id == "c")
             .expect("chunk c is recalled");
         assert!(c.links.is_empty(), "chunk c carries no stored edge");
+        let no_badge = rendered_text(std::slice::from_ref(c), "recalled-memory");
         assert!(
-            !rendered_text(std::slice::from_ref(c), "recalled-memory").contains('['),
-            "a chunk with no edge renders no badge"
+            !no_badge.contains("[⚠ conflicts with another recalled memory]")
+                && !no_badge.contains("[↓ superseded by a newer memory]"),
+            "a chunk with no edge renders no badge: {no_badge}"
         );
 
         eprintln!(
