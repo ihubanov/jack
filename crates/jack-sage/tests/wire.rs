@@ -252,26 +252,27 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
         .as_deref()
         .unwrap()
         .contains("1853 candidate(s)"));
-    // Synthesised client-side fields describe the config this test actually built: the shared
-    // helper wires no dedicated embedder and the mock serves the node's own `/v1/embed`, so the
-    // honest report is the keyword-only mode, degraded. Both directions of this pairing are
-    // proven in `no_configured_embedder_is_reported_as_keyword_only`.
-    assert_eq!(envelope.recall_mode, "keyword_only");
-    assert!(envelope.semantic_degraded);
+    // Synthesised client-side fields name the lane recall actually ran (#364): the shared helper
+    // wires no dedicated embedder and the mock's `/v1/embed` carries no stamp, so the vector lane
+    // ran — `semantic_only`, not degraded. The stamp pairing itself is proven in
+    // `the_embed_stamp_decides_the_reported_mode`.
+    assert_eq!(envelope.recall_mode, "semantic_only");
+    assert!(!envelope.semantic_degraded);
     assert_eq!(
         RecallOutcome::from_envelope(envelope).status(),
         jack_sage::RecallStatus::Withheld
     );
 }
 
-/// #226: the envelope's mode fields must be able to say "no". With **no embedder configured**
-/// (`JACK_EMBED_URL` unset) recall is keyword-only and the report says so; with one configured the
-/// same round-trip reports semantic. Proven by driving the real transport both ways — the previous
-/// hardcoded `false`/`"semantic_only"` made a skipped embedder read identically to a working one
-/// (the #217 defect class).
+/// #364, superseding #226's inference: the envelope's mode fields name the lane recall actually
+/// ran, and the lane is decided by the node's own `embedding_provider` stamp — not by whether a
+/// *dedicated* embedder happens to be configured. A `hash` stamp runs the text lane and must
+/// report `keyword_only`/degraded; a semantic space (here the dedicated-embedder path) keeps the
+/// vector lane and must report `semantic_only`/not degraded. Proven by driving the real transport
+/// both ways, so the pairing can fail in either direction.
 #[test]
-fn no_configured_embedder_is_reported_as_keyword_only() {
-    // A config whose embedder-configured flag is the only difference between the two runs.
+fn the_embed_stamp_decides_the_reported_mode() {
+    // A config whose only difference between the two runs is which embedder path it takes.
     fn with_embedder(endpoint: String, configured: bool) -> HttpSageConfig {
         let mut c = config(endpoint.clone());
         c.embedder_configured = configured;
@@ -284,27 +285,35 @@ fn no_configured_embedder_is_reported_as_keyword_only() {
     }
     // A node that answers both steps, so the recall completes and we observe the *mode* fields.
     fn node(configured: bool) -> String {
-        let embed = if configured {
-            Route {
-                path: "/v1/embeddings",
-                status: 200,
-                body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
-            }
+        if configured {
+            spawn_mock(vec![
+                Route {
+                    path: "/v1/embeddings",
+                    status: 200,
+                    body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+                },
+                Route {
+                    path: "/v1/memory/query",
+                    status: 200,
+                    body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+                },
+            ])
         } else {
-            Route {
-                path: "/v1/embed",
-                status: 200,
-                body: EMBED_OK,
-            }
-        };
-        spawn_mock(vec![
-            embed,
-            Route {
-                path: "/v1/memory/query",
-                status: 200,
-                body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
-            },
-        ])
+            // A fresh node's own embedder stamps the non-semantic `hash` space, so recall must
+            // take the text lane to answer at all.
+            spawn_mock(vec![
+                Route {
+                    path: "/v1/embed",
+                    status: 200,
+                    body: r#"{"embedding":[0.1,0.2,0.3],"dim":3,"embedding_provider":"hash"}"#,
+                },
+                Route {
+                    path: "/v1/memory/search",
+                    status: 200,
+                    body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+                },
+            ])
+        }
     }
     let envelope_for = |configured: bool| -> jack_sage::RecallEnvelope {
         let transport =
@@ -312,12 +321,12 @@ fn no_configured_embedder_is_reported_as_keyword_only() {
         serde_json::from_value(call(&transport, "q").unwrap()).unwrap()
     };
 
-    let degraded = envelope_for(false);
+    let keyword = envelope_for(false);
     assert!(
-        degraded.semantic_degraded,
-        "no embedder configured must report semantic_degraded=true"
+        keyword.semantic_degraded,
+        "a hash-stamped node must report semantic_degraded=true"
     );
-    assert_eq!(degraded.recall_mode, "keyword_only");
+    assert_eq!(keyword.recall_mode, "keyword_only");
 
     let semantic = envelope_for(true);
     assert!(
