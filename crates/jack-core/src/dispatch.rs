@@ -692,7 +692,15 @@ const STATUS_URL_FRAGMENTS: &[&str] = &[
 
 /// The `curl` flags that only shape a read. Any other flag refuses the command.
 const SAFE_CURL_FLAGS: &[&str] = &[
-    "-s", "--silent", "-i", "--include", "--head", "-l", "--location", "--fail", "--show-error",
+    "-s",
+    "--silent",
+    "-i",
+    "--include",
+    "--head",
+    "-l",
+    "--location",
+    "--fail",
+    "--show-error",
 ];
 
 /// The single-letter `curl` flags that only shape a read. A combined short flag (`-si`) is
@@ -704,11 +712,45 @@ const SAFE_CURL_LETTERS: &[char] = &['s', 'S', 'i', 'l', 'f', 'L', 'g', 'k'];
 /// The tokens that turn a status-shaped command into a write: a method override, a request body,
 /// an output file, or a write verb. One of these anywhere refuses the whole command.
 const WRITE_MARKERS: &[&str] = &[
-    "-x", "--request", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-f",
-    "--field", "--raw-field", "--form", "-t", "--upload-file", "-o", "--output", "--output-dir",
-    "--method", "merge", "push", "create", "close", "reopen", "delete", "edit", "update",
-    "approve", "unapprove", "cancel", "retry", "trigger", "post", "put", "patch", "comment", "note",
-    "rebase", "fork", "checkout", "switch",
+    "-x",
+    "--request",
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-f",
+    "--field",
+    "--raw-field",
+    "--form",
+    "-t",
+    "--upload-file",
+    "-o",
+    "--output",
+    "--output-dir",
+    "--method",
+    "merge",
+    "push",
+    "create",
+    "close",
+    "reopen",
+    "delete",
+    "edit",
+    "update",
+    "approve",
+    "unapprove",
+    "cancel",
+    "retry",
+    "trigger",
+    "post",
+    "put",
+    "patch",
+    "comment",
+    "note",
+    "rebase",
+    "fork",
+    "checkout",
+    "switch",
 ];
 
 /// Whether a shell call is a **read-only status check** — reading a CI job, a pipeline or an MR's
@@ -792,8 +834,19 @@ fn is_status_curl(args: &[String]) -> bool {
             continue;
         }
         if arg.starts_with('-') {
-            if listed(&["-H", "--header", "-u", "--user", "--connect-timeout", "-m", "--max-time",
-                        "--retry"], arg) {
+            if listed(
+                &[
+                    "-H",
+                    "--header",
+                    "-u",
+                    "--user",
+                    "--connect-timeout",
+                    "-m",
+                    "--max-time",
+                    "--retry",
+                ],
+                arg,
+            ) {
                 skip_value = true;
             } else if arg.starts_with("--") || arg.chars().count() <= 2 {
                 if !listed(SAFE_CURL_FLAGS, arg) {
@@ -807,7 +860,9 @@ fn is_status_curl(args: &[String]) -> bool {
         }
         if arg.starts_with("http://") || arg.starts_with("https://") {
             urls += 1;
-            if STATUS_URL_FRAGMENTS.iter().any(|fragment| arg.contains(fragment)) {
+            if STATUS_URL_FRAGMENTS
+                .iter()
+                .any(|fragment| arg.contains(fragment))
                 status_url = true;
             }
         }
