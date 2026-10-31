@@ -2455,6 +2455,12 @@ impl Agent {
             logprobs: false,
             top_logprobs: None,
         };
+        // #416: make an instruction-less turn diagnosable. The request body is never persisted
+        // (`live.rs` records the status only), so a lane that answers as if no prompt arrived
+        // leaves nothing to read afterwards. This names the request's final user-role text block
+        // and its length at the last point before dispatch: a length of 0 or an older preview
+        // says the prompt did not ride the request, the ask's own length says it did.
+        log_final_user_block(&request.messages);
         // #306 S2: stamp the time-to-first-byte clock before the request goes out, so a call
         // waiting on its first chunk is not read as a stalled one.
         if let Some(obs) = observer {
@@ -4457,6 +4463,38 @@ fn message_text(message: &Message) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// #416: the `--debug` witness for the request's final user block.
+///
+/// A turn that answers as if no instruction arrived is undiagnosable after the fact: the request
+/// body is not persisted (`live.rs` records the status only), and `--debug` was off in both
+/// recorded occurrences. This line names the block the model reads as the newest user text — its
+/// character length and a bounded, single-line preview — so "the prompt never rode the request"
+/// (`chars=0`: the final user block is a tool result, or the preview is an older text) and "the
+/// prompt rode it and the turn did not act on it" (the ask's own length, first characters
+/// visible) read differently in the same log instead of being indistinguishable silence.
+///
+/// `user_blocks` counts every user-role message in the request, so a prompt that arrives twice —
+/// once as its own message and once inside the recalled block — is visible without dumping text.
+fn log_final_user_block(messages: &[Message]) {
+    const PREVIEW_CHARS: usize = 120;
+    let user_blocks = messages.iter().filter(|m| m.role == Role::User).count();
+    let total = messages.len();
+    let Some(last) = messages.iter().rev().find(|m| m.role == Role::User) else {
+        jack_provider::debug::log(&format!(
+            "request final_user=none user_blocks={user_blocks} messages={total}"
+        ));
+        return;
+    };
+    let text = message_text(last);
+    let trimmed = text.trim();
+    let chars = trimmed.chars().count();
+    let preview: String = trimmed.chars().take(PREVIEW_CHARS).collect();
+    let preview = preview.replace(['\n', '\r'], " ");
+    jack_provider::debug::log(&format!(
+        "request final_user chars={chars} user_blocks={user_blocks} messages={total} preview={preview:?}"
+    ));
 }
 
 /// How many recalled items an attachment carries — one `- ` line per item (#225's `recalled=N`).
