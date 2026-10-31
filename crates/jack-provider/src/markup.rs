@@ -253,20 +253,28 @@ const NARRATED: [&str; 6] = [
     "parameter",
 ];
 
-/// Consume one **marker-shaped** token at `start` (which must be a `<`), returning the index just
-/// past its `>`.
+/// A marker-shaped token found by [`parse_narrated_marker`]: the index just past its `>`, and
+/// whether it was a close tag (needed so the caller can track how deep inside a marker the prose
+/// sits).
+struct NarratedMarker {
+    end: usize,
+    close: bool,
+}
+
+/// Consume one **marker-shaped** token at `start` (which must be a `<`).
 ///
 /// Looser than [`parse_tag`] on purpose: the close slash may be followed by spaces (`</ invoke>`)
 /// and the vocabulary includes the narrated forms ([`NARRATED`]). A well-formed open tag carries
 /// attributes, so everything up to the first `>` is skipped. `None` for anything that is not one
 /// of these tokens — so ordinary prose is never consumed.
-fn parse_narrated_marker(text: &str, start: usize) -> Option<usize> {
+fn parse_narrated_marker(text: &str, start: usize) -> Option<NarratedMarker> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'<') {
         return None;
     }
     let mut i = start + 1;
-    if bytes.get(i) == Some(&b'/') {
+    let close = bytes.get(i) == Some(&b'/');
+    if close {
         i += 1;
     }
     // The observed shape had a space between the slash and the name: `</ invoke>`.
@@ -275,6 +283,27 @@ fn parse_narrated_marker(text: &str, start: usize) -> Option<usize> {
     }
     if text[i..].starts_with("antml:") {
         i += "antml:".len();
+    }
+    // #417 occurrence 1 (session 4d2a2f45, build g9b657897): DeepSeek spells its own markup with
+    // the namespace between U+FF5C bars — `<\u{FF5C}DSML\u{FF5C} parameter …>`,
+    // `</\u{FF5C}DSML\u{FF5C} invoke>`. The bars are not ASCII, so without this the name scan
+    // consumes zero chars, the token is refused, and the whole reply reads as prose.
+    const BAR: char = '\u{FF5C}';
+    if let Some(rest) = text[i..].strip_prefix(BAR) {
+        if rest.len() >= 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"dsml")
+            && rest[4..].starts_with(BAR)
+        {
+            i += BAR.len_utf8() + "DSML".len() + BAR.len_utf8();
+            // The namespace spelling carries a space before the name: `|DSML| parameter`. Scoped
+            // to the BAR spelling on purpose: a general skip would let `<antml: invoke>` (a space
+            // right after the `antml:` prefix) parse where it never did before — widening a fix
+            // whose whole value is narrowness. `< invoke>` already parsed at base, via the
+            // unconditional post-`<` skip above.
+            while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
+                i += 1;
+            }
+        }
     }
     let name_start = i;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -285,33 +314,53 @@ fn parse_narrated_marker(text: &str, start: usize) -> Option<usize> {
         return None;
     }
     let gt = text[i..].find('>')?;
-    Some(i + gt + 1)
+    Some(NarratedMarker {
+        end: i + gt + 1,
+        close,
+    })
 }
 
-/// #417: `true` when `text` consists **only** of tool-call marker tokens and whitespace.
+/// #417: `true` when `text` is a tool-call marker **structure** and nothing else — marker tokens
+/// outside, whitespace, and any prose that sits *inside* a marker body.
 ///
 /// This is the shape of a reply that narrates a call that never arrived on the structured channel:
-/// there is no prose to show and no call to run, so the reply is not a final answer. Ordinary prose
-/// — even prose that mentions a tag — fails this test, and so does whitespace alone (that is the
-/// blank-reply case, #384).
+/// there is nothing to show and no call to run, so the reply is not a final answer. Two observed
+/// fragments define it — the bare `\n</ invoke>\n</calls>` (session 11202186, build g86a69197) and
+/// `<\u{FF5C}DSML\u{FF5C} parameter …>…</…>` wrapping prose between open and close (session
+/// 4d2a2f45, build g9b657897), where the "whitespace only" body rule is false but the surrounding
+/// text is still all markers.
+///
+/// Prose *outside* a marker fails this test — including prose that quotes one, e.g. `the tag is
+/// </calls>` — so an ordinary answer that mentions markup is never withheld. Whitespace alone
+/// also fails (that is the blank-reply case, #384).
+///
+/// The marker depth must also be balanced at the end: an opener with no matching close would
+/// otherwise swallow every later character as "inside the body", so a truncated narration would
+/// hide the model's real answer and, if reproduced, end the turn blank. Requiring a level end
+/// shows that fragment as text instead — both recorded witnesses land at depth 0.
 pub(crate) fn is_bare_marker_reply(text: &str) -> bool {
     let mut i = 0;
     let mut saw_marker = false;
+    let mut depth = 0usize;
     while i < text.len() {
-        let ch = text[i..].chars().next().expect("i is a char boundary");
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
+        if let Some(marker) = parse_narrated_marker(text, i) {
+            saw_marker = true;
+            if marker.close {
+                depth = depth.saturating_sub(1);
+            } else {
+                depth += 1;
+            }
+            i = marker.end;
             continue;
         }
-        match parse_narrated_marker(text, i) {
-            Some(end) => {
-                saw_marker = true;
-                i = end;
-            }
-            None => return false,
+        let ch = text[i..].chars().next().expect("i is a char boundary");
+        if !ch.is_whitespace() && depth == 0 {
+            return false;
         }
+        i += ch.len_utf8();
     }
-    saw_marker
+    // A balanced end state (see the doc comment): an unclosed opener is shown, not swallowed.
+    saw_marker && depth == 0
 }
 
 #[cfg(test)]
@@ -422,6 +471,43 @@ mod tests {
         assert!(is_bare_marker_reply(
             " <function_calls>\n<invoke name=\"bash\"></invoke></function_calls> "
         ));
+    }
+
+    #[test]
+    fn the_ff5c_dsml_occurrence_is_marker_only() {
+        // #417 occurrence 1, byte-for-byte from the issue body (session 4d2a2f45, build
+        // g9b657897): the namespace sits between U+FF5C fullwidth bars, and prose sits *inside*
+        // the `<parameter>` body. Occurrence 2's shape above is ASCII and its body is empty, so
+        // neither the name scan nor the "whitespace only" body rule had to be true here.
+        let text = "<\u{FF5C}DSML\u{FF5C} parameter name=\"cancel\" string=\"true\">\
+                    The user interrupted the tool calls.</\u{FF5C}DSML\u{FF5C} parameter>\n\
+                    </\u{FF5C}DSML\u{FF5C} invoke>\n\
+                    </\u{FF5C}DSML\u{FF5C} calls>";
+        assert!(is_bare_marker_reply(text));
+        // The tail fragment of the same spelling, alone.
+        assert!(is_bare_marker_reply("</\u{FF5C}DSML\u{FF5C} invoke>"));
+        // A5: prose *outside* a marker is still prose, even when it quotes the U+FF5C form.
+        assert!(!is_bare_marker_reply(
+            "This reply carries a <\u{FF5C}DSML\u{FF5C} parameter> marker."
+        ));
+    }
+
+    #[test]
+    fn an_unclosed_marker_does_not_swallow_the_answer() {
+        // #417 (a): a truncated narration must not hide the model's real answer. The opener has no
+        // matching close, so the depth ends unbalanced and the fragment is shown as text rather
+        // than withheld — a shown truncated marker beats a swallowed answer retried into a blank
+        // turn.
+        assert!(!is_bare_marker_reply(
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"cancel\" string=\"true\">yes, the fix is in."
+        ));
+    }
+
+    #[test]
+    fn the_namespace_space_is_only_accepted_after_the_ff5c_bars() {
+        // #417 (b): the whitespace skip before the name is scoped to the U+FF5C spelling, so a
+        // space right after the `antml:` prefix stays prose — as it was before this fix.
+        assert!(!is_bare_marker_reply("<antml: invoke>"));
     }
 
     #[test]
