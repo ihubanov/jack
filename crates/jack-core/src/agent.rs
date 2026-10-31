@@ -12336,6 +12336,11 @@ mod tests {
             first[ask_at], history[0],
             "below budget the transcript is untouched"
         );
+        // #419: `rposition` only LOCATES the last copy — if the ask rode the request twice, every
+        // assertion above still passes and a test named `does_not_reduplicate` would not see it.
+        // Count the copies the same way the #416 witnesses do.
+        let copies = first.iter().filter(|m| **m == history[0]).count();
+        assert_eq!(copies, 1, "the live ask rides the request exactly once");
         // The pin's own turn is still verbatim in the transcript, so the read side must NOT append
         // it again as `<memory>` — under the budget the pin set collapses to nothing.
         assert!(
@@ -12415,6 +12420,116 @@ mod tests {
         assert!(
             queries.lock_ok().iter().any(|q| q.contains("NEWFILE")),
             "the recall cue must be the new tool-result subject"
+        );
+    }
+
+    /// **#419 item 2 — the turn boundary, measured.** Every witness above measures ONE turn; a
+    /// second turn's opening request has never been printed, so nothing on record says what the
+    /// boundary looks like. This test runs two turns in the same short-session fixture, prints
+    /// turn 2's opening request to fd 2 (libtest captures `println!` and hides it on a passing
+    /// test, so the witness writes the trace directly), and asserts the two structural claims an
+    /// operator would otherwise have to infer: the new prompt is the request's final user block,
+    /// verbatim, exactly once.
+    ///
+    /// The diagnostic half is deliberately printed rather than asserted: message count,
+    /// per-message shape and the shared prefix with turn 1's opening request are the measurement
+    /// a later reader needs in order to say what the boundary is instead of UNMEASURED.
+    #[tokio::test]
+    async fn a_second_turn_opens_on_the_new_prompt_and_its_request_shape_is_on_record() {
+        let _debug_path = install_debug_sink();
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-419".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 2,
+        }))
+        .with_thread_tier(
+            jack_dynmem::ThreadState::new(true),
+            Some(Arc::new(ObjectiveJudge)),
+        );
+        let tier = agent
+            .thread_state
+            .clone()
+            .expect("the thread tier is armed");
+        tier.lock_ok().observe_turn(
+            "sess-419:u1",
+            "objective ALPHA: ship the read path",
+            &ObjectiveJudge,
+        );
+
+        // Turn 1: the prompt, then one in-turn tool result — the same shape as the #201 test.
+        let mut history = vec![s4_user("objective ALPHA: ship the read path")];
+        let turn1_open = agent.request_messages(&history);
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: Value::String("NEWFILE src/reader.rs".into()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+        let _ = agent.request_messages(&history);
+
+        // Turn 2: turn 1 ended and a NEW idle prompt arrives.
+        let ask = "objective BETA: measure the turn boundary";
+        history.push(s4_user(ask));
+        let turn2_open = agent.request_messages(&history);
+
+        for (at, message) in turn2_open.iter().enumerate() {
+            let text = message_text(message).replace(['\n', '\r'], " ");
+            let trimmed = text.trim();
+            let preview: String = trimmed.chars().take(60).collect();
+            witness(&format!(
+                "WITNESS #419 turn2_open[{at}] role={:?} meta={} tool_results={} chars={} \
+                 preview={preview:?}",
+                message.role,
+                message.is_meta(),
+                message.tool_result_ids().len(),
+                trimmed.chars().count(),
+            ));
+        }
+        let shared = turn1_open
+            .iter()
+            .zip(turn2_open.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        witness(&format!(
+            "WITNESS #419 turn2_open messages={} turn1_open messages={} shared_prefix={shared}",
+            turn2_open.len(),
+            turn1_open.len(),
+        ));
+
+        // The structural claims: the new prompt is the final user block, verbatim, once.
+        let ask_at = turn2_open
+            .iter()
+            .rposition(|m| m.is_user_turn() && !m.is_meta())
+            .expect("turn 2's request carries a live ask");
+        assert_eq!(
+            ask_at,
+            turn2_open.len() - 1,
+            "turn 2's live ask is the request's final user block"
+        );
+        assert_eq!(
+            turn2_open[ask_at].user_text().trim(),
+            ask,
+            "turn 2's final user block is the new prompt itself"
+        );
+        let copies = turn2_open
+            .iter()
+            .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask)
+            .count();
+        assert_eq!(
+            copies, 1,
+            "the new prompt rides turn 2's request exactly once"
         );
     }
 
