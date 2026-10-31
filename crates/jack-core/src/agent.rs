@@ -732,6 +732,11 @@ pub struct RunResult {
     /// and tool calls, so a turn that carried neither leaves no record of *why* — the run would
     /// report an empty message with nothing behind it. These ride the result instead.
     pub last_turn: LastTurnFacts,
+    /// #313: why the child's follow-up ("nudge") pass failed, when it did. The first pass's
+    /// outcome still stands — its text is the report — but a failed nudge means the child was
+    /// never able to answer the ask for a report, and the lead must read that reason rather than
+    /// infer it from a short answer.
+    pub nudge_error: Option<String>,
 }
 
 /// #313: what the provider said about the loop's final turn — the facts the transcript cannot
@@ -1733,6 +1738,7 @@ impl Agent {
                     turns,
                     verified: false,
                     last_turn,
+                    nudge_error: None,
                 });
             }
             if self.config.max_turns.is_some_and(|max| turns >= max) {
@@ -1742,6 +1748,7 @@ impl Agent {
                     turns,
                     verified: false,
                     last_turn,
+                    nudge_error: None,
                 });
             }
 
@@ -1926,6 +1933,7 @@ impl Agent {
                     turns,
                     verified: false,
                     last_turn,
+                    nudge_error: None,
                 });
             }
             if turn.blocks.is_empty() {
@@ -2074,6 +2082,7 @@ impl Agent {
                         turns,
                         verified: false,
                         last_turn,
+                        nudge_error: None,
                     });
                 }
                 // #378: the refusals are being ignored. The harness now asks for the "say why"
@@ -2123,6 +2132,7 @@ impl Agent {
                     turns,
                     verified: false,
                     last_turn,
+                    nudge_error: None,
                 });
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
@@ -2160,6 +2170,7 @@ impl Agent {
                     turns,
                     verified: false,
                     last_turn,
+                    nudge_error: None,
                 });
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
