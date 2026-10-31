@@ -82,8 +82,7 @@ pub(crate) const REMEMBER_FACT_NAME: &str = "remember_fact";
 /// correct but unguarded: nothing stopped it drifting back into a one-liner (#304). It ships as a
 /// captured file like the `jack-core` descriptions, and the gate's `check_verbatim` arm
 /// (`CLI_ADOPTED` in `ops/tool-descriptions-gate.py`) holds it to the capture byte for byte.
-pub(crate) const REMEMBER_FACT_DESCRIPTION: &str =
-    include_str!("descriptions/remember_fact.txt");
+pub(crate) const REMEMBER_FACT_DESCRIPTION: &str = include_str!("descriptions/remember_fact.txt");
 
 /// The `remember_fact` input schema, verbatim from `conformance/fixtures/tools/tools.json`
 /// (`fact` required; `evidence`/`source` optional). Kept as the captured JSON so the model sees
