@@ -5457,7 +5457,10 @@ mod tests {
             .iter()
             .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == queued)
             .count();
-        assert_eq!(copies, 1, "the queued prompt rides the request exactly once");
+        assert_eq!(
+            copies, 1,
+            "the queued prompt rides the request exactly once"
+        );
         witness("WITNESS #417 queued_prompt=rides orphan_tool_results=0 ask_copies=1");
     }
 
