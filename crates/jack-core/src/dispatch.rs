@@ -695,6 +695,12 @@ const SAFE_CURL_FLAGS: &[&str] = &[
     "-s", "--silent", "-i", "--include", "--head", "-l", "--location", "--fail", "--show-error",
 ];
 
+/// The single-letter `curl` flags that only shape a read. A combined short flag (`-si`) is
+/// allowed only when **every** letter is here, so `-sX` or `-sd` still refuses. The value-taking
+/// letters (`H`, `u`, `m`) are absent on purpose: they must stand alone, so a value can never be
+/// smuggled past the check inside a cluster.
+const SAFE_CURL_LETTERS: &[char] = &['s', 'S', 'i', 'l', 'f', 'L', 'g', 'k'];
+
 /// The tokens that turn a status-shaped command into a write: a method override, a request body,
 /// an output file, or a write verb. One of these anywhere refuses the whole command.
 const WRITE_MARKERS: &[&str] = &[
@@ -789,7 +795,12 @@ fn is_status_curl(args: &[String]) -> bool {
             if listed(&["-H", "--header", "-u", "--user", "--connect-timeout", "-m", "--max-time",
                         "--retry"], arg) {
                 skip_value = true;
-            } else if !listed(SAFE_CURL_FLAGS, arg) {
+            } else if arg.starts_with("--") || arg.chars().count() <= 2 {
+                if !listed(SAFE_CURL_FLAGS, arg) {
+                    return false;
+                }
+            } else if !arg.chars().skip(1).all(|c| SAFE_CURL_LETTERS.contains(&c)) {
+                // A combined short flag (`-si`): every letter must be read-only on its own.
                 return false;
             }
             continue;
@@ -1289,6 +1300,7 @@ mod tests {
             "glab pipeline list",
             "glab job trace 456",
             "curl -s https://gitlab.example.com/api/v4/projects/1/pipelines",
+            "curl -si https://gitlab.example.com/api/v4/projects/1/pipelines/7",
             concat!(
                 "curl --header 'PRIVATE-TOKEN: x' ",
                 "https://gitlab.example.com/api/v4/projects/1/merge_requests/9"
