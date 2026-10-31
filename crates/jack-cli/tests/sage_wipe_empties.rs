@@ -27,7 +27,7 @@
 
 mod common;
 
-use common::write_executable_with_guard;
+use common::{with_test_reaper, write_executable_with_guard};
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -158,7 +158,10 @@ fn scratch(tag: &str) -> PathBuf {
 /// inside the negative control's open-writer window is exactly what made the tail's exec flake
 /// (jobs 76722/76724), so the lock is passed into the shared installer rather than taken here.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
-    write_executable_with_guard(path, body, fork_exec)
+    // `with_test_reaper` for the same reason `tests/common::write_executable` applies it: this
+    // binary installs its own stand-in through the guard directly, so the reaper is spliced here
+    // rather than inherited from the shared one-argument entry point (#366).
+    write_executable_with_guard(path, &with_test_reaper(body), fork_exec)
 }
 
 /// Write the stand-in node and make it executable.
