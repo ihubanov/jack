@@ -14,6 +14,13 @@
 # default instead of by having been remembered. `rustc`, `rustfmt`, `rustdoc` and `cargo-<tool>`
 # are denied outright.
 #
+# 2026-10-30 (#425): the same hole one layer down. A lane ran clang-cl compiles on the operator's
+# laptop — the C/C++ toolchain was simply not listed, so a compile, link, assemble or build-driver
+# run was allowed by OMISSION. The compilers, linkers, assemblers and build drivers are now read in
+# command position too: a driver is denied unless every argument is a query (`--version`,
+# `-dumpmachine`, `-print-search-dirs`, …), and `make` needs its own read-only form (`-n`, `-q`,
+# `--version`) because a bare `make` builds.
+#
 # Push to a branch and let the runner build. The artifact is downloadable from the job.
 #
 # Declared limit: this reads the COMMAND LINE, and only in command position (a wrapper's arguments
@@ -63,6 +70,59 @@ cargo_hit() {
   printf 'cargo %s' "$w"
 }
 
+# C/C++ toolchain (#425): compilers, linkers, assemblers and the build drivers. A versioned
+# compiler binary (`clang-18`, `gcc-13`) is the same tool under another name, and `ld.gold` is the
+# gold linker beside `ld.lld`, so both spellings are listed.
+c_tool() {
+  case "${1##*/}" in
+    clang|clang-cl|clang++|gcc|g++|cc|c++|cc1|ld|ld.lld|ld.gold|lld|nasm|make|cmake) printf '%s' "${1##*/}" ;;
+    clang-[0-9]*|clang++-[0-9]*|gcc-[0-9]*|g++-[0-9]*) printf '%s' "${1##*/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Arguments that only ASK the tool something: a version banner, a target triple, a search path.
+c_query_flag() {
+  case "$1" in
+    --version|--help|-h|-\?|-V|-v|--verbose|-dumpspecs|--system-information) return 0 ;;
+    -dumpversion|-dumpmachine|-dumpfullversion) return 0 ;;
+    -print-search-dirs|-print-targets|-print-multiarch|-print-multi-lib|-print-sysroot) return 0 ;;
+    -print-prog-name=*|-print-file-name=*) return 0 ;;
+  esac
+  return 1
+}
+
+# Print the tool name when this invocation would BUILD, else nothing. A driver with no arguments
+# only prints its usage, so the rule is: it builds unless every remaining word is a query flag.
+# `make` is the exception — a bare `make` builds its default goal — so it needs one of its own
+# read-only forms, with the values of `-C`/`-f`/`-I` skipped rather than read as goals.
+c_hit() {
+  local tool i n bad=0 rehearsed=0
+  local -a ws=("$@")
+  n=${#ws[@]}
+  tool="$(c_tool "${ws[0]//[\"\']/}")" || return 1
+  i=1
+  if [ "$tool" = make ]; then
+    while [ "$i" -lt "$n" ]; do
+      case "${ws[i]//[\"\']/}" in
+        -n|--dry-run|--just-print|--recon|-q|--question|--version|-v|--help|-h) rehearsed=1 ;;
+        -C|--directory|-f|--file|-I|--include-dir) i=$((i + 1)) ;;   # its value is not a goal
+        --directory=*|--file=*|--include-dir=*) ;;
+        *) printf '%s' "$tool"; return 0 ;;
+      esac
+      i=$((i + 1))
+    done
+    [ "$rehearsed" = 1 ] && return 1
+  else
+    while [ "$i" -lt "$n" ]; do
+      c_query_flag "${ws[i]//[\"\']/}" || bad=1
+      i=$((i + 1))
+    done
+    [ "$bad" = 0 ] && return 1
+  fi
+  printf '%s' "$tool"
+}
+
 # One shell segment (already split on ; & | newline): identify the COMMAND at the front of it.
 # Matching in command position, not by substring, is what keeps `grep -rn cargo docs/` allowed
 # while `cargo test` is denied.
@@ -73,11 +133,15 @@ segment_hit() {
   local w="${ws[0]//[\"\']/}" k r
 
   case "$w" in
+    # A loop body arrives as its own segment: `for f in src/*.c; do gcc -c $f; done` splits at the
+    # `;` into `for f in src/*.c`, `do gcc -c $f`, `done`. Drop the shell keyword so the command
+    # underneath is in command position.
+    do|then|else|elif|if|fi|while|until|done|!|\{|\() segment_hit "${ws[@]:1}" ;;
     [A-Za-z_]*=*) segment_hit "${ws[@]:1}" ;;     # FOO=bar cargo test
     rustc|rustfmt|rustdoc|cargo-*) printf '%s' "$w" ;;   # direct compiler / cargo-<tool>
     release.sh|*/release.sh) printf '%s' "$w" ;;  # ./ops/release.sh, in command position only
     cargo) cargo_hit "${ws[@]}" ;;
-    env|sudo|time|nohup|command|exec|builtin|nice|stdbuf|xargs)
+    env|sudo|time|nohup|command|exec|builtin|nice|stdbuf|xargs|timeout)
       # a wrapper: drop it, its own flags and any assignment it carries, then look again
       k=1
       while [ "$k" -lt "$n" ]; do
@@ -88,6 +152,12 @@ segment_hit() {
           *) break ;;
         esac
       done
+      # `timeout 60 make` / `nice 19 make`: the wrapper's own operand is not the command.
+      r="${ws[k]:-}"
+      case "${r//[\"\']/}" in
+        ''|*[!0-9smhd.]*) ;;
+        *) k=$((k + 1)) ;;
+      esac
       segment_hit "${ws[@]:$k}" ;;
     sh|bash|zsh|dash|ksh)
       # `bash -lc 'cargo test'` carries a nested command STRING, so re-split the rest
@@ -105,7 +175,10 @@ segment_hit() {
         esac
       done
       return 1 ;;
-    *) return 1 ;;
+    # LAST arm on purpose: a `*)` matches everything, so anything placed here sits after the
+    # wrapper (`env cargo test`, `timeout 60 make`) and shell (`bash -lc 'make'`) arms and cannot
+    # shadow them. That is why the C toolchain (#425) check lives here and not above them.
+    *) c_tool "$w" >/dev/null || return 1; c_hit "${ws[@]}" ;;
   esac
 }
 
@@ -129,9 +202,13 @@ check() {
       *release.sh)
         deny '"ops/release.sh runs a full release build and must NOT run on this machine - it is power-capped and the operator is working on it. Push the branch and let CI build; download the artifact from the build job. If you need to verify release.sh LOGIC, test the version-derivation function in isolation, not by running the build."'
         ;;
+      cargo|cargo\ *|rustc|rustfmt|rustdoc)
+        hit="${hit//[^A-Za-z0-9_. -]/}"
+        deny "\"Local $hit is DENIED on this laptop (#412) — every compile, test and format run is blocked, for every lane, because the machine is power-capped and the operator is working on it. Push the branch: CI builds and tests it and the artifact downloads from the job. Read-only cargo (metadata / tree / locate-project / pkgid / search / --version) is still allowed; it never invokes rustc.\""
+        ;;
     esac
     hit="${hit//[^A-Za-z0-9_. -]/}"
-    deny "\"Local $hit is DENIED on this laptop (#412) — every compile, test and format run is blocked, for every lane, because the machine is power-capped and the operator is working on it. Push the branch: CI builds and tests it and the artifact downloads from the job. Read-only cargo (metadata / tree / locate-project / pkgid / search / --version) is still allowed; it never invokes rustc.\""
+    deny "\"Local $hit is DENIED on this laptop (#425) — every C/C++ compile, link, assemble and build-driver run is blocked for the same reason: the machine is power-capped and the operator is working on it. Push the branch and let CI compile; download the artifact from the job. Version and target queries (--version, -dumpmachine, -print-search-dirs) and dry-run make (-n / -q) are still allowed; they build nothing.\""
   fi
   printf '{}\n'
 }
@@ -173,6 +250,32 @@ print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "de
   t "cargo after a pipe"             deny  "git status && cargo test 2>&1 | tail -5"
   t "rustc directly"                 deny  "rustc src/main.rs -o /tmp/x"
   t "rustfmt directly"               deny  "rustfmt --check src/main.rs"
+  # --- the #425 rows: the C/C++ toolchain, which was not listed at all before ------------------
+  t "clang compile"                  deny  "clang -c src/a.c -o /tmp/a.o"
+  t "clang-cl compile"               deny  "clang-cl /c src/smoke.c"
+  t "clang++ compile"                deny  "clang++ -std=c++20 src/a.cpp -o /tmp/a"
+  t "gcc compile"                    deny  "gcc -O2 src/a.c -o /tmp/a"
+  t "g++ compile"                    deny  "g++ src/a.cpp -o /tmp/a"
+  t "cc compile"                     deny  "cc -c a.c"
+  t "c++ compile"                    deny  "c++ -c a.cpp"
+  t "cc1 directly"                   deny  "cc1 -quiet a.c -o a.s"
+  t "ld link"                        deny  "ld a.o -o /tmp/a"
+  t "ld.lld link"                    deny  "ld.lld a.o -o /tmp/a"
+  t "lld link"                       deny  "lld a.o -o /tmp/a"
+  t "nasm assemble"                  deny  "nasm -f elf64 a.asm -o /tmp/a.o"
+  t "bare make"                      deny  "make"
+  t "make a goal"                    deny  "make all -j4"
+  t "cmake configure"                deny  "cmake -S . -B build"
+  t "cmake build"                    deny  "cmake --build build"
+  t "clang through a cd chain"       deny  "cd /tmp/build && clang -O2 a.c -o a"
+  t "make through a cd chain"        deny  "cd build && make -j4"
+  t "clang behind CC= env"           deny  "CC=clang make"
+  t "clang behind env"               deny  "env CC=clang make all"
+  t "clang behind timeout"           deny  "timeout 60 make"
+  t "clang in a for loop"            deny  "for f in src/*.c; do gcc -c \$f -o /tmp/x; done"
+  t "make in a while loop"           deny  "while read -r d; do make -C \$d; done < dirs"
+  t "make in bash -c"                deny  "bash -lc 'cd build && make'"
+  t "clang after a pipe"             deny  "echo 'int main(){}' | gcc -x c -"
   # --- the allow side, so a deny-only hook cannot pass by denying everything -------------------
   t "cargo metadata"                 allow "cargo metadata --format-version 1"
   t "cargo tree"                     allow "cargo tree -p jack-core"
@@ -184,6 +287,26 @@ print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "de
   t "the word release in a message"  allow "git commit -m 'prep release notes'"
   t "release.sh as an argument"      allow "git log -- ops/release.sh"
   t "grepping for release.sh"        allow "grep -n 'release.sh' ops/"
+  # --- the #425 allow side: a query or a rehearsal builds nothing ------------------------------
+  t "clang --version"                allow "clang --version"
+  t "clang-cl --version"             allow "clang-cl --version"
+  t "gcc --version"                  allow "gcc --version"
+  t "cc version banner"              allow "cc -v"
+  t "gcc target query"               allow "gcc -dumpmachine"
+  t "clang search dirs"              allow "clang -print-search-dirs"
+  t "cc1 --version"                  allow "cc1 --version"
+  t "ld --version"                   allow "ld --version"
+  t "lld --version"                  allow "lld -V"
+  t "nasm -v"                        allow "nasm -v"
+  t "make --version"                 allow "make --version"
+  t "make dry run"                   allow "make -n"
+  t "make dry run in a dir"          allow "make -C build -n"
+  t "make question mode"             allow "make -q"
+  t "cmake --version"                allow "cmake --version"
+  t "clang --version in a chain"     allow "clang --version && git status"
+  t "reading the word clang"         allow "grep -rn 'clang-cl' ops/"
+  t "a commit message about make"    allow "git commit -m 'no clang-cl or make on the laptop'"
+  t "the word gcc in a note"         allow "git log --oneline -- ops/gcc.md"
   # ...and the harness must itself reject an un-parseable deny, or every row above is vacuous.
   if [ "$(verdict '{"hookSpecificOutput":{"permissionDecision":deny}}')" = unparseable ]; then
     echo "  ok   harness rejects a malformed payload (unparseable)"
