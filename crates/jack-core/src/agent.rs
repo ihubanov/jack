@@ -5725,6 +5725,8 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-337".into()),
+                // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+                context_window: Some(32_000),
                 ..Default::default()
             },
         );
@@ -5860,6 +5862,8 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-417".into()),
+                // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+                context_window: Some(32_000),
                 ..Default::default()
             },
         );
@@ -6016,6 +6020,8 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-407-turn".into()),
+                // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+                context_window: Some(32_000),
                 ..Default::default()
             },
         );
@@ -6164,6 +6170,8 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 session_id: Some("sess-416-fold".into()),
+                // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
+                context_window: Some(32_000),
                 ..Default::default()
             },
         );
@@ -11862,6 +11870,8 @@ mod tests {
                 model: "stub-model".into(),
                 max_turns: Some(TURNS),
                 session_id: Some("sess-scope-A".into()),
+                // #385: pin the model's window so the 48-turn history still crosses the 16k budget.
+                context_window: Some(32_000),
                 ..Default::default()
             },
         )
