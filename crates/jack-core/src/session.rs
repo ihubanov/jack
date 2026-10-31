@@ -133,6 +133,18 @@ impl SessionStore {
         self.project_dir().join(format!("{id}.{TRANSCRIPT_EXT}"))
     }
 
+    /// `<config-home>/projects/<slug>/<id>.reports.ndjson` — this session's durable
+    /// **finished-report log** (#383): one JSON record per background child that completed, so a
+    /// report deposited before the process died is still readable when the session resumes.
+    ///
+    /// Deliberately **not** `<id>.reports.jsonl`: [`Self::latest_session_id`] treats every `*.jsonl`
+    /// in the project dir as a transcript, so a report file with that extension would be offered as
+    /// a session by `--continue` and could be resumed as one.
+    #[must_use]
+    pub fn report_log_path(&self, id: &str) -> PathBuf {
+        self.project_dir().join(format!("{id}.reports.ndjson"))
+    }
+
     /// Whether a transcript for `id` exists.
     #[must_use]
     pub fn exists(&self, id: &str) -> bool {

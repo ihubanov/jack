@@ -1190,7 +1190,15 @@ async fn prepare(
     // child's terminal report lands here) and the lead (which drains it at the top of every turn).
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
-    let channel = NotificationChannel::new();
+    //
+    // #383: a persisted session arms the channel's durable report log, so a child that finishes
+    // before this process ends still has its report when the session resumes. No session, no log —
+    // the channel stays the pure in-memory queue it has always been.
+    let channel = if plan.persist {
+        NotificationChannel::new().with_log(store.report_log_path(&plan.id))
+    } else {
+        NotificationChannel::new()
+    };
     // #306 S2 (note 15456 R1): `-p` waits for a background report after its turn ends. The wake
     // lives on the REGISTRY — the one decision point — not on the channel. The dispatcher deposits
     // the report and then finishes the entry, so this wake observes a non-empty queue. The permit
