@@ -19,7 +19,8 @@ use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
     Agent, AgentConfig, NotificationChannel, PermissionMode, RunResult, SendMessageRunner,
-    TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
+    SpawnedAgents, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER,
+    DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -1111,7 +1112,13 @@ async fn prepare(
         mcp: mcp_tools,
         builtin: builtin_mcp,
     };
-    let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
+    // #420: one registry shared by the `SendMessage` runner (which continues a named child) and
+    // the `Agent` runner (which records one). Without it, `SendMessage {to: name}` reached only a
+    // file inbox no child reads while the captured description promised a resumed agent.
+    let spawned = Arc::new(SpawnedAgents::new());
+    let runner = SendMessageRunner::new(bus)
+        .with_spawned(Arc::clone(&spawned))
+        .with_inner(Box::new(inner));
 
     let model = crate::resolve_model(model);
     // #193: refuse BEFORE the request leaves the process. An unset model is the cheap, early
@@ -1259,6 +1266,9 @@ async fn prepare(
         // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
         // body/tools through the child factory.
         plugin_agents,
+        // #420: the same registry the `SendMessage` runner above holds — a named spawn is
+        // continuable, and a name never silently resumes one.
+        Some(Arc::clone(&spawned)),
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or

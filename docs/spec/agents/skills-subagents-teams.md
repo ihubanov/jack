@@ -139,7 +139,7 @@ setup, unrelated to subagents.)*
 | `subagent_type` | which agent type |
 | `model` | model override for the subagent |
 | `run_in_background` | boolean |
-| `name` | the spawned agent's name (used for addressing) |
+| `name` | the spawned agent's name — "Makes it addressable via `SendMessage({to: name})` while running." |
 | `team_name` | the team the subagent joins |
 | `mode` | permission mode for the subagent |
 | `isolation` | enum `"worktree"` — run in an isolated git worktree |
@@ -159,6 +159,21 @@ on stderr. A session whose cwd is not a git repository falls back to the shared 
 isolation request never refuses a spawn). The captured parameter text promises a **changed**
 worktree's path and branch are folded into the result; that fold is **not implemented** — declared
 gap, tracked on #397.
+
+**A name never resumes.** The captured description states the distinction twice: "Each Agent
+invocation starts fresh — provide a complete task description", and "To continue a previously
+spawned agent, use SendMessage with the agent's ID or name as the `to` field. The agent resumes
+with its full context preserved." So a second `Agent` call carrying an existing `name` starts an
+unrelated child (#420) — it is not a continuation, and a "done" in its report is *that* child's
+work only. The result makes this visible: a named spawn prefixes its folded report with
+`New agent "<name>" (spawn <id>) — a fresh agent, not a continuation of an earlier one`.
+
+**Continuation is `SendMessage`** (§3.2). Jack keeps the named child with the conversation it ended
+on, and `SendMessage {to: name}` runs it again with the new message appended, so it resumes with
+its full context. The captured qualifier is *while running*; Jack continues a **finished**
+foreground child — a background child runs in this process with no inbound mailbox, and that case is
+not claimed. Only the `-p` surface advertises `SendMessage` (§3.2), so only there is a continue
+path; the interactive host's fresh-agent note is the whole cure on that surface.
 
 ### 2.3 Subagent transcript records
 
@@ -200,6 +215,13 @@ message (`shutdown_request`, `shutdown_response`, `plan_approval_response`) — 
 **file-based team inbox** at `<config-home>/teams/<team>/inboxes/<name>.json`, **not** the raw UDS
 peer socket. The sender defaults to `team-lead` when the session has no `--name`. So `SendMessage`
 is an **agent/teammate-inbox** mechanism; raw cross-process messaging is a separate UDS layer.
+
+**One exception: a name this session spawned** (§2.2). When the `Agent` tool ran a foreground child
+with `name: "scout"`, `SendMessage {to: "scout"}` does not write the inbox — it runs that child
+again with the message appended and returns its reply, which is the captured "resumes with its full
+context preserved". The registry keeps the last eight named spawns; an older or never-spawned name
+keeps the inbox route above untouched. This is a **declared divergence** in timing only: the capture
+says a name is addressable *while running*, and Jack continues a *finished* foreground child.
 
 ### 3.3 Teammate mode
 

@@ -36,6 +36,7 @@ use crate::agent::{
 };
 use crate::hooks::SubagentHookSeam;
 use crate::stop::TurnOutcome;
+use crate::MutexExt;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -134,7 +135,13 @@ pub fn agent_tool_definition() -> ToolDefinition {
                     "type": "boolean"
                 },
                 "name": {
-                    "description": "Name for the spawned agent, addressable via SendMessage.",
+                    // The capture's own prose (`conformance/fixtures/tools/tools.json`): a name is
+                    // addressable **while the agent it names is the current one**, and `SendMessage`
+                    // is what continues it (#420). A second `Agent` call with the same name is a
+                    // fresh child — the description says so twice; the schema must not drop the
+                    // qualifier that makes the difference visible.
+                    "description": "Name for the spawned agent. Makes it addressable via \
+                                    SendMessage({to: name}) while running.",
                     "type": "string"
                 },
                 "team_name": {
@@ -1339,6 +1346,145 @@ where
     }
 }
 
+/// How many named spawns a session keeps continuable (#420).
+///
+/// Deliberately small: a resumed child keeps its whole conversation alive, and a session that
+/// reuses one name for every dispatch would otherwise grow without bound. The oldest name leaves
+/// the list first; a name that has left is no longer continuable, so `SendMessage` falls through
+/// to the teammate inbox exactly as it does for a name this session never spawned.
+const CONTINUABLE_AGENTS: usize = 8;
+
+/// The named spawns this session can continue (#420).
+///
+/// The captured `Agent` description promises two separate behaviours a lead must not confuse:
+/// "Each Agent invocation starts fresh — provide a complete task description", and "To continue a
+/// previously spawned agent, use SendMessage with the agent's ID or name as the `to` field. The
+/// agent resumes with its full context preserved." The first was already true — `name` was parsed
+/// and then ignored, so a second call with the same name silently started an unrelated child. The
+/// second was not true at all: `SendMessage` to a name only appended to a file inbox no child ever
+/// read.
+///
+/// This registry is what makes the second half real. A foreground child spawned **with a name** is
+/// kept, together with the conversation it ended on; `SendMessage {to: name}` runs that same child
+/// again with the new message appended, so it resumes with its context instead of starting over.
+pub struct SpawnedAgents {
+    entries: std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
+}
+
+/// One continuable spawn: idle (holding its child and history) or mid-continuation.
+enum SpawnedAgent {
+    Idle {
+        /// The child agent, reusable: [`Agent::run_with`] takes `&self`.
+        child: Arc<Agent>,
+        /// The conversation the child ended on — the context a continuation resumes with.
+        messages: Vec<Message>,
+    },
+    /// A `SendMessage` is already running this child. A second concurrent one is refused rather
+    /// than routed to the file inbox: the agent exists, it is just busy.
+    Busy,
+}
+
+impl Default for SpawnedAgents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpawnedAgents {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
+    /// newest spawn is the one a bare name addresses.
+    pub fn record(&self, name: &str, child: Agent, messages: Vec<Message>) {
+        let mut entries = self.entries.lock_ok();
+        entries.retain(|(existing, _)| existing != name);
+        entries.push((
+            name.to_owned(),
+            SpawnedAgent::Idle {
+                child: Arc::new(child),
+                messages,
+            },
+        ));
+        if entries.len() > CONTINUABLE_AGENTS {
+            entries.remove(0);
+        }
+    }
+
+    /// Continue the agent this session spawned as `name` with `text`.
+    ///
+    /// `None` means this session never spawned that name (or it has aged out): the caller keeps
+    /// its own routing (the teammate inbox), which is the observed behaviour for a name that is
+    /// not one of this session's children.
+    pub async fn continue_named(&self, name: &str, text: &str) -> Option<ToolOutput> {
+        let taken = {
+            let mut entries = self.entries.lock_ok();
+            let index = entries.iter().position(|(existing, _)| existing == name)?;
+            match std::mem::replace(&mut entries[index].1, SpawnedAgent::Busy) {
+                SpawnedAgent::Idle { child, messages } => Some((child, messages)),
+                SpawnedAgent::Busy => None,
+            }
+        };
+        let (child, mut messages) = match taken {
+            Some(taken) => taken,
+            None => {
+                return Some(ToolOutput {
+                    content: format!(
+                        "{name} is already continuing a message; wait for its reply before \
+                         sending another"
+                    ),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                })
+            }
+        };
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            is_meta: false,
+        });
+        let output = match child.run_with(messages.clone(), None).await {
+            Ok(result) => {
+                let reply = final_report(&result);
+                self.restore(name, Arc::clone(&child), result.messages.clone());
+                ToolOutput {
+                    content: reply,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+            Err(err) => {
+                // The agent is not lost: put it back with the history it had before this attempt,
+                // so a failed continuation can be retried.
+                self.restore(name, child, messages);
+                ToolOutput {
+                    content: subagent_error(&err),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                }
+            }
+        };
+        Some(output)
+    }
+
+    /// Put a child back to idle after a continuation (a no-op if a newer spawn took the name).
+    fn restore(&self, name: &str, child: Arc<Agent>, messages: Vec<Message>) {
+        let mut entries = self.entries.lock_ok();
+        if let Some((_, slot)) = entries.iter_mut().find(|(existing, _)| existing == name) {
+            *slot = SpawnedAgent::Idle { child, messages };
+        }
+    }
+}
+
 /// Dispatch a background child so the lead's turn does not block on it.
 ///
 /// This is the "scheduler/notification channel that is not part of this seam" (`agents.rs:330`):
@@ -1399,6 +1545,10 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// #319: the spawn observer, so the UI can draw a live sub-agent tree. `None` observes nothing
     /// (tests, headless `-p`).
     observer: Option<Arc<dyn TurnObserver>>,
+    /// #420: the named spawns `SendMessage` can continue. `None` keeps nothing continuable (a
+    /// runner built without a session — tests, embedders), and every name then behaves exactly as
+    /// before.
+    spawned: Option<Arc<SpawnedAgents>>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1413,7 +1563,17 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             hooks: None,
             tasks: None,
             observer: None,
+            spawned: None,
         }
+    }
+
+    /// Keep named spawns addressable (#420): hand the **same** registry to the
+    /// [`SendMessageRunner`](crate::team::SendMessageRunner) in front of this runner, so
+    /// `SendMessage {to: name}` continues the child this runner spawned under that name.
+    #[must_use]
+    pub fn with_spawned(mut self, spawned: Arc<SpawnedAgents>) -> Self {
+        self.spawned = Some(spawned);
+        self
     }
 
     /// Observe spawns (#319): the observer's `subagent_*` callbacks fire at the child boundary —
@@ -1555,7 +1715,24 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
                     // report, never its output at original length (#180 lead-voice ruling,
                     // `ReportFold`).
-                    self.report_fold.fold(&text)
+                    let report = self.report_fold.fold(&text);
+                    // #420: a named spawn is visible as a NEW child. The same name is the one
+                    // thing a lead is tempted to read as "the earlier worker carried on"; saying so
+                    // at the point the report arrives is what stops a fresh child's "done" from
+                    // reading as the first agent's completion. The continuation itself is
+                    // `SendMessage`, and the name is recorded for exactly that.
+                    match spec.name.as_deref() {
+                        Some(name) => {
+                            if let Some(spawned) = &self.spawned {
+                                spawned.record(name, child, result.messages.clone());
+                            }
+                            format!(
+                                "New agent \"{name}\" (spawn {agent_id}) — a fresh agent, not a \
+                                 continuation of an earlier one.\n\n{report}"
+                            )
+                        }
+                        None => report,
+                    }
                 };
                 ToolOutput {
                     content,
@@ -2500,6 +2677,112 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+    }
+
+    /// #420: the two halves the captured `Agent` description promises, and the line between them.
+    ///
+    /// A second `Agent` call with the same `name` must start a NEW child — so a fresh child's
+    /// "done" can never read as the first agent's completion — and `SendMessage {to: name}` must
+    /// continue the child that name belongs to, with the conversation it ended on. Both are
+    /// asserted at the wire (the child's next request), not on the tool-result prose.
+    #[tokio::test]
+    async fn a_name_continues_via_sendmessage_and_a_second_agent_starts_fresh() {
+        // The named child answers twice: its dispatch, then the continuation.
+        let first_child = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("FIRST: the lexer lives at src/lex.rs"))
+                .with_script(text_turn("SECOND: the fix is in src/lex.rs line 12")),
+        );
+        // The child a second `Agent` call with the same name must build.
+        let fresh_child = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("THIRD: done")),
+        );
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from([
+            first_child.clone(),
+            fresh_child.clone(),
+        ]));
+        let factory = move |_spec: &SubagentSpec| {
+            let stub = queue.lock_ok().pop_front().expect("one stub per spawn");
+            Agent::new(Box::new(stub), crate::AgentConfig::default())
+        };
+        let spawned = Arc::new(SpawnedAgents::new());
+        let runner =
+            AgentToolRunner::only(SubagentRunner::new(factory).with_spawned(spawned.clone()));
+
+        let first = runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "explore the lexer",
+                    "prompt": "find the lexer",
+                    "name": "scout",
+                }),
+            )
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        // The result says a fresh agent started — the fact the lead misread as a continuation.
+        assert!(
+            first.content.starts_with("New agent \"scout\""),
+            "{}",
+            first.content
+        );
+        assert!(first
+            .content
+            .contains("FIRST: the lexer lives at src/lex.rs"));
+
+        // `SendMessage` to the name continues THAT child, with its full context.
+        let scratch = std::env::temp_dir().join(format!("jack-420-{}", uuid::Uuid::new_v4()));
+        let sender = crate::team::SendMessageRunner::new(crate::team::TeammateBus::new(
+            &scratch,
+            "team-lead",
+            "default",
+        ))
+        .with_spawned(spawned.clone());
+        let continued = sender
+            .run(
+                "call-2",
+                "SendMessage",
+                &serde_json::json!({"to": "scout", "message": "now fix it"}),
+            )
+            .await;
+        assert!(!continued.is_error, "{}", continued.content);
+        assert_eq!(
+            continued.content,
+            "SECOND: the fix is in src/lex.rs line 12"
+        );
+        let requests = first_child.requests();
+        assert_eq!(requests.len(), 2, "the same child ran a second turn");
+        let resumed = &requests[1].messages;
+        assert_eq!(resumed.len(), 3, "{resumed:?}");
+        assert_eq!(text_of(&resumed[0]), "find the lexer");
+        assert_eq!(text_of(&resumed[1]), "FIRST: the lexer lives at src/lex.rs");
+        assert_eq!(text_of(&resumed[2]), "now fix it");
+        // ...and it did not append to a teammate inbox no child ever reads.
+        assert!(
+            !scratch.join("teams/default/inboxes/scout.json").exists(),
+            "a continuable name must be continued, not mailed"
+        );
+
+        // A second `Agent` call with the same name is a NEW child: no earlier history at all.
+        let again = runner
+            .run(
+                "call-3",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "explore again",
+                    "prompt": "find the lexer again",
+                    "name": "scout",
+                }),
+            )
+            .await;
+        assert!(!again.is_error, "{}", again.content);
+        assert!(again.content.starts_with("New agent \"scout\""));
+        assert!(again.content.contains("THIRD: done"));
+        let fresh = fresh_child.requests();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].messages.len(), 1, "{:?}", fresh[0].messages);
+        assert_eq!(text_of(&fresh[0].messages[0]), "find the lexer again");
     }
 
     /// Records the observer calls a live tree would receive (#319).
