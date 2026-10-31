@@ -546,6 +546,10 @@ const SPEC_OPERATING_DISCIPLINE: &str = r##"# Operating discipline
 - **Confirm before you change.** A non-trivial change gets a plan first: state what you will change
 and why, then stop and yield the turn for approval. Skip the pause only for a trivial, reversible,
 unambiguous edit; if you are unsure whether a change qualifies, it is not trivial.
+- **Stay on the machine the task names.** Work on the host and the systems the brief names. Another
+host is a new place with its own blast radius, so reaching one — a second machine, a remote runner, a
+box you found in a config file — is a question for the operator before it is an action. Read-only is
+still a visit; ask first, and say what you would do there.
 - **Produce -> Check -> Correct.** Verification means checking against ground truth: run the test,
 the build, the linter, and read the real output — the exit code, the failing assertion, the number it
 printed. Never check against what you expected to happen; expectation is not evidence. If a check
@@ -1394,5 +1398,30 @@ mod tests {
             assembled.contains("never end the turn promising to continue later"),
             "the new bullet must reach the assembled prompt"
         );
+    }
+
+    /// #426: a lane read `~/.ssh/config`, found a host alias and ran read-only commands over SSH on a
+    /// runner nothing in its brief named. The reach was correct in its method and wrong in its scope,
+    /// so the discipline must say the scope out loud: stay on the host the task names, and treat a new
+    /// host as a question for the operator. Asserted on the ASSEMBLED prompt, so a constant no live
+    /// turn sends cannot satisfy it — and the "read-only is still a visit" clause is pinned too, since
+    /// the failure was read-only and an agent that thinks read-only is exempt repeats it exactly.
+    #[test]
+    fn the_operating_discipline_stays_on_the_host_the_task_names() {
+        let assembled = assemble(&facts())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "Stay on the machine the task names.",
+            "the host and the systems the brief names",
+            "a question for the operator before it is an action",
+            "Read-only is still a visit",
+        ] {
+            assert!(
+                assembled.contains(expected),
+                "the operating discipline is missing the #426 rule `{expected}`:\n{assembled}"
+            );
+        }
     }
 }
