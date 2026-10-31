@@ -35,10 +35,12 @@ use serde_json::Value;
 
 mod readonly;
 mod rules;
+mod verification;
 pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,
 };
+pub use verification::VerificationBashEngine;
 
 pub use rules::RulesEngine;
 

@@ -120,7 +120,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
 ];
 
 /// `find` predicates that write or run a command — refused even though `find` is read-only.
-const MUTATING_FIND_PREDICATES: &[&str] = &[
+pub(crate) const MUTATING_FIND_PREDICATES: &[&str] = &[
     "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
@@ -517,7 +517,7 @@ fn segment_is_read_only(segment: &str) -> bool {
 /// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
 /// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
 /// stem (`--output-indicator-new`) is left alone.
-fn has_write_option(command: &str, args: &[&str]) -> bool {
+pub(crate) fn has_write_option(command: &str, args: &[&str]) -> bool {
     for &(cmd, options) in WRITE_OPTIONS {
         if cmd != command {
             continue;
@@ -535,7 +535,7 @@ fn has_write_option(command: &str, args: &[&str]) -> bool {
 }
 
 /// Whether a token is a leading `VAR=value` assignment (not a command or an option).
-fn is_assignment(token: &str) -> bool {
+pub(crate) fn is_assignment(token: &str) -> bool {
     let Some((name, _)) = token.split_once('=') else {
         return false;
     };
@@ -545,7 +545,7 @@ fn is_assignment(token: &str) -> bool {
 }
 
 /// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
-fn git_is_read_only(args: &[&str]) -> bool {
+pub(crate) fn git_is_read_only(args: &[&str]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
