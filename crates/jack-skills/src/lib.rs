@@ -471,6 +471,9 @@ mod tests {
         assert!(set.count_from(SkillSource::Bundled) >= 2);
         let mut names = bundled_names();
         names.sort_unstable();
-        assert_eq!(names, vec!["board", "peers", "review", "security-review", "team"]);
+        assert_eq!(
+            names,
+            vec!["board", "peers", "review", "security-review", "team"]
+        );
     }
 }
