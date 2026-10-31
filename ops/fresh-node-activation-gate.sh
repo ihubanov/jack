@@ -469,13 +469,26 @@ height="$(pfield "$(probe_node)" height)"
 [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
 say "ready   vendored_agent.state=ready at block $height"
 
-# --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
+# --- 3. the payoff: a write that STICKS, and a read-back that returns it ---------------------
+# The write is a `sage_task` CREATE, not `remember_fact`: a one-shot `remember_fact` always answers
+# status=ok, staged=true, stored=false and the fact never lands (#303's verified turn-end deferral,
+# which no amount of node readiness changes — measured at job 128866 and reproduced on a scratch
+# node), so grading the store on it passed vacuously. A task create submits through the node's own
+# route and is committed by the call (#382), so a `memory_id` from a READY node is a store that
+# stuck, and `$PHRASE` (a UTC-stamped, run-unique string) is the record that must be readable.
+#
+# The read-back is a function of the WRITE KIND (job 131605): a task is a task-typed record, and
+# the memory `recall` route puts `status_filter="committed"` on the wire (`wire.rs`
+# OBSERVED_STATUS_FILTER), so recall cannot surface it — job 131605's recall returned 0 for a task
+# the store had just acknowledged with an id. The board READ (`sage_backlog`, a signed
+# `GET /v1/memory/tasks`) is the route that sees the record kind the write produced. A `recall`
+# read is legitimate only after a `remember_fact` write, which this arm no longer performs.
 out="$SB/store.out"; err="$SB/store.err"
-run_jack --invoke-tool remember_fact --input "{\"fact\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "remember_fact did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null))"
+run_jack --invoke-tool sage_task --input "{\"content\":\"$PHRASE\"}" >"$out" 2>"$err"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "sage_task did not complete after the node reported ready (rc=$rc; stderr: $(head -c 400 "$err" 2>/dev/null))"
 # `--invoke-tool` exits 0 for ANY completed call (#46), so the tool's own `status` is what decides —
 # a rc of 0 with status "error" is a refusal, not a store.
-python3 - "$out" <<'PY' || die "B ACTIVATION" "remember_fact did not return a successful store after the node reported ready (tool output above) — a node that says ready but refuses the write is the silent drop #364 reports"
+python3 - "$out" <<'PY' || die "B ACTIVATION" "sage_task did not commit a task after the node reported ready (tool output above) — a node that says ready but refuses the write is the silent drop #364 reports"
 import json, sys
 raw = open(sys.argv[1]).read()
 try:
@@ -484,29 +497,40 @@ except Exception:
     print("  (tool output is not JSON, cannot be graded as a store)")
     raise SystemExit(1)
 status = doc.get("status")
-note = doc.get("content") or ""
-grace = "NOT YET STORED" in note
-print("  store: status=%s grace_refusal=%s note=%r" % (status, grace, note[:200]))
-raise SystemExit(0 if (status == "ok" and not grace) else 1)
+data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+mid = data.get("memory_id")
+task_status = data.get("task_status")
+print("  store: status=%s memory_id=%r task_status=%r note=%r"
+      % (status, mid, task_status, (doc.get("content") or "")[:200]))
+ok = status == "ok" and isinstance(mid, str) and mid not in ("", "?") and task_status == "planned"
+raise SystemExit(0 if ok else 1)
 PY
+# Quote the committed id in the token: the witness must be readable in one line of the trace.
+mid="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=(d.get("data") or {}).get("memory_id"); print(v if isinstance(v,str) else "?")' "$out")"
 
-rec="$SB/recall.out"; rerr="$SB/recall.err"
-run_jack --sage-recall "$PHRASE" --json >"$rec" 2>"$rerr"; rc=$?
-[ "$rc" -ne 0 ] && die "B ACTIVATION" "the recall after a successful store was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
-# `--sage-recall --json` prints {status, sentinel, content[, recall_mode, semantic_degraded]} — the
-# records live in the RENDERED `content` (that shape is pinned in `recall_json`), so the hit test is
-# on `content`, not on a records array that does not exist.
-python3 - "$rec" "$PHRASE" <<'PY' || die "B ACTIVATION" "the stored fact did not come back from recall (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
+rec="$SB/board.out"; rerr="$SB/board.err"
+run_jack --invoke-tool sage_backlog --input '{}' >"$rec" 2>"$rerr"; rc=$?
+[ "$rc" -ne 0 ] && die "B ACTIVATION" "the sage_backlog read-back after a committed task was BROKEN, not empty (rc=$rc; stderr: $(head -c 400 "$rerr" 2>/dev/null))"
+# `sage_backlog` answers {tool,status,content,data}: `data` is the task array as the node returned it,
+# `content` its rendered lines. The hit test is on the ROW the write named — the returned `memory_id`
+# WITH this run's phrase present in its content — never on "an id-shaped row exists": a read that
+# only checks the id passes on any pre-existing planned task and is vacuous.
+python3 - "$rec" "$PHRASE" "$mid" <<'PY' || die "B ACTIVATION" "the committed task $mid did not come back from sage_backlog carrying this run's phrase (the parsed envelope is printed above) — a store that cannot be read back is the silent drop #364 reports"
 import json, sys
 doc = json.load(open(sys.argv[1]))
-phrase = sys.argv[2]
+phrase, mid = sys.argv[2], sys.argv[3]
 status = doc.get("status") or ""
 content = doc.get("content") or ""
-hit = phrase in content
-print("  recall: status=%s sentinel=%s phrase_present=%s\n%s"
-      % (status, doc.get("sentinel"), hit, "\n".join("    " + ln for ln in content.splitlines()[:8])))
-raise SystemExit(0 if (status == "records" and hit) else 1)
+rows = doc.get("data") if isinstance(doc.get("data"), list) else []
+match = next((r for r in rows if isinstance(r, dict) and r.get("memory_id") == mid), None)
+row = match or {}
+hit = phrase in (row.get("content") or "")
+print("  read: route=sage_backlog status=%s rows=%d id_match=%s phrase_present=%s task_status=%r"
+      % (status, len(rows), match is not None, hit, row.get("task_status")))
+print("  phrase: %r" % phrase)
+print("\n".join("    " + ln for ln in content.splitlines()[:8]))
+raise SystemExit(0 if (status == "ok" and hit and row.get("task_status")) else 1)
 PY
 
-tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact stored (no grace refusal) and recall returned it"
-tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a fact stored after activation came back from recall"
+tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; sage_task create committed (memory_id $mid) and sage_backlog returned it with this run's phrase ($PHRASE)"
+tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height) and a task created after activation came back from the board read"
