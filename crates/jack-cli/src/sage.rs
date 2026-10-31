@@ -946,7 +946,7 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                 return Vec::new();
             }
         };
-        outcome
+        let items: Vec<jack_dynmem::RecalledItem> = outcome
             .envelope()
             .memories
             .iter()
@@ -967,7 +967,14 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                 },
                 links: Vec::new(),
             })
-            .collect()
+            .collect();
+        jack_provider::debug::log(&format!(
+            "jack-sage-decisions: recall {}; tier yielded {} of {}",
+            status_word(outcome.status()),
+            items.len(),
+            k
+        ));
+        items
     }
 }
 
