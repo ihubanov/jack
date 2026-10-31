@@ -2915,7 +2915,80 @@ impl Agent {
             ));
             out.push(ledger);
         }
-        self.append_read_budget(messages, out)
+        let mut out = self.append_read_budget(messages, out);
+        // #416: after every block is in place, the turn's opening request must END on the live
+        // ask. The fold pins it to the head (#337) and everything synthesized above is appended
+        // after the shaped request, so before this the model's newest user text was a block headed
+        // "treat any quoted prompt below as history".
+        self.reseat_live_ask_on_turn_open(messages, thread.session_id(), &mut out);
+        out
+    }
+
+    /// #416: on a turn's **first** request the live ask is the request's final user block.
+    ///
+    /// The fold pins the ask ABOVE the recalled block (#337) and every synthesized block — the
+    /// `<memory>`/`<mid-turn-recall>` delta, the read ledger, the read nudge — is appended after
+    /// the shaped request. On an idle arrival that leaves the *newest* user text being a block
+    /// headed "treat any quoted prompt below as history"; the 09:27Z J1 brief was measured that
+    /// way (`request final_user chars=1082 preview="<memory> …"`) and the lane answered "No new
+    /// task in this turn — only recalled context". The turn's opening request is the one the
+    /// user's prompt must own, so the model cannot read the turn as instruction-less.
+    ///
+    /// Keyed on the transcript, never on a flag: the turn is opening exactly when its newest
+    /// message is the user's own text — not a meta block (harness memory, reports, resume notes)
+    /// and not results-bearing (the queued-prompt seam appends a new prompt to the newest user
+    /// message, which in a tool loop carries `tool_result` blocks) — moving that message above
+    /// the blocks would lift its results above the `tool_use` that answers them (#417/!986 leave
+    /// it where the fold put it). Every later request of a turn ends on a tool result, so this is
+    /// inert there.
+    ///
+    /// Moving (not copying) keeps the request-wide "exactly one copy" guarantee, and the blocks
+    /// keep their relative order above the ask — nothing is dropped. An ask the fold evicted is
+    /// restored from the transcript's own copy and named; it is the live prompt, so re-seating it
+    /// is never invention.
+    fn reseat_live_ask_on_turn_open(
+        &self,
+        transcript: &[Message],
+        sess: &str,
+        out: &mut Vec<Message>,
+    ) {
+        let Some(newest) = transcript.last() else {
+            return;
+        };
+        if !newest.is_user_turn() || newest.is_meta() || !newest.tool_result_ids().is_empty() {
+            return;
+        }
+        let ask = newest.user_text().trim().to_string();
+        if ask.is_empty() {
+            return;
+        }
+        if out
+            .last()
+            .is_some_and(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask)
+        {
+            return;
+        }
+        let found = out
+            .iter()
+            .rposition(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask);
+        match found {
+            Some(pos) => {
+                let ask_message = out.remove(pos);
+                out.push(ask_message);
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #416 ask-reseated sid={sess} blocks_above={}",
+                    out.len() - 1
+                ));
+            }
+            None => {
+                // The fold evicted the ask (or rendering split it): restore the transcript's own
+                // message and say so, so a missing ask is never silent.
+                out.push(newest.clone());
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #416 ask-restored sid={sess} (the shaped request did not carry it)"
+                ));
+            }
+        }
     }
 
     /// #373: append the one-time read-budget instruction to a **sub-agent's** request. A child
@@ -5869,9 +5942,10 @@ mod tests {
 
     /// **#407, the 05:23Z witness from the other side.** A turn opens with a new brief while the
     /// store still serves the previous brief: the new prompt and a recalled older prompt arrive
-    /// **together**. The new prompt must win — it leads the request verbatim, unmarked, exactly
-    /// once, and it must not be re-rendered inside the recalled fence, because that fence is headed
-    /// "treat any quoted prompt below as history" and a live ask sitting under it reads as history.
+    /// **together**. The new prompt must win — it is the request's final user block, verbatim,
+    /// unmarked, exactly once (#416), and it must not be re-rendered inside the recalled fence,
+    /// because that fence is headed "treat any quoted prompt below as history" and a live ask
+    /// rendered under that header reads as history.
     ///
     /// The J1 lane dropped its task exactly this way: the whole reply was "no live instruction in
     /// that turn — just recalled history", naming the previous brief.
@@ -5979,15 +6053,17 @@ mod tests {
 
         let out = agent.request_messages(&history);
 
-        // The new prompt wins: it leads, verbatim, as the live request.
-        let first = out.first().expect("the request is never empty");
-        assert_eq!(first.role, Role::User, "the new ask is a user-role message");
-        assert!(!first.is_meta, "the new ask is not harness memory");
+        // The new prompt wins, and (#416) it is the request's FINAL user block: the shaped request
+        // and every block appended around it must leave the live ask as the newest user text.
+        let last = out.last().expect("the request is never empty");
+        assert_eq!(last.role, Role::User, "the new ask is a user-role message");
+        assert!(!last.is_meta, "the new ask is not harness memory");
         assert_eq!(
-            first.user_text().trim(),
+            last.user_text().trim(),
             live,
-            "the new prompt leads the request, verbatim"
+            "the new prompt is the request's final user block, verbatim"
         );
+        let ask_at = out.len() - 1;
         let copies = out
             .iter()
             .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == live)
@@ -5998,7 +6074,7 @@ mod tests {
         let fence_copies = out
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != 0)
+            .filter(|(i, _)| *i != ask_at)
             .filter(|(_, m)| {
                 m.content
                     .iter()
@@ -6028,7 +6104,204 @@ mod tests {
             !text.contains(&format!("- {older}\n")),
             "the recalled older prompt must never render as a bare instruction: {text}"
         );
-        witness("WITNESS #407 live_prompt=leads recalled_prompt=marked live_in_fence=0");
+        witness("WITNESS #407 live_prompt=final_user_block recalled_prompt=marked live_in_fence=0");
+    }
+
+    /// **#416 arm 1 — the fold path, idle arrival.** A new prompt arrives while the lane is idle
+    /// (nothing queued, so it is a plain user message) and the tail is over the fold cap, so a
+    /// fold runs at the turn's start and its recalled block is placed first. The request's
+    /// **final** user block must still be that prompt. The 09:27Z J1 turn ended on its `<memory>`
+    /// block and the lane answered "No new task in this turn — only recalled context".
+    ///
+    /// **What makes this red before the fix:** the fold pins the ask to the head (#337) and the
+    /// synthesized blocks land after it, so `out.last()` is a block, not the ask. Delete the
+    /// re-seat in `request_messages` and the final-block assertion fails.
+    #[test]
+    fn on_a_turn_opening_request_the_live_ask_is_the_final_user_block() {
+        struct OneHitRecall;
+        impl jack_dynmem::RecallDeps for OneHitRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:1".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-416-fold".into()),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+
+        let live = "J1: the export landed — verify the totals and post the summary";
+        let read = "filler line that stands in for a large file read\n".repeat(120);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        for i in 0..12 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        // The idle arrival: the new brief is the newest transcript message, merged with nothing.
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: live.into() }],
+            is_meta: false,
+        });
+
+        let out = agent.request_messages(&history);
+
+        let last = out.last().expect("the request is never empty");
+        assert!(
+            last.is_user_turn() && !last.is_meta,
+            "the final user block is the user's own text, not a harness block"
+        );
+        assert_eq!(
+            last.user_text().trim(),
+            live,
+            "the turn's opening request must END on the live ask — a block headed 'treat any \
+             quoted prompt below as history' as the newest user text is the #416 bug"
+        );
+        let copies = out
+            .iter()
+            .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == live)
+            .count();
+        assert_eq!(copies, 1, "exactly one copy of the live ask in the request");
+        // The fold engaged, and the anchor is still carried — above the ask, never instead of it.
+        let recalled_at = out
+            .iter()
+            .position(|m| {
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+                )
+            })
+            .expect("the fold must engage on this history (a run without it is not the shape)");
+        assert!(
+            recalled_at < out.len() - 1,
+            "the recalled block rides above the ask"
+        );
+        witness("WITNESS #416 arm=fold ask=final_user_block copies=1 recalled_block=above");
+    }
+
+    /// **#416 arm 2 — the appended block.** Below the fold budget the request is the verbatim
+    /// transcript and the `<memory>` block is pushed after it; the measured 09:27Z turn ended
+    /// exactly this way (`final_user chars=1082 preview="<memory> …"`). The block must ride
+    /// directly above the ask, never displace it.
+    ///
+    /// **What makes this red before the fix:** `append_memory_blocks` pushes after the shaped
+    /// request and nothing re-seats the ask, so `out.last()` IS the `<memory>` block.
+    #[test]
+    fn an_appended_memory_block_never_displaces_the_live_ask() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-416-memory".into()),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier(jack_dynmem::ThreadState::new(true), None);
+        let tier = agent.thread_state.clone().expect("the tier is armed");
+        tier.lock_ok().set_standing(vec![s4_pin(
+            "thread://identity",
+            "Identity: core lane, terse status lines.",
+            "identity",
+            0,
+        )]);
+
+        let live = "Next: rotate the staging keys and post the diff";
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+            // The idle arrival, newest in the transcript.
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+        ];
+
+        let out = agent.request_messages(&history);
+
+        let memory_at = out
+            .iter()
+            .position(|m| m.is_meta && message_text(m).contains("<memory>"))
+            .expect("the standing frame renders a <memory> block");
+        assert_eq!(
+            memory_at,
+            out.len() - 2,
+            "the appended block sits directly above the live ask"
+        );
+        let last = out.last().expect("the request is never empty");
+        assert_eq!(
+            last.user_text().trim(),
+            live,
+            "the appended block must not displace the live ask"
+        );
+        witness("WITNESS #416 arm=memory-block ask=final_user_block block=above");
     }
 
     /// #373: a child's transcript — the task prompt, then one assistant tool call per name.
@@ -11753,8 +12026,9 @@ mod tests {
         }
     }
 
-    /// #337: a folded request no longer STARTS with the recalled block — the live ask leads it, so
-    /// `out[0]` is the ask. A test that wants the stable prefix finds the message that carries it.
+    /// #337/#416: a folded request no longer STARTS with the recalled block — mid-turn the live
+    /// ask leads it and on the turn's opening request (#416) it ends it. A test that wants the
+    /// stable prefix finds the message that carries it, never by position.
     fn s4_find_attachment(messages: &[Message], marker: &str) -> Message {
         messages
             .iter()
@@ -12047,8 +12321,19 @@ mod tests {
         let mut history = vec![s4_user("objective ALPHA: ship the read path")];
 
         let first = agent.request_messages(&history);
+        // #416: the live ask is the request's FINAL user block, so the transcript row is found by
+        // role rather than by index — its own bytes must still be untouched.
+        let ask_at = first
+            .iter()
+            .rposition(|m| m.is_user_turn() && !m.is_meta())
+            .expect("the live ask is still in the request");
         assert_eq!(
-            first[0], history[0],
+            ask_at,
+            first.len() - 1,
+            "the live ask is the final user block"
+        );
+        assert_eq!(
+            first[ask_at], history[0],
             "below budget the transcript is untouched"
         );
         // The pin's own turn is still verbatim in the transcript, so the read side must NOT append
@@ -12077,9 +12362,15 @@ mod tests {
             is_meta: false,
         });
         let second = agent.request_messages(&history);
+        // #416: the opening request's ask is its FINAL block (asserted above — the ruled shape is
+        // that synthesized blocks go before it, carried, not dropped), so the two requests no
+        // longer share an index-0 message; that one reorder per turn is the accepted uncached
+        // prefill. The #201 property is the transcript rows themselves: both requests carry them
+        // byte-for-byte, in transcript order, never rewritten by the read side.
         assert_eq!(
-            second[0], first[0],
-            "the injected transcript prefix is byte-identical across the two requests"
+            second[..2],
+            history[..2],
+            "both transcript rows reach request 2 byte-for-byte, in order"
         );
         // The transcript itself carries the objective, so the dropped pin loses nothing: a later
         // request inside the same turn still sees ALPHA in the user turn above.
@@ -12252,7 +12543,15 @@ mod tests {
 
         let history = vec![s4_user("objective ALPHA: ship the read path")];
         let out = agent.request_messages(&history);
-        let blocks: Vec<String> = out.iter().skip(1).map(s4_attachment_text).collect();
+        // #416: the live ask is the request's FINAL user block, so the attachments are everything
+        // except that last row — a positional `skip(1)` would drop the first block instead.
+        let ask_at = out.len() - 1;
+        let blocks: Vec<String> = out
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != ask_at)
+            .map(|(_, m)| s4_attachment_text(m))
+            .collect();
         let block = blocks
             .iter()
             .find(|text| text.contains("<memory>"))
