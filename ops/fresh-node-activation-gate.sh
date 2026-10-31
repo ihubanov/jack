@@ -712,6 +712,17 @@ while [ "$i" -le "$TURNS" ]; do
 
     # The hold is only exercised on an exit made while the node still reports it is waiting.
     if is_waiting "$state_during" || is_waiting "$state_after"; then
+        # #364 clause 2: a pre-activation turn must SAY so with the node's real height. This gate
+        # invokes `--invoke-tool`, which never reaches turn.rs's `-p` session notice, so the voices
+        # here are the startup-grace ones: the remember_fact tool result on stdout (`NOT YET
+        # STORED … (first-time setup: block N); memories are NOT stored yet`, sage.rs) and the
+        # enrollment warning on stderr (`warning: SAGE is still starting … (first-time setup:
+        # block N)`, also sage.rs). Both spell `first-time setup: block N`, so one pattern covers
+        # them; a turn silent on both passes the hold arm above for reasons that have nothing to do
+        # with #364, which is why the arm is only non-vacuous once this line can fail.
+        if ! grep -qE 'first-time setup: block [0-9]+' "$out" "$err" 2>/dev/null; then
+            die "A HOLD" "run $i ended pre-activation ('${state_after:-$state_during}') but neither the tool-result note (stdout) nor the enrollment warning (stderr) names the node's height as 'first-time setup: block <N>' — a silent pre-activation turn would pass this arm, which is #364 clause 2 (stdout: $(head -c 300 "$out" 2>/dev/null); stderr: $(head -c 300 "$err" 2>/dev/null))"
+        fi
         if [ "$(pfield "$p" sentinel)" != "True" ]; then
             die "A HOLD" "run $i exited while the node reported '${state_after:-$state_during}' (pre-activation), and the sentinel was GONE afterwards — the node did not outlive its last attacher, which is #364's defect verbatim"
         fi
