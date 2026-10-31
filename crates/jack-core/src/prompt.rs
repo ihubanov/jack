@@ -535,6 +535,12 @@ explanations. This does not apply to code or tool calls."##;
 /// these behaviours as requirements, not as prompt copy, so the words are written fresh. Always on
 /// and identical across sessions, hence `Static`. The memory-tier half is
 /// [`memory_discipline::render`], appended below the boundary only when [`Facts::memory_tier`] is set.
+///
+/// The **delegation** bullet is #390: the lead already saw the Plan and verification types in the
+/// injected roster, but the discipline told it to plan by stopping and to verify by running checks
+/// itself, so neither agent was ever dispatched. The bullet makes both a judgement the lead can make
+/// — one Plan per task (a repeat must name what is new), verification at the moment a non-trivial
+/// change is about to be reported done — not a checklist that fires unconditionally.
 const SPEC_OPERATING_DISCIPLINE: &str = r##"# Operating discipline
 
 - **Confirm before you change.** A non-trivial change gets a plan first: state what you will change
@@ -558,7 +564,20 @@ behind it.
 - **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
 session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
 and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
-continue later: nothing will wake you, and that promise cannot be kept."##;
+continue later: nothing will wake you, and that promise cannot be kept.
+- **Plan once, then delegate, then verify.** For a task whose shape is not yet settled — several
+stages, more than one file or subsystem, or a design choice you would otherwise be guessing at — lay
+the stages out with the Plan agent (`subagent_type="Plan"`) before you start editing, and work from
+its plan. One Plan per task: to open a second, name what is new since the first (a changed
+requirement, or evidence that falsified it); if nothing is new, use the plan you have. When a
+non-trivial change is about to be reported done — three or more file edits, or a backend, API, or
+infrastructure change — spawn the verification agent (`subagent_type="verification"`) with the
+original task, the files you changed, and your approach, and let it execute checks; its PASS is a
+command it ran, not a re-read of your diff, and your own checks do not substitute for it. On FAIL,
+fix the finding and resume the verifier with the finding and the fix; on PASS, spot-check one of its
+commands yourself; on PARTIAL, say what could not be verified. Check a worker's output against
+ground truth: a same-model worker shares your blind spots, so its value is fresh context, not
+agreement."##;
 
 /// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
 /// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
@@ -1202,6 +1221,45 @@ mod tests {
             assert!(
                 flat.contains(expected),
                 "the operating-discipline overlay is missing `{expected}`:\n{got}"
+            );
+        }
+    }
+
+    /// #390: the ASSEMBLED lead prompt must make Plan and verification reachable as a judgement the
+    /// lead can make. Before this bullet the discipline said to plan by stopping and to verify by
+    /// running checks itself, so the lead never dispatched either type (measured: 0 Plan, 0
+    /// verification across 193 Agent calls). This is RED on the pre-#390 prompt: none of the required
+    /// phrases exist. It is also RED on the over-correction: Plan must not become a per-task rule.
+    #[test]
+    fn the_operating_discipline_routes_plan_once_and_verification_at_done() {
+        let got = assemble(&facts());
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "Plan agent (`subagent_type=\"Plan\"`)",
+            "One Plan per task",
+            "name what is new since the first",
+            "about to be reported done",
+            "verification agent (`subagent_type=\"verification\"`)",
+            "not a re-read of your diff",
+            "your own checks do not substitute",
+            "spot-check one of its commands",
+            "against ground truth",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "the lead prompt cannot route to Plan/verification, missing `{expected}`:\n{got}"
+            );
+        }
+        // The trap this guidance must not reintroduce: Plan as an unconditional per-task step.
+        for forbidden in [
+            "plan agent for every task",
+            "spawn a plan agent for every",
+            "always spawn a plan",
+            "plan for every non-trivial",
+        ] {
+            assert!(
+                !flat.to_ascii_lowercase().contains(forbidden),
+                "the delegation guidance over-corrects into a checklist: `{forbidden}`"
             );
         }
     }
