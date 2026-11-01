@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(entry.brief, "make all");
         assert!(entry.background);
 
-        jobs.finished(&completion(Some(0)));
+        jobs.finished(completion(Some(0)));
 
         let pending = channel.drain();
         assert_eq!(pending.len(), 1, "one report per job");
@@ -168,7 +168,7 @@ mod tests {
             PathBuf::from("/tmp/jack-jobs"),
         );
         jobs.started(&job());
-        jobs.finished(&completion(Some(2)));
+        jobs.finished(completion(Some(2)));
 
         let pending = channel.drain();
         assert!(pending[0].is_error);

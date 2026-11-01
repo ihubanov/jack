@@ -10,6 +10,11 @@
 //! lead request after the dispatch turn, and that request must carry the job's output tail. The
 //! second request proves the tool returned before the command finished (the dispatch turn ends
 //! while `sleep 3` is still running); the third proves the completion was relayed as its own turn.
+//
+// A default build has no live provider transport, so the shipped binary refuses before it can
+// reach a turn; the behaviour under test exists only in a live build. Gated the same way its #306
+// counterpart (`background_relay_306.rs`) is.
+#![cfg(feature = "live-transport")]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
