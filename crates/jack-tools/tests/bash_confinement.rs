@@ -88,7 +88,10 @@ async fn a_permitted_command_runs_and_the_result_states_the_active_layers() {
     let root = tmp_root("ok");
     let out = Bash::new()
         .with_confinement(true)
-        .call(json!({ "command": "printf 'hello-from-confined'" }), &ctx(&root))
+        .call(
+            json!({ "command": "printf 'hello-from-confined'" }),
+            &ctx(&root),
+        )
         .await;
 
     let content = text(&out);

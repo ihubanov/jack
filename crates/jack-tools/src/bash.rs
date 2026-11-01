@@ -967,7 +967,14 @@ mod tests {
                 "`{on}` must enable confinement"
             );
         }
-        for off in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("no")] {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+        ] {
             assert_eq!(
                 Confinement::from_value(off),
                 Confinement::Off,
