@@ -3272,6 +3272,8 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
                 live_output: Arc::new(std::sync::Mutex::new(None)),
+                // The dialog test runs in a turn with no shell supervisor wired.
+                background: None,
             }),
         );
 
@@ -3371,6 +3373,8 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 allowed_roots: Vec::new(),
                 live_output: slot,
+                // This witness drives the sink directly; no shell supervisor is involved.
+                background: None,
             }
         }
 
