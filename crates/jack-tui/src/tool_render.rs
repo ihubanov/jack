@@ -1772,7 +1772,9 @@ mod tests {
             "an ENTRY must never claim the edits were unlocked: {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("refused until the plan is approved")),
+            texts
+                .iter()
+                .any(|t| t.contains("refused until the plan is approved")),
             "the row must state what is now refused: {texts:?}"
         );
         // A payload-less result still renders (the wire string is the evidence).

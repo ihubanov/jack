@@ -2949,7 +2949,9 @@ mod engine_tests {
             PathBuf::from("/w"),
             WorkspaceTrust::Trusted,
         );
-        let outcome = runtime.invoke(ENTER_PLAN_TOOL, json!({}), &tool_ctx()).await;
+        let outcome = runtime
+            .invoke(ENTER_PLAN_TOOL, json!({}), &tool_ctx())
+            .await;
         assert!(
             matches!(outcome, jack_tools::Outcome::Denied { .. }),
             "an unapproved entry ask must fail closed, got {outcome:?}"
