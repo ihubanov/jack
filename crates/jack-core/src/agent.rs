@@ -7423,9 +7423,7 @@ mod tests {
             .run_with(
                 vec![Message {
                     role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "go".into(),
-                    }],
+                    content: vec![ContentBlock::Text { text: "go".into() }],
                     is_meta: false,
                 }],
                 None,
@@ -7455,7 +7453,11 @@ mod tests {
         );
         // The next request is built from the same store, so the token must not ride the wire.
         let requests = provider.requests();
-        assert_eq!(requests.len(), 2, "a tool round makes exactly a second request");
+        assert_eq!(
+            requests.len(),
+            2,
+            "a tool round makes exactly a second request"
+        );
         let wire = serde_json::to_string(&requests[1]).expect("the request serializes");
         assert!(
             !wire.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),

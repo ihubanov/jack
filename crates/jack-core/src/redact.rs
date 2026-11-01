@@ -92,20 +92,76 @@ struct PrefixRule {
 /// Provider prefixes observed in this fleet and the wider ecosystem. Each keeps its recognizable
 /// prefix (which is not itself secret) and masks the body.
 const PREFIX_RULES: &[PrefixRule] = &[
-    PrefixRule { prefix: "glpat-", min_body: 20, allowed: is_alnum_dash },
-    PrefixRule { prefix: "ghp_", min_body: 36, allowed: is_alnum },
-    PrefixRule { prefix: "gho_", min_body: 36, allowed: is_alnum },
-    PrefixRule { prefix: "ghu_", min_body: 36, allowed: is_alnum },
-    PrefixRule { prefix: "ghs_", min_body: 36, allowed: is_alnum },
-    PrefixRule { prefix: "ghr_", min_body: 36, allowed: is_alnum },
-    PrefixRule { prefix: "github_pat_", min_body: 22, allowed: is_alnum_us },
-    PrefixRule { prefix: "xoxb-", min_body: 10, allowed: is_alnum_dash },
-    PrefixRule { prefix: "xoxp-", min_body: 10, allowed: is_alnum_dash },
-    PrefixRule { prefix: "xoxa-", min_body: 10, allowed: is_alnum_dash },
-    PrefixRule { prefix: "xoxr-", min_body: 10, allowed: is_alnum_dash },
-    PrefixRule { prefix: "xoxs-", min_body: 10, allowed: is_alnum_dash },
-    PrefixRule { prefix: "AKIA", min_body: 16, allowed: is_upper_digit },
-    PrefixRule { prefix: "sk-", min_body: 20, allowed: is_alnum },
+    PrefixRule {
+        prefix: "glpat-",
+        min_body: 20,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "ghp_",
+        min_body: 36,
+        allowed: is_alnum,
+    },
+    PrefixRule {
+        prefix: "gho_",
+        min_body: 36,
+        allowed: is_alnum,
+    },
+    PrefixRule {
+        prefix: "ghu_",
+        min_body: 36,
+        allowed: is_alnum,
+    },
+    PrefixRule {
+        prefix: "ghs_",
+        min_body: 36,
+        allowed: is_alnum,
+    },
+    PrefixRule {
+        prefix: "ghr_",
+        min_body: 36,
+        allowed: is_alnum,
+    },
+    PrefixRule {
+        prefix: "github_pat_",
+        min_body: 22,
+        allowed: is_alnum_us,
+    },
+    PrefixRule {
+        prefix: "xoxb-",
+        min_body: 10,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "xoxp-",
+        min_body: 10,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "xoxa-",
+        min_body: 10,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "xoxr-",
+        min_body: 10,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "xoxs-",
+        min_body: 10,
+        allowed: is_alnum_dash,
+    },
+    PrefixRule {
+        prefix: "AKIA",
+        min_body: 16,
+        allowed: is_upper_digit,
+    },
+    PrefixRule {
+        prefix: "sk-",
+        min_body: 20,
+        allowed: is_alnum,
+    },
 ];
 
 /// True when `b` begins a plausible word, so a short prefix like `sk-` does not fire mid-word.
@@ -159,8 +215,23 @@ fn scrub_url_userinfo(s: &str) -> String {
             .find(|c: char| {
                 matches!(
                     c,
-                    '@' | '/' | '?' | '#' | '"' | '\'' | ' ' | '\t' | '\n' | '\r' | '<' | '>'
-                        | ';' | ',' | ')' | '}' | ']' | '|'
+                    '@' | '/'
+                        | '?'
+                        | '#'
+                        | '"'
+                        | '\''
+                        | ' '
+                        | '\t'
+                        | '\n'
+                        | '\r'
+                        | '<'
+                        | '>'
+                        | ';'
+                        | ','
+                        | ')'
+                        | '}'
+                        | ']'
+                        | '|'
                 )
             })
             .unwrap_or(after_scheme.len());
@@ -376,7 +447,9 @@ mod tests {
 
     #[test]
     fn header_values_are_masked() {
-        let out = redact_secrets("curl -H 'PRIVATE-TOKEN: abc123secret' -H 'Authorization: Bearer tok-abcdef123'");
+        let out = redact_secrets(
+            "curl -H 'PRIVATE-TOKEN: abc123secret' -H 'Authorization: Bearer tok-abcdef123'",
+        );
         assert!(out.contains("PRIVATE-TOKEN: " + MASK), "{out:?}");
         assert!(out.contains("Bearer " + MASK), "{out:?}");
         assert!(!out.contains("abc123secret"));
@@ -411,7 +484,8 @@ mod tests {
     #[test]
     fn ordinary_text_is_unchanged() {
         // The control that a deny/redact-only routine cannot pass by masking everything.
-        let text = "git status\ncargo metadata --format-version 1\ncommit deadbeef1234\n\u{1F600} done";
+        let text =
+            "git status\ncargo metadata --format-version 1\ncommit deadbeef1234\n\u{1F600} done";
         assert_eq!(redact_secrets(text), text);
     }
 
