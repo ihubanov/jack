@@ -907,7 +907,7 @@
       ],
       "entries": [
         {
-          "eager": false,
+          "eager": true,
           "kind": "cli",
           "name": "Agent",
           "summary": "Launch a new agent to handle complex, multi-step tasks autonomously."
