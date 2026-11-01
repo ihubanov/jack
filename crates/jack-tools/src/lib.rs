@@ -423,7 +423,8 @@ pub use glob::Glob;
 pub use grep::Grep;
 pub use ledger::{new_ledger, ReadLedger};
 pub use monitor::{
-    MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool, SAMPLE_INTERVAL,
+    session_output_dir, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
+    SAMPLE_INTERVAL,
 };
 pub use read::Read;
 pub use runtime::ToolRuntime;

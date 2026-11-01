@@ -222,6 +222,15 @@ impl MonitorTool {
     }
 }
 
+/// The directory a session's monitor logs belong in, under its config home (#431).
+///
+/// One place, so both live launches write to the same tree and a resumed session can find the log
+/// the tool result named: `<config-home>/monitor/<session-id>`.
+#[must_use]
+pub fn session_output_dir(config_home: &std::path::Path, session_id: &str) -> PathBuf {
+    config_home.join("monitor").join(session_id)
+}
+
 #[async_trait]
 impl Tool for MonitorTool {
     fn name(&self) -> &str {

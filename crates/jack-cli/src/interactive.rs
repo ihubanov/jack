@@ -560,11 +560,64 @@ pub async fn run_interactive(
         jack_tools::SessionHistory::open(history_home.join("file-history").join(&plan.id))
             .ok()
             .map(Arc::new);
+    // #431 + #383: these are resolved BEFORE the tool set because the `Monitor` sink deposits on
+    // the same report channel the dispatcher uses, and a monitor's job log belongs beside this
+    // session's other logs. Same store, same channels, same registry as before — only earlier.
+    let store = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    // The free-lead wiring (#181): the `Agent`-tool runner deposits a child's report on a
+    // `NotificationChannel`, and the lead (`Agent::with_background_reports`) drains it at the top
+    // of a turn. The interactive loop reuses one `Agent` across turns.
+    //
+    // #306 S1: TWO channels, so the *driver* owns the relay policy instead of the fold's timing.
+    // The dispatcher deposits into `reports_inbox`; the lead folds only `relay_reports`, which the
+    // driver fills at the instant it starts an autonomous turn. A report landing during a user
+    // turn therefore cannot be folded into that turn's mid-run tool loop — it waits for the turn
+    // to end — and a burst is drained into ONE relay request (coalescing).
+    //
+    // #383: both channels carry this session's durable report log. Only the inbox ever *writes*
+    // it (the dispatcher deposits there), and the log is idempotent per spawn id, so the driver's
+    // relay onto `relay_reports` cannot duplicate a line. The lead folds `relay_reports`, so a
+    // report that finished before the restart is restored onto the channel this loop already
+    // reads — no third path.
+    let (reports_inbox, relay_reports) = if plan.persist {
+        let log = store.report_log_path(&plan.id);
+        (
+            NotificationChannel::new().with_log(log.clone()),
+            NotificationChannel::new().with_log(log),
+        )
+    } else {
+        (NotificationChannel::new(), NotificationChannel::new())
+    };
+    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
+    // runner (which registers every child it starts).
+    let tasks = jack_core::TaskRegistry::shared();
+    // The idle REPL waits for a keystroke OR a lifecycle change. `Notify` stores a permit, so a
+    // change between two waits is never missed (no polling).
+    let report_wake = Arc::new(tokio::sync::Notify::new());
+
     let mut set = jack_tools::default_set_with_history(file_history.clone());
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #431: the `Monitor` tool. `default_set` registers it UNWIRED (advertised, but every call
+    // refused) because the sink that turns a script's output into a wake belongs to a session;
+    // this is that sink. The registration sits BEFORE the `--disallowed-tools` removal below, so
+    // `--disallowed-tools Monitor` still removes it — a register after the removal would put the
+    // tool straight back, which is the #348 defect in a new place.
+    //
+    // The interactive idle loop is woken by the driver's own `Notify`, never by the channel, so the
+    // sink is handed the same waker the registry fires below — one wake path, not two.
+    let report_wake_for_monitor = Arc::clone(&report_wake);
+    let monitor_relay = Arc::new(crate::monitor_relay::MonitorRelay::new(
+        &config_home,
+        &plan.id,
+        reports_inbox.clone(),
+        Some(Arc::new(move || report_wake_for_monitor.notify_one())),
+    ));
+    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_relay)));
+
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
     // pool, and the dispatch gate. The launch's bypass value only silences `JACK_PERM_DENY`; the
     // removal half of `--disallowed-tools` applies in every mode (`DeniedTools::resolve`).
@@ -809,40 +862,6 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
-    // The session store is resolved here (it was opened beside the transcript below) because the
-    // report channels need this session's log path (#383); it is the same store either way.
-    let store = SessionStore::from_env(cwd.clone())
-        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
-    // The free-lead wiring (#181): the `Agent`-tool runner deposits a child's report on a
-    // `NotificationChannel`, and the lead (`Agent::with_background_reports`) drains it at the top
-    // of a turn. The interactive loop reuses one `Agent` across turns.
-    //
-    // #306 S1: TWO channels, so the *driver* owns the relay policy instead of the fold's timing.
-    // The dispatcher deposits into `reports_inbox`; the lead folds only `relay_reports`, which the
-    // driver fills at the instant it starts an autonomous turn. A report landing during a user
-    // turn therefore cannot be folded into that turn's mid-run tool loop — it waits for the turn
-    // to end — and a burst is drained into ONE relay request (coalescing).
-    //
-    // #383: both channels carry this session's durable report log. Only the inbox ever *writes*
-    // it (the dispatcher deposits there), and the log is idempotent per spawn id, so the driver's
-    // relay onto `relay_reports` cannot duplicate a line. The lead folds `relay_reports`, so a
-    // report that finished before the restart is restored onto the channel this loop already
-    // reads — no third path.
-    let (reports_inbox, relay_reports) = if plan.persist {
-        let log = store.report_log_path(&plan.id);
-        (
-            NotificationChannel::new().with_log(log.clone()),
-            NotificationChannel::new().with_log(log),
-        )
-    } else {
-        (NotificationChannel::new(), NotificationChannel::new())
-    };
-    // The idle REPL waits for a keystroke OR a lifecycle change. `Notify` stores a permit, so a
-    // change between two waits is never missed (no polling).
-    let report_wake = Arc::new(tokio::sync::Notify::new());
-    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
-    // runner (which registers every child it starts).
-    let tasks = jack_core::TaskRegistry::shared();
     // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
     // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
     {

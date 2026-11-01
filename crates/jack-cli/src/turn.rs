@@ -1260,6 +1260,19 @@ async fn prepare(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    // #431: `Monitor` is registered UNWIRED by `default_set` (it is advertised, but refuses, since
+    // the sink that turns a script's output into a wake belongs to a session). This is that sink:
+    // `ToolSet::register` replaces by name, so the definition the model sees keeps this build's
+    // description and schema while the call now actually runs.
+    //
+    // No registry here on purpose. `-p`'s end-of-run wait loops while `TaskRegistry::running()` is
+    // non-zero under an UNBOUNDED default deadline, so a registered monitor would hold the process
+    // open for the script's whole life (up to `timeoutSeconds`). Windows still reach the lead
+    // because that same loop drains the report channel, which is where this sink deposits them.
+    set.register(Arc::new(jack_tools::MonitorTool::new(Arc::new(
+        crate::monitor_relay::MonitorRelay::new(&config_home, &plan.id, channel.clone(), None),
+    ))));
+
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
