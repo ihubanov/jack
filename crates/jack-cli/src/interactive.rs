@@ -653,6 +653,11 @@ pub async fn run_interactive(
     // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
     // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
     agent_config.context_window = jack_core::dynmem::context_window_from_env();
+    // #431 (T2-5): hand the renderer the SAME declared window so the live status row can paint the
+    // payload's `context_window.used_percentage`. Undeclared ⇒ `None`: the shipped 200k default is
+    // a fold assumption, not a measurement (provenance #385), so the row paints no percentage
+    // rather than one derived from an unmeasured window.
+    ui.set_context_window(agent_config.context_window.map(|window| window as u64));
     // §11.5 auto-dispatch (#303 S1): the directive switch and the enforcement gate resolve from
     // the environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`). The interactive session is
     // not headless; `--permission-mode plan` is read-only reasoning and never dispatches.
