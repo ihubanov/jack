@@ -55,6 +55,9 @@ pub mod redact;
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
 mod read_ledger;
+// #434 cause 2: the per-turn progress ledger — the commands and writes this turn already ran,
+// surviving the same fold.
+mod progress_ledger;
 pub mod session;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.

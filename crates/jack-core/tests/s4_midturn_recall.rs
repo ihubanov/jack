@@ -179,8 +179,8 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     let result = agent.run(vec![user(REQUEST)]).await.unwrap();
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
-    // Item 1, at the transcript seam: exactly one associative recall in the turn, ≤4 items, and the
-    // memo sits after the tool result.
+    // Item 1, at the transcript seam: exactly one associative recall in the turn, ≤4 items, and
+    // (#434, note 23337) the memo rides above the newest tool result, never as the final user text.
     let newfile_queries = queries
         .lock()
         .unwrap()
@@ -193,25 +193,28 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     );
 
     let requests = provider.requests();
-    // #201 read side: the memo also rides the turn's FIRST request — with no tool batch yet the
-    // live ask is the fallback cue, so the first memo-bearing request is preceded by the user turn,
-    // not by a tool result. Select the first request where the memo follows a tool result: that is
-    // the seam this row witnesses.
+    // #201 read side / #434 (note 23337): the memo also rides the turn's FIRST request, and it is
+    // never the request's final user text — the live ask is. Select the first request that carries
+    // both a tool result and the memo: that is the seam this row witnesses.
     let memo_request = requests
         .iter()
         .find(|request| {
             let messages = &request.messages;
             messages
-                .last()
-                .is_some_and(|message| message_text(message).contains("<mid-turn-recall>"))
-                && messages.len() >= 2
-                && has_tool_result(&messages[messages.len() - 2])
+                .iter()
+                .any(|message| message_text(message).contains("<mid-turn-recall>"))
+                && messages.iter().any(has_tool_result)
         })
         .expect(
-            "no request shaped [.., tool-result, <mid-turn-recall>]: the memo is appended nowhere \
-             after a tool batch",
+            "no request shaped [.., tool-result + <mid-turn-recall>]: the memo is appended \
+             nowhere after a tool batch",
         );
-    let memo = memo_request.messages.last().unwrap();
+    let memo_at = memo_request
+        .messages
+        .iter()
+        .position(|message| message_text(message).contains("<mid-turn-recall>"))
+        .expect("the selected request carries the memo");
+    let memo = &memo_request.messages[memo_at];
     let memo_text = message_text(memo);
     assert!(
         memo_text.contains("trusted continuity"),
@@ -251,13 +254,24 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
             <= 4,
         "the memo carries at most 4 items"
     );
+    // #434 (note 23337): a synthesized block must never own the request's final user text. The
+    // memo rides above the newest tool round, under the live ask.
     assert!(
-        has_tool_result(&memo_request.messages[memo_request.messages.len() - 2]),
-        "the memo is appended after the tool results"
+        memo_at + 1 < memo_request.messages.len(),
+        "the memo must not be the request's final message"
+    );
+    let newest_tool = memo_request
+        .messages
+        .iter()
+        .rposition(has_tool_result)
+        .expect("the selected request carries a tool result");
+    assert!(
+        memo_at < newest_tool,
+        "the memo rides above the newest tool result (memo at {memo_at}, tool at {newest_tool})"
     );
 
     // Universal arm: wherever a request carries both a tool result and the memo, the memo must sit
-    // AFTER the last tool result. The existential arm above still finds a good request if a later
+    // ABOVE the last tool result. The existential arm above still finds a good request if a later
     // one inverts the order, so this arm is what reds on an inversion anywhere in the transcript.
     for request in &requests {
         let messages = &request.messages;
@@ -267,8 +281,8 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         let tool_at = messages.iter().rposition(has_tool_result);
         if let (Some(memo_at), Some(tool_at)) = (memo_at, tool_at) {
             assert!(
-                memo_at > tool_at,
-                "request {memo_at}/{tool_at}: the mid-turn memo sits before a tool result"
+                memo_at < tool_at,
+                "request {memo_at}/{tool_at}: the mid-turn memo sits after a tool result"
             );
         }
     }

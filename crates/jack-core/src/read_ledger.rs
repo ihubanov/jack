@@ -44,7 +44,7 @@ const SUMMARY_QUOTE_CHARS: usize = 72;
 
 /// What one read covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Coverage {
+pub(crate) enum Coverage {
     /// A whole-file read (the result carried no line numbers and no window was requested).
     Whole,
     /// A window whose end is unknown (`offset` without a usable result).
@@ -135,7 +135,7 @@ pub(crate) fn summary(messages: &[Message]) -> Option<String> {
 }
 
 /// `tool_use_id -> (result text, is_error)` for the turn slice.
-fn result_index(messages: &[Message]) -> HashMap<&str, (String, bool)> {
+pub(crate) fn result_index(messages: &[Message]) -> HashMap<&str, (String, bool)> {
     let mut out = HashMap::new();
     for message in messages {
         for block in &message.content {
@@ -166,7 +166,7 @@ fn tool_result_text(content: &Value) -> String {
 }
 
 /// A tool whose name says it reads a file. The live tool is `Read`; test doubles use `read_file`.
-fn is_read_tool(name: &str) -> bool {
+pub(crate) fn is_read_tool(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "read" || name.starts_with("read_") || name.ends_with("_read") || name == "readfile"
 }
@@ -268,7 +268,7 @@ fn push(
 }
 
 /// A recognised shell read: `cat FILE`, `sed -n 'A,Bp' FILE`, `head -n N FILE`.
-fn shell_read(input: &Value) -> Option<(String, Coverage)> {
+pub(crate) fn shell_read(input: &Value) -> Option<(String, Coverage)> {
     let command = input
         .get("command")
         .or_else(|| input.get("cmd"))
@@ -398,7 +398,7 @@ fn declaration(line: &str) -> Option<String> {
     None
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }

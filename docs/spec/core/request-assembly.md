@@ -162,6 +162,27 @@ store already holds and asks for an update in the background. The in-turn fold u
 never waits on the node. The fold itself is local and has no timeout to travel: the request path
 spends no time on the embedder.
 
+### §6.3 In-turn progress survives the fold, and the ask reads above recalled memory (#434 cause 2)
+
+A long turn keeps working after its oldest rounds leave the verbatim tail. Two blocks reconstruct
+that work from the **live transcript** on every request, and both are appended after the fold, so
+the fold cannot elide them:
+
+* `<read-ledger>` (#339) — every file read: the path, the range, the step it was read at, and a
+  deterministic summary of what that read contained.
+* `<progress-ledger>` (#434) — every command, write and other tool action the turn already took,
+  with every step it ran at. A repeated action is one line naming several steps, so the model can
+  see that it already ran the fetch instead of running it again. File reads belong to the read
+  ledger; the two never restate each other.
+
+Every synthesized block — the memory delta, the mid-turn memo, the two ledgers, the read nudge —
+is **context, not the ask**. The request assembler holds the run of them as one unit and inserts it
+directly under the turn's live ask, so the ask is the newest user text the model reads. The
+23:11Z J3 request ended on `<mid-turn-recall>` after a tool result and the lane answered the
+previous task's question with "Nothing further to run", dropping the brief it had just been given.
+On a turn's opening request the ask is re-seated as the final block (#416); on every later request
+the newest transcript row (the tool result) stays last.
+
 ## §7 Evidence log
 
 | arm | sha | job | result |
