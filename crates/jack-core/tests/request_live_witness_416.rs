@@ -332,7 +332,9 @@ async fn a_folded_first_request_ends_on_the_idle_prompt_and_the_turn_answers_it(
         request_lines[0]
     );
     assert!(
-        lines.iter().any(|line| line.starts_with("jack-fold: folded")),
+        lines
+            .iter()
+            .any(|line| line.starts_with("jack-fold: folded")),
         "the fold must be named in --debug: {lines:?}"
     );
 
