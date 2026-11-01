@@ -365,7 +365,7 @@ impl Tool for MonitorTool {
         let pending: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let log = Arc::new(Mutex::new(
             std::fs::File::create(&output_path)
-                .map(|file| std::io::BufWriter::new(file))
+                .map(std::io::BufWriter::new)
                 .ok(),
         ));
         // `ChildStdout` and `ChildStderr` are distinct types, so the two pipes are boxed into one
