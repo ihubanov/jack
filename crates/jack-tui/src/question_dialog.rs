@@ -176,7 +176,11 @@ impl QuestionDialog {
             .iter()
             .enumerate()
             .map(|(i, q)| {
-                let glyph = if self.is_answered(i) { '\u{2612}' } else { '\u{2610}' };
+                let glyph = if self.is_answered(i) {
+                    '\u{2612}'
+                } else {
+                    '\u{2610}'
+                };
                 format!("{glyph} {}", q.header)
             })
             .collect::<Vec<_>>()
@@ -453,7 +457,10 @@ mod tests {
             DialogQuestion {
                 question: "Which database?".into(),
                 header: "Database".into(),
-                options: vec![choice("Postgres", "Relational"), choice("SQLite", "Embedded")],
+                options: vec![
+                    choice("Postgres", "Relational"),
+                    choice("SQLite", "Embedded"),
+                ],
                 multi_select: false,
             },
             DialogQuestion {
@@ -550,7 +557,10 @@ mod tests {
             DialogQuestion {
                 question: "Which database?".into(),
                 header: "Database".into(),
-                options: vec![choice("Postgres", "Relational"), choice("SQLite", "Embedded")],
+                options: vec![
+                    choice("Postgres", "Relational"),
+                    choice("SQLite", "Embedded"),
+                ],
                 multi_select: false,
             },
             DialogQuestion {

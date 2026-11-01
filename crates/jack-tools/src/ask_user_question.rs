@@ -170,7 +170,8 @@ fn parse_questions(input: &Value) -> Result<Vec<Question>, String> {
     let mut out = Vec::with_capacity(questions.len());
     for (i, entry) in questions.iter().enumerate() {
         let at = |field: &str| format!("questions[{i}].{field}");
-        let question = required_str(entry, "question").map_err(|e| format!("questions[{i}].{e}"))?;
+        let question =
+            required_str(entry, "question").map_err(|e| format!("questions[{i}].{e}"))?;
         let header = required_str(entry, "header").map_err(|e| format!("questions[{i}].{e}"))?;
         let options = entry
             .get("options")
@@ -185,8 +186,12 @@ fn parse_questions(input: &Value) -> Result<Vec<Question>, String> {
         }
         let mut choices = Vec::with_capacity(options.len());
         for (j, option) in options.iter().enumerate() {
-            let label = required_str(option, "label")
-                .map_err(|_| format!("{}[{j}].label is required and must be non-empty", at("options")))?;
+            let label = required_str(option, "label").map_err(|_| {
+                format!(
+                    "{}[{j}].label is required and must be non-empty",
+                    at("options")
+                )
+            })?;
             let description = required_str(option, "description").map_err(|_| {
                 format!(
                     "{}[{j}].description is required and must be non-empty",
@@ -430,7 +435,10 @@ mod tests {
     #[tokio::test]
     async fn a_one_question_answer_matches_the_observed_wire_string_byte_for_byte() {
         let out = AskUserQuestion::new()
-            .call(one_question(), &ctx_with(Some(Scripted::answers(&[&["Red"]]))))
+            .call(
+                one_question(),
+                &ctx_with(Some(Scripted::answers(&[&["Red"]]))),
+            )
             .await;
         let Outcome::Ok { content, .. } = out else {
             panic!("expected an answer, got {out:?}");

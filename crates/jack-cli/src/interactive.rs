@@ -681,8 +681,7 @@ pub async fn run_interactive(
     // #431: the same bridge shape for `AskUserQuestion`, in its own channel and its own modal slot,
     // so a model-authored question can never be answered by the permission prompt's keys (or vice
     // versa). The tool holds the sender; the driver loop below renders and answers it.
-    let (question_tx, mut question_rx) =
-        tokio::sync::mpsc::unbounded_channel::<QuestionRequest>();
+    let (question_tx, mut question_rx) = tokio::sync::mpsc::unbounded_channel::<QuestionRequest>();
     let interviewer: jack_tools::Interviewer = Arc::new(UiAsker {
         questions: question_tx,
     });
@@ -2700,9 +2699,9 @@ impl jack_tools::Asker for UiAsker {
             return None;
         }
         match answer.await {
-            Ok(jack_tui::QuestionOutcome::Answered { selections }) => Some(jack_tools::Answer {
-                selections,
-            }),
+            Ok(jack_tui::QuestionOutcome::Answered { selections }) => {
+                Some(jack_tools::Answer { selections })
+            }
             // A free-text answer is reported as that question's label: the one free-text result
             // observed came back through the ordinary `"<q>"="<answer>"` pair, so this stays inside
             // the captured contract rather than inventing a second reply shape.

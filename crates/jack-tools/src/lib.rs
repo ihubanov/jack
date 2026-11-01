@@ -431,6 +431,7 @@ mod webfetch;
 mod websearch;
 mod write;
 
+pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};
 #[cfg(unix)]
 pub use bash::kill_live_children;
 pub use bash::stop_shell_group;
@@ -444,7 +445,6 @@ pub use description::{
     Dedicated, DescriptionEnv, ENTER_WORKTREE_DESCRIPTION, EXIT_WORKTREE_DESCRIPTION,
 };
 pub use edit::Edit;
-pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{
     Checkpoint, ContentHash, FileHistory, FileVersion, RestoreReport, SessionHistory,
