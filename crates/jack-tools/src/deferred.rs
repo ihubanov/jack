@@ -1248,7 +1248,7 @@ mod tests {
 
         // The other direction: a catalogue read BEFORE the arming call registers the loader
         // retracts it, which is exactly why every launch path syncs after arming.
-        let before_arming: BTreeSet<String> = ["Bash", "Read"]
+        let before_arming: BTreeSet<String> = ["Bash", "Read", "pdf_merge"]
             .iter()
             .map(|name| (*name).to_string())
             .collect();
