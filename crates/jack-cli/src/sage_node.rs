@@ -1301,7 +1301,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // `SAGE_RERANK_*` once at boot. The embedder is the opposite (Jack's client wire), which is
     // why it starts after. Starting a reranker must never block the node: a failure is reported
     // and the node boots with `SAGE_RERANK_ENABLED=0`.
-    let mut rerank: Option<RerankTarget> = None;
+    // Assigned on both paths below (start → `start_rerank`, attach → `adopt_rerank`), so the
+    // binding has no dead `None` initialiser for clippy to flag.
+    let rerank: Option<RerankTarget>;
     if !already_running {
         if addr_answers(&home) {
             return Err(format!(
