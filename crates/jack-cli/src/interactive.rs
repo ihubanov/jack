@@ -678,6 +678,14 @@ pub async fn run_interactive(
     // #247: the policy engine, wrapped so a `Decision::Ask` escalates to the open TUI instead of
     // failing closed. The ask channel is serviced by the driver loop below (`ask_rx`).
     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
+    // #431: the same bridge shape for `AskUserQuestion`, in its own channel and its own modal slot,
+    // so a model-authored question can never be answered by the permission prompt's keys (or vice
+    // versa). The tool holds the sender; the driver loop below renders and answers it.
+    let (question_tx, mut question_rx) =
+        tokio::sync::mpsc::unbounded_channel::<QuestionRequest>();
+    let interviewer: jack_tools::Interviewer = Arc::new(UiAsker {
+        questions: question_tx,
+    });
     // #255: the engine carries the launch's permission mode. The LIVE bypass (`shift+tab`, T-40)
     // stays a separate OUTER toggle, so the inner engine is built with the requested NON-bypass
     // mode — a bypass mode there would make the live toggle inert (both sides allow-all).
@@ -992,6 +1000,7 @@ pub async fn run_interactive(
                 reports_inbox.clone(),
                 config_home.join("jobs").join(&plan.id),
             ))),
+            interviewer: Some(Arc::clone(&interviewer)),
         }),
     );
     // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
@@ -1268,6 +1277,32 @@ pub async fn run_interactive(
                     if let Some(choice) = modal_ui.apply_rewind_key(k) {
                         return ModalRoute::Resolved(InputEvent::RewindResolved { choice });
                     }
+                }
+                return ModalRoute::Consumed;
+            }
+            // #431: the `AskUserQuestion` dialog. Its own verbs, so it never borrows the permission
+            // prompt's keys: ↑/↓ move, Tab/→ and shift+Tab/← page between questions, Enter selects
+            // or toggles, Esc declines. `Receive` here is deliberate: unlike the permission dialog,
+            // a question has no deny decision, so a key with no meaning is swallowed.
+            if modal_ui.modal_is_question() {
+                use jack_tui::QuestionKey;
+                let key = match code {
+                    crossterm::event::KeyCode::Up => Some(QuestionKey::Up),
+                    crossterm::event::KeyCode::Down => Some(QuestionKey::Down),
+                    crossterm::event::KeyCode::Right => Some(QuestionKey::Next),
+                    crossterm::event::KeyCode::Left => Some(QuestionKey::Back),
+                    crossterm::event::KeyCode::Tab
+                        if mods.contains(crossterm::event::KeyModifiers::SHIFT) =>
+                    {
+                        Some(QuestionKey::Back)
+                    }
+                    crossterm::event::KeyCode::Tab => Some(QuestionKey::Next),
+                    crossterm::event::KeyCode::Enter => Some(QuestionKey::Select),
+                    crossterm::event::KeyCode::Esc => Some(QuestionKey::Cancel),
+                    _ => None,
+                };
+                if let Some(outcome) = key.and_then(|k| modal_ui.apply_question_key(k)) {
+                    return ModalRoute::Resolved(InputEvent::QuestionResolved { outcome });
                 }
                 return ModalRoute::Consumed;
             }
@@ -1681,6 +1716,12 @@ pub async fn run_interactive(
                 // the dialog.
                 let mut pending_ask: Option<tokio::sync::oneshot::Sender<PermissionDecision>> =
                     None;
+                // #431: the reply channel for an in-flight `AskUserQuestion`, parked by the question
+                // arm and answered by the `rx` arm when a keystroke resolves the question dialog.
+                // Separate from `pending_ask` so the two dialogs can never answer each other.
+                let mut pending_question: Option<
+                    tokio::sync::oneshot::Sender<jack_tui::QuestionOutcome>,
+                > = None;
                 turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
                 let outcome = loop {
                     tokio::select! {
@@ -1716,6 +1757,30 @@ pub async fn run_interactive(
                             ui.render_permission(&ask.request);
                             pending_ask = Some(ask.reply);
                         }
+                        // #431: the model asked the human a question. Same park-and-answer shape
+                        // as the permission ask, on its own slot and its own channel.
+                        Some(question) = question_rx.recv(), if pending_question.is_none() => {
+                            let dialogs: Vec<jack_tui::DialogQuestion> = question
+                                .questions
+                                .iter()
+                                .map(|q| jack_tui::DialogQuestion {
+                                    question: q.question.clone(),
+                                    header: q.header.clone(),
+                                    options: q
+                                        .options
+                                        .iter()
+                                        .map(|o| jack_tui::DialogChoice {
+                                            label: o.label.clone(),
+                                            description: o.description.clone(),
+                                            preview: o.preview.clone(),
+                                        })
+                                        .collect(),
+                                    multi_select: q.multi_select,
+                                })
+                                .collect();
+                            ui.render_question(dialogs);
+                            pending_question = Some(question.reply);
+                        }
                         ev = rx.recv() => match ev {
                             Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => {
                                 // Fail CLOSED if the session ends with a prompt unanswered, so the
@@ -1723,6 +1788,10 @@ pub async fn run_interactive(
                                 if let Some(reply) = pending_ask.take() {
                                     ui.clear_dialog();
                                     let _ = reply.send(PermissionDecision::Deny { feedback: None });
+                                }
+                                if let Some(reply) = pending_question.take() {
+                                    ui.clear_question();
+                                    let _ = reply.send(jack_tui::QuestionOutcome::Declined);
                                 }
                                 // #371: Esc/Ctrl-C ends the lead's turn AND reaches every
                                 // foreground child it started and every tool call those children
@@ -1746,6 +1815,13 @@ pub async fn run_interactive(
                                 if let Some(reply) = pending_ask.take() {
                                     ui.clear_dialog();
                                     let _ = reply.send(decision);
+                                }
+                            }
+                            // #431: the question dialog was answered — release the asking tool.
+                            Some(InputEvent::QuestionResolved { outcome }) => {
+                                if let Some(reply) = pending_question.take() {
+                                    ui.clear_question();
+                                    let _ = reply.send(outcome);
                                 }
                             }
                             // #252: a prompt submitted while the turn runs is QUEUED, not ignored.
@@ -2024,6 +2100,9 @@ pub async fn run_interactive(
             // A permission resolution is only meaningful inside the ask arm, which reads it directly;
             // one arriving at the top of the loop is stray (the dialog was not open).
             InputEvent::PermissionResolved { .. } => {}
+            // #431: likewise for a question resolution — the question arm consumes it while the
+            // dialog is open, so this is the stray case.
+            InputEvent::QuestionResolved { .. } => {}
             // T-41: the human answered the permissive-mode opt-in. On an affirmative answer the
             // engine flag flips (allow-all), the one-time state is remembered, and the badge follows;
             // a cancel leaves the session exactly as it was — the badge never claimed `bypass`.
@@ -2580,6 +2659,63 @@ struct AskRequest {
     request: jack_tui::PermissionRequest,
     /// The channel the resolved [`PermissionDecision`] travels back on.
     reply: tokio::sync::oneshot::Sender<PermissionDecision>,
+}
+
+/// One `AskUserQuestion` (#431): the model asked the human something, so the UI loop must render the
+/// question, collect the answer, and reply. The mirror of [`AskRequest`] on its own channel — the
+/// question dialog and the permission dialog share the *bridge shape*, never the slot.
+struct QuestionRequest {
+    /// The questions, already validated and lifted out of the model's JSON by jack-tools.
+    questions: Vec<jack_tools::Question>,
+    /// The channel the human's outcome travels back on (`Answered`, `Declined`, or `FreeText`).
+    reply: tokio::sync::oneshot::Sender<jack_tui::QuestionOutcome>,
+}
+
+/// The interactive [`jack_tools::Asker`] (#431): hands the model's question to the driver loop over a
+/// channel and awaits the human's answer.
+///
+/// Exactly [`UiEngine`]'s shape — an unbounded sender and a oneshot — because the two bridges solve
+/// the same problem: a tool runs on a turn thread and must block on a human, while
+/// `run_interactive`'s loop owns the terminal. A dropped channel means no human can be reached, so
+/// the ask resolves to `None` (declined) rather than an invented answer.
+struct UiAsker {
+    questions: tokio::sync::mpsc::UnboundedSender<QuestionRequest>,
+}
+
+#[async_trait]
+impl jack_tools::Asker for UiAsker {
+    async fn ask(&self, questions: Vec<jack_tools::Question>) -> Option<jack_tools::Answer> {
+        // Keep the question texts: a free-text answer is reported against the question it answers,
+        // and the loop's outcome carries only an index.
+        let texts: Vec<String> = questions
+            .iter()
+            .map(|question| question.question.clone())
+            .collect();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if self
+            .questions
+            .send(QuestionRequest { questions, reply })
+            .is_err()
+        {
+            return None;
+        }
+        match answer.await {
+            Ok(jack_tui::QuestionOutcome::Answered(selections)) => Some(jack_tools::Answer {
+                selections,
+            }),
+            // A free-text answer is reported as that question's label: the one free-text result
+            // observed came back through the ordinary `"<q>"="<answer>"` pair, so this stays inside
+            // the captured contract rather than inventing a second reply shape.
+            Ok(jack_tui::QuestionOutcome::FreeText { index, text }) => {
+                let question = texts.get(index).cloned().unwrap_or_default();
+                Some(jack_tools::Answer {
+                    selections: vec![(question, vec![text])],
+                })
+            }
+            // Esc, a closed loop, or a dropped reply: the human gave no answer.
+            _ => None,
+        }
+    }
 }
 
 /// The interactive permission engine (#247): wraps the policy engine and turns a policy
@@ -3291,6 +3427,10 @@ struct SessionRunner {
     /// #431: supervision for `run_in_background` shell jobs. Wired for the interactive session, so
     /// a finished command wakes an idle lead the same way a finished subagent does.
     background: Option<Arc<dyn jack_tools::BackgroundShells>>,
+    /// #431: the human this session can ask — installed once at session start because the asker's
+    /// channel lives as long as the session, unlike the per-turn `live_output` slot. `None` only in
+    /// a test runner built without one, where `AskUserQuestion` refuses exactly as it does on `-p`.
+    interviewer: Option<jack_tools::Interviewer>,
 }
 
 #[async_trait]
@@ -3319,6 +3459,7 @@ impl ToolRunner for SessionRunner {
             allowed_roots: self.allowed_roots.clone(),
             output,
             background: self.background.clone(),
+            interviewer: self.interviewer.clone(),
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {
@@ -3457,6 +3598,8 @@ mod tests {
                 live_output: Arc::new(std::sync::Mutex::new(None)),
                 // The dialog test runs in a turn with no shell supervisor wired.
                 background: None,
+                // #431: this test drives the permission dialog only; no question is asked here.
+                interviewer: None,
             }),
         );
 
@@ -3558,6 +3701,7 @@ mod tests {
                 live_output: slot,
                 // This witness drives the sink directly; no shell supervisor is involved.
                 background: None,
+                interviewer: None,
             }
         }
 

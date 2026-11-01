@@ -467,6 +467,12 @@ pub enum InputEvent {
         /// The checkpoint to restore, or `Cancel`.
         choice: RewindChoice,
     },
+    /// The open **`AskUserQuestion` dialog** was resolved by a keystroke (#431): carries the human's
+    /// [`QuestionOutcome`] to the driver, which hands it back to the tool that asked.
+    QuestionResolved {
+        /// The answers, a decline, or a free-text reply.
+        outcome: QuestionOutcome,
+    },
     /// The **permissive-mode opt-in dialog** was resolved by a keystroke (T-41). `accepted: true`
     /// means the human confirmed entering the most permissive mode (`bypassPermissions`); `false`
     /// cancels and the session stays in its current mode.
