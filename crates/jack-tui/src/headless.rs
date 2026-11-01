@@ -220,6 +220,9 @@ impl HeadlessUi {
             | UiEvent::AgentToolOutput { .. }
             | UiEvent::AgentRoundFinished { .. }
             | UiEvent::AgentFinished { .. }
+            // #433: no per-agent tree in the stream-json vocabulary; the child's outcome is still
+            // `AgentFinished`.
+            | UiEvent::AgentSettled { .. }
             | UiEvent::Notice { .. }
             // #433: `TurnSettled` is the interactive working-row seam; the stream-json
             // vocabulary has no per-turn settle frame, so a `-p` run invents none.
@@ -289,6 +292,9 @@ impl HeadlessUi {
             | UiEvent::AgentToolOutput { .. }
             | UiEvent::AgentRoundFinished { .. }
             | UiEvent::AgentFinished { .. }
+            // #433: no live row and no per-agent tree in either headless sink; the child's
+            // outcome still arrives as `AgentFinished`.
+            | UiEvent::AgentSettled { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()
