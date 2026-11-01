@@ -153,6 +153,12 @@ pub(crate) const READ_TEMPLATE: &str = include_str!("descriptions/Read.txt");
 pub(crate) const EDIT_TEMPLATE: &str = include_str!("descriptions/Edit.txt");
 /// The static `WebSearch` scaffold, with the `{{current_month_year}}` slot (#316).
 pub(crate) const WEBSEARCH_TEMPLATE: &str = include_str!("descriptions/WebSearch.txt");
+/// The captured `EnterWorktree` description, embedded here so there is ONE copy: the tool itself
+/// lives in `jack-cli` (it needs that crate's worktree state), and it reads these bytes rather
+/// than re-embedding them (#431).
+pub const ENTER_WORKTREE_DESCRIPTION: &str = include_str!("descriptions/EnterWorktree.txt");
+/// The captured `ExitWorktree` description, embedded here for the same one-copy reason (#431).
+pub const EXIT_WORKTREE_DESCRIPTION: &str = include_str!("descriptions/ExitWorktree.txt");
 
 /// The command list in the captured dedicated-tools block (rebuilt when a tool is absent).
 const CAPTURED_COMMAND_LIST: &str =

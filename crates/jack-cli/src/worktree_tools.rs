@@ -43,14 +43,13 @@ pub const ENTER_WORKTREE: &str = "EnterWorktree";
 /// The name the model calls to leave it (captured).
 pub const EXIT_WORKTREE: &str = "ExitWorktree";
 
-/// The captured model-facing text, verbatim (see the module docs). `include_str!`, not
-/// `jack-tools`' `descriptions` module: that module is private to its crate, and Jack's voice row
-/// in `ops/tool-voice-substitutions.json` is what makes this the SHIPPED text rather than the
-/// reference's own worktree root.
-const ENTER_DESCRIPTION: &str = include_str!("../../jack-tools/src/descriptions/EnterWorktree.txt");
+/// The captured model-facing text, verbatim (see the module docs). Re-exported from `jack-tools`
+/// rather than embedded again: the capture check (`ops/tool-descriptions-gate.py`) requires an
+/// `include_str!` under `crates/jack-tools/src`, and one copy keeps this text from drifting.
+const ENTER_DESCRIPTION: &str = jack_tools::ENTER_WORKTREE_DESCRIPTION;
 
 /// The captured model-facing text, verbatim (see the module docs).
-const EXIT_DESCRIPTION: &str = include_str!("../../jack-tools/src/descriptions/ExitWorktree.txt");
+const EXIT_DESCRIPTION: &str = jack_tools::EXIT_WORKTREE_DESCRIPTION;
 
 /// The longest total name the capture allows (it says "max 64 chars total").
 const MAX_NAME_CHARS: usize = 64;
