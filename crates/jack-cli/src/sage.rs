@@ -1307,6 +1307,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         call_id: "sage-board".into(),
         allowed_roots: Vec::new(),
         output: None,
+        background: None,
     };
     let Some(handle) = set.get(tool) else {
         return json!({
@@ -1520,6 +1521,7 @@ mod tests {
             call_id: "sage-recall-witness".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 

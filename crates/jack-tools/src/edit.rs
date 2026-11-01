@@ -174,6 +174,7 @@ mod tests {
             call_id: "edit-test".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 

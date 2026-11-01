@@ -362,14 +362,37 @@ pub struct SpawnHandle {
     pub id: String,
     /// The short description carried from the `Agent` invocation.
     pub description: String,
+    /// What kind of background work this is (#431). A shell job reports through the same channel
+    /// and the same fold as a subagent, so its notification has to name the right thing.
+    pub kind: SpawnKind,
+}
+
+/// The kind of background work a [`SpawnHandle`] names (#431).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpawnKind {
+    /// A `run_in_background` `Agent` call.
+    #[default]
+    Subagent,
+    /// A `run_in_background` `Bash` job.
+    Shell,
 }
 
 impl SpawnHandle {
-    /// Build a handle from an id and the invocation's description.
+    /// Build a handle for a background **subagent** from an id and the invocation's description.
     pub fn new(id: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             description: description.into(),
+            kind: SpawnKind::Subagent,
+        }
+    }
+
+    /// Build a handle for a background **shell job** (#431).
+    pub fn shell(id: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            description: description.into(),
+            kind: SpawnKind::Shell,
         }
     }
 }
@@ -512,6 +535,11 @@ pub const SPAWNED_MARKER: &str = "Spawned background subagent";
 /// [`TranscriptEvent::Reported`] (#328).
 pub const REPORT_MARKER: &str = "[background subagent";
 
+/// The visible marker that prefixes a finished **background shell job**'s folded report (#431).
+/// Same fold, same wake, same attribution — only the noun differs, because the lead has to know
+/// whether the thing that finished was a teammate or a command.
+pub const SHELL_REPORT_MARKER: &str = "[background shell";
+
 /// The visible marker that prefixes the resume note folded when a session's in-process teammates
 /// ended with a restart (#253). Display text only: the typed [`TranscriptEvent::TeamsEnded`]
 /// record beside it is the idempotence guard (#328). The text is the legacy guard for transcripts
@@ -531,9 +559,13 @@ impl CompletionNotification {
     #[must_use]
     pub fn folded(&self, fold: ReportFold) -> String {
         let status = if self.is_error { "failed" } else { "completed" };
+        let marker = match self.handle.kind {
+            SpawnKind::Subagent => REPORT_MARKER,
+            SpawnKind::Shell => SHELL_REPORT_MARKER,
+        };
         format!(
             "{} {} (\"{}\") {status}]\n{}",
-            REPORT_MARKER,
+            marker,
             self.handle.id,
             self.handle.description,
             fold.fold(&self.report)
@@ -638,6 +670,12 @@ impl ReportLog {
         let record = serde_json::json!({
             "id": notification.handle.id,
             "description": notification.handle.description,
+            // #431: a resumed session must attribute a shell job's report as one. Records written
+            // before this field existed carry no `kind` and decode as subagents.
+            "kind": match notification.handle.kind {
+                SpawnKind::Subagent => "subagent",
+                SpawnKind::Shell => "shell",
+            },
             "report": notification.report,
             "is_error": notification.is_error,
         });
@@ -664,11 +702,16 @@ impl ReportLog {
 
 fn decode_report(line: &str) -> Option<CompletionNotification> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let id = value.get("id")?.as_str()?.to_owned();
+    let description = value.get("description")?.as_str()?.to_owned();
+    // #431: `kind` is optional so a record written before it existed still decodes — as the
+    // subagent it was written as.
+    let handle = match value.get("kind").and_then(|k| k.as_str()) {
+        Some("shell") => SpawnHandle::shell(id, description),
+        _ => SpawnHandle::new(id, description),
+    };
     Some(CompletionNotification {
-        handle: SpawnHandle::new(
-            value.get("id")?.as_str()?.to_owned(),
-            value.get("description")?.as_str()?.to_owned(),
-        ),
+        handle,
         report: value.get("report")?.as_str()?.to_owned(),
         is_error: value.get("is_error")?.as_bool()?,
     })

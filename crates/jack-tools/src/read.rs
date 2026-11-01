@@ -248,6 +248,7 @@ mod tests {
             call_id: "read-test".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 

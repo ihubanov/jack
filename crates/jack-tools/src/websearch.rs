@@ -416,6 +416,7 @@ mod tests {
             call_id: "ws".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 

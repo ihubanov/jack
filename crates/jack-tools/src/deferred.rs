@@ -1500,6 +1500,7 @@ mod tests {
             call_id: "c".into(),
             allowed_roots: vec![],
             output: None,
+            background: None,
         };
         let out = tool
             .call(serde_json::json!({ "query": "split a pdf" }), &ctx)

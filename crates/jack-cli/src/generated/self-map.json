@@ -142,6 +142,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/background_shell_431.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
@@ -195,6 +199,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/background_relay_306.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/background_shell_431.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",

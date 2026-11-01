@@ -1098,7 +1098,12 @@ async fn prepare(
     // because the deny gate's bypass rule must agree with the engine's.
     let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(mode, allowed_tools));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
-    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
+    // #431: the background-shell seam's cell. Filled below, once the session's task registry and
+    // report channel exist — the runner is built before them on this rail.
+    let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =
+        Arc::new(OnceLock::new());
+    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec())
+        .with_background(Arc::clone(&shell_jobs));
 
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
@@ -1221,6 +1226,15 @@ async fn prepare(
         let wake = Arc::clone(&relay_wake);
         tasks.on_change(move || wake.notify_one());
     }
+    // #431: a `run_in_background` Bash job is supervised by the SAME registry and report channel
+    // as a background subagent — one wake, one fold, either kind of finished work. The `-p` driver
+    // keeps the process alive while the registry has a live entry (below), so a running job holds
+    // the run open exactly as a running child does. Output goes under this session's own directory.
+    let _ = shell_jobs.set(Arc::new(crate::shell_jobs::ShellJobs::new(
+        tasks.clone(),
+        channel.clone(),
+        config_home.join("jobs").join(&plan.id),
+    )) as Arc<dyn jack_tools::BackgroundShells>);
     // #306 S2: the one PRODUCTION caller of `mark_stalled`. Silence produces no registry wake, so
     // the headless wait loop cannot surface a stall by itself; a timer asks the two-clock
     // predicate. `-p` writes its transcript/answer on stdout, so a stall is a stderr notice (and a
@@ -1825,6 +1839,7 @@ impl ToolRunner for McpRunner {
                             // #319: `McpRunner` carries no sink — the interactive runner is the
                             // one that holds `live_output` and forwards it for built-in calls.
                             output: None,
+                            background: None,
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -1846,6 +1861,7 @@ impl ToolRunner for McpRunner {
                 call_id: call_id.to_string(),
                 allowed_roots: self.permitted.allowed_roots.clone(),
                 output: None,
+                background: None,
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -1887,6 +1903,11 @@ pub(crate) struct PermittedRunner {
     cwd: PathBuf,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
+    /// #431: the background-shell seam, resolved after this runner is built (the session's task
+    /// registry and report channel are assembled further down the rail). An empty cell means this
+    /// session has no supervision, and a `run_in_background` call is refused rather than run in
+    /// the foreground.
+    background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
 }
 
 impl PermittedRunner {
@@ -1902,7 +1923,17 @@ impl PermittedRunner {
             runtime,
             cwd,
             allowed_roots,
+            background: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// #431: hand this runner the shared cell the session fills once its registry and channel
+    /// exist. Cloning the `Arc` is what lets the assembly order stay the readable one.
+    pub(crate) fn with_background(
+        self,
+        background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
+    ) -> Self {
+        Self { background, ..self }
     }
 }
 
@@ -1915,6 +1946,7 @@ impl ToolRunner for PermittedRunner {
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
             output: None,
+            background: self.background.get().cloned(),
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -2525,9 +2557,9 @@ mod engine_tests {
             call_id: "t43".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
-
     /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
     /// registered never reaches permission evaluation — the registry refuses it as
     /// "No such tool available" — so it cannot latch plan approval.
@@ -2831,9 +2863,9 @@ mod tool_result_tests {
             call_id: "turn-test".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
-
     /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.
     async fn read_and_map(path: &Path) -> ToolOutput {
         let cwd = path.parent().unwrap();

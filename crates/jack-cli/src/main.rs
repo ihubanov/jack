@@ -103,6 +103,10 @@ mod herdr_launch;
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
 mod subagents;
+// #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
+// dispatch seam is compiled with the turn that fills its cell.
+#[cfg(feature = "live-transport")]
+mod shell_jobs;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
 /// string. Legacy vendor-model fallbacks are not consulted (#153 class 2).
@@ -1930,6 +1934,7 @@ async fn invoke_tool(
         call_id: "invoke-tool".into(),
         allowed_roots: add_dir.to_vec(),
         output: None,
+        background: None,
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {
