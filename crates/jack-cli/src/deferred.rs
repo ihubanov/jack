@@ -692,7 +692,7 @@ mod tests {
             "the --debug preload line is not written for the turn: {lines:#?}"
         );
         let mut checked = 0usize;
-        for line in matching {
+        for line in &matching {
             let start = line
                 .find("loaded=[")
                 .expect("a preload line carries loaded=[")
