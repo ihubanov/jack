@@ -1769,7 +1769,11 @@ mod tests {
             continued > folded,
             "most steps continue the same fold (folded={folded}, continued={continued})"
         );
-        assert_eq!(cache.folds(&main_thread()), folded, "the counter counts real folds only");
+        assert_eq!(
+            cache.folds(&main_thread()),
+            folded,
+            "the counter counts real folds only"
+        );
     }
 
     /// A fold at `budget`/`tail_count` with the token trim off — the behaviour the policy tests

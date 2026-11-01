@@ -3412,7 +3412,9 @@ impl Agent {
                 ));
             }
         }
-        match jack_dynmem::fold_history(thread, messages, tokens, limits, estimate, prefix, &mut cache) {
+        match jack_dynmem::fold_history(
+            thread, messages, tokens, limits, estimate, prefix, &mut cache,
+        ) {
             jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
                 // #201 stable-prefix invariant: the emitted block must be the cache's OWN bytes —
                 // the seam the per-request delta is filtered against — and a fold that reuses a
