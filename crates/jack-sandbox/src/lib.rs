@@ -55,8 +55,14 @@ pub struct SandboxSpec {
     /// Hosts a tool may reach when [`Self::allow_network`] is `true` (#355).
     ///
     /// **The empty list is not "deny all" — it is "no host policy", i.e. today's behaviour.**
-    /// A non-empty list narrows egress to those hosts (exact, or a dot-anchored subdomain) at the
-    /// **client plane**: the process that makes the request refuses a host it was not granted.
+    /// A non-empty list expresses intent to narrow egress to those hosts (exact, or a
+    /// dot-anchored subdomain) at the **client plane**: the process that makes the request would
+    /// refuse a host it was not granted.
+    ///
+    /// **Nothing shipped sets this list, and no client consults it yet** (#355). It is policy
+    /// data plus a predicate ([`Reach::permits_host`]) waiting for a caller; until one is wired,
+    /// a non-empty list changes no behaviour. The `Bash` tool leaves it empty and asks for
+    /// `allow_network: false`, which denies sockets at the kernel.
     ///
     /// It is deliberately **not** a kernel-level host filter. seccomp matches syscalls and their
     /// scalar arguments, never hostnames, so a confined child that opens its own socket is bound
@@ -70,7 +76,8 @@ pub struct SandboxSpec {
 ///
 /// Derived from the spec rather than assumed from `allow_network`, because one bool cannot express
 /// the three cases that exist in reality: no sockets at all, sockets with no host policy, and
-/// sockets narrowed at the client plane while the kernel still permits a raw one.
+/// sockets a client-plane caller would narrow to named hosts while the kernel still permits a raw
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reach", rename_all = "snake_case")]
 pub enum Reach {
@@ -78,12 +85,15 @@ pub enum Reach {
     None,
     /// Sockets open with **no host policy** — unconstrained, as before #355.
     Unconstrained,
-    /// Sockets open, and the **client plane** refuses hosts outside `hosts`.
+    /// Sockets open, and a **client-plane** caller that consults [`Reach::permits_host`] would
+    /// refuse hosts outside `hosts`.
     ///
     /// The kernel plane is unchanged: a child that opens its own socket reaches anywhere. That
-    /// residue is stated by [`Reach::residue`] and belongs in any report of this mode.
+    /// residue is stated by [`Reach::residue`] and belongs in any report of this mode. No caller
+    /// is wired yet (#355), so this mode describes policy data rather than enforced egress, and
+    /// nothing shipped sets `allow_hosts`.
     HostsOnly {
-        /// The hosts the client plane will attempt.
+        /// The hosts a client-plane caller would be allowed to reach.
         hosts: Vec<String>,
     },
 }
@@ -125,11 +135,13 @@ impl Reach {
 
     /// Whether a **client-plane** caller may dial `host` under this reach (#355).
     ///
-    /// This is the enforcement point the host allow-list actually has: seccomp matches syscalls
-    /// and their scalar arguments, never hostnames, so a process that honours this predicate is
-    /// narrowed and one that ignores it is not. `None` denies by construction, `Unconstrained`
-    /// keeps today's behaviour, and `HostsOnly` allows an exact host or a dot-anchored subdomain —
-    /// the same rule as the egress guard's [`egress::is_denylisted`].
+    /// This is the only point at which a host allow-list would be enforced: seccomp matches
+    /// syscalls and their scalar arguments, never hostnames, so a process that honours this
+    /// predicate is narrowed and one that ignores it is not. **No caller consults it yet**
+    /// (#355) — it is the predicate a future client must use, not a guarantee in force.
+    /// `None` denies by construction, `Unconstrained` keeps today's behaviour, and `HostsOnly`
+    /// allows an exact host or a dot-anchored subdomain — the same rule as the egress guard's
+    /// [`egress::is_denylisted`].
     #[must_use]
     pub fn permits_host(&self, host: &str) -> bool {
         match self {
@@ -154,8 +166,8 @@ impl Reach {
                 "reach=unconstrained (network on, no host policy — as before #355)".into()
             }
             Reach::HostsOnly { hosts } => format!(
-                "reach=hosts-only (client-plane allow-list [{}], honoured by a caller that \
-                 consults `permits_host`; residue: {})",
+                "reach=hosts-only (client-plane allow-list [{}]; no caller consults \
+                 `permits_host` yet, so nothing is narrowed today; residue: {})",
                 hosts.join(","),
                 self.residue()
             ),
@@ -481,8 +493,9 @@ mod tests {
         );
     }
 
-    /// The client plane is the ONLY place a host list bites, so its predicate is the mechanism —
-    /// and it must not over- or under-match.
+    /// The client plane is the ONLY place a host list could bite, so its predicate is the
+    /// mechanism — and it must not over- or under-match, or the caller that eventually wires it
+    /// inherits the bug.
     #[test]
     fn permits_host_is_exact_or_dot_anchored_subdomain() {
         let spec = SandboxSpec {

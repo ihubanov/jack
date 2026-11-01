@@ -87,9 +87,10 @@ running bare. Where the kernel denies unprivileged user namespaces the
 namespace layer (and with it network denial) stays off while Landlock and seccomp still apply; there
 is no macOS or Windows backend, and asking for confinement there refuses to run rather than running
 bare. Network reach is reported separately from the layers: `allow_network: false` denies sockets at
-the kernel, while a non-empty host allow-list (`allow_hosts`, #355) narrows egress at the **client
-plane** only — a child that opens its own socket still reaches any address. The tool result states
-that residue rather than implying a filter the kernel cannot apply.
+the kernel, which is what the `Bash` tool asks for, so a confined command has no network. A host
+allow-list (`allow_hosts`, #355) exists as policy data, and `jack-sandbox` can report the resulting
+reach mode — but **no client consults the list yet**, and nothing shipped sets it, so it narrows no
+egress today. Wiring a caller to honour it is tracked on #355.
 
 ## Read in this order
 
