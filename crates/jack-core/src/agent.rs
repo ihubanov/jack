@@ -279,6 +279,20 @@ pub trait TurnObserver: Send + Sync {
     ///
     /// Defaulted to a no-op so observers that do not draw a status row compile unchanged.
     fn usage(&self, _input_tokens: u32, _output_tokens: u32) {}
+    /// The model loop has **stopped**: this turn will ask the model nothing further. `ok` is
+    /// whether the loop returned a result rather than a provider error — not whether the turn
+    /// verified.
+    ///
+    /// Fired **before** the §13 turn-end memory capture, which is the last thing between the loop
+    /// and the caller and which talks to the SAGE bridge **synchronously**. That write can take as
+    /// long as the bridge takes, so a renderer that only learns "the turn is over" from the
+    /// caller's own finish event can sit on a live `Writing…` row — interrupt chord advertised,
+    /// reply not yet persisted — for the whole write (#433: the debug trace stopped at the memory
+    /// commit and the footer read `Writing… 170m`).
+    ///
+    /// Defaulted to a no-op: `-p` has no live row, and an observer that never draws the turn needs
+    /// nothing here.
+    fn turn_settled(&self, _ok: bool) {}
     /// §11.5 auto-dispatch (#303 S1): the turn-start decision, emitted before the first model
     /// call. `mode` is `off`/`always`/`judged`, `armed` says whether the directive is in this
     /// turn's system prompt, `score` is the judge's `p_yes` when one was asked, and `reason` is
@@ -1697,6 +1711,15 @@ impl Agent {
             phase.open();
         }
         let mut result = self.run_with_inner(messages, observer).await;
+        // #433: say "the loop has stopped" HERE, before anything below it. Everything left in
+        // this function is turn-end bookkeeping — and the §13 memory capture is a SYNCHRONOUS
+        // call into the SAGE bridge. A live renderer must not keep claiming a running turn while
+        // that write is in flight: the caller's finish event cannot arrive until this function
+        // returns, and the interrupt chord the footer advertises is only answered by the
+        // caller's loop, which is still waiting on it.
+        if let Some(observer) = observer {
+            observer.turn_settled(result.is_ok());
+        }
         // §7 (#305): this turn is over, so every loaded deferred tool ages by one — the eviction
         // clock is completed turns, not model calls, and it must tick even on a failed turn.
         if let Some(selector) = &self.selector {

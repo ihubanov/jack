@@ -382,6 +382,20 @@ pub enum UiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The core's model loop has stopped: this turn will ask the model nothing further (#433).
+    ///
+    /// Distinct from [`UiEvent::TurnFinished`], which carries the stop reason and can only be
+    /// emitted once the turn's reply has been persisted — and once the §13 turn-end memory write
+    /// has returned. That write is a **synchronous** call into the SAGE bridge and can take as
+    /// long as the bridge takes, so a renderer that waits for `TurnFinished` to stop drawing a
+    /// live turn can sit on `Writing…` with the interrupt chord advertised long after the core
+    /// stopped (measured: `Writing… 170m`, debug trace ended at the memory commit). A renderer
+    /// clears its live row on THIS event and still draws `TurnFinished`'s stop label when it
+    /// arrives.
+    TurnSettled {
+        /// The turn that settled.
+        turn: TurnId,
+    },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
     /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
     /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits

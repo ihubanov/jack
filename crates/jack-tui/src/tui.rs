@@ -5088,6 +5088,25 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .unwrap_or_default();
                 self.set_status(label);
             }
+            // #433: the core's model loop has stopped. Drop the live row NOW rather than waiting
+            // for `TurnFinished`, which cannot arrive until the caller has persisted the reply —
+            // and, before it, until the §13 turn-end memory write has returned from a
+            // synchronous SAGE call. Guarded on the turn id so a settle that arrives late can
+            // never clear a NEWER turn's row.
+            //
+            // The stop label is deliberately NOT set here: the cause is known only to the caller
+            // and travels with `TurnFinished`, which re-clears (idempotently) and labels.
+            UiEvent::TurnSettled { turn } => {
+                self.seal_thinking_block();
+                let mut working = self.working.lock().unwrap();
+                if working
+                    .as_ref()
+                    .is_some_and(|(live_turn, _)| *live_turn == turn)
+                {
+                    *working = None;
+                    *self.turn_started.lock().unwrap() = None;
+                }
+            }
             UiEvent::RunResult { .. } => {}
         }
         self.draw();
@@ -7126,6 +7145,41 @@ mod tests {
         assert!(
             !stopped.contains("Working\u{2026}"),
             "the working row must yield to the stop label:\n{stopped}"
+        );
+    }
+
+    /// #433 — the live row ends with the CORE's loop, not with the caller's finish event.
+    ///
+    /// `TurnFinished` can only be emitted once the caller has persisted the reply — and, before
+    /// that, once the §13 turn-end memory write has returned from a **synchronous** SAGE call. A
+    /// renderer waiting for it keeps `Working… · esc to interrupt` on screen while nothing runs
+    /// (field: `Writing… 170m`, the debug trace stopped at the memory commit). `TurnSettled`
+    /// clears the row on its own; a settle for a DIFFERENT turn must leave the live row alone.
+    #[tokio::test]
+    async fn turn_settled_clears_the_live_row_before_the_finish_event() {
+        let ui = TuiUi::new(TestBackend::new(70, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        assert!(
+            frame(&ui).contains("Working\u{2026}"),
+            "working row missing after TurnStarted:\n{}",
+            frame(&ui)
+        );
+        // A settle that names another turn is stale, not this turn's: the row stays.
+        ui.emit(UiEvent::TurnSettled { turn: 7 }).await;
+        assert!(
+            frame(&ui).contains("Working\u{2026}"),
+            "a stale settle must not clear a newer turn's row:\n{}",
+            frame(&ui)
+        );
+        ui.emit(UiEvent::TurnSettled { turn: 0 }).await;
+        let settled = frame(&ui);
+        assert!(
+            !settled.contains("Working\u{2026}") && !settled.contains("esc to interrupt"),
+            "the core's settle must end the live row (and its interrupt chord):\n{settled}"
+        );
+        assert!(
+            settled.contains("cmds"),
+            "the idle hints must be back once the turn settled:\n{settled}"
         );
     }
 

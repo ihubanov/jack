@@ -2082,6 +2082,14 @@ impl LiveObserver {
 }
 
 impl jack_core::TurnObserver for LiveObserver {
+    // #433: the core's loop has stopped. Tell the renderer NOW — it drops the live status row —
+    // instead of leaving `Writing…` up until the driver's `TurnFinished`, which the driver can
+    // only emit once `run_with` has returned: after the §13 turn-end memory write, a synchronous
+    // SAGE call with no bound on how long the bridge takes.
+    fn turn_settled(&self, _ok: bool) {
+        self.send(UiEvent::TurnSettled { turn: self.turn });
+    }
+
     fn text_delta(&self, text: &str) {
         self.send(UiEvent::AssistantTextDelta {
             turn: self.turn,

@@ -118,6 +118,67 @@ fn agent_with(capture: MemoryCapture, stub: SharedStub) -> Agent {
     .with_memory_capture(capture)
 }
 
+/// #433: the turn is over when the model loop stops, **not** when the SAGE bridge answers.
+///
+/// `SageMemorySink` reaches the node through a synchronous client, so this capture is the one
+/// call between the loop and the caller that can take unbounded time. A renderer or fleet
+/// observer that only learns "the turn is over" from the caller's finish event keeps a live
+/// `Writing…` row — and its `esc to interrupt` chord — up for the whole write (field: the footer
+/// read `Writing… 170m` and the debug trace ended at the memory commit). One shared log records
+/// both sides, so the ORDER is the assertion.
+#[tokio::test]
+async fn the_loop_settles_before_the_turn_end_memory_write() {
+    struct OrderSink(Arc<Mutex<Vec<&'static str>>>);
+    impl MemorySink for OrderSink {
+        fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+            self.0.lock().unwrap().push("write");
+            Ok(())
+        }
+
+        fn finish_turn(&self, _verified: bool) -> Result<TurnCommit, String> {
+            self.0.lock().unwrap().push("finish_turn");
+            Ok(TurnCommit::default())
+        }
+    }
+
+    struct OrderObserver(Arc<Mutex<Vec<&'static str>>>);
+    impl TurnObserver for OrderObserver {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn turn_settled(&self, ok: bool) {
+            assert!(ok, "a normal end settles with the loop's own ok bit");
+            self.0.lock().unwrap().push("settled");
+        }
+    }
+
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
+    let agent = agent_with(
+        MemoryCapture::new(Arc::new(OrderSink(Arc::clone(&log))), "project.test"),
+        stub,
+    );
+    let observer = OrderObserver(Arc::clone(&log));
+
+    let result = agent
+        .run_with(vec![user(REQUEST)], Some(&observer))
+        .await
+        .expect("turn");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(
+        seen.first(),
+        Some(&"settled"),
+        "the loop must settle BEFORE the turn-end capture: {seen:?}"
+    );
+    assert!(
+        seen.contains(&"finish_turn"),
+        "the capture must still run: {seen:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
     let stub = SharedStub::new(
