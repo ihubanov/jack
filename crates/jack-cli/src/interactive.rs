@@ -368,11 +368,13 @@ pub async fn run_interactive(
             match crate::subagents::Worktree::session(&cwd, &id) {
                 Ok(checkout) => {
                     // Still on the ordinary screen: the operator must SEE where the session went.
-                    eprintln!(
+                    // One line, so a pty gate can assert the announcement and the header together.
+                    let created = format!(
                         "jack: worktree {} (branch {})",
                         checkout.path().display(),
                         checkout.branch()
                     );
+                    eprintln!("{created}");
                     let root = checkout.path().to_path_buf();
                     (Some(checkout), root)
                 }

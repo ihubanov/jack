@@ -9505,18 +9505,17 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
 // the session starts and runs the session inside it.
 //
 // The launch is the whole subject, so both gates drive the SHIPPED binary under a real pty from a
-// scratch git repository, and assert on what the child did to that tree:
+// scratch git repository and assert on what the child did to that tree:
 //   1. `<repo>/.jack/worktrees/gate` exists, its `.git` is a gitdir pointer (a real linked
 //      worktree, not a copied directory) and it is on `jack-wt-<child pid>-gate` — a branch name
 //      only the launched child can choose;
-//   2. the session RUNS there: the header's branch segment is that branch, and the run cwd the
-//      session reports is the checkout — the launch's own cwd could satisfy neither;
+//   2. the session RUNS there: the header's branch segment is that branch. Trust is per DIRECTORY
+//      (#188) but a TTY launch DEFERS the trust question to the TUI (#202) and `main` resolved it
+//      for the repo, so the checkout is reached with the posture `main` already decided — the gate
+//      drives exactly that path (this was measured, not assumed: an earlier draft of this gate
+//      expected a refusal that never happens).
 //   3. outside a repository the launch REFUSES (exit 1, naming the flag and the reason) instead of
-//      silently running in the shared tree.
-//
-// Creation PRECEDES the screen grab: gate 2 observes the refusal of an untrusted checkout with no
-// alternate screen ever entered, yet the checkout on disk — the checkout is grown, the trust gate
-// refuses, and nothing is painted.
+//      silently running in the shared tree, and leaves no `.jack` tree behind.
 
 /// One gate's scratch git repository: `git init` + one commit, so `git worktree add` has a HEAD to
 /// branch from. `None` when this machine has no usable git — the gate then says it cannot measure
@@ -9574,7 +9573,7 @@ fn branch_at(dir: &std::path::Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// GATE — a `--worktree` launch grows the checkout before the screen, and the session runs in it.
+/// GATE — a `--worktree` launch grows the checkout and the session runs in it.
 #[test]
 fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     let _serial = pty_lock();
@@ -9584,11 +9583,9 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     };
     let base_url = serve_sse("ok");
     let home = temp_home();
-    trust_dir(&home, &repo);
+    trust_dir(&home, &repo); // the repo the launch starts in — what `main` decides trust from
     let checkout = repo.join(".jack").join("worktrees").join("gate");
 
-    // Launch 1: the repo is trusted, the checkout does not exist yet — so this launch is refused by
-    // the trust gate (per DIRECTORY, #188) and still proves the checkout was grown.
     let sess = Session::start_in_dir(&base_url, &home, &repo, &["--worktree", "gate"]);
     await_or_block!(
         sess.wait_until(|_| checkout.join(".git").is_file()),
@@ -9596,36 +9593,34 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
          interactive path",
         checkout.display()
     );
-    let code = sess.wait_exit_code(30);
-    assert_eq!(
-        code,
-        Some(1),
-        "the untrusted checkout launch must refuse with exit 1, got {code:?}\ngrid:\n{}",
-        sess.grid_text()
-    );
+    // The launch announcement is written BEFORE the screen grab, so it is on the pty already.
     assert!(
-        !contains(&sess.raw_bytes(), ALT_SCREEN.as_bytes()),
-        "the launch took the screen before the trust gate refused it — creation must precede the \
-         screen grab, not the other way round"
+        contains(&sess.raw_bytes(), checkout.to_string_lossy().as_bytes()),
+        "the launch did not announce the checkout it grew:\n{}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared on a --worktree launch"
     );
     let branch = branch_at(&checkout);
     assert!(
         branch.starts_with("jack-wt-") && branch.ends_with("-gate"),
         "the checkout is not on a Jack worktree branch: {branch:?}"
     );
-
-    // Launch 2: the checkout is trusted now, so the session BOOTS — and the header must name the
-    // checkout's branch, which only the launched child (running inside the checkout) can know.
-    trust_dir(&home, &checkout);
-    let sess = Session::start_in_dir(&base_url, &home, &repo, &["--worktree", "gate"]);
+    // The header is `jack · <model> · <cwd> · <branch>`, and BOTH halves must name the checkout:
+    // the path segment proves the session's cwd MOVED, and the branch (`jack-wt-<child pid>-gate`)
+    // proves it moved to a checkout this launch grew. Both are matched on the ANNOUNCEMENT-free
+    // grid, so the assertion reads what the TUI drew, not the stderr line above it. On the pre-fix
+    // binary there is no checkout; on a half-fix (checkout grown, session left in the repo) the
+    // header names the repo path and `main`, and this fails.
     await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared on the second (trusted) launch"
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.grid_rows().iter().any(|row| row.contains(&branch))),
-        "the session header does not name the worktree branch {branch:?} — the session did not \
-         run in its checkout\ngrid:\n{}",
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("/worktrees/gate") && grid.contains(&branch)
+        }),
+        "the session header does not name the checkout and its branch {branch:?} — the session \
+         did not run in its checkout\ngrid:\n{}",
         sess.grid_text()
     );
     sess.quit();
