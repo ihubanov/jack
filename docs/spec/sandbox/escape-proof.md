@@ -9,11 +9,15 @@ acceptance contract, and the escape classes its suite must attempt. It owes no r
 > Clean-room note: this page reproduces **no** reference behavior; it is the acceptance contract
 > for `jack-sandbox` (plan §5, §6.1, §6.3, §7-M2). "Not observed" here is correct — it is design.
 
-> **Not applied in the product yet (#428).** The Linux backend is implemented and its escape
-> suite is exercised against the crate, but no production path constructs `SandboxSpec` or calls
-> `LinuxSandbox`: the shell tool and every other spawned command run **unconfined**. Read this
-> page as the crate's acceptance contract, never as "executed commands are sandboxed today";
-> #428 closes when a real `Bash` tool call is confined.
+> **Applied to `Bash` commands on Linux, off by default (#428).** The shipped Linux bundle compiles
+> the backend in; `JACK_SANDBOX=1` (or `true`/`yes`/`on`) confines every `Bash` command to this
+> page's roots. Unset it and the spawn path is the pre-#428 one — commands run **unconfined**, and
+> that is the default. Layers can be individually inactive and the tool result names each one's
+> real state with its reason: the namespace layer (and, with it, network denial) stays off where
+> the kernel denies unprivileged user namespaces, Landlock is off below kernel 5.13, seccomp is
+> probed. There is **no macOS or Windows backend**: `JACK_SANDBOX=1` there refuses every call
+> rather than running bare. Network is all-or-nothing — a destination allow-list is not
+> implemented (#355).
 
 ---
 

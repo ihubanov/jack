@@ -78,9 +78,15 @@ or Windows artifact yet.
 
 ## Security
 
-The `jack-sandbox` crate implements and tests a Linux confinement backend (namespaces, Landlock,
-seccomp), but no production path applies it yet: the shell tool and every other spawned command
-run **unconfined**. Do not rely on sandboxing today.
+Command confinement is **opt-in and Linux-only**. `JACK_SANDBOX=1` (or `true`/`yes`/`on`) confines
+every command the `Bash` tool runs — mount/pid/net namespaces, Landlock over the session's roots,
+and seccomp syscall filtering — and the tool result names each layer's real state. It is **off by
+default**: unset, commands run unconfined. The release bundle compiles the backend in; a source
+build without the `linux-sandbox` feature (the default) refuses under `JACK_SANDBOX=1` instead of
+running bare. Where the kernel denies unprivileged user namespaces the
+namespace layer (and with it network denial) stays off while Landlock and seccomp still apply; there
+is no macOS or Windows backend, and asking for confinement there refuses to run rather than running
+bare. Network is all-or-nothing — a destination allow-list is not implemented (#355).
 
 ## Read in this order
 
