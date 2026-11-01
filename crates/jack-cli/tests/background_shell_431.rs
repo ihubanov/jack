@@ -92,12 +92,15 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     buf
 }
 
+/// The recorded lead requests, in arrival order, each with the instant it reached the server.
+type LeadLog = Arc<Mutex<Vec<(String, Duration)>>>;
+
 /// Serve the scripted gateway on loopback, recording each LEAD request body in order together
 /// with the instant it arrived (relative to the server's start).
-fn serve_gateway() -> (String, Arc<Mutex<Vec<(String, Duration)>>>) {
+fn serve_gateway() -> (String, LeadLog) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
-    let leads: Arc<Mutex<Vec<(String, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+    let leads: LeadLog = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&leads);
     let started = Instant::now();
     std::thread::spawn(move || {
