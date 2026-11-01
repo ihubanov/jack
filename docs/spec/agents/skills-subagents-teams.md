@@ -180,8 +180,8 @@ work only. The result makes this visible: a named spawn prefixes its folded repo
 on, and `SendMessage {to: name}` runs it again with the new message appended, so it resumes with
 its full context. The captured qualifier is *while running*; Jack continues a **finished**
 foreground child — a background child runs in this process with no inbound mailbox, and that case is
-not claimed. Only the `-p` surface advertises `SendMessage` (§3.2), so only there is a continue
-path; the interactive host's fresh-agent note is the whole cure on that surface.
+not claimed. Both live launch paths advertise `SendMessage` (§3.2) and share one spawn registry,
+so the continue path exists on `-p` and on an interactive session alike (#341).
 
 ### 2.3 Subagent transcript records
 
