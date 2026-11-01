@@ -316,14 +316,16 @@ async fn wait_for_task(
     timeout: Duration,
 ) -> Option<TaskEntry> {
     struct Wait {
-        /// `None` = not finished yet; `Some(entry)` = the answer (possibly "unknown id").
-        result: Mutex<Option<Option<TaskEntry>>>,
+        /// The terminal entry (or `None` for an unknown id). Read only when `done` is set.
+        entry: Mutex<Option<TaskEntry>>,
+        done: AtomicBool,
         waker: AtomicWaker,
         started: AtomicBool,
     }
 
     let wait = Arc::new(Wait {
-        result: Mutex::new(None),
+        entry: Mutex::new(None),
+        done: AtomicBool::new(false),
         waker: AtomicWaker::new(),
         started: AtomicBool::new(false),
     });
@@ -331,8 +333,8 @@ async fn wait_for_task(
         let wait = Arc::clone(&wait);
         move |cx: &mut std::task::Context<'_>| {
             wait.waker.register(cx.waker());
-            if let Some(done) = wait.result.lock_ok().take() {
-                return std::task::Poll::Ready(done);
+            if wait.done.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(wait.entry.lock_ok().clone());
             }
             if !wait.started.swap(true, Ordering::SeqCst) {
                 let wait = Arc::clone(&wait);
@@ -344,7 +346,8 @@ async fn wait_for_task(
                         let entry = tasks.snapshot().into_iter().find(|entry| entry.id == id);
                         let terminal = entry.as_ref().is_none_or(|entry| !entry.status.is_live());
                         if terminal || Instant::now() >= deadline {
-                            *wait.result.lock_ok() = Some(entry);
+                            *wait.entry.lock_ok() = entry;
+                            wait.done.store(true, Ordering::SeqCst);
                             wait.waker.wake();
                             return;
                         }
@@ -353,10 +356,11 @@ async fn wait_for_task(
                 });
             }
             // Re-check after registering and starting the monitor: the thread may already have
-            // finished between the take above and the registration.
-            match wait.result.lock_ok().take() {
-                Some(done) => std::task::Poll::Ready(done),
-                None => std::task::Poll::Pending,
+            // finished between the check above and the registration.
+            if wait.done.load(Ordering::SeqCst) {
+                std::task::Poll::Ready(wait.entry.lock_ok().clone())
+            } else {
+                std::task::Poll::Pending
             }
         }
     })
@@ -479,7 +483,7 @@ impl ToolRunner for TaskOutputRunner {
                 Duration::from_millis(timeout_ms as u64),
             )
             .await;
-            if let Some(Some(late)) = waited {
+            if let Some(late) = waited {
                 entry = late;
             }
         }
