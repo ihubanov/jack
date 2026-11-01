@@ -264,6 +264,44 @@ static RERANK_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 /// this is the one reason the record cannot be written on the spot.
 static RERANK_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
+/// #436: set once the interactive TUI owns the terminal. The reranker is probed from a background
+/// thread mid-turn, and a line written to stderr after the screen grab lands on the composer row —
+/// on a fresh install it overwrote what the user was typing (#436 p8082). While this is set those
+/// lines wait for the interactive loop to draw them on its status path instead.
+static SCREEN_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Reranker lines produced while the TUI owned the screen, waiting for the interactive loop to
+/// drain them: `(warn, line)`. `warn` marks a degraded tier worth attention.
+static SCREEN_NOTICES: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
+
+/// Note that the interactive TUI now owns the terminal (and, on exit, that it no longer does).
+#[cfg(feature = "tui")]
+pub(crate) fn set_screen_owned(owned: bool) {
+    SCREEN_OWNED.store(owned, Ordering::Relaxed);
+}
+
+/// Drain the lines emitted while the TUI owned the screen.
+#[cfg(feature = "tui")]
+pub(crate) fn take_screen_notices() -> Vec<(bool, String)> {
+    SCREEN_NOTICES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+/// Say one reranker lifecycle line. Before the TUI takes the screen this is the ordinary screen,
+/// as it has always been; after the grab stderr would corrupt the composer, so the line is queued
+/// for the interactive loop's status path instead.
+fn rerank_line(line: String, warn: bool) {
+    if SCREEN_OWNED.load(Ordering::Relaxed) {
+        if let Ok(mut q) = SCREEN_NOTICES.lock() {
+            q.push((warn, line));
+        }
+    } else {
+        eprintln!("{line}");
+    }
+}
+
 /// The URL + model this process hands the node it starts (`SAGE_RERANK_URL` / `SAGE_RERANK_MODEL`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RerankTarget {
@@ -1512,11 +1550,14 @@ fn start_rerank() -> Option<RerankTarget> {
                 url: server.url().to_string(),
                 model: server.model().to_string(),
             };
-            eprintln!(
-                "jack: reranker tier {} at {} ({})",
-                server.tier(),
-                server.url(),
-                server.report()
+            rerank_line(
+                format!(
+                    "jack: reranker tier {} at {} ({})",
+                    server.tier(),
+                    server.url(),
+                    server.report()
+                ),
+                false,
             );
             jack_provider::debug::log(&format!(
                 "jack-rerank: tier={} url={} model={} {}",
@@ -1529,10 +1570,13 @@ fn start_rerank() -> Option<RerankTarget> {
             // budget is `SAGE_RERANK_TIMEOUT_MS` (default 2000). Report, never raise blindly.
             let startup_ms = server.startup().as_millis();
             if startup_ms > 2000 {
-                eprintln!(
-                    "jack: the reranker took {startup_ms} ms to answer its first call (model load) \
-                     — steady-state requests are shorter; SAGE's timeout stays at its default \
-                     unless a measured p50 says otherwise"
+                rerank_line(
+                    format!(
+                        "jack: the reranker took {startup_ms} ms to answer its first call (model \
+                         load) — steady-state requests are shorter; SAGE's timeout stays at its \
+                         default unless a measured p50 says otherwise"
+                    ),
+                    false,
                 );
             }
             set_rerank_notice(None);
@@ -1542,8 +1586,12 @@ fn start_rerank() -> Option<RerankTarget> {
             Some(target)
         }
         Err(reason) => {
-            eprintln!(
-                "jack: no local reranker tier answered — SAGE recall keeps RRF ordering: {reason}"
+            rerank_line(
+                format!(
+                    "jack: no local reranker tier answered — SAGE recall keeps RRF ordering: \
+                     {reason}"
+                ),
+                true,
             );
             jack_provider::debug::log(&format!("jack-rerank: not started: {reason}"));
             set_rerank_notice(Some(format!(
@@ -1573,7 +1621,10 @@ fn adopt_rerank(home: &Path) -> Option<RerankTarget> {
         .unwrap_or_default()
         .to_string();
     if let Some(tier) = rerank.get("tier").and_then(serde_json::Value::as_str) {
-        eprintln!("jack: joined the running SAGE node's reranker tier {tier} at {url}");
+        rerank_line(
+            format!("jack: joined the running SAGE node's reranker tier {tier} at {url}"),
+            false,
+        );
         if let Some(report) = rerank.get("report").and_then(serde_json::Value::as_str) {
             if tier != "gpu" {
                 set_rerank_notice(Some(format!(

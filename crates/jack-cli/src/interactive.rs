@@ -452,6 +452,19 @@ pub async fn run_interactive(
             return ExitCode::from(1);
         }
     };
+    // 3. From here the renderer owns the terminal. The reranker is probed from a BACKGROUND thread
+    //    mid-turn and used to write its line straight to stderr, which landed on the composer row
+    //    (#436 p8082). While this flag is set those lines wait for the transcript status path at
+    //    the top of the loop below; the guard restores the ordinary screen on every exit path.
+    crate::sage_node::set_screen_owned(true);
+    struct ScreenOwned;
+    impl Drop for ScreenOwned {
+        fn drop(&mut self) {
+            crate::sage_node::set_screen_owned(false);
+        }
+    }
+    let _screen_owned = ScreenOwned;
+
     // 3a. The key table (T-49): the pinned defaults with the user's `keybindings` merged over
     //     them. Resolved BEFORE the key reader starts, so dispatch, the dialogs and the status
     //     hints all read one table. A bad entry is reported and skipped (fail-open), never fatal.
@@ -519,6 +532,7 @@ pub async fn run_interactive(
                     // screen is held writes into the alternate buffer, which the restore then
                     // discards — the "silent exit 1" the dogfood report measured.
                     drop(screen);
+                    crate::sage_node::set_screen_owned(false);
                     eprintln!("jack: could not record trust for {}: {err}", cwd.display());
                     return ExitCode::from(1);
                 }
@@ -526,6 +540,7 @@ pub async fn run_interactive(
         } else {
             // #290: the refusal must survive the restore — leave the screen first, then say why.
             drop(screen);
+            crate::sage_node::set_screen_owned(false);
             eprintln!("{}", crate::trust::refusal(&cwd));
             return ExitCode::from(1);
         }
@@ -1207,6 +1222,21 @@ pub async fn run_interactive(
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
     loop {
+        // #436: the reranker probe answers from a background thread mid-turn, so its line arrives
+        // while the renderer owns the terminal. Draw it on the transcript status path here — never
+        // write to stderr over the composer.
+        for (warn, line) in crate::sage_node::take_screen_notices() {
+            let level = if warn {
+                jack_tui::NoticeLevel::Warn
+            } else {
+                jack_tui::NoticeLevel::Info
+            };
+            ui.emit(UiEvent::Notice {
+                level,
+                message: line,
+            })
+            .await;
+        }
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
         // finished background report becomes an AUTONOMOUS turn when the composer is empty (the
