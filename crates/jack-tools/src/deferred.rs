@@ -74,9 +74,9 @@ impl Default for DeferredPolicy {
 }
 
 /// The always-surfaced core. These are the tools a turn needs regardless of topic: running a
-/// command, reading and editing files, finding files and text, tracking work, ending plan
-/// mode, asking the human a question, delegating, messaging a peer, and the loader itself (a
-/// pool without its loader is unreachable).
+/// command, reading and editing files, finding files and text, tracking work, entering and
+/// ending plan mode, asking the human a question, delegating, messaging a peer, and the loader
+/// itself (a pool without its loader is unreachable).
 ///
 /// `SendMessage` is eager because the team skill depends on it (#341): a turn that decides to
 /// message a teammate must not first spend a `find_tools` round-trip loading the tool it needs.
@@ -91,6 +91,7 @@ pub const EAGER_CORE: &[&str] = &[
     "Glob",
     "Grep",
     "TodoWrite",
+    "EnterPlanMode",
     "ExitPlanMode",
     "AskUserQuestion",
     "Agent",
