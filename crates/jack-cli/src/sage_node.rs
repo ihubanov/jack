@@ -794,38 +794,48 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
     serde_json::from_str(body.trim()).ok()
 }
 
-/// A minimal loopback `POST` returning only the status code (#436's stored-preference clear).
+/// A minimal loopback `POST` returning only the status code (#436's stored-preference clear),
+/// signed as Jack's SAGE identity.
 ///
 /// The dashboard settings handler answers with a small JSON view; the caller needs the STATUS (did
 /// the clear apply?), and the body would only repeat what the follow-up `/health` read measures.
-fn http_post_json(
+///
+/// The reranker settings route lives inside the node's Ed25519 auth group
+/// (`web/handler.go:1422`, under `r.Use(h.authMiddleware)`), so the clear carries the four
+/// observed auth headers the recall wire already sends (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`,
+/// `X-Signature`) over the same canonical message (`jack-sage/src/wire.rs`).
+fn http_post_json_signed(
     addr: &str,
     path: &str,
     body: &serde_json::Value,
+    key_path: &Path,
     timeout: Duration,
 ) -> Option<u16> {
     use std::io::{Read, Write};
     let sock: SocketAddr = addr.parse().ok()?;
     let payload = serde_json::to_vec(body).ok()?;
+    let seed = std::fs::read(key_path).ok()?;
+    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
+    let signed = signer.sign("POST", path, &payload).ok()?;
     let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        payload.len()
+         Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
+         X-Signature: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        payload.len(),
+        signed.agent_id,
+        signed.nonce,
+        signed.timestamp,
+        signed.signature
     );
     stream.write_all(head.as_bytes()).ok()?;
     stream.write_all(&payload).ok()?;
     let mut buf = [0u8; 512];
     let n = stream.read(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf[..n]);
-    text.lines()
-        .next()?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+    text.lines().next()?.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
@@ -1315,7 +1325,10 @@ pub(crate) fn ensure() -> Result<String, String> {
             write_rerank_record(&home);
         }
         if let Some(reason) = RERANK_FAILURE.lock().ok().and_then(|mut g| g.take()) {
-            write_rerank_value(&home, serde_json::json!({ "tier": "none", "reason": reason }));
+            write_rerank_value(
+                &home,
+                serde_json::json!({ "tier": "none", "reason": reason }),
+            );
         }
         // #227: the embedding tier is the NODE's, so it is started by the process that started
         // the node and recorded in the sentinel for every attacher (and for teardown).
@@ -1639,7 +1652,10 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
         let line = "Jack: could not read the node's /health — a stored dashboard preference could \
                     still override SAGE_RERANK_* (rerank mode unverified)";
         eprintln!("{line}");
-        jack_provider::debug::log(&format!("jack-rerank: {}", line.trim_start_matches("Jack: ")));
+        jack_provider::debug::log(&format!(
+            "jack-rerank: {}",
+            line.trim_start_matches("Jack: ")
+        ));
         return;
     };
     let matches = match intended {
@@ -1656,7 +1672,10 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
                 "Jack: node reports the reranker off — matches SAGE_RERANK_ENABLED=0".to_string()
             }
         };
-        jack_provider::debug::log(&format!("jack-rerank: {}", line.trim_start_matches("Jack: ")));
+        jack_provider::debug::log(&format!(
+            "jack-rerank: {}",
+            line.trim_start_matches("Jack: ")
+        ));
         write_rerank_node_note(home, &line);
         return;
     }
@@ -1694,12 +1713,20 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
         }),
         None => serde_json::json!({ "enabled": false }),
     };
-    let posted = http_post_json(
-        &addr,
-        "/v1/dashboard/settings/reranker",
-        &body,
-        RERANK_PROBE_TIMEOUT,
-    );
+    // The settings route sits INSIDE the node's Ed25519 auth group (`web/handler.go:1422`, under
+    // `r.Use(h.authMiddleware)`), so the clear must be SIGNED as Jack's client identity. An
+    // unsigned POST is a 401, and reporting that as "could NOT clear" would blame a stored
+    // preference for what is our own missing header.
+    let posted = match ensure_client_key_in(home) {
+        Ok(key) => http_post_json_signed(
+            &addr,
+            "/v1/dashboard/settings/reranker",
+            &body,
+            &key,
+            RERANK_PROBE_TIMEOUT,
+        ),
+        Err(_) => None,
+    };
     let after = parse_node_rerank(&addr);
     match (posted, after) {
         (Some(status), Some(after)) if (200..300).contains(&status) => {
@@ -1708,9 +1735,8 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             } else {
                 "off".to_string()
             };
-            let line = format!(
-                "Jack: cleared the stored reranker preference; the node now reports {now}"
-            );
+            let line =
+                format!("Jack: cleared the stored reranker preference; the node now reports {now}");
             eprintln!("{line}");
             jack_provider::debug::log(&format!("jack-rerank: {line}"));
             write_rerank_node_note(home, &line);
@@ -1730,7 +1756,10 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             } else {
                 "off".to_string()
             };
-            write_rerank_node_note(home, &format!("node reports reranker {now} after reconcile"));
+            write_rerank_node_note(
+                home,
+                &format!("node reports reranker {now} after reconcile"),
+            );
         }
         _ => {
             eprintln!(
@@ -2852,7 +2881,12 @@ mod tests {
         }
 
         // The built command carries the genesis-only bootstrap ...
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports(), None);
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            None,
+        );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
             Some(companion.as_os_str()),
@@ -2915,7 +2949,12 @@ mod tests {
             "no companion identity is created on a legacy home"
         );
 
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports(), None);
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            None,
+        );
         assert!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
             "an initialized legacy node must not be re-bootstrapped"

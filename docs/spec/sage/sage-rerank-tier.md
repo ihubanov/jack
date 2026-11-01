@@ -73,7 +73,9 @@ what `SAGE_RERANK_*` says. After the node answers, Jack reads `GET /health` (`em
 - **disagree on a node Jack started** → a loud line naming both sides and the stored-preference
   cause, then `POST /v1/dashboard/settings/reranker` with the intended settings (that handler
   hot-swaps and persists, which is what clears the stored choice), then a second `/health` read
-  whose outcome is printed and recorded. A refused or unreachable clear is reported as
+  whose outcome is printed and recorded. The POST is **signed as Jack's client identity**: the
+  settings route is inside the node's Ed25519 auth group while `/health` is a public endpoint, so
+  an unsigned clear would only ever be a 401. A refused or unreachable clear is reported as
   **not cleared**, never as success.
 - **disagree on a node Jack only attached to** → reported and left alone: the attacher does not
   reconfigure another process's node.

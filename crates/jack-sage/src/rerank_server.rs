@@ -229,18 +229,18 @@ impl RerankProbe for HttpRerankProbe {
 /// A server in the wrong dialect tends to answer 200 with an embedding-shaped body; that decodes
 /// to "no `results` array" and is rejected here rather than accepted as a zero-scored pass.
 fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
-    let parsed: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|e| format!("malformed /v1/rerank response: {e}"))?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("malformed /v1/rerank response: {e}"))?;
     let results = parsed
         .get("results")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "response had no `results` array (wrong rerank dialect?)".to_string())?;
     let mut scores = vec![f32::NAN; PROBE_DOCUMENTS.len()];
     for item in results {
-        let index = item
-            .get("index")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| "a result had no integer `index`".to_string())? as usize;
+        let index =
+            item.get("index")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "a result had no integer `index`".to_string())? as usize;
         let score = item
             .get("relevance_score")
             .and_then(serde_json::Value::as_f64)
@@ -252,7 +252,9 @@ fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
             ));
         }
         if !score.is_finite() || !(0.0..=1.0).contains(&score) {
-            return Err(format!("relevance_score {score} is not a finite [0,1] score"));
+            return Err(format!(
+                "relevance_score {score} is not a finite [0,1] score"
+            ));
         }
         if !scores[index].is_nan() {
             return Err(format!("document {index} was scored twice"));
@@ -346,7 +348,9 @@ impl LocalRerankServer {
             .map(|s| format!("{}: {}", s.tier.as_str(), s.reason))
             .collect::<Vec<_>>()
             .join("; ");
-        Err(format!("no local reranker tier answered a rerank probe ({detail})"))
+        Err(format!(
+            "no local reranker tier answered a rerank probe ({detail})"
+        ))
     }
 
     /// The tier actually serving (`gpu` or `cpu`).
@@ -537,7 +541,11 @@ mod tests {
             std::fs::write(dir.join(p), b"bin").unwrap();
         }
         std::fs::create_dir_all(dir.join("lib/jack/models")).unwrap();
-        std::fs::write(dir.join("lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf"), b"g").unwrap();
+        std::fs::write(
+            dir.join("lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf"),
+            b"g",
+        )
+        .unwrap();
         let exe_dir = dir.join("bin");
         std::fs::create_dir_all(&exe_dir).unwrap();
         let loc = RerankLocation::locate_from(&exe_dir).expect("record resolves");
@@ -566,15 +574,24 @@ mod tests {
         assert!((ok[1] - 0.02).abs() < 1e-6);
 
         let embedding_shape = decode_scores(br#"{"data":[{"embedding":[0.1,0.2]}]}"#).unwrap_err();
-        assert!(embedding_shape.contains("no `results` array"), "{embedding_shape}");
+        assert!(
+            embedding_shape.contains("no `results` array"),
+            "{embedding_shape}"
+        );
 
         let out_of_range =
             decode_scores(br#"{"results":[{"index":0,"relevance_score":7.5}]}"#).unwrap_err();
-        assert!(out_of_range.contains("not a finite [0,1] score"), "{out_of_range}");
+        assert!(
+            out_of_range.contains("not a finite [0,1] score"),
+            "{out_of_range}"
+        );
 
-        let missing = decode_scores(br#"{"results":[{"index":0,"relevance_score":0.5}]}"#)
-            .unwrap_err();
-        assert!(missing.contains("no score was returned for document 1"), "{missing}");
+        let missing =
+            decode_scores(br#"{"results":[{"index":0,"relevance_score":0.5}]}"#).unwrap_err();
+        assert!(
+            missing.contains("no score was returned for document 1"),
+            "{missing}"
+        );
     }
 
     #[test]
@@ -582,7 +599,9 @@ mod tests {
         let url = serve_once(
             r#"{"results":[{"index":0,"relevance_score":0.9},{"index":1,"relevance_score":0.1}]}"#,
         );
-        let scores = HttpRerankProbe.rerank(&url, MODEL_NAME).expect("stub answers");
+        let scores = HttpRerankProbe
+            .rerank(&url, MODEL_NAME)
+            .expect("stub answers");
         assert_eq!(scores.len(), 2);
         assert!(scores[0] > scores[1]);
     }

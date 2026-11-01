@@ -211,7 +211,10 @@ fn the_binary_reranks_through_a_local_server() {
         env_file_value(&env_file, "SAGE_RERANK_KIND").as_deref(),
         Some("llamacpp")
     );
-    assert_eq!(env_file_value(&env_file, "SAGE_RERANK_URL").as_deref(), Some(url.as_str()));
+    assert_eq!(
+        env_file_value(&env_file, "SAGE_RERANK_URL").as_deref(),
+        Some(url.as_str())
+    );
 
     // The argv carries the rank flags, and a real rerank probe (not an HTTP ping) gated the start.
     let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
