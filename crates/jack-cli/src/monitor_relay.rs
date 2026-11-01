@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use jack_core::{CompletionNotification, SpawnHandle, NotificationChannel};
+use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_tools::{MonitorEvent, MonitorJob, MonitorSink};
 
 /// How one monitor event reads to the lead once it is folded into its context.
