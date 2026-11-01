@@ -2700,7 +2700,7 @@ impl jack_tools::Asker for UiAsker {
             return None;
         }
         match answer.await {
-            Ok(jack_tui::QuestionOutcome::Answered(selections)) => Some(jack_tools::Answer {
+            Ok(jack_tui::QuestionOutcome::Answered { selections }) => Some(jack_tools::Answer {
                 selections,
             }),
             // A free-text answer is reported as that question's label: the one free-text result

@@ -76,12 +76,19 @@ const TYPE_SOMETHING: &str = "Type something.";
 const CHAT_ABOUT_THIS: &str = "Chat about this";
 
 /// How one key changed the dialog, or what the human decided.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Serialize`/`Deserialize` because it rides [`crate::InputEvent::QuestionResolved`], and that
+/// enum is serialised with the rest of the input events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum QuestionOutcome {
     /// The cursor, a checkbox, or a question changed — keep the dialog open and redraw.
     Continue,
     /// The human answered everything: one `(question, chosen labels)` pair per question, in order.
-    Answered(Vec<(String, Vec<String>)>),
+    Answered {
+        /// One `(question, chosen labels)` entry per question, in the order asked.
+        selections: Vec<(String, Vec<String>)>,
+    },
     /// The human declined (`Esc`) — the observed `User declined to answer questions` path.
     Declined,
     /// The human picked `Type something.` and typed `text` for question `index` (0-based).
@@ -304,7 +311,9 @@ impl QuestionDialog {
                     self.at_submit = true;
                     QuestionOutcome::Continue
                 }
-                QuestionKey::Select => QuestionOutcome::Answered(self.answers()),
+                QuestionKey::Select => QuestionOutcome::Answered {
+                    selections: self.answers(),
+                },
                 _ => QuestionOutcome::Continue,
             };
         }
@@ -494,10 +503,12 @@ mod tests {
         assert_eq!(dialog.header_row(), " \u{2612} Colour");
         assert_eq!(
             dialog.apply(QuestionKey::Select),
-            QuestionOutcome::Answered(vec![(
-                "Which colour should the banner be?".to_string(),
-                vec!["Red".to_string()]
-            )])
+            QuestionOutcome::Answered {
+                selections: vec![(
+                    "Which colour should the banner be?".to_string(),
+                    vec!["Red".to_string()],
+                )],
+            }
         );
     }
 
@@ -526,10 +537,12 @@ mod tests {
         assert!(dialog.at_submit);
         assert_eq!(
             dialog.apply(QuestionKey::Select),
-            QuestionOutcome::Answered(vec![(
-                "Which features do you want to enable?".to_string(),
-                vec!["Cache".to_string(), "Metrics".to_string()]
-            )])
+            QuestionOutcome::Answered {
+                selections: vec![(
+                    "Which features do you want to enable?".to_string(),
+                    vec!["Cache".to_string(), "Metrics".to_string()],
+                )],
+            }
         );
     }
 
@@ -556,10 +569,12 @@ mod tests {
         assert!(dialog.at_submit);
         assert_eq!(
             dialog.apply(QuestionKey::Select),
-            QuestionOutcome::Answered(vec![
-                ("Which database?".to_string(), vec!["Postgres".to_string()]),
-                ("Which cache?".to_string(), vec!["Redis".to_string()]),
-            ])
+            QuestionOutcome::Answered {
+                selections: vec![
+                    ("Which database?".to_string(), vec!["Postgres".to_string()]),
+                    ("Which cache?".to_string(), vec!["Redis".to_string()]),
+                ],
+            }
         );
     }
 

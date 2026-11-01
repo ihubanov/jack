@@ -123,6 +123,10 @@ pub trait Asker: Send + Sync {
     async fn ask(&self, questions: Vec<Question>) -> Option<Answer>;
 }
 
+/// The shared handle a [`ToolContext`] carries — `Arc` because an asker outlives any one call and
+/// the context is cloned per invocation.
+pub type Interviewer = std::sync::Arc<dyn Asker>;
+
 /// The `AskUserQuestion` tool.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AskUserQuestion;
