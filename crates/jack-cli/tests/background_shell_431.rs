@@ -28,7 +28,11 @@ const SHELL_OUTPUT: &str = "SHELL-DONE-431";
 const FIRST_ANSWER: &str = "FIRST-431: started in the background, I will report back.";
 const RELAY_ANSWER: &str = "RELAYED-431: the background command finished.";
 /// The command: long enough that the dispatch turn is certainly over before it exits.
-const COMMAND: &str = "sleep 3; echo SHELL-DONE-431";
+///
+/// The sentinel is assembled at run time (`$(printf DONE)`) so the *command text* — which every
+/// request echoes back inside the `tool_use` block — does not contain it. Only the job's real
+/// output does, so "the body carries `SHELL_OUTPUT`" can only mean the output was relayed.
+const COMMAND: &str = "sleep 3; echo SHELL-$(printf DONE)-431";
 
 fn text_turn(reply: &str) -> String {
     let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
