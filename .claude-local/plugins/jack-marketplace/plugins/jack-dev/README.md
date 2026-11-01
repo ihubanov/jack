@@ -32,11 +32,16 @@ session loads this plugin, and fix here if they differ:
 The `clean-room-guard` hook enforces the plan's §2 by machine: a session in this repo cannot
 read the reference fork's source. Implement from `docs/spec/` + `conformance/fixtures/` only.
 
-## Behavioral oracle (read-blocked, run-allowed)
-Fidelity to today's claude-local comes from **observing it, not reading it**. The guard blocks
-reading the reference tree but **allows running the reference CLI** — use `tasks/probe-reference.sh`
-to run the pinned revision and capture behavior as fixtures. The exact revision is pinned in
-`reference.lock`; if claude-local advances, re-capture before grading. See plan §2.6.
+## Behavioral oracle (captured fixtures only)
+Lanes consume **captured fixtures only** (#439). The guard now REFUSES both reading the reference
+source tree **and running the reference CLI** in every shape (direct `run.sh` / `dist/cli`,
+`probe-reference.sh`, `bash -c`, heredoc, `$(...)`, `exec`/`nohup`/`xargs`/`find -exec`,
+env-sourced or variable-assembled paths). If a capture is missing, **ask the supervisor**.
+
+Capture is a supervisor/operator step, not a lane step: run
+`.claude-local/capture/probe-reference.sh` from a plain terminal (it is outside `--plugin-dir`,
+and the guard denies its name from any Claude session), then hand the fixture to the lane. The
+exact reference revision is pinned in `reference.lock`; re-capture before grading if it advances.
 
 ## Verified (2026-09-30)
 - **`--plugin-dir <plugin>` loads it** — `plugin list` shows `jack-dev@inline` → ✔ loaded.
@@ -46,7 +51,7 @@ to run the pinned revision and capture behavior as fixtures. The exact revision 
   `plugin list` (tried relative *and* absolute paths — no change). Project-scope settings look
   trust-gated. Treat that route as best-effort; rely on `--plugin-dir`.
 - **Hook scripts verified**: `clean-room-guard.sh` denies Read/Grep/`cat` of the reference tree
-  and allows running the reference CLI. Output schema matches claude-local
-  (`hookSpecificOutput.permissionDecision` + `permissionDecisionReason`).
+  AND denies every probed way of running the reference CLI (see `--self-test`). Output schema
+  matches claude-local (`hookSpecificOutput.permissionDecision` + `permissionDecisionReason`).
   (Note: the first version was an accidental no-op — a `python3 - <<'PY'` heredoc consumed the
   hook JSON from stdin. Fixed and retested.)
