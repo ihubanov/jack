@@ -368,9 +368,17 @@ impl Tool for MonitorTool {
                 .map(|file| std::io::BufWriter::new(file))
                 .ok(),
         ));
+        // `ChildStdout` and `ChildStderr` are distinct types, so the two pipes are boxed into one
+        // reader list rather than arrayed — both are `Read + Send`, which is all the drain needs.
+        let mut pipes: Vec<Box<dyn Read + Send>> = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            pipes.push(Box::new(out));
+        }
+        if let Some(err) = child.stderr.take() {
+            pipes.push(Box::new(err));
+        }
         let mut readers = Vec::new();
-        for pipe in [child.stdout.take(), child.stderr.take()] {
-            let Some(mut pipe) = pipe else { continue };
+        for mut pipe in pipes {
             let pending = Arc::clone(&pending);
             let log = Arc::clone(&log);
             readers.push(std::thread::spawn(move || {
@@ -381,10 +389,14 @@ impl Tool for MonitorTool {
                         Ok(n) => {
                             let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
                             // The log is written and flushed per chunk, so a `tail -f` on the
-                            // path the tool result names shows what the lead has been told.
-                            if let Some(file) = log.lock().ok().as_deref_mut() {
-                                let _ = file.write_all(text.as_bytes());
-                                let _ = file.flush();
+                            // path the tool result names shows what the lead has been told. A log
+                            // that could not be created is skipped, never fatal: the script's
+                            // output still reaches the lead through the window.
+                            if let Ok(mut guard) = log.lock() {
+                                if let Some(file) = guard.as_mut() {
+                                    let _ = file.write_all(text.as_bytes());
+                                    let _ = file.flush();
+                                }
                             }
                             if let Ok(mut buf) = pending.lock() {
                                 buf.push_str(&text);
@@ -505,7 +517,6 @@ mod tests {
     struct Recorder {
         dir: PathBuf,
         events: Arc<Mutex<Vec<MonitorEvent>>>,
-        wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
     }
 
     impl Recorder {
@@ -515,7 +526,6 @@ mod tests {
                 Self {
                     dir,
                     events: Arc::clone(&events),
-                    wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
                 },
                 events,
             )
@@ -537,8 +547,6 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // Silence the unused-field lint without weakening the type's shape.
-            let _ = &self.wake;
         }
     }
 
@@ -549,15 +557,7 @@ mod tests {
 
         fn event(&self, event: MonitorEvent) {
             if let Ok(mut events) = self.events.lock() {
-                let terminal = event.is_terminal();
                 events.push(event);
-                if terminal {
-                    let (lock, cvar) = &*self.wake;
-                    if let Ok(mut done) = lock.lock() {
-                        *done = true;
-                        cvar.notify_all();
-                    }
-                }
             }
         }
     }
@@ -569,7 +569,6 @@ mod tests {
             call_id: "m1".into(),
             allowed_roots: Vec::new(),
             output: None,
-            background: None,
         }
     }
 
