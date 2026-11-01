@@ -214,6 +214,16 @@ fn a_background_shell_job_is_dispatched_and_its_completion_is_relayed() {
         "the dispatch turn took {dispatch_gap:?}, so the Bash call blocked on the command instead \
          of backgrounding it (#431)"
     );
+    // The marker must exist ONLY in the job's real output. Every request echoes the `tool_use`
+    // block, so a command that spells the sentinel would make the DISPATCH request satisfy the
+    // predicate below — the first body carrying the marker would be the wrong one, and the
+    // attribution check would then grade the dispatch turn. Measured here, not just argued in
+    // the constant's comment.
+    assert!(
+        !COMMAND.contains(SHELL_OUTPUT),
+        "the command text spells the sentinel, so the dispatch request — which echoes the \
+         tool_use input — matches the relay predicate (#431): {COMMAND}"
+    );
     // The relay's request carries the job's own output tail.
     let relay = rows
         .iter()
