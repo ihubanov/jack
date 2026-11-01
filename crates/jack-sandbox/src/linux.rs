@@ -846,6 +846,7 @@ mod tests {
             allow_read: vec![allowed.clone()],
             allow_write: vec![allowed.clone()],
             allow_network: false,
+            allow_hosts: Vec::new(),
         };
 
         // (a) reading INSIDE a declared root succeeds
@@ -919,6 +920,7 @@ mod tests {
             allow_read: vec![bin_dir, allowed.clone()],
             allow_write: vec![allowed.clone()],
             allow_network: false,
+            allow_hosts: Vec::new(),
         };
 
         // A substring filter, not `--exact`: the test name is unique, and this avoids depending on

@@ -81,6 +81,32 @@ fn has(bin: &str) -> bool {
 }
 
 #[tokio::test]
+async fn the_result_states_reach_not_only_the_layers() {
+    // #355: the layers and the network reach are different facts, and a fully active
+    // Landlock/seccomp stack says nothing about where the child can dial. The shell tool requests
+    // no network, so the result must say so — through a real call, not a unit assertion.
+    let root = tmp_root("reach");
+    let out = Bash::new()
+        .with_confinement(true)
+        .call(json!({ "command": "printf 'reach-probe'" }), &ctx(&root))
+        .await;
+
+    let content = text(&out);
+    println!("reach probe result:\n{content}");
+    assert!(ran_ok(&out), "the probe must run, got: {content}");
+    assert!(
+        content.contains("reach=none (kernel denies sockets)"),
+        "the result must state that no network is reachable: {content}"
+    );
+    // The two facts must appear together and be distinguishable: layers say how the process is
+    // confined, reach says what it can dial.
+    assert!(
+        content.contains("[sandbox]") && content.contains("seccomp="),
+        "reach must not replace the layer report: {content}"
+    );
+}
+
+#[tokio::test]
 async fn a_permitted_command_runs_and_the_result_states_the_active_layers() {
     // The positive direction: confinement ON, an ordinary command inside the roots must still
     // work. A sandbox that also broke the permitted case would be useless, and this is the half

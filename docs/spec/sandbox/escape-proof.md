@@ -16,8 +16,16 @@ acceptance contract, and the escape classes its suite must attempt. It owes no r
 > real state with its reason: the namespace layer (and, with it, network denial) stays off where
 > the kernel denies unprivileged user namespaces, Landlock is off below kernel 5.13, seccomp is
 > probed. There is **no macOS or Windows backend**: `JACK_SANDBOX=1` there refuses every call
-> rather than running bare. Network is all-or-nothing — a destination allow-list is not
-> implemented (#355).
+> rather than running bare.
+>
+> **Network reach (#355).** `allow_network: false` denies `socket`/`socketpair` at the kernel, which
+> is what the `Bash` tool requests — a confined command has no network at all. A non-empty
+> `allow_hosts` is **client-plane policy only**, and **no client consults it yet**: nothing shipped
+> sets the list, so a confined child's egress is not narrowed by it today. seccomp matches syscalls
+> and scalar arguments, never hostnames, so a child that opens its own socket is filtered by nothing
+> on either plane. `jack-sandbox` can report the resulting mode (`Reach::report`) and offers
+> `Reach::permits_host` as the enforcement point for a future caller; wiring one is tracked on #355.
+> An empty list with `allow_network: true` keeps the pre-#355 unconstrained behaviour.
 
 ---
 

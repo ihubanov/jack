@@ -42,6 +42,7 @@ fn run(root: &Path, attack: &str) -> (String, String) {
         allow_read: vec![root.to_path_buf()],
         allow_write: vec![root.to_path_buf()],
         allow_network: false,
+        allow_hosts: Vec::new(),
     };
     let mut cmd = Command::new("/bin/sh");
     cmd.current_dir(root).arg("-c").arg(attack);

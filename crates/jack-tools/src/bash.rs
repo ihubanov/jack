@@ -152,8 +152,9 @@ impl Confinement {
 ///   read-only widening, by its own documentation);
 /// - **write** = `workspace_root` and `cwd` only — a command runs *in* `cwd`, which may be a
 ///   subdirectory of the workspace, so both are writable roots;
-/// - **network** = never. An empty host list is no network, exactly as `allow_network: false`
-///   already means; a host allow-list is issue **#355** and is not implemented here.
+/// - **network** = never: this tool sets `allow_network: false`, which the kernel plane enforces by
+///   denying `socket`/`socketpair`. The host allow-list (#355) is therefore empty here, and that is
+///   genuinely deny-all — not the "no policy" an empty list means when `allow_network` is `true`.
 ///
 /// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
 /// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
@@ -179,7 +180,11 @@ fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
     SandboxSpec {
         allow_read,
         allow_write,
+        // #428/#355: the shell tool requests **no** network. With `allow_network: false` the kernel
+        // plane denies `socket`/`socketpair` outright, so no host policy can apply — an empty list
+        // here is the deny-all-sockets case, not "no policy" (#355 option B).
         allow_network: false,
+        allow_hosts: Vec::new(),
     }
 }
 
@@ -212,7 +217,14 @@ fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, St
         )
     })?;
 
-    Ok(format!("[sandbox] {}", layer_report(&backend.mechanisms())))
+    // #355: the layers say how the process is confined; `reach` says what it may still reach on
+    // the network. Both are in the result because neither implies the other — a fully active
+    // Landlock/seccomp stack with `allow_network: true` still reaches anywhere.
+    Ok(format!(
+        "[sandbox] {} {}",
+        layer_report(&backend.mechanisms()),
+        spec.reach().report()
+    ))
 }
 
 /// The packaging backend for THIS build: the native one where `linux-sandbox` is on and the host

@@ -47,7 +47,132 @@ pub struct SandboxSpec {
     /// Filesystem roots the process may write to.
     pub allow_write: Vec<PathBuf>,
     /// Whether the process may open network sockets. Defaults to no network.
+    ///
+    /// This bit alone is a **kernel-plane** switch: `false` denies `socket`/`socketpair`
+    /// outright, `true` adds no filter arm at all. Host-level policy is [`Self::allow_hosts`],
+    /// and the combination is reported by [`Self::reach`] rather than left to be inferred.
     pub allow_network: bool,
+    /// Hosts a tool may reach when [`Self::allow_network`] is `true` (#355).
+    ///
+    /// **The empty list is not "deny all" — it is "no host policy", i.e. today's behaviour.**
+    /// A non-empty list expresses intent to narrow egress to those hosts (exact, or a
+    /// dot-anchored subdomain) at the **client plane**: the process that makes the request would
+    /// refuse a host it was not granted.
+    ///
+    /// **Nothing shipped sets this list, and no client consults it yet** (#355). It is policy
+    /// data plus a predicate ([`Reach::permits_host`]) waiting for a caller; until one is wired,
+    /// a non-empty list changes no behaviour. The `Bash` tool leaves it empty and asks for
+    /// `allow_network: false`, which denies sockets at the kernel.
+    ///
+    /// It is deliberately **not** a kernel-level host filter. seccomp matches syscalls and their
+    /// scalar arguments, never hostnames, so a confined child that opens its own socket is bound
+    /// by nothing here. [`Self::reach`] says so in the report instead of letting the type imply a
+    /// guarantee the kernel cannot make.
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+}
+
+/// What a [`SandboxSpec`] actually lets a confined process reach — the honest reading (#355).
+///
+/// Derived from the spec rather than assumed from `allow_network`, because one bool cannot express
+/// the three cases that exist in reality: no sockets at all, sockets with no host policy, and
+/// sockets a client-plane caller would narrow to named hosts while the kernel still permits a raw
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reach", rename_all = "snake_case")]
+pub enum Reach {
+    /// No sockets: the kernel denies them (seccomp).
+    None,
+    /// Sockets open with **no host policy** — unconstrained, as before #355.
+    Unconstrained,
+    /// Sockets open, and a **client-plane** caller that consults [`Reach::permits_host`] would
+    /// refuse hosts outside `hosts`.
+    ///
+    /// The kernel plane is unchanged: a child that opens its own socket reaches anywhere. That
+    /// residue is stated by [`Reach::residue`] and belongs in any report of this mode. No caller
+    /// is wired yet (#355), so this mode describes policy data rather than enforced egress, and
+    /// nothing shipped sets `allow_hosts`.
+    HostsOnly {
+        /// The hosts a client-plane caller would be allowed to reach.
+        hosts: Vec<String>,
+    },
+}
+
+impl SandboxSpec {
+    /// What this spec actually permits on the network (#355).
+    #[must_use]
+    pub fn reach(&self) -> Reach {
+        if !self.allow_network {
+            Reach::None
+        } else if self.allow_hosts.is_empty() {
+            Reach::Unconstrained
+        } else {
+            Reach::HostsOnly {
+                hosts: self.allow_hosts.clone(),
+            }
+        }
+    }
+}
+
+impl Reach {
+    /// What this mode does **not** enforce — the honest half of [`Self::report`].
+    ///
+    /// Not boilerplate: without it `HostsOnly` would read as a network sandbox, when the kernel
+    /// still lets the child dial any address it can resolve.
+    #[must_use]
+    pub fn residue(&self) -> &'static str {
+        match self {
+            Reach::None => "no residue: the kernel denies `socket`/`socketpair`",
+            Reach::Unconstrained => {
+                "no host policy: every address the process can reach is reachable"
+            }
+            Reach::HostsOnly { .. } => {
+                "the kernel plane does NOT filter hosts, so a child that opens its own socket \
+                 reaches any address"
+            }
+        }
+    }
+
+    /// Whether a **client-plane** caller may dial `host` under this reach (#355).
+    ///
+    /// This is the only point at which a host allow-list would be enforced: seccomp matches
+    /// syscalls and their scalar arguments, never hostnames, so a process that honours this
+    /// predicate is narrowed and one that ignores it is not. **No caller consults it yet**
+    /// (#355) — it is the predicate a future client must use, not a guarantee in force.
+    /// `None` denies by construction, `Unconstrained` keeps today's behaviour, and `HostsOnly`
+    /// allows an exact host or a dot-anchored subdomain — the same rule as the egress guard's
+    /// [`egress::is_denylisted`].
+    #[must_use]
+    pub fn permits_host(&self, host: &str) -> bool {
+        match self {
+            Reach::None => false,
+            Reach::Unconstrained => true,
+            Reach::HostsOnly { hosts } => {
+                let host = host.trim_matches('.').to_ascii_lowercase();
+                hosts.iter().any(|allowed| {
+                    let allowed = allowed.trim_matches('.').to_ascii_lowercase();
+                    host == allowed || host.ends_with(&format!(".{allowed}"))
+                })
+            }
+        }
+    }
+
+    /// One line for a tool result, naming what is enforced **and what is not**.
+    #[must_use]
+    pub fn report(&self) -> String {
+        match self {
+            Reach::None => "reach=none (kernel denies sockets)".into(),
+            Reach::Unconstrained => {
+                "reach=unconstrained (network on, no host policy — as before #355)".into()
+            }
+            Reach::HostsOnly { hosts } => format!(
+                "reach=hosts-only (client-plane allow-list [{}]; no caller consults \
+                 `permits_host` yet, so nothing is narrowed today; residue: {})",
+                hosts.join(","),
+                self.residue()
+            ),
+        }
+    }
 }
 
 /// Whether a sandbox backend can enforce confinement on this host.
@@ -333,6 +458,102 @@ mod tests {
         let spec = SandboxSpec::default();
         assert!(!spec.allow_network);
         assert!(spec.allow_read.is_empty() && spec.allow_write.is_empty());
+        assert!(spec.allow_hosts.is_empty());
+    }
+
+    /// #355 option B: the three cases one bool cannot express. Note that an **empty** list with
+    /// network on is `Unconstrained` — today's behaviour, not deny-all — which is the decision that
+    /// keeps every existing caller working.
+    #[test]
+    fn reach_names_the_three_cases_a_bool_cannot() {
+        let none = SandboxSpec {
+            allow_network: false,
+            ..SandboxSpec::default()
+        };
+        assert_eq!(none.reach(), Reach::None);
+
+        // Network on, empty list: NOT deny-all, and NOT filtered.
+        let unconstrained = SandboxSpec {
+            allow_network: true,
+            allow_hosts: Vec::new(),
+            ..SandboxSpec::default()
+        };
+        assert_eq!(unconstrained.reach(), Reach::Unconstrained);
+
+        let hosts_only = SandboxSpec {
+            allow_network: true,
+            allow_hosts: vec!["api.example.com".into()],
+            ..SandboxSpec::default()
+        };
+        assert_eq!(
+            hosts_only.reach(),
+            Reach::HostsOnly {
+                hosts: vec!["api.example.com".into()]
+            }
+        );
+    }
+
+    /// The client plane is the ONLY place a host list could bite, so its predicate is the
+    /// mechanism — and it must not over- or under-match, or the caller that eventually wires it
+    /// inherits the bug.
+    #[test]
+    fn permits_host_is_exact_or_dot_anchored_subdomain() {
+        let spec = SandboxSpec {
+            allow_network: true,
+            allow_hosts: vec!["Example.COM".into()],
+            ..SandboxSpec::default()
+        };
+        let reach = spec.reach();
+        // Case-insensitive, exact, and a real subdomain.
+        assert!(reach.permits_host("example.com"));
+        assert!(reach.permits_host("api.example.com"));
+        assert!(reach.permits_host("API.Example.Com"));
+        // A lookalike suffix is a DIFFERENT host: the dot anchor is what stops it.
+        assert!(!reach.permits_host("notexample.com"));
+        assert!(!reach.permits_host("example.com.evil.test"));
+        assert!(!reach.permits_host("other.test"));
+
+        // No sockets at all denies every host by construction.
+        assert!(!Reach::None.permits_host("example.com"));
+        // No policy = today's behaviour: everything the process can reach is reachable.
+        assert!(Reach::Unconstrained.permits_host("anything.at.all"));
+    }
+
+    /// The output must carry the residue, or `HostsOnly` reads as a guarantee the kernel does not
+    /// make. This asserts the words, because that is the delivery mechanism.
+    #[test]
+    fn every_reach_reports_what_it_does_not_enforce() {
+        for reach in [
+            Reach::None,
+            Reach::Unconstrained,
+            Reach::HostsOnly {
+                hosts: vec!["api.example.com".into()],
+            },
+        ] {
+            let report = reach.report();
+            assert!(
+                report.starts_with("reach="),
+                "the report must lead with the mode: {report}"
+            );
+            assert!(
+                !reach.residue().is_empty(),
+                "every mode must state its residue: {report}"
+            );
+        }
+
+        let hosts_only = Reach::HostsOnly {
+            hosts: vec!["api.example.com".into()],
+        };
+        let report = hosts_only.report();
+        assert!(
+            report.contains("api.example.com"),
+            "the report must name the granted hosts: {report}"
+        );
+        // The honest half: the kernel does not filter hosts.
+        assert!(
+            report.contains("kernel plane does NOT filter hosts"),
+            "the report must state the raw-socket residue: {report}"
+        );
     }
 
     #[test]
@@ -348,6 +569,7 @@ mod tests {
             allow_read: vec![PathBuf::from("/workspace")],
             allow_write: vec![PathBuf::from("/workspace/target")],
             allow_network: false,
+            allow_hosts: Vec::new(),
         };
         let back: SandboxSpec =
             serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
