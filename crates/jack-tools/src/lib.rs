@@ -49,6 +49,82 @@ pub type ToolName = String;
 /// `Send + Sync` because a tool may drain its child's pipes on worker threads.
 pub type OutputSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A background shell job as it **starts** (#431): what the session records so the job is visible
+/// while it runs, and where its output is being written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellJob {
+    /// The job id, minted by the `Bash` tool and reused verbatim on completion, so a report is
+    /// attributable to the job that produced it.
+    pub id: String,
+    /// The model's short description, or the command when none was supplied.
+    pub description: String,
+    /// The command line, recorded as the job's brief.
+    pub command: String,
+    /// The file the job's combined stdout+stderr is being written to.
+    pub output_path: PathBuf,
+}
+
+/// A background shell job's **terminal** state (#431): the exit code and a bounded tail of the
+/// output. The session turns this into the same kind of report a finished background subagent
+/// deposits, so one fold and one wake deliver both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellCompletion {
+    /// The job id, matching the [`ShellJob`] that started it.
+    pub id: String,
+    /// The description carried from the `Bash` invocation.
+    pub description: String,
+    /// The command line that ran.
+    pub command: String,
+    /// A bounded tail of the job's combined output (the full text stays in `output_path`).
+    pub output_tail: String,
+    /// The shell's exit code; `None` when it was killed by a signal.
+    pub exit_code: Option<i32>,
+    /// The file holding the job's full output.
+    pub output_path: PathBuf,
+}
+
+impl ShellCompletion {
+    /// Whether the job's exit state is a failure. A signal death is a failure too.
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.exit_code != Some(0)
+    }
+
+    /// The report text a session folds to its lead: the exit state, the command, and the tail.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let status = match self.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None => "killed by a signal".to_string(),
+        };
+        format!(
+            "Command {status}: {}\nFull output: {}\n--- output tail ---\n{}",
+            self.command,
+            self.output_path.display(),
+            self.output_tail
+        )
+    }
+}
+
+/// The supervision seam for `run_in_background` shell jobs (#431).
+///
+/// The `Bash` tool owns *how* a shell is started (profile shell, process group, confinement — the
+/// same path a foreground call takes); the session owns *what happens when it ends* (a task-registry
+/// entry, a report deposit, the one wake). This trait is the boundary: a `ToolContext` without one
+/// means the session has no way to be told, so the tool refuses rather than pretend.
+///
+/// Both callbacks are invoked from the job's own monitor thread, after the tool call returned.
+pub trait BackgroundShells: Send + Sync {
+    /// The directory this session's job output files belong in (created by the caller).
+    fn output_dir(&self) -> PathBuf;
+
+    /// A job has started: record it so the session shows it as running.
+    fn started(&self, job: &ShellJob);
+
+    /// A job has reached a terminal state: deposit its report and close its record.
+    fn finished(&self, completion: ShellCompletion);
+}
+
 /// The execution context handed to every [`Tool::call`].
 ///
 /// Deliberately small: a tool needs to know *where* it may act (the workspace root and the
@@ -72,6 +148,10 @@ pub struct ToolContext {
     /// live output (headless `-p`, tests). Display-only: the model still receives just the final
     /// result.
     pub output: Option<OutputSink>,
+    /// #431: where a `run_in_background` `Bash` call hands its lifecycle. `None` means this
+    /// session has no supervision seam (a test, an embedder, a spawn with no registry), so the
+    /// tool refuses a background request instead of running it synchronously and lying about it.
+    pub background: Option<Arc<dyn BackgroundShells>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -83,6 +163,7 @@ impl std::fmt::Debug for ToolContext {
             .field("call_id", &self.call_id)
             .field("allowed_roots", &self.allowed_roots)
             .field("output", &self.output.as_ref().map(|_| "<sink>"))
+            .field("background", &self.background.as_ref().map(|_| "<sink>"))
             .finish()
     }
 }
@@ -435,6 +516,7 @@ mod tests {
             call_id: "c1".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 
@@ -492,6 +574,7 @@ mod tests {
             call_id: "c".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(

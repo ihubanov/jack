@@ -873,6 +873,13 @@ pub async fn run_interactive(
             cwd: cwd.clone(),
             allowed_roots: add_dir.to_vec(),
             live_output: Arc::clone(&live_output),
+            // #431: the same registry + INBOX channel a background subagent reports through, so a
+            // finished shell job wakes this lead exactly like a finished teammate.
+            background: Some(Arc::new(crate::shell_jobs::ShellJobs::new(
+                tasks.clone(),
+                reports_inbox.clone(),
+                config_home.join("jobs").join(&plan.id),
+            ))),
         }),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent` or MCP call is refused before
@@ -3103,6 +3110,9 @@ struct SessionRunner {
     /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
     /// live card can draw a tail. `None` between turns (and on a cancelled turn).
     live_output: LiveOutputSlot,
+    /// #431: supervision for `run_in_background` shell jobs. Wired for the interactive session, so
+    /// a finished command wakes an idle lead the same way a finished subagent does.
+    background: Option<Arc<dyn jack_tools::BackgroundShells>>,
 }
 
 #[async_trait]
@@ -3125,6 +3135,7 @@ impl ToolRunner for SessionRunner {
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
             output,
+            background: self.background.clone(),
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {

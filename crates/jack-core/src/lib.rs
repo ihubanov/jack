@@ -71,8 +71,9 @@ pub mod verify;
 
 pub use agent::{
     provider_failure_detail, Agent, AgentConfig, CompletionNotification, EmptyTurn,
-    NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunResult, SpawnHandle, ToolOutput,
-    ToolRunner, TurnObserver, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
+    NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunResult, SpawnHandle, SpawnKind,
+    ToolOutput, ToolRunner, TurnObserver, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
+    SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_tool_definition, agent_type_line, agent_types_reminder_message,

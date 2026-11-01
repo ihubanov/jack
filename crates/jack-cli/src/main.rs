@@ -102,6 +102,7 @@ mod herdr_launch;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
+mod shell_jobs;
 mod subagents;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
@@ -1930,6 +1931,7 @@ async fn invoke_tool(
         call_id: "invoke-tool".into(),
         allowed_roots: add_dir.to_vec(),
         output: None,
+        background: None,
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {

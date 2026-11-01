@@ -19,8 +19,11 @@
 //!   reproduced — noted, not silently dropped.
 //! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
 //!   (stdout then stderr); the exact `2>&1` ordering is not guaranteed.
-//! - `run_in_background` is **accepted** (it is in the schema) but not yet acted on — background
-//!   execution lands with the task system. Documented, not silently wrong.
+//! - `run_in_background` (#431) starts the command as a detached job and returns at once with the
+//!   job id and its output file; the session is told when the job ends through the
+//!   [`BackgroundShells`](crate::BackgroundShells) seam on the [`ToolContext`], and the report
+//!   reaches the lead by the same fold and wake a finished background subagent uses. Without that
+//!   seam the request is refused, never run in the foreground and described as background.
 //! - A non-zero exit is returned as [`Outcome::Error`] (fed back to the model as a failed tool
 //!   call), which matches the observed `is_error: true` on a failed call; the exact failure
 //!   message shape is not byte-pinned here.
@@ -396,6 +399,37 @@ impl Tool for Bash {
         // #428: with confinement OFF this is `None` and `run` takes the untouched pre-#428 spawn
         // path — no spec built, no backend consulted, no bytes changed.
         let spec = self.confinement.is_on().then(|| sandbox_spec(ctx));
+        // #431: a background request is dispatched, not awaited. The schema has carried this
+        // property since the tool was captured; until now it was accepted-and-ignored, which made
+        // the tool's own description ("you'll be notified when it finishes") false. The session
+        // supplies the supervision seam; without one the request is refused honestly.
+        if input
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let Some(background) = ctx.background.clone() else {
+                return Outcome::error(
+                    "Bash: `run_in_background` is not available in this session (no background \
+                     supervision is wired); run the command in the foreground",
+                );
+            };
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(command)
+                .to_string();
+            return spawn_background(
+                command,
+                &description,
+                &ctx.cwd,
+                &profile_shell(),
+                spec.as_ref(),
+                background,
+            );
+        }
         run(
             command,
             &ctx.cwd,
@@ -452,6 +486,167 @@ pub fn kill_live_children() -> usize {
         kill_group(*pid);
     }
     pids.len()
+}
+
+/// #431: how many lines of a background job's output its completion carries. The full text stays
+/// in the job's output file; the lead folds the notification again, so this is a bound on the
+/// evidence, not on what the user can read.
+const BACKGROUND_TAIL_LINES: usize = 120;
+/// #431: byte cap on that tail, so one enormous line cannot bloat the fold.
+const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
+
+/// #431: start a command as a detached job and return at once, with the job's id and output path.
+///
+/// The spawn path is the foreground one — profile shell, `-c`, `current_dir`, its own process
+/// group, and [`apply_confinement`] at the same hook point — with two deliberate differences:
+/// both streams go to the job's output file instead of pipes (there is no caller left to drain
+/// them), and no wall-clock timeout applies (`timeout` is a wait bound, and the point of the flag
+/// is not to wait).
+///
+/// The job ends when its direct shell exits: its process group is taken down with it, the same
+/// policy a foreground call applies to a descendant that inherited its pipes (#396), so a `cmd &`
+/// inside a background job cannot outlive the report that says the job finished.
+#[cfg(unix)]
+fn spawn_background(
+    command: &str,
+    description: &str,
+    cwd: &Path,
+    shell: &str,
+    spec: Option<&SandboxSpec>,
+    background: std::sync::Arc<dyn crate::BackgroundShells>,
+) -> Outcome {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = format!("shell-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+
+    let dir = background.output_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        return Outcome::error(format!(
+            "Bash: failed to create the background output directory {}: {err}",
+            dir.display()
+        ));
+    }
+    let output_path = dir.join(format!("{id}.log"));
+    let stdout_file = match std::fs::File::create(&output_path) {
+        Ok(file) => file,
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: failed to create the background output file {}: {err}",
+                output_path.display()
+            ))
+        }
+    };
+    let stderr_file = match stdout_file.try_clone() {
+        Ok(file) => file,
+        Err(err) => {
+            return Outcome::error(format!("Bash: failed to open the background output file: {err}"))
+        }
+    };
+
+    let mut spawn = Command::new(shell);
+    spawn
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    // Its own process group, so the job's whole tree is addressable when it ends.
+    spawn.process_group(0);
+    let sandbox_note = match spec {
+        Some(spec) => match apply_confinement(&mut spawn, spec) {
+            Ok(note) => Some(note),
+            Err(err) => return Outcome::error(err),
+        },
+        None => None,
+    };
+    let mut child = match spawn.spawn() {
+        Ok(child) => child,
+        Err(err) => return Outcome::error(format!("Bash: failed to start the background job: {err}")),
+    };
+    let group = child.id();
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
+
+    background.started(&crate::ShellJob {
+        id: id.clone(),
+        description: description.to_string(),
+        command: command.to_string(),
+        output_path: output_path.clone(),
+    });
+
+    let job_id = id.clone();
+    let job_description = description.to_string();
+    let job_command = command.to_string();
+    let job_path = output_path.clone();
+    std::thread::spawn(move || {
+        let exit_code = child.wait().ok().and_then(|status| status.code());
+        kill_group(group);
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+        background.finished(crate::ShellCompletion {
+            id: job_id,
+            description: job_description,
+            command: job_command,
+            output_tail: read_tail(&job_path),
+            exit_code,
+            output_path: job_path,
+        });
+    });
+
+    let mut content = format!(
+        "Command running in background with id {id}. Output is being written to: {}. You will be \
+         told when it finishes — do not poll or sleep; continue with other work or end your turn.",
+        output_path.display()
+    );
+    if let Some(note) = sandbox_note {
+        content = format!("{note}\n{content}");
+    }
+    Outcome::Ok {
+        content,
+        data: Some(json!({
+            "stdout": "",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+            "backgroundJobId": id,
+            "outputFile": output_path.display().to_string(),
+        })),
+    }
+}
+
+/// #431: background execution needs a process group to address when the job ends, which is a
+/// Unix concept here. Windows is refused explicitly rather than silently running the command in
+/// the foreground — the same honesty the no-seam branch keeps.
+#[cfg(not(unix))]
+fn spawn_background(
+    _command: &str,
+    _description: &str,
+    _cwd: &Path,
+    _shell: &str,
+    _spec: Option<&SandboxSpec>,
+    _background: std::sync::Arc<dyn crate::BackgroundShells>,
+) -> Outcome {
+    Outcome::error("Bash: `run_in_background` is not supported on this platform")
+}
+
+/// #431: the bounded tail of a background job's output file — a byte cap first (so one enormous
+/// line cannot bloat the fold), then a line cap. An unreadable file degrades to an empty tail;
+/// the completion still reports the exit code and the path.
+fn read_tail(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(BACKGROUND_TAIL_BYTES);
+    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(BACKGROUND_TAIL_LINES);
+    lines[skip..].join("\n")
 }
 
 /// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
@@ -670,9 +865,9 @@ mod tests {
             call_id: "bash-test".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
-
     /// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child
     /// Jack killed becomes a zombie until its reaper runs, and a zombie is gone for our purposes.
     #[cfg(target_os = "linux")]
@@ -918,6 +1113,7 @@ mod tests {
             call_id: "cwd".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
@@ -1012,6 +1208,7 @@ mod tests {
             call_id: "bash-no-backend".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         };
         // A command whose side effect is visible, so "refused" cannot be confused with "ran".
         let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
@@ -1035,5 +1232,161 @@ mod tests {
             !marker.exists(),
             "the command must NOT run when confinement is unavailable"
         );
+    }
+
+    // ---- #431: `run_in_background` ----
+
+    /// Records what the session is told, so the seam can be asserted without a session.
+    #[derive(Default)]
+    struct RecordingShells {
+        dir: PathBuf,
+        started: std::sync::Mutex<Vec<crate::ShellJob>>,
+        finished: std::sync::Mutex<Vec<crate::ShellCompletion>>,
+    }
+
+    impl crate::BackgroundShells for RecordingShells {
+        fn output_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn started(&self, job: &crate::ShellJob) {
+            self.started.lock().unwrap().push(job.clone());
+        }
+
+        fn finished(&self, completion: crate::ShellCompletion) {
+            self.finished.lock().unwrap().push(completion);
+        }
+    }
+
+    fn recording_shells(label: &str) -> (std::sync::Arc<RecordingShells>, ToolContext) {
+        let dir =
+            std::env::temp_dir().join(format!("jack-431-jobs-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sinks = std::sync::Arc::new(RecordingShells {
+            dir: dir.clone(),
+            ..Default::default()
+        });
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-431".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: Some(sinks.clone()),
+        };
+        (sinks, ctx)
+    }
+
+    /// Without a supervision seam a background request is REFUSED. It must not silently run in
+    /// the foreground — that is exactly the old lie the flag used to tell.
+    #[tokio::test]
+    async fn a_background_request_with_no_seam_is_refused() {
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-431-no-seam".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+        };
+        let marker = std::env::temp_dir().join(format!(
+            "jack-431-must-not-exist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": format!("touch {}", marker.display()),
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert!(
+                message.contains("not available in this session"),
+                "the refusal must name the missing seam: {message}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!marker.exists(), "a refused background call must not run");
+    }
+
+    /// The flag is ACTED ON: the call returns before the command finishes, the session is told the
+    /// job started and then that it finished, and the completion carries the output tail.
+    #[tokio::test]
+    async fn a_background_call_returns_early_and_reports_the_finished_job() {
+        let (sinks, ctx) = recording_shells("early");
+        let started = Instant::now();
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": "sleep 1; echo SHELL-TAIL-431",
+                    "description": "slow job",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "the call waited {elapsed:?} for a background command; it must return at once"
+        );
+        // The job starts synchronously, so the started callback has fired by the time we look.
+        let started_jobs = sinks.started.lock().unwrap().clone();
+        assert_eq!(started_jobs.len(), 1, "one job was recorded as started");
+        assert!(
+            content.contains(&started_jobs[0].id),
+            "the dispatch result names the job id: {content}"
+        );
+        assert_eq!(started_jobs[0].command, "sleep 1; echo SHELL-TAIL-431");
+        assert!(
+            started_jobs[0].output_path.exists(),
+            "the job's output file exists at dispatch"
+        );
+
+        // The monitor thread reports completion once the command exits.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the background job never reported a completion"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert_eq!(done[0].exit_code, Some(0));
+        assert!(
+            done[0].output_tail.contains("SHELL-TAIL-431"),
+            "the completion carries the job's output tail: {}",
+            done[0].output_tail
+        );
+        assert!(!done[0].is_error());
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// `read_tail` bounds the evidence: many lines cannot blow the fold's budget.
+    #[test]
+    fn the_output_tail_is_bounded_by_lines_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("jack-431-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("line-{i}\n"));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let tail = read_tail(&path);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), BACKGROUND_TAIL_LINES);
+        assert_eq!(lines.last().copied(), Some("line-499"));
+        assert!(tail.len() <= BACKGROUND_TAIL_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

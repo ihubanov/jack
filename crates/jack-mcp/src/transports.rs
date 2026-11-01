@@ -333,6 +333,7 @@ mod tests {
                     call_id: "tu".into(),
                     allowed_roots: Vec::new(),
                     output: None,
+                    background: None,
                 },
             )
             .await;

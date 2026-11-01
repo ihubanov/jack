@@ -54,6 +54,7 @@ fn ctx(root: &Path) -> ToolContext {
         call_id: "bash-confinement".into(),
         allowed_roots: Vec::new(),
         output: None,
+        background: None,
     }
 }
 

@@ -136,6 +136,7 @@ mod tests {
             call_id: "glob-test".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 

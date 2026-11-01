@@ -225,6 +225,7 @@ mod tests {
                     call_id: "tu_1".into(),
                     allowed_roots: Vec::new(),
                     output: None,
+                    background: None,
                 },
             )
             .await;
@@ -322,6 +323,7 @@ mod tests {
                     call_id: "tu_2".into(),
                     allowed_roots: Vec::new(),
                     output: None,
+                    background: None,
                 },
             )
             .await

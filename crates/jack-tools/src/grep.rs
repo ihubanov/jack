@@ -337,6 +337,7 @@ mod tests {
             call_id: "g".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 
