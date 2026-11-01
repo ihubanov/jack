@@ -164,7 +164,10 @@ mod tests {
         let after = names(&advertised_tool_definitions(&set, &removed));
         assert_eq!(
             after,
-            before.difference(&removed).cloned().collect::<BTreeSet<String>>(),
+            before
+                .difference(&removed)
+                .cloned()
+                .collect::<BTreeSet<String>>(),
             "removal takes exactly the named launcher"
         );
     }

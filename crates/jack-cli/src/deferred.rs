@@ -615,7 +615,8 @@ mod tests {
         let message_line = find(&|line: &str| {
             line.contains("stubs=2") && line.contains("SendMessage") && !line.contains("WebSearch")
         });
-        let chart_line = find(&|line: &str| line.contains("stubs=2") && line.contains("chart_draw"));
+        let chart_line =
+            find(&|line: &str| line.contains("stubs=2") && line.contains("chart_draw"));
         assert!(
             edit_line.is_some()
                 && lookup_line.is_some()
