@@ -615,14 +615,18 @@ mod tests {
         // Turn 2 (lookup): both web tools, and never the chart tool.
         assert!(
             preload(&|line: &str| {
-                line.contains("stubs=1") && line.contains("WebSearch") && !line.contains("chart_draw")
+                line.contains("stubs=1")
+                    && line.contains("WebSearch")
+                    && !line.contains("chart_draw")
             }),
             "the lookup turn's line is missing: {mine:#?}"
         );
         // Turn 6 (chart): the pooled chart tool, and NOT the aged-out web tools.
         assert!(
             preload(&|line: &str| {
-                line.contains("stubs=2") && line.contains("chart_draw") && !line.contains("WebSearch")
+                line.contains("stubs=2")
+                    && line.contains("chart_draw")
+                    && !line.contains("WebSearch")
             }),
             "the chart turn's line is missing: {mine:#?}"
         );
