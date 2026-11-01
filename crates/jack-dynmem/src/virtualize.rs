@@ -2115,6 +2115,12 @@ mod tests {
                     estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
                     true,
                 ),
+                // A continuing fold (#434) is the same `[prefix, ...tail]` request but is not a
+                // new fold: it must not count toward `first_folded`.
+                FoldOutcome::Continued { prefix, tail } => (
+                    estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
+                    false,
+                ),
                 FoldOutcome::Unchanged(items) => (items.iter().map(estimate).sum(), false),
             };
             if folded && first_folded.is_none() {
