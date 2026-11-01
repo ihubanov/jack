@@ -1196,7 +1196,10 @@ feature-linux-sandbox:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-sandbox/**/*", Cargo.toml, Cargo.lock]
+    # #428: `Bash` is the sandbox's first consumer, so a change to the tool crate can break the
+    # confinement path (or the reverse) without touching `crates/jack-sandbox/**` at all. Both are
+    # listed, so neither side can drift while this job stays silently unrun.
+    - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
@@ -1209,6 +1212,18 @@ feature-linux-sandbox:
         cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
       else
         echo "linux-sandbox feature not declared yet — skipping"
+      fi
+    # #428: the tool-path half. `jack-tools` FORWARDS the feature to `jack-sandbox`, so this
+    # builds and RUNS `Bash` against the real backend — the permitted command, the write outside
+    # the roots, the socket with network off, and the refused model bypass. Same self-guard as
+    # above: it skips cleanly while the feature is undeclared rather than masking a failure, and
+    # this is the only place the confinement suite runs outside a lane (lanes cannot compile).
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
+        echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
+        cargo test -p jack-tools --features linux-sandbox -- --nocapture
+      else
+        echo "jack-tools does not forward linux-sandbox — skipping"
       fi
 
 # Feature-gated tools (jack-tools): non-1.87-compatible deps kept behind features so the

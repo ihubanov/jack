@@ -19,15 +19,49 @@
 //!   reproduced — noted, not silently dropped.
 //! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
 //!   (stdout then stderr); the exact `2>&1` ordering is not guaranteed.
-//! - `run_in_background` and `dangerouslyDisableSandbox` are **accepted** (they are in the
-//!   schema) but not yet acted on — background execution lands with the task system, and the
-//!   sandbox is not in the tool path yet (see `jack-sandbox`). Documented, not silently wrong.
+//! - `run_in_background` is **accepted** (it is in the schema) but not yet acted on — background
+//!   execution lands with the task system. Documented, not silently wrong.
 //! - A non-zero exit is returned as [`Outcome::Error`] (fed back to the model as a failed tool
 //!   call), which matches the observed `is_error: true` on a failed call; the exact failure
 //!   message shape is not byte-pinned here.
+//!
+//! ## Command confinement (issue #428)
+//!
+//! This is the first **consumer** of the `jack-sandbox` seam: the shell child is confined through
+//! [`Sandbox::apply`] (the hook point is between the `process_group(0)` call and `spawn`), so
+//! Landlock + seccomp enforce the spec in the child. The seam is **OFF by default**: with
+//! [`SANDBOX_ENV`] unset this module's spawn path is byte-for-byte what it was before #428 — no
+//! spec is built and no backend is consulted.
+//!
+//! What the default build *does* gain is the `jack-sandbox` **seam** crate, which is
+//! dependency-light (serde only). The heavy, Linux-only backend (landlock + seccompiler) is still
+//! behind jack-sandbox's `linux-sandbox` feature, which this crate only *forwards* — so a default
+//! `cargo build --workspace` adds no OS-specific dependency, and the feature is also off by
+//! default here. With it off, `JACK_SANDBOX=1` **refuses** every call rather than running
+//! unconfined (see [`apply_confinement`]): an operator who asked for containment never silently
+//! gets none.
+//!
+//! The spec roots come from the [`ToolContext`], not from a guess: `workspace_root` and `cwd` are
+//! both readable **and** writable (`cwd` may be a subdirectory of the workspace, and commands run
+//! there), and `allowed_roots` (`--add-dir`) is readable only — the same read-only widening its
+//! own documentation states. Network is off: an empty host list is no network, exactly as
+//! `allow_network: false` already means. A host allow-list is issue **#355** and is deliberately
+//! not implemented here.
+//!
+//! The result states which layers **actually** engaged, from
+//! [`Sandbox::mechanisms`] at runtime — never an assumption that all three are up. On hosts that
+//! deny unprivileged user-namespace mapping, `namespaces` is reported inactive with its reason and
+//! only Landlock + seccomp enforce; that residue is surfaced in the tool result whenever
+//! confinement is on.
+//!
+//! `dangerouslyDisableSandbox` is now **refused** while confinement is enabled (the model must not
+//! be able to turn the confinement off for its own call — that would make the property vacuous),
+//! and it is inert when confinement is already off, which is exactly the pre-#428 behaviour
+//! (nothing to disable). The schema bytes are unchanged: the captured tool contract is not ours
+//! to rewrite here.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -39,6 +73,8 @@ use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
+
+use jack_sandbox::{Sandbox, SandboxSpec};
 
 use crate::{Outcome, Tool, ToolContext};
 
@@ -56,14 +92,184 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// The **one setting** that enables command confinement (#428): `JACK_SANDBOX`.
+///
+/// Jack's own name (#153 class 2). Read **once**, when the session's [`Bash`] is constructed, so a
+/// mid-session change cannot rewrite what a turn actually runs under (#304's stability rule for
+/// session facts). Any explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive) enables it;
+/// unset, empty, or anything else leaves it **off**, which is the pre-#428 path.
+///
+/// The settings-layer files are deliberately **not** consulted here. Their relative precedence is
+/// only partly established — `docs/spec/config/config-resolution.md` §2.1 leaves the **managed**
+/// layer's position unestablished — so modelling a new key's precedence in this crate would be
+/// inventing an order. The env var is reachable today, and it is where the value was read from.
+pub const SANDBOX_ENV: &str = "JACK_SANDBOX";
+
+/// Whether this `Bash` instance confines its shell children (#428).
+///
+/// Two states only: off (the default) or on. There is no "preferred but optional" middle state —
+/// an operator who turns this on is asking for confinement, and a child that cannot be confined is
+/// refused rather than run bare (see [`apply_confinement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confinement {
+    /// Confinement is off: `run` takes exactly the pre-#428 spawn path.
+    Off,
+    /// Confinement is on and applies to every call.
+    On,
+}
+
+impl Confinement {
+    /// Resolve the setting from the process environment (see [`SANDBOX_ENV`]).
+    fn from_process() -> Self {
+        Self::from_value(std::env::var(SANDBOX_ENV).ok().as_deref())
+    }
+
+    /// The setting's own truthiness rule, over any `JACK_SANDBOX` value.
+    ///
+    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; unset, empty, or any other value leaves
+    /// it off. Pure, so the rule is tested without touching shared process state.
+    fn from_value(value: Option<&str>) -> Self {
+        let enabled = value
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+        if enabled {
+            Confinement::On
+        } else {
+            Confinement::Off
+        }
+    }
+
+    /// Whether confinement applies.
+    fn is_on(self) -> bool {
+        matches!(self, Confinement::On)
+    }
+}
+
+/// Build the [`SandboxSpec`] for one call from the [`ToolContext`] — never from a guess (#428).
+///
+/// - **read** = `workspace_root`, `cwd`, and every `allowed_roots` entry (`--add-dir` is a
+///   read-only widening, by its own documentation);
+/// - **write** = `workspace_root` and `cwd` only — a command runs *in* `cwd`, which may be a
+///   subdirectory of the workspace, so both are writable roots;
+/// - **network** = never. An empty host list is no network, exactly as `allow_network: false`
+///   already means; a host allow-list is issue **#355** and is not implemented here.
+///
+/// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
+/// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
+fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut allow_read: Vec<PathBuf> = Vec::new();
+    let mut allow_write: Vec<PathBuf> = Vec::new();
+    for root in [&ctx.workspace_root, &ctx.cwd] {
+        let root = canonical(root);
+        if !allow_write.contains(&root) {
+            allow_write.push(root.clone());
+        }
+        if !allow_read.contains(&root) {
+            allow_read.push(root);
+        }
+    }
+    for root in &ctx.allowed_roots {
+        let root = canonical(root);
+        if !allow_read.contains(&root) {
+            allow_read.push(root);
+        }
+    }
+    SandboxSpec {
+        allow_read,
+        allow_write,
+        allow_network: false,
+    }
+}
+
+/// Apply confinement to `cmd` and return the **honest** layer report for the tool result.
+///
+/// The backend is chosen by cfg: the native [`LinuxSandbox`](jack_sandbox::LinuxSandbox) when this
+/// build carries `linux-sandbox` on Linux, otherwise the pass-through
+/// [`NoopSandbox`](jack_sandbox::NoopSandbox). A backend that reports itself unavailable is a
+/// **refusal**, not a silent run: an operator who enabled containment must never be handed a
+/// "green" sandbox that confines nothing.
+///
+/// The report comes from [`Sandbox::mechanisms`] at runtime. A layer that does NOT engage is named
+/// with its reason — on a host that denies unprivileged user-namespace mapping only Landlock and
+/// seccomp enforce, and that residue is stated rather than hidden.
+fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
+    let backend = backend();
+
+    if let jack_sandbox::Availability::Unsupported { reason } = backend.availability() {
+        return Err(format!(
+            "Bash: {SANDBOX_ENV} is on but command confinement cannot be enforced here \
+             (backend `{}`: {reason}); refusing to run the command unconfined",
+            backend.name()
+        ));
+    }
+    backend.apply(cmd, spec).map_err(|err| {
+        format!(
+            "Bash: {SANDBOX_ENV} is on but applying confinement failed (backend `{}`) — refusing \
+             to run the command unconfined: {err}",
+            backend.name()
+        )
+    })?;
+
+    Ok(format!("[sandbox] {}", layer_report(&backend.mechanisms())))
+}
+
+/// The packaging backend for THIS build: the native one where `linux-sandbox` is on and the host
+/// is Linux, the pass-through one everywhere else.
+///
+/// Two `cfg`-selected definitions rather than one `cfg`-selected binding: exactly one exists per
+/// build, so there is no unreachable arm and no diverging-`return` shape to lint against.
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
+fn backend() -> &'static dyn Sandbox {
+    &jack_sandbox::LinuxSandbox
+}
+
+/// The pass-through backend (see the Linux definition): it confines nothing and reports
+/// [`Availability::Unsupported`], which [`apply_confinement`] turns into a refusal.
+#[cfg(not(all(target_os = "linux", feature = "linux-sandbox")))]
+fn backend() -> &'static dyn Sandbox {
+    &jack_sandbox::NoopSandbox
+}
+
+/// Render each layer's **real** state, in a fixed order, for the tool result (#428).
+///
+/// An active layer names its runtime detail where it has one (Landlock's achieved ABI level); an
+/// inactive one names its reason. A missing layer is the dangerous case, so it is stated with the
+/// same prominence as an active one rather than omitted.
+fn layer_report(mechanisms: &jack_sandbox::Mechanisms) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (name, mechanism) in [
+        ("namespaces", &mechanisms.namespaces),
+        ("landlock", &mechanisms.landlock),
+        ("seccomp", &mechanisms.seccomp),
+    ] {
+        if let Some(detail) = mechanism.detail() {
+            parts.push(format!("{name}=active({detail})"));
+        } else if mechanism.is_active() {
+            parts.push(format!("{name}=active"));
+        } else {
+            parts.push(format!(
+                "{name}=inactive: {}",
+                mechanism.reason().unwrap_or("no reason reported")
+            ));
+        }
+    }
+    parts.join(" ")
+}
+
 /// The `Bash` tool: executes one shell command and returns its output.
 ///
 /// The description is **built** from the session environment (#304) — the profile shell, the
 /// dedicated tools this session advertises, and whether the working directory is a git repository
 /// — and then kept for the whole session (see [`crate::description`]).
+///
+/// #428: `confinement` is resolved **once**, here, from [`SANDBOX_ENV`], so the whole session runs
+/// under one answer and a turn cannot be moved between modes mid-flight.
 #[derive(Debug, Clone)]
 pub struct Bash {
     description: String,
+    confinement: Confinement,
 }
 
 impl Bash {
@@ -81,7 +287,26 @@ impl Bash {
     pub fn with_env(env: &crate::description::DescriptionEnv) -> Self {
         Self {
             description: crate::description::bash(env),
+            // #428: OFF unless `JACK_SANDBOX` says otherwise. With `Confinement::Off` the call
+            // path below is exactly what it was before this issue.
+            confinement: Confinement::from_process(),
         }
+    }
+
+    /// Override the confinement decision for this tool (#428).
+    ///
+    /// The session resolves it from [`SANDBOX_ENV`] in [`Self::with_env`]; this setter exists so a
+    /// caller that already owns the decision (and tests, which must not race on process env) can
+    /// state it directly. It is not a permission bypass: it can only narrow or widen *this tool's*
+    /// confinement, never grant a call the model asked for.
+    #[must_use]
+    pub fn with_confinement(mut self, enabled: bool) -> Self {
+        self.confinement = if enabled {
+            Confinement::On
+        } else {
+            Confinement::Off
+        };
+        self
     }
 }
 
@@ -141,14 +366,31 @@ impl Tool for Bash {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .min(MAX_TIMEOUT_MS);
-        // `run_in_background` / `dangerouslyDisableSandbox`: accepted, not yet acted on (see
-        // the module note).
+        // #428: `dangerouslyDisableSandbox` is REFUSED while confinement is enabled. Honouring it
+        // would let the model turn the property off for its own call, which makes every refusal
+        // claim vacuous. When confinement is off there is nothing to disable, so the flag is inert
+        // — exactly the pre-#428 behaviour.
+        if self.confinement.is_on()
+            && input
+                .get("dangerouslyDisableSandbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return Outcome::error(format!(
+                "Bash: `dangerouslyDisableSandbox` is refused: command confinement is enabled \
+                 ({SANDBOX_ENV}) and the model cannot disable it for a single call"
+            ));
+        }
+        // #428: with confinement OFF this is `None` and `run` takes the untouched pre-#428 spawn
+        // path — no spec built, no backend consulted, no bytes changed.
+        let spec = self.confinement.is_on().then(|| sandbox_spec(ctx));
         run(
             command,
             &ctx.cwd,
             Duration::from_millis(timeout_ms),
             &profile_shell(),
             ctx.output.clone(),
+            spec.as_ref(),
         )
     }
 }
@@ -208,6 +450,7 @@ fn run(
     timeout: Duration,
     shell: &str,
     output: Option<crate::OutputSink>,
+    spec: Option<&SandboxSpec>,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     spawn
@@ -221,6 +464,17 @@ fn run(
     // direct shell is not the only process a `cmd &` line leaves behind.
     #[cfg(unix)]
     spawn.process_group(0);
+    // #428: confiscate the child HERE — between the process-group call and the exec. `apply` only
+    // arms pre-exec hooks on `cmd`; the confinement itself happens in the child after fork, so the
+    // layers act on the shell before `-c` runs anything. With confinement off `spec` is `None` and
+    // not one byte above or below this line differs from the pre-#428 path.
+    let sandbox_note = match spec {
+        Some(spec) => match apply_confinement(&mut spawn, spec) {
+            Ok(note) => Some(note),
+            Err(err) => return Outcome::error(err),
+        },
+        None => None,
+    };
     let mut child = match spawn.spawn() {
         Ok(child) => child,
         Err(err) => return Outcome::error(format!("Bash: failed to spawn `sh`: {err}")),
@@ -352,9 +606,19 @@ fn run(
     // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
     // guaranteed (documented nuance, not silently assumed).
     let merged = format!("{stdout}{stderr}");
+    // #428: when confinement is on, the tool result leads with the layers that ACTUALLY engaged,
+    // so the model sees the environment its command ran under. It is prepended to `content` ONLY —
+    // never to `data.stdout`, which is the captured `toolUseResult` shape the spec pins and the
+    // conformance fixtures compare. With confinement off the note is `None` and every byte below
+    // is the pre-#428 path.
+    let content = match &sandbox_note {
+        Some(note) if merged.is_empty() => note.clone(),
+        Some(note) => format!("{note}\n{merged}"),
+        None => merged.clone(),
+    };
     if code == 0 {
         Outcome::Ok {
-            content: merged.clone(),
+            content,
             data: Some(json!({
                 "stdout": merged,
                 "stderr": "",
@@ -369,10 +633,13 @@ fn run(
         // that path's size handling and adds no bytes beyond it. A silent failure keeps the
         // observed `Exit code <N>` shape (conformance `invoke-bash-nonzero`).
         if merged.is_empty() {
-            Outcome::error(format!("Exit code {code}"))
+            Outcome::error(match &sandbox_note {
+                Some(note) => format!("Exit code {code}\n{note}"),
+                None => format!("Exit code {code}"),
+            })
         } else {
             Outcome::error(format!(
-                "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{merged}"
+                "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{content}"
             ))
         }
     }
@@ -686,5 +953,75 @@ mod tests {
             .contains("# Committing changes with git"));
         assert!(rendered.description().contains("# Other common operations"));
         assert!(!rendered.description().contains("{{"));
+    }
+
+    #[test]
+    fn the_setting_is_off_unless_it_says_on() {
+        // #428: the ONE setting. Only an explicit truthy value enables confinement, so an unset,
+        // empty, misspelled or nonsense value leaves the pre-#428 path exactly as it was. Pure over
+        // an `Option<&str>` so the rule is tested without racing on shared process state.
+        for on in ["1", "true", "TRUE", "yes", "on", " true "] {
+            assert_eq!(
+                Confinement::from_value(Some(on)),
+                Confinement::On,
+                "`{on}` must enable confinement"
+            );
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert_eq!(
+                Confinement::from_value(off),
+                Confinement::Off,
+                "`{off:?}` must leave confinement off"
+            );
+        }
+    }
+
+    /// On a build with no confining backend there is nothing to enforce with, so an operator who
+    /// asked for confinement must be REFUSED rather than handed a silent unconfined run.
+    ///
+    /// Gated to exactly the configurations that use the pass-through backend: everything except
+    /// Linux-with-`linux-sandbox`. On Linux with the feature the native backend IS available, so
+    /// this expectation would be wrong there — and that direction is asserted in
+    /// `tests/bash_confinement.rs` instead.
+    #[cfg(not(all(target_os = "linux", feature = "linux-sandbox")))]
+    #[tokio::test]
+    async fn refuses_rather_than_runs_unconfined_with_no_backend() {
+        let dir = std::env::temp_dir();
+        let context = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "bash-no-backend".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+        };
+        // A command whose side effect is visible, so "refused" cannot be confused with "ran".
+        let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let out = Bash::new()
+            .with_confinement(true)
+            .call(
+                json!({ "command": format!("touch {}", marker.display()) }),
+                &context,
+            )
+            .await;
+        let message = match &out {
+            Outcome::Error { message } => message.clone(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("cannot be enforced here"),
+            "the refusal must say confinement cannot be enforced here: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "the command must NOT run when confinement is unavailable"
+        );
     }
 }
