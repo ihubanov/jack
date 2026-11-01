@@ -561,6 +561,10 @@
           "path": "crates/jack-bridge/src/lib.rs"
         },
         {
+          "name": "JACK_SANDBOX",
+          "path": "crates/jack-tools/src/bash.rs"
+        },
+        {
           "name": "JACK_SCRATCHPAD_DIR",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
@@ -752,12 +756,14 @@
           "features": [
             "default",
             "webfetch",
-            "grep-tool"
+            "grep-tool",
+            "linux-sandbox"
           ],
           "name": "jack-tools",
           "path_deps": [
             "../jack-bridge",
-            "../jack-perm"
+            "../jack-perm",
+            "../jack-sandbox"
           ]
         },
         {
