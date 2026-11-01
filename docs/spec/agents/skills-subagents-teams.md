@@ -160,6 +160,14 @@ isolation request never refuses a spawn). The captured parameter text promises a
 worktree's path and branch are folded into the result; that fold is **not implemented** — declared
 gap, tracked on #397.
 
+**The session uses the same convention (#431 T2-4).** The interactive `-w, --worktree [name]`
+launch grows its checkout with the guard above — `<cwd>/.jack/worktrees/<name>` on
+`jack-wt-<pid>-<name>` — and roots the whole **session** there, so a session and its children share
+one convention. Two differences, both because the requester is the operator rather than a spawn:
+it is not fail-open (a non-repository cwd, or a name that is not a single directory component, is
+refused with exit 1 instead of falling back to the shared tree), and the kept-line names the owner
+(`session worktree kept: …` vs `subagent worktree kept: …`).
+
 **A name never resumes.** The captured description states the distinction twice: "Each Agent
 invocation starts fresh — provide a complete task description", and "To continue a previously
 spawned agent, use SendMessage with the agent's ID or name as the `to` field. The agent resumes

@@ -314,7 +314,8 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
-/// resolved session (new / resume / fork) from `main`.
+/// resolved session (new / resume / fork) from `main`. `worktree` is `-w, --worktree [name]`:
+/// `None` is an ordinary launch in the process cwd, `Some(name)` grows a checkout first (#431).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive(
     model: Option<&str>,
@@ -333,8 +334,57 @@ pub async fn run_interactive(
     disable_slash_commands: bool,
     resident_stats: Option<usize>,
     plugin_dirs: &[PathBuf],
+    worktree: Option<&str>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // 0. `-w, --worktree [name]` (#431, spec cli-surface §#167). The `-p` contract is unchanged —
+    //    no worktree is created there (observed) — so this runs on the INTERACTIVE path only, and
+    //    it runs BEFORE anything reads `cwd`: the whole session (tool runtime, session store,
+    //    `# Environment` facts, header, `@`-completion, `!` shell mode) derives from one `cwd`, so
+    //    pointing that one value at the checkout roots the session there with no second wiring.
+    //    Not fail-open: the operator asked for a checkout on the command line, and a launch that
+    //    silently ran in the shared tree instead would be the defect. `_worktree_guard` owns the
+    //    checkout's lifetime — held to the end of this function, so a clean checkout is removed on
+    //    exit and one holding work is kept and named (the #397 rule, one convention).
+    let (_worktree_guard, cwd) = match worktree {
+        None => (None, cwd),
+        Some(name) => {
+            // An EMPTY value is `-w` with no argument (`default_missing_value = ""`): the operator
+            // asked for a worktree but named none, so Jack names it. A name is a single path
+            // component under `.jack/worktrees/` — a separator would let it escape that tree, so
+            // it is refused rather than sanitised into something the operator did not ask for.
+            let id = if name.is_empty() {
+                format!("session-{}", std::process::id())
+            } else {
+                name.to_string()
+            };
+            if id.contains(['/', '\\']) || id == "." || id == ".." {
+                eprintln!(
+                    "error: --worktree: invalid name '{id}': it must be a single directory name"
+                );
+                return ExitCode::from(1);
+            }
+            match crate::subagents::Worktree::session(&cwd, &id) {
+                Ok(checkout) => {
+                    // Still on the ordinary screen: the operator must SEE where the session went.
+                    // One line, so a pty gate can assert the announcement and the header together.
+                    let created = format!(
+                        "jack: worktree {} (branch {})",
+                        checkout.path().display(),
+                        checkout.branch()
+                    );
+                    eprintln!("{created}");
+                    let root = checkout.path().to_path_buf();
+                    (Some(checkout), root)
+                }
+                Err(reason) => {
+                    eprintln!("error: --worktree: {reason}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
 
     // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
     //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
