@@ -911,9 +911,12 @@ pub async fn run_interactive(
         jack_core::DEFAULT_SENDER,
         jack_core::DEFAULT_TEAM,
     );
-    let runner = jack_core::SendMessageRunner::new(bus)
-        .with_spawned(Arc::clone(&spawned))
-        .with_inner(runner);
+    // `StopWorkerRunner::with_inner` takes `Box<dyn ToolRunner>`, so the send layer is boxed here
+    // rather than passed by value.
+    let runner: Box<dyn jack_core::ToolRunner> =
+        Box::new(jack_core::SendMessageRunner::new(bus)
+            .with_spawned(Arc::clone(&spawned))
+            .with_inner(runner));
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage` or MCP call is
     // refused before the by-name intercept can run it. The live `shift+tab` bypass makes
     // `JACK_PERM_DENY` inert mid-session; a removal made at launch stays removed.
