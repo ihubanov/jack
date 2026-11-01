@@ -9585,9 +9585,11 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
          interactive path",
         checkout.display()
     );
-    // The launch announcement is written BEFORE the screen grab, so it is on the pty already.
-    assert!(
-        contains(&sess.raw_bytes(), checkout.to_string_lossy().as_bytes()),
+    // The checkout's `.git` lands as soon as the tree is grown, but the launch announcement naming
+    // it is written to the pty afterwards — wait for the bytes instead of asserting on arrival.
+    let announced = checkout.to_string_lossy();
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), announced.as_bytes())),
         "the launch did not announce the checkout it grew:\n{}",
         String::from_utf8_lossy(&sess.raw_bytes())
     );
