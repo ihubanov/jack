@@ -271,6 +271,9 @@ impl HeadlessUi {
             UiEvent::ThinkingDelta { .. }
             | UiEvent::ThinkingDone { .. }
             | UiEvent::UsageUpdated { .. } => {}
+            // #433: the plain-text sink has no live row to clear; the turn's terminal line is
+            // written from `TurnFinished`, which still follows.
+            UiEvent::TurnSettled { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::ToolCallStarted { .. }
