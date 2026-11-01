@@ -353,7 +353,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn ctx_with(interviewer: Option<Arc<dyn Asker>>) -> ToolContext {
-        let mut ctx = ToolContext {
+        let ctx = ToolContext {
             workspace_root: PathBuf::from("/w"),
             cwd: PathBuf::from("/w"),
             call_id: "c1".into(),
@@ -361,8 +361,7 @@ mod tests {
             output: None,
             interviewer: None,
         };
-        ctx.set_interviewer(interviewer);
-        ctx
+        ctx.with_interviewer(interviewer)
     }
 
     /// Records the questions it was handed and answers them from a script.
