@@ -10047,12 +10047,17 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
             GatewayReply::now(tool_use_turn_body("call-431", "Monitor", &monitor_input)),
             GatewayReply::now(text_turn_body("Watching it; I will report the ready line.")),
             // The relay turn: its request body must carry the window the monitor delivered.
-            GatewayReply::now(text_turn_body("MONITORED-431: the script printed READY-431.")),
+            GatewayReply::now(text_turn_body(
+                "MONITORED-431: the script printed READY-431.",
+            )),
         ],
         children: vec![],
     });
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
-    submit(&sess, "watch that script for me and tell me when it is ready");
+    submit(
+        &sess,
+        "watch that script for me and tell me when it is ready",
+    );
 
     // Nothing else is typed after this point — that is the row's whole point.
     let relayed = sess.wait_until(|s| s.grid_text().contains("MONITORED-431"));
@@ -10066,8 +10071,16 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
     // The tool ran a real shell: its log file exists under this session's own monitor directory
     // and holds the bytes the script printed, before the script could have exited.
     let (mut log_files, mut log_text) = (0usize, String::new());
-    for entry in std::fs::read_dir(home.join("monitor")).into_iter().flatten().flatten() {
-        for file in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(home.join("monitor"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for file in std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             if file.path().extension().is_some_and(|ext| ext == "log") {
                 log_files += 1;
                 log_text.push_str(&std::fs::read_to_string(file.path()).unwrap_or_default());

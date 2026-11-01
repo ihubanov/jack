@@ -283,7 +283,11 @@ impl Tool for MonitorTool {
             Some(command) if !command.is_empty() => command.to_string(),
             _ => return Outcome::error("Monitor: missing required `command` (a non-empty script)"),
         };
-        let description = match input.get("description").and_then(Value::as_str).map(str::trim) {
+        let description = match input
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
             Some(description) if !description.is_empty() => description.to_string(),
             _ => {
                 return Outcome::error(
@@ -360,7 +364,9 @@ impl Tool for MonitorTool {
         // single merged stream and a full pipe buffer can never wedge the script.
         let pending: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let log = Arc::new(Mutex::new(
-            std::fs::File::create(&output_path).map(|file| std::io::BufWriter::new(file)).ok(),
+            std::fs::File::create(&output_path)
+                .map(|file| std::io::BufWriter::new(file))
+                .ok(),
         ));
         let mut readers = Vec::new();
         for pipe in [child.stdout.take(), child.stderr.take()] {
@@ -406,7 +412,13 @@ impl Tool for MonitorTool {
             };
             let deadline = Instant::now() + limit;
             let exit = loop {
-                std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(20))));
+                std::thread::sleep(
+                    interval.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(20)),
+                    ),
+                );
                 // A window of output goes out before the exit check, so the last thing a script
                 // printed is never swallowed by the notification that it ended.
                 let window = take(&pending);
@@ -513,7 +525,11 @@ mod tests {
         fn wait_for_exit(&self, events: &Arc<Mutex<Vec<MonitorEvent>>>, bound: Duration) {
             let deadline = Instant::now() + bound;
             loop {
-                if events.lock().map(|e| e.iter().any(|e| e.is_terminal())).unwrap_or(false) {
+                if events
+                    .lock()
+                    .map(|e| e.iter().any(|e| e.is_terminal()))
+                    .unwrap_or(false)
+                {
                     return;
                 }
                 if Instant::now() >= deadline {
@@ -606,9 +622,8 @@ mod tests {
                 let found = events
                     .lock()
                     .map(|e| {
-                        e.iter().any(|event| {
-                            !event.is_terminal() && event.output.contains("FIRST")
-                        })
+                        e.iter()
+                            .any(|event| !event.is_terminal() && event.output.contains("FIRST"))
                     })
                     .unwrap_or(false);
                 if found {
@@ -629,7 +644,11 @@ mod tests {
         let recorder = Recorder::new(dir.clone()).0;
         recorder.wait_for_exit(&events, Duration::from_secs(10));
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
-        assert_eq!(recorded.len(), 2, "one window per line, then the exit: {recorded:?}");
+        assert_eq!(
+            recorded.len(),
+            2,
+            "one window per line, then the exit: {recorded:?}"
+        );
         assert_eq!(recorded[1].exit, Some(MonitorExit::Exited(Some(0))));
         assert!(
             recorded[1].output.contains("SECOND") || recorded[0].output.contains("SECOND"),
@@ -659,7 +678,9 @@ mod tests {
             .as_str()
             .expect("outputPath")
             .to_string();
-        Recorder::new(dir.clone()).0.wait_for_exit(&events, Duration::from_secs(10));
+        Recorder::new(dir.clone())
+            .0
+            .wait_for_exit(&events, Duration::from_secs(10));
         let text = std::fs::read_to_string(&path).expect("the log file is written");
         assert!(text.contains("LOGGED-LINE"), "log was {text:?}");
     }
@@ -686,11 +707,16 @@ mod tests {
         else {
             panic!("expected the call to be accepted");
         };
-        Recorder::new(dir.clone()).0.wait_for_exit(&events, Duration::from_secs(10));
+        Recorder::new(dir.clone())
+            .0
+            .wait_for_exit(&events, Duration::from_secs(10));
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
         let last = recorded.last().expect("a terminal event");
         assert_eq!(last.exit, Some(MonitorExit::TimedOut(1)));
-        assert!(last.exit.unwrap().is_error(), "a timeout reads as a failure");
+        assert!(
+            last.exit.unwrap().is_error(),
+            "a timeout reads as a failure"
+        );
     }
 
     /// The capture calls the milliseconds mistake out by name. It is refused with a message that
@@ -754,7 +780,10 @@ mod tests {
         let schema = MonitorTool::unwired().schema();
         assert_eq!(schema["required"], json!(["command", "description"]));
         assert_eq!(schema["additionalProperties"], json!(false));
-        assert_eq!(schema["properties"]["timeoutSeconds"]["maximum"], json!(86400));
+        assert_eq!(
+            schema["properties"]["timeoutSeconds"]["maximum"],
+            json!(86400)
+        );
         assert_eq!(
             schema["properties"]["timeoutSeconds"]["exclusiveMinimum"],
             json!(0)

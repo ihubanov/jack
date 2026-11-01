@@ -462,6 +462,7 @@ mod tests {
             "Edit",
             "ExitPlanMode",
             "Glob",
+            "Monitor",
             "Read",
             "TodoWrite",
             "WebFetch",
