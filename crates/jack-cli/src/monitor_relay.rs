@@ -27,11 +27,10 @@
 //! entry here would show a row that the stop key cannot stop. It would also make `-p`'s end-of-run
 //! wait (`relay_background`, which loops while `TaskRegistry::running() > 0` under an unbounded
 //! default deadline) hold the process open for the script's whole life, up to `timeoutSeconds`.
-//! A monitor is interrupted by [`MonitorTool`]'s own `timeoutSeconds`, which is the control the
+//! A monitor is bounded by [`MonitorTool`]'s own `timeoutSeconds`, which is the control the
 //! capture documents.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
@@ -60,8 +59,8 @@ fn render(job_description: &str, event: &MonitorEvent) -> String {
 
 /// The session's monitor sink: it places job logs and relays windows onto the report channel.
 ///
-/// Cheap to clone; each clone shares the same channel, the same waker and the same interrupt flag,
-/// which is the point — the tool holds one, the driver holds another.
+/// Cheap to clone; each clone shares the same channel and the same waker, which is the point — the
+/// tool holds one, and a test holds another to observe the same relay.
 #[derive(Clone)]
 pub struct MonitorRelay {
     dir: PathBuf,
@@ -69,8 +68,6 @@ pub struct MonitorRelay {
     /// The driver's own waker, fired after each deposit. `None` means the driver polls (or relays
     /// only when its turn settles), so there is nothing to wake.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Set by [`Self::interrupt`]: a monitor thread polling it stops and kills its group.
-    interrupted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for MonitorRelay {
@@ -78,7 +75,6 @@ impl std::fmt::Debug for MonitorRelay {
         f.debug_struct("MonitorRelay")
             .field("dir", &self.dir)
             .field("wakes", &self.wake.is_some())
-            .field("interrupted", &self.interrupted.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -100,24 +96,7 @@ impl MonitorRelay {
             dir: jack_tools::session_output_dir(config_home, session_id),
             reports,
             wake,
-            interrupted: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Ask every monitor this session started to stop.
-    ///
-    /// The flag is polled by each monitor thread between samples, which then kills its script's
-    /// process group — the same group kill the timeout path takes. Returns whether this call was
-    /// the transition (a second call reports `false`); the flag is shared with every clone, so the
-    /// tool's thread and the driver observe one decision.
-    pub fn interrupt(&self) -> bool {
-        !self.interrupted.swap(true, Ordering::SeqCst)
-    }
-
-    /// Whether a previous [`Self::interrupt`] has already been asked.
-    #[must_use]
-    pub fn is_interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::SeqCst)
     }
 }
 
@@ -148,6 +127,7 @@ impl MonitorSink for MonitorRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn event(
         description: &str,
@@ -234,22 +214,6 @@ mod tests {
             Some(jack_tools::MonitorExit::TimedOut(5)),
         ));
         assert_eq!(reports.len(), 1);
-    }
-
-    /// Interrupting is a shared one-way flag: the transition is reported once, and every clone —
-    /// including the one the tool's monitor thread polls — sees the same decision.
-    #[test]
-    fn interrupt_sets_a_flag_the_monitor_thread_can_poll() {
-        let relay = MonitorRelay::new(
-            &std::env::temp_dir(),
-            "s1",
-            NotificationChannel::new(),
-            None,
-        );
-        assert!(!relay.is_interrupted());
-        assert!(relay.interrupt(), "the first interrupt is the transition");
-        assert!(!relay.interrupt(), "a second interrupt is not a new one");
-        assert!(relay.clone().is_interrupted());
     }
 
     /// The job log lives under this session's own directory, so two sessions never share a file.

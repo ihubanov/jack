@@ -116,6 +116,7 @@ an extra turn to reach a tool the guidance already told it to call.
   "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
   the label appears in the folded report and, from the tool result, in the transcript — not in the
   live activity pane. This is a known divergence, recorded rather than claimed.
-- **Interruptibility.** `MonitorRelay::interrupt` sets a flag a monitor thread can poll; the CLI's
-  Ctrl-C path does not yet call it, so a monitor outlives the session until its `timeoutSeconds` or
-  its script exits, unless the exit path's `kill_live_children` takes the group.
+- **No Ctrl-C path.** A monitor is bounded only by its `timeoutSeconds`, or by the CLI exit path's
+  `kill_live_children` taking its process group. There is no per-session "stop my monitors" call
+  yet: the sink carries no interrupt surface, because an accessor nothing calls is dead code in
+  this binary crate. Adding one is a small change once a caller exists.
