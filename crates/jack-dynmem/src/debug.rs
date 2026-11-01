@@ -142,6 +142,7 @@ pub fn sufficiency_line(sid: &str, tid: &str, p: Option<f64>, recalled: usize) -
 /// own ruler (#434), so the record shows the tail sitting **near** `cap` instead of at a fixed
 /// 16-17 messages — the acceptance evidence is read from this line.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn fold_line(
     sid: &str,
     tid: &str,
