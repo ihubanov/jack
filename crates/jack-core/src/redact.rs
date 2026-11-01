@@ -450,8 +450,8 @@ mod tests {
         let out = redact_secrets(
             "curl -H 'PRIVATE-TOKEN: abc123secret' -H 'Authorization: Bearer tok-abcdef123'",
         );
-        assert!(out.contains("PRIVATE-TOKEN: " + MASK), "{out:?}");
-        assert!(out.contains("Bearer " + MASK), "{out:?}");
+        assert!(out.contains(&format!("PRIVATE-TOKEN: {MASK}")), "{out:?}");
+        assert!(out.contains(&format!("Bearer {MASK}")), "{out:?}");
         assert!(!out.contains("abc123secret"));
         assert!(!out.contains("tok-abcdef123"));
     }
@@ -471,14 +471,14 @@ mod tests {
     fn netrc_password_is_masked() {
         let out = redact_secrets("machine gl login me password s3cretpass\n");
         assert!(!out.contains("s3cretpass"), "{out:?}");
-        assert!(out.contains("password " + MASK), "{out:?}");
+        assert!(out.contains(&format!("password {MASK}")), "{out:?}");
     }
 
     #[test]
     fn url_userinfo_password_is_masked() {
         let out = redact_secrets("https://alice:s3cretpw@gitlab.invalid/x");
         assert!(!out.contains("s3cretpw"), "{out:?}");
-        assert!(out.contains("alice:" + MASK + "@"), "{out:?}");
+        assert!(out.contains(&format!("alice:{MASK}@")), "{out:?}");
     }
 
     #[test]
