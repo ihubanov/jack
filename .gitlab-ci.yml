@@ -2726,6 +2726,14 @@ m8-evidence-drift:
 # (`allow_failure`), because the tarball name carries the merge's short sha and a trio-blocking main
 # would be red BY DESIGN after every code merge (#197). BLOCKING on a TAG, and therefore on the
 # tags-only publish path, which is where the claim actually ships.
+#
+# READ THIS BEFORE FILING A BUG: this job is EXPECTED to be RED after every code merge on `main`.
+# The red IS the design (#198/#197), not a defect in it. It is NOT a build failure and NOT a
+# regression signal — the artifact it measures is a different, older one, and the evidence is
+# still true about THAT artifact. A standing red nobody knows how to read was the actual defect,
+# so: only a fresh A5 gate run AGAINST THIS artifact, recording nonce + container_image from that
+# run, clears it — never a regenerate. On a TAG the same job blocks for real (`allow_failure:
+# false`), because the tag is where the claim ships and there the trio MUST match.
 m8-evidence-staleness:
   <<: *evidence-shared
   allow_failure: true
