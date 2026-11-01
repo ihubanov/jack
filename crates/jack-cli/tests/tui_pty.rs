@@ -6438,10 +6438,11 @@ fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
 /// child, and the child was a REAL background child (the gateway saw its model calls and its
 /// tool round). Both children are still running: their final replies have not been served.
 #[test]
-#[ignore = "#330: jack-tui has no live teammate/status block, so the grid cannot show a running child — tracker #331"]
 fn accept_306_live_status_lines_show_running_children() {
     let _serial = pty_lock();
-    let held = Duration::from_secs(10);
+    // Held well past the assertion, so a loaded runner cannot serve the final reply before the
+    // read and turn "still running" into a false red. `held` only delays a reply; it never blocks.
+    let held = Duration::from_secs(30);
     let child_script = || {
         vec![
             GatewayReply::now(tool_use_turn_body(
@@ -6472,9 +6473,19 @@ fn accept_306_live_status_lines_show_running_children() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI");
 
+    // Wait on BOTH surfaces at once. The child's tool-call event (which paints the `» read …`
+    // activity line) fires BEFORE its second model call, so a grid-only wait can return in the
+    // gap between them and race the `calls >= 2` assertion below. Folding the gateway evidence
+    // into the predicate means the read happens only once each child has provably made its tool
+    // round — and while its final reply is still held (served == 1).
     let shown = sess.wait_until(|s| {
         let grid = s.grid_text();
-        grid.contains(BRIEF_A) && grid.contains(BRIEF_B) && grid.contains("agent.rs")
+        let log = log.lock().unwrap();
+        grid.contains(BRIEF_A)
+            && grid.contains(BRIEF_B)
+            && grid.contains("agent.rs")
+            && log.child_calls("child-a") >= 2
+            && log.child_calls("child-b") >= 2
     });
     let (calls_a, served_a, calls_b, served_b) = {
         let log = log.lock().unwrap();
