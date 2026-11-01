@@ -69,6 +69,7 @@ fn spec(root: &Path) -> SandboxSpec {
         allow_read: vec![root.to_path_buf()],
         allow_write: vec![root.to_path_buf()],
         allow_network: false,
+        allow_hosts: Vec::new(),
     }
 }
 
