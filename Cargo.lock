@@ -1087,6 +1087,7 @@ dependencies = [
  "ignore",
  "jack-bridge",
  "jack-perm",
+ "jack-sandbox",
  "reqwest",
  "serde",
  "serde_json",

@@ -25,6 +25,11 @@ jack-perm = { path = "../jack-perm" }
 # The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
 # block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
 jack-bridge = { path = "../jack-bridge" }
+# The confinement seam (#428): `Bash` is its first consumer. The dependency itself is
+# dependency-LIGHT — the heavy native backend (landlock + seccompiler) stays behind
+# jack-sandbox's own `linux-sandbox` feature, which this crate only FORWARDS (see [features]).
+# So the default workspace build gains a leaf crate and no OS-specific dependency.
+jack-sandbox = { path = "../jack-sandbox" }
 # `Glob`'s pattern matching (issue #39). Small, std-only tree.
 glob = "0.3"
 # Grep (#40): ripgrep's own libraries — native search, never a spawned `rg` binary (plan §6.1).
@@ -60,6 +65,17 @@ default = []
 webfetch = ["dep:reqwest"]
 # Enables the `Grep` tool (and its ripgrep dependencies). See the note above.
 grep-tool = ["dep:grep", "dep:ignore", "dep:globset", "dep:encoding_rs"]
+# Forwards jack-sandbox's native Linux backend to `Bash`'s confinement path (#428). Named
+# `linux-sandbox` to match the crate it forwards, so one word enables and names it everywhere.
+#
+# OFF by default, and deliberately so: with this feature off `Bash` still compiles and runs, and
+# `JACK_SANDBOX=1` then REFUSES every call with the backend's own "no confinement backend on this
+# host" reason rather than running commands unconfined. That refusal is the point — an operator
+# who asked for containment must never silently get none. The feature is also what keeps macOS and
+# Windows builds green: `src/linux.rs` is `cfg(all(target_os = "linux", feature = "linux-sandbox"))`
+# and jack-sandbox scopes landlock/seccompiler to `cfg(target_os = "linux")`, so enabling this on a
+# Darwin or Windows host adds no Linux-only dependency to the graph.
+linux-sandbox = ["jack-sandbox/linux-sandbox"]
 
 [dev-dependencies]
 # Only so the async `Tool::call` path can be exercised in tests.
