@@ -472,6 +472,50 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// Whether this process confines its shell children (#428), resolved from the environment.
+///
+/// `Bash` resolves [`Confinement`] when it is constructed; a tool that also starts a shell
+/// (`Monitor`, #431) asks the same question here rather than re-reading `JACK_SANDBOX` itself, so
+/// the two can never disagree about what this session runs under.
+#[must_use]
+pub fn confinement_from_process() -> bool {
+    Confinement::from_process().is_on()
+}
+
+/// Register a just-spawned shell's process group as live (#396).
+///
+/// The group id IS the shell's pid, because every spawn here calls `process_group(0)`. A shell
+/// started OUTSIDE `Bash::run` (a `Monitor` script, #431) must join the same table, or the exit
+/// path's [`kill_live_children`] would leave it running past Jack.
+#[cfg(unix)]
+pub(crate) fn track_group(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid);
+}
+
+/// Forget a shell's process group once it has been reaped.
+///
+/// Without this the table only ever grows, and [`kill_live_children`] would report a group it can
+/// no longer signal as live.
+#[cfg(unix)]
+pub(crate) fn untrack_group_of(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
+}
+
+/// Take a shell's whole process group down (a timeout, or a caller's own kill).
+///
+/// The public face of [`kill_group`] for a shell that `Bash` itself did not spawn (#431): a
+/// monitored script gets its own group at spawn, so its descendants go with it.
+#[cfg(unix)]
+pub(crate) fn kill_group_of(pid: u32) {
+    kill_group(pid);
+}
+
 /// #396: kill every live shell group. Called by the CLI exit path so no command a background
 /// agent started outlives Jack. Returns how many groups were signalled.
 #[cfg(unix)]

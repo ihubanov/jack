@@ -113,13 +113,40 @@ impl MonitorEvent {
     }
 }
 
+/// A monitored job, as it is at spawn — handed to [`MonitorSink::started`].
+///
+/// The first window can be a whole sampling interval away, so a job that is only announced by its
+/// first [`MonitorEvent`] is invisible for the first ~5 s. A session that shows or counts running
+/// work needs it at the instant the script starts, which is what this is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorJob {
+    /// The job id, reused by every event of this job.
+    pub id: String,
+    /// The model's `description`, shown as the job's label.
+    pub description: String,
+    /// The script, recorded so a report names what was actually run.
+    pub command: String,
+    /// The file holding the job's complete combined stdout+stderr.
+    pub output_path: PathBuf,
+    /// The wall-clock limit this job was started with.
+    pub timeout_secs: u64,
+}
+
 /// Where a session's monitor output lives and who hears about it (#431).
 ///
-/// Both callbacks run on the job's own monitor thread, after the tool call returned — the tool
-/// never blocks on the script.
+/// Every callback runs on the job's own monitor thread, after the tool call returned — the tool
+/// never blocks on the script. Ordering is fixed: [`Self::started`] once, then
+/// [`Self::event`] for each window oldest first, ending with the single event whose
+/// [`MonitorEvent::exit`] is set.
 pub trait MonitorSink: Send + Sync {
     /// The directory this session's monitor logs belong in (created on demand).
     fn output_dir(&self) -> PathBuf;
+
+    /// The job exists and its script has been spawned.
+    ///
+    /// Default: nothing. A sink that only renders windows has nothing to do here, and a no-op
+    /// default keeps the trait implementable for the one-callback case.
+    fn started(&self, _job: MonitorJob) {}
 
     /// One window of output, or the terminal event.
     fn event(&self, event: MonitorEvent);
@@ -310,6 +337,15 @@ impl Tool for MonitorTool {
         };
         #[cfg(unix)]
         crate::bash::track_group(child.id());
+        // Announce the job NOW, not at its first window: the first sample can be a whole interval
+        // away, and a session that shows running work must see this one while nothing has printed.
+        sink.started(MonitorJob {
+            id: id.clone(),
+            description: description.clone(),
+            command: command.clone(),
+            output_path: output_path.clone(),
+            timeout_secs,
+        });
 
         // Both pipes are drained on their own threads into ONE buffer, so the sampler sees a
         // single merged stream and a full pipe buffer can never wedge the script.
