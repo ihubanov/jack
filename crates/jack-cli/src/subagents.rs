@@ -471,10 +471,7 @@ impl Worktree {
             .output()
             .map_err(|err| format!("could not run git: {err}"))?;
         if !probe.status.success() {
-            return Err(format!(
-                "{} is not a git repository",
-                repo.display()
-            ));
+            return Err(format!("{} is not a git repository", repo.display()));
         }
         let root = repo.join(".jack").join("worktrees");
         std::fs::create_dir_all(&root)

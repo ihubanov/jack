@@ -1010,16 +1010,8 @@ impl Session {
             // trust gate REFUSES there by design. Opt in exactly as a user does — record THIS test's
             // cwd (the forked child inherits it) with the config home at `home` — so the gate is
             // exercised, not bypassed. No env var or cfg skips the check.
-            let mut record = std::process::Command::new(env!("CARGO_BIN_EXE_jack"));
-            record
-                .arg("--trust-workspace")
-                .env("JACK_CONFIG_DIR", home)
-                .env("HOME", home);
-            if let Some(dir) = dir {
-                record.current_dir(dir);
-            }
-            let status = record.status().expect("run jack --trust-workspace");
-            assert!(status.success(), "recording trust must succeed");
+            let dir = dir.unwrap_or_else(|| std::path::Path::new("."));
+            trust_dir(home, dir);
         }
 
         let mut master: c_int = 0;
@@ -1061,9 +1053,7 @@ impl Session {
             // #431: `cd` FIRST when the gate names a working directory, then the same pre-existing
             // shell line and the same exec — the child's cwd is the gate's subject, and the restore
             // gate's pre-existing content is unchanged.
-            let cd = dir
-                .map(|d| format!("cd '{}' || exit 1; ", d.display()))
-                .unwrap_or_default();
+            let cd = dir.map(|d| format!("cd '{}' || exit 1; ", d.display())).unwrap_or_default();
             let script = format!(
                 "{}i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
                  exec '{}' {} {}",
