@@ -11,7 +11,10 @@
 #        a token-bearing header on argv (`PRIVATE-TOKEN:`, `Authorization: Bearer|Basic`)
 #        a token in a query string (`private_token=`, `access_token=`)
 #        curl/wget basic auth on argv (`-u user:pass`, `--user=user:pass`)
-# ALLOW: `curl -K <cfg>` (the safe wrapper), any command without one of the shapes above.
+#        reading a stored credential back out: `glab config get token`, `gh auth token`,
+#        `glab|gh auth status --show-token` (or `-t`) — matched through chains/wrappers
+# ALLOW: `curl -K <cfg>` (the safe wrapper), ordinary `glab`/`gh` calls, any command without
+#        one of the shapes above.
 #
 # Scope, stated honestly: this inspects the command STRING. A payload hidden behind
 # `--data @file` / `-F @file`, or a variable that was resolved earlier, is not visible here.
@@ -53,6 +56,20 @@ if [ "${1:-}" = "--self-test" ]; then
   check "word without the header colon"  allow "grep -c PRIVATE-TOKEN NOTES.md"
   check "sort -u on a colon path"        allow "sort -u /tmp/a:b"
   check "curl POST to the API via -K"    allow "curl -s -K /tmp/jack.cfg -X POST https://gl/x"
+  # #430: reading a stored credential back out prints it into the transcript. Deny the exact
+  # subcommands (and the same text behind a wrapper), keep ordinary glab/gh calls allowed.
+  check "glab config get token"          deny  "glab config get token"
+  check "glab config get token wrapped"  deny  "bash -lc 'glab config get token'"
+  check "glab config get token env/timeout" deny "env GITLAB_HOST=gl timeout 10 glab config get token"
+  check "glab auth status --show-token"  deny  "glab auth status --show-token"
+  check "gh auth token"                  deny  "gh auth token"
+  check "gh auth token under sudo"       deny  "sudo -E gh auth token"
+  check "gh auth status -t"              deny  "gh auth status -t"
+  check "ordinary glab mr list"          allow "glab mr list"
+  check "ordinary gh pr view"            allow "gh pr view 123"
+  check "glab auth status (masked)"      allow "glab auth status"
+  check "gh auth status (masked)"        allow "gh auth status"
+  check "glab config get ordinary key"   allow "glab config get editor"
   if [ "$fails" = 0 ]; then
     echo "credential-argv-guard: self-test OK (denies credential argv AND allows safe argv)"
     exit 0
@@ -109,6 +126,21 @@ if re.search(r'\b(curl|wget)\b', low) and \
     deny("credential-guard: HTTP basic-auth credentials are on the command line (visible in the "
          "process list). Put them in a 0600 netrc or a curl -K config and pass only its PATH. "
          "(#401)")
+
+# 5. Reading a stored credential back out of a CLI's own store — it lands in the transcript.
+#    `glab config get token` prints the token value; `gh auth token` prints it; both
+#    `auth status --show-token` (or its `-t` short form) print it. Each pattern is anchored to
+#    the tool + subcommand + key/flag — NEVER a bare `\bglab\b`/`\bgh\b`, which would swallow
+#    ordinary calls (`glab mr list`, `gh pr view`). The match runs over the whole command string,
+#    so a wrapper (`bash -lc '…'`, `env X=1 …`, `timeout 10 …`, `sudo …`) is covered without
+#    tokenizing: the inner subcommand text is still a substring of the string.
+if re.search(r'\bglab\s+config\s+get\b[^\n]*?\btoken\b', low) or \
+   re.search(r'\bgh\s+auth\s+token\b', low) or \
+   re.search(r'\b(?:glab|gh)\s+auth\s+status\b[^\n]*?(?:--show-token|\s-t\b)', low):
+    deny("credential-guard: this command prints a stored credential into the transcript "
+         "(`glab config get token`, `gh auth token`, `auth status --show-token`). Do not read "
+         "the secret — the fleet wrapper keeps it in a 0600 curl -K config and passes only the "
+         "config's PATH. Never echo or print it. (#430)")
 
 sys.exit(0)
 PY
