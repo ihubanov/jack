@@ -779,6 +779,38 @@ m7-crown-jewels-selftest:
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
 
+# Behavioural parity harness (#192 open item 1) — the harness's FREE half, finally in CI. The LIVE
+# run makes real model turns on BOTH CLIs (`ops/parity/run.sh` header, "Cost"), so it stays MANUAL
+# and is run out-of-band by the architect; these two `--self-test`s make NO model calls and touch
+# no reference binary. Until now neither had any job: `ops/parity` appeared nowhere in this file,
+# which is the #203 family `gate-wiring` exists to stop — a gate nobody runs is indistinguishable
+# from a gate nobody wrote (`conformance/gates/gate-wiring/check.sh:1-20`).
+#
+# `run.sh --self-test` drives all ten task SCORERS against a good AND a bad sample each, so a
+# scorer that stopped discriminating fails here rather than reporting parity it never measured
+# (T05 and T08 each caught a real defect exactly that way). `staleness.sh --self-test` drives all
+# nine branches of the OK / STALE / INDETERMINATE logic on throwaway repos, including the shallow
+# clone and the MR-ctx arms.
+#
+# The LIVE staleness check (no args) is deliberately NOT run here: `gate_sha:` is empty until the
+# first live run, so it can only ever answer INDETERMINATE (exit 3) and this job would be
+# permanently red — the exact defect that got `m8-gate-staleness` deleted (see :757-765 above).
+# The self-test is what proves the check works; the verdict itself is the architect's manual
+# evidence, committed to `docs/gates/parity-live.evidence`.
+#
+# Unconditional, not `changes:`-gated: no compilation (cache emptied like every other lint row),
+# ~1 s for both, and a self-test wired only to its own paths is one indirect break away from going
+# silent — the same reasoning as `clean-room-guard-selftest` above.
+parity-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "parity-selftest", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash ops/parity/run.sh --self-test
+    - bash ops/parity/staleness.sh --self-test
+
 # #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
 # SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
 # splicing a Jack block flips the negative to PASS, and a non-null NON-Jack identity is rejected)
