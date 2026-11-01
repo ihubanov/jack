@@ -539,7 +539,9 @@ fn spawn_background(
     let stderr_file = match stdout_file.try_clone() {
         Ok(file) => file,
         Err(err) => {
-            return Outcome::error(format!("Bash: failed to open the background output file: {err}"))
+            return Outcome::error(format!(
+                "Bash: failed to open the background output file: {err}"
+            ))
         }
     };
 
@@ -562,7 +564,9 @@ fn spawn_background(
     };
     let mut child = match spawn.spawn() {
         Ok(child) => child,
-        Err(err) => return Outcome::error(format!("Bash: failed to start the background job: {err}")),
+        Err(err) => {
+            return Outcome::error(format!("Bash: failed to start the background job: {err}"))
+        }
     };
     let group = child.id();
     live_groups()
@@ -1289,10 +1293,8 @@ mod tests {
             output: None,
             background: None,
         };
-        let marker = std::env::temp_dir().join(format!(
-            "jack-431-must-not-exist-{}",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let out = Bash::new()
             .call(

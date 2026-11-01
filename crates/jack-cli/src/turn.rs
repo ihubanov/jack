@@ -1100,7 +1100,8 @@ async fn prepare(
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
-    let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> = Arc::new(OnceLock::new());
+    let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =
+        Arc::new(OnceLock::new());
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec())
         .with_background(Arc::clone(&shell_jobs));
 
@@ -1932,10 +1933,7 @@ impl PermittedRunner {
         self,
         background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
     ) -> Self {
-        Self {
-            background,
-            ..self
-        }
+        Self { background, ..self }
     }
 }
 

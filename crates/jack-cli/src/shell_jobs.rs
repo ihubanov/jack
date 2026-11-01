@@ -15,8 +15,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_core::tasks::{TaskEntry, TaskRegistry, TaskStatus};
+use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_tools::{BackgroundShells, ShellCompletion, ShellJob};
 
 /// The registry entry an agent type gets so a status line can say what kind of work is running.
