@@ -1536,14 +1536,12 @@ fn start_rerank() -> Option<RerankTarget> {
                 url: server.url().to_string(),
                 model: server.model().to_string(),
             };
-            rerank_line(
-                format!(
-                    "jack: reranker tier {} at {} ({})",
-                    server.tier(),
-                    server.url(),
-                    server.report()
-                ),
-            );
+            rerank_line(format!(
+                "jack: reranker tier {} at {} ({})",
+                server.tier(),
+                server.url(),
+                server.report()
+            ));
             jack_provider::debug::log(&format!(
                 "jack-rerank: tier={} url={} model={} {}",
                 server.tier(),
@@ -1555,13 +1553,11 @@ fn start_rerank() -> Option<RerankTarget> {
             // budget is `SAGE_RERANK_TIMEOUT_MS` (default 2000). Report, never raise blindly.
             let startup_ms = server.startup().as_millis();
             if startup_ms > 2000 {
-                rerank_line(
-                    format!(
-                        "jack: the reranker took {startup_ms} ms to answer its first call (model \
+                rerank_line(format!(
+                    "jack: the reranker took {startup_ms} ms to answer its first call (model \
                          load) — steady-state requests are shorter; SAGE's timeout stays at its \
                          default unless a measured p50 says otherwise"
-                    ),
-                );
+                ));
             }
             set_rerank_notice(None);
             if let Ok(mut slot) = RERANK_LOCAL.lock() {
@@ -1570,12 +1566,10 @@ fn start_rerank() -> Option<RerankTarget> {
             Some(target)
         }
         Err(reason) => {
-            rerank_line(
-                format!(
-                    "jack: no local reranker tier answered — SAGE recall keeps RRF ordering: \
+            rerank_line(format!(
+                "jack: no local reranker tier answered — SAGE recall keeps RRF ordering: \
                      {reason}"
-                ),
-            );
+            ));
             jack_provider::debug::log(&format!("jack-rerank: not started: {reason}"));
             set_rerank_notice(Some(format!(
                 "Jack: no local reranker tier answered — recall keeps RRF ordering ({reason})"
@@ -1604,9 +1598,9 @@ fn adopt_rerank(home: &Path) -> Option<RerankTarget> {
         .unwrap_or_default()
         .to_string();
     if let Some(tier) = rerank.get("tier").and_then(serde_json::Value::as_str) {
-        rerank_line(
-            format!("jack: joined the running SAGE node's reranker tier {tier} at {url}"),
-        );
+        rerank_line(format!(
+            "jack: joined the running SAGE node's reranker tier {tier} at {url}"
+        ));
         if let Some(report) = rerank.get("report").and_then(serde_json::Value::as_str) {
             if tier != "gpu" {
                 set_rerank_notice(Some(format!(
