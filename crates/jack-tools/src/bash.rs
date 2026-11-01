@@ -114,7 +114,7 @@ pub const SANDBOX_ENV: &str = "JACK_SANDBOX";
 /// an operator who turns this on is asking for confinement, and a child that cannot be confined is
 /// refused rather than run bare (see [`apply_confinement`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Confinement {
+pub(crate) enum Confinement {
     /// Confinement is off: `run` takes exactly the pre-#428 spawn path.
     Off,
     /// Confinement is on and applies to every call.
@@ -123,7 +123,7 @@ enum Confinement {
 
 impl Confinement {
     /// Resolve the setting from the process environment (see [`SANDBOX_ENV`]).
-    fn from_process() -> Self {
+    pub(crate) fn from_process() -> Self {
         Self::from_value(std::env::var(SANDBOX_ENV).ok().as_deref())
     }
 
@@ -144,7 +144,7 @@ impl Confinement {
     }
 
     /// Whether confinement applies.
-    fn is_on(self) -> bool {
+    pub(crate) fn is_on(self) -> bool {
         matches!(self, Confinement::On)
     }
 }
@@ -161,7 +161,7 @@ impl Confinement {
 ///
 /// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
 /// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
-fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
+pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let mut allow_read: Vec<PathBuf> = Vec::new();
     let mut allow_write: Vec<PathBuf> = Vec::new();
@@ -202,7 +202,7 @@ fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
 /// The report comes from [`Sandbox::mechanisms`] at runtime. A layer that does NOT engage is named
 /// with its reason — on a host that denies unprivileged user-namespace mapping only Landlock and
 /// seccomp enforce, and that residue is stated rather than hidden.
-fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
+pub(crate) fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
     let backend = backend();
 
     if let jack_sandbox::Availability::Unsupported { reason } = backend.availability() {
@@ -443,7 +443,7 @@ impl Tool for Bash {
 
 /// The shell Jack runs commands with: the user's profile shell — `$SHELL`, defaulting
 /// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
-fn profile_shell() -> String {
+pub(crate) fn profile_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .map(|s| s.trim().to_string())
