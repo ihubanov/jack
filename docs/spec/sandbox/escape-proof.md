@@ -9,6 +9,12 @@ acceptance contract, and the escape classes its suite must attempt. It owes no r
 > Clean-room note: this page reproduces **no** reference behavior; it is the acceptance contract
 > for `jack-sandbox` (plan §5, §6.1, §6.3, §7-M2). "Not observed" here is correct — it is design.
 
+> **Not applied in the product yet (#428).** The Linux backend is implemented and its escape
+> suite is exercised against the crate, but no production path constructs `SandboxSpec` or calls
+> `LinuxSandbox`: the shell tool and every other spawned command run **unconfined**. Read this
+> page as the crate's acceptance contract, never as "executed commands are sandboxed today";
+> #428 closes when a real `Bash` tool call is confined.
+
 ---
 
 ## 1. The sandbox contract (what is being proven)

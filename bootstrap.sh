@@ -27,6 +27,10 @@
 # tarball, or an unpacked directory) installs with no network and no base URL at all — the
 # offline sibling path is preserved unchanged (see install.sh, #99/#106).
 #
+# This script installs the LINUX x86-64 artifact only: HOST_TRIPLE is fixed to `linux-x64` and
+# the digest is checked with GNU `sha256sum -c`. On macOS, unpack a local artifact and run its
+# `install.sh` instead — that script is POSIX and falls back to BSD `shasum -a 256 -c`.
+#
 # Exit 0 on a verified install; non-zero (with a message on stderr) otherwise.
 
 set -eu

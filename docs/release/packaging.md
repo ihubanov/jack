@@ -154,9 +154,13 @@ The gate consumes exactly:
   `success`, so this paragraph is a measurement rather than a plan — the current tip has no
   darwin row because its increment was docs-only (`docs/provenance/ci/357-macos-built-not-published.md`).
   Nothing uploads them —
-  `publish` ships only `jack-*-linux-x64`, so the registry carries linux-x64 alone and the
-  shipped route in §1 is unchanged. Windows artifacts and code signing remain out of scope for
-  M8 (plan §6.3 targets Linux first).
+  `publish` uploads only `dist/jack-*-linux-x64.tar.gz` and `dist/*.tar.gz.sha256`
+  (`.gitlab-ci.yml` `publish:`), so the registry carries linux-x64 alone and the shipped route
+  in §1 is unchanged. Windows artifacts are built and installed by the GitHub Actions workflow
+  (`.github/workflows/windows.yml`: `jack-windows-<arch>.zip` + `install.ps1`), which is
+  advisory and produces no GitLab row; Windows is not part of the GitLab release line, and the
+  runtime gaps are tracked on #365. Code signing remains out of scope for M8 (plan §6.3 targets
+  Linux first).
 
 
 ## Publication — consume the EXPORT, do not mirror this repo

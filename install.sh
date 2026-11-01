@@ -9,11 +9,14 @@
 #      and the script fetches `jack-<version>-<slug>.tar.gz` from the GitLab generic
 #      package registry, verifies its `.sha256` if published, unpacks, and installs.
 #
-# `<slug>` follows the HOST, and uses the same names `ops/release.sh` gives the artifacts:
+# `<slug>` follows the HOST, and uses the same names the release build gives the artifacts:
 #   linux-x64 (Linux x86-64) · linux-arm64 (Linux arm64) · macos-arm64 (Apple silicon) ·
 #   macos-x64 (Intel Macintosh)
-# The artifact is a statically-linked native binary (no libc, no interpreter, no Rust
-# toolchain on the host). Installing is a copy; running needs nothing else.
+# Only `linux-x64` is uploaded to the release registry today; the other slugs install from an
+# unpacked local artifact. The Linux artifact is a statically-linked native binary (no libc, no
+# interpreter, no Rust toolchain on the host); the macOS artifact links against libSystem by
+# design (Apple's toolchain cannot produce a static Mach-O). Installing is a copy either way,
+# and running needs no Rust toolchain.
 #
 # Portability (#357 S3): the script is POSIX sh and runs unchanged on macOS. It avoids GNU
 # spellings — `sha256sum` has a BSD counterpart here (`shasum -a 256`), and nothing needs
@@ -579,7 +582,7 @@ if [ -n "$SAGE_SRC" ]; then
 fi
 
 # --- 2b-local-embed. the pinned local embedder (#226 / #227) ---------------------------
-# Fetch the pinned prebuilt llama.cpp engines (Linux/Windows: Vulkan + CPU; macOS: Metal) and
+# Fetch the pinned prebuilt llama.cpp engines (Linux: Vulkan + CPU; macOS: Metal) and
 # the pinned GGUF into the install prefix, so the node can run the local embedding tier with no
 # laptop build. The runtime finds them through <prefix>/etc/jack/embed-engine.json (fields:
 # schema, pin, dim, model{path,sha256,bytes}, engines[{backend,path,sha256}]; every path is
