@@ -137,6 +137,31 @@ The fold's **in-turn** token limits are derived from the model's context window,
   turn; older turns still fold. The old fixed pair (tail 8,000 / budget 16,000) is exactly this
   rule at a 32,000-token window.
 
+### §6.1 The tail is bounded by tokens, not by a message count (#434)
+
+The tail bound is a **token** bound; the 16-message ceiling is only a floor, so it can never come
+back into force as the binding limit:
+
+* `natural_cut` walks the history from the newest item backwards and keeps items until
+  `tail_token_cap` is reached. The result is `min(token_cut, len - DEFAULT_TAIL)` — the message
+  floor pins *at least* 16 messages, it never truncates below the token cap.
+* After the cut, `split_at_safe` keeps the final user text, the live step's opening item, and both
+  halves of a tool-use/tool-result pair — a tail that starts mid-turn would teach the model a round
+  it did not run.
+* On a **continuation** step the tail is the one kept for the previous step, re-pinned with the live
+  ask, not a fresh cut. The anchored boundary is reused while its tail stays within **three
+  quarters** of the budget (`regrow_limit = budget - budget / 4`); the last quarter is headroom for
+  what the request appends after the fold. A step past the budget therefore does not fold again
+  until the tail has regrown, so folds stay far rarer than steps and the stable prefix keeps the
+  provider's prompt cache hot.
+
+### §6.2 Recall never blocks a request
+
+The recall lookup is a **cache read**: at the start of a step the engine serves whatever the recall
+store already holds and asks for an update in the background. The in-turn fold uses that cache and
+never waits on the node. The fold itself is local and has no timeout to travel: the request path
+spends no time on the embedder.
+
 ## §7 Evidence log
 
 | arm | sha | job | result |

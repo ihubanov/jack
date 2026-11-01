@@ -52,12 +52,15 @@ fn user_tool_result(id: &str) -> Message {
     }
 }
 
-/// A two-message verbatim tail, so this six-message history actually splits into
-/// `older` + `tail`. `FoldLimits::default()` keeps sixteen, which would leave all six
-/// items in the tail and correctly return `Unchanged` — the fold never engages.
+/// A two-message verbatim tail, so these eight-message histories actually split into
+/// `older` + `tail`. #434: the shipped limits bound the tail by **tokens** (a quarter of the
+/// window), and a handful of tiny messages fits that cap whole — nothing to fold, correctly
+/// `Unchanged`. These fixtures dial the cap off (`tail_token_cap: 0`) so `tail_count` is the bound
+/// and the count-cut path is what is exercised.
 fn fold_limits() -> FoldLimits {
     FoldLimits {
         tail_count: 2,
+        tail_token_cap: 0,
         ..FoldLimits::default()
     }
 }
