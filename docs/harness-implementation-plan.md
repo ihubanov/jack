@@ -68,7 +68,9 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-03 | Thresholds + **hard ceiling** (§5.1) — the floor under virtualization | A2 | H-02 | tools | **DOING** | gate on each threshold boundary, incl. the negative-clamp |
 | H-04 | Full compaction + nine-section summary | A2 | H-03 | core | **WONT** — superseded by operator ruling 2026-10-17 (`docs/operator-decisions.md:994-1004`): dynamic memories replaces conversation compaction (M13). The deviation's written reason is this cell, as `docs/operator-decisions.md:1005` requires. Reversible only on the operator reversing that ruling. | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
 | H-05 | Micro-compaction | A2 | H-03 | core | TODO — overlaps the jack-dynmem byte release (R1), which stubs tool-result payload string values. Do not implement it independently until that overlap is resolved: the release is **not** H-05 — H-05 also carries three strategies, a per-turn pre-request cadence, and cache-break notification (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:169/:173`). | bulky-tool results cleared, reasoning never touched |
-| H-06 | Post-stream recovery paths (§4.4) | B2 | H-04 | core | TODO | each of prompt-too-long / oversized-media / degenerate / output-limit exercised |
+| H-65 | Reactive compaction (§5.2) | A2 | H-03 | core | TODO | a lossy summary-model call that keeps/peels a verbatim tail; fires on a server prompt-too-long error and on an oversized-media rejection (image-strip retry) (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:171`) |
+| H-66 | Snip (§5.2) | A2 | H-03 | core | TODO | interior messages removed, protected tail kept, no summary-model call, every turn pre-request when enabled; reports the tokens it freed to the auto-compaction trigger whose estimator reads the protected tail (§5.2, `docs/AGENTIC_HARNESS_SPEC.md:172/:178`); snip is **not** a subtype of reactive |
+| H-06 | Post-stream recovery paths (§4.4) | B2 | H-30, H-65 | core | TODO — the §4.4 rungs split: prompt-too-long and oversized-media lean on context collapse (H-30) plus reactive compaction (H-65); output-limit escalation is standalone; the **degenerate** rung is "force one compaction" (§4.4, `docs/AGENTIC_HARNESS_SPEC.md:129`), which resolves to H-04, now `WONT` under the M13 ruling — **no substitute is named, and this is AWAITING OPERATOR**. | each of prompt-too-long / oversized-media / degenerate / output-limit exercised |
 | H-07 | Loop reason vocabulary (§4.8) | B1 | — | core | TODO | every terminal and continue reason reachable and asserted |
 | H-08 | Task registry + eviction invariant | A3 | — | core | TODO | a task that is terminal-but-unnotified must NOT be evicted; proven by test |
 | H-09 | Task kinds 1–2 (anonymous worker, named teammate) | A3 | H-08 | core | TODO | unread-message naming on result; two abort handles |
@@ -174,6 +176,8 @@ The operator ruling "*the three operator specs are followed closely*" (`docs/ope
 `DONE 1 / GATED 4 / in-flight 5 / not-started 69 (H-54a DONE; the port added H-56..H-64)` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
 
 2026-10-29: 2 rows moved to `WONT` by the 2026-10-17 M13 ruling; not-started 69→67.
+
+2026-10-30: H-65/H-66 added to row the two missing §5.2 compaction modes (reactive, snip); not-started 67→69.
 
 **What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
 
