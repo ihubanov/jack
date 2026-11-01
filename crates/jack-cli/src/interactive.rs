@@ -426,6 +426,11 @@ pub async fn run_interactive(
     if let Some(notice) = crate::sage_node::embed_notice() {
         eprintln!("{notice}");
     }
+    // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on the same
+    // ordinary screen as the skipped embedder tier. Silent when the local reranker is serving.
+    if let Some(notice) = crate::sage_node::rerank_notice() {
+        eprintln!("{notice}");
+    }
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.

@@ -263,6 +263,14 @@ GGUF_SHA256=8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254
 GGUF_BYTES=1893576384
 EMBED_DIM=1536
 
+# --- pinned local reranker (#436 S1) — measured pins, never guessed --------------------
+# bge-reranker-v2-m3 Q8_0 from gpustack (SAGE's own managed sidecar pins the same file);
+# size and sha256 are SAGE note 23062's measured pair. Re-pin = update this block only.
+RERANK_GGUF_NAME=bge-reranker-v2-m3-Q8_0.gguf
+RERANK_GGUF_URL="https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/main/$RERANK_GGUF_NAME"
+RERANK_GGUF_SHA256=a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3
+RERANK_GGUF_BYTES=635676416
+
 # embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
 embed_host_slug() {
     _os=$(uname -s 2>/dev/null || echo unknown)
@@ -348,32 +356,40 @@ fetch_engine() {
     return 0
 }
 
-# fetch_gguf — download + verify the pinned GGUF; non-zero is a SKIP.
-fetch_gguf() {
-    mkdir -p "$(dirname -- "$GGUF_DEST")" || return 1
-    if [ -f "$GGUF_DEST" ]; then
-        _size=$(wc -c < "$GGUF_DEST" 2>/dev/null | tr -d ' ' || echo "")
-        if [ "$_size" = "$GGUF_BYTES" ]; then
-            _got=$(file_sha256 "$GGUF_DEST") || _got=""
-            if [ "$_got" = "$GGUF_SHA256" ]; then
-                say "$PROG install: pinned GGUF already present — skipping"
+# fetch_pinned_gguf <url> <sha256> <bytes> <dest> <what> — download + verify ONE pinned
+# GGUF; non-zero is a SKIP. `what` names the feature in the message ("local embedder",
+# "local reranker") so a failed second download cannot read as the first one's failure.
+fetch_pinned_gguf() {
+    _fg_url=$1; _fg_sha=$2; _fg_bytes=$3; _fg_dest=$4; _fg_what=$5
+    mkdir -p "$(dirname -- "$_fg_dest")" || return 1
+    if [ -f "$_fg_dest" ]; then
+        _fg_size=$(wc -c < "$_fg_dest" 2>/dev/null | tr -d ' ' || echo "")
+        if [ "$_fg_size" = "$_fg_bytes" ]; then
+            _fg_got=$(file_sha256 "$_fg_dest") || _fg_got=""
+            if [ "$_fg_got" = "$_fg_sha" ]; then
+                say "$PROG install: pinned GGUF already present at $_fg_dest — skipping"
                 return 0
             fi
         fi
     fi
-    _part="$GGUF_DEST.part"
-    if ! fetch "$GGUF_URL" "$_part"; then
-        say "$PROG install: could not download the pinned GGUF — skipping the local embedder tier."
-        rm -f "$_part"; return 1
+    _fg_part="$_fg_dest.part"
+    if ! fetch "$_fg_url" "$_fg_part"; then
+        say "$PROG install: could not download the pinned GGUF for the $_fg_what — skipping it."
+        rm -f "$_fg_part"; return 1
     fi
-    _got=$(file_sha256 "$_part") || _got=""
-    if [ "$_got" != "$GGUF_SHA256" ]; then
-        say "$PROG install: checksum mismatch for the pinned GGUF — refusing it and skipping the local embedder tier."
-        rm -f "$_part"; return 1
+    _fg_got=$(file_sha256 "$_fg_part") || _fg_got=""
+    if [ "$_fg_got" != "$_fg_sha" ]; then
+        say "$PROG install: checksum mismatch for the pinned $_fg_what GGUF — refusing it and skipping the $_fg_what."
+        rm -f "$_fg_part"; return 1
     fi
-    mv "$_part" "$GGUF_DEST" || { rm -f "$_part"; return 1; }
-    say "$PROG install: fetched the pinned GGUF to $GGUF_DEST (sha256 verified)"
+    mv "$_fg_part" "$_fg_dest" || { rm -f "$_fg_part"; return 1; }
+    say "$PROG install: fetched the pinned $_fg_what GGUF to $_fg_dest (sha256 verified)"
     return 0
+}
+
+# fetch_gguf — the pinned EMBEDDING GGUF (#227).
+fetch_gguf() {
+    fetch_pinned_gguf "$GGUF_URL" "$GGUF_SHA256" "$GGUF_BYTES" "$GGUF_DEST" "local embedder"
 }
 
 # Always succeed: a false `[ -n "$TMP" ]` here would become the script's exit status.
@@ -653,6 +669,25 @@ EOF
                 say "$PROG install: local embedder installed (engines=$_engines_ok) with the pinned GGUF; record at $EMBED_ENGINE_FILE"
             else
                 say "$PROG install: failed to write $EMBED_ENGINE_FILE — local embedder record not written."
+            fi
+            # #436 S1: the SAME prebuilt engines serve a second llama-server for the reranker
+            # (`--embedding --pooling rank --rerank`); only the GGUF differs. Its own record keeps
+            # the two features independently skippable — a failed reranker download never makes
+            # the embedder record lie, and vice versa.
+            RERANK_ENGINE_FILE="$ETCDIR/rerank-engine.json"
+            if fetch_pinned_gguf "$RERANK_GGUF_URL" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES" \
+                "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" "local reranker"; then
+                _rr_model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
+                    "lib/jack/models/$RERANK_GGUF_NAME" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES")
+                _rr_record=$(printf '{"schema":1,"pin":"%s","model":%s,"engines":[%s]}' \
+                    "$LLAMA_PIN" "$_rr_model_json" "$_engines_json")
+                if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
+                    say "$PROG install: local reranker installed (engines=$_engines_ok) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
+                else
+                    say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
+                fi
+            else
+                say "$PROG install: local reranker incomplete — no record written; recall keeps RRF ordering."
             fi
         fi
     else
