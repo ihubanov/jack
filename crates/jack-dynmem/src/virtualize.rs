@@ -2030,10 +2030,15 @@ mod tests {
             history.push(TItem::ToolResult(id));
         }
         // 2,500 tokens per read: the eight-round turn is ~20k, the working set the live turn held.
+        // The twenty settled rounds before it carry 25k each under the same ruler, so the
+        // transcript genuinely stands past the budget once the fold measures it — #434 sizes the
+        // cut by tokens, and a history that fits the cap in full is kept whole by design.
         let estimate = |m: &TItem| match m {
             TItem::ToolResult(_) => 2_500,
+            TItem::AssistantText("settled work") => 25_000,
             _ => 1,
         };
+        let history_tokens: usize = history.iter().map(estimate).sum();
         let window_limits = FoldLimits::default();
         assert!(
             !tail_overflows(&history, window_limits, estimate),
@@ -2046,7 +2051,7 @@ mod tests {
         match fold_history(
             &main_thread(),
             &history,
-            1_000_000,
+            history_tokens,
             window_limits,
             estimate,
             Some(TItem::AssistantText("attachment")),
@@ -2077,9 +2082,11 @@ mod tests {
     }
 
     /// #385: whatever the window, the request must not add up turn on turn. Twenty turns of a long
-    /// session — each carrying a 4k-token tool round — fold to a request bounded by the tail, not
-    /// by the transcript: once the fold engages, the size does not grow with the turn number. This
-    /// is the operator's standing bound, and it is the arm a "pin the whole turn" fix would red.
+    /// session — each carrying a 4k-token tool round — fold to a request bounded by the fold
+    /// budget, not by the transcript: once the fold engages, the size is periodic and shows no
+    /// upward drift with the turn number (#434 lets the tail regrow between cuts so folds stay
+    /// rare). This is the operator's standing bound, and it is the arm a "pin the whole turn" fix
+    /// would red.
     #[test]
     fn a_twenty_turn_session_does_not_grow_turn_on_turn() {
         const IDS: [&str; 20] = [
@@ -2132,15 +2139,22 @@ mod tests {
             first_folded.expect("a 20-turn session must fold once history passes the budget");
         let folded_sizes = &sizes[first_folded..];
         let max = *folded_sizes.iter().max().unwrap();
-        let min = *folded_sizes.iter().min().unwrap();
-        assert!(
-            max - min <= 4_201,
-            "the request must not grow turn on turn: sizes {sizes:?}"
-        );
+        // #434: after the first fold the request is bounded by the budget and **periodic**. A
+        // continued fold deliberately lets the tail regrow (that is what makes folds rare and the
+        // provider cache hot) and the next cut returns it to the tail cap, so "does not add up turn
+        // on turn" is a bound plus no drift across the cycles — not the flat line the pre-#434
+        // per-step fold bought by throwing the turn's own progress away.
         assert!(
             max <= limits.budget,
             "the folded request stays under the budget: {max} > {}",
             limits.budget
+        );
+        let half = folded_sizes.len() / 2;
+        let early_max = *folded_sizes[..half].iter().max().unwrap();
+        let late_max = *folded_sizes[half..].iter().max().unwrap();
+        assert!(
+            late_max <= early_max,
+            "the request must not grow turn on turn: sizes {sizes:?}"
         );
         let transcript_tokens: usize = transcript.iter().map(estimate).sum();
         assert!(
