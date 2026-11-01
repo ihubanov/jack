@@ -224,10 +224,16 @@ fn a_background_shell_job_is_dispatched_and_its_completion_is_relayed() {
         "the command text spells the sentinel, so the dispatch request — which echoes the \
          tool_use input — matches the relay predicate (#431): {COMMAND}"
     );
-    // The relay's request carries the job's own output tail.
-    let relay = rows
+    // The relay's request carries the job's own output tail. The marker recurs in every request
+    // after the output enters the transcript, so `find` is not a selection unless both ends are
+    // pinned: nothing before the output exists can carry it (the command-text assert above, and
+    // the timing bound: rows[1] was sent before `sleep 3` could print), and the body it lands in
+    // is the THIRD lead request — the turn the scripted gateway answers with `RELAY_ANSWER`.
+    // Index 2 is what the script makes it: reply 0 dispatches, reply 1 is the dispatch turn's
+    // answer, reply 2 is the relay, so a run with fewer or reordered requests cannot satisfy this.
+    let relay_index = rows
         .iter()
-        .find(|(body, _)| body.contains(SHELL_OUTPUT))
+        .position(|(body, _)| body.contains(SHELL_OUTPUT))
         .unwrap_or_else(|| {
             panic!(
                 "no lead request carried `{SHELL_OUTPUT}`, so the job's output never reached the \
@@ -235,6 +241,13 @@ fn a_background_shell_job_is_dispatched_and_its_completion_is_relayed() {
                 rows.iter().map(|(body, _)| body.len()).collect::<Vec<_>>()
             )
         });
+    assert_eq!(
+        relay_index, 2,
+        "the marker first appears in lead request {relay_index}, not the relay turn (index 2, the \
+         request the third scripted reply answers); an earlier body can only be an echo of the \
+         output, and a later one means a request was made before the wake (#431)"
+    );
+    let relay = &rows[relay_index];
     assert!(
         relay.0.contains("[background shell"),
         "the relayed report is not attributed to a shell job (#431): {}",
