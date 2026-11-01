@@ -413,7 +413,7 @@ impl ChildAgentFactory for ChildFactory {
     }
 }
 
-/// A git worktree owned by one spawned child (#397).
+/// A git worktree owned by one spawned child (#397), or by the interactive session itself (#431).
 ///
 /// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
 /// parallel editors can neither switch each other's branch nor see each other's working tree —
@@ -421,7 +421,10 @@ impl ChildAgentFactory for ChildFactory {
 /// `git checkout` and stash. The child runs on `<repo>/.jack/worktrees/<agent-id>` on a
 /// branch of its own; its tool runtime is rooted there.
 ///
-/// The checkout is removed when the child ends **unless it holds changes**, in which case the
+/// The interactive `--worktree` launch reuses this same guard for the session's own checkout, so
+/// there is one worktree convention on the machine rather than two.
+///
+/// The checkout is removed when its owner ends **unless it holds changes**, in which case the
 /// directory and branch are kept and named once on stderr, so finished work is never destroyed.
 pub(crate) struct Worktree {
     /// The repository the worktree was grown from (the session's working directory).
@@ -430,13 +433,35 @@ pub(crate) struct Worktree {
     path: PathBuf,
     /// The branch carved for this child.
     branch: String,
+    /// Who owns the checkout, as the kept-line names it (#431): `subagent` for a spawned child,
+    /// `session` for the interactive session's own `--worktree`.
+    label: &'static str,
 }
 
 impl Worktree {
     /// Grow a worktree for `agent_id` under `repo`, or `None` when `repo` is not a git repository
     /// — the child then keeps the shared cwd (fail-open: an isolation request must never turn a
     /// spawn that would otherwise work into a refusal).
-    fn create(repo: &std::path::Path, agent_id: &str) -> Option<Self> {
+    pub(crate) fn create(repo: &std::path::Path, agent_id: &str) -> Option<Self> {
+        Self::try_create(repo, agent_id, "subagent").ok()
+    }
+
+    /// Grow the **session's** checkout for `--worktree` (#431).
+    ///
+    /// Unlike a child's request this is not fail-open: the operator asked for a worktree on the
+    /// command line, so a repository that cannot grow one is reported (`Err`) and the launch
+    /// refuses — a requested isolation that silently runs in the shared checkout is the defect,
+    /// not a safe default. The `Drop` keeps (and names) a checkout holding changes and removes a
+    /// clean one from the **primary** checkout, which is where the operator will look for it.
+    pub(crate) fn session(repo: &std::path::Path, name: &str) -> Result<Self, String> {
+        Self::try_create(repo, name, "session")
+    }
+
+    fn try_create(
+        repo: &std::path::Path,
+        agent_id: &str,
+        label: &'static str,
+    ) -> Result<Self, String> {
         // Consent first: only a repository can grow a worktree, and a non-repo session must not
         // collect an empty `.jack/worktrees` tree for a request it cannot honour.
         let probe = std::process::Command::new("git")
@@ -444,12 +469,16 @@ impl Worktree {
             .arg(repo)
             .args(["rev-parse", "--git-dir"])
             .output()
-            .ok()?;
+            .map_err(|err| format!("could not run git: {err}"))?;
         if !probe.status.success() {
-            return None;
+            return Err(format!(
+                "{} is not a git repository",
+                repo.display()
+            ));
         }
         let root = repo.join(".jack").join("worktrees");
-        std::fs::create_dir_all(&root).ok()?;
+        std::fs::create_dir_all(&root)
+            .map_err(|err| format!("could not create {}: {err}", root.display()))?;
         let path = root.join(agent_id);
         // The agent id is per-process; the pid keeps two sessions' branches from colliding.
         let branch = format!("jack-wt-{}-{agent_id}", std::process::id());
@@ -459,17 +488,29 @@ impl Worktree {
             .args(["worktree", "add", "--quiet", "-b", &branch])
             .arg(&path)
             .output()
-            .ok()?;
-        out.status.success().then_some(Self {
+            .map_err(|err| format!("could not run git: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(Self {
             repo: repo.to_path_buf(),
             path,
             branch,
+            label,
         })
     }
 
-    /// The checkout the child's tools run in.
-    fn path(&self) -> &std::path::Path {
+    /// The checkout the session's (or the child's) tools run in.
+    pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// The branch carved for this checkout.
+    pub(crate) fn branch(&self) -> &str {
+        &self.branch
     }
 
     /// `true` when the checkout holds work worth keeping (edited, staged, or untracked files).
@@ -487,7 +528,8 @@ impl Drop for Worktree {
     fn drop(&mut self) {
         if self.is_dirty() {
             eprintln!(
-                "subagent worktree kept: {} (branch {})",
+                "{} worktree kept: {} (branch {})",
+                self.label,
                 self.path.display(),
                 self.branch
             );

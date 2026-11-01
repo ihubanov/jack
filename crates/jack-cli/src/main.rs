@@ -1161,11 +1161,13 @@ async fn run(cli: Cli) -> ExitCode {
     // #155 bucket A: the ten accept-and-ignore flags. Parsing them is the whole contract; this read
     // is their entire behaviour.
     acknowledge_noop_flags(&cli);
-    // #167 S5: `-w, --worktree [name]` — accepted. The observed non-interactive contract is that
-    // `--worktree` under `-p` creates NO worktree (`observation-sweep-noninteractive.md` §#167);
-    // Jack accepts the flag and DEFERS worktree creation (its location + branch are unobserved and
-    // Jack has no existing convention to reuse) — a declared non-coverage, not a silent no-op.
-    let _ = cli.worktree.as_deref();
+    // #167/#431 S5: `-w, --worktree [name]`. The observed NON-INTERACTIVE contract is that
+    // `--worktree` under `-p` creates NO worktree (`observation-sweep-noninteractive.md` §#167), so
+    // on that path the flag is still accepted and creates nothing. The interactive path is where
+    // the flag ACTS: `run_interactive` grows `<cwd>/.jack/worktrees/<name>` on a branch of its own
+    // before the session starts and runs the whole session there (option A, #431 T2-4) — reusing
+    // the #397 subagent convention rather than inventing a second one. No read is needed here; the
+    // value is passed at that call site below, and `--worktree` combined with `-p` is unchanged.
     // #169: `--agent` / `--agents` are ACCEPTED AND IGNORED — the observed contract is that an
     // unknown agent name AND a non-JSON `--agents` value are both silently accepted (no error) and
     // a turn still runs. Reading them IS their whole behaviour; the values are deliberately unused.
@@ -1610,6 +1612,7 @@ async fn run(cli: Cli) -> ExitCode {
                 cli.disable_slash_commands,
                 cli.resident_stats,
                 &cli.plugin_dir,
+                cli.worktree.as_deref(),
             )
             .await;
         }
