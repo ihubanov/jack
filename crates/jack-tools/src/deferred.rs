@@ -1215,13 +1215,18 @@ mod tests {
     /// register must not survive into `loaded` — `loaded` is what the request carries and what
     /// `--debug` claims is preloaded. `Grep` is the measured case: eager in policy, absent from
     /// a build without the `grep-tool` feature.
+    ///
+    /// `find_tools` is the other half, asserted in the direction that is actually true: it is a
+    /// policy name the ARMING call registers later, so it survives when offered and disappears
+    /// when the caller syncs against a catalogue that predates it.
     #[test]
     fn a_sync_drops_eager_names_the_catalogue_does_not_offer() {
         let st = state(vec![
             stub("Bash", "Run a shell command.", &["command"]),
             stub("pdf_merge", "Merge PDF files.", &[]),
         ]);
-        let offered: BTreeSet<String> = ["Bash", "Read", "find_tools"]
+        // A catalogue that offers the loader (the real launch, which syncs AFTER arming).
+        let offered: BTreeSet<String> = ["Bash", "Read", FIND_TOOLS]
             .iter()
             .map(|name| (*name).to_string())
             .collect();
@@ -1230,16 +1235,35 @@ mod tests {
         let sel = st.begin_request(1, "!!! merge the pdf");
         assert!(sel.is_loaded("Bash"), "an offered eager name stays loaded");
         assert!(
+            sel.is_loaded(FIND_TOOLS),
+            "a policy name the catalogue DOES offer stays loaded: {:?}",
+            sel.loaded
+        );
+        assert!(
             !sel.is_loaded("Grep"),
             "an eager name this build does not offer is not claimed loaded: {:?}",
             sel.loaded
         );
+        assert!(sel.is_loaded("pdf_merge"), "pooled loading is unaffected");
+
+        // The other direction: a catalogue read BEFORE the arming call registers the loader
+        // retracts it, which is exactly why every launch path syncs after arming.
+        let before_arming: BTreeSet<String> = ["Bash", "Read"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        st.sync_catalogue(&before_arming);
+        let sel = st.begin_request(2, "!!! different words");
         assert!(
-            !sel.is_loaded("find_tools"),
-            "a loader only the arming call registers is not claimed before it exists: {:?}",
+            !sel.is_loaded(FIND_TOOLS),
+            "a name absent from the catalogue is retracted, not merely de-stubbed: {:?}",
             sel.loaded
         );
-        assert!(sel.is_loaded("pdf_merge"), "pooled loading is unaffected");
+        assert!(
+            sel.is_loaded("pdf_merge"),
+            "and a previously loaded pooled tool is untouched: {:?}",
+            sel.loaded
+        );
     }
 
     /// The positive control for the test above: without a sync the un-offered name IS claimed, so
