@@ -230,9 +230,9 @@ impl QuestionDialog {
             } else {
                 format!("  {line}")
             });
-            // The description hangs indented under its label, as observed.
-            let pad = if cursor == i { "     " } else { "     " };
-            out.push(format!("{pad}{}", option.description));
+            // The description hangs indented under its label, as observed — the same indent
+            // whether or not the row carries the cursor.
+            out.push(format!("     {}", option.description));
         }
         // The injected rows, numbered on from the model's own options.
         let base = question.options.len();
@@ -307,14 +307,16 @@ impl QuestionDialog {
         }
         if self.at_submit {
             return match key {
-                QuestionKey::Up | QuestionKey::Down => {
-                    self.at_submit = true;
+                // The submit step draws a two-row cursor, but only `Select` was observed acting on
+                // it, so the arrows change nothing rather than inventing a selection.
+                QuestionKey::Up | QuestionKey::Down | QuestionKey::Next | QuestionKey::Back => {
                     QuestionOutcome::Continue
                 }
                 QuestionKey::Select => QuestionOutcome::Answered {
                     selections: self.answers(),
                 },
-                _ => QuestionOutcome::Continue,
+                // `Cancel` was handled above; `apply` is the only entry point.
+                QuestionKey::Cancel => QuestionOutcome::Declined,
             };
         }
         let (index, row) = self.cursor;
