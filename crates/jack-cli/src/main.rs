@@ -1968,6 +1968,7 @@ async fn invoke_tool(
         allowed_roots: add_dir.to_vec(),
         output: None,
         background: None,
+        interviewer: None,
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {

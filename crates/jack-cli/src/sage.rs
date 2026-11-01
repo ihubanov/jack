@@ -1374,6 +1374,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         allowed_roots: Vec::new(),
         output: None,
         background: None,
+        interviewer: None,
     };
     let Some(handle) = set.get(tool) else {
         return json!({
@@ -1844,6 +1845,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
 

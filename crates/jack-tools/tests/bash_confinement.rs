@@ -55,6 +55,7 @@ fn ctx(root: &Path) -> ToolContext {
         allowed_roots: Vec::new(),
         output: None,
         background: None,
+        interviewer: None,
     }
 }
 

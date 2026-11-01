@@ -1947,6 +1947,7 @@ impl ToolRunner for McpRunner {
                             // one that holds `live_output` and forwards it for built-in calls.
                             output: None,
                             background: None,
+                            interviewer: None,
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -1969,6 +1970,7 @@ impl ToolRunner for McpRunner {
                 allowed_roots: self.permitted.allowed_roots.clone(),
                 output: None,
                 background: None,
+                interviewer: None,
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -2054,6 +2056,7 @@ impl ToolRunner for PermittedRunner {
             allowed_roots: self.allowed_roots.clone(),
             output: None,
             background: self.background.get().cloned(),
+            interviewer: None,
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -2665,6 +2668,7 @@ mod engine_tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
     /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
@@ -2971,6 +2975,7 @@ mod tool_result_tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
     /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.
