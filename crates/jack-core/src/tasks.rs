@@ -11,6 +11,7 @@
 //! polls the child.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -193,6 +194,393 @@ impl ToolRunner for StopWorkerRunner {
     }
 }
 
+/// How to stop one task beyond its cancellation token (#431): a background shell's process group
+/// is signalled, while a background agent stops by polling the token alone.
+pub type TaskStopper = Arc<dyn Fn() + Send + Sync>;
+
+/// The model-facing name of the task-output tool (#431).
+pub const TASK_OUTPUT_TOOL_NAME: &str = "TaskOutput";
+
+/// The model-facing name of the targeted background-task stop (#431).
+pub const TASK_STOP_TOOL_NAME: &str = "TaskStop";
+
+/// The captured default for `TaskOutput.timeout`, in milliseconds.
+pub const TASK_OUTPUT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+/// The captured upper bound for `TaskOutput.timeout`, in milliseconds.
+pub const TASK_OUTPUT_MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// How much of a task's output file one `TaskOutput` result carries. The tail is the useful part
+/// of a long log, and a full log could dwarf the model's context.
+const TASK_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+
+/// The captured `TaskOutput` description (`conformance/fixtures/tools/tools.json`), byte for byte.
+const TASK_OUTPUT_TOOL_DESCRIPTION: &str = "DEPRECATED: Prefer using the Read tool on the task's \
+output file path instead. Background tasks return their output file path in the tool result, and \
+you receive a <task-notification> with the same path when the task completes \u{2014} Read that \
+file directly.\n\n- Retrieves output from a running or completed task (background shell, agent, or \
+remote session)\n- Takes a task_id parameter identifying the task\n- Returns the task output along \
+with status information\n- Use block=true (default) to wait for task completion\n- Use block=false \
+for non-blocking check of current status\n- Task IDs can be found using the /tasks command\n- Works \
+with all task types: background shells, async agents, and remote sessions";
+
+/// The captured `TaskStop` description (`conformance/fixtures/tools/tools.json`), byte for byte.
+const TASK_STOP_TOOL_DESCRIPTION: &str = "\n- Stops a running background task by its ID\n- Takes a \
+task_id parameter identifying the task to stop\n- Returns a success or failure status\n- Use this \
+tool when you need to terminate a long-running task\n";
+
+/// The `TaskOutput` tool as advertised to the model (#431): read a background task's output.
+///
+/// Name, description and input schema are the captured reference definition
+/// (`conformance/fixtures/tools/tools.json`), reproduced exactly; `tasks::tests` pins it against
+/// the fixture so a drift in any of the three is a test failure.
+#[must_use]
+pub fn task_output_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TASK_OUTPUT_TOOL_NAME.into(),
+        description: TASK_OUTPUT_TOOL_DESCRIPTION.into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "block": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether to wait for completion"
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "The task ID to get output from"
+                },
+                "timeout": {
+                    "type": "number",
+                    "default": TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+                    "minimum": 0,
+                    "maximum": TASK_OUTPUT_MAX_TIMEOUT_MS,
+                    "description": "Max wait time in ms"
+                }
+            },
+            "required": ["task_id", "block", "timeout"]
+        }),
+    }
+}
+
+/// The `TaskStop` tool as advertised to the model (#431): stop one background task by its ID.
+///
+/// Name, description and input schema are the captured reference definition
+/// (`conformance/fixtures/tools/tools.json`), reproduced exactly. `shell_id` is the capture's
+/// deprecated alias for `task_id`; both are accepted.
+#[must_use]
+pub fn task_stop_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TASK_STOP_TOOL_NAME.into(),
+        description: TASK_STOP_TOOL_DESCRIPTION.into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "shell_id": {
+                    "type": "string",
+                    "description": "Deprecated: use task_id instead"
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "The ID of the background task to stop"
+                }
+            }
+        }),
+    }
+}
+
+/// Build a [`ToolOutput`] with the plain-string shape every task tool returns.
+fn task_tool_output(content: String, is_error: bool) -> ToolOutput {
+    ToolOutput {
+        content,
+        blocks: None,
+        transcript: None,
+        is_error,
+    }
+}
+
+/// Wait until task `id` leaves a live state, or `timeout` elapses, whichever comes first.
+///
+/// The registry has no timer (jack-core stays runtime-agnostic) and its single
+/// [`TaskRegistry::on_change`] slot belongs to the driver, so a blocking read polls on a short-lived
+/// monitor thread and wakes the awaiting call through an [`AtomicWaker`]. One thread per *blocking*
+/// call, and only when the task is still live.
+async fn wait_for_task(
+    tasks: Arc<TaskRegistry>,
+    id: String,
+    timeout: Duration,
+) -> Option<TaskEntry> {
+    struct Wait {
+        /// `None` = not finished yet; `Some(entry)` = the answer (possibly "unknown id").
+        result: Mutex<Option<Option<TaskEntry>>>,
+        waker: AtomicWaker,
+        started: AtomicBool,
+    }
+
+    let wait = Arc::new(Wait {
+        result: Mutex::new(None),
+        waker: AtomicWaker::new(),
+        started: AtomicBool::new(false),
+    });
+    futures_util::future::poll_fn({
+        let wait = Arc::clone(&wait);
+        move |cx: &mut std::task::Context<'_>| {
+            wait.waker.register(cx.waker());
+            if let Some(done) = wait.result.lock_ok().take() {
+                return std::task::Poll::Ready(done);
+            }
+            if !wait.started.swap(true, Ordering::SeqCst) {
+                let wait = Arc::clone(&wait);
+                let tasks = Arc::clone(&tasks);
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + timeout;
+                    loop {
+                        let entry = tasks.snapshot().into_iter().find(|entry| entry.id == id);
+                        let terminal = entry.as_ref().is_none_or(|entry| !entry.status.is_live());
+                        if terminal || Instant::now() >= deadline {
+                            *wait.result.lock_ok() = Some(entry);
+                            wait.waker.wake();
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+            // Re-check after registering and starting the monitor: the thread may already have
+            // finished between the take above and the registration.
+            match wait.result.lock_ok().take() {
+                Some(done) => std::task::Poll::Ready(done),
+                None => std::task::Poll::Pending,
+            }
+        }
+    })
+    .await
+}
+
+/// The bounded tail of a task's output file, plus how many earlier bytes were dropped.
+fn bounded_output(bytes: &[u8]) -> (String, usize) {
+    let cut = bytes.len().saturating_sub(TASK_OUTPUT_MAX_BYTES);
+    (String::from_utf8_lossy(&bytes[cut..]).into_owned(), cut)
+}
+
+/// The registry's current record for `id`.
+fn entry_by_id(tasks: &TaskRegistry, id: &str) -> Option<TaskEntry> {
+    tasks.snapshot().into_iter().find(|entry| entry.id == id)
+}
+
+/// Render one task's output for the model: its status, then its captured output when it has one.
+fn render_task_output(entry: &TaskEntry, path: Option<&Path>, timed_out: bool) -> String {
+    let mut out = format!("Task `{}` is {}.", entry.id, entry.status.as_str());
+    if let Some(kind) = entry.agent_type.as_deref() {
+        out.push_str(&format!(" Type: {kind}."));
+    }
+    let label = entry.label();
+    if !label.is_empty() {
+        out.push_str(&format!("\nLabel: {label}"));
+    }
+    if timed_out {
+        out.push_str(
+            "\nTimed out before the task finished; the status above is current, not terminal.",
+        );
+    }
+    match path {
+        Some(path) => match std::fs::read(path) {
+            Ok(bytes) => {
+                let (text, dropped) = bounded_output(&bytes);
+                out.push_str(&format!("\nOutput file: {}", path.display()));
+                if dropped > 0 {
+                    out.push_str(&format!("\n[{dropped} earlier bytes truncated]"));
+                }
+                out.push_str("\n--- output ---\n");
+                out.push_str(&text);
+            }
+            Err(err) => out.push_str(&format!(
+                "\nOutput file: {} (could not be read: {err})",
+                path.display()
+            )),
+        },
+        None => {
+            out.push_str("\nThis task has no captured output file.");
+            if !entry.activity.is_empty() {
+                out.push_str(&format!("\nLast activity: {}", entry.activity));
+            }
+            out.push_str(&format!(
+                "\nTokens: {} in / {} out",
+                entry.input_tokens, entry.output_tokens
+            ));
+        }
+    }
+    out
+}
+
+/// A [`ToolRunner`] implementing `TaskOutput` over the lead's [`TaskRegistry`] (#431).
+///
+/// Every other tool falls through to `inner`, so this runner can front the whole set — the same
+/// arrangement [`StopWorkerRunner`] uses. A background shell's output is the file the `Bash` tool
+/// recorded at start; a background agent has no output file, so its result reports the registry's
+/// live state instead and says so.
+pub struct TaskOutputRunner {
+    tasks: Arc<TaskRegistry>,
+    inner: Option<Box<dyn ToolRunner>>,
+}
+
+impl TaskOutputRunner {
+    /// Build a runner over the lead's task registry.
+    pub fn new(tasks: Arc<TaskRegistry>) -> Self {
+        Self { tasks, inner: None }
+    }
+
+    /// Hand every non-`TaskOutput` tool to `inner`.
+    pub fn with_inner(mut self, inner: Box<dyn ToolRunner>) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+}
+
+#[async_trait]
+impl ToolRunner for TaskOutputRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if tool != TASK_OUTPUT_TOOL_NAME {
+            return match &self.inner {
+                Some(inner) => inner.run(call_id, tool, input).await,
+                None => task_tool_output(
+                    format!("no tool runner configured; cannot run `{tool}`"),
+                    true,
+                ),
+            };
+        }
+        let Some(id) = input
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return task_tool_output(task_output_missing_id(), true);
+        };
+        let Some(mut entry) = entry_by_id(&self.tasks, id) else {
+            return task_tool_output(unknown_task_output(id), true);
+        };
+        let block = input.get("block").and_then(Value::as_bool).unwrap_or(true);
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(Value::as_f64)
+            .unwrap_or(TASK_OUTPUT_DEFAULT_TIMEOUT_MS as f64)
+            .clamp(0.0, TASK_OUTPUT_MAX_TIMEOUT_MS as f64);
+        if block && entry.status.is_live() && timeout_ms > 0.0 {
+            let waited = wait_for_task(
+                Arc::clone(&self.tasks),
+                id.to_string(),
+                Duration::from_millis(timeout_ms as u64),
+            )
+            .await;
+            if let Some(Some(late)) = waited {
+                entry = late;
+            }
+        }
+        let timed_out = entry.status.is_live();
+        let path = self.tasks.output_path(&entry.id);
+        task_tool_output(render_task_output(&entry, path.as_deref(), timed_out), false)
+    }
+}
+
+/// The refusal for a `TaskOutput` call with no `task_id`.
+fn task_output_missing_id() -> String {
+    "TaskOutput: `task_id` is required — the id printed when the task started".to_string()
+}
+
+/// The refusal for a `TaskOutput` call naming a task this session never registered.
+fn unknown_task_output(id: &str) -> String {
+    format!("TaskOutput: no task with id `{id}` — it was never started in this session")
+}
+
+/// The refusal for a `TaskStop` call naming neither `task_id` nor its `shell_id` alias.
+fn task_stop_missing_id() -> String {
+    "TaskStop: `task_id` is required — the id printed when the task started".to_string()
+}
+
+/// The refusal for a `TaskStop` call naming a task that is not running.
+fn no_running_task(id: &str) -> String {
+    format!("TaskStop: no running task with id `{id}` — it is unknown or already finished")
+}
+
+/// A [`ToolRunner`] implementing `TaskStop` over the lead's [`TaskRegistry`] (#431).
+///
+/// `task_id` names the task exactly; the capture's deprecated `shell_id` is accepted as an alias.
+/// The stop goes through [`TaskRegistry::cancel`], so a background agent stops at its next boundary
+/// and a background shell's whole process group is signalled.
+pub struct TaskStopRunner {
+    tasks: Arc<TaskRegistry>,
+    inner: Option<Box<dyn ToolRunner>>,
+}
+
+impl TaskStopRunner {
+    /// Build a runner over the lead's task registry.
+    pub fn new(tasks: Arc<TaskRegistry>) -> Self {
+        Self { tasks, inner: None }
+    }
+
+    /// Hand every non-`TaskStop` tool to `inner`.
+    pub fn with_inner(mut self, inner: Box<dyn ToolRunner>) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+}
+
+#[async_trait]
+impl ToolRunner for TaskStopRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if tool != TASK_STOP_TOOL_NAME {
+            return match &self.inner {
+                Some(inner) => inner.run(call_id, tool, input).await,
+                None => task_tool_output(
+                    format!("no tool runner configured; cannot run `{tool}`"),
+                    true,
+                ),
+            };
+        }
+        let task_id = input
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let (id, alias) = match task_id {
+            Some(id) => (id, false),
+            None => match input
+                .get("shell_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                // The captured schema keeps `shell_id` only as a deprecated alias.
+                Some(id) => (id, true),
+                None => return task_tool_output(task_stop_missing_id(), true),
+            },
+        };
+        let live = entry_by_id(&self.tasks, id).filter(|entry| entry.status.is_live());
+        let Some(entry) = live else {
+            return task_tool_output(no_running_task(id), true);
+        };
+        let status = entry.status.as_str();
+        if !self.tasks.cancel(&entry.id) {
+            let message = format!("TaskStop: the task `{id}` ({status}) could not be stopped");
+            return task_tool_output(message, true);
+        }
+        let mut content = format!("Stopped task `{id}` (was {status}).");
+        if alias {
+            content.push_str(
+                " (`shell_id` is the deprecated alias; `task_id` is the current parameter)",
+            );
+        }
+        task_tool_output(content, false)
+    }
+}
+
 /// One dispatched child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskEntry {
@@ -330,6 +718,13 @@ pub struct TaskRegistry {
     /// The runtime-agnostic wake callback (#306 S2). Shared behind an `Arc` so a clone reaches the
     /// same callback; core stays free of a tokio type here, exactly as the channel's S1 hook was.
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// #431: where a task's output is being written, when it has a file. Kept OUT of
+    /// [`TaskEntry`] for the same reason as the cancels/clocks: it is a handle, not the data a
+    /// renderer reads. A background shell owns a log file; a subagent has none.
+    outputs: Mutex<HashMap<String, PathBuf>>,
+    /// #431: how to stop task `id` when its cancellation token alone cannot reach it — a
+    /// background shell's process group needs a signal, while a background agent polls the token.
+    stoppers: Mutex<HashMap<String, TaskStopper>>,
 }
 
 impl std::fmt::Debug for TaskRegistry {
@@ -525,20 +920,51 @@ impl TaskRegistry {
         transitions
     }
 
-    /// Request cancellation of `id`: set its token and wake the driver. The child stops at its
-    /// next model/tool boundary and the dispatcher finishes the entry as
-    /// [`TaskStatus::Cancelled`]. Returns `false` for an unknown or already-terminal child.
+    /// Request cancellation of `id`: run its stopper (if one was registered) and set its token,
+    /// then wake the driver. A background agent stops at its next model/tool boundary; a
+    /// background shell's process group is signalled by its stopper. Returns `false` for an id this
+    /// registry never saw.
     pub fn cancel(&self, id: &str) -> bool {
-        let cancels = self.cancels.lock_ok();
-        match cancels.get(id) {
-            Some(token) => {
-                token.cancel();
-                drop(cancels);
-                self.wake();
-                true
+        // Take the stopper out from under its lock BEFORE running it: a stopper signals a process
+        // group and must never hold a registry lock.
+        let stopper = self.stoppers.lock_ok().get(id).cloned();
+        let known = {
+            let cancels = self.cancels.lock_ok();
+            match cancels.get(id) {
+                Some(token) => {
+                    token.cancel();
+                    true
+                }
+                None => false,
             }
-            None => false,
+        };
+        if let Some(stopper) = stopper {
+            stopper();
+            self.wake();
+            return true;
         }
+        if known {
+            self.wake();
+        }
+        known
+    }
+
+    /// Record where task `id`'s output is being written (#431). A background shell calls this at
+    /// start; a task with no file (a subagent) never does, and [`Self::output_path`] says `None`.
+    pub fn set_output_path(&self, id: impl Into<String>, path: PathBuf) {
+        self.outputs.lock_ok().insert(id.into(), path);
+    }
+
+    /// The output file recorded for `id`, if it has one (#431).
+    #[must_use]
+    pub fn output_path(&self, id: &str) -> Option<PathBuf> {
+        self.outputs.lock_ok().get(id).cloned()
+    }
+
+    /// Register how to stop task `id` beyond its cancellation token (#431). A background shell
+    /// supplies a process-group kill; a background agent needs none (it polls the token).
+    pub fn set_stopper(&self, id: impl Into<String>, stopper: TaskStopper) {
+        self.stoppers.lock_ok().insert(id.into(), stopper);
     }
 
     /// Stop ONE worker, named by id or by the label the lead sees (#399).
@@ -948,6 +1374,210 @@ mod tests {
                 .expect("registered")
                 .is_cancelled(),
             "the other worker must carry on"
+        );
+    }
+
+    /// The captured definition is the contract (#431): name, description and input schema must be
+    /// the fixture's bytes, so a paraphrase or a schema edit cannot pass silently.
+    #[test]
+    fn task_tool_definitions_match_the_capture() {
+        fn captured(name: &str) -> serde_json::Value {
+            let raw = std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../conformance/fixtures/tools/tools.json"
+            ))
+            .expect("the tool capture is present");
+            let entries: Vec<serde_json::Value> =
+                serde_json::from_str(&raw).expect("the tool capture parses");
+            entries
+                .into_iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("the capture has no `{name}` entry"))
+        }
+
+        for def in [
+            task_output_tool_definition(),
+            task_stop_tool_definition(),
+        ] {
+            let entry = captured(&def.name);
+            assert_eq!(def.name, entry["name"].as_str().unwrap());
+            assert_eq!(
+                def.description,
+                entry["description"].as_str().unwrap(),
+                "`{}` description drifted from the capture",
+                def.name
+            );
+            assert_eq!(
+                &def.input_schema,
+                &entry["input_schema"],
+                "`{}` input schema drifted from the capture",
+                def.name
+            );
+        }
+    }
+
+    /// #431: `cancel` runs the task's registered stopper, which is how a background shell's
+    /// process group is reached — the cancellation token alone cannot signal a process.
+    #[test]
+    fn a_registered_stopper_runs_on_cancel() {
+        let registry = TaskRegistry::new();
+        registry.register(entry("shell-1", "run the build", true));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        registry.set_stopper("shell-1", Arc::new(move || flag.store(true, Ordering::SeqCst)));
+
+        assert!(registry.cancel("shell-1"));
+        assert!(stopped.load(Ordering::SeqCst), "the stopper ran");
+        assert!(
+            registry.cancellation("shell-1").expect("registered").is_cancelled(),
+            "the token is set too, so a polling agent stops as well"
+        );
+    }
+
+    /// #431: `TaskStop` stops exactly the named task; a finished or unknown id is a refusal, and
+    /// the capture's deprecated `shell_id` alias is accepted.
+    #[tokio::test]
+    async fn task_stop_stops_one_named_task_and_refuses_the_rest() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("shell-7", "make all", true));
+        registry.register(entry("keep", "audit the gate", true));
+        registry.register(entry("shell-8", "sleep 600", true));
+        let runner = TaskStopRunner::new(Arc::clone(&registry));
+
+        let out = runner
+            .run(
+                "call_1",
+                TASK_STOP_TOOL_NAME,
+                &serde_json::json!({"task_id": "shell-7"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            registry.cancellation("shell-7").expect("registered").is_cancelled(),
+            "the named task stopped"
+        );
+        assert!(
+            !registry.cancellation("keep").expect("registered").is_cancelled(),
+            "the other task carries on"
+        );
+
+        // The deprecated alias names the same task.
+        let out = runner
+            .run(
+                "call_2",
+                TASK_STOP_TOOL_NAME,
+                &serde_json::json!({"shell_id": "shell-8"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("deprecated"), "{}", out.content);
+        assert!(
+            registry.cancellation("shell-8").expect("registered").is_cancelled(),
+            "the alias stopped the named task"
+        );
+
+        // A finished task has nothing left to stop.
+        registry.finish("keep", TaskStatus::Completed);
+        let out = runner
+            .run(
+                "call_3",
+                TASK_STOP_TOOL_NAME,
+                &serde_json::json!({"task_id": "keep"}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+
+        // An unknown id is a refusal, never a silent success.
+        let out = runner
+            .run(
+                "call_4",
+                TASK_STOP_TOOL_NAME,
+                &serde_json::json!({"task_id": "nope"}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+    }
+
+    /// #431: `TaskOutput` reads the file the shell recorded at start and reports the task's status.
+    #[tokio::test]
+    async fn task_output_reads_the_recorded_file_and_its_status() {
+        let registry = TaskRegistry::shared();
+        let dir = std::env::temp_dir().join(format!("jack-431-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shell-3.log");
+        std::fs::write(&path, "built ok\nsecond line\n").unwrap();
+        registry.register(entry("shell-3", "make all", true));
+        registry.set_output_path("shell-3", path.clone());
+        let runner = TaskOutputRunner::new(Arc::clone(&registry));
+
+        let out = runner
+            .run(
+                "call_1",
+                TASK_OUTPUT_TOOL_NAME,
+                &serde_json::json!({"task_id": "shell-3", "block": false, "timeout": 0}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("is running"), "{}", out.content);
+        assert!(out.content.contains("built ok"), "{}", out.content);
+        assert!(
+            out.content.contains(&path.display().to_string()),
+            "the result names the output file: {}",
+            out.content
+        );
+
+        let out = runner
+            .run(
+                "call_2",
+                TASK_OUTPUT_TOOL_NAME,
+                &serde_json::json!({"task_id": "nope", "block": false, "timeout": 0}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #431: `block=true` waits for the terminal state rather than reading once at call time.
+    #[tokio::test]
+    async fn task_output_block_waits_until_the_task_finishes() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("job", "run the suite", true));
+        let finisher = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            finisher.finish("job", TaskStatus::Completed);
+        });
+        let out = TaskOutputRunner::new(Arc::clone(&registry))
+            .run(
+                "call_1",
+                TASK_OUTPUT_TOOL_NAME,
+                &serde_json::json!({"task_id": "job", "block": true, "timeout": 5000}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("is completed"), "{}", out.content);
+        assert!(!out.content.contains("Timed out"), "{}", out.content);
+    }
+
+    /// #431: a task that never finishes comes back at the timeout, still reported as running.
+    #[tokio::test]
+    async fn task_output_block_times_out_on_a_live_task() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("slow", "hang", true));
+        let started = Instant::now();
+        let out = TaskOutputRunner::new(Arc::clone(&registry))
+            .run(
+                "call_1",
+                TASK_OUTPUT_TOOL_NAME,
+                &serde_json::json!({"task_id": "slow", "block": true, "timeout": 60}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("is running"), "{}", out.content);
+        assert!(out.content.contains("Timed out"), "{}", out.content);
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "block=true must actually wait for the timeout, not read once"
         );
     }
 

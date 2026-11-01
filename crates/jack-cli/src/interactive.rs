@@ -1001,6 +1001,12 @@ pub async fn run_interactive(
     let runner: Box<dyn jack_core::ToolRunner> = {
         let inner = runner;
         let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);
+        // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
+        // label; every other tool falls through unchanged.
+        // #431: the same registry answers `TaskOutput` and `TaskStop` — read a background task's
+        // output, or stop exactly one task by id.
+        let output = jack_core::TaskOutputRunner::new(tasks.clone()).with_inner(Box::new(stop));
+        let task_stop = jack_core::TaskStopRunner::new(tasks.clone()).with_inner(Box::new(output));
         // #431: the team lifecycle, inside the deny gate (a removed `TeamCreate` is refused before
         // it writes) and outside the `SendMessage` layer, which mails into the same two directories
         // this owns. The lead's own type is the documented `general-purpose` default: this session
@@ -1014,9 +1020,7 @@ pub async fn run_interactive(
             ),
         )
         .with_tasks(tasks.clone())
-        .with_inner(Box::new(stop));
-        // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
-        // label; every other tool falls through unchanged.
+        .with_inner(Box::new(task_stop));
         let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
             .with_live_bypass(bypass.clone());
         Box::new(denied_runner)

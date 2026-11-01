@@ -59,6 +59,9 @@ the complete JSON Schema for each tool are in `tools/tools.json` (authoritative)
 | `TaskOutput` | Read a background task's output | `*task_id`, `*block: boolean`, `*timeout: number` |
 | `TaskStop` | Stop a background task | `task_id`, `shell_id` (deprecated) |
 
+Jack implements both; their definitions are the captured entries and their execution contract is
+documented in `docs/spec/tools/task-output-stop.md`.
+
 ### Web
 
 | Tool | Purpose | Parameters |

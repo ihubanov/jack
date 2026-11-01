@@ -1321,6 +1321,10 @@ async fn prepare(
     // #399: inside the gate, `StopWorker` fronts the whole set so a lead can stop exactly one of
     // several running workers; every other tool falls through unchanged.
     let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(runner);
+    // #431: the same registry also answers `TaskOutput` (read a task's output) and `TaskStop`
+    // (stop one task by id). Each fronts the set and falls through, so nesting is only routing.
+    let output = jack_core::TaskOutputRunner::new(tasks.clone()).with_inner(Box::new(stop));
+    let task_stop = jack_core::TaskStopRunner::new(tasks.clone()).with_inner(Box::new(output));
     // #431: the team lifecycle. It sits INSIDE the deny gate (a removed `TeamCreate` must be
     // refused before it writes a directory) and outside the `SendMessage` layer, because it owns
     // the two directories that bus mails into. The lead's own `agent_type` is `general-purpose`:
@@ -1334,7 +1338,7 @@ async fn prepare(
         ),
     )
     .with_tasks(tasks.clone())
-    .with_inner(Box::new(stop));
+    .with_inner(Box::new(task_stop));
     let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(teams)));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),

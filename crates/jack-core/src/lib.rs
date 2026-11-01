@@ -110,8 +110,9 @@ pub use mutex::MutexExt;
 pub use redact::{redact_secrets, redact_tool_output};
 pub use stop::{StopCondition, TurnOutcome};
 pub use tasks::{
-    stop_worker_tool_definition, CancelToken, StopWorkerRunner, TaskEntry, TaskProgress,
-    TaskRegistry, TaskStatus,
+    stop_worker_tool_definition, task_output_tool_definition, task_stop_tool_definition,
+    CancelToken, StopWorkerRunner, TaskEntry, TaskOutputRunner, TaskProgress, TaskRegistry,
+    TaskStatus, TaskStopRunner,
 };
 pub use team::{
     send_message_tool_definition, Address, Clock, FixedClock, SendMessageRunner, SystemClock,
