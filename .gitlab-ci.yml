@@ -1668,7 +1668,7 @@ tui-parity:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -2168,6 +2168,29 @@ bundle-smoke:
     - 'echo "bundle-smoke artifact $ART"'
     - python3 --version
     - bash ops/bundle-smoke.sh "$ART"
+
+# --- #428 (release half): the SHIPPED bundle must CONFINE, not refuse, under JACK_SANDBOX=1 ------
+# `ops/release.sh` builds `--workspace --all-features`, so `linux-sandbox` IS compiled into the musl
+# artifact. Nothing proved it on the ARTIFACT, though: every confinement assertion elsewhere is a
+# `cargo test` binary built by a differently-shaped invocation, with the feature named on the
+# command line. If the release recipe lost `--all-features` (or jack-tools' forwarding), those stay
+# green while a shipped Jack REFUSES every command under JACK_SANDBOX=1 — the fail-closed #428 path
+# firing on a real user. This gate unpacks the tarball, installs it with the tarball's OWN
+# `install.sh` under `env -i`, and drives THAT binary through `--invoke-tool`: a permitted command
+# must exit 0 and name the active layers, and a write outside the sandbox roots must be REFUSED and
+# leave no file (with an unconfined control proving the refusal is confinement, not a broken
+# command). Subject is the tarball, exactly what an outside tester gets; nothing is built from
+# target/. Non-interruptible because it is artifact-chain evidence (#154): a superseded pipeline
+# that cancels it has not disproved confinement, but it leaves no row proving it either.
+bundle-sandbox-gate:
+  extends: .artifact-gate
+  interruptible: false
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "bundle-sandbox-gate artifact $ART"'
+    - python3 --version
+    - bash ops/bundle-sandbox-gate.sh --self-test
+    - bash ops/bundle-sandbox-gate.sh "$ART"
 
 # --- #272: the SHIPPED jack in ONE turn, against the SHIPPED SAGE node and the SHIPPED judge ----
 # bundle-smoke proves the artifact INSTALLS and health-checks; it never starts a session. The hunch
