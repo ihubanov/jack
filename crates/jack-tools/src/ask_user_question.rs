@@ -370,6 +370,7 @@ mod tests {
             call_id: "c1".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
             interviewer: None,
         };
         ctx.with_interviewer(interviewer)

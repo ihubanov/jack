@@ -1339,6 +1339,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: Some(sinks.clone()),
+            interviewer: None,
         };
         (sinks, ctx)
     }
@@ -1354,6 +1355,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         };
         let marker =
             std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));

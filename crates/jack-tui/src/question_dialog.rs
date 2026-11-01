@@ -94,7 +94,12 @@ pub enum QuestionOutcome {
     /// decide, because a free-text answer travels as an ordinary answer value
     /// (`"Which colour…"="Red"` when `Red` was typed) — so the caller can treat `text` as a label
     /// and stay inside the answer contract Jack already emits.
-    FreeText { index: usize, text: String },
+    FreeText {
+        /// Which question (0-based) the text is an answer to.
+        index: usize,
+        /// Exactly what the human typed, unparsed.
+        text: String,
+    },
 }
 
 /// Whether a key means "up", "down", "left", "right", "select", "back" or "submit" to the dialog.
