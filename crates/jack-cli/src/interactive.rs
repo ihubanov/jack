@@ -572,6 +572,44 @@ pub async fn run_interactive(
         disallowed_tools,
         skip_permissions || permission_mode == Some("bypassPermissions"),
     );
+    // #431: `EnterWorktree` / `ExitWorktree` move the SESSION — the tool runtime, the session
+    // store, `@`-completion and the `!` shell mode all read one `cwd`. It lives in a cell so the
+    // tools can re-root the very value the runner reads, rather than a second copy that would
+    // disagree with this one.
+    let session_cwd = Arc::new(std::sync::Mutex::new(cwd.clone()));
+    // #431: the worktree pair, registered HERE — before the `--disallowed-tools` removal below,
+    // for the reason the `Monitor` registration gives: a register after the removal would put a
+    // removed tool straight back (#348). This host is the only path with a cwd cell to re-root,
+    // and the pair is interactive-only because `-p` creates no worktree (the observed contract,
+    // spec `observation-sweep-noninteractive.md` §#167).
+    //
+    // The one-line "where the session went" notice rides the session-long channel the sub-agent
+    // tree uses (#371): the tool runs inside a turn the driver loop is awaiting, and the tool
+    // result itself must stay single-line (#186), so the announcement is its own event.
+    let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+    let worktree_session = Arc::new(crate::worktree_tools::WorktreeSession::new());
+    let announce: Option<crate::worktree_tools::Announce> = {
+        let tx = tree_tx.clone();
+        // Owned clones: the seam outlives this scope and is `Send + Sync`, so it cannot borrow.
+        let ui = Arc::clone(&ui);
+        Some(Arc::new(move |root: &Path, message: &str| {
+            ui.set_cwd(root);
+            let _ = tx.send(UiEvent::Notice {
+                level: jack_tui::NoticeLevel::Info,
+                message: message.to_string(),
+            });
+        }))
+    };
+    set.register(Arc::new(
+        crate::worktree_tools::EnterWorktreeTool::new(Arc::clone(&worktree_session)).with_cwd(
+            Arc::clone(&session_cwd),
+            announce.clone(),
+        ),
+    ));
+    set.register(Arc::new(
+        crate::worktree_tools::ExitWorktreeTool::new(Arc::clone(&worktree_session))
+            .with_cwd(Arc::clone(&session_cwd), announce),
+    ));
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
     set.disallow(denied.removed());
@@ -844,7 +882,7 @@ pub async fn run_interactive(
     // one turn finishes in another, and its row must update there (and its stop must be seen). A
     // session-long channel, drained by whichever loop is running, keeps the listing truthful
     // instead of frozen on "running"; the per-turn `live_output` slot stays for tool output.
-    let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+    // #431: created above the toolset, because the worktree tools' announcement rides it too.
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
@@ -906,7 +944,9 @@ pub async fn run_interactive(
             runtime,
             mcp: mcp_tools,
             builtin: builtin_mcp,
-            cwd: cwd.clone(),
+            // The SAME cell the worktree tools write (#431): one cwd for the session, so a switch
+            // made inside a turn is what every later tool call is scoped to.
+            cwd: Arc::clone(&session_cwd),
             allowed_roots: add_dir.to_vec(),
             live_output: Arc::clone(&live_output),
             // #431: the same registry + INBOX channel a background subagent reports through, so a
@@ -3185,7 +3225,10 @@ struct SessionRunner {
     mcp: crate::turn::McpTools,
     /// #315: the built-in that starts on its first call — never at session start.
     builtin: Option<Arc<crate::builtin_mcp::Lazy>>,
-    cwd: PathBuf,
+    /// #431: the session's cwd, shared with `EnterWorktree`/`ExitWorktree`. Read per call, not
+    /// captured at build time: a worktree entry re-roots the session, and every following tool
+    /// must see that root — a frozen copy here would keep writing to the tree the operator left.
+    cwd: Arc<std::sync::Mutex<PathBuf>>,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
     /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
@@ -3210,9 +3253,14 @@ impl ToolRunner for SessionRunner {
                 });
             }) as jack_tools::OutputSink
         });
+        let cwd = self
+            .cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let ctx = ToolContext {
-            workspace_root: self.cwd.clone(),
-            cwd: self.cwd.clone(),
+            workspace_root: cwd.clone(),
+            cwd,
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
             output,

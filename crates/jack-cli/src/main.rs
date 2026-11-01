@@ -103,6 +103,13 @@ mod herdr_launch;
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
 mod subagents;
+// #431: `EnterWorktree` / `ExitWorktree`. Built on `subagents::Worktree` — one worktree convention
+// on the machine, not two — and wired by the interactive host, which is the only path with a
+// session cwd to move. `tui` — not `live-transport` — because the only host that wires them is
+// the interactive loop, and a `live-transport`-only build would compile this module against a
+// `SessionRunner` that does not exist.
+#[cfg(feature = "tui")]
+mod worktree_tools;
 // #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
