@@ -261,9 +261,14 @@ fn tools_section() -> Value {
         if after_sage.contains(&def.name) {
             continue;
         }
+        // A cli-level launcher is eager when `EAGER_CORE` names it — the same test the builtin
+        // rows above apply. This row used to hardcode `false`, which was silently correct only
+        // while no launcher was eager; #341 put `SendMessage` in the core, so a hardcoded `false`
+        // would publish a map contradicting its own `eager_core` list.
+        let eager = jack_tools::EAGER_CORE.contains(&def.name.as_str());
         rows.push((
             def.name.clone(),
-            tool_row(&def.name, "cli", false, &def.description),
+            tool_row(&def.name, "cli", eager, &def.description),
         ));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
