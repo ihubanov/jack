@@ -6182,9 +6182,17 @@ mod tests {
             live.contains("waiting on Explore \u{b7} 1 tools"),
             "the live footer names the child it waits on: \n{live}"
         );
+        // The live mark lives INSIDE the agent's row (the mark is the row's trailing segment, not
+        // its prefix), so both mark assertions below read that one line. A whole-screen `contains`
+        // cannot tell the child's mark from the turn's own `▖ Thinking…` in the status footer,
+        // which stays live for as long as the turn runs.
+        let live_row = live
+            .lines()
+            .find(|line| line.contains("agent:Explore"))
+            .expect("the running child has a row");
         assert!(
-            live.contains("\u{2596}"),
-            "a running child is drawn with the live mark: \n{live}"
+            live_row.contains('\u{2596}'),
+            "a running child is drawn with the live mark: {live_row}"
         );
 
         // The child's model loop stopped. Its §13 write has NOT returned, so no `AgentFinished`.
@@ -6205,9 +6213,13 @@ mod tests {
             settled.contains("\u{b7} 1 tools"),
             "the row keeps the tool count it ended on: \n{settled}"
         );
+        let settled_row = settled
+            .lines()
+            .find(|line| line.contains("agent:Explore"))
+            .expect("the settled row survives — it is the child's record");
         assert!(
-            !settled.contains("\u{2596}"),
-            "the live mark is gone once the loop stopped (#433): \n{settled}"
+            !settled_row.contains('\u{2596}'),
+            "the live mark is gone once the loop stopped (#433): {settled_row}"
         );
         assert!(
             !settled.contains("\u{2714}") && !settled.contains("\u{2718}"),
