@@ -73,8 +73,8 @@ builds a macOS arm64 tarball (`jack-<version>-macos-arm64.tar.gz`), which the sa
 installs from an unpacked artifact, and the Windows workflow produces a
 `jack-windows-<arch>.zip` with `install.ps1`. Neither is uploaded to the release registry: install
 one from an artifact you built or downloaded yourself. Windows support covers build and install
-only for now — supply an OpenAI-compatible model endpoint, and note that the bundled judge is not
-part of the Windows artifact yet.
+only for now — supply an OpenAI-compatible model endpoint. The bundled judge is not in the macOS
+or Windows artifact yet.
 
 ## Security
 
