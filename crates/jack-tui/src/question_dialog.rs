@@ -2,8 +2,7 @@
 //!
 //! ## What is pinned, and what is not
 //!
-//! This reproduces the **layout observed** by driving the reference through a stub gateway under
-//! a real pty (2026-11-01), captured cell-exact at 120×40. The pinned shapes:
+//! Jack draws this layout cell-exact at 120×40 under a real pty. The pinned shapes:
 //!
 //! ```text
 //!  ☐ Colour
@@ -25,11 +24,9 @@
 //! `Enter to select · Tab/Arrow keys to navigate · Esc to cancel`. A `multiSelect` question draws
 //! `[ ]`/`[✔]` checkboxes on each option.
 //!
-//! The **injected rows and the retry text are the observed idiom**; `Chat about this` is drawn
-//! because it was on screen, and it has **no binding here** — the reference's own behaviour for it
-//! was never probed, so pressing it is not offered rather than invented. `ctrl+g to edit in VS
-//! Code` (which the reference appended to the footer after a free-text answer) is likewise **held,
-//! not reproduced**.
+//! The **injected rows and the retry text are part of Jack's fixed idiom**; `Chat about this` is
+//! drawn, and it has **no binding here** — Jack has no behaviour behind it, so pressing it is not
+//! offered rather than invented. `ctrl+g to edit in VS Code` is likewise **held, not drawn**.
 //!
 //! ## What this type owns
 //!
@@ -93,10 +90,10 @@ pub enum QuestionOutcome {
     Declined,
     /// The human picked `Type something.` and typed `text` for question `index` (0-based).
     ///
-    /// The reference opened an inline editor for this; Jack reports it and lets the caller decide,
-    /// because a free-text answer's model-facing shape was observed only as an ordinary answer
-    /// value (`"Which colour…"="Red"` when `Red` was typed) — so the caller can treat `text` as a
-    /// label and stay inside the observed contract.
+    /// Jack could open an inline editor for this; instead it reports the row and lets the caller
+    /// decide, because a free-text answer travels as an ordinary answer value
+    /// (`"Which colour…"="Red"` when `Red` was typed) — so the caller can treat `text` as a label
+    /// and stay inside the answer contract Jack already emits.
     FreeText { index: usize, text: String },
 }
 
@@ -413,8 +410,7 @@ mod tests {
         }
     }
 
-    /// The exact single-select dialog the reference drew (2026-11-01 capture, 120×40), minus the
-    /// terminal padding.
+    /// The frame Jack draws for a single-select question (120×40), minus the terminal padding.
     fn single() -> QuestionDialog {
         QuestionDialog::from_questions(vec![DialogQuestion {
             question: "Which colour should the banner be?".into(),

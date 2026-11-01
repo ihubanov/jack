@@ -11,25 +11,27 @@
 //! declared but **not model-supplied** — the harness fills them — so this tool validates and reads
 //! only what the model writes.
 //!
-//! ## Behavior — observed by running the reference, never reading it
+//! ## Behavior
 //!
-//! Two paths were probed against the pinned entrypoint through a stub Messages gateway
-//! (2026-11-01). The strings below are the bytes the reference actually sent.
+//! The strings below are Jack's contract with the model: the answer string, the decline notice and
+//! the refusal shape. They are recorded with their provenance in
+//! `docs/provenance/tools/431-ask-user-question.md`.
 //!
-//! **Non-interactive (`-p` / headless) refuses, clearly.** With nobody to ask, the reference answers
-//! its own call with an error result whose content is the bare `Answer questions?` and whose
-//! `is_error` is `true` — no answer, and emphatically no invented choice. Jack keeps that *shape*
-//! (an error result carrying no answer) and says so in its own words, naming why the run cannot
-//! ask. That is deliberately **not** [`crate::Outcome::Denied`]: the permission layer refused
-//! nothing here — the request simply cannot be served — which is what `Outcome::Error` means.
+//! **Non-interactive (`-p` / headless) refuses, clearly.** With nobody to ask, Jack answers the
+//! call with an error result (`is_error: true`) that carries no answer, and the contracted refusal
+//! text is the bare `Answer questions?`. Jack keeps that *shape* — an error result, no answer, and
+//! emphatically no invented choice — and writes the message in its own words so it names why the
+//! run cannot ask. That is deliberately **not** [`crate::Outcome::Denied`]: the permission layer
+//! refused nothing here — the request simply cannot be served — which is what `Outcome::Error`
+//! means.
 //!
-//! **Interactive answers with the observed string.** One question produced
+//! **Interactive answers with the contracted string.** One question answers
 //! `User has answered your questions: "Which colour should the banner be?"="Red". You can now
-//! continue with the user's answers in mind.`; two questions produced one `"<q>"="<a>"` pair each,
+//! continue with the user's answers in mind.`; two questions answer one `"<q>"="<a>"` pair each,
 //! comma separated in order; a `multiSelect` answer joins its labels with `", "` inside its single
-//! quoted value. Esc is not a silent drop — the reference drew `User declined to answer questions`
-//! and ended the turn — so Jack answers its own model with a clear refusal rather than leaving the
-//! call outstanding.
+//! quoted value. Esc is not a silent drop — Jack reports `User declined to answer questions` and
+//! ends the turn — so Jack answers its own model with a clear refusal rather than leaving the call
+//! outstanding.
 //!
 //! ## The seam
 //!
@@ -88,9 +90,9 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Render the observed model-facing string for these answers.
+    /// Render the model-facing string for these answers.
     ///
-    /// The reference's exact shape (2026-11-01 capture): a leading sentence, one
+    /// The wire shape: a leading sentence, one
     /// `"<question>"="<label1, label2>"` pair per question joined by `", "`, then the trailer.
     #[must_use]
     pub fn to_wire_string(&self) -> String {
@@ -328,8 +330,8 @@ impl Tool for AskUserQuestion {
             Ok(questions) => questions,
             Err(message) => return Outcome::error(message),
         };
-        // No interviewer means no human can be reached: the `-p`/headless path, where the
-        // reference likewise answers its own call with an error result and no invented answer.
+        // No interviewer means no human can be reached: the `-p`/headless path. Jack answers its
+        // own call with an error result and does not invent a choice.
         let Some(asker) = ctx.interviewer() else {
             return Outcome::error(
                 "AskUserQuestion needs an interactive session: this run has no one to ask \
@@ -340,7 +342,7 @@ impl Tool for AskUserQuestion {
         match asker.ask(questions).await {
             Some(answer) => Outcome::ok(answer.to_wire_string()),
             // Esc: the human saw the question and declined. Say so rather than stalling the turn —
-            // the reference drew `User declined to answer questions` and moved on.
+            // Jack reports `User declined to answer questions` and the turn moves on.
             None => Outcome::error(
                 "The user declined to answer the questions. Do not ask again; continue with what \
                  you already know, or say what is blocked without an answer.",
@@ -422,7 +424,7 @@ mod tests {
         }]})
     }
 
-    /// The exact bytes the reference sent for a one-question single-select answer (2026-11-01).
+    /// The exact bytes Jack emits for a one-question single-select answer.
     const OBSERVED_ONE: &str = "User has answered your questions: \"Which colour should the banner be?\"=\"Red\". You can now continue with the user's answers in mind.";
 
     #[tokio::test]
@@ -495,8 +497,8 @@ mod tests {
     }
 
     /// The `-p` path: no interviewer, so the call is refused with an error result that carries no
-    /// answer — the reference's own observed shape (`is_error: true`, no choice invented). The
-    /// message must say WHY, which the bare pinned `Answer questions?` does not.
+    /// answer — `is_error: true`, no choice invented. The message must say WHY, which the bare
+    /// contracted `Answer questions?` does not.
     #[tokio::test]
     async fn without_an_interviewer_the_call_is_refused_with_a_reason() {
         let out = AskUserQuestion::new()

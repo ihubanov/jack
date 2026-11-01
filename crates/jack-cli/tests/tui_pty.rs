@@ -10313,7 +10313,7 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
     (format!("http://{addr}"), seen)
 }
 
-/// GATE 50 (#431) — the model's `AskUserQuestion` reaches a human, `Enter` answers it, and the
+/// GATE 79 (#431) — the model's `AskUserQuestion` reaches a human, `Enter` answers it, and the
 /// model receives the observed `User has answered your questions: "<q>"="<a>". …` string.
 ///
 /// Every prior arm would pass vacuously on its own: the dialog drawing proves nothing about the
@@ -10321,7 +10321,7 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
 /// the model asks, the TUI draws it, a real keystroke resolves it, the answer reaches the wire —
 /// and asserts the exact bytes of the tool_result.
 #[test]
-fn gate50_ask_user_question_answers_the_model_from_the_tui() {
+fn gate79_ask_user_question_answers_the_model_from_the_tui() {
     let _serial = pty_lock();
     let home = temp_home();
     let ask = serde_json::json!({
@@ -10400,12 +10400,12 @@ fn gate50_ask_user_question_answers_the_model_from_the_tui() {
     );
 }
 
-/// GATE 51 (#431) — with no human to ask, `-p` REFUSES the call instead of inventing an answer.
+/// GATE 80 (#431) — with no human to ask, `-p` REFUSES the call instead of inventing an answer.
 ///
 /// The observed shape is an error result carrying no answer; the half Jack owes on top is the
 /// REASON, because the pinned refusal text alone would leave the model with no path forward.
 #[test]
-fn gate51_ask_user_question_refuses_in_print_mode() {
+fn gate80_ask_user_question_refuses_in_print_mode() {
     let ask = serde_json::json!({
         "questions": [{
             "question": "Which colour should the banner be?",
