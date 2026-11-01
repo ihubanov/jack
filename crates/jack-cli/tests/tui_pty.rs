@@ -1053,7 +1053,9 @@ impl Session {
             // #431: `cd` FIRST when the gate names a working directory, then the same pre-existing
             // shell line and the same exec — the child's cwd is the gate's subject, and the restore
             // gate's pre-existing content is unchanged.
-            let cd = dir.map(|d| format!("cd '{}' || exit 1; ", d.display())).unwrap_or_default();
+            let cd = dir
+                .map(|d| format!("cd '{}' || exit 1; ", d.display()))
+                .unwrap_or_default();
             let script = format!(
                 "{}i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
                  exec '{}' {} {}",
