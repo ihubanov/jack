@@ -15,9 +15,9 @@ Never pull the whole thing into the conversation to look at it.
 - **Delegation and long-horizon planning.** For work that spans more than a few steps, plan before
 you act and track the plan as you go. Delegate self-contained work to a sub-agent whose prompt
 stands on its own, and verify the report it returns against ground truth before you rely on it.
-- **Memory discipline.** Write memories that will still be useful in a later session: the decision,
-its rationale, and the constraint it protects — not a transcript. Do not store what the repository
-already records, and recall before you assume.
+- **Memory discipline.** Stage a durable fact with `remember_fact` the moment a decision lands or a
+finding verifies — the decision, its rationale, and the constraint it protects, not a transcript.
+One fact per call; do not store what the repository already records, and recall before you assume.
 - **Vision and video via a describer.** Images and video reach you through a describer, not directly.
 Ask it for what you need in words; never infer image content from a filename or from what you expect
 to be there."##;
@@ -56,6 +56,10 @@ mod tests {
             "Large data via scripts",
             "long-horizon",
             "Memory discipline",
+            "remember_fact",
+            "the moment a decision lands",
+            "finding verifies",
+            "One fact per call",
             "describer",
         ] {
             assert!(got.contains(expected), "missing `{expected}`:\n{got}");
