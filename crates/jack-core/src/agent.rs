@@ -2259,6 +2259,11 @@ impl Agent {
                             .await
                         }
                     };
+                    // #430(3): scrub credential SHAPES from the result before it can reach the
+                    // transcript, the live observer, the §10.2 judge, or a later request. Every
+                    // runner's output passes through here, so the scrub happens exactly once, on
+                    // the one value all four read.
+                    let out = crate::redact::redact_tool_output(out);
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
                     // never the transcript — a completion claim is only judgeable against what the
                     // turn actually ran.
@@ -7368,6 +7373,96 @@ mod tests {
             .await
             .expect("stub turn runs");
         assert_eq!(observer.events(), vec!["text:plain", "text_done"]);
+    }
+
+    /// #430(3): a tool result that echoes a token-shaped string is scrubbed at the one seam every
+    /// runner's output passes through, so the model-visible `tool_result`, the returned transcript,
+    /// and the next request all carry the mask and never the token. The control asserts that
+    /// non-token text on the same result survives unchanged (a routine that masked everything
+    /// could not pass).
+    #[tokio::test]
+    async fn a_token_shaped_tool_result_is_redacted_before_it_reaches_the_transcript() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "call-1".into(),
+                        name: Some("Read".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let leaked = "token=glpat-ABCDEFGHIJKLMNOPQRSTUVWXYZ\nordinary line";
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "Read".into(),
+                description: "Read a file".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(StubToolRunner::returning(leaked)),
+        );
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text: "go".into() }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("stub turn runs");
+        let tool_result = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => content.as_str(),
+                _ => None,
+            })
+            .expect("the round carries a tool_result");
+        assert!(
+            !tool_result.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            "a token-shaped result must be scrubbed, got {tool_result:?}"
+        );
+        assert!(
+            tool_result.contains("[REDACTED]"),
+            "the scrub must leave a visible mask, got {tool_result:?}"
+        );
+        assert!(
+            tool_result.contains("ordinary line"),
+            "non-token text must survive the scrub, got {tool_result:?}"
+        );
+        // The next request is built from the same store, so the token must not ride the wire.
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a tool round makes exactly a second request"
+        );
+        let wire = serde_json::to_string(&requests[1]).expect("the request serializes");
+        assert!(
+            !wire.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            "the scrubbed token must not ride a later request"
+        );
     }
 
     fn agent(provider: SharedStub) -> Agent {

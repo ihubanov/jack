@@ -49,6 +49,8 @@ pub mod memory;
 // goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
 mod mutex;
 pub mod prompt;
+// #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
+pub mod redact;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
@@ -98,6 +100,7 @@ pub use memory::{
     MEMORY_UNAVAILABLE_NOTICE,
 };
 pub use mutex::MutexExt;
+pub use redact::{redact_secrets, redact_tool_output};
 pub use stop::{StopCondition, TurnOutcome};
 pub use tasks::{
     stop_worker_tool_definition, CancelToken, StopWorkerRunner, TaskEntry, TaskProgress,

@@ -13,6 +13,9 @@
 #        curl/wget basic auth on argv (`-u user:pass`, `--user=user:pass`)
 #        reading a stored credential back out: `glab config get token`, `gh auth token`,
 #        `glab|gh auth status --show-token` (or `-t`) — matched through chains/wrappers
+#        turning on shell xtrace: `bash|sh|zsh|dash|ksh -x` (a short-flag cluster containing x),
+#        `set -x`, `set -o xtrace` — xtrace prints each EXPANDED command, so any helper that
+#        holds a secret in a variable leaks it to the transcript/stderr (#430)
 # ALLOW: `curl -K <cfg>` (the safe wrapper), ordinary `glab`/`gh` calls, any command without
 #        one of the shapes above.
 #
@@ -70,6 +73,23 @@ if [ "${1:-}" = "--self-test" ]; then
   check "glab auth status (masked)"      allow "glab auth status"
   check "gh auth status (masked)"        allow "gh auth status"
   check "glab config get ordinary key"   allow "glab config get editor"
+  # #430: xtrace prints every EXPANDED command, so a helper holding a secret in a variable leaks
+  # it. Deny xtrace at command position (following wrappers and a nested `-c` string), and keep
+  # the disable form and ordinary shell invocations allowed.
+  check "bash -x helper"                 deny  "bash -x ops/helper.sh"
+  check "bash -ex helper"                deny  "bash -ex ops/helper.sh"
+  check "sh -x helper"                   deny  "sh -x ops/helper.sh"
+  check "set -x then helper"             deny  "set -x; ops/helper.sh"
+  check "set -o xtrace"                  deny  "set -o xtrace; ops/helper.sh"
+  check "set -euxo pipefail"             deny  "set -euxo pipefail; ops/helper.sh"
+  check "nested bash -c set -x"          deny  "bash -lc 'set -x; ops/helper.sh'"
+  check "xtrace behind sudo"             deny  "sudo bash -x ops/helper.sh"
+  check "bash without xtrace"            allow "bash ops/helper.sh"
+  check "bash -lc ordinary"              allow "bash -lc 'glab mr list'"
+  check "set +x disables xtrace"         allow "set +x; ops/helper.sh"
+  check "set -euo pipefail"              allow "set -euo pipefail; ops/helper.sh"
+  check "a note mentioning set -x"       allow "git commit -m 'do not use set -x here'"
+  check "echoing the words bash -x"      allow "echo bash -x"
   if [ "$fails" = 0 ]; then
     echo "credential-argv-guard: self-test OK (denies credential argv AND allows safe argv)"
     exit 0
@@ -97,6 +117,66 @@ def deny(reason):
         "permissionDecision": "deny",
         "permissionDecisionReason": reason}}))
     sys.exit(0)
+
+SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
+WRAPPERS = {'env', 'sudo', 'time', 'nohup', 'command', 'exec', 'builtin', 'nice', 'stdbuf', 'timeout'}
+
+def _strip(tok):
+    return tok.strip('"\'')
+
+def _command_position(tokens):
+    """Index of the command word after variable assignments and wrapper prefixes, or None."""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = _strip(tokens[i])
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tok):
+            i += 1
+            continue
+        if tok in WRAPPERS:
+            i += 1
+            while i < n and _strip(tokens[i]).startswith('-'):
+                i += 1
+            if tok == 'timeout' and i < n:
+                i += 1  # the timeout operand
+            continue
+        return i
+    return None
+
+def xtrace_enabled(cmd):
+    """True when a shell in COMMAND POSITION is asked to trace, or `set` enables xtrace.
+
+    Command-position parsing (not a whole-string search) is what keeps a commit message that
+    merely SPEAKS the words `set -x` or `bash -x` from being refused, while the real xtrace — even
+    behind `sudo`/`env`/`timeout` or inside a `bash -lc '…'` string — is caught.
+    """
+    for seg in re.split(r'[;&|\n]+', cmd):
+        tokens = seg.split()
+        i = _command_position(tokens)
+        if i is None or i >= len(tokens):
+            continue
+        word = _strip(tokens[i])
+        args = [_strip(a) for a in tokens[i + 1:]]
+        if word in SHELLS:
+            for a in args:
+                # a short-flag cluster that contains x: -x, -ex, -xe, -eux, -lxc
+                if re.match(r'^-[A-Za-z]+$', a) and 'x' in a:
+                    return True
+            for k, a in enumerate(args):
+                if a == '-o' and k + 1 < len(args) and args[k + 1] == 'xtrace':
+                    return True
+                # a nested command string after -c (or a cluster ending in c): re-scan it
+                if re.match(r'^-[A-Za-z]*c$', a):
+                    inner = ' '.join(args[k + 1:])
+                    if xtrace_enabled(inner):
+                        return True
+        elif word == 'set':
+            for k, a in enumerate(args):
+                if re.match(r'^-[A-Za-z]*x', a):
+                    return True
+                if a == '-o' and k + 1 < len(args) and args[k + 1] == 'xtrace':
+                    return True
+    return False
 
 # 1. Resolving a credential into shell text. `fill` is the observed call; `approve`/`store`
 #    write one back. All three mean a secret is about to live in a variable that can be printed.
@@ -141,6 +221,16 @@ if re.search(r'\bglab\s+config\s+get\b[^\n]*?\btoken\b', low) or \
          "(`glab config get token`, `gh auth token`, `auth status --show-token`). Do not read "
          "the secret — the fleet wrapper keeps it in a 0600 curl -K config and passes only the "
          "config's PATH. Never echo or print it. (#430)")
+
+# 6. Shell xtrace. `bash -x` / `set -x` / `set -o xtrace` print EVERY expanded command, so a
+#    helper that holds a secret in a variable prints the secret itself instead of `$var`. This is
+#    matched at command position (following wrappers and a nested `-c` string) so a commit message
+#    that merely speaks the words is not refused. `set +x` (disabling) is allowed.
+if xtrace_enabled(cmd):
+    deny("credential-guard: shell xtrace (`bash -x`, `set -x`, `set -o xtrace`) prints every "
+         "EXPANDED command, so a secret held in a variable — e.g. the token a helper resolved — "
+         "is written to the transcript and stderr. Do not trace a secret-holding helper; keep the "
+         "secret in a 0600 curl -K config and pass only the config's PATH. (#430)")
 
 sys.exit(0)
 PY

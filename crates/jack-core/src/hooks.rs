@@ -899,19 +899,26 @@ mod tests {
     /// session seam (`open_session_seam` → `session_hooks` → `merge_plugin_hooks`). Returns the
     /// tool-runner marker (absent iff the call was refused) and the first `is_error` tool_result.
     async fn run_shipped_guard_turn(tag: &str, command: &str) -> (PathBuf, String) {
+        let input = json!({ "command": command, "description": "push" });
+        run_shipped_tool_turn(tag, "Bash", &input).await
+    }
+
+    /// The tool-agnostic body of `run_shipped_guard_turn`: one real one-tool turn at the shipped
+    /// plugin root, with `tool`/`input` naming the single call the stub provider emits. Returns the
+    /// tool-runner marker (absent iff the call was refused) and the first `is_error` tool_result.
+    async fn run_shipped_tool_turn(tag: &str, tool: &str, input: &Value) -> (PathBuf, String) {
         let cwd = temp_dir(tag);
         let tool_marker = cwd.join("tool-ran");
         let config_home = cwd.join("config-home");
         std::fs::create_dir_all(&config_home).expect("config home");
         let seam = open_session_seam(&config_home, &cwd, &[shipped_jack_dev_root()], SESSION_ID);
         let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
-        let input = json!({ "command": command, "description": "push" }).to_string();
         let scripts = StubProvider::new(Quirks::VANILLA)
             .with_script(vec![
                 Event::ToolCallDelta {
                     id: TOOL_CALL_ID.into(),
-                    name: Some("Bash".into()),
-                    arguments_json: input,
+                    name: Some(tool.into()),
+                    arguments_json: input.to_string(),
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::ToolUse,
@@ -933,7 +940,7 @@ mod tests {
             },
         )
         .with_tools(
-            vec![bash_tool()],
+            vec![bash_tool(), named_tool("Read"), named_tool("Grep")],
             Box::new(MarkerRunner {
                 marker: tool_marker.clone(),
             }),
@@ -1040,6 +1047,58 @@ mod tests {
         }
     }
 
+    /// #430: the shipped `credential-file-guard.sh` refuses a **read** of a credential file — in
+    /// a real turn, for each of `Read`, `Grep` and `Bash` — while ordinary reads pass. The guard's
+    /// own contract fixture (`conformance/fixtures/hooks/credential-file-guard.json`) is replayed
+    /// per tool, so neither a blanket refusal nor a blanket allowance can pass this test.
+    #[tokio::test]
+    async fn the_shipped_credential_file_guard_refuses_credential_file_reads_in_a_real_turn() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/hooks/credential-file-guard.json"
+        );
+        let raw = std::fs::read_to_string(path)
+            .expect("the credential-file-guard contract fixture must be present");
+        let fixture: Value =
+            serde_json::from_str(&raw).expect("credential-file-guard.json must parse");
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("the fixture carries a cases array");
+        assert!(
+            !cases.is_empty(),
+            "a fixture with no cases would make this test vacuous"
+        );
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let tool = case["tool"].as_str().expect("case tool");
+            let input = case["input"].clone();
+            let expect = case["expect"].as_str().expect("case expect");
+            let (marker, reason) =
+                run_shipped_tool_turn(&format!("credential-file-{name}"), tool, &input).await;
+            match expect {
+                "deny" => {
+                    assert!(
+                        !marker.exists(),
+                        "{name}: a denied {tool} call must never reach the tool runner ({input})"
+                    );
+                    assert!(
+                        reason.contains("credential-file-guard:"),
+                        "{name}: the model-visible tool_result must carry the guard's own \
+                         reason, got {reason:?}"
+                    );
+                }
+                "allow" => {
+                    assert!(
+                        marker.exists(),
+                        "{name}: a permitted {tool} call must reach the tool runner \
+                         ({input}); reason {reason:?}"
+                    );
+                }
+                other => panic!("{name}: unknown expect {other:?}"),
+            }
+        }
+    }
+
     fn fixture() -> Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1090,6 +1149,16 @@ mod tests {
         ToolDefinition {
             name: "Bash".into(),
             description: "Run a shell command".into(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    /// A tool definition by name for the multi-tool shipped-guard turns: the hook dispatches on
+    /// `tool_name`, so the name is the whole contract the runner-side call needs.
+    fn named_tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: format!("Invoke the {name} tool"),
             input_schema: json!({ "type": "object" }),
         }
     }
