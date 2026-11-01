@@ -1092,6 +1092,9 @@ async fn prepare(
     tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
     tools.extend(mcp_defs);
     tools.extend(builtin_defs);
+    // #341: bound the eager/loaded split by the catalogue this turn advertises, so a build
+    // without `Grep` never claims it preloaded and `find_tools` is claimed only once it exists.
+    crate::deferred::sync_catalogue(&selector, &tools);
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
 
     // #255: the launch's permission mode is the behavioural control — resolved above, once,

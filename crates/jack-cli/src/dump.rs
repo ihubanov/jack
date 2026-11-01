@@ -787,7 +787,7 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // report must too — otherwise the command that reports the model's surface omits the tool
     // the model needs to reach every deferred tool (#216's drift, in a new form).
     let advertised = crate::surface::advertised_tool_definitions(&set, &removed);
-    let _selector = crate::deferred::arm(&mut set, &advertised);
+    let selector = crate::deferred::arm(&mut set, &advertised);
     // `arm` registers `find_tools` AFTER the removal ran, so re-apply it: otherwise
     // `--disallowed-tools find_tools` is silently undone by the loader's own registration
     // (#348).
@@ -795,7 +795,11 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
     // and `Agent` (#181) launchers, which live outside `jack_tools` and were silently omitted here.
-    let defs: Vec<Value> = crate::surface::advertised_tool_definitions(&set, &removed)
+    let advertised = crate::surface::advertised_tool_definitions(&set, &removed);
+    // #341: bound the eager/loaded split by the catalogue this report just built, so a build
+    // without `Grep` never claims it preloaded.
+    crate::deferred::sync_catalogue(&selector, &advertised);
+    let defs: Vec<Value> = advertised
         .into_iter()
         .map(|def| {
             json!({

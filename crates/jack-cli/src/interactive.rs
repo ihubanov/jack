@@ -555,10 +555,10 @@ pub async fn run_interactive(
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
     set.disallow(denied.removed());
-    // #216: the interactive surface is the shared `set + Agent` list (no `SendMessage` — this path
-    // wires no runner for it), built in `surface` so the builtin loop lives in exactly one place.
-    // The `Agent` runner is wired to the real dispatcher below.
-    let mut tools = crate::surface::advertised_tool_definitions_interactive(&set, denied.removed());
+    // #216: the interactive surface is the SAME advertised list the `-p` turn sends, built in
+    // `surface` so the builtin loop lives in exactly one place. #341: that list carries
+    // `SendMessage`, whose runner this path now wires below — a tool advertised here has a runner.
+    let mut tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
     // #247: the policy engine, wrapped so a `Decision::Ask` escalates to the open TUI instead of
     // failing closed. The ask channel is serviced by the driver loop below (`ask_rx`).
     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
@@ -645,9 +645,13 @@ pub async fn run_interactive(
     let selector = crate::deferred::arm(&mut set, &tools);
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
     set.disallow(denied.removed());
-    tools = crate::surface::advertised_tool_definitions_interactive(&set, denied.removed());
+    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
     tools.extend(mcp_defs);
     tools.extend(builtin_defs);
+    // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
+    // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
+    // tools the request does not carry (a default build has no `Grep`).
+    crate::deferred::sync_catalogue(&selector, &tools);
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     let model = crate::resolve_model(model);
@@ -840,6 +844,11 @@ pub async fn run_interactive(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    // #341: the interactive lead advertises `SendMessage`, so this path wires its runner and the
+    // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
+    // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
+    // continues, and nothing is recorded unless something can continue it.
+    let spawned = Arc::new(jack_core::SpawnedAgents::new());
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -870,9 +879,9 @@ pub async fn run_interactive(
         // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
         // body/tools through the child factory. The reminder below re-derives the same list.
         plugin_agents,
-        // #420: this surface advertises no `SendMessage` (#216), so there is no way to continue a
-        // name here and nothing is recorded; the name still reads as a FRESH agent in the result.
-        None,
+        // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
+        // `Agent` tool spawned is continuable from this surface too (#341).
+        Some(Arc::clone(&spawned)),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -889,9 +898,25 @@ pub async fn run_interactive(
             ))),
         }),
     );
-    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent` or MCP call is refused before
-    // the by-name intercept can run it. The live `shift+tab` bypass makes `JACK_PERM_DENY` inert
-    // mid-session; a removal made at launch stays removed.
+    // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
+    // `to: <name>` continues the child `Agent` spawned under that name, and every other tool falls
+    // through unchanged.
+    //
+    // The `uds:` transport is deliberately NOT wired: this launch binds no peer inbox (no
+    // `SessionPeer::bind`, so no `<config-home>/sessions/<pid>.json`), and `--messaging-socket-path`
+    // is announced as ignored for the interactive surface. A `uds:` target therefore fails with the
+    // bus's own named refusal ("no peer inbox is bound") instead of pretending to deliver.
+    let bus = jack_core::TeammateBus::new(
+        config_home.clone(),
+        jack_core::DEFAULT_SENDER,
+        jack_core::DEFAULT_TEAM,
+    );
+    let runner = jack_core::SendMessageRunner::new(bus)
+        .with_spawned(Arc::clone(&spawned))
+        .with_inner(runner);
+    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage` or MCP call is
+    // refused before the by-name intercept can run it. The live `shift+tab` bypass makes
+    // `JACK_PERM_DENY` inert mid-session; a removal made at launch stays removed.
     let runner: Box<dyn jack_core::ToolRunner> = {
         let inner = runner;
         let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);

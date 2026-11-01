@@ -9650,3 +9650,97 @@ fn gate_worktree_flag_refuses_outside_a_git_repository() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #341 — an INTERACTIVE session advertises `SendMessage` and its runner actually sends.
+///
+/// Two halves, both measured through a real pty against the shipped binary rather than against the
+/// builder function:
+///
+/// (a) the FIRST request the interactive lead sends carries a `SendMessage` tool definition. Before
+///     #341 the interactive surface was a separate builder that omitted it, so the model could not
+///     message a teammate at all — while the team skill in the same prompt told it to.
+/// (b) a real `SendMessage` tool round lands in the teammate file inbox: the model asks, the
+///     dispatch chain runs, and a JSON entry appears under
+///     `<config-home>/teams/default/inboxes/<name>.json` with the message text. A definition in
+///     the request with no runner behind it is the #140 shape this gate exists to exclude.
+///
+/// The `uds:` half is deliberately out of scope: the interactive launch binds no peer inbox, and
+/// `--messaging-socket-path` is announced as ignored there, so `to: "uds:…"` must fail with the
+/// bus's named refusal rather than silently deliver.
+#[test]
+fn accept_341_interactive_advertises_send_message_and_it_delivers() {
+    let _serial = pty_lock();
+    let home = private_home("341-sendmessage");
+    let target = format!(
+        "inbox-probe-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    );
+    let send = tool_use_turn_body(
+        "call_341",
+        "SendMessage",
+        &serde_json::json!({
+            "to": target,
+            "summary": "reaching a teammate",
+            "message": "SENDMESSAGE_341_REACHED",
+        })
+        .to_string(),
+    );
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(send),
+            GatewayReply::now(text_turn_body("SENDMESSAGE_341_DONE")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "message a teammate");
+
+    let finished = sess.wait_until(|s| s.grid_text().contains("SENDMESSAGE_341_DONE"));
+    let body = log.lock().unwrap().lead_body_text(0);
+    assert!(
+        !body.is_empty(),
+        "the interactive session sent no model request at all; grid:\n{}",
+        sess.grid_text()
+    );
+    // (a) The advertised tool array names SendMessage on the interactive surface.
+    let advertised: Vec<String> = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("tools").and_then(|t| t.as_array()).map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    assert!(
+        advertised.iter().any(|name| name == "SendMessage"),
+        "#341: the interactive request does not advertise SendMessage — the model cannot message a \
+         teammate. advertised={advertised:?}"
+    );
+    // (b) The runner delivered: a real inbox entry under this session's config home.
+    let inbox = home
+        .join("teams")
+        .join("default")
+        .join("inboxes")
+        .join(format!("{target}.json"));
+    let written = std::fs::read_to_string(&inbox).unwrap_or_default();
+    assert!(
+        written.contains("SENDMESSAGE_341_REACHED"),
+        "#341: the SendMessage call did not reach the teammate inbox at {}. an advertised tool \
+         with no runner behind it is the #140 shape.\ngrid:\n{}",
+        inbox.display(),
+        sess.grid_text()
+    );
+    assert!(
+        finished,
+        "the turn never reported its final text after the SendMessage round; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}

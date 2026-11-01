@@ -75,7 +75,14 @@ impl Default for DeferredPolicy {
 
 /// The always-surfaced core. These are the tools a turn needs regardless of topic: running a
 /// command, reading and editing files, finding files and text, tracking work, ending plan
-/// mode, delegating, and the loader itself (a pool without its loader is unreachable).
+/// mode, delegating, messaging a peer, and the loader itself (a pool without its loader is
+/// unreachable).
+///
+/// `SendMessage` is eager because the team skill depends on it (#341): a turn that decides to
+/// message a teammate must not first spend a `find_tools` round-trip loading the tool it needs.
+/// A name here that the build does not offer is harmless and invisible — [`DeferredState::new`]
+/// bounds the eager/loaded split by the catalogue it is handed, so `loaded` never claims a tool
+/// the request will not carry.
 pub const EAGER_CORE: &[&str] = &[
     "Bash",
     "Read",
@@ -86,6 +93,7 @@ pub const EAGER_CORE: &[&str] = &[
     "TodoWrite",
     "ExitPlanMode",
     "Agent",
+    "SendMessage",
     "find_tools",
     "remember_fact",
 ];
@@ -496,6 +504,22 @@ impl DeferredState {
                 last_degraded: None,
             })),
         }
+    }
+
+    /// Drop loaded names the catalogue does not offer.
+    ///
+    /// `loaded` starts as the policy's eager list, which is a statement about what a turn
+    /// *should* always have, not about what THIS build registered: `Grep` is eager yet absent
+    /// when the `grep-tool` feature is off, and `find_tools` is registered by the arming call
+    /// after the catalogue is read. Without this sync the loaded set — and the `--debug`
+    /// preload line that prints it — names tools the request never carries (#341).
+    ///
+    /// The caller re-syncs once, with the FINAL catalogue it advertises, immediately after
+    /// arming. Preloads only ever load pooled names, so an interval after that is unnecessary.
+    pub fn sync_catalogue(&self, offered: &BTreeSet<String>) {
+        let mut inner = self.lock();
+        inner.loaded.retain(|name| offered.contains(name));
+        inner.idle.retain(|name, _| offered.contains(name));
     }
 
     /// The policy in force.
@@ -1185,6 +1209,50 @@ mod tests {
         let sel = st.begin_request(1, "merge the pdf");
         assert!(sel.is_loaded("Bash"), "eager core is always surfaced");
         assert!(!sel.stubs.iter().any(|s| s.name == "Bash"));
+    }
+
+    /// #341: the eager list is a POLICY statement, so a name on it that this build does not
+    /// register must not survive into `loaded` — `loaded` is what the request carries and what
+    /// `--debug` claims is preloaded. `Grep` is the measured case: eager in policy, absent from
+    /// a build without the `grep-tool` feature.
+    #[test]
+    fn a_sync_drops_eager_names_the_catalogue_does_not_offer() {
+        let st = state(vec![
+            stub("Bash", "Run a shell command.", &["command"]),
+            stub("pdf_merge", "Merge PDF files.", &[]),
+        ]);
+        let offered: BTreeSet<String> = ["Bash", "Read", "find_tools"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        st.sync_catalogue(&offered);
+
+        let sel = st.begin_request(1, "!!! merge the pdf");
+        assert!(sel.is_loaded("Bash"), "an offered eager name stays loaded");
+        assert!(
+            !sel.is_loaded("Grep"),
+            "an eager name this build does not offer is not claimed loaded: {:?}",
+            sel.loaded
+        );
+        assert!(
+            !sel.is_loaded("find_tools"),
+            "a loader only the arming call registers is not claimed before it exists: {:?}",
+            sel.loaded
+        );
+        assert!(sel.is_loaded("pdf_merge"), "pooled loading is unaffected");
+    }
+
+    /// The positive control for the test above: without a sync the un-offered name IS claimed, so
+    /// the assertion there is measuring the sync and not a coincidence of the fixture.
+    #[test]
+    fn without_a_sync_an_unoffered_eager_name_is_still_claimed() {
+        let st = state(vec![stub("Bash", "Run a shell command.", &["command"])]);
+        let sel = st.begin_request(1, "unrelated words about weather");
+        assert!(
+            sel.is_loaded("Grep"),
+            "precondition: the eager split alone claims Grep: {:?}",
+            sel.loaded
+        );
     }
 
     #[test]
