@@ -3842,8 +3842,20 @@ mod tests {
         // The rendered tool spelling matches the observation's three forms.
         assert!(section.contains("- general-purpose: "));
         assert!(section.contains(" (Tools: *)"));
-        assert!(section
-            .contains(" (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit)"));
+        // The captured deny-list, verbatim up to the closing paren that followed `NotebookEdit`
+        // (`conformance/fixtures/agents/tools-agents.json`, the `Explore` and `Plan` lines).
+        let observed = " (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit";
+        assert!(
+            section.contains(observed),
+            "the observed deny-list wording is no longer rendered verbatim: {observed}"
+        );
+        // Jack's tool set also carries `Monitor`, and the read-only fence excludes it on purpose
+        // (`tool_allowlist` above), so the rendered list continues past the observed tail.
+        let rendered = format!("{observed}, Monitor)");
+        assert!(
+            section.contains(&rendered),
+            "the read-only fence does not append its exclusion to the observed deny-list: {rendered}"
+        );
         assert!(section.contains("- statusline-setup:"));
         assert!(section.contains(" (Tools: Read, Edit)"));
     }
