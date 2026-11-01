@@ -349,8 +349,14 @@ impl Tool for ExitWorktreeTool {
         // Two ways to be outside one — nothing was ever entered, or the current tree is a checkout
         // this session did not enter (a `-w` launch, a manually added worktree). The capture is
         // explicit that those are NOT touched, so the second case only SAYS so.
-        let mut active = self.session.active();
-        let Some(checkout) = active.take() else {
+        // Take the checkout and RELEASE the lock before any git subprocess: a guard held across a
+        // child process would block the other tool (they share this state) for as long as a slow
+        // disk takes, and nothing below needs mutual exclusion — the entry was already claimed here.
+        let checkout = {
+            let mut active = self.session.active();
+            active.take()
+        };
+        let Some(checkout) = checkout else {
             let outside = if ctx.cwd.join(".git").is_file() {
                 format!(
                     " ({} is a worktree, but this session did not enter it through \
@@ -393,7 +399,9 @@ impl Tool for ExitWorktreeTool {
                 }),
             };
             if let Some(reason) = refusal {
-                *active = Some(checkout);
+                // Put it back: a refusal must leave the session in the checkout, so a retry with
+                // `discard_changes: true` finds the same active state.
+                *self.session.active() = Some(checkout);
                 return Outcome::error(format!(
                     "{EXIT_WORKTREE}: refusing to remove {} — {reason}\nThe worktree is kept and \
                      the session is still in it.",
@@ -413,6 +421,10 @@ impl Tool for ExitWorktreeTool {
             std::mem::forget(checkout);
             format!("Kept {} and its branch {branch}", path.display())
         } else if discard {
+            // The caller said discard, so the explicit remover below is authoritative; the guard
+            // must not also decide. Its `Drop` would find no repository at `path` (already removed),
+            // read that as dirty, and print a kept-line that lands on the TUI composer.
+            std::mem::forget(checkout);
             let removed = remove_checkout(&origin, &path, &branch);
             self.restore(&origin);
             return match removed {
