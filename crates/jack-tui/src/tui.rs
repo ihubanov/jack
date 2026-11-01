@@ -7248,18 +7248,22 @@ mod tests {
         // Unknown window ⇒ no percentage at all, even with real token accounting.
         let unknown = TuiUi::new(TestBackend::new(80, 8));
         unknown.emit(UiEvent::TurnStarted { turn: 0 }).await;
-        unknown.emit(UiEvent::UsageUpdated {
-            turn: 0,
-            input_tokens: 100_000,
-            output_tokens: 3,
-        })
-        .await;
+        unknown
+            .emit(UiEvent::UsageUpdated {
+                turn: 0,
+                input_tokens: 100_000,
+                output_tokens: 3,
+            })
+            .await;
         let text2 = frame(&unknown);
         let row2 = text2
             .lines()
             .find(|line| line.contains("Working\u{2026}"))
             .unwrap();
-        assert!(!row2.contains("ctx"), "unknown window must paint nothing: {row2:?}");
+        assert!(
+            !row2.contains("ctx"),
+            "unknown window must paint nothing: {row2:?}"
+        );
         witness(&format!(
             "WITNESS #431 ctx_window=200000,in=100000,used=50%; declared_row={row:?}; undeclared_row={row2:?}"
         ));

@@ -872,7 +872,10 @@ mod tests {
         .iter()
         .map(|s| s.text.as_str())
         .collect::<String>();
-        assert!(with_pct.contains("ctx 42%"), "context pct missing: {with_pct}");
+        assert!(
+            with_pct.contains("ctx 42%"),
+            "context pct missing: {with_pct}"
+        );
         // Unknown ⇒ no claim at all — the same rule the token estimate follows (never a false 0).
         let unknown = Row::working(0, TurnMetrics::default(), None)
             .segments()
