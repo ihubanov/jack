@@ -5099,7 +5099,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::TurnSettled { turn } => {
                 self.seal_thinking_block();
                 let mut working = self.working.lock().unwrap();
-                if working.as_ref().is_some_and(|(live_turn, _)| *live_turn == turn) {
+                if working
+                    .as_ref()
+                    .is_some_and(|(live_turn, _)| *live_turn == turn)
+                {
                     *working = None;
                     *self.turn_started.lock().unwrap() = None;
                 }

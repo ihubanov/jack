@@ -221,6 +221,9 @@ impl HeadlessUi {
             | UiEvent::AgentRoundFinished { .. }
             | UiEvent::AgentFinished { .. }
             | UiEvent::Notice { .. }
+            // #433: `TurnSettled` is the interactive working-row seam; the stream-json
+            // vocabulary has no per-turn settle frame, so a `-p` run invents none.
+            | UiEvent::TurnSettled { .. }
             | UiEvent::Error { .. } => {}
         }
     }
