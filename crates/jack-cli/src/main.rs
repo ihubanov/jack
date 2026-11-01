@@ -517,6 +517,13 @@ struct Cli {
     #[arg(long = "sage-response", value_name = "json", hide = true)]
     sage_response: Option<String>,
 
+    // #436 S2: the same held-memory review surface the TUI's `/review` command drives, exposed
+    // for scripts and for a headless check — `list`, `accept <id> [note]`, `reject <id> [note]`.
+    // One string so the note's own spaces survive; it is split at the first word.
+    /// List, accept, or reject memories the SAGE gate holds for review.
+    #[arg(long = "sage-review", value_name = "action", hide = true)]
+    sage_review: Option<String>,
+
     // Jack's own test surface (#56): resolve a settings key and print it as a bare string. Hidden —
     // not part of Jack's user-facing CLI.
     /// Resolve a settings key and print it.
@@ -1455,6 +1462,21 @@ async fn run(cli: Cli) -> ExitCode {
     // Kept ahead of the session plan so it needs no provider.
     if let Some(query) = cli.sage_recall.clone() {
         return sage_recall(&query, cli.sage_response.as_deref(), cli.json);
+    }
+
+    // #436 S2: the held-memory review surface, ahead of the session plan so it needs no provider.
+    // Like `--sage-recall`, a failure is an error (never a confident empty queue).
+    if let Some(action) = cli.sage_review.clone() {
+        return match sage::review_report(&action) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     // #364: `--invoke-tool-commit` modifies the single-tool surface, it is never a mode of its

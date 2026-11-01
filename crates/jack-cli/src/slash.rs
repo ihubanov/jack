@@ -55,7 +55,8 @@ pub(crate) const ORCHESTRATE: &str = "orchestrate";
 /// self-map can read it from a default build — a `matches!` arm inside the tui-gated module is
 /// not machine-readable. Non-interactive `-p` deliberately consults **skills only** (see
 /// [`classify`]); this table is the interactive surface's, not the non-interactive one's.
-pub(crate) const INTERACTIVE_BUILTINS: &[&str] = &["quit", "exit", "help", "effort", "rewind"];
+pub(crate) const INTERACTIVE_BUILTINS: &[&str] =
+    &["quit", "exit", "help", "effort", "rewind", "review"];
 
 /// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
 /// (`docs/spec/agents/bundled-commands.md` §5.B; fixture

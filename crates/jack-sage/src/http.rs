@@ -85,14 +85,27 @@ pub(crate) fn request(
     extra_headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
+    request_timeout(url, method, extra_headers, body, Duration::from_secs(60))
+}
+
+/// The same round-trip with an explicit deadline. The review surface (#436 S2) is typed into a
+/// live TUI, so its calls must not hang the composer on a wedged node; recall and the write path
+/// keep the 60 s budget of [`request`].
+pub(crate) fn request_timeout(
+    url: &str,
+    method: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
     let url = parse_url(url)?;
     let mut stream = TcpStream::connect((url.host.as_str(), url.port))
         .map_err(|e| format!("connect {}:{}: {e}", url.host, url.port))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| format!("set read timeout: {e}"))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(60)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("set write timeout: {e}"))?;
 
     let mut head = format!(
@@ -118,6 +131,14 @@ pub(crate) fn request(
         .read_to_end(&mut raw)
         .map_err(|e| format!("read response: {e}"))?;
     parse_response(&raw)
+}
+
+/// The browser `Origin` a request to `url` would carry: `http://<authority>`, exactly the tuple
+/// the node compares against its request `Host` (`originMatchesRequest`). `None` for a URL this
+/// client will not speak (https, a malformed authority).
+pub(crate) fn origin_of(url: &str) -> Option<String> {
+    let url = parse_url(url).ok()?;
+    Some(format!("http://{}", url.host_header))
 }
 
 fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {

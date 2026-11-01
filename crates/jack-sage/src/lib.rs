@@ -59,6 +59,11 @@ pub mod embed_tier;
 // entry point jack-cli calls; the configured remote is its third candidate, never an override.
 pub mod embed_server;
 
+// The **operator review surface** for memories the SAGE memory gate holds (#436 S2): the node's
+// own dashboard routes, read and decided the way its local dashboard does. Separate from the
+// signed agent transport on purpose — a signed agent is not an operator on these routes.
+pub mod review;
+
 mod client;
 mod hooks;
 mod http;
@@ -80,6 +85,11 @@ pub use request::{
 };
 pub use response::{
     MemoryRecord, RecallEnvelope, RecallOutcome, RecallStatus, StagedRecord, MEMORY_SENTINEL,
+};
+pub use review::{
+    DecisionReceipt, GateStatus, HeldItem, ReviewClient, ReviewDecision, ReviewQueue,
+    REVIEW_DEFAULT_LIMIT, REVIEW_MAX_VISIBLE, REVIEW_QUEUE_PATH, REVIEW_ROUTE, REVIEW_SEGMENT,
+    REVIEW_TIMEOUT,
 };
 pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
