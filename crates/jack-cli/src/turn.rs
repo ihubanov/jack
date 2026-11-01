@@ -1019,6 +1019,18 @@ async fn prepare(
             .ok()
             .map(Arc::new);
 
+    // #431 + #383: the report channel is built BEFORE the tool set, because the `Monitor` sink
+    // deposits on it and the registration happens while `set` is still owned here. Same channel,
+    // same durable log — only earlier.
+    // #383: a persisted session arms the channel's durable report log, so a child that finishes
+    // before this process ends still has its report when the session resumes. No session, no log —
+    // the channel stays the pure in-memory queue it has always been.
+    let channel = if plan.persist {
+        NotificationChannel::new().with_log(store.report_log_path(&plan.id))
+    } else {
+        NotificationChannel::new()
+    };
+
     // The real built-in tools, gated by the permission engine before they run. The SAGE
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
@@ -1041,6 +1053,22 @@ async fn prepare(
     // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
     // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
     set.disallow(denied.removed());
+
+    // #431: `Monitor` is registered UNWIRED by `default_set` (advertised, but every call refused),
+    // because the sink that turns a script's output into a wake belongs to a session. This is that
+    // sink. `ToolSet::register` replaces by name, so the model keeps this build's captured
+    // description and schema while the call now actually runs.
+    //
+    // It sits AFTER the removal above, so `--disallowed-tools Monitor` still wins, and BEFORE
+    // `ToolRuntime::new(set, …)` below, which takes `set` by value.
+    //
+    // No registry on purpose: `-p`'s end-of-run wait loops while `TaskRegistry::running() > 0`
+    // under an UNBOUNDED default deadline, so a registered monitor would hold the process open for
+    // the script's whole life (up to `timeoutSeconds`). Windows still reach the lead because that
+    // same loop drains the report channel, which is where this sink deposits them.
+    set.register(Arc::new(jack_tools::MonitorTool::new(Arc::new(
+        crate::monitor_relay::MonitorRelay::new(&config_home, &plan.id, channel.clone(), None),
+    ))));
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> =
@@ -1214,14 +1242,6 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     //
-    // #383: a persisted session arms the channel's durable report log, so a child that finishes
-    // before this process ends still has its report when the session resumes. No session, no log —
-    // the channel stays the pure in-memory queue it has always been.
-    let channel = if plan.persist {
-        NotificationChannel::new().with_log(store.report_log_path(&plan.id))
-    } else {
-        NotificationChannel::new()
-    };
     // #306 S2 (note 15456 R1): `-p` waits for a background report after its turn ends. The wake
     // lives on the REGISTRY — the one decision point — not on the channel. The dispatcher deposits
     // the report and then finishes the entry, so this wake observes a non-empty queue. The permit
@@ -1260,19 +1280,6 @@ async fn prepare(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
-    // #431: `Monitor` is registered UNWIRED by `default_set` (it is advertised, but refuses, since
-    // the sink that turns a script's output into a wake belongs to a session). This is that sink:
-    // `ToolSet::register` replaces by name, so the definition the model sees keeps this build's
-    // description and schema while the call now actually runs.
-    //
-    // No registry here on purpose. `-p`'s end-of-run wait loops while `TaskRegistry::running()` is
-    // non-zero under an UNBOUNDED default deadline, so a registered monitor would hold the process
-    // open for the script's whole life (up to `timeoutSeconds`). Windows still reach the lead
-    // because that same loop drains the report channel, which is where this sink deposits them.
-    set.register(Arc::new(jack_tools::MonitorTool::new(Arc::new(
-        crate::monitor_relay::MonitorRelay::new(&config_home, &plan.id, channel.clone(), None),
-    ))));
-
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
