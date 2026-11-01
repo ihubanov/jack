@@ -687,6 +687,11 @@ pub struct TuiUi<B: Backend> {
     /// ends. Elapsed is a *measurement* the renderer owns (it is the clock holder); token counts
     /// are the runner's to push.
     turn_started: Mutex<Option<Instant>>,
+    /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
+    /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
+    /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
+    /// paints no percentage rather than one derived from an unmeasured shipped assumption.
+    context_window: Mutex<Option<u64>>,
     /// `call_id` → tool name, so a result can be rendered per tool (Edit/Write → a diff, #74).
     tool_names: Mutex<HashMap<String, String>>,
     /// Running tool cards (#319), oldest first — the pinned activity pane draws them.
@@ -857,6 +862,7 @@ impl<B: Backend> TuiUi<B> {
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
+            context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
             finished_cards: Mutex::new(HashMap::new()),
@@ -1107,6 +1113,16 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
+    /// paint the payload's `context_window.used_percentage`. The runner sets it once at session
+    /// start — only it knows the declared window (`JACK_CONTEXT_WINDOW` → `AgentConfig`). `None`
+    /// leaves the window **unknown**: the row then draws no percentage, because the shipped 200k
+    /// default is a fold assumption, not a measurement of this model.
+    pub fn set_context_window(&self, window: Option<u64>) {
+        *self.context_window.lock().unwrap() = window;
+        self.draw();
+    }
+
     /// #373: the sub-agent the lead is waiting on, if any — the most recently spawned child that
     /// has not finished, with the tool count its `AgentToolCall` events have raised. `None` once
     /// every child has reported, so the wait segment disappears with the wait it described.
@@ -1141,6 +1157,18 @@ impl<B: Backend> TuiUi<B> {
                 metrics.last_token_at_ms = Some(elapsed);
             }
         }
+    }
+
+    /// The context-window **used percentage** for a model call that reported `input_tokens`
+    /// (#431, T2-5): `input / window × 100`, clamped `0..=100`. `None` unless **both** a declared
+    /// window and a non-zero prompt size are known — the row then draws nothing, never a
+    /// fabricated `0%`. `input_tokens` is the call's prompt size, i.e. the context it sent.
+    fn context_used_pct(&self, input_tokens: u64) -> Option<f64> {
+        let window = (*self.context_window.lock().unwrap())?;
+        if window == 0 || input_tokens == 0 {
+            return None;
+        }
+        Some((input_tokens as f64 / window as f64 * 100.0).clamp(0.0, 100.0))
     }
 
     /// The composer's current text (#213). The interactive key reader keeps its own editing buffer
@@ -4858,6 +4886,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 output_tokens,
             } => {
                 let elapsed = self.turn_elapsed_ms();
+                // #431 (T2-5): the context used percentage is derived from this call's prompt size
+                // and the declared window. Computed before taking the `working` lock so the two
+                // mutexes are never held together.
+                let context_pct = self.context_used_pct(input_tokens);
                 let mut working = self.working.lock().unwrap();
                 if let Some((live_turn, metrics)) = working.as_mut() {
                     if *live_turn == turn {
@@ -4867,6 +4899,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         }
                         metrics.input_tokens = input_tokens;
                         metrics.output_tokens = output_tokens;
+                        metrics.context_used_pct = context_pct;
                     }
                 }
             }
@@ -7070,6 +7103,7 @@ mod tests {
                 output_tokens: 40,
                 time_to_first_token_ms: None,
                 last_token_at_ms: Some(0),
+                context_used_pct: None,
             },
         )));
         let working = frame(&ui);
@@ -7185,6 +7219,52 @@ mod tests {
         ));
     }
 
+    /// #431 (T2-5): the live row paints the context **used percentage** the statusline payload
+    /// defines, once a declared window and a usage frame are both known — and paints nothing when
+    /// either is unknown (never a fabricated `0%`).
+    #[tokio::test]
+    async fn the_live_row_paints_the_context_percentage_when_a_window_is_declared() {
+        let ui = TuiUi::new(TestBackend::new(80, 8));
+        ui.set_context_window(Some(200_000));
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        ui.emit(UiEvent::UsageUpdated {
+            turn: 0,
+            input_tokens: 100_000,
+            output_tokens: 3,
+        })
+        .await;
+        {
+            let working = ui.working.lock().unwrap();
+            let (_, metrics) = working.expect("a live turn is in flight");
+            assert_eq!(metrics.context_used_pct, Some(50.0), "100k of 200k");
+        }
+        let text = frame(&ui);
+        let row = text
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{text}"));
+        assert!(row.contains("ctx 50%"), "context pct missing: {row:?}");
+
+        // Unknown window ⇒ no percentage at all, even with real token accounting.
+        let unknown = TuiUi::new(TestBackend::new(80, 8));
+        unknown.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        unknown.emit(UiEvent::UsageUpdated {
+            turn: 0,
+            input_tokens: 100_000,
+            output_tokens: 3,
+        })
+        .await;
+        let text2 = frame(&unknown);
+        let row2 = text2
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap();
+        assert!(!row2.contains("ctx"), "unknown window must paint nothing: {row2:?}");
+        witness(&format!(
+            "WITNESS #431 ctx_window=200000,in=100000,used=50%; declared_row={row:?}; undeclared_row={row2:?}"
+        ));
+    }
+
     /// #12 grid 3 — the same `Row` rendered under two themes: every span takes the colour its
     /// segment's token resolves to, and the two renders differ **exactly** on the overridden tokens.
     #[test]
@@ -7197,6 +7277,7 @@ mod tests {
                 output_tokens: 5,
                 time_to_first_token_ms: None,
                 last_token_at_ms: Some(2000),
+                context_used_pct: None,
             },
             Some("esc to interrupt"),
         );

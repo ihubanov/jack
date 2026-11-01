@@ -243,6 +243,10 @@ pub struct TurnMetrics {
     /// Turn-relative instant (ms) of the most recent new token; `None` before the first one. The
     /// stall cue measures silence from here — before any token, silence is measured from the start.
     pub last_token_at_ms: Option<u64>,
+    /// Context-window **used percentage** (0–100), i.e. the statusline payload's `used_percentage`
+    /// (`docs/spec/tui/statusline.md` §1). `None` until a usage frame arrives **and** the window is
+    /// known, so the row draws nothing rather than a fabricated `0%`.
+    pub context_used_pct: Option<f64>,
 }
 
 impl TurnMetrics {
@@ -427,6 +431,15 @@ impl Row {
                         });
                     }
                 }
+                // T2-5 (#431): the context-window used percentage the statusline payload defines
+                // (`used_percentage`). It is known only after a usage frame AND a declared window;
+                // until then the field is `None` and the row stays silent — never a fabricated `0%`.
+                if let Some(pct) = metrics.context_used_pct {
+                    segs.push(Segment {
+                        text: format!(" · ctx {}%", fmt_pct(pct)),
+                        token: Token::StatusText,
+                    });
+                }
                 // #373: a running sub-agent is named on the live row together with the number of
                 // tool calls it has made, so a healthy wait reads as progress rather than a frozen
                 // line. Both facts are observed (the spawn event and the child's tool events); the
@@ -463,6 +476,13 @@ pub fn fmt_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// `42` — a whole-percent context figure, clamped to `0..=100` and drawn with no decimal, so a
+/// pathological over-count never paints `ctx 130%`.
+#[must_use]
+pub fn fmt_pct(pct: f64) -> String {
+    format!("{:.0}", pct.clamp(0.0, 100.0))
 }
 
 /// `1.2s` / `12s` / `2m03s` — a compact, always-one-unit duration.
@@ -610,6 +630,7 @@ mod tests {
             output_tokens: 50,
             time_to_first_token_ms: Some(200),
             last_token_at_ms: None,
+            context_used_pct: None,
         };
         assert_eq!(m.tokens_per_sec(), Some(50.0));
     }
@@ -643,6 +664,7 @@ mod tests {
                 output_tokens: 40,
                 time_to_first_token_ms: Some(300),
                 last_token_at_ms: Some(2_000),
+                context_used_pct: None,
             },
             None,
         )
@@ -666,6 +688,7 @@ mod tests {
                 output_tokens: 26_850,
                 time_to_first_token_ms: Some(300),
                 last_token_at_ms: Some(30_900),
+                context_used_pct: None,
             },
             None,
         )
@@ -747,6 +770,7 @@ mod tests {
                 output_tokens: 0,
                 time_to_first_token_ms: None,
                 last_token_at_ms: None,
+                context_used_pct: None,
             },
             Some("esc to interrupt"),
         )
@@ -830,6 +854,40 @@ mod tests {
         assert_eq!(fmt_tokens(1_000), "1.0k");
         assert_eq!(fmt_tokens(26_850), "26.9k");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
+    }
+
+    /// T2-5 (#431): the working row paints the context used percentage the statusline payload
+    /// defines — and paints **nothing** when the field is `None` (no usage frame or no window).
+    #[test]
+    fn working_row_paints_the_context_percentage_only_when_known() {
+        let with_pct = Row::working(
+            0,
+            TurnMetrics {
+                context_used_pct: Some(42.0),
+                ..TurnMetrics::default()
+            },
+            None,
+        )
+        .segments()
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<String>();
+        assert!(with_pct.contains("ctx 42%"), "context pct missing: {with_pct}");
+        // Unknown ⇒ no claim at all — the same rule the token estimate follows (never a false 0).
+        let unknown = Row::working(0, TurnMetrics::default(), None)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<String>();
+        assert!(!unknown.contains("ctx"), "no invented pct: {unknown}");
+    }
+
+    #[test]
+    fn context_percentage_is_whole_and_clamped() {
+        assert_eq!(fmt_pct(42.4), "42");
+        assert_eq!(fmt_pct(42.6), "43");
+        assert_eq!(fmt_pct(-5.0), "0");
+        assert_eq!(fmt_pct(130.0), "100");
     }
 
     #[test]
