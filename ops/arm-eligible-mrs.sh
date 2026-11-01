@@ -169,9 +169,66 @@ def release_input_markers(sha):
     return _RJ[sha]
 
 
-def head_pipeline_verdict(mr_sha, hp, job_names, markers):
+DRAFT_RX = re.compile(r"marked this merge request as (?:a )?\*\*(ready|draft)\*\*", re.I)
+
+NOTES_PAGE_CAP = 20   # 2000 MR events; past this the collapse order is not worth trusting
+
+
+def draft_state_at(iid, when):
+    """Was the MR a Draft at `when` — the moment its head pipeline was CREATED? 'draft' |
+    'ready' | None (unknown). This is the #427 fix: GitLab stamps a pipeline with the MR's Draft
+    state as the pipeline is assembled, and that history lives on the MR, so it survives whatever
+    a job's `rules:`/`changes:` filtered out of the pipeline. A path-filtered pipeline carries no
+    `.release-inputs` job while still being an ordinary non-Draft run (!1018) — absence of a
+    marker cannot be read as 'Draft'; only the timestamp can say which regime the pipeline ran."""
+    if not when:
+        return None
+    state, last = "ready", ""      # an MR that never toggled was readied on creation
+    for page in range(1, NOTES_PAGE_CAP + 1):
+        notes = j.gl("/merge_requests/%s/notes?per_page=100&page=%d&sort=asc&order_by=created_at"
+                     % (iid, page))
+        if notes is None:
+            return None                                    # unreadable history is not 'ready'
+        if not notes:
+            return state
+        for n in notes:
+            ts = n.get("created_at") or ""
+            if not n.get("system") or not ts:
+                continue
+            last = ts
+            if ts > when:
+                return state                               # everything after `when` is irrelevant
+            m = DRAFT_RX.search(n.get("body") or "")
+            if m:
+                state = m.group(1).lower()
+        if len(notes) < 100:
+            return state
+        if last and last > when:
+            return state
+    return None      # never reached `when` or the end within the cap: cannot say, so refuse
+
+
+def anchor_touch_state(iid, mr_sha):
+    """True | False | None: does the MR's diff touch a `.release-inputs` path at `mr_sha`?
+    None whenever the answer cannot be established (fail closed)."""
+    pats = release_input_patterns(mr_sha)
+    if pats is None:
+        return None
+    ch = j.gl("/merge_requests/%s/changes" % iid)
+    if ch is None or ch.get("overflow"):
+        return None
+    rows = ch.get("changes") or []
+    paths = sorted({p for x in rows for p in (x.get("old_path"), x.get("new_path")) if p})
+    return diff_touches_release_inputs(paths, pats)
+
+
+def head_pipeline_verdict(mr_sha, hp, job_names, markers, draft, touched=None):
     """('ok', why) | ('refuse', why). Checks 1-3 of the required head_pipeline gate; EVERY
-    unknown refuses — an unreadable field is not a pass."""
+    unknown refuses — an unreadable field is not a pass.
+
+    The Draft decision is `draft` (see draft_state_at), NOT the marker set: `markers` can only
+    CORROBORATE, because a non-Draft pipeline whose diff misses the anchor jobs creates no marker
+    at all (#427, !1018). `touched` says whether the diff touches the anchor."""
     if not hp or hp.get("id") is None:
         return "refuse", "head_pipeline is ABSENT — no pipeline evidence to arm on"
     hid, hsha, hst = hp.get("id"), hp.get("sha"), hp.get("status")
@@ -183,46 +240,29 @@ def head_pipeline_verdict(mr_sha, hp, job_names, markers):
                           "pipeline that has not run to green" % (hid, hst))
     if job_names is None:
         return "refuse", "head_pipeline %s job list UNREADABLE — refusing to arm blind" % hid
+    if draft is None:
+        return "refuse", ("head_pipeline %s: the MR's Draft history around its creation time is "
+                          "unreadable — cannot tell which regime the pipeline ran, refusing" % hid)
+    if draft == "draft":
+        return "refuse", ("head_pipeline %s was created at %s while the MR was still a DRAFT — a "
+                          "Draft-run pipeline is not armable until a non-Draft pipeline exists on "
+                          "this head (#411)" % (hid, hp.get("created_at")))
     if markers is None:
-        return "refuse", ("release-inputs marker set unreadable at %s — cannot witness that the "
-                          "pipeline was non-Draft" % (hsha or "?")[:8])
+        return "refuse", ("release-inputs marker set unreadable at %s — cannot corroborate the "
+                          "non-Draft run" % (hsha or "?")[:8])
     present = sorted(set(job_names) & markers)
     if present:
-        return "ok", "release-inputs marker present: " + ",".join(present)
-    return "refuse", ("head_pipeline %s carries NO release-inputs marker job (a non-Draft pipeline "
-                      "creates one of: %s) — the pipeline was assembled as a DRAFT pipeline"
-                      % (hid, ",".join(sorted(markers))))
-
-
-def marker_refusal_reason(iid, mr_sha, markers):
-    """Enrich the missing-marker refusal with whether the MR's diff touches the anchor: that
-    distinguishes 'certainly Draft-scoped' from 'docs/ops-only — regime unwitnessable'."""
-    base = ("head_pipeline carries NO release-inputs marker job (a non-Draft pipeline creates one "
-            "of: %s)" % ",".join(sorted(markers or [])))
-    pats = release_input_patterns(mr_sha)
-    if pats is None:
-        return base + "; release-inputs anchor unreadable at %s — cannot exonerate; refusing" \
-                      % (mr_sha or "?")[:8]
-    return base + "; " + _diff_note(iid, pats)
-
-
-def _diff_note(iid, pats):
-    ch = j.gl("/merge_requests/%s/changes" % iid)
-    if ch is None:
-        return "diff fetch FAILED — cannot show the negative, refusing (fail closed)"
-    if ch.get("overflow"):
-        return "diff is TRUNCATED (%s files) — cannot show the negative, refusing" % ch.get("changes_count")
-    rows = ch.get("changes") or []
-    paths = sorted({p for x in rows for p in (x.get("old_path"), x.get("new_path")) if p})
-    t = diff_touches_release_inputs(paths, pats)
-    if t is None:
-        return "diff matches an anchor glob this checker cannot evaluate — refusing"
-    if t:
-        return ("the diff touches a release input, so a non-Draft pipeline WOULD have created one "
-                "— this pipeline was assembled as a DRAFT pipeline")
-    return ("docs/ops-only diff yields no marker even non-Draft, so the pipeline's regime cannot be "
-            "witnessed — refusing (fail closed; an unconditional non-Draft marker job in "
-            ".gitlab-ci.yml is the CI-side fix)")
+        return "ok", ("non-Draft pipeline (MR not a Draft at %s) with release-inputs marker: %s"
+                      % (hp.get("created_at"), ",".join(present)))
+    if touched is None:
+        return "refuse", ("head_pipeline %s carries no release-inputs marker and the diff's anchor "
+                          "coverage is undetermined — refusing" % hid)
+    if touched:
+        return "refuse", ("head_pipeline %s: the diff touches a release input, so a non-Draft "
+                          "pipeline WOULD carry a marker and none is present — the pipeline does "
+                          "not match the non-Draft regime; refusing" % hid)
+    return "ok", ("non-Draft pipeline (MR not a Draft at %s); no marker expected — the diff misses "
+                  "every `.release-inputs` path" % hp.get("created_at"))
 
 
 if "--self-test" in sys.argv:
@@ -247,24 +287,74 @@ if "--self-test" in sys.argv:
            ".artifact-gate:\n  rules: *release-inputs\n")
     M = _marker_names(YML)
     assert M == {"build", "vendor-voice-gate"}, M
-    # The head_pipeline gate. Every unknown refuses; only a green, sha-matched pipeline carrying a
-    # marker passes. `M` is the marker set; `HP` is a green head sha-matched to "abc".
-    HP = {"id": 7665, "status": "success", "sha": "abc"}
-    assert head_pipeline_verdict("abc", HP, ["test", "build"], M)[0] == "ok"
-    assert head_pipeline_verdict("abc", HP, ["test"], None)[0] == "refuse"        # markers unreadable
-    assert head_pipeline_verdict("abc", HP, None, M)[0] == "refuse"               # jobs unreadable
-    assert head_pipeline_verdict("def", HP, ["build"], M)[0] == "refuse"          # sha rewrite
-    assert head_pipeline_verdict("abc", dict(HP, status="running"), ["build"], M)[0] == "refuse"
-    assert head_pipeline_verdict("abc", dict(HP, status="failed"), ["build"], M)[0] == "refuse"
-    assert head_pipeline_verdict("abc", None, ["build"], M)[0] == "refuse"        # head absent
-    # !933's exact measured shape: green, sha-matched, 20 non-release jobs, no marker -> refuse,
-    # and the reason NAMES the missing marker.
-    v, why = head_pipeline_verdict("abc", HP, ["test", "conformance", "lint"], M)
-    assert v == "refuse" and "NO release-inputs marker" in why and "build" in why, why
-    print("SELF-TEST PASS: a by-jack MR is refused; an MR without the label is not. A head "
-          "pipeline is armable ONLY when it is terminal-success, sha-matched to the MR, and "
-          "carries a `.release-inputs` marker job; a green pipeline with no marker (the !933 "
-          "shape) is refused, naming the missing marker. Every unreadable field refuses.")
+    # The Draft decision itself (#427): from the MR's note history at the pipeline's creation
+    # time, never from which jobs a path-filtered pipeline happens to contain.
+    # Bodies are the EXACT bytes this instance emits (captured from !979, which really toggled):
+    # "marked this merge request as **draft**" — a bare system note, no actor prefix.
+    NOTES = [
+        {"system": True, "created_at": "2026-10-01T09:00:00.000Z",
+         "body": "marked this merge request as **draft**"},
+        {"system": True, "created_at": "2026-10-02T09:00:00.000Z",
+         "body": "marked this merge request as **ready**"},
+        {"system": False, "created_at": "2026-10-03T09:00:00.000Z",
+         "body": "marked this merge request as **draft**"},          # not a system note: ignored
+        {"system": True, "created_at": "2026-10-04T09:00:00.000Z",
+         "body": "marked this merge request as a **draft**"},        # older/tolerant spelling
+    ]
+
+    def _fake_gl(path):
+        if "/notes" not in path:
+            return None
+        # `[?&]page=` — matching bare `page=` here hits `per_page=100` first and silently
+        # returns page 2, which made every window read "ready" and hid the Draft path.
+        return NOTES if int(re.search(r"[?&]page=(\d+)", path).group(1)) == 1 else []
+
+    _orig_gl = j.gl
+    j.gl = _fake_gl
+    try:
+        assert draft_state_at(1, "2026-09-30T00:00:00.000Z") == "ready"  # no toggle yet
+        assert draft_state_at(1, "2026-10-01T12:00:00.000Z") == "draft"  # inside a Draft window
+        assert draft_state_at(1, "2026-10-02T12:00:00.000Z") == "ready"  # the !1018 window
+        assert draft_state_at(1, "2026-10-05T00:00:00.000Z") == "draft"  # re-drafted later
+        assert draft_state_at(1, None) is None
+        j.gl = lambda path: None
+        assert draft_state_at(1, "2026-10-02T12:00:00.000Z") is None     # unreadable != ready
+    finally:
+        j.gl = _orig_gl
+    # The head_pipeline gate. Every unknown refuses; only a green, sha-matched pipeline assembled
+    # in the NON-Draft regime passes. `M` is the marker set; `HP` is a green head sha-matched to
+    # "abc", created while the MR was not a Draft.
+    T = "2026-11-01T10:00:00.000Z"
+    HP = {"id": 7665, "status": "success", "sha": "abc", "created_at": T}
+    assert head_pipeline_verdict("abc", HP, ["test", "build"], M, "ready")[0] == "ok"
+    assert head_pipeline_verdict("abc", HP, ["test"], None, "ready")[0] == "refuse"  # markers unread
+    assert head_pipeline_verdict("abc", HP, None, M, "ready")[0] == "refuse"         # jobs unread
+    assert head_pipeline_verdict("def", HP, ["build"], M, "ready")[0] == "refuse"    # sha rewrite
+    assert head_pipeline_verdict("abc", dict(HP, status="running"), ["build"], M, "ready")[0] == "refuse"
+    assert head_pipeline_verdict("abc", dict(HP, status="failed"), ["build"], M, "ready")[0] == "refuse"
+    assert head_pipeline_verdict("abc", None, ["build"], M, "ready")[0] == "refuse"  # head absent
+    assert head_pipeline_verdict("abc", HP, ["build"], M, None)[0] == "refuse"       # history unread
+    # BOTH WAYS, the whole point of #427.
+    # (a) #411 stays pinned: a pipeline created inside a Draft window is refused — and refused
+    #     even when it carries a marker, because a Draft run's jobs say nothing about arming.
+    v, why = head_pipeline_verdict("abc", HP, ["test", "build"], M, "draft")
+    assert v == "refuse" and "DRAFT" in why, why
+    # (b) !1018's real shape: green, sha-matched, NON-Draft, path-filtered down to no marker at
+    #     all, and a diff that touches no release input -> ARMED.
+    v, why = head_pipeline_verdict("abc", HP, ["test", "conformance", "lint"], M, "ready", False)
+    assert v == "ok" and "not a Draft" in why and "no marker expected" in why, why
+    # (c) no marker AND the diff DOES touch a release input: a non-Draft pipeline would have
+    #     created one, so this is not the regime we think it is -> refuse.
+    v, why = head_pipeline_verdict("abc", HP, ["test", "conformance"], M, "ready", True)
+    assert v == "refuse" and "WOULD carry a marker" in why, why
+    # (d) no marker and the diff's anchor coverage is undetermined -> refuse, never assume.
+    assert head_pipeline_verdict("abc", HP, ["test"], M, "ready", None)[0] == "refuse"
+    print("SELF-TEST PASS: a by-jack MR is refused; an MR without the label is not. The Draft "
+          "regime is read from the MR's own history at the pipeline's creation time, so a "
+          "path-filtered non-Draft pipeline (!1018, no marker, no release-input in the diff) IS "
+          "armed, while a pipeline created while the MR was a Draft is refused even with a marker "
+          "(#411 / !933). No marker plus an anchor touch, or undetermined coverage, refuses. Every "
+          "unreadable field refuses.")
     raise SystemExit(0)
 
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
@@ -446,14 +536,15 @@ for m in mrs:
     hp = det.get("head_pipeline")
     names = pipeline_job_names(hp["id"]) if hp and hp.get("id") is not None else None
     markers = release_input_markers(hp.get("sha")) if hp else None
-    verdict, why = head_pipeline_verdict(mr_sha, hp, names, markers)
+    # #427: decide the regime from the MR's OWN evidence — its Draft history at the moment the
+    # pipeline was created, and its diff — never from which jobs a path-filtered pipeline happens
+    # to contain. !1018 was green and non-Draft with no marker: arming it is correct, and the old
+    # "no marker ⇒ Draft" reading refused it forever. Both are None when unreadable, and every
+    # None refuses inside the gate, so this widens what is armed without widening what is guessed.
+    draft = draft_state_at(iid, hp.get("created_at")) if hp else None
+    touched = anchor_touch_state(iid, mr_sha) if hp else None
+    verdict, why = head_pipeline_verdict(mr_sha, hp, names, markers, draft, touched)
     if verdict != "ok":
-        # Enrich ONLY the no-marker refusal (sha+status already passed) with whether the diff
-        # explains the absence; every other refusal's reason is already specific.
-        if (hp and hp.get("id") is not None and hp.get("sha") == mr_sha
-                and hp.get("status") == "success" and names is not None
-                and markers and not (set(names) & markers)):
-            why = "head pipeline %s: %s" % (hp["id"], marker_refusal_reason(iid, mr_sha, markers))
         skipped.append((iid, why))
         continue
     if DRY:
