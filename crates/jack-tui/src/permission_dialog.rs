@@ -271,7 +271,7 @@ impl PermissionDialog {
     /// The **plan-entry** question (#431). `EnterPlanMode` takes no parameters, so there is nothing
     /// to preview: the body states what approving does (the session becomes read-only until a plan
     /// is approved) and why it is being asked (the engine's own reason). Declared as Jack's own
-    /// voice — the reference's entry dialog copy is unobserved, so nothing observed is claimed.
+    /// voice — the pinned CLI's entry dialog copy is unobserved, so nothing observed is claimed.
     fn plan_enter(req: &PermissionRequest) -> Self {
         let mut body = Vec::new();
         let reason = req.reason.trim();

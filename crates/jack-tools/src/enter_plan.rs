@@ -27,8 +27,8 @@
 //! The pinned description describes a session that changes mode and gains a plan file named by a
 //! plan-mode system message. Jack keeps `PermissionMode` fixed at launch and has neither a plan
 //! file nor that system message, so this tool is a pure **signal**: the engine's approval of the
-//! request is the whole effect (see `docs/spec/perm/permission-model.md` §8 — the reference's own
-//! plan-mode effects remain unobserved, so this is Jack's own design).
+//! request is the whole effect (see `docs/spec/perm/permission-model.md` §8 — the pinned CLI's own
+//! plan-mode effects remain unobserved, so the entry→read-only mapping is Jack's own design).
 //!
 //! ## Not reachable non-interactively
 //!
