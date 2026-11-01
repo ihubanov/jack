@@ -1938,6 +1938,15 @@ impl<'a> ChildToolObserver<'a> {
 }
 
 impl TurnObserver for ChildToolObserver<'_> {
+    /// #433: the child's loop stopped — its work is over, though the §13 capture it is now inside
+    /// has not returned and the dispatcher's `subagent_finished` therefore cannot fire. Forward the
+    /// settle through the same tree seam so the lead's live row stops claiming the child is working.
+    fn turn_settled(&self, ok: bool) {
+        self.tree.subagent_settled(&self.agent_id, ok);
+        if let Some(inner) = self.inner {
+            inner.turn_settled(ok);
+        }
+    }
     fn model_call_start(&self) {
         if let Some(inner) = self.inner {
             inner.model_call_start();
@@ -2813,6 +2822,9 @@ mod tests {
         fn subagent_finished(&self, id: &str, ok: bool) {
             self.0.lock_ok().push(format!("finish:{id}:{ok}"));
         }
+        fn subagent_settled(&self, id: &str, ok: bool) {
+            self.0.lock_ok().push(format!("sub-settle:{id}:{ok}"));
+        }
         // #387: the child's own stream now reaches the tree under its spawn id, so a renderer can
         // keep one transcript per agent. The `sub-` prefixes keep these rows distinct from the
         // lead-facing `text:` rows a sink that is *not* the tree would record.
@@ -2900,14 +2912,26 @@ mod tests {
         );
         child.tool_call("t-1", "Read", &serde_json::json!({"file_path": "x"}));
         child.text_delta("child prose");
+        // #433: the child's loop stopping is forwarded on the same seam, BEFORE the dispatcher's
+        // `subagent_finished` — that event is behind the child's §13 memory write, which is why
+        // the lead's footer used to keep naming a finished worker for hours.
+        child.turn_settled(true);
 
         assert_eq!(
             log.rows(),
             vec![
                 "tool:spawn-7:t-1:Read".to_string(),
                 "sub-text:spawn-7:child prose".to_string(),
+                "sub-settle:spawn-7:true".to_string(),
             ],
-            "the tree sees the tool call and the child's own text under the spawn id (#387)"
+            "the tree sees the tool call and the child's own text under the spawn id (#387), and \
+             the settle before any finish (#433)"
+        );
+        assert!(
+            !log.rows().iter().any(|r| r.starts_with("finish:")),
+            "the settle must not be reported as the terminal event — the outcome still belongs to \
+             `subagent_finished`: {:?}",
+            log.rows()
         );
         assert_eq!(
             inner.rows(),
@@ -2915,7 +2939,8 @@ mod tests {
                 "inner-tool:Read".to_string(),
                 "text:child prose".to_string()
             ],
-            "the second sink still receives the child's own callbacks"
+            "a second sink receives the raw `turn_settled` — a no-op for this recorder — but no \
+             spawn-id settle row: that seam belongs to the tree"
         );
     }
 

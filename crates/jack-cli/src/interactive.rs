@@ -2122,6 +2122,15 @@ impl jack_core::TurnObserver for AgentTreeObserver {
             ok,
         });
     }
+
+    // #433: the child's loop stopped. Its `AgentFinished` is still behind the §13 capture, so the
+    // footer's `waiting on …` and the tree's running row must end here — the same seam
+    // `turn_settled` gives the lead's own row.
+    fn subagent_settled(&self, id: &str, _ok: bool) {
+        self.send(UiEvent::AgentSettled {
+            agent_id: id.to_string(),
+        });
+    }
 }
 
 impl LiveObserver {

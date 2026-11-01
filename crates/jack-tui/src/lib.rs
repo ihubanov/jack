@@ -357,6 +357,21 @@ pub enum UiEvent {
         /// Whether the child run succeeded.
         ok: bool,
     },
+    /// A sub-agent's model loop has stopped (#433): it will ask the model nothing further, but
+    /// the dispatcher's `AgentFinished` — the row's outcome — cannot fire until the child's §13
+    /// turn-end memory capture has returned, and that write is a **synchronous** SAGE call with no
+    /// caller deadline.
+    ///
+    /// The row keeps its identity and its frozen clock; what ends here is the *liveness* claim.
+    /// The lead's footer stops naming the child as the thing the turn waits on, and the tree stops
+    /// drawing it as a running `▖` row with live child calls beneath — both said "working" about a
+    /// child whose work was done (dogfood #433: a pushed, finished worker read `running` with a
+    /// frozen `51 tools` for over two hours). The ✔/✘ mark still waits for `AgentFinished`, which
+    /// knows the outcome; this event deliberately carries none.
+    AgentSettled {
+        /// The spawned agent's id.
+        agent_id: String,
+    },
     /// A transient, non-fatal message (progress, warnings, hook output).
     Notice {
         /// Severity.

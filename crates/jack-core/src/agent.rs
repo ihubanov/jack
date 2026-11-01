@@ -335,6 +335,15 @@ pub trait TurnObserver: Send + Sync {
     /// A sub-agent reached a terminal state (#319): `ok` is whether it produced a report. Fired at
     /// the join, never derived from the lead's stream. Defaulted to a no-op.
     fn subagent_finished(&self, _id: &str, _ok: bool) {}
+    /// A sub-agent's model loop has **stopped** (#433): `ok` says whether that loop returned a
+    /// result rather than a provider error. Fired before the child's §13 turn-end memory capture,
+    /// which is a synchronous SAGE write with no caller deadline — so `subagent_finished`, the
+    /// row's terminal event, cannot fire until that write returns.
+    ///
+    /// A renderer uses this to stop advertising the child as the work in flight (its footer's
+    /// `waiting on …` and the tree's running row), which is what #433's dogfood run showed for
+    /// hours after the worker had finished and pushed. Defaulted to a no-op.
+    fn subagent_settled(&self, _id: &str, _ok: bool) {}
     /// A prompt typed while the turn was running has just been committed into the live turn's
     /// model-visible context (#332) — the same instant the queue marks its key delivered, after
     /// the next tool round and before the next request is built. `text` is the submission exactly

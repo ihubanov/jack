@@ -270,6 +270,11 @@ struct AgentRow {
     finished_at: Option<Instant>,
     /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
     finished: Option<bool>,
+    /// The child's model loop has stopped (`AgentSettled`, #433), but `AgentFinished` — the
+    /// outcome, which can only fire once the §13 memory capture returned — has not arrived. Such a
+    /// row no longer claims to be working: it is not what the lead waits on and it is drawn without
+    /// the live mark. The verdict itself still waits for the outcome event.
+    settled: bool,
     /// Child tool calls, newest last (the `├─`/`└─` rows).
     children: Vec<String>,
     /// How many tools the child has called — the tree's count figure.
@@ -1126,12 +1131,17 @@ impl<B: Backend> TuiUi<B> {
     /// #373: the sub-agent the lead is waiting on, if any — the most recently spawned child that
     /// has not finished, with the tool count its `AgentToolCall` events have raised. `None` once
     /// every child has reported, so the wait segment disappears with the wait it described.
+    ///
+    /// #433: a **settled** child is excluded. Its model loop has stopped, so the lead is no longer
+    /// waiting on it — only the §13 memory write it is inside, which is not work the footer can
+    /// name. The dogfood run drew `waiting on general-purpose · 51 tools` for over two hours on a
+    /// worker that had finished and pushed.
     fn waiting_on(&self) -> Option<WaitingOn> {
         let agents = self.agent_rows.lock().unwrap();
         agents
             .iter()
             .rev()
-            .find(|agent| agent.finished.is_none())
+            .find(|agent| agent.finished.is_none() && !agent.settled)
             .map(|agent| WaitingOn {
                 name: agent.kind.clone(),
                 tools: agent.tools,
@@ -2848,6 +2858,9 @@ impl<B: Backend> TuiUi<B> {
         };
         let agent = &agents[index];
         let state = match agent.finished {
+            // #433: the loop stopped but the outcome has not landed yet — neither "running" nor a
+            // verdict the renderer is not entitled to give.
+            None if agent.settled => "wrapping up",
             None => "running",
             Some(true) => "done",
             Some(false) => "failed",
@@ -2959,7 +2972,18 @@ impl<B: Backend> TuiUi<B> {
             // so it stays clickable and cycleable until the next user turn. Child call rows are a
             // liveness cue and end with the run.
             for agent in &agents {
+                // #433: a settled child is drawn without the live mark — its loop has stopped. The
+                // dot is neutral, not a verdict: ✔/✘ still comes from `AgentFinished`.
+                let dim = Style::default().fg(theme.resolve(Token::DimDetail));
                 let (mark, style) = match agent.finished {
+                    None if agent.settled => (
+                        format!(
+                            "\u{b7} {:.0}s \u{b7} {} tools",
+                            agent.elapsed_secs(),
+                            agent.tools
+                        ),
+                        dim,
+                    ),
                     None => (
                         format!(
                             "\u{2596} {:.0}s \u{b7} {} tools",
@@ -2991,7 +3015,7 @@ impl<B: Backend> TuiUi<B> {
                     Span::styled(agent.kind.clone(), plain),
                     Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
                 ]));
-                if agent.finished.is_none() {
+                if agent.finished.is_none() && !agent.settled {
                     for (i, child) in agent.children.iter().enumerate() {
                         let branch = if i + 1 == agent.children.len() {
                             "\u{2514}\u{2500}"
@@ -3010,7 +3034,11 @@ impl<B: Backend> TuiUi<B> {
         // LIVE keymap, so a rebound key is advertised under its new name and an unbound action
         // leaves no dead hint). Background children are the ones the key stops; a foreground
         // child is already ended by the turn's own Esc/Ctrl-C.
-        let stop_key = if agents.iter().any(|agent| agent.finished.is_none()) {
+        // #433: a settled child has nothing left to stop, so it does not keep the stop hint up.
+        let stop_key = if agents
+            .iter()
+            .any(|agent| agent.finished.is_none() && !agent.settled)
+        {
             self.keymap
                 .lock()
                 .unwrap()
@@ -4950,6 +4978,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
+                            settled: false,
                             children: Vec::new(),
                             tools: 0,
                         });
@@ -5055,6 +5084,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     agent.finished = Some(ok);
                     // #370: the elapsed figure is the child's run time, so it stops here.
                     agent.finished_at = Some(Instant::now());
+                }
+            }
+            // #433: the child's loop stopped, but its outcome event is still behind the §13 memory
+            // write. Stop claiming the child is working — the footer stops naming it and the tree
+            // drops its live mark — while leaving the verdict to `AgentFinished`. The clock stops
+            // here too: the instant this event describes is when the child's work ended.
+            UiEvent::AgentSettled { agent_id } => {
+                let mut agents = self.agent_rows.lock().unwrap();
+                if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                    agent.settled = true;
+                    agent.finished_at = agent.finished_at.or_else(|| Some(Instant::now()));
                 }
             }
             UiEvent::Notice { message, .. } => {
@@ -6109,6 +6149,97 @@ mod tests {
         assert!(
             !next.contains("\u{21e2} agent:"),
             "a finished agent row outlived its turn (#370): \n{next}"
+        );
+    }
+
+    /// #433: the dogfood wedge drew `waiting on general-purpose · 51 tools` for over two hours on a
+    /// worker whose work was finished and pushed, and drew its tree row as a live `▖` row. The
+    /// cause was the child's `AgentFinished` being stuck behind the §13 memory write; the fix is a
+    /// settle event from the child's own loop stop. Pinned here: the footer stops naming the child
+    /// as the wait and the tree drops the live mark, while the verdict itself still waits for
+    /// `AgentFinished` — a settle is not a success.
+    #[tokio::test]
+    async fn a_settled_child_leaves_the_wait_line_and_keeps_no_verdict() {
+        // Wide enough that the live row's wait segment is not elided — the assertion is about what
+        // the row SAYS, not how a narrow terminal truncates it.
+        let ui = TuiUi::new(TestBackend::new(200, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "implement #355".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "src/agent.rs"}),
+        })
+        .await;
+        let live = frame(&ui);
+        assert!(
+            live.contains("waiting on Explore \u{b7} 1 tools"),
+            "the live footer names the child it waits on: \n{live}"
+        );
+        // The live mark lives INSIDE the agent's row (the mark is the row's trailing segment, not
+        // its prefix), so both mark assertions below read that one line. A whole-screen `contains`
+        // cannot tell the child's mark from the turn's own `▖ Thinking…` in the status footer,
+        // which stays live for as long as the turn runs.
+        let live_row = live
+            .lines()
+            .find(|line| line.contains("agent:Explore"))
+            .expect("the running child has a row");
+        assert!(
+            live_row.contains('\u{2596}'),
+            "a running child is drawn with the live mark: {live_row}"
+        );
+
+        // The child's model loop stopped. Its §13 write has NOT returned, so no `AgentFinished`.
+        ui.emit(UiEvent::AgentSettled {
+            agent_id: "spawn-1".into(),
+        })
+        .await;
+        let settled = frame(&ui);
+        assert!(
+            !settled.contains("waiting on"),
+            "a settled child is not work the lead is waiting on (#433): \n{settled}"
+        );
+        assert!(
+            settled.contains("\u{21e2} agent:Explore \"implement #355\""),
+            "the row survives its settle — it is the child's record, not a spinner: \n{settled}"
+        );
+        assert!(
+            settled.contains("\u{b7} 1 tools"),
+            "the row keeps the tool count it ended on: \n{settled}"
+        );
+        let settled_row = settled
+            .lines()
+            .find(|line| line.contains("agent:Explore"))
+            .expect("the settled row survives — it is the child's record");
+        assert!(
+            !settled_row.contains('\u{2596}'),
+            "the live mark is gone once the loop stopped (#433): {settled_row}"
+        );
+        assert!(
+            !settled.contains("\u{2714}") && !settled.contains("\u{2718}"),
+            "a settle carries no verdict — ✔/✘ belongs to `AgentFinished`: \n{settled}"
+        );
+        assert!(
+            !settled.contains("stop background agents"),
+            "nothing is left to stop, so the stop hint is not advertised: \n{settled}"
+        );
+
+        // The outcome event still owns the mark, and it still lands.
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-1".into(),
+            ok: true,
+        })
+        .await;
+        let done = frame(&ui);
+        assert!(
+            done.contains("\u{2714}"),
+            "the terminal event still paints the outcome: \n{done}"
         );
     }
 
