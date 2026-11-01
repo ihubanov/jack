@@ -170,7 +170,11 @@ fn render(actions: &[Action]) -> String {
             out.push_str(&action.args);
             out.push('`');
         }
-        out.push_str(if action.failed { " → failed" } else { " → ok" });
+        out.push_str(if action.failed {
+            " → failed"
+        } else {
+            " → ok"
+        });
         if action.steps.len() > 1 {
             out.push_str(&format!(
                 " ({} runs — do not repeat it to check)",
@@ -276,7 +280,11 @@ mod tests {
                 serde_json::json!({"file_path": "/w/wire.rs", "offset": 1, "limit": 10}),
             ),
             result("r", "1\tfn a() {}", false),
-            call("c", "Bash", serde_json::json!({"command": "cat /w/wire.rs"})),
+            call(
+                "c",
+                "Bash",
+                serde_json::json!({"command": "cat /w/wire.rs"}),
+            ),
             result("c", "fn a() {}", false),
         ];
         assert!(summary(&messages).is_none());

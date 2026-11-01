@@ -12741,7 +12741,9 @@ mod tests {
         let ask_at = second
             .iter()
             .rposition(|m| {
-                m.is_user_turn() && !m.is_meta && m.user_text().trim() == "move on to the next topic"
+                m.is_user_turn()
+                    && !m.is_meta
+                    && m.user_text().trim() == "move on to the next topic"
             })
             .expect("the new ask is in the request");
         assert!(
