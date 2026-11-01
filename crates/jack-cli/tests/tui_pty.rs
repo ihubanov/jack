@@ -10278,3 +10278,180 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
     );
     sess.quit();
 }
+
+// #431 — AskUserQuestion THROUGH THE REAL INTERACTIVE PATH. The engine half is the tool's own
+// `Asker` seam; the TUI half is the question dialog's presentation; the CLI half is the bridge
+// between them. This gate drives the SHIPPED binary under a real pty against a gateway that asks a
+// question, answers it with keystrokes, and then asserts the STRING THE MODEL RECEIVED — the one
+// observable that proves the whole chain, not a rendered claim.
+
+/// Like [`serve_seq`], but every request body is also recorded, so a gate can assert what the model
+/// was SENT (not just what the screen showed).
+fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    assert!(!bodies.is_empty(), "serve_seq needs at least one body");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let mut n = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let request = read_full_request(&mut sock);
+            recorder.lock().unwrap().push(request);
+            let body = bodies[n.min(bodies.len() - 1)].clone();
+            n += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// GATE 50 (#431) — the model's `AskUserQuestion` reaches a human, `Enter` answers it, and the
+/// model receives the observed `User has answered your questions: "<q>"="<a>". …` string.
+///
+/// Every prior arm would pass vacuously on its own: the dialog drawing proves nothing about the
+/// answer, and the tool's unit test proves nothing about the bridge. This drives the whole path —
+/// the model asks, the TUI draws it, a real keystroke resolves it, the answer reaches the wire —
+/// and asserts the exact bytes of the tool_result.
+#[test]
+fn gate50_ask_user_question_answers_the_model_from_the_tui() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask1", "AskUserQuestion", &ask),
+        text_turn_body("ASKPROBE_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The question dialog is drawn from the model's own call: the header chip, the question, both
+    // options with their descriptions, and the observed footer.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?")
+                && t.contains("Colour")
+                && t.contains("Red")
+                && t.contains("A warm accent")
+                && t.contains("Blue")
+                && t.contains("Enter to select")
+        }),
+        "the question dialog never rendered (#431):\n{}",
+        sess.grid_text()
+    );
+
+    // `Enter` selects the highlighted option (index 1 = Red), then the last-question confirm.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASKPROBE_TURN_DONE")),
+        "the turn never finished after answering the question (#431):\n{}",
+        sess.grid_text()
+    );
+
+    // The model was SENT the observed string, byte for byte. This is the assertion that makes the
+    // gate non-vacuous: a dialog that drew but never answered would leave no such tool_result.
+    let want = "User has answered your questions: \"Which colour should the banner be?\"=\"Red\". \
+                You can now continue with the user's answers in mind.";
+    let recorded = seen.lock().unwrap().clone();
+    let bodies: Vec<String> = recorded
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains(want)),
+        "the answered question never reached the model (#431); wanted {want:?} in one of {} \
+         captured request(s)",
+        bodies.len()
+    );
+    // …and it is a TOOL RESULT, not an error: the answer must not carry `is_error: true`.
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.contains("Answer questions?") && b.contains("\"is_error\":true")),
+        "the interactive path answered with the `-p` refusal (#431)"
+    );
+}
+
+/// GATE 51 (#431) — with no human to ask, `-p` REFUSES the call instead of inventing an answer.
+///
+/// The observed shape is an error result carrying no answer; the half Jack owes on top is the
+/// REASON, because the pinned refusal text alone would leave the model with no path forward.
+#[test]
+fn gate51_ask_user_question_refuses_in_print_mode() {
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask1", "AskUserQuestion", &ask),
+        text_turn_body("ASKPROBE_TURN_DONE"),
+    ]);
+    let home = temp_home();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args(["-p", "go"])
+        .env("JACK_BASE_URL", &base)
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .output()
+        .expect("run jack -p");
+    assert!(
+        out.status.success(),
+        "the -p turn must still finish: {out:?}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let refusal = bodies
+        .iter()
+        .find(|b| b.contains("interactive session"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the -p path never refused the question with a reason (#431); captured:\n{}",
+                bodies.join("\n---\n")
+            )
+        });
+    assert!(
+        refusal.contains("no one to ask"),
+        "the refusal must say why it cannot ask: {refusal}"
+    );
+}
