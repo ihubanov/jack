@@ -46,6 +46,7 @@ pub mod highlight;
 pub mod keymap;
 pub mod path_complete;
 pub mod permission_dialog;
+pub mod question_dialog;
 pub mod rewind;
 pub mod slash_menu;
 pub mod status;
@@ -64,6 +65,9 @@ pub use keymap::{
     composer_key, dialog_key, ComposerKey, DialogKey, Key, KeyCode, Keymap, PermMode,
 };
 pub use permission_dialog::PermissionDialog;
+pub use question_dialog::{
+    DialogChoice, DialogQuestion, QuestionDialog, QuestionKey, QuestionOutcome,
+};
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use status::{effort_status_token, header_line};
 pub use stream_batch::coalesce_stream_events;
@@ -579,6 +583,14 @@ pub trait Ui: Send + Sync {
     /// file half (jack-tools) and the transcript half (jack-core) is the caller's job. A
     /// non-interactive renderer ([`HeadlessUi`]) cancels without blocking.
     async fn request_rewind(&self, checkpoints: &[Checkpoint]) -> RewindChoice;
+
+    /// Put the model's structured questions to the user (#431) — the `AskUserQuestion` surface.
+    ///
+    /// Returns the answers in question order, one `(question, chosen labels)` pair each, or
+    /// [`QuestionOutcome::Declined`] when the human pressed `Esc`. A non-interactive renderer
+    /// ([`HeadlessUi`]) declines immediately without blocking: `-p` has nobody to ask, which is the
+    /// same posture `AskUserQuestion` takes when no interviewer is installed.
+    async fn request_question(&self, questions: Vec<DialogQuestion>) -> QuestionOutcome;
 }
 
 #[cfg(test)]

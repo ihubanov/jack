@@ -23,6 +23,7 @@
 
 use crate::highlight::Kind;
 use crate::permission_dialog::PermissionDialog;
+use crate::question_dialog::{QuestionDialog, QuestionKey, QuestionOutcome};
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::status::{Row, TurnMetrics, WaitingOn};
 use crate::theme::{Theme, Token};
@@ -752,6 +753,10 @@ pub struct TuiUi<B: Backend> {
     scripted_rewinds: Mutex<VecDeque<RewindChoice>>,
     /// The `❯` cursor position on the open rewind picker (1-based); #77 moves it.
     rewind_selected: Mutex<usize>,
+    /// The `AskUserQuestion` dialog awaiting an answer, if any (#431) — drawn as an overlay. Its own
+    /// slot, per the #247 slot discipline: a question the model asked can never be mistaken for a
+    /// permission prompt, a rewind picker, or the mode opt-in.
+    pending_question: Mutex<Option<QuestionDialog>>,
     /// The **permissive-mode opt-in** dialog (T-41), if any — drawn as an overlay. It reuses the
     /// [`PermissionDialog`] frame but in its own slot, so an open tool-permission prompt and an open
     /// mode confirmation can never be confused for one another (the #247 slot discipline).
@@ -889,6 +894,7 @@ impl<B: Backend> TuiUi<B> {
             pending_rewind: Mutex::new(None),
             scripted_rewinds: Mutex::new(VecDeque::new()),
             rewind_selected: Mutex::new(1),
+            pending_question: Mutex::new(None),
             pending_mode_confirm: Mutex::new(None),
             mode_confirm_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
@@ -1783,6 +1789,49 @@ impl<B: Backend> TuiUi<B> {
         *self.pending_rewind.lock().unwrap() = Some(RewindDialog::from_checkpoints(checkpoints));
         *self.rewind_selected.lock().unwrap() = 1;
         self.draw();
+    }
+
+    /// Build the `AskUserQuestion` dialog for `questions` and draw it as the pending overlay
+    /// (#431), leaving it open — the driver answers it with [`TuiUi::apply_question_key`].
+    pub fn render_question(&self, questions: Vec<crate::DialogQuestion>) {
+        *self.pending_question.lock().unwrap() = Some(QuestionDialog::from_questions(questions));
+        self.draw();
+    }
+
+    /// Whether a question dialog is open — the key reader asks this before routing a key (#431).
+    pub fn modal_is_question(&self) -> bool {
+        self.pending_question.lock().unwrap().is_some()
+    }
+
+    /// Close the open question dialog and redraw.
+    pub fn clear_question(&self) {
+        *self.pending_question.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply one dialog key to the open question dialog (#431), mirroring
+    /// [`TuiUi::apply_rewind_key`].
+    ///
+    /// Returns the [`QuestionOutcome`] when the key moved the dialog to a decision
+    /// (`Answered`/`Declined`), and `None` while it is still being answered — including for a key
+    /// that only moved the cursor (the caller redraws unconditionally, so a `Continue` needs no
+    /// signal). On a decision the dialog is cleared and the frame redrawn.
+    pub fn apply_question_key(&self, key: QuestionKey) -> Option<QuestionOutcome> {
+        let mut pending = self.pending_question.lock().unwrap();
+        let dialog = pending.as_mut()?;
+        match dialog.apply(key) {
+            QuestionOutcome::Continue | QuestionOutcome::FreeText { .. } => {
+                drop(pending);
+                self.draw();
+                None
+            }
+            decided => {
+                *pending = None;
+                drop(pending);
+                self.draw();
+                Some(decided)
+            }
+        }
     }
 
     /// Move the open rewind picker's selection by `delta` rows, clamped to the checkpoint count
@@ -3191,6 +3240,7 @@ impl<B: Backend> TuiUi<B> {
         let selected = *self.dialog_selected.lock().unwrap();
         let rewind = self.pending_rewind.lock().unwrap().clone();
         let rewind_selected = *self.rewind_selected.lock().unwrap();
+        let question = self.pending_question.lock().unwrap().clone();
         let mode_confirm = self.pending_mode_confirm.lock().unwrap().clone();
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
@@ -3675,6 +3725,9 @@ impl<B: Backend> TuiUi<B> {
             if let Some(rewind) = &rewind {
                 render_rewind_overlay(f, rewind, rewind_selected);
             }
+            if let Some(question) = &question {
+                render_question_overlay(f, question);
+            }
             if let Some(confirm) = &mode_confirm {
                 render_dialog_overlay(f, confirm, mode_confirm_selected);
             }
@@ -3740,6 +3793,18 @@ fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, sele
 /// the ❯ cursor), the always-on-screen untracked note, the flagged untracked paths, and the footer.
 fn render_rewind_overlay(f: &mut ratatui::Frame, dialog: &RewindDialog, selected: usize) {
     render_centered_overlay(f, "rewind", dialog.lines_with_cursor(selected));
+}
+
+/// Draw the `AskUserQuestion` dialog as a centered overlay (#431). The observed frame carried no
+/// border of its own — the chip row and footer are the frame — so the title is the model's first
+/// header, and the body is the dialog's own rows.
+fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog) {
+    let title = dialog
+        .questions()
+        .first()
+        .map(|q| q.header.clone())
+        .unwrap_or_default();
+    render_centered_overlay(f, &title, dialog.lines());
 }
 
 impl TuiUi<CrosstermBackend<Stdout>> {
@@ -5202,6 +5267,18 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
         *self.pending_rewind.lock().unwrap() = None;
         self.draw();
         choice
+    }
+
+    async fn request_question(&self, questions: Vec<crate::DialogQuestion>) -> QuestionOutcome {
+        // Draw the question and leave it up for the key reader to answer (#431).
+        self.render_question(questions);
+
+        // No queued answer and no keystroke is a fail-safe decline: a question is never answered on
+        // the human's behalf. The live path is render + `apply_question_key` from the key reader,
+        // which clears the dialog itself; this arm is the non-interactive fallback.
+        *self.pending_question.lock().unwrap() = None;
+        self.draw();
+        QuestionOutcome::Declined
     }
 }
 

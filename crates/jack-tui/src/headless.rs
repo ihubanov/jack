@@ -13,7 +13,8 @@
 
 use crate::stream_json::{self, AssistantEvent, ResultEvent, SessionInit};
 use crate::{
-    Checkpoint, InputEvent, PermissionDecision, PermissionRequest, RewindChoice, Ui, UiEvent,
+    Checkpoint, DialogQuestion, InputEvent, PermissionDecision, PermissionRequest, QuestionOutcome,
+    RewindChoice, Ui, UiEvent,
 };
 use async_trait::async_trait;
 use std::io::{self, Write};
@@ -339,6 +340,12 @@ impl Ui for HeadlessUi {
         // No human and no key capture: never rewind. Cancelling restores nothing, which is the
         // fail-safe — a headless run must not silently pick a checkpoint and discard work.
         RewindChoice::Cancel
+    }
+
+    async fn request_question(&self, _questions: Vec<DialogQuestion>) -> QuestionOutcome {
+        // A headless run has nobody to ask, so it never invents an answer: declining is the
+        // fail-safe, and `AskUserQuestion` refuses in exactly the same place (#431).
+        QuestionOutcome::Declined
     }
 }
 
