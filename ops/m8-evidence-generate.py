@@ -261,9 +261,15 @@ def remedy(verdict: str, detail: str) -> str:
         return (
             "STALE (#198): this pipeline built a DIFFERENT artifact than the evidence names. The\n"
             "evidence is still TRUE about the artifact it was measured against — stale, not wrong.\n"
+            "On a default-branch (main) pipeline this STALE is EXPECTED and BY DESIGN, NOT a\n"
+            "regression: the release tarball name carries the merge's short sha, so the trio cannot\n"
+            "match after a code merge (#198/#197). That is why this job REPORTS here\n"
+            "(`allow_failure: true`) instead of blocking main; on a TAG the same job BLOCKS for real\n"
+            "(`allow_failure: false`), because the tag is where the claim actually ships.\n"
             "It CANNOT be cleared by regenerating the fields: that rewrites the artifact trio while\n"
             "PRESERVING nonce and container_image, asserting a PASS for an artifact the A5 gate never saw.\n"
-            "  fix: re-run the A5 gate against THIS artifact, and record nonce + container_image from that run.\n"
+            "  fix: re-run the A5 gate against THIS artifact, and record nonce + container_image from that\n"
+            "       run — that fresh measurement, and only that, clears it. Never a regenerate.\n"
             + detail
         )
     return (
@@ -469,6 +475,19 @@ def self_test() -> int:
         ok("the STALE remedy does NOT recommend --write (which would fabricate on the trio)")
     else:
         bad("the STALE remedy must not recommend --write")
+    # The notice (#198 ruling): the standing main red is BY DESIGN, and the remedy must SAY so —
+    # what clears it (an A5 run against THIS artifact) and that on a TAG the same job blocks. A
+    # later edit must not silently drop the explanation and leave an unreadable red behind.
+    stale_msg = remedy("STALE", "x")
+    if (
+        ("BY DESIGN" in stale_msg or "EXPECTED" in stale_msg)
+        and "allow_failure: false" in stale_msg
+        and "TAG" in stale_msg
+        and "A5 gate against THIS artifact" in stale_msg
+    ):
+        ok("the STALE remedy names the design intent: main red is EXPECTED/BY DESIGN, TAG blocks")
+    else:
+        bad("the STALE remedy must state the red is BY DESIGN on main and BLOCKING on a tag")
 
     # A GIT-AXIS disagreement is DRIFT (falsification) — its remedy IS --write.
     v2, _ = classify(trio_stale.replace("gate_sha: aaaa", "gate_sha: zzzz"), fields_newart)

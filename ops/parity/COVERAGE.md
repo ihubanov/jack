@@ -106,11 +106,10 @@ Ordered by how much of the comparator each one would have to invent.
    stays unpinned: it needs a controlled mtime gap, not just a second file.
 8. **MCP bridging, SAGE onboarding, stream-json** — pending manifests, one of them behind a
    `socket` kind the runner has no driver for.
-9. **The harness's own free half is not in CI.** At this sha `.gitlab-ci.yml` contains no
-   `ops/parity` reference: neither `bash ops/parity/run.sh --self-test` nor
-   `ops/parity/staleness.sh` has a job, and `docs/gates/parity-live.evidence` still reads "once
-   wired, a CI `parity-staleness` job". This is #192 open item 1; recorded here for scope, not
-   done in this slice.
+9. ~~**The harness's own free half is not in CI.**~~ — **closed**: the `parity-selftest` job runs
+   `bash ops/parity/run.sh --self-test` and `bash ops/parity/staleness.sh --self-test`. Only the
+   free half is wired: the live run needs real model turns on both CLIs and stays manual, so
+   `docs/gates/parity-live.evidence` keeps `gate_sha:` empty until the architect runs it.
 
 ## D. Scope delta against the issue — read, not reshaped
 

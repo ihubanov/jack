@@ -779,6 +779,38 @@ m7-crown-jewels-selftest:
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
 
+# Behavioural parity harness (#192 open item 1) — the harness's FREE half, finally in CI. The LIVE
+# run makes real model turns on BOTH CLIs (`ops/parity/run.sh` header, "Cost"), so it stays MANUAL
+# and is run out-of-band by the architect; these two `--self-test`s make NO model calls and touch
+# no reference binary. Until now neither had any job: `ops/parity` appeared nowhere in this file,
+# which is the #203 family `gate-wiring` exists to stop — a gate nobody runs is indistinguishable
+# from a gate nobody wrote (`conformance/gates/gate-wiring/check.sh:1-20`).
+#
+# `run.sh --self-test` drives all ten task SCORERS against a good AND a bad sample each, so a
+# scorer that stopped discriminating fails here rather than reporting parity it never measured
+# (T05 and T08 each caught a real defect exactly that way). `staleness.sh --self-test` drives all
+# nine branches of the OK / STALE / INDETERMINATE logic on throwaway repos, including the shallow
+# clone and the MR-ctx arms.
+#
+# The LIVE staleness check (no args) is deliberately NOT run here: `gate_sha:` is empty until the
+# first live run, so it can only ever answer INDETERMINATE (exit 3) and this job would be
+# permanently red — the exact defect that got `m8-gate-staleness` deleted (see :757-765 above).
+# The self-test is what proves the check works; the verdict itself is the architect's manual
+# evidence, committed to `docs/gates/parity-live.evidence`.
+#
+# Unconditional, not `changes:`-gated: no compilation (cache emptied like every other lint row),
+# ~1 s for both, and a self-test wired only to its own paths is one indirect break away from going
+# silent — the same reasoning as `clean-room-guard-selftest` above.
+parity-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "parity-selftest", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash ops/parity/run.sh --self-test
+    - bash ops/parity/staleness.sh --self-test
+
 # #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
 # SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
 # splicing a Jack block flips the negative to PASS, and a non-null NON-Jack identity is rejected)
@@ -2553,15 +2585,77 @@ plugin-payload-kinds:
 # refused/fail arms still fire) AND the row holds a green streak on main — the test-macos-census
 # promotion rule. Until then, do not cite this row as #364 coverage.
 #
-# `extends: .artifact-gate` supplies `rust:1-bookworm`, `stage: build`, `needs: [build]`,
-# `rules: *release-inputs`, `before_script: []` and the empty cache. The anchor also carries this
-# gate's script, so editing the gate re-runs this row (ci-needs-coherence enforces the subset).
+# `extends: .artifact-gate` supplies `rust:1-bookworm`, `stage: build`, `before_script: []` and the
+# empty cache. The anchor also carries this gate's script, so editing the gate re-runs this row
+# (ci-needs-coherence enforces the subset).
 # `interruptible: true` per #367: a cancel costs a re-run, the pipeline reads `canceled` (which is
 # distinguishable from an absent job), and this is a Linux slot — never the single-slot Mac runner.
+#
+# NARROWED BY PATHS (#367, measured 2026-11-01 on 65 MR + 82 main pipelines).
+#
+# ON MRs this job was the single most expensive row and almost always the TAIL: it ran **45 times
+# over 65 MR pipelines (69 %)** and was the last job to finish in **35 of them**, ending a median
+# **694 s (11.6 min)** after every other job already had — mean run 11.0 min, median 14.4, max 18.8,
+# **496 runner-min** in the window. It also carries `allow_failure: true`, so those 11.6 minutes
+# bought no verdict that could block a merge; they only held the pipeline open. **15 of the 45 runs
+# (33 %) were on MRs touching nothing this gate drives** — `jack-provider` markup, `jack-sandbox`
+# confinement, `jack-core/tests`, the TUI pty suite.
+#
+# The gate drives the SHIPPED binary for NODE LIFECYCLE only: `detach_on_exit`, the sentinel,
+# app-v24 activation, and one `--invoke-tool remember_fact` store+recall. That code lives in
+# `jack-cli` / `jack-sage`, reached through `jack-core`'s turn engine and `jack-tools`' dispatch, and
+# it never executes a `cargo test`. So `crates/*/tests/**` cannot change the subject — a test-only MR
+# was paying 11 minutes to re-measure a binary its own diff cannot alter.
+#
+# UNDER THE CONSERVATIVE LIST SHIPPED HERE (all of `jack-cli`, `jack-sage`, `jack-core/src`,
+# `jack-tools/src`, plus the bundle/install surface), same list both sides:
+#   * MRs: **8 of 45 runs skip (18 %)**, saving **77 runner-min** and, on each, the whole ~11.6 min
+#     tail — `jack-provider/src`, `jack-sandbox/src` and `*/tests/**`-only MRs.
+#   * main: **71 runs -> 63**, **497 -> 440 runner-min** — the `jack-perm`, `jack-tui` and
+#     `jack-herdr`-only merges and the `*/tests/**`-only ones.
+#   * window total: **16 runs, 134 runner-min**.
+# A wider list (`jack-cli`+`jack-sage` only) would skip 13 MR runs / 137 min, but it would also skip
+# `jack-core/src/agent.rs` and `hooks.rs`, which sit under the turn's `turn_end` that `grade_store`
+# reads; that is a claim about the turn engine this change cannot verify, so the wider list is NOT
+# taken.
+#
+# `needs: [{job: build, optional: true}]` is REQUIRED by ci-needs-coherence once `rules:` are our
+# own: this list is a SUBSET of `.release-inputs`, so the gate is created only where `build` is —
+# except the tag arm — and a strict `needs:` would let a docs-only pipeline reject the WHOLE
+# pipeline. Same shape and same reason as the `m8-evidence-*` rows above. `optional` accepts
+# `build`'s ABSENCE; it does not excuse a created-then-cancelled `build`, and `build` is
+# `interruptible: false`, so that edge stays safe.
+#
+# `.gitlab-ci.yml` is in the list so this change exercises itself, and
+# `ops/fresh-node-activation-gate.sh` so the gate's own edits still run it — the self-test below is
+# the promotion precondition for dropping `allow_failure:`, so narrowing must not silence it on the
+# MR that edits it.
 fresh-node-activation-gate:
   extends: .artifact-gate
   interruptible: true
   allow_failure: true
+  needs: [{job: build, optional: true}]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
+      when: never
+    - if: '$CI_COMMIT_TAG'
+    # Bundle/install surface: the artifact's own `jack`/`sage-gui` pair and how it is staged. A
+    # change here alters what this gate unpacks, so it must re-run whatever else the MR touches.
+    - changes:
+        - "crates/jack-cli/**/*"
+        - "crates/jack-sage/**/*"
+        - "crates/jack-core/src/**/*"
+        - "crates/jack-tools/src/**/*"
+        - "ops/fresh-node-activation-gate.sh"
+        - "sage-version.lock"
+        - "bundle.lock"
+        - "install.sh"
+        - "bootstrap.sh"
+        - "ops/release.sh"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "licensing/**/*"
+        - ".gitlab-ci.yml"
   timeout: 30m
   script:
     # The gate parses the node's own JSON with python3 (it REFUSES at :76 without it); assert, do
@@ -2664,6 +2758,14 @@ m8-evidence-drift:
 # (`allow_failure`), because the tarball name carries the merge's short sha and a trio-blocking main
 # would be red BY DESIGN after every code merge (#197). BLOCKING on a TAG, and therefore on the
 # tags-only publish path, which is where the claim actually ships.
+#
+# READ THIS BEFORE FILING A BUG: this job is EXPECTED to be RED after every code merge on `main`.
+# The red IS the design (#198/#197), not a defect in it. It is NOT a build failure and NOT a
+# regression signal — the artifact it measures is a different, older one, and the evidence is
+# still true about THAT artifact. A standing red nobody knows how to read was the actual defect,
+# so: only a fresh A5 gate run AGAINST THIS artifact, recording nonce + container_image from that
+# run, clears it — never a regenerate. On a TAG the same job blocks for real (`allow_failure:
+# false`), because the tag is where the claim ships and there the trio MUST match.
 m8-evidence-staleness:
   <<: *evidence-shared
   allow_failure: true

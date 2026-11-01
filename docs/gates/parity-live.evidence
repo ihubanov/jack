@@ -1,6 +1,7 @@
 # #192 behavioural parity harness — last LIVE PASS evidence. Updated on each manual run.
 #
-# Read by ops/parity/staleness.sh (and, once wired, a CI `parity-staleness` job). The check has TWO
+# Read by ops/parity/staleness.sh (and by the CI `parity-selftest` job, which runs that script's
+# `--self-test` only — the live check itself is manual). The check has TWO
 # staleness axes, and `gate_sha` must be a DESCENDANT of the newest change on BOTH — else it FAILS:
 #   axis 1 (SUBJECT):  Jack's CAPABILITY — crates/**, Cargo.toml. The ten tasks measure what Jack can
 #                      DO; a capability change means the last run no longer speaks for this tree.
