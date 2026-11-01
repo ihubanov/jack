@@ -46,9 +46,16 @@ emits the nested deny form:
 | header | `PRIVATE-TOKEN:` anywhere, or `Authorization: Bearer\|Basic\|Token` | a token-bearing header is on argv (visible in `ps`) |
 | query | `private_token=`, `access_token=` | a token in the URL query string on argv |
 | basic auth | `curl`/`wget` with `-u user:pass` or `--user=user:pass` | basic-auth credentials on argv |
+| reveal (#430) | `glab config get token`, `gh auth token`, `glab`/`gh` `auth status --show-token` (or `-t`) | a stored credential is about to be printed into the transcript |
 
 The basic-auth arm is **scoped to `curl`/`wget`** so an unrelated `-u` flag with a colon later in
 its argument (e.g. `sort -u /tmp/a:b`) does not false-positive.
+
+The reveal arm is **scoped to those exact subcommands + key/flag**, never a bare `\bglab\b`/
+`\bgh\b`: an ordinary call (`glab mr list`, `gh pr view`, an unmasked `auth status`, `glab config
+get editor`) passes. Because matching runs over the whole command string, the same text behind a
+wrapper (`bash -lc '…'`, `env X=1 …`, `timeout 10 …`, `sudo …`) is caught without tokenizing — the
+inner subcommand is still a substring of the string.
 
 ## 4. Allow contract (the control)
 
@@ -61,13 +68,19 @@ Ordinary commands pass, including the safe wrapper:
 | `git status` | allow |
 | `grep -c PRIVATE-TOKEN NOTES.md` | allow — the word without a header colon |
 | `sort -u /tmp/a:b` | allow — the `-u` false-positive guard |
+| `glab mr list`, `gh pr view 123` | allow — ordinary CLI calls |
+| `glab auth status`, `gh auth status` | allow — masked (no `--show-token`/`-t`) |
+| `glab config get editor` | allow — a non-secret key |
 
 ## 5. What proves it
 
-- **Its own `--self-test`** runs the script by absolute path over both arms (8 deny shapes, 5
+- **Its own `--self-test`** runs the script by absolute path over both arms (15 deny shapes, 10
   allow shapes) and reports each. It is negative-controlled: perturbing the header arm in a copy
   makes exactly the `PRIVATE-TOKEN header` case FAIL and the self-test exit 1 (measured
-  2026-10-30 in this worktree).
+  2026-10-30 in this worktree). The #430 reveal arm is negative-controlled the same way: with
+  `if False:` substituted for its `re.search(...)` condition in a same-named copy, exactly the 7
+  reveal deny cases print `FAIL: expected deny, got allow` and the self-test exits 1 while the
+  other 18 stay `ok` (measured 2026-10-30 in this worktree).
 - **The CI witness** replays every case in
   `conformance/fixtures/hooks/credential-argv-guard.json` through a real one-tool turn at the
   session seam (`open_session_seam` → `session_hooks` → `merge_plugin_hooks`, the shipped
