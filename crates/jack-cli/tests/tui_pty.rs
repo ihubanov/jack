@@ -965,23 +965,37 @@ impl Session {
     /// As [`Session::start`], but appends `extra` args to the `jack` invocation (e.g.
     /// `--continue`), so a restored-session gate (#149) can be driven the way the user does.
     fn start_with(base_url: &str, home: &std::path::Path, extra: &[&str]) -> Self {
-        Self::start_full(base_url, home, extra, true, &[], true)
+        Self::start_full(base_url, home, extra, true, &[], true, None)
     }
 
     /// #247: like [`Session::start_with`], but WITHOUT `--no-guardrails` — so the permission engine
     /// actually runs — and with `child_env` set in the forked `jack` (the gate's `JACK_PERM_ASK`).
     fn start_perm(base_url: &str, home: &std::path::Path, child_env: &[(&str, &str)]) -> Self {
-        Self::start_full(base_url, home, &[], false, child_env, true)
+        Self::start_full(base_url, home, &[], false, child_env, true, None)
     }
 
     /// As [`Session::start`], but WITHOUT pre-recording trust — so the workspace-trust dialog
     /// (#202) is what greets the session. Used to drive the dialog itself (T-38).
     fn start_untrusted(base_url: &str, home: &std::path::Path) -> Self {
-        Self::start_full(base_url, home, &[], true, &[], false)
+        Self::start_full(base_url, home, &[], true, &[], false, None)
+    }
+
+    /// #431: fork the shipped `jack` with `dir` as the child's **working directory** — the gates
+    /// that observe what a launch does to the tree it starts in (`--worktree`) cannot use the test
+    /// runner's cwd. Trust is NOT pre-recorded: the checkout a `--worktree` launch derives is named
+    /// by the launch, so the caller trusts what it observes, not what it predicts.
+    fn start_in_dir(
+        base_url: &str,
+        home: &std::path::Path,
+        dir: &std::path::Path,
+        extra: &[&str],
+    ) -> Self {
+        Self::start_full(base_url, home, extra, true, &[], false, Some(dir))
     }
 
     /// The full constructor: `extra` args, whether to pass `--no-guardrails`, extra child env, and
-    /// whether to pre-record workspace trust (#188 / #202 / #247).
+    /// whether to pre-record workspace trust (#188 / #202 / #247). `dir` is the child's working
+    /// directory; `None` keeps the test runner's (#431).
     fn start_full(
         base_url: &str,
         home: &std::path::Path,
@@ -989,18 +1003,22 @@ impl Session {
         guardrails: bool,
         child_env: &[(&str, &str)],
         record_trust: bool,
+        dir: Option<&std::path::Path>,
     ) -> Self {
         if record_trust {
             // #188: the TUI is a live session; a fresh config home holds no trust record, and the
             // trust gate REFUSES there by design. Opt in exactly as a user does — record THIS test's
             // cwd (the forked child inherits it) with the config home at `home` — so the gate is
             // exercised, not bypassed. No env var or cfg skips the check.
-            let status = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+            let mut record = std::process::Command::new(env!("CARGO_BIN_EXE_jack"));
+            record
                 .arg("--trust-workspace")
                 .env("JACK_CONFIG_DIR", home)
-                .env("HOME", home)
-                .status()
-                .expect("run jack --trust-workspace");
+                .env("HOME", home);
+            if let Some(dir) = dir {
+                record.current_dir(dir);
+            }
+            let status = record.status().expect("run jack --trust-workspace");
             assert!(status.success(), "recording trust must succeed");
         }
 
@@ -1040,9 +1058,16 @@ impl Session {
                 std::env::set_var(k, v);
             }
             let no_guard = if guardrails { "--no-guardrails" } else { "" };
+            // #431: `cd` FIRST when the gate names a working directory, then the same pre-existing
+            // shell line and the same exec — the child's cwd is the gate's subject, and the restore
+            // gate's pre-existing content is unchanged.
+            let cd = dir
+                .map(|d| format!("cd '{}' || exit 1; ", d.display()))
+                .unwrap_or_default();
             let script = format!(
-                "i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
+                "{}i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
                  exec '{}' {} {}",
+                cd,
                 PREEXISTING,
                 env!("CARGO_BIN_EXE_jack"),
                 no_guard,
@@ -5247,6 +5272,7 @@ fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
         false,
         &[],
         true,
+        None,
     );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -5318,6 +5344,7 @@ fn gate50_a_denied_plan_exit_keeps_plan_mode_read_only() {
         false,
         &[],
         true,
+        None,
     );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -5383,6 +5410,7 @@ fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
         false,
         &[],
         true,
+        None,
     );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -5796,7 +5824,7 @@ fn boot_accept(
     child_env: &[(&str, &str)],
     extra: &[&str],
 ) -> Session {
-    let sess = Session::start_full(base_url, home, extra, true, child_env, true);
+    let sess = Session::start_full(base_url, home, extra, true, child_env, true, None);
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }
@@ -7044,6 +7072,7 @@ fn accept_387_cycle_chords_reach_the_composer_with_a_dialog_open() {
         false,
         &[("JACK_DYN_MEM_THREAD", "0")],
         true,
+        None,
     );
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -7913,7 +7942,7 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
 
     // Cold start on the SAME config home with the SAME sid (`--continue`). `turn` is 0 again, so
     // the turn-2 record fails the predicate and must be deleted, not recovered.
-    let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true);
+    let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true, None);
     assert!(
         sess2.wait_until(|s| s.composer_row_index().is_some()),
         "the resumed session never reached the composer"
@@ -9465,4 +9494,170 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
          the child's 300 s command.\nraw tail:\n{tail}"
     );
     sess.quit();
+}
+
+// ---------------------------------------------------------------------------------------------
+// #431 (T2-4) — `-w, --worktree [name]` ACTS on the interactive path.
+//
+// The flag was a declared no-op: `main.rs` accepted it and `run_interactive` was never told. The
+// observed NON-interactive contract is unchanged (`-p` creates no worktree — spec
+// `observation-sweep-noninteractive.md` §#167); the INTERACTIVE launch grows the checkout BEFORE
+// the session starts and runs the session inside it.
+//
+// The launch is the whole subject, so both gates drive the SHIPPED binary under a real pty from a
+// scratch git repository, and assert on what the child did to that tree:
+//   1. `<repo>/.jack/worktrees/gate` exists, its `.git` is a gitdir pointer (a real linked
+//      worktree, not a copied directory) and it is on `jack-wt-<child pid>-gate` — a branch name
+//      only the launched child can choose;
+//   2. the session RUNS there: the header's branch segment is that branch, and the run cwd the
+//      session reports is the checkout — the launch's own cwd could satisfy neither;
+//   3. outside a repository the launch REFUSES (exit 1, naming the flag and the reason) instead of
+//      silently running in the shared tree.
+//
+// Creation PRECEDES the screen grab: gate 2 observes the refusal of an untrusted checkout with no
+// alternate screen ever entered, yet the checkout on disk — the checkout is grown, the trust gate
+// refuses, and nothing is painted.
+
+/// One gate's scratch git repository: `git init` + one commit, so `git worktree add` has a HEAD to
+/// branch from. `None` when this machine has no usable git — the gate then says it cannot measure
+/// rather than asserting a capability the host lacks.
+fn scratch_git_repo() -> Option<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let repo = std::env::temp_dir().join(format!(
+        "jack-wt-gate-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).ok()?;
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    run(&["init", "--quiet", "-b", "main"])?;
+    run(&["config", "user.email", "gate@jack.invalid"])?;
+    run(&["config", "user.name", "pty gate"])?;
+    std::fs::write(repo.join("README.md"), "scratch\n").ok()?;
+    run(&["add", "README.md"])?;
+    run(&["commit", "--quiet", "-m", "seed"])?;
+    Some(repo)
+}
+
+/// Record `dir` as trusted with this gate's config home — the #188 opt-in, done the way a user does.
+fn trust_dir(home: &std::path::Path, dir: &std::path::Path) {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .current_dir(dir)
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(
+        status.success(),
+        "recording trust for {} must succeed",
+        dir.display()
+    );
+}
+
+/// The branch checked out at `dir`.
+fn branch_at(dir: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .expect("read the checkout's branch");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// GATE — a `--worktree` launch grows the checkout before the screen, and the session runs in it.
+#[test]
+fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
+    let _serial = pty_lock();
+    let Some(repo) = scratch_git_repo() else {
+        eprintln!("skipping the #431 worktree gate: no usable git on this machine");
+        return;
+    };
+    let base_url = serve_sse("ok");
+    let home = temp_home();
+    trust_dir(&home, &repo);
+    let checkout = repo.join(".jack").join("worktrees").join("gate");
+
+    // Launch 1: the repo is trusted, the checkout does not exist yet — so this launch is refused by
+    // the trust gate (per DIRECTORY, #188) and still proves the checkout was grown.
+    let sess = Session::start_in_dir(&base_url, &home, &repo, &["--worktree", "gate"]);
+    await_or_block!(
+        sess.wait_until(|_| checkout.join(".git").is_file()),
+        "`--worktree gate` grew no checkout at {} — the flag still does nothing on the \
+         interactive path",
+        checkout.display()
+    );
+    let code = sess.wait_exit_code(30);
+    assert_eq!(
+        code,
+        Some(1),
+        "the untrusted checkout launch must refuse with exit 1, got {code:?}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !contains(&sess.raw_bytes(), ALT_SCREEN.as_bytes()),
+        "the launch took the screen before the trust gate refused it — creation must precede the \
+         screen grab, not the other way round"
+    );
+    let branch = branch_at(&checkout);
+    assert!(
+        branch.starts_with("jack-wt-") && branch.ends_with("-gate"),
+        "the checkout is not on a Jack worktree branch: {branch:?}"
+    );
+
+    // Launch 2: the checkout is trusted now, so the session BOOTS — and the header must name the
+    // checkout's branch, which only the launched child (running inside the checkout) can know.
+    trust_dir(&home, &checkout);
+    let sess = Session::start_in_dir(&base_url, &home, &repo, &["--worktree", "gate"]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared on the second (trusted) launch"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_rows().iter().any(|row| row.contains(&branch))),
+        "the session header does not name the worktree branch {branch:?} — the session did not \
+         run in its checkout\ngrid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+    let _ = sess.wait_exit_code(10);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// GATE — a `--worktree` launch outside a repository REFUSES; it never runs in the shared tree.
+#[test]
+fn gate_worktree_flag_refuses_outside_a_git_repository() {
+    let _serial = pty_lock();
+    let dir = temp_home(); // a scratch directory that is NOT a git repository
+    let base_url = serve_sse("ok");
+    let home = temp_home();
+    trust_dir(&home, &dir);
+    let sess = Session::start_in_dir(&base_url, &home, &dir, &["--worktree", "nope"]);
+    let code = sess.wait_exit_code(30);
+    assert_eq!(
+        code,
+        Some(1),
+        "a --worktree launch outside a repository must exit 1, got {code:?}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    let raw = String::from_utf8_lossy(&sess.raw_bytes()).into_owned();
+    assert!(
+        raw.contains("--worktree") && raw.contains("not a git repository"),
+        "the refusal must name the flag and the reason:\n{raw}"
+    );
+    assert!(
+        !dir.join(".jack").exists(),
+        "a refusal created {} — a request that cannot be honoured leaves no tree behind",
+        dir.join(".jack").display()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
