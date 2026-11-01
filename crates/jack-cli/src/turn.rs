@@ -2098,6 +2098,7 @@ fn engine_from_env_with_latch(
             mode,
             inner: RulesEngine::allow_all(),
             plan_approved,
+            plan_entered: Arc::new(AtomicBool::new(false)),
         };
     }
     // #348: the names AND the refusal text come from `toolsel`, so the dispatch gate (which never
@@ -2150,6 +2151,7 @@ fn engine_from_env_with_latch(
         mode,
         inner,
         plan_approved,
+        plan_entered: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -2184,6 +2186,13 @@ const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 /// registered tools: a call merely named `ExitPlanMode` that is not in the set is refused as
 /// "No such tool available" before any permission verdict (see `jack-tools::runtime`).
 pub(crate) const EXIT_PLAN_TOOL: &str = "ExitPlanMode";
+
+/// The registered plan-**entry** tool (#431). A call to it under any non-bypass mode is the
+/// request to go read-only; the engine answers `Ask`, and an approval closes the plan gate (the
+/// session becomes read-only) until a plan is approved through [`EXIT_PLAN_TOOL`]. Like the exit
+/// name, this is meaningful only because `ToolRuntime` dispatches registered tools: an
+/// unregistered name is refused as "No such tool available" before any permission verdict.
+pub(crate) const ENTER_PLAN_TOOL: &str = "EnterPlanMode";
 
 /// Whether `tool` is an edit-class tool (writes files).
 fn is_edit_tool(tool: &str) -> bool {
@@ -2224,10 +2233,27 @@ fn is_mutating(request: &PermissionRequest) -> bool {
 ///   for the plan block, and once the human approves it this engine's **latch** leaves read-only
 ///   while `mode` stays `Plan` (T-43 — an engine-local override, not a mode transition).
 ///
+/// Independently of `mode`, the registered [`ENTER_PLAN_TOOL`] (#431) is the **entry** path: a
+/// call to it asks while the plan gate is not already open, and an approval **closes** the gate —
+/// `plan_approved` and `plan_entered` are set together, so `plan_approved` means "the human
+/// entered plan mode (via this tool, or the launch's `plan` mode) and has not approved a plan
+/// yet". [`EXIT_PLAN_TOOL`] approval then opens it again in the same two-flag step. The pair is
+/// therefore one small state machine over a single piece of human intent:
+///
+/// | state | `plan_approved` | `plan_entered` | mutation | `EnterPlanMode` | `ExitPlanMode` |
+/// |---|---|---|---|---|---|
+/// | not planning | false | false | normal | **Ask** | `Allow` (no-op) |
+/// | planning, no plan yet | false | true | `Deny` | `Allow` (no-op) | **Ask** |
+/// | plan approved | true | true | normal | **Ask** (re-plan) | `Allow` (no-op) |
+///
+/// That is why the entry arm asks in a *non-`plan`* mode as well: on entry the engine itself
+/// becomes the read-only gate (`plan_entered`), which is what makes "read-only until the plan is
+/// approved" true without moving `PermissionMode` — the mode stays exactly as the launch set it.
+///
 /// **Declared non-coverage (§8).** The mode-specific effects are *unobserved*
 /// (`docs/spec/perm/permission-model.md` §8: "plan (no writes), acceptEdits (auto-approve
 /// edits)"). This mapping is therefore **Jack's own design**, named here, not claimed against any
-/// observed contract.
+/// observed contract; the same holds for the entry arm above.
 pub(crate) struct ModeEngine {
     mode: PermissionMode,
     inner: RulesEngine,
@@ -2235,6 +2261,12 @@ pub(crate) struct ModeEngine {
     /// request; shared across clones so every layer of one launch (and a cross-mode test) sees the
     /// same approval. `mode` is never rewritten — the latch is consulted by the plan arms.
     plan_approved: Arc<AtomicBool>,
+    /// #431 plan-**entry** gate. Set when the human approves the registered `EnterPlanMode`
+    /// request (or cleared together with `plan_approved` on that same approval) and consulted by
+    /// [`ModeEngine::plan_is_read_only`]. Kept beside the latch rather than folded into it because
+    /// the entry approval and the plan approval are different events, and the engine must tell
+    /// them apart to refuse the former's mutations.
+    plan_entered: Arc<AtomicBool>,
 }
 
 impl ModeEngine {
@@ -2242,6 +2274,17 @@ impl ModeEngine {
     #[cfg(test)]
     pub(crate) fn plan_approval_latch(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.plan_approved)
+    }
+
+    /// Whether plan mode is holding the session read-only: entered (by the launch's `plan` mode,
+    /// or by an approved `EnterPlanMode`) with no approved plan yet (#431).
+    ///
+    /// Read by the `plan` arms *and* by the entry arm, so "entered but unapproved" means one thing
+    /// on every path: mutations are refused until a plan is approved.
+    fn plan_is_read_only(&self) -> bool {
+        let approved = self.plan_approved.load(Ordering::SeqCst);
+        let entered = self.mode == PermissionMode::Plan || self.plan_entered.load(Ordering::SeqCst);
+        entered && !approved
     }
 }
 
@@ -2265,21 +2308,33 @@ impl PermissionEngine for ModeEngine {
         if matched && matches!(verdict, Decision::Deny { .. }) {
             return verdict;
         }
-        // T-43: under `plan`, the registered plan-exit tool is the **approval** path and it ASKS —
-        // a plan review, not a permission denial, so the human can tell the two apart. This comes
-        // before an explicit `Allow` (a pre-approved `--allowed-tools ExitPlanMode` must not skip
-        // the plan review); the explicit `Deny` above still wins.
-        if self.mode == PermissionMode::Plan
-            && !self.plan_approved.load(Ordering::SeqCst)
-            && request.tool == EXIT_PLAN_TOOL
-        {
+        // T-43: while plan mode is holding the session read-only, the registered plan-exit tool is
+        // the **approval** path and it ASKS — a plan review, not a permission denial, so the human
+        // can tell the two apart. This comes before an explicit `Allow` (a pre-approved
+        // `--allowed-tools ExitPlanMode` must not skip the plan review); the explicit `Deny` above
+        // still wins. #431 keys this on the GATE rather than on the launch's mode, so a session
+        // that ENTERED plan mode through `EnterPlanMode` in a normal mode can leave it too — the
+        // exit must be reachable from wherever the entry was.
+        if request.tool == EXIT_PLAN_TOOL && self.plan_is_read_only() {
             return Decision::Ask {
                 reason: plan_approval_reason(),
             };
         }
-        // The plan arms consult the latch: an approved plan block is an engine-local override, so
-        // a mutating request proceeds through the normal verdict while `mode` stays `Plan`.
-        let plan_approved = self.plan_approved.load(Ordering::SeqCst);
+        // #431: the registered plan-ENTRY tool asks in every non-bypass mode while the plan gate is
+        // not already open — in `plan` mode too (asking again is a no-op, never a second latch),
+        // and in a normal mode where the approval is what *creates* the read-only gate. Like the
+        // exit arm this precedes an explicit `Allow`: a pre-approval must not skip the human's
+        // consent to going read-only. Bypass already returned above; an explicit `Deny` still wins.
+        if request.tool == ENTER_PLAN_TOOL && !self.plan_approved.load(Ordering::SeqCst) {
+            return Decision::Ask {
+                reason: plan_entry_reason(),
+            };
+        }
+        // The plan arms consult the gate: a mutating request is refused while plan mode is
+        // entered-but-unapproved — whether it was entered by the launch's `plan` mode or by an
+        // approved `EnterPlanMode` — and proceeds through the normal verdict once a plan is
+        // approved, while `mode` stays whatever the launch set (#431).
+        let plan_read_only = self.plan_is_read_only();
         if matched {
             match self.mode {
                 // auto-approve edits: an `Ask` on an edit tool becomes `Allow`.
@@ -2298,7 +2353,7 @@ impl PermissionEngine for ModeEngine {
                 }
                 // plan forbids mutations even when an explicit rule would have allowed them —
                 // until the plan block is approved.
-                PermissionMode::Plan if is_mutating(request) && !plan_approved => {
+                PermissionMode::Plan if is_mutating(request) && plan_read_only => {
                     return Decision::Deny {
                         reason: plan_deny_reason(&request.tool),
                     };
@@ -2318,7 +2373,7 @@ impl PermissionEngine for ModeEngine {
                     request.tool
                 ),
             },
-            PermissionMode::Plan if is_mutating(request) && !plan_approved => Decision::Deny {
+            PermissionMode::Plan if is_mutating(request) && plan_read_only => Decision::Deny {
                 reason: plan_deny_reason(&request.tool),
             },
             PermissionMode::Plan => Decision::Allow,
@@ -2332,9 +2387,25 @@ impl PermissionEngine for ModeEngine {
     /// T-43: latch plan approval when the human approves the **plan-exit request**, keyed on the
     /// request identity — not on which arm produced the ask (an explicit `JACK_PERM_ASK` on the
     /// same request approves too). Any other tool's approval, in any mode, does nothing.
+    ///
+    /// #431 adds the complementary entry: approving `EnterPlanMode` **closes** the plan gate (the
+    /// session becomes read-only until a plan is approved), in any non-bypass mode, because the
+    /// entry tool is what a normal-mode session calls to enter plan mode. The two answers are
+    /// therefore one event each on the same small state machine — see [`ModeEngine`].
     fn note_permission_answer(&self, request: &PermissionRequest, approved: bool) {
-        if approved && self.mode == PermissionMode::Plan && request.tool == EXIT_PLAN_TOOL {
+        if !approved {
+            // A rejected answer never moves the gate: declining to enter is not entering, and
+            // declining a plan is not approving it.
+            return;
+        }
+        if request.tool == ENTER_PLAN_TOOL {
+            self.plan_approved.store(false, Ordering::SeqCst);
+            self.plan_entered.store(true, Ordering::SeqCst);
+            return;
+        }
+        if request.tool == EXIT_PLAN_TOOL && self.plan_is_read_only() {
             self.plan_approved.store(true, Ordering::SeqCst);
+            self.plan_entered.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -2344,6 +2415,16 @@ impl PermissionEngine for ModeEngine {
 /// (the latch makes the verdict `Allow` instead).
 fn plan_deny_reason(tool: &str) -> String {
     format!("{tool} is not permitted in plan mode (read-only until the plan is approved).")
+}
+
+/// The prompt shown when the registered plan-entry tool asks to switch the session to read-only
+/// (#431). Names the tool the human is answering for, so a plan review and a plan entry are never
+/// confused in the dialog.
+fn plan_entry_reason() -> String {
+    format!(
+        "{} asks to work read-only until you approve a plan.",
+        ENTER_PLAN_TOOL
+    )
 }
 
 /// The prompt shown when the registered plan-exit tool asks for the plan block under `plan` mode.
@@ -2658,6 +2739,221 @@ mod engine_tests {
             engine.evaluate(&exit_plan(), &ctx()).await,
             Decision::Deny { .. }
         ));
+    }
+
+    fn enter_plan() -> PermissionRequest {
+        // The captured schema takes NO parameters (`additionalProperties: false`,
+        // empty `properties`), so the request carries an empty input.
+        PermissionRequest {
+            call_id: "test-call".into(),
+            tool: ENTER_PLAN_TOOL.into(),
+            input: json!({}),
+        }
+    }
+
+    /// #431 acceptance: in a NON-plan mode, `EnterPlanMode` asks; approving it makes the session
+    /// read-only — a mutation that `default` allowed a moment ago is now refused with the plan-gate
+    /// reason — and the launch's `PermissionMode` never changed. `ExitPlanMode` then asks for the
+    /// plan, and approving THAT restores the mutation. This is the whole point of the tool: plan
+    /// mode is reachable mid-session, without restarting under `--permission-mode plan`.
+    #[tokio::test]
+    async fn enter_plan_asks_and_approval_makes_the_session_read_only() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Default, &[])
+        };
+        // Before entry: default mode allows the edit, and the entry request ASKS (it is never a
+        // silent allow — the human consents to going read-only).
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow
+        );
+        match engine.evaluate(&enter_plan(), &ctx()).await {
+            Decision::Ask { reason } => assert!(
+                reason.contains(ENTER_PLAN_TOOL),
+                "the entry ask must name the tool being approved: {reason}"
+            ),
+            other => panic!("EnterPlanMode must ask, got {other:?}"),
+        }
+        // The human approves entering plan mode.
+        engine.note_permission_answer(&enter_plan(), true);
+        // Read-only is now ON, with the SAME reason the launch-time `plan` mode gives: the entry
+        // path and the launch path converge on one gate.
+        match engine.evaluate(&request("Write"), &ctx()).await {
+            Decision::Deny { reason } => assert!(
+                reason.contains("not permitted in plan mode"),
+                "the post-entry refusal must name the plan gate: {reason}"
+            ),
+            other => panic!("entry must make the session read-only, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                engine.evaluate(&bash("rm -rf /tmp/x"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "a mutating Bash must be refused after entering plan mode"
+        );
+        // …and the exit is now the approval path.
+        assert!(matches!(
+            engine.evaluate(&exit_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        // Approving the plan opens the gate: the same Write runs again.
+        engine.note_permission_answer(&exit_plan(), true);
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+            "approving the plan must restore the mutation"
+        );
+        // The mode itself never transitioned — entry and exit are engine-local, like T-43.
+        assert_eq!(engine.mode, PermissionMode::Default);
+        // An approved plan can be re-planned: entering asks again, and re-entering closes the gate.
+        assert!(matches!(
+            engine.evaluate(&enter_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        engine.note_permission_answer(&enter_plan(), true);
+        assert!(
+            matches!(
+                engine.evaluate(&request("Write"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "re-entering plan mode must close the gate again"
+        );
+        assert_eq!(engine.mode, PermissionMode::Default);
+    }
+
+    /// #431 negative: declining to enter plan mode changes nothing — the session was permissive
+    /// before the ask and stays exactly as permissive after the rejection.
+    #[tokio::test]
+    async fn a_denied_plan_entry_leaves_the_session_as_it_was() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Default, &[])
+        };
+        engine.note_permission_answer(&enter_plan(), false);
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+            "a denied entry must not make the session read-only"
+        );
+        // Entering still asks afterwards — a rejection is not a permanent "no".
+        assert!(matches!(
+            engine.evaluate(&enter_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+    }
+
+    /// #431 negative: the entry gate is keyed on the REQUEST identity, exactly like T-43's latch.
+    /// Approving any other tool never makes the session read-only.
+    #[tokio::test]
+    async fn approving_another_tool_never_enters_plan_mode() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Default, &[])
+        };
+        engine.note_permission_answer(&request("Write"), true);
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+            "a Write approval must not enter plan mode"
+        );
+    }
+
+    /// #431: an explicit `Deny` still wins over the entry ask (§3.4).
+    #[tokio::test]
+    async fn explicit_deny_beats_the_plan_entry_ask() {
+        let engine = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_DENY", ENTER_PLAN_TOOL);
+            let e = engine_from_env(PermissionMode::Default, &[]);
+            std::env::remove_var("JACK_PERM_DENY");
+            e
+        };
+        assert!(matches!(
+            engine.evaluate(&enter_plan(), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// #431: entering twice is a no-op, not a second latch — in `plan` mode the entry asks while
+    /// the plan is unapproved (the human can still be asked; the answer cannot open the gate) and
+    /// once the plan IS approved the entry asks again so the session can be re-planned.
+    #[tokio::test]
+    async fn entering_plan_mode_inside_plan_mode_neither_opens_nor_double_latches() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Plan, &[])
+        };
+        // Already read-only: the launch said so. Mutations are refused.
+        assert!(matches!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+        // Entering asks — the human is consenting to the same posture they are already in.
+        assert!(matches!(
+            engine.evaluate(&enter_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        // …and approving the ENTRY does not approve a plan: the session stays read-only. This is
+        // the decisive anti-confusion assertion — the two asks are different events.
+        engine.note_permission_answer(&enter_plan(), true);
+        assert!(
+            matches!(
+                engine.evaluate(&request("Write"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "approving the ENTRY must never approve a plan"
+        );
+        // The exit still asks, and only its approval opens the gate.
+        assert!(matches!(
+            engine.evaluate(&exit_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        engine.note_permission_answer(&exit_plan(), true);
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow
+        );
+    }
+
+    /// #431: `bypassPermissions` is allow-all for the entry request too — the bypass short-circuit
+    /// precedes every ask, so a bypassed session is never made read-only by this tool.
+    #[tokio::test]
+    async fn bypass_mode_never_asks_for_plan_entry() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::BypassPermissions, &[])
+        };
+        assert_eq!(
+            engine.evaluate(&enter_plan(), &ctx()).await,
+            Decision::Allow,
+            "bypass must not gate the entry request"
+        );
+    }
+
+    /// #431, through the REAL runtime: the registered `EnterPlanMode` resolves in the default set,
+    /// so a model-emitted call reaches the engine (an unregistered name would be refused as
+    /// "No such tool available" before any verdict). Non-interactively there is no approver, so the
+    /// ask fails closed and the call never executes — the read-only gate is only ever opened by a
+    /// human.
+    #[tokio::test]
+    async fn the_registered_enter_plan_resolves_and_fails_closed_without_an_approver() {
+        let engine = {
+            let _guard = env_guard();
+            Arc::new(engine_from_env(PermissionMode::Default, &[]))
+        };
+        let runtime = jack_tools::ToolRuntime::new(
+            jack_tools::default_set(),
+            engine,
+            PathBuf::from("/w"),
+            WorkspaceTrust::Trusted,
+        );
+        let outcome = runtime.invoke(ENTER_PLAN_TOOL, json!({}), &tool_ctx()).await;
+        assert!(
+            matches!(outcome, jack_tools::Outcome::Denied { .. }),
+            "an unapproved entry ask must fail closed, got {outcome:?}"
+        );
     }
 
     fn tool_ctx() -> jack_tools::ToolContext {

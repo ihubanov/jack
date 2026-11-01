@@ -82,6 +82,7 @@ impl PermissionDialog {
         match req.tool.as_str() {
             "Write" | "Edit" | "MultiEdit" => Self::write_like(req),
             "Bash" => Self::bash(req),
+            "EnterPlanMode" => Self::plan_enter(req),
             "ExitPlanMode" => Self::plan_exit(req),
             _ => Self::generic(req),
         }
@@ -262,6 +263,29 @@ impl PermissionDialog {
             title: "Plan".to_string(),
             body,
             question: "Do you want to approve this plan and start implementing?".to_string(),
+            options: vec!["1. Yes".to_string(), "2. No".to_string()],
+            footer: "Esc to cancel · Tab to amend".to_string(),
+        }
+    }
+
+    /// The **plan-entry** question (#431). `EnterPlanMode` takes no parameters, so there is nothing
+    /// to preview: the body states what approving does (the session becomes read-only until a plan
+    /// is approved) and why it is being asked (the engine's own reason). Declared as Jack's own
+    /// voice — the reference's entry dialog copy is unobserved, so nothing observed is claimed.
+    fn plan_enter(req: &PermissionRequest) -> Self {
+        let mut body = Vec::new();
+        let reason = req.reason.trim();
+        if !reason.is_empty() {
+            body.push(format!("  {reason}"));
+        }
+        body.push(String::new());
+        body.push("  Jack will read and search only; edits and mutating commands are".to_string());
+        body.push("  refused until you approve a plan with ExitPlanMode.".to_string());
+        Self {
+            header: "● EnterPlanMode".to_string(),
+            title: "Plan mode".to_string(),
+            body,
+            question: "Do you want to plan first, in read-only mode?".to_string(),
             options: vec!["1. Yes".to_string(), "2. No".to_string()],
             footer: "Esc to cancel · Tab to amend".to_string(),
         }
@@ -540,6 +564,47 @@ mod tests {
         assert_eq!(d.question, "Do you want to proceed?");
         assert_eq!(d.options, vec!["1. Yes", "2. No"]);
         // with no allow-always, choice 2 is deny, not allow-always.
+        assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #431: the plan-ENTRY ask has its own frame — it is not the generic `● EnterPlanMode(…)`
+    /// dump, and it must not inherit the exit's "approve this plan" question (there is no plan yet:
+    /// the tool takes no parameters). It states what approving does and offers the same one-shot
+    /// yes/no, since there is no rule to allow-always.
+    #[test]
+    fn plan_enter_dialog_asks_for_read_only_mode_and_has_no_plan_to_preview() {
+        let req = PermissionRequest {
+            call_id: "e1".into(),
+            tool: "EnterPlanMode".into(),
+            input: json!({}),
+            reason: "EnterPlanMode asks to work read-only until you approve a plan.".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.header, "● EnterPlanMode");
+        assert_eq!(d.title, "Plan mode");
+        assert!(
+            d.body.iter().any(|l| l.contains("read-only")),
+            "the entry dialog must state the read-only posture: {:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.contains("ExitPlanMode")),
+            "the entry dialog must name how the plan is approved: {:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.contains(req.reason.as_str())),
+            "the engine's own reason is shown, not discarded: {:?}",
+            d.body
+        );
+        assert!(
+            !d.question.contains("approve this plan"),
+            "entering must not ask to approve a plan that does not exist yet: {}",
+            d.question
+        );
+        assert!(!d.has_allow_always(), "there is no rule to allow-always");
+        assert_eq!(d.options, vec!["1. Yes", "2. No"]);
+        assert_eq!(d.resolve(1), PermissionDecision::Allow);
         assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
     }
 

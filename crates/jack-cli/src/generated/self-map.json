@@ -922,6 +922,7 @@
         "Glob",
         "Grep",
         "TodoWrite",
+        "EnterPlanMode",
         "ExitPlanMode",
         "AskUserQuestion",
         "Agent",
@@ -954,6 +955,12 @@
           "kind": "builtin",
           "name": "Edit",
           "summary": "Performs exact string replacements in files."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "EnterPlanMode",
+          "summary": "Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where "
         },
         {
           "eager": true,
