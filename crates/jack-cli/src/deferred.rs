@@ -340,15 +340,11 @@ mod tests {
         set
     }
 
-    /// The catalogue a DEFAULT build advertises: `defs()` minus anything this build does not
-    /// compile. `Grep` is the measured case — `EAGER_CORE` names it unconditionally, the
-    /// `grep-tool` feature is off by default, so a default build pools nothing under that name
-    /// and must not claim it (#341).
-    fn advertised_defs() -> Vec<ToolDefinition> {
+    /// The catalogue a DEFAULT build advertises for this test's `defs()` — which never contained
+    /// `Grep`, exactly as a build without `grep-tool` does not. Named so the #341 test that needs
+    /// an un-offered `EAGER_CORE` name says where it comes from.
+    fn default_build_catalogue() -> Vec<ToolDefinition> {
         defs()
-            .into_iter()
-            .filter(|def| def.name != "Grep")
-            .collect()
     }
 
     fn ctx() -> ToolContext {
@@ -650,19 +646,15 @@ mod tests {
     #[tokio::test]
     async fn the_debug_claim_names_exactly_the_tools_the_request_carries() {
         let sink = debug_sink();
-        let mark = sink
-            .lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
 
-        // The catalogue a DEFAULT build advertises: `EAGER_CORE` minus the tools it does not
-        // compile (`Grep`, behind `grep-tool`), plus the pooled tool the test registers.
-        let catalogue = advertised_defs();
+        // The catalogue a DEFAULT build advertises. `defs()` has no `Grep` — the name `EAGER_CORE`
+        // lists unconditionally and a build without `grep-tool` never registers, which is precisely
+        // the case the old `loaded = policy.eager` seeding got wrong.
+        let catalogue = default_build_catalogue();
         let mut set = tool_set();
         let selector = arm_with(&mut set, &catalogue, None);
         // The re-advertise + sync every launch path performs after arming.
-        let final_catalogue = advertised_defs();
+        let final_catalogue = default_build_catalogue();
         sync_catalogue(&selector, &final_catalogue);
 
         let sel = selector.begin_turn(1, "summarize the weather").await;
@@ -679,33 +671,49 @@ mod tests {
             "precondition: this build has no Grep, so the request cannot carry it: {request:?}"
         );
 
+        // Select by SHAPE, not by recency: the debug sink is process-global and other tests in
+        // this binary `begin_turn` concurrently, so "the last preload line" could belong to
+        // another test. This catalogue pools exactly one tool (`pdf_merge`), so one stub, and its
+        // eager set differs from every other test's — that combination is this test's alone.
         let lines = sink
             .lines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let claimed = lines[mark.min(lines.len())..]
+        let matching: Vec<&String> = lines
             .iter()
-            .rev()
-            .find(|line| line.starts_with("tool-preload ") && line.contains("loaded=["))
-            .and_then(|line| {
-                let start = line.find("loaded=[")? + "loaded=[".len();
-                let end = line[start..].find(']')? + start;
-                Some(
-                    line[start..end]
-                        .split(',')
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .collect::<BTreeSet<String>>(),
-                )
-            })
-            .expect("the --debug preload line is written for the turn");
-
-        let carried: BTreeSet<String> = request.iter().map(|n| (*n).to_string()).collect();
-        assert_eq!(
-            claimed, carried,
-            "#341: the --debug line claims a preloaded set the request does not carry. \
-             claimed={claimed:?} carried={carried:?}"
+            .filter(|line| line.starts_with("tool-preload ") && line.contains("stubs=1"))
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "the --debug preload line is not written for the turn: {lines:#?}"
+        );
+        let mut checked = 0usize;
+        for line in matching {
+            let start = line
+                .find("loaded=[")
+                .expect("a preload line carries loaded=[")
+                + "loaded=[".len();
+            let end = line[start..].find(']').expect("loaded=[ is closed") + start;
+            let claimed: BTreeSet<String> = line[start..end]
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect();
+            // Only this test's session produced a one-stub line with no `pdf_merge` loaded.
+            if claimed.contains("pdf_merge") {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                claimed, carried,
+                "#341: the --debug line claims a preloaded set the request does not carry. \
+                 claimed={claimed:?} carried={carried:?}"
+            );
+        }
+        assert!(
+            checked > 0,
+            "no preload line measured: the shape filter found none of this test's lines: {matching:#?}"
         );
     }
 
