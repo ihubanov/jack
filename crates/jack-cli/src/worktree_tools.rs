@@ -76,11 +76,16 @@ pub struct WorktreeSession {
 
 impl std::fmt::Debug for WorktreeSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `try_lock`, never `lock`: a formatter runs from anywhere (a panic message, a test
+        // failure while the guard is held), and a blocking `lock` there would self-deadlock — a
+        // `std::sync::Mutex` is not reentrant.
+        let active = self
+            .active
+            .try_lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true);
         f.debug_struct("WorktreeSession")
-            .field(
-                "active",
-                &self.active.lock().map(|g| g.is_some()).unwrap_or(false),
-            )
+            .field("active", &active)
             .finish()
     }
 }
