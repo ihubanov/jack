@@ -2,7 +2,8 @@
 
 **Jack** is a local-first agentic coding CLI. It runs a self-hosted assistant that drives **local
 LLM endpoints** — a vLLM server or any OpenAI-compatible gateway. Your model runs where you run,
-and no hosted API key is required. It is written in **Rust** and ships as a single static binary.
+and no hosted API key is required. It is written in **Rust** and ships as a single native
+binary — statically linked on Linux, and linked against the system C library on macOS.
 
 Three ideas define Jack's design:
 
@@ -10,8 +11,8 @@ Three ideas define Jack's design:
   does not need a hosted API key to work.
 - **A harness that remembers.** Jack pairs the terminal session with a built-in **memory and
   learning layer** backed by [SAGE](https://github.com/l33tdawg/sage) — persistent recall, record,
-  fitness, and a curator that keeps what it learns. Jack gets better at your work over time instead
-  of starting cold every session.
+  per-task reflection, and a task board. Jack recalls earlier work instead of starting cold every
+  session.
 - **A complete agentic surface.** Tools, skills, sub-agents, teams, hooks, MCP servers, a
   scriptable headless mode, and an interactive TUI — the whole harness, in one binary.
 
@@ -66,6 +67,20 @@ deps' own 1.86 is why the plain floor sits one above it.
 
 Release builds publish a musl-static tarball (`jack-<version>-linux-x64.tar.gz`) with an
 `install.sh`; unpack the tarball and run that script to install.
+
+**Platforms.** Linux x86-64 is the only artifact published to the release registry today. CI also
+builds a macOS arm64 tarball (`jack-<version>-macos-arm64.tar.gz`), which the same `install.sh`
+installs from an unpacked artifact, and the Windows workflow produces a
+`jack-windows-<arch>.zip` with `install.ps1`. Neither is uploaded to the release registry: install
+one from an artifact you built or downloaded yourself. Windows support covers build and install
+only for now — supply an OpenAI-compatible model endpoint, and note that the bundled judge is not
+part of the Windows artifact yet.
+
+## Security
+
+The `jack-sandbox` crate implements and tests a Linux confinement backend (namespaces, Landlock,
+seccomp), but no production path applies it yet: the shell tool and every other spawned command
+run **unconfined**. Do not rely on sandboxing today.
 
 ## Read in this order
 
