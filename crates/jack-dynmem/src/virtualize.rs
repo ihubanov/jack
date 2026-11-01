@@ -34,8 +34,12 @@ pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 /// fold and across a long session the request does not add up turn on turn.
 pub const DEFAULT_BUDGET: usize = DEFAULT_CONTEXT_WINDOW / 2;
 
-/// The verbatim tail is capped at this many messages — the secondary ceiling that keeps a burst of
-/// tool traffic from refilling the window.
+/// The **minimum** number of recent messages the verbatim tail keeps (#434). This is a floor, not
+/// the binding bound: the tail is sized by [`DEFAULT_TOKEN_CAP`], and only a burst of *tiny*
+/// messages (a tool loop that reads one line at a time) can hit this count before the token cap.
+/// Before #434 it was the ceiling, which fixed the tail at 16-17 messages and made every long turn
+/// forget its own recent rounds; the `#333`/`#339` protection had to fight it instead of extending
+/// past it.
 pub const DEFAULT_TAIL: usize = 16;
 
 /// Dense/sparse transcript recall depth (tier A).
@@ -58,16 +62,19 @@ pub const DEFAULT_TOKEN_CAP: usize = DEFAULT_CONTEXT_WINDOW / 4;
 /// A chunk shorter than this is not worth storing — the operator's `min-chunk 16 chars`.
 pub const MIN_CHUNK_CHARS: usize = 16;
 
-/// The fold's three knobs, so the trigger (`budget`), the count ceiling (`tail_count`) and the
+/// The fold's three knobs, so the trigger (`budget`), the count **floor** (`tail_count`) and the
 /// **hard token cap** (`tail_token_cap`) travel together. [`Default`] is the shipped policy
 /// ([`DEFAULT_BUDGET`]/[`DEFAULT_TAIL`]/[`DEFAULT_TOKEN_CAP`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldLimits {
     /// History tokens above which the fold engages ([`DEFAULT_BUDGET`]).
     pub budget: usize,
-    /// The verbatim tail's message-count ceiling ([`DEFAULT_TAIL`]).
+    /// The verbatim tail's message-count **floor** ([`DEFAULT_TAIL`]): the tail keeps at least this
+    /// many recent messages. Not a ceiling — the tail may hold many more when the token cap allows
+    /// it, which is what makes the bound a token bound (#434). When `tail_token_cap` is `0` (the
+    /// token bound disabled) this count *is* the bound, as it was before #434.
     pub tail_count: usize,
-    /// The verbatim tail's **token** ceiling (#220) — the hard cap the count ceiling alone cannot
+    /// The verbatim tail's **token** ceiling (§220) — the hard cap the count alone cannot
     /// enforce, because a handful of tool results can carry most of the window. Derived from the
     /// context window by [`FoldLimits::for_window`] (`window / 4`). `0` disables the token trim.
     pub tail_token_cap: usize,
@@ -82,8 +89,9 @@ impl FoldLimits {
     ///
     /// The cross-turn bound is unchanged: whatever the window, the request after a fold is the
     /// recalled attachment plus at most a quarter-window tail, so a long session does not add up
-    /// turn on turn. The count ceiling ([`DEFAULT_TAIL`]) is a message bound, not a token one, and
-    /// does not scale.
+    /// turn on turn. The count ([`DEFAULT_TAIL`]) is a message **floor**, not a token bound, and
+    /// the token cap is the bound that binds (#434) — so a tail of many small rounds grows to the
+    /// cap instead of being cut at 16 messages.
     #[must_use]
     pub fn for_window(window: usize) -> Self {
         let window = if window == 0 {
@@ -612,6 +620,12 @@ pub struct FoldCache<T> {
     cues: HashMap<ThreadKey, String>,
     /// How many folds this thread has performed — the `#<n>` in the debug FOLD line (#225).
     folds: HashMap<ThreadKey, usize>,
+    /// The **fold boundary** this thread is anchored to (#434): the index in the live transcript
+    /// where the verbatim tail starts, and the transcript length when it was set. The boundary is
+    /// reused while the tail it defines stays under the fold budget, so a long tool loop folds far
+    /// rarer than it steps and consecutive requests share one prefix. A transcript that shrank
+    /// below the recorded length (a rewrite, never an append) invalidates the anchor.
+    tail_anchors: HashMap<ThreadKey, (usize, usize)>,
     /// The ids of the pin-sourced items rendered into `prefixes` (#303 S4). The same-turn pin
     /// delta is `current pins − this set`, so the delta is derived from the same prefix build.
     pin_ids: HashMap<ThreadKey, Vec<String>>,
@@ -631,6 +645,7 @@ impl<T> FoldCache<T> {
             prefixes: HashMap::new(),
             cues: HashMap::new(),
             folds: HashMap::new(),
+            tail_anchors: HashMap::new(),
             pin_ids: HashMap::new(),
         }
     }
@@ -644,6 +659,21 @@ impl<T> FoldCache<T> {
     /// Record one performed fold for `thread`. Returns `true` once the entry is stored.
     pub fn note_fold(&mut self, thread: &ThreadKey) -> bool {
         *self.folds.entry(thread.clone()).or_insert(0) += 1;
+        true
+    }
+
+    /// The fold boundary anchored for `thread` (#434): `(cut, history_len)`, where `cut` is the
+    /// index in the live transcript where the verbatim tail starts. `None` for a thread that has
+    /// not folded.
+    #[must_use]
+    pub fn tail_anchor(&self, thread: &ThreadKey) -> Option<(usize, usize)> {
+        self.tail_anchors.get(thread).copied()
+    }
+
+    /// Anchor `thread`'s fold boundary at `cut` in a transcript of `history_len` messages (#434).
+    /// Returns `true` once the entry is stored.
+    pub fn set_tail_anchor(&mut self, thread: &ThreadKey, cut: usize, history_len: usize) -> bool {
+        self.tail_anchors.insert(thread.clone(), (cut, history_len));
         true
     }
 
@@ -690,6 +720,7 @@ impl<T> FoldCache<T> {
         self.prefixes.remove(thread);
         self.cues.remove(thread);
         self.folds.remove(thread);
+        self.tail_anchors.remove(thread);
         self.pin_ids.remove(thread);
     }
 }
@@ -815,7 +846,17 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
 ) -> (Vec<T>, Vec<T>) {
     let n = messages.len();
     let keep = keep_tail.min(n);
-    let mut cut = n - keep;
+    split_at_safe(messages, n - keep)
+}
+
+/// [`split_tail_safe`] from an explicit **cut index** instead of a kept count — the shape #434
+/// needs, because the tail's start is now chosen by the token cap (it may hold hundreds of small
+/// rounds, so a count cannot name it). The three corrections are identical: they only ever move
+/// the cut **left**, so `messages[..cut]` and `messages[cut..]` are always a superset-safe split
+/// of the count cut, and every invariant holds for whatever boundary the caller passes.
+#[must_use]
+pub fn split_at_safe<T: HistoryItem + Clone>(messages: &[T], cut: usize) -> (Vec<T>, Vec<T>) {
+    let mut cut = cut.min(messages.len());
 
     // (1) Keep the final user turn (the newest user-side input) in the tail.
     if let Some(last_user) = messages.iter().rposition(|m| m.is_user_turn()) {
@@ -854,6 +895,48 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
     }
 
     (messages[..cut].to_vec(), messages[cut..].to_vec())
+}
+
+/// The index where a **token-bounded** verbatim tail starts: walking from the end, the earliest
+/// boundary whose suffix sums to at most `cap` ([`FoldLimits::tail_token_cap`]). Always keeps the
+/// final item, even when it alone exceeds the cap — a later trim has the real floor
+/// ([`trim_tail_to_cap`]'s `#333`/`#339` protection), and an empty tail is never a request.
+///
+/// `0` when the whole history fits in the cap (nothing to trim) and when `cap == 0` (the token
+/// bound is disabled).
+#[must_use]
+pub fn tail_cut_for_tokens<T>(messages: &[T], cap: usize, estimate: impl Fn(&T) -> usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cut = messages.len();
+    let mut total = 0usize;
+    while cut > 0 {
+        let next = total.saturating_add(estimate(&messages[cut - 1]));
+        if next > cap {
+            break;
+        }
+        total = next;
+        cut -= 1;
+    }
+    cut
+}
+
+/// The **natural** fold boundary (#434): the largest suffix within the token cap, but never fewer
+/// than `limits.tail_count` messages. Taking the `min` of the two indices picks the *earlier* start
+/// — the larger tail — so the token cap decides the size and the message count is only a floor.
+/// With the token cap disabled (`0`) the count is the bound, exactly as before #434, which is what
+/// the fixtures that dial `tail_count` explicitly rely on.
+fn natural_cut<T: HistoryItem>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    let floor = history.len().saturating_sub(limits.tail_count);
+    if limits.tail_token_cap == 0 {
+        return floor;
+    }
+    tail_cut_for_tokens(history, limits.tail_token_cap, estimate).min(floor)
 }
 
 /// Enforce the tail's **hard token cap** (#220; `window / 4` by [`FoldLimits::for_window`]) by
@@ -932,16 +1015,16 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
 }
 
 /// The token count of the verbatim tail a fold would keep — measured with the caller's ruler, on
-/// the same [`split_tail_safe`] cut [`fold_history`] uses. Diagnostic input for the re-fold witness
-/// line; never a trigger by itself.
+/// the same [`natural_cut`] boundary [`fold_history`] uses. Diagnostic input for the re-fold
+/// witness line; never a trigger by itself.
 #[must_use]
 pub fn tail_token_count<T: HistoryItem + Clone>(
     history: &[T],
     limits: FoldLimits,
     estimate: impl Fn(&T) -> usize,
 ) -> usize {
-    let (_, tail) = split_tail_safe(history, limits.tail_count);
-    tail.iter().map(estimate).sum()
+    let (_, tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
+    tail.iter().map(&estimate).sum()
 }
 
 /// Whether the verbatim tail has to lose items to the **token cap** — the sole trigger for
@@ -954,8 +1037,8 @@ pub fn tail_overflows<T: HistoryItem + Clone>(
     limits: FoldLimits,
     estimate: impl Fn(&T) -> usize,
 ) -> bool {
-    let (_, mut tail) = split_tail_safe(history, limits.tail_count);
-    trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate) > 0
+    let (_, mut tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
+    trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate) > 0
 }
 
 /// The token count of the tail a fold will **actually keep** — the same cut and trim
@@ -970,7 +1053,7 @@ pub fn kept_tail_tokens<T: HistoryItem + Clone>(
     limits: FoldLimits,
     estimate: impl Fn(&T) -> usize,
 ) -> usize {
-    let (_, mut tail) = split_tail_safe(history, limits.tail_count);
+    let (_, mut tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
     let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
     tail.iter().map(estimate).sum()
 }
@@ -981,6 +1064,17 @@ pub enum FoldOutcome<T> {
     /// The history is returned **unchanged**: below the budget (byte-identical to today), recall
     /// returned nothing to replace `older` with (invariant 3), or the tail already holds everything.
     Unchanged(Vec<T>),
+    /// A **continuing** fold (#434): the thread already has a boundary and a prefix, and the tail
+    /// it defines is still within the fold budget, so nothing was re-cut and recall was not re-run.
+    /// The request is `[prefix, ...tail]` exactly like [`FoldOutcome::Folded`], but this is not a
+    /// new fold: the caller must not count it, log it, or judge it — folds stay far rarer than
+    /// steps, and the stable prefix keeps the provider's prompt cache hot.
+    Continued {
+        /// The stable attachment (the cache's own bytes).
+        prefix: T,
+        /// The recent turns kept verbatim, growing with each step.
+        tail: Vec<T>,
+    },
     /// The history is folded to `[prefix, ...tail]`, where `prefix` is the stable recalled-memory
     /// attachment (reused verbatim between folds).
     Folded {
@@ -989,6 +1083,88 @@ pub enum FoldOutcome<T> {
         /// The recent turns kept verbatim, led by the live ask (#337).
         tail: Vec<T>,
     },
+}
+
+/// The fold decision a caller can take **before** rebuilding recall (#434): the boundary this
+/// request will fold at and whether that is a new fold. [`fold_history`] takes the same decision,
+/// so the recall the caller builds and the fold that consumes it cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldPlan {
+    /// Index in the live transcript where the verbatim tail starts.
+    pub cut: usize,
+    /// A **new** fold: the caller must rebuild recall, and the fold is counted, logged and judged.
+    pub engage: bool,
+    /// This plan **continues** the thread's existing fold (same boundary, same cached prefix).
+    pub continued: bool,
+    /// Tokens in the tail this plan keeps, measured with the caller's ruler — before any cap trim.
+    pub tail_tokens: usize,
+}
+
+/// The shared fold decision: reuse the anchored boundary while the tail it defines stays within the
+/// fold budget; otherwise cut afresh. Requires the anchored boundary to be valid for this transcript
+/// (never past its end, never recorded for a longer transcript than this one) and a cached prefix to
+/// continue against.
+fn compute_plan<T: HistoryItem>(
+    history: &[T],
+    limits: FoldLimits,
+    cache: &FoldCache<T>,
+    thread: &ThreadKey,
+    estimate: impl Fn(&T) -> usize,
+) -> FoldPlan {
+    let n = history.len();
+    // The anchored tail may regrow to **three quarters** of the budget before the next fold. The
+    // last quarter is headroom for what `request_messages` appends after the fold — the recalled
+    // prefix, the read ledger and the memory blocks — so the emitted request stays under the budget
+    // while the fold still runs far rarer than the steps do.
+    let regrow_limit = limits.budget - limits.budget / 4;
+    if let Some((cut, len)) = cache.tail_anchor(thread) {
+        if len <= n && cut <= n && cache.stable_prefix(thread).is_some() {
+            let tail_tokens: usize = history[cut..].iter().map(&estimate).sum();
+            if tail_tokens <= regrow_limit {
+                return FoldPlan {
+                    cut,
+                    engage: false,
+                    continued: true,
+                    tail_tokens,
+                };
+            }
+        }
+    }
+    let cut = natural_cut(history, limits, &estimate);
+    FoldPlan {
+        cut,
+        engage: true,
+        continued: false,
+        tail_tokens: history[cut..].iter().map(&estimate).sum(),
+    }
+}
+
+/// [`compute_plan`], public (#434): the caller consults it to decide whether this request must
+/// rebuild recall. It reports a plan even below the fold budget (the caller gates on that first).
+#[must_use]
+pub fn plan_fold<T: HistoryItem>(
+    thread: &ThreadKey,
+    history: &[T],
+    limits: FoldLimits,
+    cache: &FoldCache<T>,
+    estimate: impl Fn(&T) -> usize,
+) -> FoldPlan {
+    compute_plan(history, limits, cache, thread, estimate)
+}
+
+/// #337/#417: put the live ask at the head of the folded tail, verbatim and once — see the long
+/// rationale in [`fold_history`]. A **results-bearing** ask is left where it is, because hoisting
+/// it would carry its `tool_result` blocks above the `tool_use` that answers them.
+fn pin_live_ask<T: HistoryItem + Clone>(history: &[T], mut tail: Vec<T>) -> Vec<T> {
+    let pinned_ask = live_ask_index(history)
+        .map(|idx| history[idx].clone())
+        .filter(|ask| ask.tool_result_ids().is_empty());
+    if let Some(ask) = pinned_ask {
+        let ask_text = ask.user_text().trim().to_string();
+        tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
+        tail.insert(0, ask);
+    }
+    tail
 }
 
 /// Compose the fold: given the history, its token count, the budget/tail knobs, an optional freshly
@@ -1027,11 +1203,29 @@ pub fn fold_history<T: HistoryItem + Clone>(
         // No cue → no recall → nothing to fold against.
         return FoldOutcome::Unchanged(history.to_vec());
     }
-    let (older, mut tail) = split_tail_safe(history, limits.tail_count);
-    // #220's hard cap: the count ceiling alone lets a few large tool results carry most of the
+    let plan = compute_plan(history, limits, cache, thread, &estimate);
+    if plan.continued {
+        // #434: a continuing fold — the boundary and the prefix are unchanged, the tail has only
+        // grown with the last steps. No re-cut, no cap trim, no recall. This is the arm that makes
+        // folds far rarer than steps: the request is `[prefix, ...tail]` and stays under the fold
+        // budget until the tail outgrows it, then the next request re-cuts.
+        let Some(chosen) = cache.stable_prefix(thread).cloned() else {
+            return FoldOutcome::Unchanged(history.to_vec());
+        };
+        let tail = pin_live_ask(history, history[plan.cut..].to_vec());
+        return FoldOutcome::Continued {
+            prefix: chosen,
+            tail,
+        };
+    }
+    let (older, mut tail) = split_at_safe(history, plan.cut);
+    // #220's hard cap: the count floor alone lets a few large tool results carry most of the
     // window, so the verbatim tail is also bounded by tokens.
-    let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate);
-    if older.is_empty() {
+    let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+    // #434: with a token-bounded cut `older` is empty whenever the whole history fits the cap, but
+    // the trim may still have released rounds — fold whenever *either* removed something. The old
+    // `older.is_empty()` test refused exactly the shape the token cut now produces.
+    if older.is_empty() && trimmed == 0 {
         return FoldOutcome::Unchanged(history.to_vec());
     }
     let cached = cache.stable_prefix(thread).cloned();
@@ -1069,14 +1263,12 @@ pub fn fold_history<T: HistoryItem + Clone>(
     // `tool_result` above the call that answers it: the request reads as an answer to a call the
     // model never made. The message is the tail's final item and keeps its text, so leaving it in
     // place keeps the ask visible with the pair whole.
-    let pinned_ask = live_ask_index(history)
-        .map(|idx| history[idx].clone())
-        .filter(|ask| ask.tool_result_ids().is_empty());
-    if let Some(ask) = pinned_ask {
-        let ask_text = ask.user_text().trim().to_string();
-        tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
-        tail.insert(0, ask);
-    }
+    let tail = pin_live_ask(history, tail);
+    // #434: anchor the boundary this fold established at its **post-trim** position (`older.len()`
+    // after `split_at_safe`'s corrections, plus the items the cap released). A transcript that only
+    // appends keeps this boundary valid; the next request continues from it until the tail outgrows
+    // the budget.
+    cache.set_tail_anchor(thread, older.len() + trimmed, history.len());
     // #225: count the fold so the debug FOLD line can number it.
     cache.note_fold(thread);
     FoldOutcome::Folded {
@@ -1478,6 +1670,112 @@ mod tests {
         ThreadKey::main("sess-1")
     }
 
+    /// 200 unique `'static` tool ids for the long-loop fixtures (`HistoryItem` borrows `&'static
+    /// str`; a test may leak 200 tiny strings).
+    fn ids() -> Vec<&'static str> {
+        (0..200)
+            .map(|i| &*Box::leak(format!("r{i}").into_boxed_str()))
+            .collect()
+    }
+
+    /// #434: the tail is bounded by **tokens**, not by a message count. Forty 1,000-token reads
+    /// with a 20,000-token cap keep ~20 rounds (~40 messages) — the count floor of 16 messages,
+    /// which used to be the ceiling and the live defect (`tail=17` at every fold), is nowhere near
+    /// what the token cap allows, and the kept tail lands near the cap.
+    #[test]
+    fn the_tail_is_bounded_by_tokens_not_a_message_count() {
+        let ids = ids();
+        let mut history = vec![TItem::UserText("read every report and write one summary")];
+        for &id in ids.iter().take(40) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        history.push(TItem::UserText("write the summary now"));
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 1_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 20_000,
+            tail_count: 16,
+            tail_token_cap: 20_000,
+        };
+        // A count cut would keep 16 messages (~8k tokens); the token cut keeps twice the cap's
+        // worth of rounds, and the kept tail sits near the cap.
+        let (_, tail) = split_at_safe(&history, natural_cut(&history, limits, estimate));
+        assert!(
+            tail.len() > 16,
+            "the token cap must keep more than the old 16-message ceiling (got {})",
+            tail.len()
+        );
+        let kept = kept_tail_tokens(&history, limits, estimate);
+        assert!(
+            kept >= 16_000,
+            "the kept tail must sit near the 20k cap (got {kept})"
+        );
+        assert!(
+            kept <= 20_000 + 5 * 1_000,
+            "and never exceed the cap plus the five-round read window (got {kept})"
+        );
+    }
+
+    /// #434: once past the budget a long tool loop folds **far rarer than it steps** — the anchored
+    /// boundary is reused while the tail it defines regrows to three-quarters of the budget, so
+    /// consecutive requests share one prefix and the provider's prompt cache holds.
+    #[test]
+    fn a_long_tool_loop_folds_far_rarer_than_it_steps() {
+        let ids = ids();
+        let limits = FoldLimits {
+            budget: 20_000,
+            tail_count: 16,
+            tail_token_cap: 8_000,
+        };
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 1_000,
+            _ => 1,
+        };
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let mut history = vec![TItem::UserText("keep working the reports")];
+        let (mut folded, mut continued, mut unchanged) = (0, 0, 0);
+        for &id in ids.iter().take(30) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+            let tokens = history.iter().map(&estimate).sum::<usize>();
+            match fold_history(
+                &main_thread(),
+                &history,
+                tokens,
+                limits,
+                estimate,
+                Some(TItem::AssistantText("recalled")),
+                &mut cache,
+            ) {
+                FoldOutcome::Folded { .. } => folded += 1,
+                FoldOutcome::Continued { .. } => continued += 1,
+                FoldOutcome::Unchanged(_) => unchanged += 1,
+            }
+        }
+        let steps = folded + continued + unchanged;
+        assert_eq!(steps, 30);
+        assert!(
+            folded >= 1,
+            "the loop must fold at least once (folded={folded}, continued={continued})"
+        );
+        assert!(
+            folded * 3 < steps,
+            "folds must be far rarer than steps (folded={folded}, steps={steps})"
+        );
+        assert!(
+            continued > folded,
+            "most steps continue the same fold (folded={folded}, continued={continued})"
+        );
+        assert_eq!(
+            cache.folds(&main_thread()),
+            folded,
+            "the counter counts real folds only"
+        );
+    }
+
     /// A fold at `budget`/`tail_count` with the token trim off — the behaviour the policy tests
     /// below assert independently of the #220 hard cap.
     fn limits(budget: usize, tail_count: usize) -> FoldLimits {
@@ -1732,10 +2030,15 @@ mod tests {
             history.push(TItem::ToolResult(id));
         }
         // 2,500 tokens per read: the eight-round turn is ~20k, the working set the live turn held.
+        // The twenty settled rounds before it carry 25k each under the same ruler, so the
+        // transcript genuinely stands past the budget once the fold measures it — #434 sizes the
+        // cut by tokens, and a history that fits the cap in full is kept whole by design.
         let estimate = |m: &TItem| match m {
             TItem::ToolResult(_) => 2_500,
+            TItem::AssistantText("settled work") => 25_000,
             _ => 1,
         };
+        let history_tokens: usize = history.iter().map(estimate).sum();
         let window_limits = FoldLimits::default();
         assert!(
             !tail_overflows(&history, window_limits, estimate),
@@ -1748,7 +2051,7 @@ mod tests {
         match fold_history(
             &main_thread(),
             &history,
-            1_000_000,
+            history_tokens,
             window_limits,
             estimate,
             Some(TItem::AssistantText("attachment")),
@@ -1779,9 +2082,11 @@ mod tests {
     }
 
     /// #385: whatever the window, the request must not add up turn on turn. Twenty turns of a long
-    /// session — each carrying a 4k-token tool round — fold to a request bounded by the tail, not
-    /// by the transcript: once the fold engages, the size does not grow with the turn number. This
-    /// is the operator's standing bound, and it is the arm a "pin the whole turn" fix would red.
+    /// session — each carrying a 4k-token tool round — fold to a request bounded by the fold
+    /// budget, not by the transcript: once the fold engages, the size is periodic and shows no
+    /// upward drift with the turn number (#434 lets the tail regrow between cuts so folds stay
+    /// rare). This is the operator's standing bound, and it is the arm a "pin the whole turn" fix
+    /// would red.
     #[test]
     fn a_twenty_turn_session_does_not_grow_turn_on_turn() {
         const IDS: [&str; 20] = [
@@ -1817,6 +2122,12 @@ mod tests {
                     estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
                     true,
                 ),
+                // A continuing fold (#434) is the same `[prefix, ...tail]` request but is not a
+                // new fold: it must not count toward `first_folded`.
+                FoldOutcome::Continued { prefix, tail } => (
+                    estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
+                    false,
+                ),
                 FoldOutcome::Unchanged(items) => (items.iter().map(estimate).sum(), false),
             };
             if folded && first_folded.is_none() {
@@ -1828,15 +2139,22 @@ mod tests {
             first_folded.expect("a 20-turn session must fold once history passes the budget");
         let folded_sizes = &sizes[first_folded..];
         let max = *folded_sizes.iter().max().unwrap();
-        let min = *folded_sizes.iter().min().unwrap();
-        assert!(
-            max - min <= 4_201,
-            "the request must not grow turn on turn: sizes {sizes:?}"
-        );
+        // #434: after the first fold the request is bounded by the budget and **periodic**. A
+        // continued fold deliberately lets the tail regrow (that is what makes folds rare and the
+        // provider cache hot) and the next cut returns it to the tail cap, so "does not add up turn
+        // on turn" is a bound plus no drift across the cycles — not the flat line the pre-#434
+        // per-step fold bought by throwing the turn's own progress away.
         assert!(
             max <= limits.budget,
             "the folded request stays under the budget: {max} > {}",
             limits.budget
+        );
+        let half = folded_sizes.len() / 2;
+        let early_max = *folded_sizes[..half].iter().max().unwrap();
+        let late_max = *folded_sizes[half..].iter().max().unwrap();
+        assert!(
+            late_max <= early_max,
+            "the request must not grow turn on turn: sizes {sizes:?}"
         );
         let transcript_tokens: usize = transcript.iter().map(estimate).sum();
         assert!(

@@ -138,19 +138,24 @@ pub fn sufficiency_line(sid: &str, tid: &str, p: Option<f64>, recalled: usize) -
 }
 
 /// The fold record: index `n` (1-based), how the history split, and how many memories were
-/// recalled to replace the folded middle.
+/// recalled to replace the folded middle. `tail_tokens` is the kept tail measured with the fold's
+/// own ruler (#434), so the record shows the tail sitting **near** `cap` instead of at a fixed
+/// 16-17 messages — the acceptance evidence is read from this line.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn fold_line(
     sid: &str,
     tid: &str,
     n: usize,
     older: usize,
     tail: usize,
+    tail_tokens: usize,
     recalled: usize,
     cap: usize,
 ) -> String {
     tagged(&format!(
-        "FOLD #{n}: sid={sid} tid={tid} older={older} tail={tail} recalled={recalled} cap={cap}"
+        "FOLD #{n}: sid={sid} tid={tid} older={older} tail={tail} tail_tokens={tail_tokens} \
+         recalled={recalled} cap={cap}"
     ))
 }
 
@@ -215,7 +220,7 @@ mod tests {
         let dir = scratch("append");
         let path = dir.join("d.log");
         emit(Some(&path), &thread_line("s1", "t1", "pinned: +\"do X\""));
-        emit(Some(&path), &fold_line("s1", "t1", 1, 4, 16, 3, 8));
+        emit(Some(&path), &fold_line("s1", "t1", 1, 4, 16, 5_000, 3, 8));
         let body = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
@@ -252,8 +257,9 @@ mod tests {
             "[dynmem] sufficiency: p=null recalled=0 sid=s1 tid=t1\n"
         );
         assert_eq!(
-            fold_line("s1", "t1", 2, 4, 16, 3, 8),
-            "[dynmem] FOLD #2: sid=s1 tid=t1 older=4 tail=16 recalled=3 cap=8\n"
+            fold_line("s1", "t1", 2, 4, 16, 5_000, 3, 8),
+            "[dynmem] FOLD #2: sid=s1 tid=t1 older=4 tail=16 tail_tokens=5000 recalled=3 \
+             cap=8\n"
         );
     }
 

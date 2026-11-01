@@ -872,27 +872,38 @@ pub(crate) fn status_word(status: RecallStatus) -> &'static str {
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 pub(crate) struct SageDecisionRecall {
     surface: SageSurface,
+    /// The last successful answer plus the one-refresh-at-a-time guard (#434). Interior mutability
+    /// so `recall_decisions(&self)` can hand back the last result and start a refresh without ever
+    /// blocking the request thread.
+    cache: Arc<DecisionCache>,
 }
 
-/// Bound on the decisions-tier call. The wire client's own socket timeouts are tens of seconds
-/// (60 s read/write); the read side must not inherit them — a mid-turn request must never block on
-/// a dead node.
-///
-/// The wire is **two** signed round-trips (embed, then query), and the observed embedding
-/// dependency alone answers in ~1.1 s (measured 2026-10-26 against the live `gte-Qwen2-1.5B`
-/// endpoint: 1.08 s for a short cue, 1.15 s for a ~700-char one). The old 1500 ms bound sat under
-/// that plus the node hop, so the tier was **slow, not dead**: one `--continue` session logged 103
-/// `recall timed out; tier left empty` lines interleaved with 30 distinct SAGE memory ids from the
-/// same process (#322 item 2 — measured on both `--debug` logs, note 17416). Five seconds covers a
-/// loaded embedder and the node hop while still bounding a wedged node.
+/// The decisions tier's non-blocking cache (#434): the last successful recall, and a flag that
+/// admits at most one background refresh at a time. A request returns the cached list immediately;
+/// the wire call that fills it runs on its own thread, so a loaded or wedged node can never spend a
+/// request's wall clock.
 #[cfg(any(feature = "live-transport", feature = "tui"))]
-const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[derive(Default)]
+struct DecisionCache {
+    items: std::sync::Mutex<Vec<jack_dynmem::RecalledItem>>,
+    refreshing: std::sync::atomic::AtomicBool,
+}
 
+/// #434: the decisions tier no longer puts a wall clock on the **request** thread at all. Before
+/// this, every folded request waited up to 5 s on the wire: J2's log (pid `jack-3140810`,
+/// 2026-11-01 17:54–18:56) shows `recall timed out` 464 times in 564 requests, i.e. ~39 of 62
+/// minutes spent waiting. Three Jack lanes share one SAGE node and one local embedder (the
+/// jack-trial `sage-gui` and its llama-server), so the embed step — two signed round-trips, ~1.1 s
+/// idle on 2026-10-26 — queues behind other lanes' work. The cure is to stop blocking, not to
+/// shave the clock: the last answer is served at once and the refresh runs behind the turn.
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 impl SageDecisionRecall {
     /// Wrap a session surface as the decisions tier.
     pub(crate) fn new(surface: SageSurface) -> Self {
-        Self { surface }
+        Self {
+            surface,
+            cache: Arc::new(DecisionCache::default()),
+        }
     }
 }
 
@@ -916,66 +927,86 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
         if k == 0 || cues.trim().is_empty() {
             return Vec::new();
         }
-        // The blocking wire call runs on a helper thread so the deadline is ours. A call that
-        // overruns is abandoned: the thread holds a cloned surface and its result is dropped.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let surface = self.surface.clone();
-        let query = cues.to_string();
-        if std::thread::Builder::new()
-            .name("jack-sage-decisions".to_string())
-            .spawn(move || {
-                let _ = tx.send(surface.recall(&query));
-            })
-            .is_err()
+        // #434: never block the request. Kick at most ONE background refresh (a cue change while a
+        // refresh is in flight is served by the answer that refresh returns), then hand back the
+        // last successful list at once. A cold tier returns empty on its first request and fills
+        // within one round-trip; every later request is answered without touching the wire.
+        if !self
+            .cache
+            .refreshing
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            return Vec::new();
+            let surface = self.surface.clone();
+            let query = cues.to_string();
+            let cache = Arc::clone(&self.cache);
+            let spawned = std::thread::Builder::new()
+                .name("jack-sage-decisions".to_string())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    // Fail open, but NEVER silently (#322): a broken decisions tier was
+                    // indistinguishable from "the store has nothing", which is how a live session
+                    // lost its recall path without a line saying so.
+                    match surface.recall(&query) {
+                        Ok(outcome) => {
+                            let items = decision_items(outcome.envelope().memories.iter());
+                            let n = items.len();
+                            if let Ok(mut slot) = cache.items.lock() {
+                                *slot = items;
+                            }
+                            // Measured on this side because it is the number that explains the
+                            // timeouts: with one shared embedder, a lane's embed queues.
+                            jack_provider::debug::log(&format!(
+                                "jack-sage-decisions: refresh {} in {} ms; tier now holds {n}",
+                                status_word(outcome.status()),
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                        Err(err) => jack_provider::debug::log(&format!(
+                            "jack-sage-decisions: recall broken ({err}); keeping the last answer"
+                        )),
+                    }
+                    cache
+                        .refreshing
+                        .store(false, std::sync::atomic::Ordering::Release);
+                });
+            if spawned.is_err() {
+                self.cache
+                    .refreshing
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
         }
-        // Fail open, but NEVER silently (#322): a broken decisions tier was indistinguishable from
-        // "the store has nothing", which is how a live session lost its recall path without a line
-        // saying so.
-        let outcome = match rx.recv_timeout(DECISION_RECALL_TIMEOUT) {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(err)) => {
-                jack_provider::debug::log(&format!(
-                    "jack-sage-decisions: recall broken ({err}); tier left empty"
-                ));
-                return Vec::new();
-            }
-            Err(_) => {
-                jack_provider::debug::log("jack-sage-decisions: recall timed out; tier left empty");
-                return Vec::new();
-            }
-        };
-        let items: Vec<jack_dynmem::RecalledItem> = outcome
-            .envelope()
-            .memories
-            .iter()
-            .take(k)
-            .map(|record| jack_dynmem::RecalledItem {
-                id: record.memory_id.clone(),
-                text: record.content.clone(),
-                source: jack_dynmem::RecallSource::Decision,
-                // A SAGE memory record is a decision/fact, not a stored user prompt (#407).
-                is_prompt: false,
-                // #407: a SAGE memory records who submitted it, never a session or a folder — the
-                // wire carries neither. Naming the agent is what that tier can honestly say about
-                // where the text came from.
-                provenance: jack_dynmem::RecallProvenance {
-                    session: None,
-                    workspace: None,
-                    agent: Some(record.submitting_agent.clone()),
-                },
-                links: Vec::new(),
-            })
-            .collect();
-        jack_provider::debug::log(&format!(
-            "jack-sage-decisions: recall {}; tier yielded {} of {}",
-            status_word(outcome.status()),
-            items.len(),
-            k
-        ));
-        items
+        self.cache
+            .items
+            .lock()
+            .map(|items| items.iter().take(k).cloned().collect())
+            .unwrap_or_default()
     }
+}
+
+/// Map SAGE `MemoryRecord`s onto the decisions tier's [`jack_dynmem::RecalledItem`]s (#201/#407).
+/// Shared by [`SageDecisionRecall`]'s background refresh; the caller applies its own `k` cap.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+fn decision_items<'a>(
+    records: impl Iterator<Item = &'a jack_sage::MemoryRecord>,
+) -> Vec<jack_dynmem::RecalledItem> {
+    records
+        .map(|record| jack_dynmem::RecalledItem {
+            id: record.memory_id.clone(),
+            text: record.content.clone(),
+            source: jack_dynmem::RecallSource::Decision,
+            // A SAGE memory record is a decision/fact, not a stored user prompt (#407).
+            is_prompt: false,
+            // #407: a SAGE memory records who submitted it, never a session or a folder — the
+            // wire carries neither. Naming the agent is what that tier can honestly say about
+            // where the text came from.
+            provenance: jack_dynmem::RecallProvenance {
+                session: None,
+                workspace: None,
+                agent: Some(record.submitting_agent.clone()),
+            },
+            links: Vec::new(),
+        })
+        .collect()
 }
 
 /// The `remember_fact` model tool (observed name/description/schema), backed by [`SageSurface`].
@@ -2003,9 +2034,29 @@ mod tests {
         assert!(!outcome.render().contains(jack_sage::MEMORY_SENTINEL));
     }
 
+    /// #434: poll the tier until its **background** refresh lands (or the deadline passes). The
+    /// request path never waits, so a test that wants the answer must wait the way the turn loop
+    /// does — by asking again on a later step.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    fn wait_for_decisions(
+        tier: &SageDecisionRecall,
+        cue: &str,
+        k: usize,
+    ) -> Vec<jack_dynmem::RecalledItem> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let items = jack_dynmem::RecallDeps::recall_decisions(tier, cue, k);
+            if !items.is_empty() || std::time::Instant::now() >= deadline {
+                return items;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     /// #201: the decisions tier maps SAGE `MemoryRecord`s onto `RecalledItem`s (id → memory_id,
     /// text → content, source → Decision), honours `k`, and **fails open**: `k == 0` and a
-    /// node-less staging surface both yield an empty list, never an error or a hang.
+    /// node-less staging surface both yield an empty list, never an error or a hang (#434: the
+    /// first request starts a background refresh and returns empty; the refresh fills the tier).
     ///
     /// Gated with the adapter: `test` builds without `live-transport`/`tui`, so the witness runs
     /// in `feature-live-transport` and `msrv-floor` sets 2/3. NOT `feature-tui`: its jack-cli
@@ -2035,7 +2086,7 @@ mod tests {
             "total_count": 2, "confidence_floor": 0.7
         })));
         let tier = SageDecisionRecall::new(surface);
-        let items = jack_dynmem::RecallDeps::recall_decisions(&tier, "anything", 1);
+        let items = wait_for_decisions(&tier, "anything", 1);
         assert_eq!(items.len(), 1, "k caps the tier");
         assert_eq!(items[0].id, "aaa-111");
         assert_eq!(items[0].text, "decision one");
@@ -2057,14 +2108,14 @@ mod tests {
         );
     }
 
-    /// #322 item 2 — **recall after `--continue`**. The decisions tier must survive the real
-    /// embed→query latency: the observed embed dependency alone takes ~1.1 s (see
-    /// [`DECISION_RECALL_TIMEOUT`]), and the old 1500 ms bound was under that plus the node hop,
-    /// so a live session lost most recalls: 103 `recall timed out; tier left empty` lines
-    /// interleaved with 30 distinct SAGE memory ids in the same process. This drives the **real**
-    /// adapter over a scripted node whose embed step deliberately takes 1.8 s and asserts the
-    /// stored fact comes back. Under the old bound this is RED (empty tier); under the fixed bound
-    /// it is GREEN.
+    /// #322 item 2 + #434 — **recall after `--continue`, without blocking**. The decisions tier
+    /// must survive the real embed→query latency: the observed embed dependency alone takes ~1.1 s,
+    /// and on 2026-11-01 `recall timed out` fired 464 times in 564 requests while 5 s each was
+    /// spent on the **request** thread. This drives the **real** adapter over a scripted node whose
+    /// embed step deliberately takes 1.8 s and grades both halves of the fix: the request returns
+    /// at once (far under the embed), and a later step sees the stored fact the background refresh
+    /// fetched. Under the old 5 s blocking bound the first call took 1.8 s; under the pre-#322
+    /// 1500 ms bound the fact was never returned at all.
     #[cfg(any(feature = "live-transport", feature = "tui"))]
     #[test]
     fn a_slow_embed_round_trip_still_returns_the_stored_fact() {
@@ -2159,11 +2210,25 @@ mod tests {
         let transport = CliTransport::new(TransportMode::Live(live));
         let tier = SageDecisionRecall::new(SageSurface::wrap(transport));
 
-        let items = jack_dynmem::RecallDeps::recall_decisions(&tier, "a durable fact", 4);
+        // #434: the request thread never waits on the 1.8 s embed — a cold tier answers empty at
+        // once and starts the refresh behind the turn.
+        let started = std::time::Instant::now();
+        let cold = jack_dynmem::RecallDeps::recall_decisions(&tier, "a durable fact", 4);
+        let waited = started.elapsed();
+        assert!(
+            cold.is_empty(),
+            "a cold tier serves the last (empty) answer, not the in-flight one: {cold:?}"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the recall must not block on the embed (took {waited:?})"
+        );
+        // ...and the background refresh still delivers the fact to the next step.
+        let items = wait_for_decisions(&tier, "a durable fact", 4);
         assert_eq!(
             items.len(),
             1,
-            "a recall that outlives the old 1500 ms bound must still return the stored fact: {items:?}"
+            "the background refresh must return the stored fact: {items:?}"
         );
         assert_eq!(items[0].text, "a durable fact");
     }

@@ -3301,21 +3301,22 @@ impl Agent {
             return (messages.to_vec(), false);
         }
         let mut cache = self.fold_cache.lock_ok();
-        // #303 S4 (note 15730): a cached stable prefix is reused verbatim — it is re-built **only**
-        // when the verbatim tail has to lose items to its token cap. A new cue alone never rebuilds
-        // it, so two requests that did not re-fold carry byte-identical prefix bytes.
+        // The tail's hard cap is measured with the same ruler as the trigger, so the two knobs
+        // cannot disagree about what a token is.
+        let estimate = |m: &Message| jack_context::estimate_tokens(&m.content) as usize;
+        // #434: one plan decides both the recall rebuild and the fold, so they cannot disagree.
+        // A **continuing** fold (same boundary, cached prefix, tail still under the budget) does
+        // not rebuild: the prefix stays byte-identical and the fold is not counted, logged or
+        // judged below. #303 S4 (note 15730): the prefix is re-built **only** when the tail has to
+        // lose items to its token cap.
+        let plan = jack_dynmem::plan_fold(thread, messages, limits, &cache, estimate);
         let cached = cache.stable_prefix(thread).is_some();
-        let refold = cached
-            && jack_dynmem::tail_overflows(messages, limits, |m: &Message| {
-                jack_context::estimate_tokens(&m.content) as usize
-            });
+        let refold = plan.engage && cached;
         if refold {
             jack_provider::debug::log(&format!(
                 "jack-fold: re-recall sid={} tail_tokens={} cap={}",
                 thread.session_id(),
-                jack_dynmem::tail_token_count(messages, limits, |m: &Message| {
-                    jack_context::estimate_tokens(&m.content) as usize
-                }),
+                plan.tail_tokens,
                 limits.tail_token_cap
             ));
         }
@@ -3450,27 +3451,21 @@ impl Agent {
         // verbatim — the step in flight (#333) plus the recent rounds it is combined with (#339) —
         // which a trim would drop and the model would re-read. Name the condition in `--debug`;
         // never treat it as a trigger to trim harder.
-        let kept_tail = jack_dynmem::kept_tail_tokens(messages, limits, |m: &Message| {
-            jack_context::estimate_tokens(&m.content) as usize
-        });
-        if kept_tail > limits.tail_token_cap {
-            jack_provider::debug::log(&format!(
-                "jack-fold: #339 read-window-kept sid={} tail_tokens={} cap={}",
-                thread.session_id(),
-                kept_tail,
-                limits.tail_token_cap
-            ));
+        // Only a **new** fold trims; a continuing fold (#434) keeps its tail whole, so this
+        // diagnostic is inert there.
+        if plan.engage {
+            let kept_tail = jack_dynmem::kept_tail_tokens(messages, limits, estimate);
+            if kept_tail > limits.tail_token_cap {
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #339 read-window-kept sid={} tail_tokens={} cap={}",
+                    thread.session_id(),
+                    kept_tail,
+                    limits.tail_token_cap
+                ));
+            }
         }
         match jack_dynmem::fold_history(
-            thread,
-            messages,
-            tokens,
-            limits,
-            // The tail's hard token cap is measured with the same ruler as the trigger, so the
-            // two knobs cannot disagree about what a token is.
-            |m: &Message| jack_context::estimate_tokens(&m.content) as usize,
-            prefix,
-            &mut cache,
+            thread, messages, tokens, limits, estimate, prefix, &mut cache,
         ) {
             jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
                 // #201 stable-prefix invariant: the emitted block must be the cache's OWN bytes —
@@ -3488,12 +3483,17 @@ impl Agent {
                 // logged nothing here — `re-recall` fires only on a rebuild, and the read ledger
                 // only when a read parses — so a request that dropped from 62 messages to 15 in
                 // one step left no line to explain it.
+                // #434: `tail_tokens=` is the acceptance measurement — a folded request's tail
+                // sits near `cap` (a quarter of the window), not at a fixed 16-17 messages.
+                let tail_tokens: usize = tail.iter().map(estimate).sum();
                 jack_provider::debug::log(&format!(
-                    "jack-fold: folded sid={} older={} tail={} items={}",
+                    "jack-fold: folded sid={} older={} tail={} tail_tokens={} items={} cap={}",
                     thread.session_id(),
                     messages.len().saturating_sub(tail.len()),
                     tail.len(),
-                    recalled_items(&prefix)
+                    tail_tokens,
+                    recalled_items(&prefix),
+                    limits.tail_token_cap
                 ));
                 // #201: record what this prefix carries. `None` means the cached prefix was reused
                 // — the ids recorded when it was built are still the right delta baseline.
@@ -3517,6 +3517,7 @@ impl Agent {
                             cache.folds(thread),
                             older,
                             tail.len(),
+                            tail_tokens,
                             recalled_items(&prefix),
                             limits.tail_token_cap,
                         ),
@@ -3533,46 +3534,14 @@ impl Agent {
                 if thread.is_main() {
                     self.judge_sufficiency(thread, cue, &prefix);
                 }
-                let mut out = Vec::with_capacity(tail.len() + 2);
-                out.push(prefix);
-                out.extend(tail);
-                // #337: the live ask goes ABOVE the recalled block. `fold_history` has already
-                // re-inserted it at the head of the tail, verbatim and once; this only moves that
-                // one message in front of the prefix. Moving (not copying) is what keeps the
-                // request-wide guarantee: exactly one copy, whichever side of the fold it came
-                // from. A missing ask is left missing — the fold is not allowed to invent it.
-                //
-                // The ask's text comes from the history, never from `cue`: the cue can be a
-                // cached value from an earlier turn (the restore arm of `resolve_cue`), and
-                // matching on it would let a stale cue promote an older prompt to the head of the
-                // request — the very confusion this fix exists to remove.
-                // #417: the same pin `fold_history` applies — and it must agree with it. A
-                // **results-bearing** ask (the queued-prompt seam appends the new prompt to the
-                // newest user message, which in a tool loop carries the last round's
-                // `tool_result` blocks) is left where the fold put it: hoisting it above the
-                // recalled block would carry its results above the `tool_use` that answers them.
-                if let Some(idx) = jack_dynmem::live_ask_index(messages) {
-                    let ask_text = messages[idx].user_text().trim().to_string();
-                    let movable = !messages[idx]
-                        .content
-                        .iter()
-                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
-                    let pos = if movable {
-                        out.iter().position(|m| {
-                            m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(pos) = pos {
-                        let ask = out.remove(pos);
-                        out.insert(0, ask);
-                    }
-                }
-                // #303 S4 (note 15730): the prefix is never touched after it is built. The
-                // per-request memory block and the associative memo are appended by
-                // `request_messages`, after everything the fold decided.
-                (out, true)
+                (self.assemble_folded(messages, prefix, tail), true)
+            }
+            // #434: a **continuing** fold. Same boundary, same cached prefix; the tail has only
+            // grown with the last steps. Shape the request exactly like a fold, but this is not a
+            // fold: no counter, no `FOLD`/`folded` line, no sufficiency judgement. That is what
+            // keeps folds far rarer than steps and the provider's prompt cache hot.
+            jack_dynmem::FoldOutcome::Continued { prefix, tail } => {
+                (self.assemble_folded(messages, prefix, tail), true)
             }
             // Unchanged: send the full history (fail-open). There is no prefix, so the
             // per-request block carries the whole memory rather than a delta.
@@ -3581,6 +3550,57 @@ impl Agent {
                 (messages.to_vec(), false)
             }
         }
+    }
+
+    /// Assemble the folded request `[prefix, ...tail]`, then lift the live ask above the recalled
+    /// block (#337/#417). Shared by a new fold and a continuing one (#434) so the two shapes are
+    /// identical by construction.
+    fn assemble_folded(
+        &self,
+        messages: &[Message],
+        prefix: Message,
+        tail: Vec<Message>,
+    ) -> Vec<Message> {
+        let mut out = Vec::with_capacity(tail.len() + 2);
+        out.push(prefix);
+        out.extend(tail);
+        // #337: the live ask goes ABOVE the recalled block. `fold_history` has already re-inserted
+        // it at the head of the tail, verbatim and once; this only moves that one message in front
+        // of the prefix. Moving (not copying) is what keeps the request-wide guarantee: exactly one
+        // copy, whichever side of the fold it came from. A missing ask is left missing — the fold
+        // is not allowed to invent it.
+        //
+        // The ask's text comes from the history, never from `cue`: the cue can be a cached value
+        // from an earlier turn (the restore arm of `resolve_cue`), and matching on it would let a
+        // stale cue promote an older prompt to the head of the request — the very confusion this
+        // fix exists to remove.
+        // #417: the same pin `fold_history` applies — and it must agree with it. A
+        // **results-bearing** ask (the queued-prompt seam appends the new prompt to the newest
+        // user message, which in a tool loop carries the last round's `tool_result` blocks) is
+        // left where the fold put it: hoisting it above the recalled block would carry its results
+        // above the `tool_use` that answers them.
+        if let Some(idx) = jack_dynmem::live_ask_index(messages) {
+            let ask_text = messages[idx].user_text().trim().to_string();
+            let movable = !messages[idx]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+            let pos = if movable {
+                out.iter().position(|m| {
+                    m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
+                })
+            } else {
+                None
+            };
+            if let Some(pos) = pos {
+                let ask = out.remove(pos);
+                out.insert(0, ask);
+            }
+        }
+        // #303 S4 (note 15730): the prefix is never touched after it is built. The per-request
+        // memory block and the associative memo are appended by `request_messages`, after
+        // everything the fold decided.
+        out
     }
 
     /// #201: record the ids the cached stable prefix carries, so the per-request memory block is
