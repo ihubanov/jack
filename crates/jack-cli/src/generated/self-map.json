@@ -94,7 +94,8 @@
         "exit",
         "help",
         "effort",
-        "rewind"
+        "rewind",
+        "review"
       ],
       "non_interactive": {
         "builtins": [],

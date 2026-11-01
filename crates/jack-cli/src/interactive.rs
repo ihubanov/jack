@@ -407,6 +407,13 @@ pub async fn run_interactive(
     if let Some(notice) = crate::sage::startup_notice() {
         eprintln!("{notice}");
     }
+    // #436 S2: a memory the gate is holding is invisible without this line — the user would have
+    // to open the SAGE dashboard to learn that their fact is waiting for a decision. Printed on
+    // the same ordinary screen as the node's other startup notices, and loud when the queue could
+    // not be READ (a held memory must never look like no memory).
+    if let Some(notice) = crate::sage::review_notice() {
+        eprintln!("{notice}");
+    }
     // #364: a fresh node's first ~16 min is spent climbing to app-v24, and memory writes are
     // refused until it lands. Say so WITH the node's block height, on the same ordinary screen —
     // a user whose first facts vanish must not have to guess why.
@@ -1380,12 +1387,28 @@ pub async fn run_interactive(
                             // disprove in one keystroke. Name the implemented set AND the refusal
                             // the user will see (#171 adds the skills half of the resolver).
                             "help" => Some(
-                                "/help — implemented: /help, /effort, /rewind, /quit, /exit, plus \
-                                 loaded skills. Any other /word is refused by Jack (named \
-                                 unimplemented); it is never sent to the model."
+                                "/help — implemented: /help, /effort, /review, /rewind, /quit, \
+                                 /exit, plus loaded skills. Any other /word is refused by Jack \
+                                 (named unimplemented); it is never sent to the model."
                                     .to_string(),
                             ),
                             "effort" => Some(format!("effort: {effort}")),
+                            // #436 S2: memories the gate holds are decided here, with no dashboard
+                            // in the loop — `list`, `accept <id>`, `reject <id>`. A failure is
+                            // reported as an error, never as an empty queue.
+                            "review" => {
+                                // `cmd` may carry leading spaces (`/ review`), so slice the word
+                                // off its own start rather than the raw offset.
+                                let rest = cmd.trim_start();
+                                let args = rest[word.len()..].trim();
+                                match crate::sage::review_report(args) {
+                                    Ok(report) => Some(report),
+                                    Err(err) => {
+                                        ui.emit(UiEvent::Error { message: err }).await;
+                                        None
+                                    }
+                                }
+                            }
                             _ => {
                                 ui.emit(UiEvent::Error {
                                     message: format!(

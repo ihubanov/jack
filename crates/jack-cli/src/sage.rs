@@ -1372,6 +1372,219 @@ pub(crate) fn startup_notice() -> Option<String> {
     }
 }
 
+/// The review surface's client (#436 S2), pointed at **Jack's own** node.
+///
+/// [`SageSurface::for_session`] is walked first on purpose: it is the path that ensures Jack's own
+/// node and points `JACK_SAGE_URL` at it, so the review client can never be built against a
+/// stranger's node. A broken surface is returned as its own reason — the queue must not read as
+/// empty when the node could not be asked.
+fn review_client() -> Result<jack_sage::ReviewClient, String> {
+    let surface = SageSurface::for_session();
+    if let TransportMode::Broken(err) = &surface.sage.client().transport().mode {
+        return Err(format!("SAGE node unavailable — {err}"));
+    }
+    jack_sage::ReviewClient::from_env()
+        .ok_or_else(|| "SAGE node unavailable — no node address is configured".to_string())
+}
+
+/// One held-memory page rendered as text (#436 S2). An empty queue says so explicitly; a node
+/// that could not be read is an `Err`, never a confident zero.
+///
+/// # Errors
+///
+/// The reason the queue could not be read (unreachable node, encrypted dashboard, no route).
+pub(crate) fn review_list(limit: usize) -> Result<String, String> {
+    let queue = review_client()?
+        .queue(limit)
+        .map_err(|err| err.to_string())?;
+    Ok(render_review_queue(&queue))
+}
+
+/// One operator decision on a held memory (`accept`|`reject`), returning the node's receipt.
+///
+/// # Errors
+///
+/// A missing id, an unreachable node, or the node refusing the decision — each named.
+pub(crate) fn review_decide(
+    decision: jack_sage::ReviewDecision,
+    memory_id: &str,
+    note: &str,
+) -> Result<String, String> {
+    let id = memory_id.trim();
+    if id.is_empty() {
+        return Err(format!(
+            "review: a memory id is required — copy it from /review, e.g. /review {} <id>",
+            decision.as_str()
+        ));
+    }
+    let receipt = review_client()?
+        .decide(id, decision, note)
+        .map_err(|err| err.to_string())?;
+    let note = receipt.note.trim();
+    Ok(if note.is_empty() {
+        format!("review: {} recorded for {}", receipt.decision, receipt.memory_id)
+    } else {
+        format!(
+            "review: {} recorded for {} — {note}",
+            receipt.decision, receipt.memory_id
+        )
+    })
+}
+
+/// `/review [list | accept <id> [note] | reject <id> [note]]` — the whole operator surface in one
+/// place, so the TUI and the hidden `--sage-review` CLI cannot drift apart (#436 S2).
+///
+/// # Errors
+///
+/// As [`review_list`] / [`review_decide`], plus an unknown subcommand.
+pub(crate) fn review_report(args: &str) -> Result<String, String> {
+    match parse_review_args(args)? {
+        ReviewAction::List => review_list(jack_sage::REVIEW_DEFAULT_LIMIT),
+        ReviewAction::Decide {
+            decision,
+            memory_id,
+            note,
+        } => review_decide(decision, &memory_id, &note),
+    }
+}
+
+/// One parsed `/review` invocation, split from the I/O so the wording is testable without a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewAction {
+    /// Show the queue.
+    List,
+    /// Decide one memory; `note` is the remaining free text (may be empty).
+    Decide {
+        /// Accept or reject.
+        decision: jack_sage::ReviewDecision,
+        /// The memory the decision is addressed to.
+        memory_id: String,
+        /// The operator's note, forwarded unchanged.
+        note: String,
+    },
+}
+
+/// Parse `/review`'s arguments. Pure: it never reaches the node.
+fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
+    let mut words = args.split_whitespace();
+    match words.next() {
+        None | Some("list" | "queue") => Ok(ReviewAction::List),
+        Some(word @ ("accept" | "reject")) => {
+            let decision = if word == "accept" {
+                jack_sage::ReviewDecision::Accept
+            } else {
+                jack_sage::ReviewDecision::Reject
+            };
+            let memory_id = words.next().ok_or_else(|| {
+                format!(
+                    "review: a memory id is required — copy it from /review, e.g. /review {} <id>",
+                    decision.as_str()
+                )
+            })?;
+            Ok(ReviewAction::Decide {
+                decision,
+                memory_id: memory_id.to_string(),
+                note: words.collect::<Vec<_>>().join(" "),
+            })
+        }
+        Some(other) => Err(format!(
+            "review: unknown subcommand `{other}` — use `list`, `accept <id> [note]`, or \
+             `reject <id> [note]`"
+        )),
+    }
+}
+
+/// The startup line for held memories (#436 S2): the count when the node answered, and a **loud**
+/// line when the queue could not be read — a held memory must never look like no memory.
+///
+/// `None` when nothing is held. A node that is absent entirely is already announced by
+/// [`startup_notice`]; this line only reports what the gate is holding.
+/// Gated with its only caller (`interactive.rs`, behind `tui`): an ungated helper would be dead
+/// code in a default build and `-D warnings` rejects that.
+#[cfg(feature = "tui")]
+pub(crate) fn review_notice() -> Option<String> {
+    let client = review_client().ok()?;
+    match client.queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
+        Ok(queue) if queue.holds_any() => {
+            let n = queue.count.max(queue.items.len());
+            let noun = if n == 1 {
+                "memory is"
+            } else {
+                "memories are"
+            };
+            Some(format!(
+                "{n} {noun} held for review — type /review to see{}",
+                if queue.has_more() {
+                    " them (more remain on the node)"
+                } else {
+                    " them"
+                }
+            ))
+        }
+        Ok(_) => None,
+        Err(err) => Some(format!(
+            "warning: could not read the memory-review queue — {err}. Memories held by the gate \
+             will NOT read as none; type /review to retry."
+        )),
+    }
+}
+
+/// Render one queue page for the operator: the id to act on, what is held, why, and the two
+/// commands that decide it.
+fn render_review_queue(queue: &jack_sage::ReviewQueue) -> String {
+    if !queue.holds_any() {
+        return "review: no memories are held for review".to_string();
+    }
+    let n = queue.count.max(queue.items.len());
+    let noun = if n == 1 { "memory" } else { "memories" };
+    let mut out = format!("review: {n} {noun} held for review");
+    if queue.has_more() {
+        out.push_str(" (more remain on the node; this page is limited)");
+    }
+    for item in &queue.items {
+        out.push('\n');
+        out.push_str(&render_held_item(item));
+    }
+    out
+}
+
+/// One held row: `id [type · domain] held <when>` / the payload / why / the two decisions.
+fn render_held_item(item: &jack_sage::HeldItem) -> String {
+    let kind = if item.memory_type.is_empty() {
+        "memory"
+    } else {
+        &item.memory_type
+    };
+    let domain = if item.domain_tag.is_empty() {
+        "-"
+    } else {
+        &item.domain_tag
+    };
+    let held = if item.held_at.is_empty() {
+        String::new()
+    } else {
+        format!(" · held {}", item.held_at)
+    };
+    let body = if item.content_unavailable {
+        "(the payload cannot be read on this node; the node refuses a decision until it can)"
+            .to_string()
+    } else {
+        item.content.clone()
+    };
+    let reason = if item.reason.is_empty() {
+        "no reason recorded"
+    } else {
+        &item.reason
+    };
+    let id = &item.memory_id;
+    format!(
+        "  {id} [{kind} · {domain}]{held}\n\
+         \x20     {body}\n\
+         \x20     why: {reason}\n\
+         \x20     /review accept {id}   ·   /review reject {id}"
+    )
+}
+
 /// The `--sage-board` probe (#140, re-aimed by #185): run all four kanban tools through the
 /// **same** registered `Tool` surface the live turn advertises, and report whether the board
 /// **told the truth** — i.e. no kanban tool returned `ok` while no node was reachable. An absent
@@ -1680,6 +1893,81 @@ mod tests {
             .starts_with("Stage a durable project fact"));
     }
 
+    /// `/review`'s grammar is parsed without a node: the default page, the two decisions, a
+    /// free-text note, and the refusals (#436 S2).
+    #[test]
+    fn review_arguments_parse_into_the_three_shapes() {
+        assert_eq!(parse_review_args("").unwrap(), ReviewAction::List);
+        assert_eq!(parse_review_args("list").unwrap(), ReviewAction::List);
+        assert_eq!(parse_review_args("queue").unwrap(), ReviewAction::List);
+        assert_eq!(
+            parse_review_args("accept mem-1 looks right to me").unwrap(),
+            ReviewAction::Decide {
+                decision: jack_sage::ReviewDecision::Accept,
+                memory_id: "mem-1".into(),
+                note: "looks right to me".into(),
+            }
+        );
+        assert_eq!(
+            parse_review_args("reject mem-2").unwrap(),
+            ReviewAction::Decide {
+                decision: jack_sage::ReviewDecision::Reject,
+                memory_id: "mem-2".into(),
+                note: String::new(),
+            }
+        );
+        // A missing id is refused with the id the user is told to copy, not a silent list.
+        let err = parse_review_args("accept").unwrap_err();
+        assert!(err.contains("a memory id is required"), "{err}");
+        let err = parse_review_args("frobnicate").unwrap_err();
+        assert!(err.contains("unknown subcommand"), "{err}");
+    }
+
+    /// A held memory is never rendered as an empty queue: the row carries the id to act on, what
+    /// is held, why, and both decisions.
+    #[test]
+    fn one_held_memory_renders_its_id_reason_and_both_decisions() {
+        let queue = jack_sage::ReviewQueue {
+            count: 1,
+            items: vec![jack_sage::HeldItem {
+                memory_id: "mem-1".into(),
+                domain_tag: "core".into(),
+                memory_type: "fact".into(),
+                content: "a fact that needs a decision".into(),
+                reason: "below the yes threshold".into(),
+                held_at: "2026-11-01T00:00:00Z".into(),
+                ..jack_sage::HeldItem::default()
+            }],
+            ..jack_sage::ReviewQueue::default()
+        };
+        let text = render_review_queue(&queue);
+        assert!(text.contains("1 memory held for review"), "{text}");
+        assert!(text.contains("mem-1 [fact · core]"), "{text}");
+        assert!(text.contains("a fact that needs a decision"), "{text}");
+        assert!(text.contains("why: below the yes threshold"), "{text}");
+        assert!(text.contains("/review accept mem-1"), "{text}");
+        assert!(text.contains("/review reject mem-1"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_queue_says_so_in_words() {
+        let text = render_review_queue(&jack_sage::ReviewQueue::default());
+        assert_eq!(text, "review: no memories are held for review");
+    }
+
+    /// A locked payload is named as unreadable — the node refuses a decision on it — rather than
+    /// printed as an empty body the operator might accept.
+    #[test]
+    fn an_unreadable_payload_is_named_not_blank() {
+        let item = jack_sage::HeldItem {
+            memory_id: "mem-3".into(),
+            content_unavailable: true,
+            ..jack_sage::HeldItem::default()
+        };
+        let text = render_held_item(&item);
+        assert!(text.contains("cannot be read on this node"), "{text}");
+    }
+
     #[test]
     fn record_stages_with_the_observed_shape() {
         let surface = SageSurface::new(None);
@@ -1696,8 +1984,7 @@ mod tests {
     }
 
     #[test]
-    fn recall_without_a_node_is_broken_not_empty() {
-        let surface = SageSurface::new(None);
+    fn recall_without_a_node_is_broken_not_empty() {        let surface = SageSurface::new(None);
         let err = surface.recall("anything").unwrap_err();
         assert!(
             err.is_transport(),
