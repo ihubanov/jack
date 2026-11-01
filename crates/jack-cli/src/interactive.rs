@@ -1222,21 +1222,6 @@ pub async fn run_interactive(
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
     loop {
-        // #436: the reranker probe answers from a background thread mid-turn, so its line arrives
-        // while the renderer owns the terminal. Draw it on the transcript status path here — never
-        // write to stderr over the composer.
-        for (warn, line) in crate::sage_node::take_screen_notices() {
-            let level = if warn {
-                jack_tui::NoticeLevel::Warn
-            } else {
-                jack_tui::NoticeLevel::Info
-            };
-            ui.emit(UiEvent::Notice {
-                level,
-                message: line,
-            })
-            .await;
-        }
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
         // finished background report becomes an AUTONOMOUS turn when the composer is empty (the

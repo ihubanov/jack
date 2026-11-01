@@ -90,6 +90,10 @@ what `SAGE_RERANK_*` says. After the node answers, Jack reads `GET /health` (`em
 - the sentinel `rerank` record, including `tier: none` + reason, so a later attacher repeats it.
 - `--debug` lines under `jack-rerank:`.
 
+A reranker line that arrives AFTER the interactive TUI takes the screen adds no row to it: it goes
+to the `jack-rerank:` debug sink only. The screen keeps its frame, and the outcome stays visible
+through the pre-screen notice above, `/status`, and the sentinel record.
+
 Teardown mirrors the embedder: the last attacher stops the recorded pid by identity (pid +
 starttime) with the node; an owned child is reaped.
 
