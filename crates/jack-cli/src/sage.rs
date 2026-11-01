@@ -1422,7 +1422,10 @@ pub(crate) fn review_decide(
         .map_err(|err| err.to_string())?;
     let note = receipt.note.trim();
     Ok(if note.is_empty() {
-        format!("review: {} recorded for {}", receipt.decision, receipt.memory_id)
+        format!(
+            "review: {} recorded for {}",
+            receipt.decision, receipt.memory_id
+        )
     } else {
         format!(
             "review: {} recorded for {} — {note}",
@@ -1507,11 +1510,7 @@ pub(crate) fn review_notice() -> Option<String> {
     match client.queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
         Ok(queue) if queue.holds_any() => {
             let n = queue.count.max(queue.items.len());
-            let noun = if n == 1 {
-                "memory is"
-            } else {
-                "memories are"
-            };
+            let noun = if n == 1 { "memory is" } else { "memories are" };
             Some(format!(
                 "{n} {noun} held for review — type /review to see{}",
                 if queue.has_more() {
@@ -1984,7 +1983,8 @@ mod tests {
     }
 
     #[test]
-    fn recall_without_a_node_is_broken_not_empty() {        let surface = SageSurface::new(None);
+    fn recall_without_a_node_is_broken_not_empty() {
+        let surface = SageSurface::new(None);
         let err = surface.recall("anything").unwrap_err();
         assert!(
             err.is_transport(),

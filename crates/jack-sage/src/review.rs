@@ -240,7 +240,11 @@ impl ReviewClient {
             SageError::Transport(format!("SAGE node unreachable at {}: {e}", self.endpoint))
         })?;
         if response.status != 200 {
-            return Err(status_error(response.status, &response.body_text(), "sage_review"));
+            return Err(status_error(
+                response.status,
+                &response.body_text(),
+                "sage_review",
+            ));
         }
         serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
             tool: "sage_review".into(),

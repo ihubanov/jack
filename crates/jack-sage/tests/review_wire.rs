@@ -115,7 +115,8 @@ fn the_review_queue_is_the_nodes_operator_route() {
         .expect("the queue parses");
     let req = rx.recv().expect("one request captured");
     assert!(
-        req.head.starts_with("GET /v1/dashboard/memory/review-queue?limit=5 "),
+        req.head
+            .starts_with("GET /v1/dashboard/memory/review-queue?limit=5 "),
         "the queue route is the node's own: {}",
         req.head.lines().next().unwrap_or("")
     );
@@ -139,14 +140,20 @@ fn the_review_queue_is_the_nodes_operator_route() {
 
     assert!(queue.gate.enabled);
     assert_eq!(queue.gate.judges, 1);
-    assert_eq!(queue.gate.exempt_domains, vec!["machine.catalog".to_string()]);
+    assert_eq!(
+        queue.gate.exempt_domains,
+        vec!["machine.catalog".to_string()]
+    );
     assert_eq!(queue.count, 2);
     assert!(queue.holds_any());
     assert!(!queue.has_more());
     assert_eq!(queue.items[0].memory_id, "mem-1");
     assert_eq!(queue.items[0].domain_tag, "jack-core");
     assert!((queue.items[0].p_yes - 0.31).abs() < f64::EPSILON);
-    assert_eq!(queue.items[0].reason, "lasting p_yes below the acceptance bar");
+    assert_eq!(
+        queue.items[0].reason,
+        "lasting p_yes below the acceptance bar"
+    );
     assert!(queue.items[1].content_unavailable);
 }
 
@@ -161,7 +168,8 @@ fn an_accept_posts_the_nodes_decision_contract() {
         .expect("the decision parses");
     let req = rx.recv().expect("one request captured");
     assert!(
-        req.head.starts_with("POST /v1/dashboard/memory/mem-1/review "),
+        req.head
+            .starts_with("POST /v1/dashboard/memory/mem-1/review "),
         "the decision route is the node's own: {}",
         req.head.lines().next().unwrap_or("")
     );
@@ -188,23 +196,22 @@ fn a_reject_sends_the_reject_word() {
 
 #[test]
 fn a_disabled_gate_is_reported_not_an_empty_queue() {
-    let (endpoint, _rx) = spawn_capturing_mock(
-        200,
-        r#"{"gate":{"enabled":false},"items":[],"count":0}"#,
-    );
+    let (endpoint, _rx) =
+        spawn_capturing_mock(200, r#"{"gate":{"enabled":false},"items":[],"count":0}"#);
     let queue = ReviewClient::new(endpoint)
         .queue(50)
         .expect("a disabled gate is a valid answer");
-    assert!(!queue.gate.enabled, "gate-off must be distinguishable from empty");
+    assert!(
+        !queue.gate.enabled,
+        "gate-off must be distinguishable from empty"
+    );
     assert!(!queue.holds_any());
 }
 
 #[test]
 fn an_encrypted_node_is_a_loud_rejection() {
-    let (endpoint, _rx) = spawn_capturing_mock(
-        401,
-        r#"{"error":"unauthorized","login_required":true}"#,
-    );
+    let (endpoint, _rx) =
+        spawn_capturing_mock(401, r#"{"error":"unauthorized","login_required":true}"#);
     let err = ReviewClient::new(endpoint)
         .queue(50)
         .expect_err("an encrypted node cannot be read by Jack");
