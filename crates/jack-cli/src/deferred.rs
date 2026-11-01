@@ -671,6 +671,8 @@ mod tests {
             "precondition: this build has no Grep, so the request cannot carry it: {request:?}"
         );
 
+        let carried: BTreeSet<String> = request.iter().map(|name| (*name).to_string()).collect();
+
         // Select by SHAPE, not by recency: the debug sink is process-global and other tests in
         // this binary `begin_turn` concurrently, so "the last preload line" could belong to
         // another test. This catalogue pools exactly one tool (`pdf_merge`), so one stub, and its
