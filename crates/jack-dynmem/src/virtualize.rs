@@ -1702,13 +1702,13 @@ mod tests {
         };
         // A count cut would keep 16 messages (~8k tokens); the token cut keeps twice the cap's
         // worth of rounds, and the kept tail sits near the cap.
-        let (_, tail) = split_at_safe(&history, natural_cut(&history, limits, &estimate));
+        let (_, tail) = split_at_safe(&history, natural_cut(&history, limits, estimate));
         assert!(
             tail.len() > 16,
             "the token cap must keep more than the old 16-message ceiling (got {})",
             tail.len()
         );
-        let kept = kept_tail_tokens(&history, limits, &estimate);
+        let kept = kept_tail_tokens(&history, limits, estimate);
         assert!(
             kept >= 16_000,
             "the kept tail must sit near the 20k cap (got {kept})"
