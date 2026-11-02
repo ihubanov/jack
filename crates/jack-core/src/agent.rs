@@ -1400,6 +1400,21 @@ impl Agent {
         self
     }
 
+    /// #443: arm §11.5 auto-dispatch from the **session's shared judge**, so this site holds the
+    /// same transport — and therefore the same Hunch child — as every other judge site.
+    #[must_use]
+    pub fn with_auto_dispatch_shared(
+        mut self,
+        settings: DispatchSettings,
+        judge: Arc<dyn jack_dynmem::JudgeTransport>,
+    ) -> Self {
+        if settings.mode != dispatch::DispatchMode::Off {
+            self.dispatch_judge = Some(judge);
+        }
+        self.config.dispatch = settings;
+        self
+    }
+
     /// Arm the §10.2 turn-end verification gate's **judge** (#303 S3). `None` fails open: the
     /// gate still runs only when `config.verify.gate` is on, and without a judge it never blocks.
     #[must_use]
@@ -1424,6 +1439,20 @@ impl Agent {
                 Some(self.config.model.as_str()),
             );
             self.verify_judge = Some(Arc::from(transport));
+        }
+        self.config.verify = settings;
+        self
+    }
+
+    /// #443: arm §10.2 from the **session's shared judge** — same transport, same child.
+    #[must_use]
+    pub fn with_verify_gate_shared(
+        mut self,
+        settings: crate::verify::VerificationSettings,
+        judge: Arc<dyn jack_dynmem::JudgeTransport>,
+    ) -> Self {
+        if settings.gate {
+            self.verify_judge = Some(judge);
         }
         self.config.verify = settings;
         self
@@ -1561,14 +1590,85 @@ impl Agent {
         // resolution is a seam so the arm condition (`sink` ⇒ judge) is testable both ways without
         // racing the process environment.
         let sink_path = jack_dynmem::sink();
-        self.with_thread_tier_for_session_sink(config_home, session_id, sink_path)
+        // #443: a caller that arms only the thread tier still goes through the one construction
+        // path, so it too gets exactly one shared transport rather than a private child. It arms
+        // ONLY the tier and the sufficiency judge — a session arming the other gates does that
+        // together via [`Self::with_session_judges`].
+        let judges = jack_dynmem::SessionJudge::resolve(
+            jack_dynmem::judge_config(),
+            jack_dynmem::JudgeProvision::from_env(),
+            Some(self.config.model.as_str()),
+            sink_path.clone(),
+        );
+        let mut agent =
+            self.with_thread_tier_and_sufficiency(&judges, config_home, session_id, &sink_path);
+        agent.dynmem_debug = sink_path;
+        agent
     }
 
-    fn with_thread_tier_for_session_sink(
+    /// #443: arm the whole dynamic-memory judge surface from **one** session-scoped
+    /// [`jack_dynmem::SessionJudge`] — the active-thread tier, the sufficiency judge, the report-back
+    /// gate, auto-dispatch and the verification gate all borrow the same transport, so the session
+    /// runs one Hunch child instead of one per site.
+    ///
+    /// The handle is passed IN rather than resolved here on purpose: the CLI resolves it once, hands
+    /// the same handle to the deferred `find_tools` selector, and passes it here. If this method
+    /// resolved its own, a session would hold two children and the issue would be unfixed.
+    ///
+    /// `dispatch_settings` and `verify_settings` are resolved values the caller owns (the harness
+    /// cannot infer `headless`/`plan_mode`); they are applied here rather than in their own arming
+    /// calls so the shared transport is the only one constructed for a session.
+    ///
+    /// The thread tier itself keeps [`Self::with_thread_tier_for_session`]'s floor: it is not armed
+    /// when the tier is disabled (`JACK_DYN_MEM_THREAD` falsy) or the session id is empty.
+    pub fn with_session_judges(
         self,
+        judges: jack_dynmem::SessionJudge,
+        config_home: impl AsRef<std::path::Path>,
+        session_id: impl AsRef<str>,
+        dispatch_settings: DispatchSettings,
+        verify_settings: crate::verify::VerificationSettings,
+    ) -> Self {
+        let sink_path = jack_dynmem::sink();
+        self.with_session_judges_sink(
+            judges,
+            config_home,
+            session_id,
+            sink_path,
+            dispatch_settings,
+            verify_settings,
+        )
+    }
+
+    fn with_session_judges_sink(
+        self,
+        judges: jack_dynmem::SessionJudge,
         config_home: impl AsRef<std::path::Path>,
         session_id: impl AsRef<str>,
         sink_path: Option<std::path::PathBuf>,
+        dispatch_settings: DispatchSettings,
+        verify_settings: crate::verify::VerificationSettings,
+    ) -> Self {
+        let agent =
+            self.with_thread_tier_and_sufficiency(&judges, config_home, session_id, &sink_path);
+        let mut agent = agent;
+        agent = agent.with_auto_dispatch_shared(dispatch_settings, judges.transport());
+        agent = agent.with_verify_gate_shared(verify_settings, judges.transport());
+        agent = agent.with_report_back(Some(judges.transport()));
+        agent.dynmem_debug = sink_path;
+        agent
+    }
+
+    /// The active-thread tier plus the sufficiency judge, from the session's shared transport
+    /// (#221, #225, #443). Shared by [`Self::with_thread_tier_for_session`] and
+    /// [`Self::with_session_judges_sink`] so a session arming only the tier still goes through the
+    /// one construction path.
+    fn with_thread_tier_and_sufficiency(
+        self,
+        judges: &jack_dynmem::SessionJudge,
+        config_home: impl AsRef<std::path::Path>,
+        session_id: impl AsRef<str>,
+        sink_path: &Option<std::path::PathBuf>,
     ) -> Self {
         let sid = session_id.as_ref();
         if sid.is_empty() || !jack_dynmem::thread_enabled() {
@@ -1577,40 +1677,24 @@ impl Agent {
         let store = config_home.as_ref().join("dynmem");
         let done_log = jack_dynmem::DoneLog::new(&store, sid);
         let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
-        // Cold start: restore the newest finished objectives for this session before any new turn
-        // is judged (the done ledger, slice 6).
+        // Cold start: restore the newest finished objectives for this session before any new
+        // turn is judged (the done ledger, slice 6).
         state.restore_done(sink_path.as_deref());
-        // #303 S2b: the `session_start` capture point. Armed on the same store as the done ledger;
-        // the record is written here, before the first model request, and a shadow whose session or
-        // phase does not match this one is discarded first (`begin_shadow`). The phase gate is
-        // cloned onto the agent so the turn boundary can open/close it without taking the state
-        // lock.
+        // #303 S2b: the `session_start` capture point. Armed on the same store as the done
+        // ledger; the record is written here, before the first model request, and a shadow whose
+        // session or phase does not match this one is discarded first (`begin_shadow`). The
+        // phase gate is cloned onto the agent so the turn boundary can open/close it without
+        // taking the state lock.
         state = state.with_shadow_log(jack_dynmem::ShadowLog::new(&store, sid));
         state.begin_shadow();
         let shadow_phase = state.shadow_phase();
-        // #272: carry the session's own model. The judge override (`JACK_JUDGE_MODEL`) wins; when
-        // it names nothing the library child's managed file names this value — the record's
-        // decision ("model from the session's own config"), and what a model-less file measurably
-        // fails to produce (0 `JUDGED` at the stub).
-        let judge = jack_dynmem::live_thread_judge_with_model(
-            jack_dynmem::judge_config(),
-            jack_dynmem::JudgeProvision::from_env(),
-            Some(self.config.model.as_str()),
-        );
-        let mut agent = self.with_thread_tier(state, Some(Arc::new(judge)));
+        let mut agent = self.with_thread_tier(state, judges.thread_judge());
         agent.shadow_phase = shadow_phase;
-        // #225 part 2: arm the sufficiency judge only when it has somewhere to write. Both share
-        // the session's model (`JACK_JUDGE_MODEL` still wins) so the measurement reads what the
-        // session would have read.
+        // #225 part 2: arm the sufficiency judge only when it has somewhere to write. It shares
+        // the session transport (#443) — no second child for an instrument.
         if sink_path.is_some() {
-            let transport = jack_dynmem::live_judge_transport_with_model(
-                jack_dynmem::judge_config(),
-                jack_dynmem::JudgeProvision::from_env(),
-                Some(agent.config.model.as_str()),
-            );
-            agent.dynmem_judge = Some(Arc::from(transport));
+            agent.dynmem_judge = Some(judges.transport());
         }
-        agent.dynmem_debug = sink_path;
         agent
     }
 
@@ -11691,6 +11775,18 @@ mod tests {
         );
     }
 
+    /// #443: a session judge for the arming tests. It resolves to the fail-open floor without a
+    /// provisioned child — which is all these tests assert (whether a site was armed, not what it
+    /// answers).
+    fn judges_for_test() -> jack_dynmem::SessionJudge {
+        jack_dynmem::SessionJudge::resolve(
+            jack_dynmem::judge_config(),
+            jack_dynmem::JudgeProvision::from_env(),
+            Some("stub-model"),
+            None,
+        )
+    }
+
     /// #225 arm condition, both branches: the sufficiency judge is armed **only** when a debug sink
     /// exists. Driven through the sink seam, so the negative arm is executed rather than implied by
     /// an `if` that can never be false.
@@ -11705,7 +11801,14 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_thread_tier_for_session_sink(&dir, "sess-225", None);
+        .with_session_judges_sink(
+            judges_for_test(),
+            &dir,
+            "sess-225",
+            None,
+            DispatchSettings::default(),
+            crate::verify::VerificationSettings::default(),
+        );
         assert!(
             no_sink.dynmem_judge.is_none(),
             "no sink means no sufficiency judge — the instrument would log nowhere"
@@ -11723,7 +11826,14 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_thread_tier_for_session_sink(&dir, "sess-225", Some(sink.clone()));
+        .with_session_judges_sink(
+            judges_for_test(),
+            &dir,
+            "sess-225",
+            Some(sink.clone()),
+            DispatchSettings::default(),
+            crate::verify::VerificationSettings::default(),
+        );
         assert!(
             with_sink.dynmem_judge.is_some(),
             "a sink arms the sufficiency judge"

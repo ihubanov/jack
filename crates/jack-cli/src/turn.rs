@@ -1127,7 +1127,16 @@ async fn prepare(
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
     // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.
-    let selector = crate::deferred::arm(&mut set, &tools);
+    //
+    // #443: the selector's judge gate is the SESSION's shared judge, built once here and cloned into
+    // every other arming call below. One transport ⇒ one Hunch child for the session.
+    let judges = jack_dynmem::SessionJudge::resolve(
+        jack_dynmem::judge_config(),
+        jack_dynmem::JudgeProvision::from_env(),
+        Some(agent_config.model.as_str()),
+        jack_dynmem::sink(),
+    );
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it so
     // `--disallowed-tools find_tools` is not silently undone (#348).
     set.disallow(denied.removed());
@@ -1374,16 +1383,17 @@ async fn prepare(
     // #221 arming: build the active-thread tier (its done file beside the dynmem store, restored
     // for this session) and the live judge, then arm it. Fail-open — an unreachable judge leaves
     // the tier a quiet no-op.
-    .with_thread_tier_for_session(&config_home, &plan.id)
-    // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
-    // background work report did not tell the user the outcome. Default ON, fail-open (no reachable
-    // judge leaves the turn path byte-identical).
-    .with_report_back_from_env()
-    // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate, and
-    // share the spawn record with the `Agent`-tool runner above.
-    .with_auto_dispatch(dispatch_settings)
-    // §10.2 (#303 S3): arm the turn-end verification gate and its judge (gate off by default).
-    .with_verify_gate(verify_settings)
+    //
+    // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
+    // verification gate from the SAME transport the deferred selector above holds, so the session
+    // runs one Hunch child rather than one per call site.
+    .with_session_judges(
+        judges,
+        &config_home,
+        &plan.id,
+        dispatch_settings,
+        verify_settings,
+    )
     .with_task_registry(tasks.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn

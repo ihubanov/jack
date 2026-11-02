@@ -1347,7 +1347,17 @@ async fn run(cli: Cli) -> ExitCode {
         // (one line per model request, with the HTTP status and attempt) and the agent loop
         // (retries and the terminal failure). Installed after the startup line so the file is
         // known writable; the startup line above is the first thing in it.
-        jack_provider::debug::install(std::sync::Arc::new(debug::FileSink::new(path)));
+        jack_provider::debug::install(std::sync::Arc::new(debug::FileSink::new(path.clone())));
+        // #443: the Hunch judge writes its verdicts and failures to the SAME debug file. It is a
+        // path, not a trait object, because the judge runs where the dynmem tier resolves its sink
+        // (`JACK_DYN_MEM_DEBUG_FILE`) — so `--debug` arms the judge's diagnostics by publishing the
+        // path before any turn runs. Without this a `--debug` run showed the provider's requests and
+        // the agent's retries but was silent about the judge: a working judge and a dead one looked
+        // identical, which is exactly what the issue asked to end.
+        //
+        // Safe here: this runs before the first turn and the TUI is not yet up; the only `set_var`
+        // hazard is one racing a concurrent reader, and no thread reads it before this point.
+        std::env::set_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0], &path);
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is

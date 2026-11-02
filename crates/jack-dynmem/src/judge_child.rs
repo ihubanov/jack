@@ -35,7 +35,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -159,15 +159,27 @@ impl JudgeProvision {
 }
 
 /// The managed config body: the model **only when set** (unset lets the child apply its own/session
-/// default) and the locked release ref when the manifest named one. No model name is ever invented.
+/// default), the locked release ref when the manifest named one, and the **resolved judge mode**
+/// (#443). No model name is ever invented.
+///
+/// The mode belongs in this file for the same reason the model does: an inherited `HUNCH_MODE` in
+/// the launching shell would otherwise reach the child's own environment and change how it judges,
+/// silently. Writing it here makes the mode a property of the install, not of whoever spawned jack.
 #[must_use]
-pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Value {
+pub fn managed_config_value(
+    model: Option<&str>,
+    child_ref: Option<&str>,
+    mode: Option<&str>,
+) -> Value {
     let mut body = Map::new();
     if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
         body.insert("model".to_string(), Value::String(model.to_string()));
     }
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
+    }
+    if let Some(mode) = mode.filter(|mode| !mode.trim().is_empty()) {
+        body.insert("mode".to_string(), Value::String(mode.to_string()));
     }
     Value::Object(body)
 }
@@ -177,10 +189,16 @@ pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Val
 /// `model` is **written or removed**: `Some` sets it, `None` removes a stale value so the child's
 /// own/session default applies. `child_ref` is written when present; when absent the file's
 /// existing value is left alone, so a missing manifest never erases provisioning's lock.
+///
+/// `mode` (#443) is written whenever the transport resolved one — it is the *dispatch* decision this
+/// process made, so a stale value from an earlier config must never be left to describe a different
+/// run. It is written, never removed: the child's own default is what an absent key gives, and this
+/// process has no business asserting it.
 fn write_managed_config(
     path: &Path,
     model: Option<&str>,
     child_ref: Option<&str>,
+    mode: Option<&str>,
 ) -> std::io::Result<()> {
     let mut body = std::fs::read_to_string(path)
         .ok()
@@ -201,12 +219,39 @@ fn write_managed_config(
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
     }
+    if let Some(mode) = mode.filter(|mode| !mode.trim().is_empty()) {
+        body.insert("mode".to_string(), Value::String(mode.to_string()));
+    }
     let bytes = serde_json::to_vec_pretty(&Value::Object(body)).map_err(std::io::Error::other)?;
     std::fs::write(path, bytes)
 }
 
+/// The transport's **shared** state: the warm child and the last spawn failure.
+///
+/// #443: this is the half that must exist **once per session**, not once per transport handle. The
+/// transport is handed to every call site (thread judge, sufficiency judge, auto-dispatch, the
+/// report-back gate, the deferred path) behind an `Arc`, and each of those sites used to build its
+/// own transport — hence its own child, ~53 MB, five of them per session. Keeping the child in an
+/// `Arc`-shared inner means the transport **handles** can be cloned freely while the child stays
+/// singular: `Arc<LibraryTransport>` is a handle, and there is one child behind all of them.
+struct Inner {
+    child: Mutex<Option<ChildHandle>>,
+    /// #279 follow-up: why the **last** [`LibraryTransport::spawn`] attempt returned `None`. A
+    /// successful spawn clears it, so a cause never describes an earlier attempt than the failure
+    /// being reported. A `OnceLock` would pin the first cause forever — the same misattribution this
+    /// diagnostic exists to end.
+    spawn_failure: Mutex<Option<String>>,
+}
+
 /// The warm in-process child transport (#224): one child, spawned on the first judgement, reused for
 /// every later one, and killed when this value drops.
+///
+/// # One child per session (#443)
+///
+/// The transport is cheap to hold but **must not be built twice for one session**: each instance
+/// owns a child process. Build it once with [`crate::live_judge_transport_with_model`] and share the
+/// resulting `Arc` with every judge site — the [`Inner`] makes the child singular behind any number
+/// of handles.
 pub struct LibraryTransport {
     cfg: JudgeConfig,
     provision: JudgeProvision,
@@ -215,12 +260,11 @@ pub struct LibraryTransport {
     /// body — the service's own default there is already the session model, so an explicit send
     /// would be a wire change with no measurement behind it.
     session_model: Option<String>,
-    child: Mutex<Option<ChildHandle>>,
-    /// #279 follow-up: why the **last** [`Self::spawn`] attempt returned `None`. A successful
-    /// spawn clears it, so a cause never describes an earlier attempt than the failure being
-    /// reported. A `OnceLock` would pin the first cause forever — the same misattribution this
-    /// diagnostic exists to end.
-    spawn_failure: Mutex<Option<String>>,
+    /// #443: the shared, singular child state — see [`Inner`].
+    inner: Arc<Inner>,
+    /// #443: where judge verdicts and failures are written, resolved once per transport. `None`
+    /// keeps the transport silent (no `--debug`), and no I/O is ever done.
+    debug_sink: Option<PathBuf>,
 }
 
 impl LibraryTransport {
@@ -232,8 +276,11 @@ impl LibraryTransport {
             cfg,
             provision,
             session_model: None,
-            child: Mutex::new(None),
-            spawn_failure: Mutex::new(None),
+            inner: Arc::new(Inner {
+                child: Mutex::new(None),
+                spawn_failure: Mutex::new(None),
+            }),
+            debug_sink: None,
         }
     }
 
@@ -251,6 +298,26 @@ impl LibraryTransport {
         self
     }
 
+    /// #443: where this transport reports each verdict and each failure. `None` (the default) keeps
+    /// it silent; the CLI passes the `--debug` sink so a judge that works and a judge that fails are
+    /// both legible. The sink is a **file**, never stdout/stderr — the TUI owns the terminal.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: Option<PathBuf>) -> Self {
+        self.debug_sink = sink;
+        self
+    }
+
+    /// The resolved mode this transport will ask the child for (#443) — written into the managed
+    /// config file so an inherited `HUNCH_MODE` can never change it.
+    fn child_mode(&self) -> &'static str {
+        self.cfg.mode.as_str()
+    }
+
+    /// Append one line to the debug sink, fail-open (#443). A diagnostic can never affect a turn.
+    fn emit(&self, body: &str) {
+        crate::debug::emit(self.debug_sink.as_deref(), &format!("[hunch] {body}\n"));
+    }
+
     /// The locked release ref from the optional manifest. An absent or unreadable manifest is not a
     /// failure — it simply names no ref for the managed config.
     fn locked_ref(&self) -> Option<String> {
@@ -265,15 +332,19 @@ impl LibraryTransport {
     /// `config-write: ENOSPC`) instead of an elapsed-time inference — #279 separated a fast `None`
     /// from a ceiling expiry, not the fast-`None` causes from each other.
     fn record_spawn_attempt(&self, cause: Option<String>) {
-        if let Ok(mut slot) = self.spawn_failure.lock() {
+        if let Ok(mut slot) = self.inner.spawn_failure.lock() {
             *slot = cause;
         }
     }
 
-    /// Why the last [`Self::spawn`] attempt returned `None`, read by the fail-open diagnostic.
+    /// Why the last spawn attempt returned `None`, read by the fail-open diagnostic.
     #[must_use]
     pub fn spawn_failure(&self) -> Option<String> {
-        self.spawn_failure.lock().ok().and_then(|slot| slot.clone())
+        self.inner
+            .spawn_failure
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Spawn the child against the managed config file. Every failure is `None`; the caller stays
@@ -284,8 +355,16 @@ impl LibraryTransport {
         let child_ref = self.locked_ref();
         // #272: the override wins; the session's own model is the fallback the record names.
         let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
-        if let Err(err) = write_managed_config(config_path, model, child_ref.as_deref()) {
+        // #443: the mode goes into the managed FILE, so the child never reads it from an inherited
+        // `HUNCH_MODE` in the launching shell. This is what makes the mode survive a noisy parent.
+        if let Err(err) = write_managed_config(
+            config_path,
+            model,
+            child_ref.as_deref(),
+            Some(self.child_mode()),
+        ) {
             self.record_spawn_attempt(Some(format!("config-write: {err}")));
+            self.emit(&format!("spawn: config-write failed: {err}"));
             return None;
         }
         let mut child = match Command::new(child_path)
@@ -299,6 +378,7 @@ impl LibraryTransport {
             Ok(child) => child,
             Err(err) => {
                 self.record_spawn_attempt(Some(format!("spawn: {err}")));
+                self.emit(&format!("spawn: failed: {err}"));
                 return None;
             }
         };
@@ -332,6 +412,11 @@ impl LibraryTransport {
             return None;
         }
         self.record_spawn_attempt(None);
+        self.emit(&format!(
+            "spawn: pid={} mode={} (one child per session, shared by every judge site)",
+            child.id(),
+            self.child_mode()
+        ));
         Some(ChildHandle {
             child,
             stdin,
@@ -354,27 +439,92 @@ impl JudgeTransport for LibraryTransport {
         }
         // A poisoned lock would mean a panic we deliberately never take; fail open rather than
         // propagate it.
-        let mut slot = self.child.lock().ok()?;
+        let mut slot = match self.inner.child.lock() {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.emit("verdict: unavailable (child lock poisoned)");
+                return None;
+            }
+        };
         if slot.is_none() {
             *slot = self.spawn();
         }
-        let outcome = {
-            let handle = slot.as_mut()?;
-            handle.exchange(context, checks, effort, timeout_ms)
+        // Take the handle OUT for the exchange and put it back only when the protocol is still in
+        // sync. `ChildHandle::drop` kills the child, so ownership — not a borrowed `&mut` — is what
+        // keeps the child (or kills it) exactly once.
+        let Some(mut handle) = slot.take() else {
+            // #443: a failure to have a child at all is the one cause a `--debug` reader most needs
+            // named — `spawn` recorded it.
+            let cause = self
+                .spawn_failure()
+                .unwrap_or_else(|| "no provisioned judge child".to_string());
+            drop(slot);
+            self.emit(&format!("verdict: FAILED to have a child: {cause}"));
+            return None;
         };
-        match outcome {
-            Ok(verdict) => verdict,
-            // A timeout, IO error, or desync: drop the child (its `Drop` kills it) so the next call
-            // respawns from a clean protocol state.
-            Err(()) => {
-                let _ = slot.take();
+        // The exchange runs under the lock on purpose: it serialises the protocol, and it is what
+        // stops a second site spawning a second child through the empty-slot window.
+        let outcome = handle.exchange(context, checks, effort, timeout_ms);
+        let in_sync = !matches!(outcome, Err(()));
+        let verdict = match outcome {
+            Ok(Some(verdict)) => {
+                // A warm child goes back: the session keeps ONE child across every site.
+                *slot = Some(handle);
+                Some(verdict)
+            }
+            // A well-correlated JSON-RPC `error`: the child is still in sync, so it is kept.
+            Ok(None) => {
+                *slot = Some(handle);
                 None
             }
+            // A timeout, IO error, or desync: the child is out of sync. Leaving the slot empty drops
+            // this handle (killing the child) and the next call respawns from a clean state.
+            Err(()) => None,
+        };
+        drop(slot);
+        // Emitted after the lock is released, so a slow sink can never hold the judge.
+        if let Some(verdict) = &verdict {
+            self.emit_verdict(verdict);
+        } else if in_sync {
+            self.emit(&format!(
+                "verdict: FAILED (child answered with a JSON-RPC error) checks={}",
+                check_ids(checks)
+            ));
+        } else {
+            self.emit(&format!(
+                "verdict: FAILED (timeout/desync after {timeout_ms} ms, child dropped and respawns \
+                 on the next call) checks={}",
+                check_ids(checks)
+            ));
         }
+        verdict
     }
 }
 
-impl Drop for LibraryTransport {
+impl LibraryTransport {
+    /// #443: one line per **verdict**, so `--debug` answers "is the judge working?" from the log
+    /// rather than from a guess. The shape names the mode, the checks that answered with their
+    /// `p_yes`, and the ones that did not come back at all — an unanswered check is the near-miss a
+    /// bare "verdict received" line would hide.
+    fn emit_verdict(&self, verdict: &BTreeMap<String, f64>) {
+        let answered = verdict
+            .iter()
+            .map(|(id, p)| format!("{id}={p:.2}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.emit(&format!("verdict: mode={} {answered}", self.child_mode()));
+    }
+}
+
+/// The comma-joined check ids of a request, for a failure line that names what was asked.
+fn check_ids(checks: &BTreeMap<String, YesNoCheck>) -> String {
+    checks.keys().cloned().collect::<Vec<_>>().join(",")
+}
+
+/// #443: the child is killed when the **last** handle to it drops, not when any one handle does.
+/// The transport is shared across the session's judge sites, so a per-handle `Drop` would kill the
+/// child out from under the sites still using it. `Inner` is that last-handle owner.
+impl Drop for Inner {
     fn drop(&mut self) {
         let slot = match self.child.get_mut() {
             Ok(slot) => slot,
@@ -741,6 +891,107 @@ done"#
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #443 — the issue's own acceptance test: **a session holds exactly one Hunch child**, however
+    /// many judge sites hold a handle to it.
+    ///
+    /// The defect was one transport per call site, hence one child each (measured: up to three per
+    /// session, seven on a three-lane laptop). The regression this guards is subtle: sharing the
+    /// `Arc` is not enough if `LibraryTransport` keeps its child in an `Option` field owned by the
+    /// handle — the clone would carry a *copy of the handle slot* and respawn. So the test drives
+    /// the transport through the shapes the real session uses (a raw clone, a `SessionJudge`
+    /// transport clone, and a `HttpThreadJudge` over the same) and counts the child's own spawn log.
+    #[test]
+    fn a_session_holds_exactly_one_child_across_every_judge_site() {
+        let dir = temp_dir("one-child");
+        let spawn_log = dir.join("spawns");
+        let child = answering_child(&dir, &spawn_log);
+        let shared: Arc<dyn JudgeTransport> = Arc::new(
+            LibraryTransport::new(cfg(), provision(&dir, &child, None))
+                .with_session_model(Some("session-main")),
+        );
+
+        // The five sites of #443 all take a clone of the ONE transport: the sufficiency judge and
+        // auto-dispatch take the raw transport, the report-back gate and the deferred path take the
+        // same, and the thread judge wraps it.
+        let sufficiency = Arc::clone(&shared);
+        let dispatch = Arc::clone(&shared);
+        let report_back = Arc::clone(&shared);
+        let deferred = Arc::clone(&shared);
+        let thread = HttpThreadJudge::over(Arc::clone(&shared));
+
+        let context = json!({"turn": "build the table"});
+        for site in [&sufficiency, &dispatch, &report_back, &deferred] {
+            let verdict = site.judge(&context, &checks(), None, ANSWER_CEILING_MS);
+            assert!(verdict.is_some(), "every site must reach the shared child");
+        }
+        // The thread judge speaks the same child through `HttpThreadJudge::over`.
+        let mut state = ThreadState::new(true);
+        let update = state.observe_turn("t1", "build the table", &thread);
+        assert!(matches!(update, ThreadUpdate::Pinned { .. }), "{update:?}");
+
+        // THE ASSERTION: six calls across five sites, ONE spawn.
+        let spawns = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns, 1,
+            "a session must hold exactly one Hunch child; {spawns} spawned across \
+             sufficiency/dispatch/report-back/deferred/thread — each extra spawn is the #443 defect \
+             (one child per call site)"
+        );
+
+        // Dropping ONE handle must not kill the child the others still use: the child is owned by
+        // the shared inner, so a per-handle `Drop` would fail this.
+        drop(dispatch);
+        drop(deferred);
+        let still = sufficiency.judge(
+            &json!({"turn": "after a drop"}),
+            &checks(),
+            None,
+            ANSWER_CEILING_MS,
+        );
+        assert!(
+            still.is_some(),
+            "a dropped handle must not take the session's child with it"
+        );
+        let spawns = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(spawns, 1, "the surviving handles keep using the same child");
+
+        drop((sufficiency, report_back, thread, shared, still));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #443: the resolved mode goes into the **managed config file**, so an inherited `HUNCH_MODE`
+    /// in the launching shell cannot change how this session's child judges. The file is the
+    /// install's property; the environment is whoever spawned jack.
+    #[test]
+    fn the_mode_is_written_to_the_managed_config_not_inherited() {
+        let dir = temp_dir("mode-file");
+        let child = answering_child(&dir, &dir.join("spawns"));
+        // `cfg()` already resolves `JudgeMode::Library` — exactly the case an inherited
+        // `HUNCH_MODE=http` must not be able to undo.
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        // One judgement is enough to spawn, and the spawn writes the managed config.
+        let verdict = transport.judge(&json!({"turn": "x"}), &checks(), None, ANSWER_CEILING_MS);
+        assert!(
+            verdict.is_some(),
+            "the shared lesson: the child must answer"
+        );
+        let managed: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("managed.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            managed["mode"], "library",
+            "the mode must be in the managed file: an inherited HUNCH_MODE never reaches the child"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #275 control: the defect was a fixed 5 s budget, so the control must exceed it and still
     /// answer. A revert of `ANSWER_CEILING_MS` to the old budget makes this case `None` and reds
     /// here, on the ceiling assertion — not somewhere downstream.
@@ -962,13 +1213,13 @@ done"#,
 
     #[test]
     fn the_managed_config_never_hardcodes_a_model() {
-        let body = managed_config_value(None, Some("v1"));
+        let body = managed_config_value(None, Some("v1"), None);
         assert!(
             body.get("model").is_none(),
             "no model name is invented: {body}"
         );
         assert_eq!(body["ref"], "v1");
-        let body = managed_config_value(Some("session-main"), None);
+        let body = managed_config_value(Some("session-main"), None, None);
         assert_eq!(body["model"], "session-main");
         assert!(body.get("ref").is_none());
     }

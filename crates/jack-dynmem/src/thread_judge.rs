@@ -42,6 +42,7 @@
 //! for the operator to pin against the real `threadState.ts`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -314,6 +315,31 @@ impl HttpThreadJudge {
             transport: Box::new(transport),
         }
     }
+
+    /// A live judge over an **already-shared** transport (#443). The session builds one transport
+    /// and every judge site — including this wrapper — borrows it, so the child stays singular.
+    #[must_use]
+    pub fn over(transport: Arc<dyn JudgeTransport>) -> Self {
+        Self {
+            transport: Box::new(SharedTransport(transport)),
+        }
+    }
+}
+
+/// An [`Arc`]-sharing adapter so [`HttpThreadJudge`]'s `Box<dyn JudgeTransport>` can hold a
+/// transport the rest of the session also holds (#443). One child behind N handles.
+struct SharedTransport(Arc<dyn JudgeTransport>);
+
+impl JudgeTransport for SharedTransport {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        self.0.judge(context, checks, effort, timeout_ms)
+    }
 }
 
 impl ThreadJudge for HttpThreadJudge {
@@ -379,11 +405,52 @@ impl JudgeTransport for LiveTransport {
         effort: Option<Effort>,
         timeout_ms: u64,
     ) -> Option<BTreeMap<String, f64>> {
-        let rt = self.rt.as_ref()?;
-        rt.block_on(crate::judge::judge_yes_no(
+        // #443: the HTTP arm reports to `--debug` in the same shape as the library arm, so a run
+        // names its judge's verdict or its failure whichever mode is in force. `None` sink (no
+        // `--debug`) does no I/O.
+        let Some(rt) = self.rt.as_ref() else {
+            emit_judge(&self.cfg.mode, "verdict: unavailable (no runtime)");
+            return None;
+        };
+        let verdict = rt.block_on(crate::judge::judge_yes_no(
             context, checks, &self.cfg, effort, timeout_ms,
-        ))
+        ));
+        match &verdict {
+            Some(verdict) => {
+                let answered = verdict
+                    .iter()
+                    .map(|(id, p)| format!("{id}={p:.2}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                emit_judge(
+                    &self.cfg.mode,
+                    &format!("verdict: mode={} {answered}", self.cfg.mode.as_str()),
+                );
+            }
+            None => emit_judge(
+                &self.cfg.mode,
+                &format!(
+                    "verdict: FAILED (unreachable judge / unmatched reply) after {timeout_ms} ms \
+                     checks={} mode={} url={}",
+                    checks.keys().cloned().collect::<Vec<_>>().join(","),
+                    self.cfg.mode.as_str(),
+                    self.cfg.url
+                ),
+            ),
+        }
+        verdict
     }
+}
+
+/// #443: route one line to the session's debug sink, or drop it when debug is off. Fail-open, like
+/// every other diagnostic on the turn path. The HTTP transport spawns no child, so it needs none of
+/// the library arm's spawn/verdict distinction.
+#[cfg(feature = "live-transport")]
+fn emit_judge(_mode: &crate::judge::JudgeMode, line: &str) {
+    crate::debug::emit(
+        crate::debug::sink().as_deref(),
+        &format!("[hunch] {line}\n"),
+    );
 }
 
 /// A `tokio::runtime::Runtime` may **not** be dropped from within an async context: its
@@ -403,6 +470,143 @@ impl Drop for LiveTransport {
         } else {
             drop(rt);
         }
+    }
+}
+
+/// The **session's shared judge transport** (#443): the one `Arc` every judge site in a session
+/// holds, so the session runs **one** Hunch child instead of one per call site.
+///
+/// # The defect this exists to fix
+///
+/// Measured 2026-11-02: each Jack session started up to three `hunch.pyz` children, ~53 MB each,
+/// and a laptop with three lanes held seven. Each call to [`live_judge_transport_with_model`] /
+/// [`live_thread_judge_with_model`] built its own [`LibraryTransport`], and a transport owns a
+/// child. Hunch keeps no per-check state and the child already serializes calls (one request in
+/// flight behind a mutex), so **one child can serve every judge site**: thread judge, sufficiency
+/// judge, auto-dispatch, the report-back gate, and the deferred `find_tools` path.
+///
+/// # How it is shared
+///
+/// Construct it **once per session**, then [`clone`](Clone::clone) the handle to each arming call —
+/// `Arc` makes the clones cheap and keeps the child singular, which is also why the mode-select
+/// dispatch runs once (a second dispatch could disagree with the first if the environment changed).
+/// The child is killed when the **last** clone drops, not before.
+#[cfg(feature = "live-transport")]
+#[derive(Clone)]
+pub struct SessionJudge {
+    /// The provider-agnostic transport, shared. `Arc<dyn …>` rather than a concrete
+    /// [`LibraryTransport`] so a session on the HTTP arm shares a transport of the same shape.
+    transport: Arc<dyn JudgeTransport>,
+    /// The same transport as a [`ThreadJudge`](crate::thread::ThreadJudge), for the active-thread
+    /// tier, which takes the wrapper rather than the raw transport. `None` when the session has no
+    /// judge at all (no `live-transport` build, or no usable provision) — an absent judge, which is
+    /// the documented fail-open floor.
+    thread: Option<Arc<dyn ThreadJudge + Send + Sync>>,
+    /// The mode the session resolved, for the `--debug` line and for tests. `None` when the judge is
+    /// absent.
+    mode: Option<crate::judge::JudgeMode>,
+}
+
+#[cfg(feature = "live-transport")]
+impl SessionJudge {
+    /// Resolve the session's judge **once**: pick the mode, build the transport, and wrap it in the
+    /// shapes the call sites need. This is the only place a [`LibraryTransport`] is constructed for
+    /// a session.
+    ///
+    /// `session_model` (#272) rides into the managed config FILE; `debug_sink` (#443) is where each
+    /// verdict and each failure is reported.
+    #[must_use]
+    pub fn resolve(
+        cfg: JudgeConfig,
+        provision: crate::judge_child::JudgeProvision,
+        session_model: Option<&str>,
+        debug_sink: Option<std::path::PathBuf>,
+    ) -> Self {
+        let mode = effective_mode(&cfg, &provision);
+        if mode == crate::judge::JudgeMode::Library && provision.is_available() {
+            let library = crate::judge_child::LibraryTransport::new(cfg, provision)
+                .with_session_model(session_model)
+                .with_debug_sink(debug_sink);
+            let shared: Arc<dyn JudgeTransport> = Arc::new(library);
+            let thread: Arc<dyn ThreadJudge + Send + Sync> =
+                Arc::new(HttpThreadJudge::over(Arc::clone(&shared)));
+            return Self {
+                transport: shared,
+                thread: Some(thread),
+                mode: Some(mode),
+            };
+        }
+        // The HTTP arm (or no live transport at all): one private runtime behind one transport,
+        // shared exactly the same way, so the mode policy here matches the single-call helpers.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok();
+        let shared: Arc<dyn JudgeTransport> = Arc::new(LiveTransport { cfg, rt });
+        let thread: Arc<dyn ThreadJudge + Send + Sync> =
+            Arc::new(HttpThreadJudge::over(Arc::clone(&shared)));
+        Self {
+            transport: shared,
+            thread: Some(thread),
+            mode: Some(mode),
+        }
+    }
+
+    /// The session's transport, for every site that takes a raw [`JudgeTransport`] (auto-dispatch,
+    /// the verification gate, the report-back gate, the sufficiency judge, the deferred path).
+    #[must_use]
+    pub fn transport(&self) -> Arc<dyn JudgeTransport> {
+        Arc::clone(&self.transport)
+    }
+
+    /// The session's judge as the active-thread tier's [`ThreadJudge`](crate::thread::ThreadJudge).
+    #[must_use]
+    pub fn thread_judge(&self) -> Option<Arc<dyn ThreadJudge + Send + Sync>> {
+        self.thread.clone()
+    }
+
+    /// The mode the session resolved, for diagnostics and tests.
+    #[must_use]
+    pub fn mode(&self) -> Option<crate::judge::JudgeMode> {
+        self.mode
+    }
+}
+
+/// Without `live-transport` a session has no judge: every accessor is the fail-open floor, so the
+/// caller needs no feature gate of its own (#443 — the same shape as the single-call helpers).
+#[cfg(not(feature = "live-transport"))]
+#[derive(Clone, Default)]
+pub struct SessionJudge;
+
+#[cfg(not(feature = "live-transport"))]
+impl SessionJudge {
+    /// A session with no judge — absence is fail-open (`None` on every check).
+    #[must_use]
+    pub fn resolve(
+        _cfg: JudgeConfig,
+        _provision: crate::judge_child::JudgeProvision,
+        _session_model: Option<&str>,
+        _debug_sink: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self
+    }
+
+    /// Absent: every check fails open.
+    #[must_use]
+    pub fn transport(&self) -> Arc<dyn JudgeTransport> {
+        Arc::new(NoTransport)
+    }
+
+    /// Absent: the tier is a quiet no-op.
+    #[must_use]
+    pub fn thread_judge(&self) -> Option<Arc<dyn ThreadJudge + Send + Sync>> {
+        None
+    }
+
+    /// Absent: no mode resolved.
+    #[must_use]
+    pub fn mode(&self) -> Option<crate::judge::JudgeMode> {
+        None
     }
 }
 
@@ -470,23 +674,11 @@ pub fn live_thread_judge_with_model(
     provision: crate::judge_child::JudgeProvision,
     session_model: Option<&str>,
 ) -> HttpThreadJudge {
-    // #224: the mode selects the transport. `Library` is the warm in-process judge child over
-    // stdio; its entry point and managed config file are **paths** from provisioning (Jack does
-    // NOT provision as a network side-door — #202), so with no child provisioned the library
-    // transport is absent, and absence is fail-open: the tier is a quiet no-op.
-    if effective_mode(&cfg, &provision) == crate::judge::JudgeMode::Library {
-        if !provision.is_available() {
-            return HttpThreadJudge::new(NoTransport);
-        }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
-            .with_session_model(session_model);
-        return HttpThreadJudge::new(library);
-    }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok();
-    HttpThreadJudge::new(LiveTransport { cfg, rt })
+    // #443: one construction path. A session shares ONE transport via [`SessionJudge`]; this
+    // single-call helper builds a transport for a caller that has no session to share it in, and
+    // wraps that same transport — so the two can never diverge in mode selection.
+    let shared = SessionJudge::resolve(cfg, provision, session_model, None).transport();
+    HttpThreadJudge::over(shared)
 }
 
 /// Without the `live-transport` feature there is no HTTP client, so the live judge is simply
@@ -558,19 +750,11 @@ pub fn live_judge_transport_with_model(
     provision: crate::judge_child::JudgeProvision,
     session_model: Option<&str>,
 ) -> Box<dyn JudgeTransport> {
-    if effective_mode(&cfg, &provision) == crate::judge::JudgeMode::Library {
-        if !provision.is_available() {
-            return Box::new(NoTransport);
-        }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
-            .with_session_model(session_model);
-        return Box::new(library);
-    }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok();
-    Box::new(LiveTransport { cfg, rt })
+    // #443: the same single construction path as the wrapper. A caller that has a session should
+    // hold one [`SessionJudge`] and hand `transport()` out instead of calling this per site.
+    Box::new(SharedTransport(
+        SessionJudge::resolve(cfg, provision, session_model, None).transport(),
+    ))
 }
 
 /// Without the `live-transport` feature the gate's judge is simply **absent** — [`NoTransport`]
