@@ -753,9 +753,14 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 /// A terminating signal does not run destructors,
 /// so the cleanup must be explicit.
 ///
-/// #239: this handler REPLACES the `sage_node` SIGTERM handler for a held session, and
+/// #239: this handler OWNS the `sage_node` SIGTERM handler for a held session, and
 /// `std::process::exit` skips the `detach_on_exit` in `main` — so the node teardown must run HERE
 /// too, or a SIGTERMed held session leaks the node it started (the reported bug).
+///
+/// #329: "owns" is enforced, not assumed. Tokio's registration goes through
+/// `signal_hook_registry`, which CHAINS to the `record_fatal_signal` handler `sage_node` armed —
+/// so without [`crate::sage_node::yield_termination_to_peer`] both owners act and the watcher's
+/// re-raise races this exit.
 #[cfg(unix)]
 fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -765,8 +770,9 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     // #329: SIGINT (Ctrl-C) runs the SAME cleanup. Without this arm the process-wide `sage_node`
     // handler caught SIGINT, tore down only the SAGE node and re-raised — so the peer socket and
     // its discovery entry survived the process, and a peer that dialled the published path hit a
-    // dead socket. Registered here exactly like SIGTERM: it REPLACES that handler for a held
-    // session, and `process::exit` skips `main`'s `detach_on_exit`, so the node teardown runs here
+    // dead socket. Registered here exactly like SIGTERM: it OWNS that handler for a held session
+    // (`yield_termination_to_peer` below — the registry CHAINS instead of replacing) and
+    // `process::exit` skips `main`'s `detach_on_exit`, so the node teardown runs here
     // too. The in-flight turn is deliberately NOT awaited — jack-provider has no cancel token, so
     // joining a hung stream would deadlock; the signal ends the process with the conventional
     // status 130 (128+SIGINT).
@@ -776,6 +782,10 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     // second Ctrl-C is an escape hatch: "clean up then exit" is one blocking call away from the
     // hang this ticket was opened with.
     let mut sigint = signal(SignalKind::interrupt()).ok();
+    // #329: the streams above are registered, so the peer arm is a live owner — stand the
+    // `sage_node` watcher down for exactly the signals it owns BEFORE the socket can exist. Kept
+    // next to the registrations so "registered" and "handed over" cannot drift apart.
+    crate::sage_node::yield_termination_to_peer(sigint.is_some());
     tokio::spawn(async move {
         // A failed SIGINT registration must not cost us the SIGTERM arm: fall back to it alone.
         let mut sigint = sigint;
