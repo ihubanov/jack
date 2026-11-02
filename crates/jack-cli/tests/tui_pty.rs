@@ -10112,7 +10112,7 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
         body.contains("watch for the ready line"),
         "the relay turn's request does not name the monitor job it is reporting:\n{body}"
     );
-
+}
 
 /// gate78 (#431): the two MCP **resource** tools are advertised on the interactive surface and
 /// really reach a connected server — `ListMcpResourcesTool` returns the probe server's resource,
