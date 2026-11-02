@@ -81,6 +81,8 @@ fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
             "nvidia/DeepSeek-V4.1-Flash-NVFP4",
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)

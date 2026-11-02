@@ -160,6 +160,8 @@ fn a_turn_calling_remember_fact_feeds_back_the_staging_result() {
             &format!("Use the remember_fact tool to record exactly: \"{fact}\""),
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_MODEL", "test-model")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)

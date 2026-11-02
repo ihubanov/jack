@@ -1236,9 +1236,10 @@ async fn prepare(
     dispatch_settings.headless = true;
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
-    // §10.2 turn-end verification gate (#303 S3): resolved from the environment
-    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). Off unless set —
-    // the spec states no default and no ruling has set one for Jack.
+    // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
+    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
+    // runs it ON; `JACK_VERIFY_GATE=0` (or another falsy spelling) is the explicit off switch, and
+    // `=1` from an existing launcher keeps it on (explicit env wins over the install default).
     let verify_settings = jack_core::VerificationSettings::from_env();
     agent_config.verify = verify_settings.clone();
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
@@ -1342,6 +1343,9 @@ async fn prepare(
         // #420: the same registry the `SendMessage` runner above holds — a named spawn is
         // continuable, and a name never silently resumes one.
         Some(Arc::clone(&spawned)),
+        // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
+        // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
+        Some(judges.transport()),
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or

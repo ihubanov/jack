@@ -230,6 +230,11 @@ struct ChildFactory {
     /// a plugin-qualified name resolves to its own body/tools through the resolved helpers; a
     /// built-in name (or an unknown one) is unaffected.
     plugin_agents: Vec<jack_core::PluginAgent>,
+    /// #445: the session's §10.2 judge, so a child inherits the verification gate's *transport*
+    /// along with its settings. The config is cloned into the child, but an `Arc<dyn …>` is not
+    /// comparable and is not carried there; without this the install default (gate on) left every
+    /// child `decision=unjudged` — and, under the new fail-closed policy, unable to conclude.
+    verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -403,7 +408,10 @@ impl ChildAgentFactory for ChildFactory {
             &environment_block,
         ));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
-            .with_tools(definitions, runner);
+            .with_tools(definitions, runner)
+            // #445: the same transport the lead uses. The gate switch and its options ride in
+            // `config`; without the transport here the gate would be armed but unjudgeable.
+            .with_verify_judge(self.verify_judge.clone());
         // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
         // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
         match self.dynmem.clone() {
@@ -616,6 +624,9 @@ pub fn agent_tool_runner(
     // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
     // records names too. `None` is for a caller with no continuation surface at all.
     spawned: Option<Arc<jack_core::SpawnedAgents>>,
+    // #445: the session's §10.2 judge transport, shared with every spawned child (same `Arc`, the
+    // #443 one-child-per-session rule). `None` is only a caller with no gate transport at all.
+    verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -629,6 +640,7 @@ pub fn agent_tool_runner(
         denied,
         dynmem,
         plugin_agents,
+        verify_judge,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -686,6 +698,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots in these wiring tests.
             plugin_agents: Vec::new(),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
         }
     }
 
@@ -780,6 +794,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots here; the built-in classification is what this test exercises.
             plugin_agents: Vec::new(),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -954,6 +970,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots here; the built-in deny gate is what this test exercises.
             plugin_agents: Vec::new(),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -1107,6 +1125,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents,
+            // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
+            verify_judge: None,
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -1274,6 +1294,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents: Vec::new(),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -1493,6 +1515,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents: Vec::new(),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),

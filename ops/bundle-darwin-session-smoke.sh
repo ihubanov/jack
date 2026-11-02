@@ -649,12 +649,16 @@ run_session() {
     python3 "$stub/port_witness.py" "$sentinel" "$sb/port.witness" "$TURN_BOUND" \
         >"$sb/port.witness.log" 2>&1 &
     local witness_pid=$!
+    # #445: the turn-end verification gate is ON by default in an install, but this SSE-only model
+    # stub has no judge — the fail-closed gate would block the final turn and force a non-streaming
+    # retry the stub cannot serve. This arm measures the bundled node, so switch the gate off.
     (
         cd "$work" && exec env -i \
             HOME="$home" JACK_CONFIG_DIR="$home/.jack" TMPDIR="$tdsb" \
             PATH="$prefix/bin:$MIN_PATH" \
             JACK_BASE_URL="$model_url" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
             JACK_SAGE_BIN="$prefix/bin/sage-gui" \
+            JACK_VERIFY_GATE=0 \
             "$prefix/bin/jack" --print --output-format json \
             "Recall anything you know about the bundle session smoke."
     ) >"$out" 2>"$out.err" &

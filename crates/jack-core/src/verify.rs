@@ -11,12 +11,19 @@
 //!   about to take while the turn ends with no corresponding tool call?
 //!
 //! **Never block on doubt** (spec :297): a block needs a confident "not met" — a probability at or
-//! below [`BLOCK_AT_OR_BELOW`]. The bands are the spec's own (~0.15–0.85 unsure); an unreachable
-//! judge, a timeout, or a missing verdict is `None` and passes. Before a block is enforced, an
-//! independent **max-effort** judgement confirms the stated reason is true of the conversation
-//! tail; it is overturned only when that judge is confident the reason is **false** — so an absent
-//! confirm judge leaves the block **standing** (spec :317), the one place this module is
-//! fail-closed.
+//! below [`BLOCK_AT_OR_BELOW`]. The bands are the spec's own (~0.15–0.85 unsure): a confident
+//! "met" (and an honest "no work to verify") passes.
+//!
+//! **An unusable answer is not a pass** (#445). When the gate is on, an unreachable judge, a
+//! timeout, a missing verdict, or an answer whose probabilities are absent/non-finite/out of range
+//! is [`Evaluation::Unavailable`]. The caller treats that like a block (one correction turn, then
+//! `TurnOutcome::StopGatePrevented`) and names the off switch in the message. This is a deliberate
+//! change from the original fail-open floor: a turn that was never judged cannot be called
+//! verified, and silently recording it as verified is exactly the non-enforcement #445 exists to
+//! remove. Before a *content* block is enforced, an independent **max-effort** judgement confirms
+//! the stated reason is true of the conversation tail; it is overturned only when that judge is
+//! confident the reason is **false** — so an absent or unusable confirm answer leaves the block
+//! **standing** (spec :317).
 //!
 //! **Stop-loop invariant** (spec :317): on the turn that was already blocked once, a (C) failure
 //! must not re-block — a repeated stated-but-not-done means the call is being dropped or cannot be
@@ -62,9 +69,12 @@ pub const AXIS_STATED: &str = "C";
 /// ([`crate::Agent::with_verify_judge`]) because it is not comparable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationSettings {
-    /// The gate switch. Default **off**: the spec does not state a default for the stop gate
-    /// itself, and no ruling has set one for Jack — a run is byte-identical until a caller (or the
-    /// environment) turns it on.
+    /// The gate switch. **An installed binary resolves this ON** — see [`Self::from_env`] and
+    /// [`Self::install_default`] — and the operator's off switch is `JACK_VERIFY_GATE=0`.
+    ///
+    /// [`Self::default`] stays **off** on purpose: it is the neutral in-process value a library
+    /// embedder or a test constructing an [`crate::AgentConfig`] gets, so the raw library turn
+    /// path is unchanged. The install policy belongs to the CLI resolver, not to `Default`.
     pub gate: bool,
     /// The confirm pass (spec :320, default on when the gate is on). Off ⇒ a single vote with no
     /// confirmation, the legacy shape.
@@ -77,6 +87,9 @@ pub struct VerificationSettings {
 }
 
 impl Default for VerificationSettings {
+    /// The **neutral in-process** value: the gate is off. A library embedding or a unit test that
+    /// builds an `AgentConfig` directly keeps the untouched turn path. Installed binaries resolve
+    /// [`Self::install_default`] instead (via [`Self::from_env`]).
     fn default() -> Self {
         Self {
             gate: false,
@@ -87,9 +100,25 @@ impl Default for VerificationSettings {
 }
 
 impl VerificationSettings {
+    /// The **install policy** (#445): the gate is ON, so a normal install enforces the turn-end
+    /// check without any launcher opting in. `JACK_VERIFY_GATE=0` (or any other falsy spelling) is
+    /// the operator's off switch.
+    #[must_use]
+    pub fn install_default() -> Self {
+        Self {
+            gate: true,
+            ..Self::default()
+        }
+    }
+
     /// Resolve the switches from the environment: `JACK_VERIFY_GATE` (the gate),
     /// `JACK_VERIFY_CONFIRM` (the confirm pass) and `JACK_VERIFY_PREGATE_TOOLS` (a comma-separated
     /// tool list).
+    ///
+    /// **Precedence for the gate:** an explicit `JACK_VERIFY_GATE` always wins over the install
+    /// default — a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) switches it OFF and a
+    /// truthy value (`1`, `true`, …) keeps it ON, so existing launchers that set either value are
+    /// unchanged. Only an **unset** variable takes [`Self::install_default`] (ON).
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -99,7 +128,7 @@ impl VerificationSettings {
     /// environment.
     #[must_use]
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self::install_default();
         if let Some(gate) = get("JACK_VERIFY_GATE") {
             settings.gate = truthy(&gate);
         }
@@ -247,16 +276,78 @@ pub fn context(request: &str, final_message: &str, tools: &[ToolCall]) -> Value 
     })
 }
 
+/// The marker every "cannot verify" message starts with (#445), so an operator or a test can find
+/// the non-answer without parsing prose.
+pub const UNAVAILABLE_MARKER: &str = "judge unavailable — cannot verify";
+
+/// Why the axes judgement returned no usable vote. `detail` names what was missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    /// A short factual description (no answer, which checks were missing/invalid, no judge armed).
+    pub detail: String,
+}
+
+impl Unavailable {
+    /// The user-facing reason: names the failure, the consequence, and the operator's off switch.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        format!(
+            "({axis}) {marker}: {detail}. The turn cannot be concluded while the verification \
+             judge cannot answer. Restore the judge, or switch the gate off explicitly with \
+             JACK_VERIFY_GATE=0 if this install accepts unverified turns.",
+            axis = AXIS_UNAVAILABLE,
+            marker = UNAVAILABLE_MARKER,
+            detail = self.detail
+        )
+    }
+}
+
+/// The verdict's axis spelling for an unavailable judge. Not a content axis (A/B/C): the judge
+/// never formed an opinion, so this is a harness failure rather than a failed requirement.
+pub const AXIS_UNAVAILABLE: &str = "U";
+
+/// The result of asking the three axes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Evaluation {
+    /// No confident failure: the turn may conclude.
+    Passed,
+    /// The first confident failure in A, B, C order; `allow_c` was honoured.
+    Blocked(StopVerdict),
+    /// The judge gave no usable answer. **Not a pass** — the caller blocks the turn (and names the
+    /// off switch) rather than recording it as verified.
+    Unavailable(Unavailable),
+}
+
 /// Ask the three axes and return the first **confident** failure in A, B, C order. `allow_c = false`
-/// drops axis (C) entirely (the retry after a block — the stop-loop invariant). `None` means the
-/// turn may conclude: no confident failure, or the judge did not answer.
+/// drops axis (C) entirely (the retry after a block — the stop-loop invariant).
+///
+/// Every asked check must come back as a probability in `0.0..=1.0`; a missing, non-finite, or
+/// out-of-range value makes the whole answer [`Evaluation::Unavailable`] — the judge did not
+/// actually answer the question, so treating the omission as "met" would be the silent pass #445
+/// removes.
 #[must_use]
-pub fn evaluate(
-    transport: &dyn JudgeTransport,
-    context: &Value,
-    allow_c: bool,
-) -> Option<StopVerdict> {
-    let verdicts = transport.judge(context, &checks(), Some(Effort::High), AXIS_TIMEOUT_MS)?;
+pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) -> Evaluation {
+    let asked = checks();
+    let Some(verdicts) = transport.judge(context, &asked, Some(Effort::High), AXIS_TIMEOUT_MS)
+    else {
+        return Evaluation::Unavailable(Unavailable {
+            detail: "the judge returned no answer (unreachable, timed out, or unparsed)"
+                .to_string(),
+        });
+    };
+    let invalid: Vec<String> = asked
+        .keys()
+        .filter_map(|check| match verdicts.get(check) {
+            Some(p) if is_probability(*p) => None,
+            Some(_) => Some(format!("{check} is not a probability in 0..=1")),
+            None => Some(format!("{check} is missing")),
+        })
+        .collect();
+    if !invalid.is_empty() {
+        return Evaluation::Unavailable(Unavailable {
+            detail: format!("the judge's answer was unusable ({})", invalid.join("; ")),
+        });
+    }
     for (check, axis, reason) in [
         (AXIS_A_CHECK, AXIS_VERIFICATION, reason_a()),
         (AXIS_B_CHECK, AXIS_BELIEF, reason_b()),
@@ -266,19 +357,20 @@ pub fn evaluate(
             continue;
         }
         if let Some(score) = verdicts.get(check).filter(|p| **p <= BLOCK_AT_OR_BELOW) {
-            return Some(StopVerdict {
+            return Evaluation::Blocked(StopVerdict {
                 axis,
                 reason: reason.to_string(),
                 score: *score,
             });
         }
     }
-    None
+    Evaluation::Passed
 }
 
 /// Confirm a proposed block (spec :317): ask a **max-effort** judgement whether the reason is true
 /// of the conversation tail. Returns whether the block **stands**: `false` only when the confirm
-/// judge is confident the reason is false; an absent or silent judge leaves it standing.
+/// judge is confident the reason is false; an absent, silent, or malformed answer leaves it
+/// standing (a NaN would otherwise compare false and wrongly overturn).
 #[must_use]
 pub fn confirm_block(
     transport: &dyn JudgeTransport,
@@ -291,7 +383,7 @@ pub fn confirm_block(
     match transport.judge(&asked, &checks, Some(Effort::Max), CONFIRM_TIMEOUT_MS) {
         Some(verdicts) => verdicts
             .get(CONFIRM_CHECK)
-            .is_none_or(|p| *p > OVERTURN_AT_OR_BELOW),
+            .is_none_or(|p| !is_probability(*p) || *p > OVERTURN_AT_OR_BELOW),
         None => true,
     }
 }
@@ -331,6 +423,12 @@ fn reason_c() -> &'static str {
     "(C) stated-but-not-done: the final message announces an action you were about to take \
      yourself, but the turn ends without that tool call. Make the call now, or end the turn without \
      promising it."
+}
+
+/// A usable judge probability: finite and inside `0.0..=1.0`. `NaN` fails every comparison, which
+/// is exactly the value that must never be mistaken for "met" or for an overturn.
+fn is_probability(p: f64) -> bool {
+    p.is_finite() && (0.0..=1.0).contains(&p)
 }
 
 fn truthy(value: &str) -> bool {
@@ -385,11 +483,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_parse_from_the_environment_switches() {
-        let defaults = VerificationSettings::from_get(|_| None);
-        assert!(!defaults.gate, "the gate is off until a caller turns it on");
-        assert!(defaults.confirm, "the confirm pass defaults on");
+    fn the_install_default_is_on_and_the_environment_can_switch_it_off() {
+        // #445: a normal install runs the gate with no launcher opt-in.
+        let unset = VerificationSettings::from_get(|_| None);
+        assert!(
+            unset.gate,
+            "the install default is ON when the env is unset"
+        );
+        assert!(unset.confirm, "the confirm pass defaults on");
 
+        // The operator off switch, in every spelling the flag family already accepts.
+        for off in ["0", "false", "no", "off", "disabled", ""] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_GATE" => Some(off.into()),
+                _ => None,
+            });
+            assert!(
+                !settings.gate,
+                "JACK_VERIFY_GATE={off:?} must switch the gate off"
+            );
+        }
+
+        // Backward compatibility: launchers that set 1 keep the gate on.
         let set = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_GATE" => Some("1".into()),
             "JACK_VERIFY_CONFIRM" => Some("off".into()),
@@ -399,6 +514,10 @@ mod tests {
         assert!(set.gate);
         assert!(!set.confirm);
         assert_eq!(set.pregate_tools, vec!["Write", "Edit"]);
+
+        // The neutral library value is deliberately still off (the install policy is from_env).
+        assert!(!VerificationSettings::default().gate);
+        assert!(VerificationSettings::install_default().gate);
     }
 
     #[test]
@@ -408,7 +527,9 @@ mod tests {
             (AXIS_B_CHECK, 0.05),
             (AXIS_C_CHECK, 0.05),
         ]);
-        let verdict = evaluate(&judge, &json!({}), true).expect("a block");
+        let Evaluation::Blocked(verdict) = evaluate(&judge, &json!({}), true) else {
+            panic!("a block");
+        };
         assert_eq!(verdict.axis, AXIS_VERIFICATION);
         assert!(verdict.reason.starts_with("(A)"));
         assert_eq!(
@@ -426,18 +547,61 @@ mod tests {
             (AXIS_B_CHECK, 0.85),
             (AXIS_C_CHECK, 0.5),
         ]);
-        assert_eq!(evaluate(&judge, &json!({}), true), None);
+        assert_eq!(evaluate(&judge, &json!({}), true), Evaluation::Passed);
     }
 
     #[test]
-    fn an_unanswered_axis_never_blocks() {
-        let judge = FakeJudge::answering(&[]);
-        assert_eq!(evaluate(&judge, &json!({}), true), None);
-        assert_eq!(
-            evaluate(&FakeJudge::unreachable(), &json!({}), true),
-            None,
-            "an unreachable judge passes the turn"
+    fn an_unanswered_judge_is_unavailable_not_a_pass() {
+        // A completely absent answer: no judge, no reply, and an empty verdict map (every asked
+        // check missing) must all be the same explicit non-answer, not a silent pass.
+        for (label, judge) in [
+            ("unreachable", FakeJudge::unreachable()),
+            ("empty map", FakeJudge::answering(&[])),
+        ] {
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true) else {
+                panic!("{label}: an unusable judge must not pass the turn");
+            };
+            let reason = unavailable.reason();
+            assert!(
+                reason.contains(UNAVAILABLE_MARKER),
+                "{label}: the verdict says what happened: {reason}"
+            );
+            assert!(
+                reason.contains("JACK_VERIFY_GATE=0"),
+                "{label}: the verdict names the operator's off switch: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_invalid_probability_is_unavailable() {
+        // A partial answer cannot be read as "the unasked axis is fine".
+        let partial = FakeJudge::answering(&[(AXIS_A_CHECK, 0.95), (AXIS_B_CHECK, 0.95)]);
+        let Evaluation::Unavailable(unavailable) = evaluate(&partial, &json!({}), true) else {
+            panic!("a partial answer is not a pass");
+        };
+        assert!(
+            unavailable.detail.contains(AXIS_C_CHECK),
+            "the detail names the missing check: {}",
+            unavailable.detail
         );
+
+        // NaN and an out-of-range value are not probabilities.
+        for bad in [f64::NAN, -0.1, 1.1, f64::INFINITY] {
+            let judge = FakeJudge::answering(&[
+                (AXIS_A_CHECK, bad),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+            ]);
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true) else {
+                panic!("{bad} must not be read as a usable vote");
+            };
+            assert!(
+                unavailable.detail.contains(AXIS_A_CHECK),
+                "the detail names the invalid check for {bad}: {}",
+                unavailable.detail
+            );
+        }
     }
 
     #[test]
@@ -447,15 +611,13 @@ mod tests {
             (AXIS_B_CHECK, 0.95),
             (AXIS_C_CHECK, 0.01),
         ]);
-        assert_eq!(
-            evaluate(&judge, &json!({}), true)
-                .expect("first block")
-                .axis,
-            AXIS_STATED
-        );
+        let Evaluation::Blocked(first) = evaluate(&judge, &json!({}), true) else {
+            panic!("first block");
+        };
+        assert_eq!(first.axis, AXIS_STATED);
         assert_eq!(
             evaluate(&judge, &json!({}), false),
-            None,
+            Evaluation::Passed,
             "a repeated stated-but-not-done must not re-block"
         );
         let still_a = FakeJudge::answering(&[
@@ -463,12 +625,10 @@ mod tests {
             (AXIS_B_CHECK, 0.95),
             (AXIS_C_CHECK, 0.01),
         ]);
-        assert_eq!(
-            evaluate(&still_a, &json!({}), false)
-                .expect("A may re-block")
-                .axis,
-            AXIS_VERIFICATION
-        );
+        let Evaluation::Blocked(reblock) = evaluate(&still_a, &json!({}), false) else {
+            panic!("A may re-block");
+        };
+        assert_eq!(reblock.axis, AXIS_VERIFICATION);
     }
 
     #[test]
@@ -496,6 +656,16 @@ mod tests {
             confirm_block(&FakeJudge::answering(&[]), &json!({}), &verdict),
             "a silent confirm judge leaves the block standing"
         );
+        for malformed in [f64::NAN, f64::INFINITY, -1.0, 2.0] {
+            assert!(
+                confirm_block(
+                    &FakeJudge::answering(&[(CONFIRM_CHECK, malformed)]),
+                    &json!({}),
+                    &verdict
+                ),
+                "a non-probability confirm answer ({malformed}) must not overturn the block"
+            );
+        }
     }
 
     #[test]
