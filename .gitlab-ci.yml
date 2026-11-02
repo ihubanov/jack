@@ -2093,10 +2093,20 @@ build:
 # carries none); a route-(a) qualification over Ollama is the SAGE maintainer's note 23223.
 #
 # `qualify.py` exits 0 for every verdict, so this grades its OUTPUT: exactly two per-axis
-# `VERDICT: QUALIFIED (...)` lines and no NOT-QUALIFIED/USABLE-BUT-NOT-QUALIFIED line. `abstain.py`
-# then asserts junk is never ACCEPTED (>= 0.9) and prints the measured band: on this exact x86
-# bundle the raw judge rejects junk rather than abstaining (measured 2026-11-02), so the test
-# asserts the safety property and leaves the divergence visible. Both talk to Hunch, never the shim.
+# `VERDICT: QUALIFIED (...)` lines and no NOT-QUALIFIED/USABLE-BUT-NOT-QUALIFIED or INCOMPLETE
+# line. `abstain.py` then asserts junk is never ACCEPTED (>= 0.9) and prints the measured band: on
+# this exact x86 bundle the raw judge rejects junk rather than abstaining (measured 2026-11-02), so
+# the test asserts the safety property and leaves the divergence visible. Both talk to Hunch, never
+# the shim.
+#
+# TIMEOUTS (job 153727). The client deadline was 60 s while Hunch's own budget was 120 s x
+# (retries 1 + 1) = 240 s, so a slow-but-healthy answer read as "backend error on s009: timed out"
+# and destroyed the run's evidence. The client deadline is now 300 s, ABOVE the service budget; a
+# timeout retries the ITEM once, then records it as UNMEASURED and continues. One unmeasured item
+# per axis still qualifies on the measured set (the report and the JSON name it); more than one is
+# the distinct verdict INCOMPLETE, never QUALIFIED. A non-timeout backend error still fails
+# immediately. The job itself is not retried: a rerun re-spends ~14 runner-minutes, and a starved
+# runner is a signal to re-arm, not a measurement to repeat.
 judge-qualify:
   image: rust:1-bookworm
   stage: build
@@ -2166,21 +2176,28 @@ judge-qualify:
     - |
       set +e
       python3 bench/judge-qualify/qualify.py --backend hunch --url http://127.0.0.1:18791 \
-        --model judge --repeat 2 --json judge-qualify.json 2>&1 | tee qualify.log
+        --model judge --repeat 2 --timeout 300 --retries 1 --max-unmeasured 1 \
+        --json judge-qualify.json 2>&1 | tee qualify.log
       rc=${PIPESTATUS[0]}
       set -e
       test "$rc" -eq 0 || { echo "FAIL: qualify.py exited $rc"; exit 1; }
       qualified=$(grep -cE '^VERDICT: QUALIFIED \(' qualify.log || true)
       failed=$(grep -cE '^VERDICT: (NOT QUALIFIED|QUALIFIED BUT NOT USABLE)' qualify.log || true)
-      echo "judge-qualify: qualified=$qualified failed=$failed"
-      test "$qualified" -eq 2 && test "$failed" -eq 0 || {
+      incomplete=$(grep -cE '^VERDICT: INCOMPLETE' qualify.log || true)
+      unmeasured=$(grep -cE '^UNMEASURED: ' qualify.log || true)
+      echo "judge-qualify: qualified=$qualified failed=$failed incomplete=$incomplete unmeasured=$unmeasured"
+      test "$qualified" -eq 2 && test "$failed" -eq 0 && test "$incomplete" -eq 0 || {
         echo "FAIL: the x86 bundle's judge stack did not qualify on both axes"; exit 1; }
-    - "grep -E '^VERDICT: ' qualify.log"
+    - "grep -E '^(VERDICT|UNMEASURED|RETRY): ' qualify.log"
     # Junk must never be ACCEPTED (>= 0.9). It RUNS AFTER the qualification so a red here still
     # leaves the qualification verdict in the trace; it PRINTS the measured band because the raw
     # judge rejects junk rather than abstaining (measured 2026-11-02 on this exact bundle).
     - python3 bench/judge-qualify/abstain.py --url http://127.0.0.1:18791 --model judge
   artifacts:
+    # ALWAYS: a red run's partial log (and JSON, when the run reached its end)
+    # is the evidence of what WAS measured; a default on-success upload would
+    # discard exactly the record a timeout investigation needs.
+    when: always
     paths: [judge-qualify.json, qualify.log, hunch.log, llama.log]
     expire_in: 1 week
 

@@ -19,6 +19,16 @@ Run ``python qualify.py --help`` for the backend flags. Results are a
 measurement of *this backend on this dataset*; they are not a claim about
 SAGE's gate accuracy and not a substitute for running the same harness on the
 exact runtime and quantization that would ship.
+
+JACK PATCH (declared divergence from the vendored copy). One item timing out
+is an environment event, not a verdict: the 60 s default client deadline sat
+BELOW the service's own 120 s budget, so a healthy-but-slow answer read as a
+hard failure and destroyed the whole run's evidence (job 153727: "backend
+error on s009: timed out"). A timeout now retries the item once, then records
+it as UNMEASURED and continues; the verdict is computed on the measured items,
+the report names every unmeasured one, and more than --max-unmeasured per axis
+yields the distinct verdict INCOMPLETE rather than QUALIFIED. A non-timeout
+backend error still exits immediately.
 """
 
 from __future__ import annotations
@@ -195,6 +205,22 @@ class StubBackend(Backend):
         return self._p("lasting", text)
 
 
+class BackendTimeout(RuntimeError):
+    """The backend did not answer within the client deadline.
+
+    Kept separate from a backend ERROR: a timeout is a transient environment
+    event (a loaded runner, a cold model), while an HTTP error or a malformed
+    answer is a property of the backend under test. ``run_axis`` retries the
+    former and fails the run on the latter.
+    """
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
 class BgeBackend(Backend):
     """The reranker SAGE already ships: bge-reranker-v2-m3 via llama.cpp/TEI.
 
@@ -224,7 +250,11 @@ class BgeBackend(Backend):
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:300]
             raise RuntimeError(f"{self.name} HTTP {exc.code}: {body}") from exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if _is_timeout(exc):
+                raise BackendTimeout(
+                    f"{self.name} timed out after {self.timeout:g}s"
+                ) from exc
             raise RuntimeError(
                 f"{self.name} UNAVAILABLE at {self.endpoint}: {exc.reason}"
             ) from exc
@@ -343,7 +373,11 @@ class HunchBackend(Backend):
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:300]
             raise RuntimeError(f"hunch HTTP {exc.code}: {body}") from exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if _is_timeout(exc):
+                raise BackendTimeout(
+                    f"hunch timed out after {self.timeout:g}s"
+                ) from exc
             raise RuntimeError(
                 f"hunch UNAVAILABLE at {self.endpoint}: {exc.reason}"
             ) from exc
@@ -397,20 +431,57 @@ class Row:
         }
 
 
-def run_axis(items: list[Item], backend: Backend, axis: str, repeat: int) -> list[Row]:
+def run_axis(
+    items: list[Item],
+    backend: Backend,
+    axis: str,
+    repeat: int,
+    retries: int = 1,
+) -> tuple[list[Row], list[dict]]:
+    """Score one axis. A timed-out item is retried ``retries`` times, then
+    recorded as UNMEASURED and skipped; any other backend error still aborts."""
     rows: list[Row] = []
+    unmeasured: list[dict] = []
     for item in items:
-        try:
-            if axis == "support":
-                p1 = backend.score_support(item.memory, item.evidence)
-                p2 = backend.score_support(item.memory, item.evidence) if repeat > 1 else None
-            else:
-                p1 = backend.score_lasting(item.text)
-                p2 = backend.score_lasting(item.text) if repeat > 1 else None
-        except Exception as exc:  # noqa: BLE001 - surfaced with the item id
-            sys.exit(f"backend error on {item.id}: {exc}")
-        rows.append(Row(item=item, p1=float(p1), p2=None if p2 is None else float(p2)))
-    return rows
+        row: Row | None = None
+        timeout: BackendTimeout | None = None
+        for attempt in range(retries + 1):
+            try:
+                if axis == "support":
+                    p1 = backend.score_support(item.memory, item.evidence)
+                    p2 = backend.score_support(item.memory, item.evidence) if repeat > 1 else None
+                else:
+                    p1 = backend.score_lasting(item.text)
+                    p2 = backend.score_lasting(item.text) if repeat > 1 else None
+            except BackendTimeout as exc:
+                timeout = exc
+                if attempt < retries:
+                    print(
+                        f"RETRY: {axis} {item.id} timed out on attempt {attempt + 1}; "
+                        "retrying once",
+                        flush=True,
+                    )
+                continue
+            except Exception as exc:  # noqa: BLE001 - surfaced with the item id
+                sys.exit(f"backend error on {item.id}: {exc}")
+            row = Row(item=item, p1=float(p1), p2=None if p2 is None else float(p2))
+            break
+        if row is None:
+            record = {
+                "id": item.id,
+                "axis": axis,
+                "attempts": retries + 1,
+                "reason": str(timeout) if timeout else "timed out",
+            }
+            unmeasured.append(record)
+            print(
+                f"UNMEASURED: {axis} {item.id} after {retries + 1} attempt(s): "
+                f"{record['reason']}",
+                flush=True,
+            )
+            continue
+        rows.append(row)
+    return rows, unmeasured
 
 
 def _calib_split(rows: list[Row]) -> tuple[list[Row], list[Row]]:
@@ -497,13 +568,39 @@ def summarize(
     backend: Backend,
     gate_threshold: float,
     reject_below: float = DEFAULT_REJECT_BELOW,
+    unmeasured: list[dict] | None = None,
+    max_unmeasured: int = 1,
 ) -> dict:
+    unmeasured = unmeasured or []
+    if not rows:
+        return {
+            "n": 0,
+            "positives": 0,
+            "negatives": 0,
+            "unmeasured": unmeasured,
+            "max_unmeasured": max_unmeasured,
+            "categories": {},
+            "flip_rate": None,
+            "verdict": {
+                "qualified": False,
+                "reasons": ["no items measured"],
+                "usable": False,
+                "power_reasons": [],
+                "incomplete": True,
+                "unmeasured": unmeasured,
+                "positive_recall": None,
+                "criteria": {},
+                "source": "no measured items",
+            },
+        }
     labels = [r.item.label for r in rows]
     p1 = [r.p1 for r in rows]
     out: dict[str, Any] = {
         "n": len(rows),
         "positives": int(sum(labels)),
         "negatives": len(rows) - int(sum(labels)),
+        "unmeasured": unmeasured or [],
+        "max_unmeasured": max_unmeasured,
     }
     if backend.probabilistic:
         probs = {r.item.id: r.p1 for r in rows}
@@ -603,11 +700,15 @@ def _verdict(summary: dict, backend: Backend) -> dict:
         power_reasons.append(
             f"positive recall at the gate {recall:.2f} < {MIN_POSITIVE_RECALL:.2f}"
         )
+    unmeasured = summary.get("unmeasured", [])
+    incomplete = len(unmeasured) > summary.get("max_unmeasured", 1)
     return {
         "qualified": qualified,
         "reasons": reasons,
         "usable": qualified and not power_reasons,
         "power_reasons": power_reasons,
+        "incomplete": incomplete,
+        "unmeasured": unmeasured,
         "positive_recall": round(recall, 4) if recall == recall else None,
         "criteria": {
             "min_gate_precision": MIN_GATE_PRECISION,
@@ -627,6 +728,15 @@ def _verdict(summary: dict, backend: Backend) -> dict:
 
 def print_axis_report(axis: str, summary: dict, backend: Backend) -> None:
     print(f"\n== {axis} (n={summary['n']}, pos={summary['positives']}, neg={summary['negatives']}) ==")
+    verdict = summary["verdict"]
+    if not summary["n"]:
+        print(
+            f"VERDICT: INCOMPLETE (0 items measured, "
+            f"{len(verdict['unmeasured'])} unmeasured)"
+        )
+        for item in verdict["unmeasured"]:
+            print(f"  - {item['id']}: {item['reason']}")
+        return
     if backend.probabilistic:
         print(
             f"AUROC {summary['auroc']:.3f}  Brier {summary['brier']:.3f}  "
@@ -669,8 +779,16 @@ def print_axis_report(axis: str, summary: dict, backend: Backend) -> None:
             f"{name:<19}{cat['n']:>3}  {cat['mean']:>6.3f}  {cat['pass_rate']:>5.3f}  "
             f"{cat['pass_positives']:>5}/{cat['positives']}"
         )
-    verdict = summary["verdict"]
-    if verdict["qualified"] and verdict["usable"]:
+    if verdict["incomplete"]:
+        # Too few measured items to claim anything: the verdict must not read
+        # QUALIFIED over a run whose evidence is mostly missing.
+        print(
+            f"VERDICT: INCOMPLETE ({len(verdict['unmeasured'])} item(s) unmeasured, "
+            f"limit {summary['max_unmeasured']})"
+        )
+        for item in verdict["unmeasured"]:
+            print(f"  - {item['id']}: {item['reason']}")
+    elif verdict["qualified"] and verdict["usable"]:
         print(f"VERDICT: QUALIFIED ({verdict['source']})")
     elif verdict["qualified"]:
         print(f"VERDICT: QUALIFIED BUT NOT USABLE ({verdict['source']})")
@@ -750,7 +868,28 @@ def main() -> int:
     parser.add_argument("--axis", choices=["both", "support", "lasting"], default="both")
     parser.add_argument("--limit", type=int, default=0, help="only the first N items per axis (smoke tests)")
     parser.add_argument("--show-misses", type=int, default=8)
-    parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help=(
+            "per-request client deadline (s). Must exceed the service's own "
+            "timeout_s x (retries+1), or a slow-but-healthy answer reads as a "
+            "client timeout (the vendored 60 s sat below a 120 s x 2 budget)"
+        ),
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=1,
+        help="per-item retries after a TIMEOUT; then the item is UNMEASURED",
+    )
+    parser.add_argument(
+        "--max-unmeasured",
+        type=int,
+        default=1,
+        help="unmeasured items per axis tolerated before the verdict is INCOMPLETE",
+    )
     parser.add_argument("--json", type=Path, default=None, help="write the full report here")
     args = parser.parse_args()
 
@@ -770,6 +909,9 @@ def main() -> int:
         "backend": backend.describe(),
         "gate": args.gate,
         "repeat": args.repeat,
+        "timeout_s": args.timeout,
+        "retries": args.retries,
+        "max_unmeasured": args.max_unmeasured,
         "dataset": {
             "support": support_path.name,
             "lasting": lasting_path.name,
@@ -781,12 +923,20 @@ def main() -> int:
     for axis, items in (("support", support_items), ("lasting", lasting_items)):
         if args.axis != "both" and args.axis != axis:
             continue
-        rows = run_axis(items, backend, axis, args.repeat)
-        summary = summarize(rows, backend, args.gate, args.reject_below)
+        rows, unmeasured = run_axis(items, backend, axis, args.repeat, args.retries)
+        summary = summarize(
+            rows,
+            backend,
+            args.gate,
+            args.reject_below,
+            unmeasured=unmeasured,
+            max_unmeasured=args.max_unmeasured,
+        )
         report["axes"][axis] = summary
         report["axes"][axis]["items"] = [r.as_dict() for r in rows]
         print_axis_report(axis, summary, backend)
-        summarize_misses(axis, summary, rows, backend, args.gate, args.show_misses)
+        if rows:
+            summarize_misses(axis, summary, rows, backend, args.gate, args.show_misses)
 
     report["elapsed_s"] = round(time.time() - started, 2)
     print(f"\nelapsed {report['elapsed_s']}s  dataset digest {report['dataset']['digest']}")

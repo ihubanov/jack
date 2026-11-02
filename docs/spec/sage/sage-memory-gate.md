@@ -131,6 +131,16 @@ SAGE maintainer's Ollama comparison over 859 items (note 23223) reported mean |d
 0.107, 9 verdicts changed near the thresholds, identical false passes on every labelled set, and a
 flip rate of 0.
 
+**A timeout is an unavailable judge, never a verdict.** If the node's managed judge does not answer
+within its budget, the memory stays `proposed` and is listed with the node's reason ("judge
+unavailable") — it is not rejected, not lost, and not auto-accepted; §4's recall path shows it and
+`/review accept|reject` decides it. Jack does not re-ask the judge on its own: the node owns the
+judge call and its Hunch retry budget (CI mirrors `timeout_s = 120`, `retries = 1`). The hold has
+no TTL, so it waits for the operator. The qualification bench treats the same event the same way:
+a timed-out item is retried once, then named `UNMEASURED` and excluded from the metrics; it is
+never reported as a NOT-QUALIFIED verdict, and a run with too many unmeasured items reports
+`INCOMPLETE` rather than `QUALIFIED` (bench README, "Declared divergence — the timeout patch").
+
 ## 6. No shim
 
 There is no lasting-floor shim. A low score holds or rejects exactly as SAGE decides. The shim,

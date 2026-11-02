@@ -68,14 +68,31 @@ def ask(url: str, model: str | None, memory: str) -> float:
         headers={"content-type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            data = json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors="replace")[:300]
-        raise SystemExit(f"abstain: judge HTTP {exc.code}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"abstain: judge UNAVAILABLE at {url}: {exc.reason}") from exc
+    # ABOVE the service's own budget (CI: timeout_s 120 x (retries 1 + 1) = 240 s):
+    # a shorter client deadline turns a slow-but-healthy answer into a false
+    # "unavailable" — the defect job 153727 exposed. A timeout is retried once,
+    # then named; it is never read as the model's verdict.
+    data = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                data = json.loads(response.read().decode())
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:300]
+            raise SystemExit(f"abstain: judge HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError) and attempt == 0:
+                print("abstain: judge timed out; retrying once", flush=True)
+                continue
+            raise SystemExit(f"abstain: judge UNAVAILABLE at {url}: {exc.reason}") from exc
+        except TimeoutError:
+            if attempt == 0:
+                print("abstain: judge timed out; retrying once", flush=True)
+                continue
+            raise SystemExit(
+                f"abstain: judge timed out after 300 s (2 attempts) at {url}"
+            ) from None
     if "error" in data:
         raise SystemExit(f"abstain: judge error: {data['error']}")
     return float(data["results"]["lasting"]["p_yes"])

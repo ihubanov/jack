@@ -16,6 +16,16 @@ divergence from the upstream numbers is a finding to report, not a fixture to fi
 The check wordings in `qualify.py` mirror SAGE's `internal/hunch/checks.go`; bump
 `CHECKS_VERSION` there and here together if the wording ever changes.
 
+**Declared divergence — the timeout patch.** `qualify.py` carries one Jack-side change on top of
+the vendored copy, marked `JACK PATCH` in its module docstring: a per-request timeout retries the
+item once, then records it as `UNMEASURED` and continues instead of aborting the run, and more
+than `--max-unmeasured` (default 1) unmeasured items per axis yields `VERDICT: INCOMPLETE` rather
+than `QUALIFIED`. The vendored default client deadline was 60 s, below the service's own
+`timeout_s x (retries + 1) = 240 s`; that mismatch made a slow-but-healthy answer look like a
+backend failure (job 153727, "backend error on s009: timed out"). The patch changes no scoring
+code, no threshold and no fixture: the measured rows go through the same metrics. Re-apply it when
+syncing a new upstream tag, and do not let a future sync silently drop it.
+
 ## What Jack actually sends
 
 SAGE's gate can ask two questions, `lasting` and `supported`. **Jack has no evidence upload**,
@@ -34,9 +44,13 @@ python3 bench/judge-qualify/qualify.py --backend hunch --url http://127.0.0.1:87
     --json /tmp/judge-qualify.json
 ```
 
-A run prints `VERDICT: QUALIFIED ...`, `QUALIFIED BUT NOT USABLE`, or `NOT QUALIFIED` per
-axis. **The exit status is 0 for every verdict**; a consumer must grade the output (the CI job
-does: it greps for `VERDICT: QUALIFIED` and fails otherwise).
+A run prints `VERDICT: QUALIFIED ...`, `QUALIFIED BUT NOT USABLE`, `NOT QUALIFIED`, or
+`INCOMPLETE` per axis. **The exit status is 0 for every verdict**; a consumer must grade the
+output (the CI job does: it requires exactly two `VERDICT: QUALIFIED` lines and zero
+`NOT QUALIFIED` / `QUALIFIED BUT NOT USABLE` / `INCOMPLETE` lines, and prints every measured
+`UNMEASURED`/`RETRY` line). A timeout is never a verdict: it is retried once, then named as
+`UNMEASURED: <axis> <id>` and excluded from that axis's metrics. The report's `unmeasured` list
+and `max_unmeasured` limit carry the same fact in the JSON artifact.
 
 ## Junk is never accepted
 
