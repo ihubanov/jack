@@ -1,106 +1,79 @@
 # Publish-VOICE allowlist (#242 ruling 2) — the wire names that MAY appear in the export.
 #
-#   exact path:line<TAB>reason
+#   exact path<TAB>exact full line text<TAB>reason
 #
-# Consumed by ops/publish-voice-gate.sh. A denylist hit is excused ONLY when its EXACT path:line is
-# listed here — never a token-substring, never a path glob. Ruling 2: "the wire names stay, as
-# protocol identifiers in code only (anthropic-version, anthropic-beta in wire.rs, plus the egress
-# DENYLIST and PURPOSE_INFERENCE). No prose around them."
+# Consumed by ops/publish-voice-gate.sh. A denylist hit is excused ONLY when its PATH and its WHOLE
+# LINE TEXT match a pin here — never a token-substring, never a path glob, and NO LINE NUMBER (#431).
+# The pin therefore survives every line inserted or removed above it, while an EDITED line is a new
+# unlisted hit and orphans the old pin (both RED). One pin excuses ONE OCCURRENCE: if the same
+# denylisted line appears twice in a file, list it twice or the second copy REDs. The separator is
+# the TAB — split at the FIRST tab (path) and the LAST tab (reason), so the pinned text may itself
+# contain tabs.
 #
-# The reason is REQUIRED. An entry that no longer matches a live hit is a STALE allowlist: line
-# drift makes the gate RED again on purpose, and it is re-landed here only after a human re-reads
-# the line. `ops/publish-voice-gate.sh --list` prints the live path:line to refresh this file.
+# Ruling 2: "the wire names stay, as protocol identifiers in code only (anthropic-version,
+# anthropic-beta in wire.rs, plus the egress DENYLIST and PURPOSE_INFERENCE). No prose around them."
+#
+# The reason is REQUIRED. A pin whose exact text is gone from its file, whose text carries no
+# denylist token, or that is listed more often than its line occurs is a STALE allowlist and REDs
+# the gate on purpose. `ops/publish-voice-gate.sh --list` prints every hit as `path:line:<text>`,
+# which carries each field a pin needs.
 #
 # If a piece of code ever needs the host/value not as THIS exact identifier (a test fixture, a doc
 # comment), fix the code — build the value from the constant — do not widen this list.
-crates/jack-provider/src/wire.rs:96	The `anthropic-version` request-header name — the Messages API wire format (ruling 2)
-crates/jack-provider/src/wire.rs:97	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
-crates/jack-sandbox/src/egress.rs:23	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
-crates/jack-sandbox/src/egress.rs:36	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
-crates/jack-cli/src/main.rs:152	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2); re-landed from :117 after the four-line `mod herdr_launch;` block (#178) pushed it down, then from :121 after the three-line `mod deferred;` block (#305) pushed it down again, then from :124 after the five-line `mod builtin_mcp;` block (#315), then from :129 after the four-line `mod selfmap;` block (#314), then from :133 after the four-line `mod stall_watch;` block (#306 S2), then from :137 after the one-line `mod shell_jobs;` line (#431 background shells), then from :138 after the four-line `mod shell_jobs;` block with its own gate (#431 — the attribute must stay attached to `mod subagents;`), then to :152 after the four-line `mod monitor_relay;` block (#431 Monitor relay) landed above it on top of all of the above, line re-read
+crates/jack-provider/src/wire.rs	        ("anthropic-version".into(), ANTHROPIC_VERSION.into()),	The `anthropic-version` request-header name — the Messages API wire format (ruling 2)
+crates/jack-provider/src/wire.rs	        ("anthropic-beta".into(), ANTHROPIC_BETA.into()),	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
+crates/jack-sandbox/src/egress.rs	pub const DENYLIST: &[&str] = &["anthropic.com", "statsig.com", "sentry.io"];	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
+crates/jack-sandbox/src/egress.rs	pub const PURPOSE_INFERENCE: &str = "inference:anthropic-sdk-client";	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
+crates/jack-cli/src/main.rs	        .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2). Its position above the dispatch below is irrelevant to this pin (#431): the text is what is excused.
+
 # ---------------------------------------------------------------------------------------------
 # jack-provider — the `AnthropicWire` adapter: protocol identifiers (#130 keep-list). Ruling 2
 # authorises the wire NAMES in code and in the crate's own tests; no prose is excused here.
-crates/jack-provider/src/wire.rs:28	`ANTHROPIC_VERSION` const — the Messages API `anthropic-version` header value
-crates/jack-provider/src/wire.rs:30	`ANTHROPIC_BETA` const — the Messages API `anthropic-beta` header value
-# Re-landed line-by-line after the #297 status-less-page code shifted wire.rs. #292 then added
-# the tagged-attempt seam: +16 in the adapter block, +31 before the tests, +42 in live.rs and
-# +1 in lib.rs. Every number below was re-read against the #292 head tree and checked to carry
-# a denylist token at exactly that line; the four entries above (:28, :30, :96, :97) are untouched.
-# #328 then added a three-line typed-event arm to `block_json` (before this block), shifting
-# every row below by +3; every number was re-read against the #328 head tree and checked to
-# carry its token at exactly that line.
-crates/jack-provider/src/wire.rs:490	The `AnthropicWire` adapter struct definition — Messages-API wire identifier
-crates/jack-provider/src/wire.rs:496	`impl AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/wire.rs:535	`impl Provider for AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/wire.rs:537	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
-crates/jack-provider/src/wire.rs:553	`impl AnthropicWire` — the #292 `start()` half (encode-and-send), split out of `Provider::stream` (ruling 2)
-crates/jack-provider/src/wire.rs:779	Test: asserts the `anthropic-version` request header (§1) — wire identifier
-crates/jack-provider/src/wire.rs:926	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/wire.rs:930	Test: asserts the `AnthropicWire` adapter name
-crates/jack-provider/src/wire.rs:986	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:993	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:994	Test: expected `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:1006	Test: `AnthropicWire` with `https://api.anthropic.com`
-crates/jack-provider/src/wire.rs:1012	Test: asserts the `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:1019	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:1022	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:1026	Test: `AnthropicWire` egress pass-through with a non-denylisted host
-crates/jack-provider/src/wire.rs:1033	Test: constructs the `AnthropicWire` adapter
-# #325 re-landed this block: the one-runtime-per-transport change added 186 lines to live.rs,
-# shifting every entry below and adding one test construction. Every number was re-read against
-# the #325 head tree and checked to carry an `AnthropicWire` token at exactly that line.
-# #372 re-anchored it again (the idle-default doc/constants added lines above the first entry and
-# one new test constructs the adapter); every number was re-read against the #372 head tree.
-crates/jack-provider/src/live.rs:49	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/live.rs:408	`impl AnthropicWire` — the live transport half of the Messages-API adapter
-crates/jack-provider/src/live.rs:541	Test: `use crate::wire::AnthropicWire`
-crates/jack-provider/src/live.rs:574	Test: constructs the `AnthropicWire` adapter (reqwest_transport_streams_a_live_turn_over_tcp)
-crates/jack-provider/src/live.rs:678	Test: constructs the `AnthropicWire` adapter (two_back_to_back_requests_share_one_live_connection, #325)
-crates/jack-provider/src/live.rs:737	Test: constructs the `AnthropicWire` adapter (non_success_status_is_a_setup_error)
-crates/jack-provider/src/live.rs:799	Test: constructs the `AnthropicWire` adapter (a_server_that_never_answers_times_out_in_jacks_own_voice)
-crates/jack-provider/src/live.rs:862	Test: constructs the `AnthropicWire` adapter (a_stream_that_starts_then_stalls_is_a_distinct_failure)
-crates/jack-provider/src/live.rs:914	Test: constructs the `AnthropicWire` adapter (an_idle_stream_aborts_at_the_injected_stall_deadline)
-# #398 added the one-line `pub mod markup;` declaration to lib.rs, shifting every row below by +1;
-# every number was re-read against the #398 head tree and checked to carry its token at exactly
-# that line (--list over the same tree agrees).
-crates/jack-provider/src/lib.rs:47	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
-crates/jack-provider/src/lib.rs:52	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
-crates/jack-provider/src/lib.rs:56	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
-crates/jack-provider/src/lib.rs:73	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter
-crates/jack-provider/src/lib.rs:95	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
-# ---------------------------------------------------------------------------------------------
-# jack-sage — values OBSERVED on the peer's capture and required for interop (#242). These are
-# EXTERNAL-SYSTEM identifiers, not our product naming: renaming a provider/domain value changes
-# what Jack ACCEPTS from the peer, and renaming the key path breaks an existing deployment. The
-# operator's rename ruling (jack-beast -> jack-sage) is about names WE own, so it does not reach
-# these. The denylist stays ON; only these exact path:line sites are excused, never the word.
-#
-# The key-path error message no longer repeats the literal: it formats the RESOLVED default from
-# `default_agent_key_path`, so there is exactly one written occurrence of the path (the two join
-# lines below) and no allowlist entry is needed for the message.
-crates/jack-sage/src/wire.rs:90	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept); re-landed from :66 after #345's one-line `use std::sync::atomic` insert, then from :67 after #382's task-status consts shifted it down, then from :75 after #364's SEARCH_PATH/NON_SEMANTIC_EMBEDDING_SPACE consts shifted it down, then from :83 when #436 S1b's HYBRID_PATH/RecallLane definitions added seven lines above it; line re-read
-crates/jack-sage/src/wire.rs:93	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`); re-landed from :69 by the #345 shift, then from :70 by the #382 shift, then from :78 by the #364 shift, then from :86 by the #436 S1b shift; line re-read
-# ---------------------------------------------------------------------------------------------
-# jack-cli — the #158 plugin-root contract: the ON-DISK manifest directory name every plugin root
-# carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
-# captured directory name the load path must open, so the value cannot live anywhere else.
-crates/jack-cli/src/plugin_cmd.rs:228	`PLUGIN_MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the load path builds from it
-crates/jack-cli/tests/cli.rs:346	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const. Re-landed from :293 after the #329 item-2 arms added lines above it, then from :310 when the #277 `--dump-max-turns` arms added 36 lines above it (token now at :346)
-# #335: the genesis-only companion bootstrap's HOME DOMAIN. An EXTERNAL-SYSTEM identifier the SAGE
-# node accepts (the maintainers' recipe on issue #335), not our product naming: renaming it changes
-# which domain the node enrols Jack's key under, so the value cannot live anywhere else. It is ONE
-# written occurrence — the unit test compares the built env against this constant, never the literal.
-crates/jack-cli/src/sage_node.rs:648	`VENDORED_AGENT_HOME_DOMAIN` — the peer-required `beast-sage.v2.agents` bootstrap domain (#335); re-anchored from :456 when the #365 Windows liveness/start-time arms added lines above it, then from :528 when the #365 HOME fallback helper added 16 lines above it, then from :546 when the #227 embed-tier start/stop arms added 19 lines above it, then from :565 when the #364 activation patch added seven lines above the const, then from :572 when the #386 embed-tier notice static added seven lines above it (re-read at the rebased tree), then to :592 when the #377 `config_home_from` split plus its regression test added 13 lines above it (Relates to #364: re-anchor the voice allow-list's domain pin after the rebase), then to :601 when the #364 vote-drain hold added nine lines to the module doc above it, then to :624 when the #436 reranker-tier node wiring added 23 lines above the const, then to :662 when the #436 TUI-safe status path added 38 lines above it, then back to :648 when #436 p8103's tui-parity red removed the mid-turn notice queue (compile-free re-anchor; the pinned text is unchanged)
-# ---------------------------------------------------------------------------------------------
-# jack-core — the #303 S1 enforcement gate refuses "doing it here" tools. An MCP server id is an
-# EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not
-# our product naming and no prose is excused here.
-crates/jack-core/src/dispatch.rs:666	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
-# ---------------------------------------------------------------------------------------------
-# jack-core — the #388 plugin-root hook contract. A plugin addresses its own hook script through
-# this environment-variable name; the value is fixed by the plugin manifests (the shipped ones use
-# that spelling), not by Jack's naming, and it cannot live anywhere else. It is ONE written
-# occurrence — every other site reads `PLUGIN_ROOT_ENVS`, and this line is what the parser matches
-# on. Re-anchor the line below if an edit moves it.
-crates/jack-core/src/hooks.rs:313	`PLUGIN_ROOT_ENVS` — the plugin-manifest environment-variable name a hook command expands (#388); an external contract identifier, not our naming
+crates/jack-provider/src/wire.rs	pub const ANTHROPIC_VERSION: &str = "2023-06-01";	`ANTHROPIC_VERSION` const — the Messages API `anthropic-version` header value
+crates/jack-provider/src/wire.rs	pub const ANTHROPIC_BETA: &str =	`ANTHROPIC_BETA` const — the Messages API `anthropic-beta` header value
+crates/jack-provider/src/wire.rs	pub struct AnthropicWire {	The `AnthropicWire` adapter struct definition — Messages-API wire identifier
+crates/jack-provider/src/wire.rs	impl AnthropicWire {	`impl AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs	impl Provider for AnthropicWire {	`impl Provider for AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs	        "anthropic-wire"	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
+crates/jack-provider/src/wire.rs	impl AnthropicWire {	`impl AnthropicWire` — the #292 `start()` half (encode-and-send), split out of `Provider::stream` (ruling 2)
+crates/jack-provider/src/wire.rs	            .any(|(k, v)| k == "anthropic-version" && v == ANTHROPIC_VERSION));	Test: asserts the `anthropic-version` request header (§1) — wire identifier
+crates/jack-provider/src/wire.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/wire.rs	        assert_eq!(wire.name(), "anthropic-wire");	Test: asserts the `AnthropicWire` adapter name
+crates/jack-provider/src/wire.rs	        let wire = AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs	            "[local-only] Blocked outbound call to https://anthropic.com \	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs	             (purpose: inference:anthropic-sdk-client). Jack refuses to connect to \	Test: expected `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://api.anthropic.com", Box::new(PanicTransport));	Test: `AnthropicWire` with `https://api.anthropic.com`
+crates/jack-provider/src/wire.rs	        assert!(err.to_string().contains("inference:anthropic-sdk-client"));	Test: asserts the `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs	            Some("[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)")	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://example.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress pass-through with a non-denylisted host
+crates/jack-provider/src/wire.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter
+# #292: the tagged-attempt seam split `AnthropicWire`'s start() out of `Provider::stream`; the
+# adapter's live transport half lives in live.rs. A pin is text-anchored, so the #292/#297/#325/#328
+# line shifts that used to re-land this block entry by entry no longer touch it (#431).
+crates/jack-provider/src/live.rs	use crate::wire::{AnthropicWire, Transport, WireRequest};	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/live.rs	impl AnthropicWire {	`impl AnthropicWire` — the live transport half of the Messages-API adapter
+crates/jack-provider/src/live.rs	    use crate::wire::AnthropicWire;	Test: `use crate::wire::AnthropicWire`
+crates/jack-provider/src/live.rs	            AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));	Test: constructs the `AnthropicWire` adapter (reqwest_transport_streams_a_live_turn_over_tcp)
+crates/jack-provider/src/live.rs	            AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));	Test: constructs the `AnthropicWire` adapter (two_back_to_back_requests_share_one_live_connection, #325)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(format!("http://{addr}"), Box::new(transport));	Test: constructs the `AnthropicWire` adapter (non_success_status_is_a_setup_error)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_server_that_never_answers_times_out_in_jacks_own_voice)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_stream_that_starts_then_stalls_is_a_distinct_failure)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (an_idle_stream_aborts_at_the_injected_stall_deadline)
+# #398 added `pub mod markup;` to lib.rs; #325 re-landed live.rs. Both are text-stable here now.
+crates/jack-provider/src/lib.rs	    base_url_from_env, encode_request, AnthropicWire, ReplayTransport, SseDecoder, SseStream,	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
+crates/jack-provider/src/lib.rs	pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
+crates/jack-provider/src/lib.rs	pub const ADAPTER_NAMES: &[&str] = &[ADAPTER_ANTHROPIC, ADAPTER_OPENAI];	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
+crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => Ok(Box::new(AnthropicWire::with_transport(base_url, transport))),	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter
+crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => {	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
+
+crates/jack-sage/src/wire.rs	pub const OBSERVED_PROVIDER: &str = "beast-sage";	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept). External-system identifier, not our naming (#242 ruling 2).
+crates/jack-sage/src/wire.rs	pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`). External-system identifier, not our naming (#242 ruling 2).
+
+crates/jack-cli/src/plugin_cmd.rs	const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";	`PLUGIN_MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the load path builds from it
+crates/jack-cli/tests/cli.rs	    let manifest = dir.join(".claude-plugin");	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const (#242 ruling 2).
+
+crates/jack-cli/src/sage_node.rs	const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";	`VENDORED_AGENT_HOME_DOMAIN` — the peer-required `beast-sage.v2.agents` bootstrap domain (#335): an external-system identifier the SAGE node accepts, not our product naming.
+
+crates/jack-core/src/dispatch.rs	        || name.starts_with("mcp__claude-code-explorer__")	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
+crates/jack-core/src/hooks.rs	const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];	`PLUGIN_ROOT_ENVS` — the plugin-manifest environment-variable name a hook command expands (#388); an external contract identifier, not our naming
