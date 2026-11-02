@@ -68,9 +68,12 @@ port = int(args[args.index("--port") + 1])
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        # The pinned b11510 + bge-reranker-v2-m3-Q8_0 answer for Jack's own probe pair: raw
+        # logits, not probabilities (measured; spec page §6). The probe must accept this, and
+        # must order it — the first document is the one that names the probe.
         body = json.dumps({"results": [
-            {"index": 0, "relevance_score": 0.93},
-            {"index": 1, "relevance_score": 0.02}]}).encode()
+            {"index": 0, "relevance_score": -0.08315254747867584},
+            {"index": 1, "relevance_score": -10.643598556518555}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
