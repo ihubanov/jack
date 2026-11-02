@@ -10432,6 +10432,12 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
         .args(["-p", "go"])
         .env("JACK_BASE_URL", &base)
+        // The same three vars gate 56's `--print` launch sets: a `-p` run still needs a model and a
+        // key, and this home holds neither a settings file nor a SAGE node (`sage_node::ensure`
+        // only WARNS when the binary is missing — an absent brain is loud, not fatal). Without the
+        // model the process refuses before the request leaves it, which is a different gate.
+        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_API_KEY", "placeholder")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .output()
