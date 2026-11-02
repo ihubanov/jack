@@ -1120,12 +1120,10 @@ async fn prepare(
     // launch removed.
     crate::surface::without_removed(&mut mcp_defs, denied.removed());
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
-    tools.extend(builtin_defs.iter().cloned());
-    tools.extend(mcp_defs.iter().cloned());
     // #431: the MCP resource tools, registered only when a server actually connected — with none,
     // `resources_tool_set` is empty and the model is never offered a tool that can only say it has
-    // nothing to read. Their definitions join the catalogue the same way a bridged tool's do, so
-    // they are selectable, deferrable and removable exactly like the rest.
+    // nothing to read. They join `mcp_defs` BEFORE the catalogue is extended, so they reach the
+    // deferred pool as one list and are selectable, loadable and removable like a bridged tool.
     if !mcp_sessions.is_empty() {
         let resource_set =
             jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(mcp_sessions)));
@@ -1139,9 +1137,11 @@ async fn prepare(
                 set.register(tool);
             }
         }
+        // The removal ran before these joined, so re-apply it to the names just added (#348).
         crate::surface::without_removed(&mut mcp_defs, denied.removed());
-        tools.extend(mcp_defs.iter().cloned());
     }
+    tools.extend(builtin_defs.iter().cloned());
+    tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
     // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.

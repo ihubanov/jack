@@ -10113,3 +10113,124 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
         "the relay turn's request does not name the monitor job it is reporting:\n{body}"
     );
 }
+
+/// gate78 (#431): the two MCP **resource** tools are advertised on the interactive surface and
+/// really reach a connected server — `ListMcpResourcesTool` returns the probe server's resource,
+/// and `ReadMcpResourceTool` returns its body.
+///
+/// Measured facts, each read off a request the session actually sent:
+///
+/// (a) the interactive lead's FIRST request advertises both tools. They are pooled (deferred), so
+///     being on the catalogue is what makes them loadable — a tool absent from this array cannot be
+///     reached at all;
+/// (b) the list round's tool_result carries the probe's resource URI *and* its `server` field — the
+///     `server` field is the proof the result came through the MCP seam rather than a built-in, and
+///     the URI is the proof the round reached the real stdio server;
+/// (c) the read round's tool_result carries the resource BODY, which exists only in the probe
+///     server's `resources/read` answer — so the read really travelled over the wire;
+/// (d) the turn then reports its final text, so neither resource round stalled the loop.
+///     That body also proves a **separate process** was spoken to: the string lives in
+///     `conformance/tools/mcp_probe_server.py`, not in this binary.
+#[test]
+fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
+    let _serial = pty_lock();
+    let home = private_home("431-mcp-res");
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_probe_server.py");
+    assert!(
+        probe.is_file(),
+        "#431: probe server absent at {} — this gate would measure nothing",
+        probe.display()
+    );
+    let cfg = serde_json::json!({
+        "mcpServers": { "probe": { "command": "python3", "args": [probe.display().to_string()] } }
+    })
+    .to_string();
+    let mcp_arg = format!("--mcp-config {cfg}");
+
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call_431_list",
+                "ListMcpResourcesTool",
+                &serde_json::json!({ "server": "probe" }).to_string(),
+            )),
+            GatewayReply::now(tool_use_turn_body(
+                "call_431_read",
+                "ReadMcpResourceTool",
+                &serde_json::json!({ "server": "probe", "uri": "probe://hello" }).to_string(),
+            )),
+            GatewayReply::now(text_turn_body("MCP_RES_431_DONE")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            // The probe appends its JSON-RPC log here; the gate reads it only for diagnostics.
+            ("MCP_PROBE_LOG", "/dev/null"),
+        ],
+        &[mcp_arg.as_str()],
+    );
+    submit(&sess, "what resources does the mcp server publish, and what is in the hello one?");
+
+    let finished = sess.wait_until(|s| s.grid_text().contains("MCP_RES_431_DONE"));
+    // (a) Both tools are on the advertised catalogue.
+    let first = log.lock().unwrap().lead_body_text(0);
+    assert!(
+        !first.is_empty(),
+        "the interactive session sent no model request at all; grid:\n{}",
+        sess.grid_text()
+    );
+    let advertised: Vec<String> = serde_json::from_str::<serde_json::Value>(&first)
+        .ok()
+        .and_then(|v| {
+            v.get("tools").and_then(|t| t.as_array()).map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    for name in ["ListMcpResourcesTool", "ReadMcpResourceTool"] {
+        assert!(
+            advertised.iter().any(|tool| tool == name),
+            "#431: the interactive request does not advertise {name}, so the model cannot reach \
+             an MCP resource. advertised={advertised:?}"
+        );
+    }
+    // (b) The list round reached the server and reported the resource under its own server. The
+    // structured `{"server":"probe"}` goes to the transcript; what reaches the model is the rendered
+    // line, so THAT is what this asserts — a structured payload alone would not be a parity the
+    // model ever sees. A tool_result travels back on the NEXT request's messages.
+    let second = log.lock().unwrap().lead_body_text(1);
+    assert!(
+        second.contains("probe://hello"),
+        "#431: the ListMcpResourcesTool round reported no probe resource. request:\n{second}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        second.contains("hello-resource [probe]"),
+        "#431: the listed resource is not rendered with the server that owns it, so the model \
+         cannot tell where to read it from. request:\n{second}"
+    );
+    // (c) The read round returned the body only the server holds.
+    let third = log.lock().unwrap().lead_body_text(2);
+    assert!(
+        third.contains("hello-resource body"),
+        "#431: the ReadMcpResourceTool round did not return the resource body, so resources/read \
+         never reached the server. request:\n{third}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    // (d) The loop ran to its final text — no resource round stalled the turn.
+    assert!(
+        finished,
+        "the turn never reported its final text after the resource rounds; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}

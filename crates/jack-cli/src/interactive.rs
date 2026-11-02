@@ -753,28 +753,26 @@ pub async fn run_interactive(
     // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
     crate::surface::without_removed(&mut mcp_defs, denied.removed());
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
-    tools.extend(builtin_defs.iter().cloned());
-    tools.extend(mcp_defs.iter().cloned());
     // #431: the MCP resource tools, present only when a server actually connected. Registered into
-    // the set (so dispatch reaches them through the runtime) and advertised with the catalogue.
-    let resource_tools = if mcp_sessions.is_empty() {
-        jack_tools::ToolSet::new()
-    } else {
-        jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(
-            mcp_sessions.clone(),
-        )))
-    };
-    for name in resource_tools.names() {
-        if let Some(tool) = resource_tools.get(name) {
-            mcp_defs.push(ToolDefinition {
-                name: tool.name().to_string(),
-                description: tool.description().to_string(),
-                input_schema: tool.schema(),
-            });
-            set.register(tool);
+    // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
+    // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
+    if !mcp_sessions.is_empty() {
+        let resource_set =
+            jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(mcp_sessions)));
+        for name in resource_set.names() {
+            if let Some(tool) = resource_set.get(name) {
+                mcp_defs.push(ToolDefinition {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    input_schema: tool.schema(),
+                });
+                set.register(tool);
+            }
         }
+        // The removal ran before these joined; re-apply it to the names just added (#348).
+        crate::surface::without_removed(&mut mcp_defs, denied.removed());
     }
-    crate::surface::without_removed(&mut mcp_defs, denied.removed());
+    tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
