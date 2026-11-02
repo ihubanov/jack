@@ -8,12 +8,13 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
-    McpError, McpPrompt, McpResource, McpTool, McpToolDef, McpTransport, ServerStatus, CLIENT_NAME,
-    PROTOCOL_VERSION,
+    McpError, McpPrompt, McpResource, McpResourceContent, McpTool, McpToolDef, McpTransport,
+    ServerStatus, CLIENT_NAME, PROTOCOL_VERSION,
 };
 
 /// A connected MCP server: the tools bridged to the model, plus the prompts/resources it
@@ -33,6 +34,13 @@ pub struct ServerSession {
     /// how a connected server tells the model how to use it; only a server that actually completed
     /// the handshake has one, so it is the **connected**-server signal the prompt section renders.
     pub instructions: String,
+    /// The live transport, retained so a **later** round can reach the server.
+    ///
+    /// Discovery consumes the tool definitions, but `resources/read` happens long after `connect`
+    /// returns — and a server that advertises resources and no tools would otherwise have no
+    /// reachable stream at all. Kept here rather than reconstructed, so one handshake serves the
+    /// whole session.
+    pub transport: Arc<dyn McpTransport>,
 }
 
 impl ServerSession {
@@ -99,7 +107,128 @@ pub async fn connect(
         prompts,
         resources,
         instructions,
+        transport,
     })
+}
+
+/// `resources/read` — read one resource's contents from a connected server.
+///
+/// This is the **specification's** method, not an observed one. The pinned captures show the
+/// discovery round (`resources/list`) and both resource tools being advertised, but no capture of
+/// a resource being read exists; the params (`{ uri }`) and the result (`contents`, each entry
+/// carrying `uri` plus `text` or `blob`, and an optional `mimeType`) are taken from the published
+/// MCP specification at [`PROTOCOL_VERSION`], per the supervisor's ruling of 2026-11-02.
+///
+/// # Errors
+///
+/// [`McpError`] when the round fails, or when the result carries no `contents` array. An absent
+/// `contents` is a protocol error rather than an empty read: reporting "no contents" for a
+/// malformed answer would tell the model the resource itself is empty.
+pub async fn read_resource(
+    transport: &Arc<dyn McpTransport>,
+    uri: &str,
+) -> Result<Vec<McpResourceContent>, McpError> {
+    let result = transport
+        .request("resources/read", json!({ "uri": uri }))
+        .await?;
+    if result.get("contents").is_none() {
+        return Err(McpError::Protocol(
+            "resources/read: result carried no `contents` array".into(),
+        ));
+    }
+    collect(result, "contents")
+}
+
+/// The session's connected servers, as the `jack-tools` resource tools need them (#431).
+///
+/// Implements [`jack_tools::McpResourceServers`] over the sessions `connect` produced, so the two
+/// resource tools read a live server through the same handshake the bridged tools use. Listing is a
+/// fresh `resources/list` per call rather than the cached `ServerSession::resources`, because a
+/// server's resource set can change after the handshake and a listing tool that could never see a
+/// new resource would be the stale-copy defect in tool form.
+pub struct SessionServers {
+    sessions: Vec<Arc<ServerSession>>,
+}
+
+impl SessionServers {
+    /// A registry over `sessions`, in the order they connected.
+    #[must_use]
+    pub fn new(sessions: Vec<Arc<ServerSession>>) -> Self {
+        Self { sessions }
+    }
+
+    /// The session with this name, or an error naming what IS connected.
+    fn find(&self, server: &str) -> Result<&Arc<ServerSession>, String> {
+        self.sessions
+            .iter()
+            .find(|s| s.name == server)
+            .ok_or_else(|| {
+                let names: Vec<&str> = self.sessions.iter().map(|s| s.name.as_str()).collect();
+                if names.is_empty() {
+                    "no MCP servers are connected".to_string()
+                } else {
+                    format!(
+                        "no connected MCP server named `{server}`. Connected: {}",
+                        names.join(", ")
+                    )
+                }
+            })
+    }
+}
+
+#[async_trait]
+impl jack_tools::McpResourceServers for SessionServers {
+    fn server_names(&self) -> Vec<String> {
+        self.sessions.iter().map(|s| s.name.clone()).collect()
+    }
+
+    async fn list_resources(
+        &self,
+        server: &str,
+    ) -> Result<Vec<jack_tools::McpResourceEntry>, String> {
+        let session = self.find(server)?;
+        let listed: Vec<McpResource> =
+            match session.transport.request("resources/list", json!({})).await {
+                Ok(result) => collect(result, "resources").map_err(|e| e.to_string())?,
+                // A server without the capability answers -32601 — "it has none", not a failure.
+                Err(err) if is_method_not_found(&err) => Vec::new(),
+                Err(err) => return Err(err.to_string()),
+            };
+        Ok(listed
+            .into_iter()
+            .map(|r| jack_tools::McpResourceEntry {
+                uri: r.uri,
+                name: r.name,
+                mime_type: r.mime_type,
+                description: None,
+            })
+            .collect())
+    }
+
+    async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<Vec<jack_tools::McpResourceContent>, String> {
+        let session = self.find(server)?;
+        let contents = read_resource(&session.transport, uri)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(contents
+            .into_iter()
+            .map(|c| jack_tools::McpResourceContent {
+                uri: c.uri,
+                mime_type: c.mime_type,
+                payload: match (c.text, c.blob) {
+                    (Some(text), _) => jack_tools::ResourcePayload::Text(text),
+                    (None, Some(blob)) => jack_tools::ResourcePayload::Blob(blob),
+                    // The spec requires one of the two; an entry with neither is reported as
+                    // empty text rather than invented as a blob.
+                    (None, None) => jack_tools::ResourcePayload::Text(String::new()),
+                },
+            })
+            .collect())
+    }
 }
 
 /// The observed `initialize` params (§2). The client-info **name** is Jack's own

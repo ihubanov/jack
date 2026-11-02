@@ -41,7 +41,7 @@ pub mod stdio;
 #[cfg(feature = "remote-transport")]
 pub mod transports;
 
-pub use client::{connect, ServerSession};
+pub use client::{connect, read_resource, ServerSession, SessionServers};
 pub use stdio::StdioTransport;
 #[cfg(feature = "remote-transport")]
 pub use transports::{transport_from_config, HttpTransport, SseTransport};
@@ -178,6 +178,27 @@ pub struct McpResource {
     pub mime_type: Option<String>,
 }
 
+/// One entry of a `resources/read` result (MCP spec `ResourceContents`).
+///
+/// The spec makes the payload a union: a `text` chunk carries `text`, a binary chunk carries
+/// `blob` (base64). Both are modelled, so a binary resource is reported rather than silently
+/// dropped. This is the **specification's** shape, not a captured one — see
+/// [`client::read_resource`](crate::client::read_resource).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceContent {
+    /// The URI this chunk came from (the spec echoes it per contents entry).
+    pub uri: String,
+    /// The chunk's MIME type, when stated.
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// The text payload, for a text chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The base64 payload, for a binary chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+}
+
 /// A server's connection status, as reported in the `init` stream record (§4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -202,6 +223,11 @@ pub struct McpServerInfo {
 /// The name it reports is `mcp__<server>__<tool>` (§5); its schema is the server's
 /// `inputSchema`; and [`Tool::call`] forwards the invocation to `tools/call` with the prefix
 /// stripped (§6).
+///
+/// `Clone` is a shallow copy: the transport behind it is an `Arc`, so a clone speaks over the
+/// **same** connection. That is what lets a session hold its servers (for the resource tools, #431)
+/// while the launch also owns one `Arc<McpTool>` per bridged tool.
+#[derive(Clone)]
 pub struct McpTool {
     server: String,
     def: McpToolDef,

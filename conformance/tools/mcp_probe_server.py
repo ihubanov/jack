@@ -35,6 +35,15 @@ TOOLS = [{
     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
 }]
 RESOURCES = [{"uri": "probe://hello", "name": "hello-resource", "mimeType": "text/plain"}]
+# #431: `resources/read` — the probe answers it so the MCP resource tools can be driven through a
+# real stdio session. The shape is the published MCP spec's (`contents`, each entry `uri` plus
+# `text` or `blob`, optional `mimeType`); it is NOT a capture of the reference, which was never
+# observed reading a resource. `probe://missing` is the unknown-uri case, so a failure path is
+# exercisable too.
+RESOURCE_CONTENTS = {
+    "probe://hello": [{"uri": "probe://hello", "mimeType": "text/plain", "text": "hello-resource body"}],
+    "probe://binary": [{"uri": "probe://binary", "mimeType": "application/octet-stream", "blob": "aGVsbG8="}],
+}
 PROMPTS = [{"name": "probe_prompt", "description": "A probe prompt"}]
 # P-16: a server's `instructions` (a sibling of `serverInfo` in the initialize result) are what the
 # harness surfaces to the model under `# MCP Server Instructions`. Supplied here so a CONNECTED probe
@@ -67,6 +76,14 @@ def main():
             send({"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES}})
         elif method == "resources/templates/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": []}})
+        elif method == "resources/read":
+            uri = (req.get("params") or {}).get("uri")
+            if uri in RESOURCE_CONTENTS:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"contents": RESOURCE_CONTENTS[uri]}})
+            else:
+                # The spec's "resource not found" error, so the caller's failure path is real.
+                send({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32002, "message": f"Resource not found: {uri}"}})
         elif method == "prompts/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS}})
         elif method == "tools/call":

@@ -180,6 +180,51 @@ that keys on `claudecode/toolUseId` will not find Jack's tool-use id; it must ke
 
 ---
 
+## 6b. Resource tools (model → `resources/list` / `resources/read`) — #431
+
+Two MCP-backed tools reach **resources** rather than tools. Their **definitions** (name,
+description, `input_schema`) are the captured `tools` entries in
+`conformance/fixtures/tools/tools.json`; their **behaviour** is taken from the **published MCP
+specification at revision `2025-11-25`** (`PROTOCOL_VERSION`), because the reference was never
+observed calling either one.
+
+| Model side | MCP wire |
+|---|---|
+| `ListMcpResourcesTool { server? }` | `resources/list` with `params: {}` against the named server, or every connected server |
+| `ListMcpResourcesTool` result | each `Resource` (`uri`, `name`, optional `mimeType`, optional `description`) plus a `server` field naming the server that advertised it |
+| `ReadMcpResourceTool { server, uri }` | `resources/read` with `params: { "uri": "<uri>" }` |
+| `ReadMcpResourceTool` result | `ReadResourceResult.contents`: one or more of `{ uri, mimeType?, text }` or `{ uri, mimeType?, blob }` (base64) |
+
+Rules applied:
+
+- **Only when a server connected.** With no MCP server, neither tool is registered or advertised —
+  a tool whose only possible answer is "nothing to read" is not offered.
+- **A `-32601` answer to `resources/list` means "no resources"**, not a failure (§3's rule for an
+  optional capability).
+- **A `resources/read` result with no `contents` array is a protocol error**, not an empty read;
+  reporting "empty" for a malformed answer would tell the model the resource itself is empty.
+- **One failing server does not hide another's resources.** The listing reports the failure
+  alongside the resources that succeeded, and errors only when nothing could be listed.
+- **An unknown `server` name is an error** naming what *is* connected, so the model can retry.
+
+**Declared limit — the lazily-started built-in is not covered.** The resource tools are registered
+for servers that have **connected**. The built-in Squire roster is the opposite shape: it starts its
+child on the **first call** (#315), so at the moment the tool set is built nothing has connected and
+it contributes no resources — a session with only the built-in gets neither tool. Wiring it would
+mean `ListMcpResourcesTool` starting a browser-driving process merely to enumerate resources its
+manifest does not carry, which is a behaviour decision this change does not take. `--mcp-config`
+servers (explicit or via the `Overridden` setting) are connected eagerly and **are** covered.
+
+**NOT OBSERVED — no parity claimed for the result text.** Neither tool's model-facing result string
+was captured. Jack's wording for both results is its own (a one-line-per-resource listing, and the
+resource's chunks in order with a blob labelled as base64). The structured `data` payload carries
+the spec's fields verbatim; the prose does not claim to reproduce anything.
+
+**Observation that established the definitions:** `conformance/fixtures/tools/tools.json` (the
+captured `tools` array, both entries verbatim; no declared voice substitution applies).
+
+---
+
 ## 7. Open questions / not reproduced
 
 - **SSE and HTTP transports** — only *config shapes and failure status* are observed; a live
@@ -188,6 +233,8 @@ that keys on `claudecode/toolUseId` will not find Jack's tool-use id; it must ke
 - **Reconnection / server crash**, and how a tool call behaves when the server dies mid-session.
 - **Non-text tool result content** (`image`, `resource` blocks) → model representation.
 - **`resources/templates/list`** and **prompts invocation** (`prompts/get`) — not observed.
+- **The resource tools' invocation and result text** (#431) — neither call was captured; the wire
+  shapes above come from the specification, not from an observation (§6b).
 - **Server → client requests/notifications** (`sampling`, `roots/list`, log notifications) — the
   advertised `roots`/`elicitation` client capabilities imply support; the exchange is not observed.
 - **Multiple servers with the same tool name** — collision/resolution rules not observed.

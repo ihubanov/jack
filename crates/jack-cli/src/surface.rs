@@ -110,6 +110,26 @@ pub(crate) fn without_removed(
     defs.retain(|def| !removed.contains(&def.name));
 }
 
+/// Append `defs` to `tools`, skipping any name `tools` already carries.
+///
+/// Both launch paths assemble the catalogue twice: once before arming the deferred selector (so the
+/// pooled names are handed to it), then again from the live `ToolSet` after arming — and that
+/// second list already contains everything registered, **including the MCP resource tools**. The
+/// bridged `mcp_defs` and `builtin_defs` are re-appended onto it, so a name present in both the set
+/// and one of those vectors would otherwise reach the model twice under one name. A tool advertised
+/// twice in one request is a request a provider can refuse outright, so the re-append defers to what
+/// the set already emitted rather than duplicating it.
+///
+/// This only drops the SECOND copy. The names stay in `mcp_defs`, which is what the selector was
+/// armed over, so a pooled tool remains loadable by `find_tools` — the reachability half is the
+/// first assembly, not this one.
+#[cfg(feature = "live-transport")]
+pub(crate) fn extend_absent(tools: &mut Vec<ToolDefinition>, defs: Vec<ToolDefinition>) {
+    let present: std::collections::BTreeSet<String> =
+        tools.iter().map(|def| def.name.clone()).collect();
+    tools.extend(defs.into_iter().filter(|def| !present.contains(&def.name)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
