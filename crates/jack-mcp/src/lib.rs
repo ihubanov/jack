@@ -223,6 +223,11 @@ pub struct McpServerInfo {
 /// The name it reports is `mcp__<server>__<tool>` (§5); its schema is the server's
 /// `inputSchema`; and [`Tool::call`] forwards the invocation to `tools/call` with the prefix
 /// stripped (§6).
+///
+/// `Clone` is a shallow copy: the transport behind it is an `Arc`, so a clone speaks over the
+/// **same** connection. That is what lets a session hold its servers (for the resource tools, #431)
+/// while the launch also owns one `Arc<McpTool>` per bridged tool.
+#[derive(Clone)]
 pub struct McpTool {
     server: String,
     def: McpToolDef,
