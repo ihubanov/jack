@@ -921,12 +921,29 @@ impl Grid {
                 } else {
                     2
                 };
-                if let Ok(s) = std::str::from_utf8(&bytes[i..(i + len).min(bytes.len())]) {
-                    if let Some(ch) = s.chars().next() {
-                        self.put(ch);
-                    }
+                // A character can straddle two reads: a pty read is whatever had arrived, not a
+                // frame boundary. Carry the incomplete tail the same way an incomplete escape
+                // sequence is carried. The old arm decoded the TRUNCATED slice, failed
+                // `from_utf8`, and then advanced a full character width — losing the character
+                // (#442). The composer prompt `❯` is a three-byte character, so a first frame
+                // whose glyph was split read as "the composer never appeared" although it had
+                // painted: only the decoder lost it.
+                let end = i + len;
+                if end > bytes.len() {
+                    self.hold.extend_from_slice(&bytes[i..]);
+                    return;
                 }
-                i += len;
+                match std::str::from_utf8(&bytes[i..end]) {
+                    Ok(s) => {
+                        if let Some(ch) = s.chars().next() {
+                            self.put(ch);
+                        }
+                        i = end;
+                    }
+                    // Not a valid sequence of that length after all: drop ONE byte and rescan, so
+                    // an invalid lead cannot swallow the bytes of the character that follows it.
+                    Err(_) => i += 1,
+                }
             } else {
                 i += 1;
             }
@@ -1411,6 +1428,45 @@ fn temp_home_is_per_call_so_one_gates_settings_cannot_rebind_anothers_keys() {
     for dir in [first, second] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// #442: a multi-byte character split across two reads must survive the grid parser.
+///
+/// A pty read is whatever had arrived, not a frame boundary, so a character routinely spans two
+/// reads. The old decode arm read the TRUNCATED slice, failed `from_utf8`, then advanced a full
+/// character width — dropping the character, and when the chunk ended on its lead byte it also
+/// swallowed the next chunk's lead. The composer prompt `❯` (U+276F = e2 9d af) is such a
+/// character: a first frame that lost it read as "the composer never appeared" while the frame
+/// was on screen, which is the #442 flake. Deterministic and needs no pty: revert the carry and
+/// these asserts red with the glyph absent.
+#[test]
+fn a_multibyte_prompt_glyph_survives_a_split_read() {
+    const GLYPH: char = '\u{276f}';
+    // Split after the lead byte, then again mid-sequence: both boundaries a read can land on.
+    for split in [1usize, 2] {
+        let mut g = Grid::new();
+        let glyph = GLYPH.to_string();
+        let bytes = glyph.as_bytes();
+        g.feed(&bytes[..split]);
+        g.feed(&bytes[split..]);
+        assert_eq!(
+            g.composer_row().chars().next(),
+            Some(GLYPH),
+            "a {split}-byte split lost the prompt glyph (#442)"
+        );
+    }
+    // Text on both sides proves the split did not swallow a neighbour either.
+    let mut g = Grid::new();
+    let mut bytes = b"ab".to_vec();
+    bytes.extend_from_slice(GLYPH.to_string().as_bytes());
+    bytes.extend_from_slice(b"cd");
+    g.feed(&bytes[..3]); // "ab" + the glyph's lead byte
+    g.feed(&bytes[3..]);
+    assert_eq!(
+        g.text().lines().next().unwrap_or("").trim_end(),
+        format!("ab{GLYPH}cd"),
+        "the split glyph must not swallow the cells around it (#442)"
+    );
 }
 
 /// Boot the shipped TUI under a pty with a mock gateway that replies `reply`, and wait until the
