@@ -1118,6 +1118,53 @@ impl Session {
         self.raw.lock().unwrap().clone()
     }
 
+    /// #442: what the forked child is doing when a boot deadline expires.
+    ///
+    /// A blank grid denies the diagnosis it looks like evidence for. The grid is initialised to
+    /// spaces, and the healthy path clears it AGAIN on the alt-screen enter, so "all spaces" says
+    /// only that no *frame* is on screen — the same grid a child that never ran at all leaves
+    /// behind. It cannot distinguish: jack painted nothing, the shell's PREEXISTING lines never
+    /// reached the pty, or the child never reached `exec`.
+    ///
+    /// This records what the kernel knows at that instant: the child's `comm` (still the TEST
+    /// binary while the child is pre-`exec`), the state and wait channel it is parked on, and how
+    /// many bytes EVER reached the pty with an escaped head and tail. Diagnostic only — it changes
+    /// no verdict.
+    fn boot_probe(&self) -> String {
+        let raw = self.raw_bytes();
+        let proc_field = |name: &str| {
+            std::fs::read_to_string(format!("/proc/{}/{name}", self.pid)).unwrap_or_default()
+        };
+        let comm = proc_field("comm");
+        let wchan = proc_field("wchan");
+        let syscall = proc_field("syscall");
+        let stat = proc_field("stat");
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("?");
+        let escaped = |bytes: &[u8]| -> String {
+            bytes
+                .iter()
+                .flat_map(|b| std::ascii::escape_default(*b))
+                .map(char::from)
+                .collect()
+        };
+        let head = escaped(&raw[..raw.len().min(240)]);
+        let tail = escaped(&raw[raw.len().saturating_sub(240)..]);
+        format!(
+            "child pid={} comm={:?} state={} wchan={:?} syscall={:?} raw_bytes={} head={:?} tail={:?}",
+            self.pid,
+            comm.trim(),
+            state,
+            wchan.trim(),
+            syscall.split_whitespace().next().unwrap_or("?"),
+            raw.len(),
+            head,
+            tail
+        )
+    }
+
     fn grid_text(&self) -> String {
         self.grid.lock().unwrap().text()
     }
@@ -1368,7 +1415,10 @@ fn boot_reply(reply: &str) -> Session {
     // composer cannot measure anything, so this FAILS — handing back an idle session would let every
     // gate below report a blocked wait against a screen that was never up (#319 re-ruled both).
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
-        fail_blocked("the composer never appeared");
+        fail_blocked(&format!(
+            "the composer never appeared; {}",
+            sess.boot_probe()
+        ));
     }
     sess
 }
