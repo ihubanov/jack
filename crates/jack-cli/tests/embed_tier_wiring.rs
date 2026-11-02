@@ -5,7 +5,7 @@
 //! was missing: `sage_node::ensure` — reached by a real `jack` process, not a unit test — spawns
 //! the installed `llama-server`, records it in the node sentinel, and stops it with the node.
 //!
-//! Four contracts, each on its own test:
+//! Five contracts, each on its own test:
 //!
 //! * with no judge configured, a working local engine wins the **gpu** tier with the operator's
 //!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
@@ -16,6 +16,9 @@
 //! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
 //!   on keyword recall instead of entering SAGE's judge/reranker provisioning — the repro of
 //!   job 155484's 300 s kill ([`a_keyword_only_install_skips_memory_stack_provisioning`]);
+//! * but the judge is SAGE's and independent of the embed tier: an explicit gate opt-in on the
+//!   same keyword-only shape DOES ask the node for it, and only the download routes are withheld
+//!   ([`an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`]);
 //! * with no local install, the configured remote is the **third** tier
 //!   ([`the_configured_remote_is_the_third_tier_from_the_binary`]).
 //!
@@ -475,11 +478,12 @@ fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
 
 /// #448, the darwin shape: no local engine, no remote, and the gate at its default (ON) — exactly
 /// the bundle that hung job 155484 to its 300 s kill. With no semantic tier the node-start path
-/// must reach the turn on keyword recall. SAGE's judge/reranker provisioning is deliberately not
-/// attempted: those routes stream a 900 s Ollama install and a 15-minute reranker-engine download,
-/// which a keyword-only install can never need. The ledger proves the routes were never called
-/// (the old code called them the moment the dashboard answered), and the sentinel/`jack.err` pair
-/// proves the GPU-yield claim is made only when a judge is actually there.
+/// must reach the turn on keyword recall. SAGE's provisioning is deliberately not attempted: the
+/// judge's routes stream a 900 s Ollama install (which a *default-on* switch does not license; an
+/// explicit opt-in does — see the sibling test) and the reranker's stream a 15-minute
+/// engine/model download a keyword-only install can never use. The ledger proves the routes were
+/// never called (the old code called them the moment the dashboard answered), and the
+/// sentinel/`jack.err` pair proves the GPU-yield claim is made only when a judge is actually there.
 #[test]
 fn a_keyword_only_install_skips_memory_stack_provisioning() {
     let dir = scratch("keyword-only");
@@ -522,6 +526,63 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
     assert!(
         err.contains("skipped this run"),
         "the skip must be named, not silent; jack.err:\n{err}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: the judge belongs to SAGE and is INDEPENDENT of Jack's embedding tier. The skip above is
+/// not "a keyword-only install may never have a judge"; it is "a *default-on* switch must not spend
+/// a 900 s runtime download on a device that never asked". The same keyword-only shape with the
+/// switch set explicitly must still ask the node — this is the shape `judge_single_instance` runs,
+/// and the seam it asserts. The fake node 404s the dashboard routes, so the ask is visible in the
+/// ledger and the refusal is loud, without any download or hold.
+#[test]
+fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
+    let dir = scratch("keyword-opt-in");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+
+    let mut jack = base_command(&dir, &node)
+        .env(GATE_ENV, "on")
+        .spawn()
+        .expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
+    assert_eq!(
+        embed.get("tier").and_then(serde_json::Value::as_str),
+        Some("none"),
+        "the tier is measured, not implied by the opt-in; sentinel:\n{snap:#}\njack.err:\n{}",
+        std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+    );
+
+    let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
+    assert!(
+        ledger.contains(jack_sage::judge_server::EMBEDDINGS_STATUS_PATH),
+        "an explicit opt-in must ask the node for its managed runtime even with no embed \
+         tier; ledger:\n{ledger}"
+    );
+    assert!(
+        !ledger.contains(jack_sage::judge_server::OLLAMA_INSTALL_PATH),
+        "the 404 status must stop the provisioning before any install stream; ledger:\n{ledger}"
+    );
+    assert!(
+        !ledger.contains("/v1/dashboard/reranker/setup"),
+        "the reranker is semantic recall and stays skipped with no tier; ledger:\n{ledger}"
+    );
+
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        err.contains("could not be prepared"),
+        "a refused setup must be loud, never silent (#447); jack.err:\n{err}"
+    );
+    assert!(
+        !err.contains("yielded to the managed memory judge"),
+        "the opt-in is not a presence measurement, so no yield may be claimed; jack.err:\n{err}"
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);

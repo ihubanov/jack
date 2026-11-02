@@ -100,6 +100,26 @@ pub fn gate_enabled() -> bool {
     std::env::var(GATE_ENV).map_or(true, |value| switch_on(&value))
 }
 
+/// Whether the memory gate was **asked for explicitly** on this device (#448).
+///
+/// [`gate_enabled`] answers "is the gate the policy"; this answers "did the operator ask for it
+/// HERE". The distinction keeps #448's darwin guarantee without dropping #436's first-run
+/// install: the switch defaults on, but a *default* must not turn a keyword-only install into a
+/// hidden runtime download at turn start. The first-run routes can stream a 900 s Ollama install,
+/// which on the darwin bundle (no local embedder, no remote) turned a one-second turn into a 300 s
+/// kill (job 155484). An explicit switch is the ask; unset or empty is not.
+#[must_use]
+pub fn gate_requested() -> bool {
+    gate_requested_from(std::env::var(GATE_ENV).ok().as_deref())
+}
+
+/// The pure half of [`gate_requested`], so the rule is a test rather than an assumption about the
+/// host's environment.
+#[must_use]
+fn gate_requested_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty() && switch_on(v))
+}
+
 /// Read one switch value. Unset or empty keeps the default (on); only an explicit falsy word
 /// disables it.
 #[must_use]
@@ -208,6 +228,22 @@ mod tests {
         }
         for on in ["", "1", "on", "true", "yes", "maybe"] {
             assert!(switch_on(on), "{on:?} must keep the gate on");
+        }
+    }
+
+    /// #448: a default-on switch is not an operator asking for a runtime download. Only an
+    /// explicit, non-empty truthy value counts as the ask; unset and empty keep the default but
+    /// are NOT explicit, and a falsy value is neither enabled nor requested.
+    #[test]
+    fn only_an_explicit_switch_counts_as_asking_for_the_gate() {
+        assert!(!gate_requested_from(None));
+        assert!(!gate_requested_from(Some("")));
+        assert!(!gate_requested_from(Some("   ")));
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert!(gate_requested_from(Some(on)), "{on:?} is an explicit ask");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!gate_requested_from(Some(off)), "{off:?} is not an ask");
         }
     }
 

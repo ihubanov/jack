@@ -136,22 +136,36 @@ Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why`,
 `judge_server::tests::the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port`
 and `embed_tier_wiring::the_embedder_yields_the_card_only_when_the_managed_judge_is_present`.
 
-### 3.2 No semantic tier means no memory-stack provisioning (#448)
+### 3.2 A keyword-only install provisions only what was asked for (#448)
 
-The `"none"` record is not only a recall verdict; it also gates node-start provisioning. When the
-embed record says no tier answered, Jack does **not** call SAGE's judge (`embeddings/status`,
-`install-ollama`, `start-ollama`) or reranker (`reranker/setup/*`) routes for that node start.
-Those routes stream a 900 s Ollama install and a 15-minute engine install / one-hour download
-before the turn begins; a keyword-only install has no card for a judge and nothing for a reranker
-to rerank. The embedder record is the measurement — no second probe, and an **absent** record (an
-older sentinel) is *unknown*, never "down".
+The `"none"` record is not only a recall verdict; it also governs node-start provisioning. The
+judge is SAGE's and is **independent** of Jack's embedding tier — a keyword-only install may still
+want writes judged — but preparing it is not free: `install-ollama` streams the managed runtime
+download (`JUDGE_INSTALL_TIMEOUT`, 900 s) and the reranker's routes stream a 15-minute engine /
+one-hour model download, all *before* the turn begins. On the darwin bundle that download turned a
+one-second turn into a 300 s kill (job 155484).
 
-The skip is named on the judge line
-(`jack: no semantic embedding tier — SAGE's judge and reranker provisioning is skipped this run`),
-never silent. Pinned by
-`sage_node::tests::the_embed_record_says_whether_a_tier_answered` and
-`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning` (the fake node's
-request ledger must contain no provisioning route).
+So, when the embed record says no tier answered (`tier: "none"`):
+
+| route family | a *default-on* gate | an explicit `JACK_SAGE_MEMORY_GATE=on/1` |
+|---|---|---|
+| judge (`embeddings/status`, `install-ollama`, `start-ollama`) | **not called** | **called** — the operator asked for a judge |
+| reranker (`reranker/setup/*`) | not called | not called — semantic recall has nothing to rerank |
+
+A *default* is policy, not an ask: the switch defaults on everywhere, so only an explicit, non-empty
+truthy value (`judge_server::gate_requested`) licenses the judge's download on a tierless install.
+With a semantic tier (`tier` is `gpu`/`cpu`/`remote`) the shipped first-run provisioning is
+unchanged (#436). The embedder record is the measurement — no second probe, and an **absent** record
+(an older sentinel) is *unknown*, never "down", so an attacher keeps the shipped behaviour.
+
+Every skip is named on the judge line (`jack: no semantic embedding tier and no explicit gate
+opt-in — SAGE's judge provisioning is skipped this run; …`, and the reranker sibling), never
+silent. Pinned by
+`judge_server::tests::only_an_explicit_switch_counts_as_asking_for_the_gate`,
+`sage_node::tests::a_keyword_only_install_provisions_the_judge_only_when_the_gate_was_asked_for`,
+`sage_node::tests::the_embed_record_says_whether_a_tier_answered`,
+`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning`, and
+`embed_tier_wiring::an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`.
 
 ---
 

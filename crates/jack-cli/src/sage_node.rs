@@ -1663,13 +1663,15 @@ pub(crate) fn ensure() -> Result<String, String> {
         // before the runtime existed, so restart the node once so SAGE's `EnsureJudgeModel`
         // runs. A failure is never fatal: the node keeps running and the notice says so.
         //
-        // #448: never on an install with no semantic tier. These routes can stream a 900 s Ollama
-        // install (`JUDGE_INSTALL_TIMEOUT`), and the reranker's can stream a 15-minute engine
-        // install / an hour-long download, all BEFORE the turn starts — on the darwin bundle
-        // (no judge, no local embedder, no remote) that is what turned a 1 s turn into a 300 s
-        // kill (job 155484). A keyword-only install has no card for a judge and nothing for a
-        // reranker to rerank, so the provisioning is left to a run that has a tier.
-        judge_prep = if judge_server::gate_enabled() && embed_up != Some(false) {
+        // #448: the judge is SAGE's and is INDEPENDENT of Jack's embedding tier, so a semantic
+        // tier is not a precondition — but these routes can stream a 900 s Ollama install
+        // (`JUDGE_INSTALL_TIMEOUT`) BEFORE the turn starts, so a keyword-only install may only
+        // run them when the operator asked for the gate explicitly. On the darwin bundle (no
+        // judge, no local embedder, no remote, gate at its default) that download turned a 1 s
+        // turn into a 300 s kill (job 155484).
+        judge_prep = if judge_server::gate_enabled()
+            && may_provision_judge(embed_up, judge_server::gate_requested())
+        {
             match sentinel_addr(&home) {
                 Some(addr) => match prepare_managed_judge(&addr) {
                     Ok(true) => {
@@ -1687,6 +1689,13 @@ pub(crate) fn ensure() -> Result<String, String> {
                 None => Err("the node sentinel carries no address".to_string()),
             }
         } else {
+            if judge_server::gate_enabled() && embed_up == Some(false) {
+                judge_line(
+                    "jack: no semantic embedding tier and no explicit gate opt-in — SAGE's judge \
+                     provisioning is skipped this run; the node's own gate report stands"
+                        .to_string(),
+                );
+            }
             Ok(())
         };
         // #227: the embedding tier is the NODE's, so it is started by the process that started
@@ -1709,13 +1718,15 @@ pub(crate) fn ensure() -> Result<String, String> {
     // `reranker_managed=1`, and SAGE brings the sidecar back at each boot from then on. Every
     // later Jack run re-probes it and calls `start` again if it is down: SAGE never restarts a
     // dead sidecar by itself.
-    // #448: the same rule as the judge above — a keyword-only install must reach its turn without
-    // waiting on SAGE's sidecar provisioning, which downloads a cross-encoder engine and model.
+    // #448: unlike the judge, the reranker IS part of semantic recall: it reranks what the
+    // embedder retrieved. A keyword-only install has nothing for it to rerank, so its setup
+    // (a cross-encoder engine download plus a model) is skipped even when the gate was explicitly
+    // asked for. That download is what held a keyword-only turn to its 300 s kill (job 155484).
     if let Some(addr) = sentinel_addr(&home) {
         if embed_up == Some(false) {
             judge_line(
-                "jack: no semantic embedding tier — SAGE's judge and reranker provisioning is \
-                 skipped this run, so recall runs keyword-only"
+                "jack: no semantic embedding tier — SAGE's reranker provisioning is skipped this \
+                 run, so recall runs keyword-only"
                     .to_string(),
             );
         } else {
@@ -1791,6 +1802,25 @@ fn embed_order(judge_configured: bool, judge_present: bool) -> LocalOrder {
 fn embed_tier_answered(record: Option<&serde_json::Value>) -> Option<bool> {
     let tier = record?.get("tier").and_then(serde_json::Value::as_str)?;
     Some(tier != jack_sage::embed_tier::NO_TIER)
+}
+
+/// #448: may this process ask the node to prepare SAGE's managed judge runtime?
+///
+/// The judge is SAGE's and is **independent** of Jack's embedding tier: a keyword-only install can
+/// still want writes judged. But preparing it is not free — `install-ollama` streams the managed
+/// runtime download (`JUDGE_INSTALL_TIMEOUT`, 900 s) before the turn starts — so a *default-on*
+/// switch must not spend it on a device that never asked. Two ways to qualify:
+///
+/// * a semantic tier answered ([`embed_up`] `Some(true)`): this is the #448 laptop shape, where
+///   the deterministic GPU→CPU embedder leaves the card to the judge;
+/// * the operator asked explicitly (`JACK_SAGE_MEMORY_GATE=on/1`): the ruling's opt-in, which the
+///   one-judge integration test sets to model a device that wants the gate and nothing else.
+///
+/// A measured no-tier install with no explicit ask (`Some(false)`, the darwin bundle) skips the
+/// download and keeps the node's own gate report. `None` is "no record" — keep the shipped
+/// behaviour rather than inventing a verdict from an older sentinel.
+fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
+    embed_up != Some(false) || gate_requested
 }
 
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
@@ -3634,6 +3664,18 @@ mod tests {
         });
         assert_eq!(embed_tier_answered(Some(&none)), Some(false));
         assert_eq!(embed_tier_answered(None), None);
+    }
+
+    /// #448: the judge is independent of the embed tier, but its provisioning can download a 900 s
+    /// runtime. A semantic tier licenses it; so does an explicit opt-in on a keyword-only install
+    /// (the one-judge integration test's shape); a *default-on* gate on a measured no-tier install
+    /// does not (the darwin bundle, job 155484). No record keeps the shipped behaviour.
+    #[test]
+    fn a_keyword_only_install_provisions_the_judge_only_when_the_gate_was_asked_for() {
+        assert!(may_provision_judge(Some(true), false));
+        assert!(may_provision_judge(Some(false), true));
+        assert!(!may_provision_judge(Some(false), false));
+        assert!(may_provision_judge(None, false));
     }
 
     /// #386 runtime half, shape B: a skipped local tier becomes a pre-screen line that NAMES the
