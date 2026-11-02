@@ -1128,8 +1128,12 @@ impl Session {
     ///
     /// This records what the kernel knows at that instant: the child's `comm` (still the TEST
     /// binary while the child is pre-`exec`), the state and wait channel it is parked on, and how
-    /// many bytes EVER reached the pty with an escaped head and tail. Diagnostic only — it changes
-    /// no verdict.
+    /// many bytes EVER reached the pty with an escaped head and tail. It also records, separately,
+    /// whether the **raw byte stream** carried the composer glyph and the alt-screen enter — the
+    /// two facts that separate "jack never painted" from "jack painted and the grid parser lost the
+    /// glyph" (the parser drops a multi-byte character that straddles a read boundary). The grid
+    /// itself follows the probe, so a frame that is on screen but has no composer row is visible as
+    /// such. Diagnostic only — it changes no verdict.
     fn boot_probe(&self) -> String {
         let raw = self.raw_bytes();
         let proc_field = |name: &str| {
@@ -1153,15 +1157,19 @@ impl Session {
         let head = escaped(&raw[..raw.len().min(240)]);
         let tail = escaped(&raw[raw.len().saturating_sub(240)..]);
         format!(
-            "child pid={} comm={:?} state={} wchan={:?} syscall={:?} raw_bytes={} head={:?} tail={:?}",
+            "child pid={} comm={:?} state={} wchan={:?} syscall={:?} raw_bytes={} \
+             alt_screen_enter={} prompt_glyph_in_raw={} head={:?} tail={:?}\ngrid:\n{}",
             self.pid,
             comm.trim(),
             state,
             wchan.trim(),
             syscall.split_whitespace().next().unwrap_or("?"),
             raw.len(),
+            contains(&raw, b"\x1b[?1049h"),
+            contains(&raw, "\u{276f}".as_bytes()),
             head,
-            tail
+            tail,
+            self.grid_text()
         )
     }
 
