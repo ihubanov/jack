@@ -110,13 +110,18 @@ the settings POST's signature is the only identity Jack sends here.
 
 - stderr on node start: `jack: reranker tier <tier> at <url> (<report>)` or
   `jack: no local reranker tier answered — SAGE recall keeps RRF ordering: <reason>`.
-- the ordinary pre-screen notice (interactive and `-p` paths) when no tier answered.
+- the session notice (interactive and `-p` paths) when no tier answered. On `-p` it is stderr. On
+  the interactive path it is resolved once the frame is up and goes to the `jack-startup:` debug
+  sink, never to a frame row (#442): computing it walks `sage_node::ensure`, which STARTS the node
+  and its reranker, so a first frame that waited on that start could miss its deadline entirely,
+  and a notice painted as a transcript row would push the banner off the top of a frame that must
+  stay clean (banner, top rule, composer).
 - the sentinel `rerank` record, including `tier: none` + reason, so a later attacher repeats it.
 - `--debug` lines under `jack-rerank:`.
 
 A reranker line that arrives AFTER the interactive TUI takes the screen adds no row to it: it goes
 to the `jack-rerank:` debug sink only. The screen keeps its frame, and the outcome stays visible
-through the pre-screen notice above, `/status`, and the sentinel record.
+through the `jack-startup:`/`jack-rerank:` debug lines and the sentinel record.
 
 Teardown mirrors the embedder: the last attacher stops the recorded pid by identity (pid +
 starttime) with the node; an owned child is reaped.

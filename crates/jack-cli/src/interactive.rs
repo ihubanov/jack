@@ -401,36 +401,15 @@ pub async fn run_interactive(
         }
     };
 
-    // 1b. Announce an absent/unstartable SAGE node (#185/#147) on the ORDINARY screen, before the
-    //     TUI takes over — a silently-absent brain is the same class of defect as a board that
-    //     reads empty, and stderr written after the screen grab would corrupt the composer.
-    if let Some(notice) = crate::sage::startup_notice() {
-        eprintln!("{notice}");
-    }
-    // #436 S2: a memory the gate is holding is invisible without this line — the user would have
-    // to open the SAGE dashboard to learn that their fact is waiting for a decision. Printed on
-    // the same ordinary screen as the node's other startup notices, and loud when the queue could
-    // not be READ (a held memory must never look like no memory).
-    if let Some(notice) = crate::sage::review_notice() {
-        eprintln!("{notice}");
-    }
-    // #364: a fresh node's first ~16 min is spent climbing to app-v24, and memory writes are
-    // refused until it lands. Say so WITH the node's block height, on the same ordinary screen —
-    // a user whose first facts vanish must not have to guess why.
-    if let Some(progress) = crate::sage_node::first_setup_notice() {
-        eprintln!("{progress}");
-    }
-    // #386: a stale embed-engine.json makes both local tiers fail and Jack silently fall to the
-    // remote embedder. Name the chosen tier AND the skip reason on the same ordinary screen, before
-    // the screen grab — after it, stderr would corrupt the composer. Silent when local answered.
-    if let Some(notice) = crate::sage_node::embed_notice() {
-        eprintln!("{notice}");
-    }
-    // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on the same
-    // ordinary screen as the skipped embedder tier. Silent when the local reranker is serving.
-    if let Some(notice) = crate::sage_node::rerank_notice() {
-        eprintln!("{notice}");
-    }
+    // 1b. (#442) The per-tier startup notices are NOT computed here any more. Computing them
+    //     waits on the SAGE node: `startup_notice` builds the session surface, whose own-node path
+    //     is `sage_node::ensure` — attach, or START the node — and since #436/!1041 that start
+    //     also brings up the reranker BEFORE `sage-gui` and reconciles the node's `/health` after.
+    //     The node readiness wait alone is `START_ATTEMPTS` x `START_TIMEOUT` (3 x 30 s), so a
+    //     launch that must start a node can hold this point for longer than the first frame's
+    //     budget: the composer did not appear at all and different pty gates failed on different
+    //     runs, depending on which one raced the start. Nothing here is needed to PAINT the first
+    //     frame, so it now runs below, once the frame is up (step 3b).
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
@@ -601,6 +580,34 @@ pub async fn run_interactive(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // 3b. (#442) The per-tier startup notices, moved here from before the screen grab. Two of
+    //     them read state that only exists once the node is up, and the elif chain's first call
+    //     (`startup_notice` → `from_env` → `sage_node::ensure`) is what STARTS the node — attach,
+    //     or spawn `sage-gui` (and, since #436/!1041, its reranker first). That is a wait of up to
+    //     `START_ATTEMPTS` × `START_TIMEOUT` (3 × 30 s), and it used to run before `Screen::enter`,
+    //     so a launch that started a node could miss the first frame's deadline entirely — the
+    //     composer never appeared, in whatever pty gate happened to race the start (#442).
+    //     The FIRST FRAME must not wait for a background tier: the frame is up by now
+    //     (`TuiUi::new` paints it, and `set_*` redraws), so what used to be pre-screen stderr is
+    //     now a transcript notice the user actually sees — the #290 shape, since stderr written
+    //     while the alternate screen is held is discarded on restore. Nothing here is fatal: an
+    //     absent brain stays LOUD instead of reading as an empty one.
+    for notice in [
+        crate::sage::startup_notice(),
+        crate::sage::review_notice(),
+        crate::sage_node::first_setup_notice(),
+        crate::sage_node::embed_notice(),
+        crate::sage_node::rerank_notice(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ui.emit(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Warn,
+            message: notice,
+        })
+        .await;
+    }
     // #431: the `Monitor` tool. `default_set` registers it UNWIRED (advertised, but every call
     // refused) because the sink that turns a script's output into a wake belongs to a session;
     // this is that sink. The registration sits BEFORE the `--disallowed-tools` removal below, so
