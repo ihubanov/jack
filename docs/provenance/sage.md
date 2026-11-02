@@ -118,10 +118,11 @@ exits), so B genuinely attaches rather than restarting the brain.
 task store landed, a session's only node call is its enrollment (`POST /v1/agent/register`); the
 board is read from `<config>/tasks/local-tasks.json`. The stand-in still held only the board GET,
 so A and B both completed within the test's 20 ms poll and the sentinel never showed two live
-attachers: `bundlesession-smoke-macos-arm0/arm2` (pipeline 8244 and 8245) each reported the child
-gone with `ExitStatus(0)` and `last sentinel: Some((<pid>, 1))`. The remedy is the harness's, not
-the product's: the stand-in now holds the enrollment as well — it happens after the attacher claim,
-so both sessions stay visible for the assertion. Its negative control,
+attachers: the mac census job reported the `later` suite red on pipelines 8244 and 8245
+(`test-macos-census` job 153568: `CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0)`, suite
+`later` rc=101), the child gone with `ExitStatus(0)` and `last sentinel: Some((<pid>, 1))`. The
+remedy is the harness's, not the product's: the stand-in now holds the enrollment as well — it
+happens after the attacher claim, so both sessions stay visible for the assertion. Its negative control,
 `stand_in_node_keys_the_board_on_the_agent_header`, sends a direct request with no header and one
 with an unknown id and gets an EMPTY board, while the known id gets its task.
 
