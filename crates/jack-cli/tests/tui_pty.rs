@@ -59,6 +59,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::raw::{c_char, c_int, c_void};
+use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1031,6 +1032,81 @@ impl Session {
             trust_dir(home, dir);
         }
 
+        let no_guard = if guardrails { "--no-guardrails" } else { "" };
+        // #431: `cd` FIRST when the gate names a working directory, then the same pre-existing
+        // shell line and the same exec — the child's cwd is the gate's subject, and the restore
+        // gate's pre-existing content is unchanged.
+        let cd = dir
+            .map(|d| format!("cd '{}' || exit 1; ", d.display()))
+            .unwrap_or_default();
+        let script = format!(
+            "{}i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
+             exec '{}' {} {}",
+            cd,
+            PREEXISTING,
+            env!("CARGO_BIN_EXE_jack"),
+            no_guard,
+            extra.join(" ")
+        );
+
+        // #442: NOTHING between `forkpty` and `execve` may take a lock or allocate. `forkpty` forks
+        // a MULTI-THREADED test process, so any std lock a SIBLING gate's thread holds at that
+        // instant is inherited held-and-ownerless, and the child blocks in `futex` before `exec`
+        // and writes zero bytes to the pty. `std::env::set_var` in the child was exactly that: it
+        // takes std's process-global env `RwLock`, which any concurrent `temp_dir()` / `var()` /
+        // `set_var` holds. That hung one pty gate in about every second pipeline, always with the
+        // same signature — `raw_bytes=0`, `comm` still the TEST thread's name, state=S,
+        // syscall=futex; job 154591 gate33 (pipeline 8271) is one. So the environment, the argv
+        // and every string are built HERE, in the parent, and the child runs only `execve`, which
+        // is async-signal-safe.
+        let mut overrides: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("TERM".into(), "xterm-256color".into()),
+            ("JACK_BASE_URL".into(), base_url.into()),
+            (
+                "JACK_MODEL".into(),
+                "nvidia/DeepSeek-V4.1-Flash-NVFP4".into(),
+            ),
+            ("JACK_API_KEY".into(), "placeholder".into()),
+            ("JACK_CONFIG_DIR".into(), home.as_os_str().to_owned()),
+            ("HOME".into(), home.as_os_str().to_owned()),
+            // #297: cap each transient-retry wait in EVERY gate. An incidental transport reset
+            // must not stall a gate for the shipped two-minute ladder (it would read as BLOCKED
+            // in an unrelated gate). Attempt counts are unchanged; `child_env` may override.
+            ("JACK_RETRY_WAIT_CAP_MS".into(), "1".into()),
+        ];
+        overrides.extend(child_env.iter().map(|&(k, v)| (k.into(), v.into())));
+        // Last writer wins, exactly as the `set_var` loop did: an `envp` carrying the same key
+        // twice would let `getenv` return the FIRST one, i.e. let the default beat the override.
+        let mut merged: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for (k, v) in overrides {
+            match merged.iter_mut().find(|(own, _)| *own == k) {
+                Some(slot) => slot.1 = v,
+                None => merged.push((k, v)),
+            }
+        }
+        let mut child_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| !merged.iter().any(|(own, _)| own == k))
+            .collect();
+        child_vars.extend(merged);
+        let envp: Vec<std::ffi::CString> = child_vars
+            .into_iter()
+            .map(|(k, v)| {
+                let mut entry = k;
+                entry.push("=");
+                entry.push(v);
+                std::ffi::CString::new(entry.into_vec()).expect("an env entry carries a NUL")
+            })
+            .collect();
+        let mut envp_ptrs: Vec<*const c_char> = envp.iter().map(|c| c.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+        let argv: Vec<std::ffi::CString> = vec![
+            std::ffi::CString::new("/bin/sh").unwrap(),
+            std::ffi::CString::new("-c").unwrap(),
+            std::ffi::CString::new(script).unwrap(),
+        ];
+        let mut argv_ptrs: Vec<*const c_char> = argv.iter().map(|c| c.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
         let mut master: c_int = 0;
         let mut ws = libc::winsize {
             ws_row: ROWS,
@@ -1053,46 +1129,9 @@ impl Session {
         let pre = tty_flags(master);
 
         if pid == 0 {
-            std::env::set_var("TERM", "xterm-256color");
-            std::env::set_var("JACK_BASE_URL", base_url);
-            std::env::set_var("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4");
-            std::env::set_var("JACK_API_KEY", "placeholder");
-            std::env::set_var("JACK_CONFIG_DIR", home);
-            std::env::set_var("HOME", home);
-            // #297: cap each transient-retry wait in EVERY gate. An incidental transport reset
-            // must not stall a gate for the shipped two-minute ladder (it would read as BLOCKED
-            // in an unrelated gate). Attempt counts are unchanged; `child_env` may override.
-            std::env::set_var("JACK_RETRY_WAIT_CAP_MS", "1");
-            for (k, v) in child_env {
-                std::env::set_var(k, v);
-            }
-            let no_guard = if guardrails { "--no-guardrails" } else { "" };
-            // #431: `cd` FIRST when the gate names a working directory, then the same pre-existing
-            // shell line and the same exec — the child's cwd is the gate's subject, and the restore
-            // gate's pre-existing content is unchanged.
-            let cd = dir
-                .map(|d| format!("cd '{}' || exit 1; ", d.display()))
-                .unwrap_or_default();
-            let script = format!(
-                "{}i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
-                 exec '{}' {} {}",
-                cd,
-                PREEXISTING,
-                env!("CARGO_BIN_EXE_jack"),
-                no_guard,
-                extra.join(" ")
-            );
-            let sh = std::ffi::CString::new("/bin/sh").unwrap();
-            let arg1 = std::ffi::CString::new("-c").unwrap();
-            let arg2 = std::ffi::CString::new(script).unwrap();
+            // Post-fork: syscalls only (see the #442 note above). No alloc, no Rust lock, no panic.
             unsafe {
-                libc::execl(
-                    sh.as_ptr(),
-                    sh.as_ptr(),
-                    arg1.as_ptr(),
-                    arg2.as_ptr(),
-                    std::ptr::null::<c_char>(),
-                );
+                libc::execve(argv[0].as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -1157,6 +1196,11 @@ impl Session {
             std::fs::read_to_string(format!("/proc/{}/{name}", self.pid)).unwrap_or_default()
         };
         let comm = proc_field("comm");
+        // The decisive field for a boot that produced no bytes: `exe` still names the TEST binary
+        // when the forked child never reached `execve` (it is the shipped `jack` otherwise).
+        let exe = std::fs::read_link(format!("/proc/{}/exe", self.pid))
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let wchan = proc_field("wchan");
         let syscall = proc_field("syscall");
         let stat = proc_field("stat");
@@ -1174,10 +1218,11 @@ impl Session {
         let head = escaped(&raw[..raw.len().min(240)]);
         let tail = escaped(&raw[raw.len().saturating_sub(240)..]);
         format!(
-            "child pid={} comm={:?} state={} wchan={:?} syscall={:?} raw_bytes={} \
+            "child pid={} comm={:?} exe={:?} state={} wchan={:?} syscall={:?} raw_bytes={} \
              alt_screen_enter={} prompt_glyph_in_raw={} head={:?} tail={:?}\ngrid:\n{}",
             self.pid,
             comm.trim(),
+            exe,
             state,
             wchan.trim(),
             syscall.split_whitespace().next().unwrap_or("?"),
