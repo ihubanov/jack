@@ -744,7 +744,7 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "no second key may appear"
     );
 
-    // Both board reads signed as the SAME agent id — one key per user (#238).
+    // Both enrollments signed as the SAME agent id — one key per user (#238).
     //
     // The stand-in records HTTP REQUESTS, not bare TCP connections: a liveness probe
     // (`addr_answers` connects and drops the socket) carries no request line and is not a
@@ -752,13 +752,16 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // behaviour.
     //
     // #364: `GET /ready` is the setup probe that runs BEFORE the agent registers, so it cannot
-    // carry an identity. #436: the reranker read-back is `GET /v1/dashboard/health` — public BY
-    // CONSTRUCTION ("Health is public (needed by CLI status command)", pinned node
-    // `web/handler.go` `RegisterRoutes`), unlike the metrics `/health` which answers only
-    // `{"status":"healthy"}` and carries no reranker block. The managed-reranker SETUP routes
-    // (`/v1/dashboard/reranker/setup/*`) are inside the auth group and ARE signed, so they belong
-    // on the identity-bearing side. Neither unsigned probe is a second identity.
-    const UNSIGNED_BY_DESIGN: [&str; 2] = ["/ready", "/v1/dashboard/health"];
+    // carry an identity. #447: the whole `/v1/dashboard/*` router is the node's browser/operator
+    // surface — Jack presents the same-origin browser shape there and must send NO agent identity,
+    // because the node's browser arm rejects any request carrying `X-Agent-Id` outright
+    // (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) and `cerebrumBrowserLocalityGate` 403s
+    // a signed non-operator, even with the browser headers present. That includes the managed
+    // reranker setup routes, which used to be signed.
+    //
+    // Both sides are asserted, and neither may be empty: an unsigned dashboard call that started
+    // signing would red the first, and an identity-bearing call that stopped signing would red the
+    // second — so this cannot green by recording nothing, or by dropping a call.
     let requests = recorded_requests(&io.record);
     let board_reads: Vec<_> = setup_requests
         .iter()
@@ -776,17 +779,31 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         board_reads.iter().all(|(_, _, seen)| seen == &id),
         "the migration's board read must carry the one shared identity; setup saw:\n{setup_requests:?}"
     );
+    let dashboard: Vec<_> = requests
+        .iter()
+        .filter(|(_, path, _)| path.starts_with("/v1/dashboard/"))
+        .collect();
     let identity_bearing: Vec<_> = requests
         .iter()
-        .filter(|(_, path, _)| !UNSIGNED_BY_DESIGN.contains(&path.as_str()))
+        .filter(|(_, path, _)| path != "/ready" && !path.starts_with("/v1/dashboard/"))
         .collect();
     assert!(
+        !dashboard.is_empty(),
+        "the operator dashboard probes must be recorded; saw:\n{requests:?}"
+    );
+    assert!(
+        dashboard
+            .iter()
+            .all(|(_, _, seen)| seen.as_str() == "<none>"),
+        "no /v1/dashboard/* request may carry an agent identity; saw:\n{requests:?}"
+    );
+    assert!(
         !identity_bearing.is_empty(),
-        "the registration and board reads must be recorded; saw:\n{requests:?}"
+        "the registration and memory calls must be recorded; saw:\n{requests:?}"
     );
     assert!(
         identity_bearing.iter().all(|(_, _, seen)| seen == &id),
-        "every identity-bearing request must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
+        "every /v1/agent/* and memory request must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
     );
 
     // The node was torn down by the LAST attacher, not by B leaving.

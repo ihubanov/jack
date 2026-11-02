@@ -883,10 +883,12 @@ fn parse_height(body: &serde_json::Value) -> Option<u64> {
 ///
 /// On the pinned node the dashboard/admin router admits a loopback request as an operator only in
 /// the browser shape: an `Origin` equal to the request authority plus `Sec-Fetch-Site:
-/// same-origin`. The Ed25519 agent headers are NOT a substitute there — a real install answered
-/// `GET /v1/dashboard/reranker/setup/status` with **403** for a signed caller that sent neither
-/// (#447). Jack holds no dashboard cookie, so it presents exactly these two values (derived from
-/// the address it dials) on every dashboard call. Extra headers on a public route are ignored.
+/// same-origin`, and **no agent identity**. The Ed25519 agent headers are not a substitute — they
+/// DISQUALIFY: `isLoopbackCEREBRUMBrowserRequest` rejects any `X-Agent-Id`, and
+/// `cerebrumBrowserLocalityGate` answers such a request **403** even when both browser headers are
+/// present (#447, measured on a scratch node). Jack holds no dashboard cookie, so it presents
+/// exactly these two values (derived from the address it dials) on every operator call, and never
+/// signs one. Extra headers on a public route are ignored.
 fn same_origin_headers(addr: &str) -> String {
     format!("Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n")
 }
@@ -943,35 +945,29 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
     serde_json::from_str(body.trim()).ok()
 }
 
-/// One loopback request signed as Jack's SAGE identity, returning `(status, body)`.
+/// One loopback request to a **dashboard operator route**, returning `(status, body)`.
 ///
-/// The managed-reranker setup routes live inside the node's Ed25519 auth group **and** its
-/// same-origin wizard gate (`web/handler.go` `RegisterRerankerSetupRoutes`); the four observed
-/// auth headers (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`) are computed over the same
-/// canonical message the recall wire uses (`jack-sage/src/wire.rs`). Being signed is not enough on
-/// this router: a real install answered a signature-only request with **403** (#447), so the
-/// same-origin operator headers are sent too ([`same_origin_headers`]).
+/// The shape is the local dashboard SPA's and nothing else: both same-origin headers from
+/// [`same_origin_headers`], and **no agent identity**. An agent identity cannot ride along (#447):
+/// the node's browser arm rejects any request carrying `X-Agent-Id` outright (`web/handler.go`
+/// `isLoopbackCEREBRUMBrowserRequest`), and `cerebrumBrowserLocalityGate` answers a signed
+/// non-operator with **403** even when the browser headers are present. Measured on a scratch node
+/// (v11.23 line): browser-only 200, the same headers plus `X-Agent-Id` 403, bare unsigned 403.
 ///
 /// A streamed `install-engine` / `download` response is close-delimited (the handler closes at
 /// `done`), so those are read to EOF; a sized or chunked response stops as soon as its frame is
 /// complete. `timeout` is a per-read bound and the caller supplies the overall budget.
-fn http_request_signed(
+fn http_request_operator(
     addr: &str,
     method: &str,
     path: &str,
     body: &[u8],
-    key_path: &Path,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
     use std::io::Write;
     let sock: SocketAddr = addr
         .parse()
         .map_err(|e| format!("bad node address {addr}: {e}"))?;
-    let seed = std::fs::read(key_path).map_err(|e| format!("read {}: {e}", key_path.display()))?;
-    let signer = jack_sage::SageSigner::from_seed(&seed).map_err(|e| format!("signer: {e}"))?;
-    let signed = signer
-        .sign(method, path, body)
-        .map_err(|e| format!("sign {method} {path}: {e}"))?;
     let mut stream = TcpStream::connect_timeout(&sock, RERANK_PROBE_TIMEOUT)
         .map_err(|e| format!("connect {addr}: {e}"))?;
     stream
@@ -982,13 +978,8 @@ fn http_request_signed(
         .map_err(|e| format!("set write timeout: {e}"))?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
-         X-Signature: {}\r\n{origin}Accept: application/json\r\nConnection: close\r\n\r\n",
+         Content-Length: {}\r\n{origin}Accept: application/json\r\nConnection: close\r\n\r\n",
         body.len(),
-        signed.agent_id,
-        signed.nonce,
-        signed.timestamp,
-        signed.signature,
         origin = same_origin_headers(addr)
     );
     stream
@@ -1139,75 +1130,43 @@ fn read_http_response_full(stream: &mut TcpStream) -> Option<(u16, String)> {
     Some((status, body))
 }
 
-/// A signed loopback `GET` returning the parsed JSON body. The dashboard read routes sit inside
-/// the node's Ed25519 auth group, so the same four signed headers the recall wire sends are used —
-/// and, because that group also carries the same-origin operator gate (#447), the browser headers
-/// go with them. A non-2xx answer is `None`, never a parsed error body dressed as a report.
-fn http_get_json_signed(
-    addr: &str,
-    path: &str,
-    key_path: &Path,
-    timeout: Duration,
-) -> Option<serde_json::Value> {
-    use std::io::Write;
-    let sock: SocketAddr = addr.parse().ok()?;
-    let seed = std::fs::read(key_path).ok()?;
-    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
-    let signed = signer.sign("GET", path, &[]).ok()?;
-    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    let head = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\n\
-         X-Timestamp: {}\r\nX-Signature: {}\r\n{origin}Accept: application/json\r\n\
-         Connection: close\r\n\r\n",
-        signed.agent_id,
-        signed.nonce,
-        signed.timestamp,
-        signed.signature,
-        origin = same_origin_headers(addr)
-    );
-    stream.write_all(head.as_bytes()).ok()?;
-    let (status, body) = read_http_response_full(&mut stream)?;
-    if !(200..300).contains(&status) {
-        return None;
-    }
-    serde_json::from_str(body.trim()).ok()
-}
-
-/// A signed loopback `POST` returning the status and FULL body. `install-ollama` streams progress
-/// lines and terminates with `done: 0`, so the body is what decides success; the status alone is
-/// the stream's *opening* verdict. Both embeddings routes are dashboard/operator routes, so the
-/// same-origin headers go with the signature (#447).
-fn http_post_signed_stream(
-    addr: &str,
-    path: &str,
-    key_path: &Path,
-    timeout: Duration,
-) -> Option<(u16, String)> {
+/// A loopback `POST` to a dashboard operator route, returning the status and FULL body.
+/// `install-ollama` streams progress lines and terminates with `done: 0`, so the body is what
+/// decides success; the status alone is the stream's *opening* verdict. The shape is
+/// [`http_request_operator`]'s — browser headers, no agent identity (#447).
+fn http_post_operator_stream(addr: &str, path: &str, timeout: Duration) -> Option<(u16, String)> {
     use std::io::Write;
     let sock: SocketAddr = addr.parse().ok()?;
     let payload = b"{}";
-    let seed = std::fs::read(key_path).ok()?;
-    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
-    let signed = signer.sign("POST", path, payload).ok()?;
     let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
-         X-Signature: {}\r\n{origin}Accept: */*\r\nConnection: close\r\n\r\n",
+         Content-Length: {}\r\n{origin}Accept: */*\r\nConnection: close\r\n\r\n",
         payload.len(),
-        signed.agent_id,
-        signed.nonce,
-        signed.timestamp,
-        signed.signature,
         origin = same_origin_headers(addr)
     );
     stream.write_all(head.as_bytes()).ok()?;
     stream.write_all(payload).ok()?;
     read_http_response_full(&mut stream)
+}
+
+/// A named reason for a non-200 answer from a dashboard operator route, so a 401/403 is reported
+/// as what it is instead of the opaque "did not answer" (#447). Both branches mean Jack's setup
+/// step did not run; neither is retried.
+fn operator_refusal(status: u16, what: &str) -> String {
+    match status {
+        401 => format!(
+            "{what} answered HTTP 401 — the node's dashboard is encrypted, and Jack presents the \
+             operator browser shape with no session"
+        ),
+        403 => format!(
+            "{what} answered HTTP 403 — the node declined operator authority for a loopback \
+             browser-shaped request"
+        ),
+        _ => format!("{what} answered HTTP {status}"),
+    }
 }
 
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
@@ -1700,7 +1659,7 @@ pub(crate) fn ensure() -> Result<String, String> {
         // runs. A failure is never fatal: the node keeps running and the notice says so.
         judge_prep = if judge_server::gate_enabled() {
             match sentinel_addr(&home) {
-                Some(addr) => match prepare_managed_judge(&home, &addr) {
+                Some(addr) => match prepare_managed_judge(&addr) {
                     Ok(true) => {
                         if let Err(e) = restart_node_for_judge(&home) {
                             if let Some(server) = take_embed_local() {
@@ -1954,20 +1913,20 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
 /// the runtime and must be repeated for SAGE's `EnsureJudgeModel` to run. `Ok(false)` means the
 /// managed runtime was already in place. `Err` is a named reason the gate cannot be prepared;
 /// the caller reports it and keeps the node running.
-fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
-    let key = ensure_client_key_in(home)?;
-    let body = http_get_json_signed(
+fn prepare_managed_judge(addr: &str) -> Result<bool, String> {
+    let (code, body) = http_request_operator(
         addr,
+        "GET",
         judge_server::EMBEDDINGS_STATUS_PATH,
-        &key,
+        &[],
         JUDGE_STATUS_TIMEOUT,
     )
-    .ok_or_else(|| {
-        format!(
-            "the node did not answer {}",
-            judge_server::EMBEDDINGS_STATUS_PATH
-        )
-    })?;
+    .map_err(|e| format!("{}: {e}", judge_server::EMBEDDINGS_STATUS_PATH))?;
+    if code != 200 {
+        return Err(operator_refusal(code, judge_server::EMBEDDINGS_STATUS_PATH));
+    }
+    let body: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("{} was not JSON: {e}", judge_server::EMBEDDINGS_STATUS_PATH))?;
     let status = judge_server::ollama_status(&body);
     judge_debug(&format!(
         "managed Ollama status on {}: engine_installed={}, running={}, install_supported={}",
@@ -1991,10 +1950,9 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
             "installing SAGE's managed Ollama through {}",
             judge_server::OLLAMA_INSTALL_PATH
         ));
-        let (code, body) = http_post_signed_stream(
+        let (code, body) = http_post_operator_stream(
             addr,
             judge_server::OLLAMA_INSTALL_PATH,
-            &key,
             JUDGE_INSTALL_TIMEOUT,
         )
         .ok_or_else(|| {
@@ -2004,10 +1962,7 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
             )
         })?;
         if code != 200 {
-            return Err(format!(
-                "{} answered HTTP {code}",
-                judge_server::OLLAMA_INSTALL_PATH
-            ));
+            return Err(operator_refusal(code, judge_server::OLLAMA_INSTALL_PATH));
         }
         if !body.lines().any(|line| line.trim() == "done: 0") {
             let reason = body
@@ -2028,23 +1983,16 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
         "starting SAGE's managed Ollama through {}",
         judge_server::OLLAMA_START_PATH
     ));
-    let (code, _) = http_post_signed_stream(
-        addr,
-        judge_server::OLLAMA_START_PATH,
-        &key,
-        JUDGE_START_TIMEOUT,
-    )
-    .ok_or_else(|| {
-        format!(
-            "the node did not answer {}",
-            judge_server::OLLAMA_START_PATH
-        )
-    })?;
+    let (code, _) =
+        http_post_operator_stream(addr, judge_server::OLLAMA_START_PATH, JUDGE_START_TIMEOUT)
+            .ok_or_else(|| {
+                format!(
+                    "the node did not answer {}",
+                    judge_server::OLLAMA_START_PATH
+                )
+            })?;
     if code != 200 {
-        return Err(format!(
-            "{} answered HTTP {code}",
-            judge_server::OLLAMA_START_PATH
-        ));
+        return Err(operator_refusal(code, judge_server::OLLAMA_START_PATH));
     }
     judge_debug("managed Ollama started; the node will be restarted once so SAGE builds its judge");
     Ok(true)
@@ -2195,18 +2143,7 @@ const RERANK_WITNESS_WAIT: Duration = Duration::from_millis(500);
 /// sentinel, and shown on the pre-screen notice.
 fn ensure_managed_rerank(home: &Path, addr: &str) {
     let log_path = home.join(SIDECAR_LOG);
-    let key = match ensure_client_key_in(home) {
-        Ok(key) => key,
-        Err(reason) => {
-            report_rerank_failure(
-                home,
-                &log_path,
-                &format!("could not read Jack's SAGE client key: {reason}"),
-            );
-            return;
-        }
-    };
-    let mut setup = match read_rerank_setup(addr, &key) {
+    let mut setup = match read_rerank_setup(addr) {
         Ok(setup) => setup,
         Err(reason) => {
             report_rerank_failure(home, &log_path, &reason);
@@ -2237,24 +2174,22 @@ fn ensure_managed_rerank(home: &Path, addr: &str) {
                 );
                 return;
             }
-            if let Err(reason) =
-                post_rerank_setup(addr, "install-engine", INSTALL_ENGINE_TIMEOUT, &key)
-            {
+            if let Err(reason) = post_rerank_setup(addr, "install-engine", INSTALL_ENGINE_TIMEOUT) {
                 report_rerank_failure(home, &log_path, &format!("install-engine: {reason}"));
                 return;
             }
         }
         if !setup.running && !setup.model_ready {
-            if let Err(reason) = post_rerank_setup(addr, "download", DOWNLOAD_TIMEOUT, &key) {
+            if let Err(reason) = post_rerank_setup(addr, "download", DOWNLOAD_TIMEOUT) {
                 report_rerank_failure(home, &log_path, &format!("download: {reason}"));
                 return;
             }
         }
-        if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT, &key) {
+        if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT) {
             report_rerank_failure(home, &log_path, &format!("start: {reason}"));
             return;
         }
-        setup = match read_rerank_setup(addr, &key) {
+        setup = match read_rerank_setup(addr) {
             Ok(setup) if setup.running => setup,
             Ok(_) => {
                 report_rerank_failure(
@@ -2454,19 +2389,14 @@ const RERANK_START_TIMEOUT: Duration = Duration::from_secs(160);
 /// unverified rather than stalling a session on a wedged listener.
 const RERANK_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Read the node's managed-reranker status (`GET …/setup/status`, signed as Jack's client).
-fn read_rerank_setup(addr: &str, key: &Path) -> Result<RerankSetup, String> {
-    let (status, body) = http_request_signed(
-        addr,
-        "GET",
-        "/v1/dashboard/reranker/setup/status",
-        &[],
-        key,
-        RERANK_STATUS_TIMEOUT,
-    )?;
+/// Read the node's managed-reranker status (`GET …/setup/status`) in the operator browser shape.
+fn read_rerank_setup(addr: &str) -> Result<RerankSetup, String> {
+    let path = "/v1/dashboard/reranker/setup/status";
+    let (status, body) = http_request_operator(addr, "GET", path, &[], RERANK_STATUS_TIMEOUT)?;
     if status != 200 {
-        return Err(format!(
-            "the node's managed-reranker status answered HTTP {status}"
+        return Err(operator_refusal(
+            status,
+            "the node's managed-reranker status",
         ));
     }
     parse_rerank_setup(&body)
@@ -2523,9 +2453,9 @@ fn parse_rerank_setup(body: &[u8]) -> Result<RerankSetup, String> {
 
 /// POST one guided-setup step and require its own success marker. `install-engine` and `download`
 /// stream `key: value` lines ending in `done: 0`; `start` answers a small JSON object.
-fn post_rerank_setup(addr: &str, step: &str, timeout: Duration, key: &Path) -> Result<(), String> {
+fn post_rerank_setup(addr: &str, step: &str, timeout: Duration) -> Result<(), String> {
     let path = format!("/v1/dashboard/reranker/setup/{step}");
-    let (status, body) = http_request_signed(addr, "POST", &path, &[], key, timeout)?;
+    let (status, body) = http_request_operator(addr, "POST", &path, &[], timeout)?;
     let text = String::from_utf8_lossy(&body);
     if status != 200 {
         return Err(match text.trim() {
@@ -4187,6 +4117,63 @@ mod tests {
             request.contains("Sec-Fetch-Site: same-origin"),
             "the dashboard call must present Sec-Fetch-Site: {request:?}"
         );
+    }
+
+    /// #447, the regression this test exists for: the operator routes reject a request that
+    /// carries agent identity — the node's browser arm refuses any `X-Agent-Id`
+    /// (`isLoopbackCEREBRUMBrowserRequest`) and `cerebrumBrowserLocalityGate` answers 403 — so the
+    /// exact bytes on the wire must be the browser shape alone. Measured on a scratch node:
+    /// browser-only 200, the same headers plus `X-Agent-Id` 403, bare unsigned 403.
+    #[test]
+    fn an_operator_request_carries_the_browser_shape_and_no_agent_identity() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"available":false}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            request
+        });
+        let got = http_request_operator(
+            &addr.to_string(),
+            "GET",
+            "/v1/dashboard/reranker/setup/status",
+            &[],
+            Duration::from_secs(2),
+        );
+        let request = server.join().unwrap();
+        let (status, body) = got.expect("the operator request must reach the stand-in");
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"available":false}"#);
+        assert!(
+            request.contains(&format!("Origin: http://{addr}\r\n")),
+            "the operator call must present the request authority as its Origin: {request:?}"
+        );
+        assert!(
+            request.contains("Sec-Fetch-Site: same-origin"),
+            "the operator call must present Sec-Fetch-Site: {request:?}"
+        );
+        for header in [
+            "X-Agent-Id:",
+            "X-Agent-ID:",
+            "X-Nonce:",
+            "X-Timestamp:",
+            "X-Signature:",
+        ] {
+            assert!(
+                !request.contains(header),
+                "an operator request must carry no agent identity ({header}): {request:?}"
+            );
+        }
     }
 
     /// #335: the wipe prunes the node's per-identity records but keeps `agents/jack/agent.key`.

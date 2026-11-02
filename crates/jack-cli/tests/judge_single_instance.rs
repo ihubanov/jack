@@ -86,25 +86,29 @@ def request_headers(data):
     return out
 
 # The node's REAL operator gate on its dashboard router: the browser shape ONLY. `Origin` must
-# equal the request authority and `Sec-Fetch-Site` must be `same-origin`; the Ed25519 agent
-# signature is not a substitute. A signed caller sending neither was answered 403 on a real
-# install (#447), so this stand-in answers 403 too — the wiring cannot pass CI without the
-# headers again.
+# equal the request authority and `Sec-Fetch-Site` must be `same-origin`, and the request must
+# carry NO agent identity: the node rejects any request with `X-Agent-Id` from its browser arm
+# (`isLoopbackCEREBRUMBrowserRequest`) and 403s it in `cerebrumBrowserLocalityGate`. Measured on a
+# scratch node (#447): browser-only 200, browser + X-Agent-Id 403, bare 403.
 def operator_ok(data):
     h = request_headers(data)
     host = h.get("host", "")
+    if h.get("x-agent-id"):
+        return False
     return bool(host) and h.get("sec-fetch-site") == "same-origin" \
         and h.get("origin") == "http://" + host
 
-# Negative control for the gate ITSELF: it must accept the canonical browser shape and reject a
-# bare request. Without this, an `operator_ok` that always answered True would let a
-# signature-only regression pass (the route-line assertions alone cannot see that), and one that
-# always answered False reds a correct product — the exact failure that hid here (#447).
+# Negative control for the gate ITSELF: it must accept the canonical browser shape, reject a bare
+# request, and reject the signed shape. Without the signed case, adding agent headers back to the
+# call (the exact regression #447 is about) would still pass CI.
 def _operator_probe(extra):
     return b"GET /probe HTTP/1.1\r\nHost: 127.0.0.1:1\r\n" + extra + b"\r\n"
 if not (operator_ok(_operator_probe(
             b"Origin: http://127.0.0.1:1\r\nSec-Fetch-Site: same-origin\r\n"))
-        and not operator_ok(_operator_probe(b""))):
+        and not operator_ok(_operator_probe(b""))
+        and not operator_ok(_operator_probe(
+            b"Origin: http://127.0.0.1:1\r\nSec-Fetch-Site: same-origin\r\n"
+            b"X-Agent-Id: 00\r\n"))):
     record("SELF-CHECK FAILED: operator_ok is not discriminating")
     raise SystemExit("stand-in self-check failed: operator_ok is not discriminating")
 

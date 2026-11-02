@@ -50,12 +50,13 @@ operator's node shares it, and SAGE re-adopts it on the next boot.
 
 ## 3. First run and the health check — the setup routes
 
-The guided setup is `web/reranker_setup_handler.go`, inside the node's Ed25519 auth group **and**
-its same-origin wizard gate. Jack signs every call as its own SAGE client identity
-(`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`) **and** presents the dashboard SPA's
-browser shape — `Origin` equal to the request authority plus `Sec-Fetch-Site: same-origin`. The
-signature alone is not enough: a real install answered a signature-only `status` request with
-**403** (#447), so both are sent on every setup route.
+The guided setup is `web/reranker_setup_handler.go`, inside the dashboard router's protected
+group. Its operator authority is the dashboard SPA's **browser shape only** — `Origin` equal to
+the request authority plus `Sec-Fetch-Site: same-origin` — and **no agent identity**. Jack signs
+nothing here. The node's browser arm (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) rejects
+any request carrying `X-Agent-Id` outright, and `cerebrumBrowserLocalityGate` answers a signed
+non-operator with **403** even when both browser headers are present. Measured on a scratch node
+(#447): browser-only **200**, the same headers plus `X-Agent-Id` **403**, bare unsigned **403**.
 
 | route | what Jack does |
 |---|---|
