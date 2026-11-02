@@ -73,6 +73,7 @@ The reranker is started **before** `sage-gui` because the node reads `SAGE_RERAN
 | `SAGE_RERANK_KIND` | `llamacpp` (llama.cpp's `/v1/rerank` dialect) |
 | `SAGE_RERANK_URL` | the loopback base URL the probe answered |
 | `SAGE_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` (informational to llama.cpp) |
+| `SAGE_RERANK_TIMEOUT_MS` | `30000`, from the measured twenty-candidate p95 (§6) — **not** SAGE's `2000` default |
 
 `SAGE_RERANK_ENABLED=0` is set even when nothing local is installed, so a launcher's
 `SAGE_RERANK_ENABLED=1 KIND=managed` in the inherited environment cannot point Jack's node at an
@@ -142,21 +143,37 @@ inside the **hybrid** search, so:
 ## 5c. Proving a recall was reranked
 
 `recall_mode: hybrid` names the **lane**, not its reranker: the node's hybrid path falls back to
-plain RRF ordering without a word when the rerank call fails or the node booted with no reranker.
-The response cannot be asked either — it carries neither a score nor a flag (the store returns
-records only; the REST `MemoryResult` has no similarity field).
+plain RRF ordering without a word when the call fails or runs past `SAGE_RERANK_TIMEOUT_MS`. The
+response cannot be asked either — it carries neither a score nor a flag (the store returns records
+only; the REST `MemoryResult` has no similarity field).
 
-So the witness is the reranker itself. Under `--debug` Jack re-scores the **returned records**
-against the same query through `POST /v1/rerank` and prints one line:
+The witness is the reranker's **own log**, which is where the node's REAL call appears. Jack spawns
+the sidecar with its stderr redirected to `<config home>/sage/rerank-sidecar.log` (truncated at
+spawn). At llama.cpp's default verbosity that log records every slot task and writes
+`stop: cancel task` when the client disconnects — which is exactly what the node's deadline does.
+Under `--debug` Jack snapshots the log's length before a hybrid recall, reads only the bytes
+appended during it, and prints one line:
 
-- records in the reranker's own descending order → `this recall WAS reranked`;
-- records not in that order → `the recall kept RRF order, the node did not rerank it`;
-- the reranker does not answer the check → `whether this recall was reranked is UNVERIFIED`.
+| log window | line |
+|---|---|
+| a task finished | `… the node's own rerank call FINISHED — this recall WAS reranked (deadline N ms)` |
+| cancelled tasks | `… the node CANCELLED its own rerank call at the N ms deadline — this recall kept RRF order (FALLBACK: a timed-out rerank is silent)` |
+| a finish AND a cancel | `… overlapping recalls … whether THIS recall was reranked is UNVERIFIED` |
+| a task started, no terminal line | `… had not finished when the recall answered — UNVERIFIED (deadline N ms)` |
+| no task at all | `… the reranker logged NO call during this recall — the node did not rerank it` |
+| the log is unreadable | `… could not read the reranker's log (…) — … UNVERIFIED` |
 
-The check is what the node itself does: it sorts its candidate pool by these scores (stably, ties
-keeping the served order) and returns the top-K in that order, so re-scoring the returned records
-reproduces the order if and only if the reranker ran. It costs one rerank call of K documents and
-runs only when a debug sink is installed.
+The acceptance path is `ops/rerank-recall-acceptance.sh`: it drives one real recall through the
+same `SageSurface::recall` (via the hidden `--sage-recall` surface) with `--debug` on, then grades
+the last evidence line — exit **0** reranked, **1** fell back, **2** inconclusive (no line,
+unreadable witness, empty store, or the script's own bound expired). It is bounded by `timeout`, so
+an undecidable run is a result rather than a hang.
+
+No second rerank call is made. The earlier design re-scored the returned records through a
+separate `POST /v1/rerank`; under load that probe contended with the recall it was describing and
+hit its own read timeout (measured on jack-trial: `read timeout`, with the background refresh at
+11.8 s), so it could report neither outcome. Reading the log costs one file read and a bounded
+500 ms wait for the terminal line, and a miss is reported as `UNVERIFIED` rather than hanging.
 
 ## 6. Measured on the pinned assets, and what is still open
 
@@ -168,14 +185,22 @@ own pins — b11510 macos-arm64 asset (`7367be3…`), `bge-reranker-v2-m3-Q8_0.g
 |---|---|
 | Score correctness | upstream `bench/judge-qualify` (`--backend bge --kind llamacpp`): auroc **0.8278** (upstream's accepted b9870 record: 0.8272), raw range **−11.04…10.65** (vs −11.04…10.64), ECE **0.1171** (vs 0.117), run-to-run flip rate **0.0** on both axes |
 | Version drift b11510 vs b9870 | same input set: max per-document delta **0.073** on a ~12-wide logit scale, identical order |
-| p50 vs `SAGE_RERANK_TIMEOUT_MS=2000` | **281 ms** p50, 327 ms p90, 510 ms first answer (CPU tier, `-ngl 0`, on a busy host); ~14% of the budget |
+| p50 vs `SAGE_RERANK_TIMEOUT_MS=2000` | **281 ms** p50, 327 ms p90, 510 ms first answer (CPU tier, `-ngl 0`, on a busy host); that probe pair is TWO documents, and it is not the cost the node's deadline meets |
+| Twenty-candidate rerank, real records (this MR) | **n=10, p50 22.8 s, p95 25.8 s, max 26.8 s** — 2 GB laptop, CPU tier with §2's argv (`-dev none -ngl 0 --threads 6`), ambient loadavg 5.9→8.8, twenty REAL memory records from Jack's own corpus (7,651 chars) on the pinned b11510 + `bge-reranker-v2-m3-Q8_0`. Ten candidates: n=5, p50 9.8 s. **This is why `SAGE_RERANK_TIMEOUT_MS` is 30,000 ms**: at SAGE's 2000 ms default every one of these calls falls back to RRF |
+| Fallback, witnessed on a real recall | The A/B's own node issued one 20-candidate call and the sidecar was still working when the node's 2 s default expired: proxy wall **2011.6 ms**, outcome `client_cancelled`, and the sidecar logged `stop: cancel task` sixteen times 2.012 s after the tasks started. That is the fallback the evidence line now names |
 | Score scale (this MR) | `/v1/rerank` returns **raw logits**; the probe's `[0,1]` range check rejected every healthy answer, so a working reranker read as "did not start". Fixed here; the wiring fixture carries the measured values |
 
 Still open:
 
 - **The Metal tier (`-ngl 99`) was not measured**: it answered a Metal OOM on that host while a CI
   job held its memory (`kIOGPUCommandBufferCallbackErrorOutOfMemory`, every `/v1/rerank` then 500).
-  The CPU tier is the measured one; the GPU tier's fallback path is unchanged.
+  The CPU tier is the measured one, so the 30 s deadline is deliberately the CONSERVATIVE bound: a
+  GPU tier answers sooner and the value is a deadline, not a delay.
+- **The deadline is on the mid-turn recall path too.** The refresh that motivated a large ceiling
+  is off the request path, but `sage_recall` / the decisions tier can block for up to this deadline
+  when the reranker is genuinely this slow. Measured cost, not a promise: §5c reports the fallback
+  either way; a deployment that wants a shorter bound can boot the node with its own
+  `SAGE_RERANK_TIMEOUT_MS` (Jack sets it, so an inherited value does not apply).
 - **The on/off A/B on Jack's own queries** follows in a second MR with its run published; it does
   not block this slice.
 - **`install.ps1` (Windows)** does not fetch the reranker yet; a Windows install reports "no local
