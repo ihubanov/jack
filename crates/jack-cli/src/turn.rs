@@ -1120,26 +1120,8 @@ async fn prepare(
     // launch removed.
     crate::surface::without_removed(&mut mcp_defs, denied.removed());
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
-    // #431: the MCP resource tools, registered only when a server actually connected — with none,
-    // `resources_tool_set` is empty and the model is never offered a tool that can only say it has
-    // nothing to read. They join `mcp_defs` BEFORE the catalogue is extended, so they reach the
-    // deferred pool as one list and are selectable, loadable and removable like a bridged tool.
-    if !mcp_sessions.is_empty() {
-        let resource_set =
-            jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(mcp_sessions)));
-        for name in resource_set.names() {
-            if let Some(tool) = resource_set.get(name) {
-                mcp_defs.push(ToolDefinition {
-                    name: tool.name().to_string(),
-                    description: tool.description().to_string(),
-                    input_schema: tool.schema(),
-                });
-                set.register(tool);
-            }
-        }
-        // The removal ran before these joined, so re-apply it to the names just added (#348).
-        crate::surface::without_removed(&mut mcp_defs, denied.removed());
-    }
+    // #431: the MCP resource tools, when a server connected (see `register_resource_tools`).
+    register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
     tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
@@ -1708,6 +1690,40 @@ pub(crate) async fn connect_mcp_servers(cfg: &str) -> Result<McpConnected, Strin
         instructions,
         sessions,
     })
+}
+
+/// Register the MCP **resource** tools for a session that connected at least one server (#431).
+///
+/// Does nothing when `sessions` is empty: a session with no MCP server is never offered a tool whose
+/// only possible answer is that there is nothing to read. Otherwise the two tools are registered
+/// into `set` — so dispatch reaches them, and `find_tools` can load them — and their definitions are
+/// appended to `defs`, which the caller has already filtered, so the `--disallowed-tools` rule is
+/// re-applied to the names just added (`#348`: a removed tool must be neither advertised nor POOLED).
+///
+/// Both launch paths call this: the catalogue and the removal rule are the same on each, so the
+/// registration must not be either.
+pub(crate) fn register_resource_tools(
+    set: &mut jack_tools::ToolSet,
+    defs: &mut Vec<ToolDefinition>,
+    sessions: Vec<Arc<jack_mcp::ServerSession>>,
+    denied: &crate::toolsel::DeniedTools,
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    let resource_set =
+        jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(sessions)));
+    for name in resource_set.names() {
+        if let Some(tool) = resource_set.get(name) {
+            defs.push(ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.schema(),
+            });
+            set.register(tool);
+        }
+    }
+    crate::surface::without_removed(defs, denied.removed());
 }
 
 /// Parse the `mcpServers` map and map each `name → entry` to a [`McpServerConfig`] (#55 —

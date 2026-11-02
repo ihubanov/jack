@@ -756,22 +756,7 @@ pub async fn run_interactive(
     // #431: the MCP resource tools, present only when a server actually connected. Registered into
     // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
     // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
-    if !mcp_sessions.is_empty() {
-        let resource_set =
-            jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(mcp_sessions)));
-        for name in resource_set.names() {
-            if let Some(tool) = resource_set.get(name) {
-                mcp_defs.push(ToolDefinition {
-                    name: tool.name().to_string(),
-                    description: tool.description().to_string(),
-                    input_schema: tool.schema(),
-                });
-                set.register(tool);
-            }
-        }
-        // The removal ran before these joined; re-apply it to the names just added (#348).
-        crate::surface::without_removed(&mut mcp_defs, denied.removed());
-    }
+    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
     tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
