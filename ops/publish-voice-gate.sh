@@ -19,21 +19,28 @@
 #   claude (covers claude-local) · anthropic · beast · sharpshooter · "the reference" ·
 #   reimplement* · "parity with" · "rewrite plan" / REWRITE_PLAN · nirholas
 #
-# ALLOWLIST — ops/publish-voice-allow.txt, EXACT path:line, each with a reason (ruling 2: the wire
-# names stay, as protocol identifiers in code only, with no prose around them). A hit is excused
-# ONLY if its exact path:line is listed. It is deliberately not a token-substring or a path glob:
-# "anthropic" is excused at the ONE line that is the wire header, not everywhere the word appears.
-# Line drift therefore makes the gate RED again — the correct behaviour for a publish gate: re-land
-# the allowlist on purpose. `--list` prints the live path:line to refresh it. The key is the same
-# `path:line` in BOTH modes: a commit's tree is a tree, so an allowlisted wire line is excused in
-# history as it is in the export. A commit MESSAGE hit is never excusable (it has no path:line).
+# ALLOWLIST — ops/publish-voice-allow.txt, EXACT PATH + EXACT FULL LINE TEXT, each with a reason
+# (ruling 2: the wire names stay, as protocol identifiers in code only, with no prose around them).
+# A pin is `<path><TAB><exact full line text><TAB><reason>` — NO line number (#431), so it survives
+# every insertion or removal above it: re-anchoring a path:line pin on every diff was pure churn and
+# reddened four MRs a night. A hit is excused ONLY when its path equals the pin's path AND its whole
+# line text equals the pin's text. It is deliberately not a token-substring or a path glob:
+# "anthropic" is excused at the ONE wire-header line, not everywhere the word appears. A CHANGED
+# line is therefore still RED: it no longer matches its pin (an unlisted hit), and the old pin is
+# ORPHANED. A pin excuses ONE OCCURRENCE, exactly as a path:line pin excused one line — two identical
+# denylisted lines in one file need two pins, or the second is an unlisted hit. The key is the same
+# in BOTH modes: a commit's tree is a tree, so an allowlisted wire line is excused in history as it
+# is in the export. `--list` prints each hit as `path:line:<text>`, which carries every field a pin
+# needs. A commit MESSAGE hit is never excusable (it has no path/text).
 #
-# ORPHANED PINS ARE RED (#276). A key whose exact path:line exists in the tree but no longer carries
-# a denylist token excuses NOTHING — the constant it was written for was removed, and the pin is now
-# a standing excuse for whatever denylisted token lands on that line next. The gate reports such a
-# key as ORPHANED and REDs. A key whose FILE or LINE is absent from the tree being judged is skipped
-# (it cannot be judged — the self-test drives synthetic trees, and --history is a per-commit view,
-# never the publish surface). The check is the HIT, not the free-text reason: the reason is prose and
+# ORPHANED PINS ARE RED (#276, #431). A pin excuses ONE occurrence of its exact line text in its
+# file. It is ORPHANED — RED — when (a) that exact text matches NO line of the file the tree carries
+# (the line was edited or removed, so the pin is a standing excuse for whatever lands there next),
+# (b) the pinned text carries no denylist token at all (it can never equal a hit, so it excuses
+# nothing), or (c) the same path+text is pinned MORE times than the file contains that line (each
+# surplus pin excuses nothing). A pin whose FILE is absent from the tree being judged is skipped (it
+# cannot be judged — the self-test drives synthetic trees, and --history is a per-commit view, never
+# the publish surface). The check is the HIT, not the free-text reason: the reason is prose and
 # cannot be matched mechanically (an honest reason like "Test: expected egress-refusal message text"
 # shares no word with its pinned string, and a pin may legitimately carry a token other than the one
 # its prose names). "The pinned line still carries a denylist hit" is the sound, exact invariant.
@@ -89,15 +96,27 @@ has_hits() {
 DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas'
 
 # ---------------------------------------------------------------------------------------------
-# allowlist: path:line -> reason. Read once into a newline-delimited "path:line" set.
-allow_keys() {
+# allow_rows : print `<path><TAB><exact full line text><TAB><reason>` for every pin (#431).
+#
+# The entry is split at the FIRST tab (the path) and the LAST tab (the reason), so the pinned line
+# text may itself contain tabs (tab-indented source). A line's text never contains a newline, so one
+# pin is always one allowlist line. An entry without a tab is malformed; generated_guard REDs it
+# before any scan — it is never silently dropped.
+allow_rows() {
   [ -f "$ALLOW" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    case "$line" in ''|\#*) continue ;; esac
-    # entry is `path:line<TAB>reason` (or whitespace-separated); the KEY is the FIRST field.
-    local key; key="$(printf '%s' "$line" | awk '{print $1}')"
-    [ -n "$key" ] && printf '%s\n' "$key"
+  local raw path rest text reason
+  local tab=$'\t'
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    raw="${raw%$'\r'}"
+    case "$raw" in ''|\#*) continue ;; esac
+    case "$raw" in *"$tab"*) ;; *) continue ;; esac
+    path="${raw%%"$tab"*}"
+    rest="${raw#*"$tab"}"
+    case "$rest" in
+      *"$tab"*) reason="${rest##*"$tab"}"; text="${rest%"$tab"*}" ;;
+      *)        reason="";                text="$rest" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$path" "$text" "$reason"
   done < "$ALLOW"
 }
 
@@ -126,27 +145,34 @@ norm_path() {  # lexical normalization of a repo-relative path
   printf '%s' "${out[*]}"
 }
 
-# generated_guard : exit 1 (RED) when any allowlist KEY resolves into a `/generated/` directory, or
-# when the file it names declares itself generated in its HEADER. A key is `path:line`; the path is
-# everything before the LAST colon.
+# generated_guard : exit 1 (RED) when any allowlist pin's PATH resolves into a `/generated/`
+# directory, when the file it names declares itself generated in its HEADER, or when an entry is
+# malformed (no path/text TAB — the retired path:line form is never silently ignored).
 generated_guard() {
   [ -f "$ALLOW" ] || return 0
-  local key path norm
-  while IFS= read -r key; do
-    [ -n "$key" ] || continue
-    path="${key%:*}"
+  local raw path norm
+  local tab=$'\t'
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    raw="${raw%$'\r'}"
+    case "$raw" in ''|\#*) continue ;; esac
+    case "$raw" in
+      *"$tab"*) ;;
+      *) echo "publish-voice-gate RED: malformed allowlist entry '$raw' — a pin is <path><TAB><exact full line text><TAB><reason>; path:line pins are retired (#431)" >&2
+         exit 1 ;;
+    esac
+    path="${raw%%"$tab"*}"
     norm="$(norm_path "$path")"
     case "/$norm/" in
       *"/generated/"*)
-        echo "publish-voice-gate RED: allowlist key '$key' resolves into a GENERATED directory ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
+        echo "publish-voice-gate RED: allowlist pin '$path' resolves into a GENERATED directory ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
         exit 1 ;;
     esac
     [ -f "$ROOT/$norm" ] || continue
     if sed -n '1,8p' "$ROOT/$norm" | grep -qiE 'generated'; then
-      echo "publish-voice-gate RED: allowlist key '$key' names a file whose HEADER declares it generated ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
+      echo "publish-voice-gate RED: allowlist pin '$path' names a file whose HEADER declares it generated ('$norm') — regenerate or fix the code — never allowlist a generated file" >&2
       exit 1
     fi
-  done < <(allow_keys)
+  done < "$ALLOW"
 }
 
 # scan_tree <tree> : print "path:line:content" for every CONTENT hit, plus "<path>:0:<reason>" for
@@ -201,59 +227,109 @@ scan_history() {
   done
 }
 
-judge() {  # $1 = tree|history ; stdin: hits ; stdout: hits whose path:line is NOT allowlisted
-  local mode="${1:-tree}" keyf; keyf="$(mktemp)"; allow_keys > "$keyf"
-  # one awk pass, keyed on `path:line` in BOTH modes — the allowlist excuses a wire line wherever it
-  # appears, and the same line in a published commit is the same line as in the export tree:
-  #   tree    hit: `path:line:content`         -> key `$1:$2`
-  #   history hit: `commit:path:line:content`  -> key `$2:$3`
-  # The key is taken from the LEFT, never by stripping the trailing fields: a CONTENT colon
-  # (e.g. `egress.rs:23:  DENYLIST: x`) must not truncate the key.
-  # The one exception is a commit MESSAGE hit (`commit:MSG:0:...`): it keys on `$1:MSG`, which is
-  # never a path:line allowlist entry — a message violation is never excusable.
-  awk -F: -v kf="$keyf" -v mode="$mode" '
-    BEGIN { while ((getline k < kf) > 0) if (k != "") allow[k] = 1 }
+judge() {  # $1 = tree|history ; stdin: hits ; stdout: hits NOT excused by a pin
+  local mode="${1:-tree}" keyf; keyf="$(mktemp)"; allow_rows > "$keyf"
+  # one awk pass, keyed on `path` + the hit's EXACT LINE TEXT in BOTH modes (#431; the same line in
+  # a published commit is the same line as in the export tree):
+  #   tree    hit: `path:line:content`         -> path $1, text after 2 fields
+  #   history hit: `commit:path:line:content`  -> path $2, text after 3 fields
+  # The text is taken by stripping whole leading fields with index(), never by a greedy regex: a
+  # CONTENT colon (e.g. `egress.rs:23:  DENYLIST: x`) must survive verbatim, because it is part of
+  # the key. A commit MESSAGE hit (`commit:MSG:0:...`) is never excusable — no path/text pin can
+  # equal it.
+  #
+  # `cnt` is reset per SCOPE — one export tree, or one COMMIT's tree — and one pin consumes ONE
+  # occurrence of its text. That is exactly the old path:line scope: a duplicate of the pinned line
+  # needs a second pin, and the same pinned line in an older commit is judged in that commit's own
+  # tree, not consumed by an earlier one.
+  awk -F: -v kf="$keyf" -v mode="$mode" -v tab=$'\t' '
+    function load(   line, n, A, i, t) {
+      delete cnt
+      while ((getline line < kf) > 0) {
+        if (line == "") continue
+        n = split(line, A, tab)
+        if (n < 2 || A[1] == "") continue
+        t = A[2]
+        for (i = 3; i < n; i++) t = t tab A[i]     # the pinned text may itself contain tabs
+        if (t == "") continue                      # an empty pin can never equal a hit
+        cnt[A[1] SUBSEP t]++
+      }
+      close(kf)
+    }
+    function after(s, n,   i) {
+      while (n-- > 0) { i = index(s, ":"); if (i == 0) return ""; s = substr(s, i + 1) }
+      return s
+    }
+    BEGIN { load() }
     {
       if (mode == "history") {
         if ($2 == "MSG") { print; next }
-        pl = $2 ":" $3
+        if ($1 != cur) { cur = $1; load() }
+        k = $2 SUBSEP after($0, 3)
       } else {
-        pl = $1 ":" $2
+        k = $1 SUBSEP after($0, 2)
       }
-      if (!(pl in allow)) print
+      if ((k in cnt) && cnt[k] > 0) { cnt[k]--; next }
+      print
     }
   '
   rm -f "$keyf"
 }
 
-# #276 ORPHANED PINS. An allowlist key exists for exactly one purpose: to excuse a denylist hit at
-# its exact path:line. When that line carries NO denylist token, the entry excuses nothing — a stale
-# pin left behind by a refactor, and a standing excuse for whatever token may land there next. Emit
-# "<path:line><TAB><reason>" for each orphan so the report names the entry, not just the key.
+# #276/#431 ORPHANED PINS. A pin exists for exactly one purpose: to excuse ONE occurrence of its
+# exact line text in its file. It excuses nothing — and is RED as ORPHANED — when:
+#   (a) the exact text matches NO line of the file (the line was edited or removed: the pin is now a
+#       standing excuse for whatever denylisted token lands there next),
+#   (b) the pinned text carries NO denylist token (it can never equal a hit, so it excuses nothing),
+#   (c) the same path+text is pinned MORE times than the file contains that line (the surplus pins
+#       excuse nothing). Two pins are exactly right for two identical denylisted lines, and the
+#       duplicate is a HIT until the second pin exists — that is the same scope a path:line pin had.
+# Emit "<path><TAB><text><TAB><reason>" for each orphan so the report names the entry itself.
 #
-# Only a PRESENT line is judged: a key whose file or line is absent from THIS tree cannot be judged
-# (the self-test's synthetic trees do not carry every pinned file; --history is per-commit, never the
+# Only a PRESENT file is judged: a pin whose FILE is absent from THIS tree cannot be judged (the
+# self-test's synthetic trees do not carry every pinned file; --history is per-commit, never the
 # publish surface) and is skipped. A real export always carries every allowlisted file, so a missing
-# one is a genuine stale key the human sees as a skip; the arm does not guess from absence.
-orphan_pins() {  # $1 = tree ; stdout: one orphaned entry per line
-  local tree="$1" raw key path ln reason content
+# one is a genuine stale pin the human sees as a skip; the arm does not guess from absence.
+orphan_pins() {  # $1 = tree ; stdout: one orphaned pin per line
+  local tree="$1" raw path rest text reason key occ
   [ -f "$ALLOW" ] || return 0
+  local tab=$'\t'
+  local -A total=() live_n=() used=()
+  # pass 1 — how many pins name each path+text
   while IFS= read -r raw || [ -n "$raw" ]; do
-    raw="${raw%$'\r'}"
-    case "$raw" in ''|\#*) continue ;; esac
-    key="$(printf '%s' "$raw" | awk '{print $1}')"
-    [ -n "$key" ] || continue
-    reason="${raw#"$key"}"; reason="${reason#"${reason%%[![:space:]]*}"}"
-    path="${key%:*}"; ln="${key##*:}"
-    case "$ln" in ''|*[!0-9]*) continue ;; esac    # not a path:line key
-    [ -f "$tree/$path" ] || continue                # file not in this tree: cannot judge
-    content="$(sed -n "${ln}p" "$tree/$path" 2>/dev/null)"
-    [ -n "$content" ] || continue                   # line beyond EOF: cannot judge
-    if printf '%s\n' "$content" | grep -iE -- "$DENY" >/dev/null 2>&1; then
-      continue                                      # a live hit: a real excuse
+    path="${raw%%"$tab"*}"; rest="${raw#*"$tab"}"
+    case "$rest" in
+      *"$tab"*) text="${rest%"$tab"*}" ;;
+      *)        text="$rest" ;;
+    esac
+    key="$path"$'\t'"$text"
+    total[$key]=$(( ${total[$key]:-0} + 1 ))
+  done < <(allow_rows)
+  # resolve each distinct key once: how many of its pins a live hit can absorb
+  for key in "${!total[@]}"; do
+    path="${key%%"$tab"*}"; text="${key#*"$tab"}"
+    if [ ! -f "$tree/$path" ]; then live_n[$key]=-1; continue; fi   # file absent: cannot judge
+    occ=0
+    if [ -n "$text" ] && printf '%s\n' "$text" | grep -qiE -- "$DENY"; then
+      occ="$(grep -Fxc -- "$text" "$tree/$path" 2>/dev/null || true)"
+      [ -n "$occ" ] || occ=0
     fi
-    printf '%s\t%s\n' "$key" "$reason"
-  done < "$ALLOW"
+    live_n[$key]=$(( occ < ${total[$key]} ? occ : ${total[$key]} ))
+  done
+  # pass 2 — excuse occurrences in file order; the surplus pins are the orphans
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    path="${raw%%"$tab"*}"; rest="${raw#*"$tab"}"
+    case "$rest" in
+      *"$tab"*) reason="${rest##*"$tab"}"; text="${rest%"$tab"*}" ;;
+      *)        reason="";                text="$rest" ;;
+    esac
+    key="$path"$'\t'"$text"
+    [ "${live_n[$key]:--1}" -ge 0 ] 2>/dev/null || continue
+    used[$key]=$(( ${used[$key]:-0} + 1 ))
+    if [ "${used[$key]}" -gt "${live_n[$key]}" ]; then
+      printf '%s\t%s\t%s\n' "$path" "$text" "$reason"
+    fi
+  done < <(allow_rows)
 }
 
 do_self_test() {
@@ -267,9 +343,13 @@ do_self_test() {
   awk 'NR==1{ print; print "printf \"VOICE-COPY\\n\" >&2"; next } { print }' "$SELF" > "$tmp/ops/publish-voice-gate.sh"
   chmod +x "$tmp/ops/publish-voice-gate.sh"
   local GATE="$tmp/ops/publish-voice-gate.sh"
-  # a COPY of the allowlist, seeded with ONE exact path:line (a wire line at line 7).
+  # a COPY of the allowlist, seeded with ONE pin: path + the EXACT line text, no line number (#431).
+  # The text carries a colon, so it also pins that judge keys on the WHOLE text, not a truncated
+  # `content-up-to-the-last-colon`.
   mkdir -p "$tmp/tree/crates/jack-provider/src"
-  printf 'crates/jack-provider/src/wire.rs:7\twire header (self-test)\n' > "$tmp/ops/publish-voice-allow.txt"
+  local PIN='let v = "anthropic-version: 2023-06-01";'
+  printf 'crates/jack-provider/src/wire.rs\t%s\twire header (self-test)\n' "$PIN" > "$tmp/ops/publish-voice-allow.txt"
+  cp "$tmp/ops/publish-voice-allow.txt" "$tmp/allow-seed"
   run() { "$GATE" "$1" 2>&1; }
 
   # 1. a clean tree -> GREEN, and the copy marker proves the copy ran.
@@ -296,28 +376,62 @@ do_self_test() {
   elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "vendor at an UNLISTED line -> RED"
   else bad "unlisted-line: RED for the WRONG reason: $out"; fi
 
-  # 4. the vendor word AT the allowlisted exact path:line -> excused (GREEN). The line CONTENT
-  # itself carries a colon, so this pins judge's key to `path:line` — NOT a truncated
-  # `path:line:<content-up-to-last-colon>`, which would make a colon-bearing hit unexcusable.
-  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version: 2023-06-01";\n'; } \
+  # 4. the vendor line AT the pinned path with the pinned EXACT text -> excused (GREEN). The text
+  # carries a colon, so this also pins judge's key to the WHOLE line: a truncated
+  # `content-up-to-the-last-colon` key would make a colon-bearing hit unexcusable.
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; } \
      > "$tmp/tree/crates/jack-provider/src/wire.rs"
-  if out="$(run "$tmp/tree")"; then ok "allowlisted exact path:line (colon in content) -> GREEN (excused)"
-  else bad "allowlist: a listed path:line with colon-bearing content was still RED: $out"; fi
+  if out="$(run "$tmp/tree")"; then ok "pinned exact path+text (colon in content) -> GREEN (excused)"
+  else bad "allowlist: a pinned path+text with colon-bearing content was still RED: $out"; fi
+
+  # 4a. THE POINT OF #431: the SAME pinned text, MOVED to a different line -> still GREEN. A
+  #     path:line pin reddened here; that is the churn this change removes.
+  { for i in 1 2 3 4 5 6 7 8 9 10 11; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; } \
+     > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then ok "the pinned text MOVED to a new line -> GREEN (the pin carries no line number)"
+  else bad "line-movement: the moved pinned text was still RED: $out"; fi
 
   # 4b. NON-VACUITY of the #242 allowlist: the SAME denylist token class used by the jack-sage
-  #     entries ("beast") in ordinary PROSE, at a file/line that is NOT allowlisted, is still RED.
-  #     This is the control that proves the exemption excuses an exact path:line, not the word.
+  #     entries ("beast") in ordinary PROSE, at a path that is NOT pinned, is still RED.
+  #     This is the control that proves the exemption excuses an exact path+text, not the word.
   printf 'The beast fleet shares one memory node.\n' > "$tmp/tree/notes.md"
   if out="$(run "$tmp/tree")"; then bad "beast-prose: expected RED (unlisted), got GREEN — the allowlist is excusing the WORD"
-  elif printf '%s' "$out" | grep -q 'notes.md:1'; then ok "prose 'beast' at an UNLISTED path:line -> RED (exemption is narrow, not the word)"
+  elif printf '%s' "$out" | grep -q 'notes.md:1'; then ok "prose 'beast' at an UNPINNED path -> RED (exemption is narrow, not the word)"
   else bad "beast-prose: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/notes.md"
 
-  # 5. the SAME token at a DIFFERENT line -> RED (per-line, not per-token)
-  printf 'let v = "anthropic-version";\n// extra\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
-  if out="$(run "$tmp/tree")"; then bad "line-drift: expected RED (token moved off line 7), got GREEN"
-  elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "the same token at a DIFFERENT line -> RED (allowlist is exact path:line)"
-  else bad "line-drift: RED for the WRONG reason: $out"; fi
+  # 5. a CHANGED line still fails: the pinned line's text changes (it still carries a token) ->
+  #    the new line is an UNLISTED hit AND the old pin is ORPHANED (its text is gone).
+  printf 'let v = "anthropic-version"; // edited\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then bad "changed-line: expected RED (the pinned text was edited), got GREEN"
+  elif printf '%s' "$out" | grep -q 'wire.rs:1' && printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+    ok "a CHANGED line -> RED as an unlisted hit AND its old pin -> RED as ORPHANED"
+  else bad "changed-line: RED for the WRONG reason (want the unlisted hit AND the orphan): $out"; fi
+
+  # 5b. a NEW hit still fails: the pinned line is intact, a second, different denylisted line is
+  #     added in the SAME file -> RED at the new line, and the pin is NOT orphaned (it is live), so
+  #     the RED can only be the new hit.
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; printf 'let w = "anthropic-beta";\n'; } \
+     > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then bad "new-hit: expected RED (an unpinned denylisted line was added), got GREEN"
+  elif printf '%s' "$out" | grep -q 'wire.rs:8' && ! printf '%s' "$out" | grep -q 'ORPHANED'; then
+    ok "a NEW denylisted line in a pinned file -> RED at that line (the pin is live, not an orphan)"
+  else bad "new-hit: RED for the WRONG reason: $out"; fi
+
+  # 5c. a DUPLICATE of the pinned exact text in the same file is a HIT unless listed: one pin,
+  #     two identical lines -> the second occurrence REDs; a second identical pin -> GREEN.
+  #     This is the old path:line scope (one pin per occurrence) kept exactly.
+  { for i in 1 2 3 4 5; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; printf '%s\n' "$PIN"; } \
+     > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then bad "duplicate: expected RED (the same pinned text twice, ONE pin), got GREEN"
+  elif printf '%s' "$out" | grep -q 'wire.rs:7'; then
+    ok "a DUPLICATE of the pinned text (one pin, two lines) -> RED at the unexcused copy"
+  else bad "duplicate: RED for the WRONG reason: $out"; fi
+  printf 'crates/jack-provider/src/wire.rs\t%s\tsecond copy of the same wire line (self-test)\n' "$PIN" \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$tmp/tree")"; then ok "a SECOND pin for the duplicate text -> GREEN (each pin excuses one occurrence)"
+  else bad "duplicate-listed: the second pin did not excuse the second occurrence: $out"; fi
+  cp "$tmp/allow-seed" "$tmp/ops/publish-voice-allow.txt"
 
   # 6. a denylisted DIRECTORY/name in the path is caught through the file content path
   printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-beast-marker.rs"
@@ -397,35 +511,41 @@ do_self_test() {
   elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "--history -> RED on a deny term inside a BINARY blob in a commit TREE"
   else bad "history-binary: RED for the WRONG reason: $out"; fi
 
-  # 12. an ALLOWLISTED path:line inside a commit's TREE must be EXCUSED in --history too — the same
-  # wire line that greens the export tree. THE KEY BUG: git grep <commit> ALREADY prefixes its
-  # output with the commit, and scan_history prepended `$c:` a second time, so hits read
-  # `sha:sha:path:line` and judge keyed on `<sha>:<sha>`. No allowlisted path:line could ever match:
-  # a single-commit repo whose tree was GREEN reported RED with every allowlisted wire line listed.
-  # On the pre-fix gate this case FAILS (RED instead of GREEN).
+  # 12. a pinned path+text inside a commit's TREE must be EXCUSED in --history too — the same wire
+  # line that greens the export tree — and in EVERY commit that carries it: the pin count is reset
+  # per commit, never consumed by an earlier one. THE KEY BUG this pins: git grep <commit> ALREADY
+  # prefixes its output with the commit, and scan_history prepended `$c:` a second time, so hits
+  # read `sha:sha:path:line` and judge keyed on `<sha>:<sha>`; no pin could ever match and a GREEN
+  # tree reported RED in history.
   local hk="$tmp/histkey"; mkdir -p "$hk/crates/jack-provider/src"; git -C "$hk" init -q
-  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; } \
     > "$hk/crates/jack-provider/src/wire.rs"
   git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
   git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "initial import"
   if out="$("$GATE" --history "$hk" 2>&1)"; then
-    ok "--history -> GREEN when every hit is an allowlisted exact path:line (one clean commit)"
-  else bad "history-allowlist: the SAME allowlisted path:line that greens the TREE went RED in --history: $out"; fi
+    ok "--history -> GREEN when every hit is a pinned exact path+text (one clean commit)"
+  else bad "history-allowlist: the SAME pinned path+text that greens the TREE went RED in --history: $out"; fi
+  printf 'more\n' > "$hk/b.txt"
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "second commit, wire line unchanged"
+  if out="$("$GATE" --history "$hk" 2>&1)"; then
+    ok "--history -> the pin is excused in a SECOND commit too (per-commit scope, not consumed globally)"
+  else bad "history-scope: the pin excused the first commit but not the second: $out"; fi
 
-  # 13. the SAME file with the token moved ONE line down (an unlisted line) -> RED, and the reported
-  # hit must name the commit ONCE (`commit:path:line:...`). This pins BOTH halves of the key: the
-  # allowlist is still per-line in history, and the sha is not doubled.
-  { for i in 1 2 3 4 5 6 7; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+  # 13. a CHANGED line in a later commit -> RED, and the reported hit must name the commit ONCE
+  # (`commit:path:line:...`). This pins BOTH halves: the old commit's pinned line stays excused, the
+  # edited line is an unlisted hit, and the sha is not doubled.
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version"; // edited\n'; } \
     > "$hk/crates/jack-provider/src/wire.rs"
   git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
-  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "move the wire line"
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "edit the wire line"
   if out="$("$GATE" --history "$hk" 2>&1)"; then
-    bad "history-line-drift: expected RED (the wire line moved to line 8), got GREEN"
-  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:crates/jack-provider/src/wire\.rs:8:'; then
-    ok "--history -> RED at the drifted line, reported as commit:path:line (ONE sha)"
+    bad "history-changed-line: expected RED (the pinned text was edited in a later commit), got GREEN"
+  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:crates/jack-provider/src/wire\.rs:7:'; then
+    ok "--history -> RED at the CHANGED line, reported as commit:path:line (ONE sha)"
   elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:[0-9a-f]{40}:'; then
     bad "history-key: a hit still carries the sha TWICE (sha:sha:path:line): $out"
-  else bad "history-line-drift: RED for the WRONG reason: $out"; fi
+  else bad "history-changed-line: RED for the WRONG reason: $out"; fi
 
   # 14. the hit-list EMPTINESS predicate (#242 perf): an all-whitespace (but NON-EMPTY) list is NO
   # HITS — exactly what the old `${survivors//[[:space:]]/}` meant — and one real hit is HITS.
@@ -449,30 +569,30 @@ do_self_test() {
   mkdir -p "$fg"; printf 'pub fn clean() {}\n' > "$fg/lib.rs"
   cp "$tmp/ops/publish-voice-allow.txt" "$fb"
 
-  # 15a. a key that resolves into a /generated/ directory -> RED with the mandated sentence.
-  printf 'crates/jack-cli/src/generated/self-map.json:1\tPLANTED-GENERATED-KEY (self-test) — a generated artifact must never be allowlisted\n' \
+  # 15a. a pin whose path resolves into a /generated/ directory -> RED with the mandated sentence.
+  printf 'crates/jack-cli/src/generated/self-map.json\t{}\tPLANTED-GENERATED-KEY (self-test) — a generated artifact must never be allowlisted\n' \
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$fg")"; then
-    bad "generated-key: expected RED (a /generated/ allowlist key), got GREEN"
+    bad "generated-key: expected RED (a /generated/ allowlist pin), got GREEN"
   elif printf '%s' "$out" | grep -q 'never allowlist a generated file'; then
-    ok "allowlist key resolving into a /generated/ dir -> RED (PLANTED-GENERATED-KEY, mandated text)"
+    ok "allowlist pin resolving into a /generated/ dir -> RED (PLANTED-GENERATED-KEY, mandated text)"
   else bad "generated-key: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
 
-  # 15b. a key whose LITERAL text contains /generated/ but RESOLVES out of it -> GREEN. This is the
+  # 15b. a pin whose LITERAL text contains /generated/ but RESOLVES out of it -> GREEN. This is the
   # arm that pins resolution over substring matching: a literal-only check reds here.
-  printf 'crates/jack-cli/src/generated/../plugins/ok.rs:1\tPLANTED-TRAVERSAL-KEY (self-test) — resolves out of generated/\n' \
+  printf 'crates/jack-cli/src/generated/../plugins/ok.rs\t{}\tPLANTED-TRAVERSAL-KEY (self-test) — resolves out of generated/\n' \
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$fg")"; then
-    ok "key whose literal contains /generated/ but resolves away -> GREEN (the fence RESOLVES the path)"
-  else bad "traversal-key: a key that resolves OUT of generated/ was still RED (substring, not resolution): $out"; fi
+    ok "pin whose literal contains /generated/ but resolves away -> GREEN (the fence RESOLVES the path)"
+  else bad "traversal-key: a pin that resolves OUT of generated/ was still RED (substring, not resolution): $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
 
   # 15c. a path that is NOT under /generated/, but whose file HEADER declares itself generated -> RED.
   # The file lives at $ROOT/$norm (the copy's repo root), because that is what the guard resolves.
   mkdir -p "$tmp/crates/jack-cli/src"
   printf '// @generated by a tool — do not edit by hand\npub const T: u8 = 1;\n' > "$tmp/crates/jack-cli/src/gen_table.rs"
-  printf 'crates/jack-cli/src/gen_table.rs:2\tPLANTED-HEADER-KEY (self-test) — the file header declares it generated\n' \
+  printf 'crates/jack-cli/src/gen_table.rs\tpub const T: u8 = 1;\tPLANTED-HEADER-KEY (self-test) — the file header declares it generated\n' \
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$fg")"; then
     bad "generated-header: expected RED (the allowlisted file's header says generated), got GREEN"
@@ -487,27 +607,54 @@ do_self_test() {
   if out="$(run "$fg")"; then ok "restored allowlist after the planted keys -> GREEN"
   else bad "clean-after-plant: expected GREEN, got: $out"; fi
 
-  # --- #276 orphan-pin arm. A key pinned to a PRESENT line that carries NO denylist token excuses
-  # nothing: it is a stale standing excuse. The arm must RED it. The CONTROL is the SAME tree GREEN
-  # before the pin is planted — the key is the sole difference, so the RED can only come from the
-  # orphan arm and never from a hit (a pre-#276 gate would GREEN it, since judge never consults a
-  # key when there is no hit). ---
+  # --- #276/#431 orphan-pin arms. A pin that excuses nothing is a stale standing excuse, and every
+  # arm below must RED it: (a) its text is present but carries NO denylist token; (b) its text is
+  # ABSENT from the file (an edited/removed line); (c) it is pinned more times than the file contains
+  # that line. Each arm's CONTROL is the SAME tree GREEN before the pin is planted — the pin is the
+  # sole difference, so the RED can only come from the orphan arm and never from a hit. The tree uses
+  # a path the seed pin does not name, so the seed pin's file is absent and skipped (never orphan). ---
   local or="$tmp/orphan"; mkdir -p "$or/crates/jack-provider/src"
-  printf 'pub fn harmless() {}\n' > "$or/crates/jack-provider/src/wire.rs"      # line 1: NO token
+  printf 'pub fn harmless() {}\n' > "$or/crates/jack-provider/src/unpinned.rs"      # NO denylist token
   if out="$(run "$or")"; then
-    ok "orphan control: tree whose pin points at a present, tokenless line -> GREEN before planting"
-  else bad "orphan control: expected GREEN before the orphan pin was planted, got: $out"; fi
-  printf 'crates/jack-provider/src/wire.rs:1\tPLANTED-ORPHAN-KEY (self-test) — this line carries no denylist token\n' \
+    ok "orphan control: tree with no pins planted -> GREEN before planting"
+  else bad "orphan control: expected GREEN before the orphan pins were planted, got: $out"; fi
+  # (a) the pinned text is PRESENT but carries no denylist token: it can never equal a hit.
+  printf 'crates/jack-provider/src/unpinned.rs\tpub fn harmless() {}\tPLANTED-ORPHAN-KEY (self-test) — this text carries no denylist token\n' \
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$or")"; then
-    bad "orphan-pin: expected RED for a pin that excuses nothing (no hit at wire.rs:1), got GREEN"
+    bad "orphan-pin: expected RED for a pin whose text carries no denylist token, got GREEN"
   elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
-    ok "a pin at a present line with NO denylist token -> RED (PLANTED-ORPHAN-KEY; the arm fires)"
+    ok "a pin whose PRESENT text carries NO denylist token -> RED (PLANTED-ORPHAN-KEY; the arm fires)"
   else bad "orphan-pin: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+  # (b) the pinned text is ABSENT from the file (the line was edited or removed): the pin would be a
+  #     standing excuse for whatever lands there next.
+  printf 'crates/jack-provider/src/unpinned.rs\tlet v = "anthropic-version";\tPLANTED-GONE-KEY (self-test) — the pinned line is absent from the file\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$or")"; then
+    bad "orphan-gone: expected RED for a pin whose exact text is absent from the file, got GREEN"
+  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+    ok "a pin whose exact text is ABSENT from the file -> RED (PLANTED-GONE-KEY; an edited line orphans its pin)"
+  else bad "orphan-gone: RED for the WRONG reason: $out"; fi
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+  # (c) the same path+text pinned TWICE against ONE occurrence: the surplus pin excuses nothing.
+  printf 'let v = "anthropic-version";\n' > "$or/crates/jack-provider/src/unpinned.rs"
+  printf 'crates/jack-provider/src/unpinned.rs\tlet v = "anthropic-version";\tPLANTED-SURPLUS-KEY A (self-test) — the one live occurrence\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  printf 'crates/jack-provider/src/unpinned.rs\tlet v = "anthropic-version";\tPLANTED-SURPLUS-KEY B (self-test) — a second pin for ONE occurrence\n' \
+    >> "$tmp/ops/publish-voice-allow.txt"
+  if out="$(run "$or")"; then
+    bad "orphan-surplus: expected RED for two identical pins against one occurrence, got GREEN"
+  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+    ok "two pins for ONE occurrence of the same text -> RED (PLANTED-SURPLUS-KEY; the surplus pin is orphaned)"
+  else bad "orphan-surplus: RED for the WRONG reason: $out"; fi
+  cp "$fb" "$tmp/ops/publish-voice-allow.txt"
+  printf 'pub fn harmless() {}\n' > "$or/crates/jack-provider/src/unpinned.rs"
+  if out="$(run "$or")"; then ok "orphan control: restored tree and allowlist -> GREEN again"
+  else bad "orphan control: expected GREEN after the planted pins were removed, got: $out"; fi
 
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: an allowlist key resolving into /generated/ RED, a key that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276: a pin at a present line with NO denylist token REDs as ORPHANED (planted control), and the same tree is GREEN before the plant."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls)."
   exit 0
 }
 
@@ -543,14 +690,14 @@ else
   fi
   [ -d "$TREE" ] || refuse "not a directory: $TREE"
   hits="$(scan_tree "$TREE")"
-  # #276: an allowlist key that no longer excuses a hit is a stale standing excuse — judge it too.
+  # #276/#431: a pin that no longer excuses a hit is a stale standing excuse — judge it too.
   orphans="$(orphan_pins "$TREE")"
 fi
 
 if [ "$MODE" = list ]; then
   [ -n "$hits" ] && printf '%s\n' "$hits" || echo "(no denylist hits)"
   if has_hits "$orphans"; then
-    echo "publish-voice-gate: $(printf '%s\n' "$orphans" | grep -c .) ORPHANED allowlist pin(s) — pinned line carries no denylist token (excuses nothing):" >&2
+    echo "publish-voice-gate: $(printf '%s\n' "$orphans" | grep -c .) ORPHANED allowlist pin(s) — pinned exact line text absent, tokenless, or pinned more times than it occurs (excuses nothing):" >&2
     printf '  %s\n' "$orphans" >&2
   fi
   exit 0
@@ -562,14 +709,14 @@ if has_hits "$survivors"; then
   n="$(printf '%s\n' "$survivors" | grep -c .)"
   echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
   printf '  %s\n' "$survivors" >&2
-  echo "  (allowlist: $ALLOW — exact path:line only)" >&2
+  echo "  (allowlist: $ALLOW — exact path + exact line text only)" >&2
   red=1
 fi
 if has_hits "$orphans"; then
   n="$(printf '%s\n' "$orphans" | grep -c .)"
-  echo "publish-voice-gate RED: $n ORPHANED allowlist pin(s) — the pinned line carries no denylist token, so the entry excuses nothing (a standing excuse). Delete it, or re-anchor it to the line that now carries the token:" >&2
+  echo "publish-voice-gate RED: $n ORPHANED allowlist pin(s) — the pinned exact line text is absent from the file, carries no denylist token, or is pinned more times than the file contains it, so the entry excuses nothing (a standing excuse). Delete it, or re-pin it to the line that now carries the token:" >&2
   printf '  %s\n' "$orphans" >&2
-  echo "  (allowlist: $ALLOW — exact path:line only)" >&2
+  echo "  (allowlist: $ALLOW — exact path + exact line text only)" >&2
   red=1
 fi
 if [ "$red" -ne 0 ]; then exit 1; fi
