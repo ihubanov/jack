@@ -253,12 +253,19 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
         ]),
         // Explore, Plan and verification share the same exclusion set in the observed
         // description: read-only agents that may not edit, write, spawn, or exit a plan.
+        //
+        // `Monitor` joins the exclusions with `Bash`, not as an exception to it: those fenced
+        // types keep `Bash` only because `ReadOnlyBashEngine`/`VerificationBashEngine` classify
+        // every `Bash` call, and `Monitor` runs a shell command too — but neither engine looks at
+        // it (`request.tool == "Bash"`, else defer), so allowing it here would hand a read-only
+        // agent an unclassified shell and turn the fence into decoration.
         Some("Explore") | Some("Plan") | Some("verification") => ToolAllowlist::AllExcept(vec![
             "Agent".into(),
             "ExitPlanMode".into(),
             "Edit".into(),
             "Write".into(),
             "NotebookEdit".into(),
+            "Monitor".into(),
         ]),
         Some(_) => ToolAllowlist::All,
     }
@@ -3612,6 +3619,7 @@ mod tests {
                 "Edit".into(),
                 "Write".into(),
                 "NotebookEdit".into(),
+                "Monitor".into(),
             ])
         );
         // An unknown / omitted type falls back to general-purpose (Tools: *).
@@ -3834,8 +3842,20 @@ mod tests {
         // The rendered tool spelling matches the observation's three forms.
         assert!(section.contains("- general-purpose: "));
         assert!(section.contains(" (Tools: *)"));
-        assert!(section
-            .contains(" (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit)"));
+        // The captured deny-list, verbatim up to the closing paren that followed `NotebookEdit`
+        // (`conformance/fixtures/agents/tools-agents.json`, the `Explore` and `Plan` lines).
+        let observed = " (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit";
+        assert!(
+            section.contains(observed),
+            "the observed deny-list wording is no longer rendered verbatim: {observed}"
+        );
+        // Jack's tool set also carries `Monitor`, and the read-only fence excludes it on purpose
+        // (`tool_allowlist` above), so the rendered list continues past the observed tail.
+        let rendered = format!("{observed}, Monitor)");
+        assert!(
+            section.contains(&rendered),
+            "the read-only fence does not append its exclusion to the observed deny-list: {rendered}"
+        );
         assert!(section.contains("- statusline-setup:"));
         assert!(section.contains(" (Tools: Read, Edit)"));
     }
@@ -3976,6 +3996,7 @@ mod tests {
                 "Edit".into(),
                 "Write".into(),
                 "NotebookEdit".into(),
+                "Monitor".into(),
             ])
         );
         // The load-bearing contract: break it, do not modify the project, evidence with a command,

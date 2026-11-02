@@ -1,0 +1,122 @@
+# `Monitor` — the background script that wakes the lead (#431)
+
+Status: **implemented** in `crates/jack-tools/src/monitor.rs`, wired to a session sink by
+`crates/jack-cli/src/monitor_relay.rs`. The model-facing contract (name, description, schema) is the
+captured `Monitor` entry in `conformance/fixtures/tools/tools.json`; this page records what Jack
+does with it, and marks which parts are the capture's and which are Jack's own.
+
+## 1. Why the tool exists
+
+`crates/jack-tools/src/descriptions/Bash.txt:22` tells the model to "Use the Monitor tool to stream
+events from a background process". Until #431 the build shipped no such tool: the guidance named a
+tool the model could not call, so a lane watching CI had to fall back to a blocking shell loop. The
+registration is therefore not a new capability but the completion of one the surface already
+promised.
+
+## 2. The model-facing shape (captured)
+
+From the `Monitor` entry in `conformance/fixtures/tools/tools.json` (authoritative):
+
+- `description` — embedded verbatim from `descriptions/Monitor.txt` (1,986 chars, byte-identical to
+  the capture).
+- `input_schema` — `command` (string, `minLength: 1`) and `description` (string, `minLength: 1`)
+  both **required**; `timeoutSeconds` (integer, `exclusiveMinimum: 0`, `maximum: 86400`, default
+  1200); `additionalProperties: false`.
+
+The description states the behavioural difference from `Bash` with `run_in_background: true`: that
+one notifies **once, on exit**; this one notifies **while the script is still running**, in ~5 s
+windows of new output, and again on exit. The window interval is `SAMPLE_INTERVAL`
+(`Duration::from_secs(5)`).
+
+## 3. Argument handling
+
+| Input | Behaviour |
+|---|---|
+| `command` missing, not a string, or blank | `Outcome::Error` — the capture's `minLength: 1` |
+| `description` missing, not a string, or blank | `Outcome::Error` |
+| `timeoutSeconds` absent | 1200 s |
+| `timeoutSeconds` outside `1..=86400`, or not an integer | `Outcome::Error` naming the unit. It is **refused, never clamped**: the capture calls out the milliseconds mistake (`timeoutSeconds: 600000`) by name, and a silent clamp would look accepted while killing the script ~7 days early |
+
+## 4. What the tool does with the script
+
+- It runs `$SHELL -c <command>` with the working directory and stdin of the calling
+  `ToolContext` — the same profile shell `Bash` uses (`crate::bash::profile_shell`).
+- It spawns into its **own process group** (`process_group(0)`), so a timeout kill takes descendants
+  with it, and joins `bash.rs`'s live-group table (`track_group` / `untrack_group_of`) so the CLI
+  exit path (`kill_live_children`) does not leave it running past Jack.
+- It applies the **same confinement `Bash` applies** (#428): `JACK_SANDBOX` resolves once
+  (`crate::bash::confinement_from_process`), and when it is on, the same `SandboxSpec` is built from
+  the context and armed between `process_group` and `spawn`. A monitor is therefore never a way to
+  run a command a `Bash` call would have confined.
+- stdout and stderr are drained on two threads into **one** merged buffer, so a full pipe cannot
+  wedge the script and the sampler sees a single stream. Both are also written, flushed per chunk,
+  to the job log.
+- The tool call itself **returns immediately** — the script outlives it.
+
+## 5. Delivery to the lead (Jack's own design)
+
+The tool owns *how* a script is started; the session owns *what the output does*. The seam is
+`jack_tools::MonitorSink`:
+
+```rust
+fn output_dir(&self) -> PathBuf;
+fn started(&self, job: MonitorJob) {}   // default no-op
+fn event(&self, event: MonitorEvent);
+```
+
+Ordering is fixed: `started` once, then `event` for each window oldest first, ending with exactly
+one event whose `exit` is set. A window delivered after the terminal event is therefore
+unrepresentable.
+
+The CLI's one implementation (`MonitorRelay`) is shared by both live launches so they cannot differ:
+
+1. It deposits each window on the session's report `NotificationChannel` as a folded report
+   (`[monitor "<label>" output]` / `[monitor "<label>" finished: <ending>]`, then the script's
+   bytes, then the full-output path). Reusing that channel means ONE tested wake path — the same
+   one both drivers already drain — instead of a second notification system with its own timing.
+   A window is deposited **before** the wake fires, so the relay turn always finds a non-empty
+   queue.
+2. It fires the driver's **own waker** (the interactive loop's `Notify`; the same callback
+   `TaskRegistry::on_change` uses). The interactive idle loop selects on a keystroke, the sub-agent
+   tree and one `Notify` — it never polls the channel — so a deposit alone would wait for the user
+   to type, which is the opposite of the contract.
+
+It deliberately **registers nothing on `TaskRegistry`.** `StopWorker` stops a *worker* by setting a
+token the agent polls at its loop boundaries, and a monitor is a detached shell that never polls
+one, so an entry would show a row the stop key cannot stop. It would also make `-p`'s end-of-run
+wait (`relay_background`, which loops while `TaskRegistry::running() > 0` under an **unbounded**
+default deadline) hold the process open for the script's whole life. The documented control on a
+monitor is its own `timeoutSeconds`.
+
+Job logs live at `<config-home>/monitor/<session-id>/<job-id>.log`
+(`jack_tools::session_output_dir`), so two sessions never share a file and a resumed session can
+find the path its tool result named.
+
+## 6. The refusal
+
+`MonitorTool::unwired()` — what `--dump-tools`, `--invoke-tool`, and a spawned child's tool set get
+— refuses every call with a message saying the session has no background-report sink. Advertising a
+tool that would start a script nobody can be woken by is worse than not advertising it, so the
+refusal is explicit rather than a silent foreground run. Each live launch replaces the registration
+by name (`ToolSet::register` replaces).
+
+`Monitor` is in `EAGER_CORE`, not the deferred pool: `Bash.txt` points the model at it by name, and
+a pooled Monitor would be stubbed, so the first call would be refused with a load-and-retry hint —
+an extra turn to reach a tool the guidance already told it to call.
+
+## 7. What is NOT established
+
+- **No live capture of Jack's own delivery.** The behaviour above is implemented from the captured
+  wire contract; the mid-stream/terminal distinction is graded by
+  `crates/jack-tools/src/monitor.rs::tests`
+  (`output_arrives_while_the_script_is_still_running`) and end to end by
+  `crates/jack-cli/tests/tui_pty.rs::accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running`.
+  No reference-binary run of a monitor was recorded for this page.
+- **The background tasks indicator is not driven by a monitor.** The description says the label is
+  "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
+  the label appears in the folded report and, from the tool result, in the transcript — not in the
+  live activity pane. This is a known divergence, recorded rather than claimed.
+- **No Ctrl-C path.** A monitor is bounded only by its `timeoutSeconds`, or by the CLI exit path's
+  `kill_live_children` taking its process group. There is no per-session "stop my monitors" call
+  yet: the sink carries no interrupt surface, because an accessor nothing calls is dead code in
+  this binary crate. Adding one is a small change once a caller exists.

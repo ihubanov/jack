@@ -96,6 +96,11 @@ pub const EAGER_CORE: &[&str] = &[
     "SendMessage",
     "find_tools",
     "remember_fact",
+    // #431: `Monitor` is eager because `descriptions/Bash.txt` points the model at it by name. A
+    // pooled Monitor would be advertised as a one-line stub, so the model's first call would be
+    // refused with a "load it and retry" hint — an extra turn spent reaching a tool the guidance
+    // it already read told it to call.
+    "Monitor",
 ];
 
 /// One pooled tool, as the stub carries it.

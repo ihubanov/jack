@@ -391,6 +391,10 @@ mod glob;
 #[cfg(feature = "grep-tool")]
 mod grep;
 mod ledger;
+// #431: `Monitor` — a script whose output wakes the lead while it is still running. Registered by
+// default in its UNWIRED form (see `default_set_with_history_in`) because the sink that turns
+// output into wakes belongs to a session, not to this crate.
+mod monitor;
 mod read;
 mod runtime;
 mod todo;
@@ -418,6 +422,10 @@ pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
 pub use ledger::{new_ledger, ReadLedger};
+pub use monitor::{
+    session_output_dir, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
+    SAMPLE_INTERVAL,
+};
 pub use read::Read;
 pub use runtime::ToolRuntime;
 pub use todo::TodoWrite;
@@ -475,6 +483,13 @@ pub fn default_set_with_history_in(
     // The plan-approval producer (#263 / T-43): `jack-cli`'s `ModeEngine` keys the plan latch on
     // this registered identity, so the registration is the half that makes the path reachable.
     set.register(Arc::new(ExitPlanMode::new()));
+    // #431: `Monitor` is in the set from the start because `descriptions/Bash.txt` already points
+    // the model at it — a build that omitted it named a tool the model could not call. This is the
+    // UNWIRED form, which refuses with a message saying why: the sink that turns a script's output
+    // into wakes belongs to a live session, which replaces this registration by name (a
+    // `ToolSet::register` is a replace). So `--dump-tools` and a subagent see the tool, and the
+    // two live launches see the same name wired to a real surface.
+    set.register(Arc::new(MonitorTool::unwired()));
     set
 }
 

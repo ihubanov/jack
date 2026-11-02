@@ -79,4 +79,11 @@ linux-sandbox = ["jack-sandbox/linux-sandbox"]
 
 [dev-dependencies]
 # Only so the async `Tool::call` path can be exercised in tests.
-tokio = { version = "1", features = ["macros", "rt"] }
+#
+# `rt-multi-thread` is required, not optional: `monitor.rs`'s tests declare
+# `#[tokio::test(flavor = "multi_thread")]`, and the macro expands to a multi-thread runtime
+# builder under the TEST crate's feature set. Without it the build fails on the expansion itself,
+# so "use the current-thread runtime instead" would be a behaviour change rather than a fix — the
+# rows spawn the tool's sampler on a std thread and assert mid-stream delivery, which is the very
+# timing the row exists to pin.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

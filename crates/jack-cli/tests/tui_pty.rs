@@ -10006,3 +10006,110 @@ fn gate77_team_create_and_delete_are_advertised_and_wired_on_the_interactive_pat
     );
     sess.quit();
 }
+
+// ---------------------------------------------------------------------------
+// #431 — the `Monitor` tool, driven through a real interactive turn.
+//
+// `Bash.txt` has told the model to "use the Monitor tool to stream events from a background
+// process" while the build shipped no such tool, so lanes fell back to blocking shell loops to
+// watch CI. This row is the seam end to end: a real forkpty session, a real gateway, a real tool
+// dispatch, a real shell, and the driver's own relay.
+//
+// The discriminating evidence is at the GATEWAY, not in the grid. A build whose monitor notified
+// only on exit — or not at all — cannot produce a third lead request after the dispatch turn when
+// the user types nothing more, because the window (`READY-431`, printed before the script ever
+// exits) never reached the lead's context. The grid assertion is the softer half: the job's log
+// file is named by the tool result, so the file existing with the script's bytes proves the tool
+// actually ran a shell rather than acknowledging the call.
+//
+// The `sleep 8` matters: it keeps the script alive past the first 5 s sample, so the delivery
+// that reaches the lead is a mid-stream window rather than the exit event. With a shorter script
+// the row would pass on a build that only notified on exit, and would prove nothing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
+    let _serial = pty_lock();
+    let home = private_home("431-monitor");
+    // Print first, then stay alive past the FIRST sample. That is what makes the delivered window
+    // mid-stream: with a shorter sleep the script would already have exited when the 5 s sample
+    // ran, and the only event would be the terminal one — which is exactly the behaviour this row
+    // exists to tell apart from Monitor's.
+    let command = "echo READY-431; sleep 8; echo DONE-431";
+    let monitor_input = serde_json::json!({
+        "command": command,
+        "description": "watch for the ready line",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-431", "Monitor", &monitor_input)),
+            GatewayReply::now(text_turn_body("Watching it; I will report the ready line.")),
+            // The relay turn: its request body must carry the window the monitor delivered.
+            GatewayReply::now(text_turn_body(
+                "MONITORED-431: the script printed READY-431.",
+            )),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "watch that script for me and tell me when it is ready",
+    );
+
+    // Nothing else is typed after this point — that is the row's whole point.
+    let relayed = sess.wait_until(|s| s.grid_text().contains("MONITORED-431"));
+    let leads = log.lock().unwrap().lead_count();
+    let tail: String = {
+        let text = sess.grid_text();
+        let rows: Vec<&str> = text.lines().collect();
+        rows[rows.len().saturating_sub(24)..].join("\n")
+    };
+
+    // The tool ran a real shell: its log file exists under this session's own monitor directory
+    // and holds the bytes the script printed, before the script could have exited.
+    let (mut log_files, mut log_text) = (0usize, String::new());
+    for entry in std::fs::read_dir(home.join("monitor"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for file in std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if file.path().extension().is_some_and(|ext| ext == "log") {
+                log_files += 1;
+                log_text.push_str(&std::fs::read_to_string(file.path()).unwrap_or_default());
+            }
+        }
+    }
+    sess.quit();
+
+    assert!(
+        log_files > 0,
+        "the Monitor call started no script: no job log under {}/monitor.\ngrid tail:\n{tail}",
+        home.display()
+    );
+    assert!(
+        log_text.contains("READY-431"),
+        "the job's log does not hold the script's own output: {log_text:?}"
+    );
+    assert!(
+        relayed && leads >= 3,
+        "the monitor's window never reached the lead without further prompting (#431): \
+         lead requests={leads}, relayed={relayed}.\n\
+         A build that notified only on exit cannot make the third request, because READY-431 is \
+         printed before the script exits.\ngrid tail:\n{tail}"
+    );
+    // The folded window names the job, so the lead's relay turn is attributable rather than a
+    // bare line of shell output.
+    let body = log.lock().unwrap().lead_body_text(2);
+    assert!(
+        body.contains("watch for the ready line"),
+        "the relay turn's request does not name the monitor job it is reporting:\n{body}"
+    );
+}

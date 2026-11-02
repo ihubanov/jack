@@ -1,0 +1,17 @@
+Run a script in the background and get woken up by its output as it streams.
+
+Output is sampled every ~5 seconds: whatever the script has printed since the last sample arrives as a single notification. Multiple lines from one window are coalesced. A final notification fires when the script exits.
+
+Use this to watch for events: tailing logs, polling APIs until a condition is met, waiting for a service to print "ready", or any other case where you want to be woken up by output rather than blocking on a single command. Chatty scripts (e.g. progress bars, per-row logs) are fine — they just arrive in batches.
+
+Input:
+- `command`: the shell script to run. It will be executed with bash. The script keeps running until it exits or you kill it.
+- `description`: a short label shown in the background tasks indicator and dialogs.
+- `timeoutSeconds` (optional): maximum runtime IN SECONDS (not milliseconds) before the script is killed automatically. Defaults to 1200 (20 minutes). Max 86400 (24 hours). Reference values: 60 = 1 minute, 600 = 10 minutes, 1800 = 30 minutes, 3600 = 1 hour. Common mistake: passing 600000 thinking it's ms — that's ~7 days in seconds and will be rejected. Use a generous value — the cost of an early kill is a re-armed monitor; the cost of a runaway is wasted budget.
+
+How it differs from Bash:
+- Bash with `run_in_background: true` notifies you once, when the command exits.
+- Monitor notifies you while the script is still running, in ~5s windows of new output, then again on exit — useful when you don't know how long the wait will be, or when the interesting signal is mid-stream.
+- For a one-shot "wait until X is true" pattern, write an `until` loop that prints once the condition is met: `until <check>; do sleep 2; done; echo done` — Monitor delivers a notification when the loop exits (or earlier, if your check loop prints status).
+
+The script outlives the tool call. Kill it via the background tasks dialog or by waiting for it to exit naturally.

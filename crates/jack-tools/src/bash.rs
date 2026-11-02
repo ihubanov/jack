@@ -114,7 +114,7 @@ pub const SANDBOX_ENV: &str = "JACK_SANDBOX";
 /// an operator who turns this on is asking for confinement, and a child that cannot be confined is
 /// refused rather than run bare (see [`apply_confinement`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Confinement {
+pub(crate) enum Confinement {
     /// Confinement is off: `run` takes exactly the pre-#428 spawn path.
     Off,
     /// Confinement is on and applies to every call.
@@ -123,7 +123,7 @@ enum Confinement {
 
 impl Confinement {
     /// Resolve the setting from the process environment (see [`SANDBOX_ENV`]).
-    fn from_process() -> Self {
+    pub(crate) fn from_process() -> Self {
         Self::from_value(std::env::var(SANDBOX_ENV).ok().as_deref())
     }
 
@@ -144,7 +144,7 @@ impl Confinement {
     }
 
     /// Whether confinement applies.
-    fn is_on(self) -> bool {
+    pub(crate) fn is_on(self) -> bool {
         matches!(self, Confinement::On)
     }
 }
@@ -161,7 +161,7 @@ impl Confinement {
 ///
 /// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
 /// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
-fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
+pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let mut allow_read: Vec<PathBuf> = Vec::new();
     let mut allow_write: Vec<PathBuf> = Vec::new();
@@ -202,7 +202,7 @@ fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
 /// The report comes from [`Sandbox::mechanisms`] at runtime. A layer that does NOT engage is named
 /// with its reason — on a host that denies unprivileged user-namespace mapping only Landlock and
 /// seccomp enforce, and that residue is stated rather than hidden.
-fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
+pub(crate) fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
     let backend = backend();
 
     if let jack_sandbox::Availability::Unsupported { reason } = backend.availability() {
@@ -443,7 +443,7 @@ impl Tool for Bash {
 
 /// The shell Jack runs commands with: the user's profile shell — `$SHELL`, defaulting
 /// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
-fn profile_shell() -> String {
+pub(crate) fn profile_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -470,6 +470,50 @@ fn kill_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
+}
+
+/// Whether this process confines its shell children (#428), resolved from the environment.
+///
+/// `Bash` resolves [`Confinement`] when it is constructed; a tool that also starts a shell
+/// (`Monitor`, #431) asks the same question here rather than re-reading `JACK_SANDBOX` itself, so
+/// the two can never disagree about what this session runs under.
+#[must_use]
+pub fn confinement_from_process() -> bool {
+    Confinement::from_process().is_on()
+}
+
+/// Register a just-spawned shell's process group as live (#396).
+///
+/// The group id IS the shell's pid, because every spawn here calls `process_group(0)`. A shell
+/// started OUTSIDE `Bash::run` (a `Monitor` script, #431) must join the same table, or the exit
+/// path's [`kill_live_children`] would leave it running past Jack.
+#[cfg(unix)]
+pub(crate) fn track_group(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid);
+}
+
+/// Forget a shell's process group once it has been reaped.
+///
+/// Without this the table only ever grows, and [`kill_live_children`] would report a group it can
+/// no longer signal as live.
+#[cfg(unix)]
+pub(crate) fn untrack_group_of(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
+}
+
+/// Take a shell's whole process group down (a timeout, or a caller's own kill).
+///
+/// The public face of [`kill_group`] for a shell that `Bash` itself did not spawn (#431): a
+/// monitored script gets its own group at spawn, so its descendants go with it.
+#[cfg(unix)]
+pub(crate) fn kill_group_of(pid: u32) {
+    kill_group(pid);
 }
 
 /// #396: kill every live shell group. Called by the CLI exit path so no command a background

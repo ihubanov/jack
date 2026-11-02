@@ -83,6 +83,10 @@ mod turn;
 // with the sessions it observes (`tui` implies `live-transport`).
 #[cfg(feature = "live-transport")]
 mod stall_watch;
+// #431: the `Monitor` tool's session sink — where a monitored script's output becomes a wake. Both
+// live launches share it, so gated with them, not with the terminal.
+#[cfg(feature = "live-transport")]
+mod monitor_relay;
 // The `mcp` subcommand (#170, S8). Gated with `turn` because `mcp list` spawns stdio servers and
 // runs the real handshake through the MCP client, which is a `live-transport` dependency.
 #[cfg(feature = "live-transport")]
