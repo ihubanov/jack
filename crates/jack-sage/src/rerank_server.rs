@@ -219,12 +219,32 @@ impl RerankProbe for HttpRerankProbe {
                 response.status
             ));
         }
-        decode_scores(&response.body)
+        let scores = decode_scores(&response.body)?;
+        // Structure alone does not prove the server RANKED this query: a server that swaps query
+        // and documents, ignores the query, or answers for the wrong model returns the same
+        // shape. The probe's two documents are chosen so that only a real ranking orders them —
+        // the one naming the probe must outrank the unrelated one.
+        // decode_scores guarantees both are finite, so `<=` is exactly "not strictly ordered".
+        if scores[0] <= scores[1] {
+            return Err(format!(
+                "the results do not order the probe documents (the pinned document scored \
+                 {:.4}, the unrelated one {:.4})",
+                scores[0], scores[1]
+            ));
+        }
+        Ok(scores)
     }
 }
 
 /// Read `results[{index, relevance_score}]` from a llama.cpp rerank body and require a sane set:
-/// one score for every document position, each finite and inside `[0, 1]` (bge's sigmoid output).
+/// one **finite** score for every document position.
+///
+/// These values are raw cross-encoder **logits**, not probabilities. Measured on the pinned
+/// b11510 + `bge-reranker-v2-m3-Q8_0` (spec page §6): the probe pair scores `-0.083 / -10.64`,
+/// and a real candidate list spans about `-11.0 … 10.65`. An earlier `[0, 1]` range check
+/// therefore rejected every answer a healthy server gives, and a working reranker read as "did
+/// not start". Only finiteness is required here; that the server ranked THIS query is the
+/// probe's ordering check, not a value range.
 ///
 /// A server in the wrong dialect tends to answer 200 with an embedding-shaped body; that decodes
 /// to "no `results` array" and is rejected here rather than accepted as a zero-scored pass.
@@ -251,10 +271,8 @@ fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
                 scores.len()
             ));
         }
-        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
-            return Err(format!(
-                "relevance_score {score} is not a finite [0,1] score"
-            ));
+        if !score.is_finite() {
+            return Err(format!("relevance_score {score} is not finite"));
         }
         if !scores[index].is_nan() {
             return Err(format!("document {index} was scored twice"));
@@ -265,6 +283,18 @@ fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
         return Err(format!("no score was returned for document {missing}"));
     }
     Ok(scores)
+}
+
+/// Whether a probe reason means the server ANSWERED — wrongly — rather than "still loading".
+///
+/// Only transport failures and non-answers are worth retrying; a body in the wrong dialect or a
+/// score set that does not order the probe documents is this server's final word, and retrying it
+/// until the startup budget runs out would replace the real reason with a timeout.
+fn is_fatal_probe_reason(reason: &str) -> bool {
+    reason.starts_with("response had")
+        || reason.starts_with("a result had")
+        || reason.starts_with("the results do not order")
+        || reason.starts_with("no score was returned")
 }
 
 /// A running local reranker, with the tier it serves and every loser's reason.
@@ -481,7 +511,7 @@ fn wait_ready<P: RerankProbe>(
             Err(reason) => {
                 // Not ready is the loop's business; a malformed ANSWER is the server's, so a
                 // wrong-dialect response fails at once instead of burning the startup budget.
-                if reason.starts_with("response had no") || reason.starts_with("a result had") {
+                if is_fatal_probe_reason(&reason) {
                     return Err(reason);
                 }
                 if started.elapsed() >= timeout {
@@ -579,12 +609,20 @@ mod tests {
             "{embedding_shape}"
         );
 
-        let out_of_range =
-            decode_scores(br#"{"results":[{"index":0,"relevance_score":7.5}]}"#).unwrap_err();
-        assert!(
-            out_of_range.contains("not a finite [0,1] score"),
-            "{out_of_range}"
-        );
+        // The measured b11510 answer for the probe pair: raw logits, negative, never a
+        // probability. This is the exact shape that used to be rejected as "out of range".
+        let measured = decode_scores(
+            br#"{"results":[{"index":0,"relevance_score":-0.08315254747867584},
+                            {"index":1,"relevance_score":-10.643598556518555}]}"#,
+        )
+        .expect("raw logits are a sane set");
+        assert!(measured[0] > measured[1], "{measured:?}");
+        let wide = decode_scores(
+            br#"{"results":[{"index":0,"relevance_score":10.65},
+                            {"index":1,"relevance_score":-11.04}]}"#,
+        )
+        .expect("the measured full-range scores are accepted");
+        assert!(wide[0] > wide[1], "{wide:?}");
 
         let missing =
             decode_scores(br#"{"results":[{"index":0,"relevance_score":0.5}]}"#).unwrap_err();
@@ -592,6 +630,55 @@ mod tests {
             missing.contains("no score was returned for document 1"),
             "{missing}"
         );
+
+        let wrong_index =
+            decode_scores(br#"{"results":[{"index":2,"relevance_score":0.5}]}"#).unwrap_err();
+        assert!(
+            wrong_index.contains("pointed at document 2"),
+            "{wrong_index}"
+        );
+
+        let twice = decode_scores(
+            br#"{"results":[{"index":0,"relevance_score":-1.0},
+                            {"index":0,"relevance_score":-2.0}]}"#,
+        )
+        .unwrap_err();
+        assert!(twice.contains("scored twice"), "{twice}");
+
+        let not_numeric =
+            decode_scores(br#"{"results":[{"index":0,"relevance_score":"high"}]}"#).unwrap_err();
+        assert!(
+            not_numeric.contains("no numeric `relevance_score`"),
+            "{not_numeric}"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_does_not_rank_the_documents_is_rejected() {
+        // Right shape, wrong order: the unrelated sentence outranks the one naming the probe, so
+        // the server is not ranking this query (swapped arguments, ignored query, wrong model).
+        let url = serve_once(
+            r#"{"results":[{"index":0,"relevance_score":-10.64},
+                            {"index":1,"relevance_score":-0.083}]}"#,
+        );
+        let err = HttpRerankProbe
+            .rerank(&url, MODEL_NAME)
+            .expect_err("an unranked pair must not pass the probe");
+        assert!(err.contains("do not order the probe documents"), "{err}");
+        assert!(
+            is_fatal_probe_reason(&err),
+            "the reason must stop the retry loop, not burn the budget: {err}"
+        );
+
+        // Equal scores are not evidence of ranking either.
+        let tied = serve_once(
+            r#"{"results":[{"index":0,"relevance_score":-3.0},
+                            {"index":1,"relevance_score":-3.0}]}"#,
+        );
+        let err = HttpRerankProbe
+            .rerank(&tied, MODEL_NAME)
+            .expect_err("a tie is not a ranking");
+        assert!(err.contains("do not order the probe documents"), "{err}");
     }
 
     #[test]

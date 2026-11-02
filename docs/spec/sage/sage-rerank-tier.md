@@ -43,9 +43,15 @@ llama-server --model <reranker.gguf> --host 127.0.0.1 --port <dynamic>
 ```
 
 Readiness is a **real rerank call** (`POST /v1/rerank`, llama.cpp dialect) with a fixed query and
-two fixed documents; the response must carry one finite `[0,1]` `relevance_score` per document.
-A server that answers the embedding shape is rejected with that reason rather than accepted as a
-zero-scored pass. The first-answer latency (model load included) is printed and recorded.
+two fixed documents; the response must carry one finite `relevance_score` per document **and must
+order the pair** — the document that names the probe has to outrank the unrelated one. The values
+are raw cross-encoder **logits**, not probabilities (measured: `-0.083` / `-10.64` for the probe
+pair; a real candidate list spans about `-11.0 … 10.65` on the pinned b11510 +
+`bge-reranker-v2-m3-Q8_0`), so no value range is required — an earlier `[0,1]` check rejected every
+answer a healthy server gives. A server that answers the embedding shape, or that returns the
+right shape in the wrong order (swapped arguments, ignored query, wrong model), is rejected with
+that reason rather than accepted as a zero-scored pass. The first-answer latency (model load
+included) is printed and recorded.
 
 ## 3. Node environment — what `sage-gui` is told
 
@@ -97,11 +103,24 @@ through the pre-screen notice above, `/status`, and the sentinel record.
 Teardown mirrors the embedder: the last attacher stops the recorded pid by identity (pid +
 starttime) with the node; an owned child is reaped.
 
-## 6. Not covered / not claimed (this slice)
+## 6. Measured on the pinned assets, and what is still open
 
-- **Scores on Jack's llama.cpp b11510 and the p50 against `SAGE_RERANK_TIMEOUT_MS=2000` are not
-  measured here.** Nothing is built or run on the lane's laptop; the artifact is graded in CI.
-  The startup latency is reported, and the timeout is NOT raised without a measured p50.
+Run on a clean macOS arm64 host (not the operator's node, no live SAGE touched) with `install.sh`'s
+own pins — b11510 macos-arm64 asset (`7367be3…`), `bge-reranker-v2-m3-Q8_0.gguf` (`a43c7c9b…`,
+635,676,416 B) — server argv exactly §2's, `-c 2048`:
+
+| What | Result |
+|---|---|
+| Score correctness | upstream `bench/judge-qualify` (`--backend bge --kind llamacpp`): auroc **0.8278** (upstream's accepted b9870 record: 0.8272), raw range **−11.04…10.65** (vs −11.04…10.64), ECE **0.1171** (vs 0.117), run-to-run flip rate **0.0** on both axes |
+| Version drift b11510 vs b9870 | same input set: max per-document delta **0.073** on a ~12-wide logit scale, identical order |
+| p50 vs `SAGE_RERANK_TIMEOUT_MS=2000` | **281 ms** p50, 327 ms p90, 510 ms first answer (CPU tier, `-ngl 0`, on a busy host); ~14% of the budget |
+| Score scale (this MR) | `/v1/rerank` returns **raw logits**; the probe's `[0,1]` range check rejected every healthy answer, so a working reranker read as "did not start". Fixed here; the wiring fixture carries the measured values |
+
+Still open:
+
+- **The Metal tier (`-ngl 99`) was not measured**: it answered a Metal OOM on that host while a CI
+  job held its memory (`kIOGPUCommandBufferCallbackErrorOutOfMemory`, every `/v1/rerank` then 500).
+  The CPU tier is the measured one; the GPU tier's fallback path is unchanged.
 - **The on/off A/B on Jack's own queries** follows in a second MR with its run published; it does
   not block this slice.
 - **`install.ps1` (Windows)** does not fetch the reranker yet; a Windows install reports "no local
