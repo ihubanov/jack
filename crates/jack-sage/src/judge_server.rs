@@ -61,6 +61,39 @@ pub const OLLAMA_START_PATH: &str = "/v1/dashboard/embeddings/start-ollama";
 /// The node's own health report; `memory_gate.enabled` is the witness [`gate_report`] reads.
 pub const HEALTH_PATH: &str = "/v1/dashboard/health";
 
+/// The loopback address SAGE's **managed Ollama** listens on. SAGE owns the runtime; Jack only
+/// asks whether anything is there.
+pub const OLLAMA_ADDR: &str = "127.0.0.1:11434";
+
+/// How long [`managed_runtime_present_at`] waits for the accept. A loopback connect either lands
+/// immediately or the endpoint is not there; the bound only keeps a wedged host from stalling
+/// node start.
+const PRESENCE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether SAGE's managed judge runtime is **actually present** on this device (#448).
+///
+/// [`gate_enabled`] is a switch, not evidence: it defaults ON everywhere, including a bundled
+/// darwin node that ships no judge and a fresh device where SAGE has not installed Ollama yet.
+/// The judge lives in the one managed Ollama on loopback ([`OLLAMA_ADDR`]), so a listener there
+/// is the only thing this process can measure before the node starts. Absence is the honest
+/// answer for "no judge can run here", and the caller then leaves the shipped GPU order alone
+/// instead of claiming a yield (#448: the darwin bundle has no judge, yet the embedder logged
+/// "gpu: yielded to the managed memory judge" — job 155484).
+#[must_use]
+pub fn managed_runtime_present() -> bool {
+    managed_runtime_present_at(OLLAMA_ADDR)
+}
+
+/// [`managed_runtime_present`] against an explicit address, so the probe is a test rather than an
+/// assumption about the host.
+#[must_use]
+pub fn managed_runtime_present_at(addr: &str) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    addr.parse::<SocketAddr>()
+        .ok()
+        .is_some_and(|sock| TcpStream::connect_timeout(&sock, PRESENCE_PROBE_TIMEOUT).is_ok())
+}
+
 /// Whether the memory gate is enabled for this process. Default **on**.
 #[must_use]
 pub fn gate_enabled() -> bool {
@@ -140,6 +173,28 @@ pub fn ollama_status(body: &Value) -> OllamaStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #448: presence is a MEASUREMENT, not the switch. A bound listener on the Ollama address is
+    /// "present"; a port with nothing behind it is "absent". The darwin bundle answered absent
+    /// while the gate defaulted on, which is exactly the case the old code misread as a yield.
+    #[test]
+    fn the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+        let addr = listener.local_addr().expect("listener address").to_string();
+        assert!(
+            managed_runtime_present_at(&addr),
+            "a bound listener at {addr} is a present runtime"
+        );
+        drop(listener);
+        assert!(
+            !managed_runtime_present_at(&addr),
+            "after the listener closes, {addr} must read as absent"
+        );
+        assert!(
+            !managed_runtime_present_at("not-an-address"),
+            "an unparseable address is absent, never a panic"
+        );
+    }
 
     #[test]
     fn the_gate_defaults_on_and_only_an_explicit_off_disables_it() {

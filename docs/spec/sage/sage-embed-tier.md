@@ -110,23 +110,48 @@ so a later attacher (and any diagnosis) had nothing to repeat. Pinned by
 
 The no-tier case writes `{"tier":"none","reason":<start_tiered's reason>}`.
 
-### 3.1 The managed judge owns the card (#448)
+### 3.1 The managed judge owns the card, when it is actually there (#448)
 
-When SAGE's managed memory judge is configured (`JACK_SAGE_MEMORY_GATE` unset or on — the
-default), the embedder starts **CPU only**: the GPU tier is not a candidate, and the report names
-the yield (`gpu: yielded to the managed memory judge`). The card then belongs to the judge.
+When SAGE's managed memory judge is **configured and present** — `JACK_SAGE_MEMORY_GATE` unset or
+on (the default) **and** a listener answers on SAGE's managed-Ollama address
+`127.0.0.1:11434` — the embedder starts **CPU only**: the GPU tier is not a candidate, and the
+report names the yield (`gpu: yielded to the managed memory judge`). The card then belongs to the
+judge.
 
+- **The switch is not evidence.** The gate defaults ON everywhere, including the darwin bundle,
+  which ships no judge and has no managed Ollama. On that shape the switch alone claimed the
+  yield, found no CPU tier either, and the turn hung to its 300 s kill (job 155484). Presence is
+  measured with a loopback connect (`judge_server::managed_runtime_present`), not inferred.
 - **Why not leave partial headroom?** llama.cpp has no VRAM-cap flag — `-ngl` selects layers, not
   bytes — so a cap would be a guessed layer count on a device the runtime cannot measure. Pure CPU
   is deterministic and leaves the whole card.
-- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy): the shipped GPU → CPU order is
-  unchanged, so the embedder keeps the card.
+- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy) or **no judge present** (nothing on
+  11434): the shipped GPU → CPU order is unchanged, so the embedder keeps the card.
 - **No GPU at all:** unchanged — the GPU tier fails and the CPU tier wins, as it always did.
 - **Cost:** the embedder is the hot path; on a large GPU this trades embedding speed for guaranteed
   adjudication. An operator who prefers the GPU embedder can disable the gate per device.
 
-Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why` and
-`embed_tier_wiring::the_configured_judge_takes_the_gpu_so_the_embedder_runs_on_cpu`.
+Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why`,
+`sage_node::tests::the_embedder_yields_the_card_only_when_the_judge_is_configured_and_present`,
+`judge_server::tests::the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port`
+and `embed_tier_wiring::the_embedder_yields_the_card_only_when_the_managed_judge_is_present`.
+
+### 3.2 No semantic tier means no memory-stack provisioning (#448)
+
+The `"none"` record is not only a recall verdict; it also gates node-start provisioning. When the
+embed record says no tier answered, Jack does **not** call SAGE's judge (`embeddings/status`,
+`install-ollama`, `start-ollama`) or reranker (`reranker/setup/*`) routes for that node start.
+Those routes stream a 900 s Ollama install and a 15-minute engine install / one-hour download
+before the turn begins; a keyword-only install has no card for a judge and nothing for a reranker
+to rerank. The embedder record is the measurement — no second probe, and an **absent** record (an
+older sentinel) is *unknown*, never "down".
+
+The skip is named on the judge line
+(`jack: no semantic embedding tier — SAGE's judge and reranker provisioning is skipped this run`),
+never silent. Pinned by
+`sage_node::tests::the_embed_record_says_whether_a_tier_answered` and
+`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning` (the fake node's
+request ledger must contain no provisioning route).
 
 ---
 

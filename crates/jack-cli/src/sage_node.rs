@@ -1632,6 +1632,10 @@ pub(crate) fn ensure() -> Result<String, String> {
     // failed install/start is never replaced by a later green read without a trace. An attacher
     // prepares nothing (it joins the node's own judge), so its arm is `Ok`.
     let mut judge_prep: Result<(), String> = Ok(());
+    // #448: did this process MEASURE that recall has a semantic tier? `None` is "no record" (an
+    // attacher joined a node whose sentinel predates the embed record); then the shipped
+    // provisioning behaviour is kept rather than inventing a verdict.
+    let embed_up: Option<bool>;
     // The EMBEDDER is Jack's: it runs before the node because the node reads the remote/local
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
     // lives in the node's own sentinel file, which does not exist until the node is up.
@@ -1645,6 +1649,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             ));
         }
         let embed_record = start_embed();
+        embed_up = embed_tier_answered(embed_record.as_ref());
         if let Err(e) = start_locked(&home) {
             // The node never came up: do not leave its embedder running unattached.
             if let Some(server) = take_embed_local() {
@@ -1657,7 +1662,14 @@ pub(crate) fn ensure() -> Result<String, String> {
         // at boot; when the runtime had to be installed or started NOW, that boot happened
         // before the runtime existed, so restart the node once so SAGE's `EnsureJudgeModel`
         // runs. A failure is never fatal: the node keeps running and the notice says so.
-        judge_prep = if judge_server::gate_enabled() {
+        //
+        // #448: never on an install with no semantic tier. These routes can stream a 900 s Ollama
+        // install (`JUDGE_INSTALL_TIMEOUT`), and the reranker's can stream a 15-minute engine
+        // install / an hour-long download, all BEFORE the turn starts — on the darwin bundle
+        // (no judge, no local embedder, no remote) that is what turned a 1 s turn into a 300 s
+        // kill (job 155484). A keyword-only install has no card for a judge and nothing for a
+        // reranker to rerank, so the provisioning is left to a run that has a tier.
+        judge_prep = if judge_server::gate_enabled() && embed_up != Some(false) {
             match sentinel_addr(&home) {
                 Some(addr) => match prepare_managed_judge(&addr) {
                     Ok(true) => {
@@ -1687,6 +1699,8 @@ pub(crate) fn ensure() -> Result<String, String> {
     } else {
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
         adopt_embed(&home);
+        let adopted = read_sentinel_json(&home);
+        embed_up = embed_tier_answered(adopted.as_ref().and_then(|v| v.get(EMBED_KEY)));
     }
     // #436 S1: the RERANKER is SAGE's own managed sidecar (one per device on loopback 8082,
     // shared with the operator's node). Jack does NOT spawn it. Now that the node is up, Jack asks
@@ -1695,8 +1709,18 @@ pub(crate) fn ensure() -> Result<String, String> {
     // `reranker_managed=1`, and SAGE brings the sidecar back at each boot from then on. Every
     // later Jack run re-probes it and calls `start` again if it is down: SAGE never restarts a
     // dead sidecar by itself.
+    // #448: the same rule as the judge above — a keyword-only install must reach its turn without
+    // waiting on SAGE's sidecar provisioning, which downloads a cross-encoder engine and model.
     if let Some(addr) = sentinel_addr(&home) {
-        ensure_managed_rerank(&home, &addr);
+        if embed_up == Some(false) {
+            judge_line(
+                "jack: no semantic embedding tier — SAGE's judge and reranker provisioning is \
+                 skipped this run, so recall runs keyword-only"
+                    .to_string(),
+            );
+        } else {
+            ensure_managed_rerank(&home, &addr);
+        }
     }
     // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
     // the owner just started the node, an attacher joined one — and never infer it from the env
@@ -1739,26 +1763,41 @@ const EMBED_KEY: &str = "embed";
 
 /// #448: the local tier order the embedder starts with.
 ///
-/// When SAGE's managed memory judge is configured (the gate defaults on), the device's ONE VRAM
-/// budget belongs to the judge. On the operator's 2 GiB MX130 the full-offload embedder held 1934
-/// of 2048 MiB, so Ollama's runner could not allocate its compute buffers and every write was
-/// held "judge unavailable". llama.cpp has no VRAM cap (`-ngl` selects layers, not bytes), so a
+/// When SAGE's managed memory judge is **configured and present**, the device's ONE VRAM budget
+/// belongs to the judge. On the operator's 2 GiB MX130 the full-offload embedder held 1934 of
+/// 2048 MiB, so Ollama's runner could not allocate its compute buffers and every write was held
+/// "judge unavailable". llama.cpp has no VRAM cap (`-ngl` selects layers, not bytes), so a
 /// partial offload would be a guessed layer count on a device Jack cannot measure; CPU-only is
-/// deterministic and leaves the whole card. With the gate off the shipped GPU → CPU order is
-/// unchanged, and on a device with no GPU the CPU tier wins as it always did.
-fn embed_order(judge_configured: bool) -> LocalOrder {
-    if judge_configured {
+/// deterministic and leaves the whole card.
+///
+/// Both halves matter. The gate switch defaults ON everywhere, so the switch alone claimed a
+/// yield on the darwin bundle — which ships no judge, serves no embedding tier, and hung the turn
+/// to its 300 s kill (job 155484). [`judge_server::managed_runtime_present`] is the measurement
+/// that keeps the claim true. With no judge (or with the gate disabled) the shipped GPU → CPU
+/// order is unchanged, and on a device with no GPU the CPU tier wins as it always did.
+fn embed_order(judge_configured: bool, judge_present: bool) -> LocalOrder {
+    if judge_configured && judge_present {
         LocalOrder::CpuOnly
     } else {
         LocalOrder::GpuFirst
     }
 }
 
+/// #448: did the embed record say a tier answered?
+///
+/// `start_embed` writes `{"tier": "none", …}` when every candidate lost, so the record itself is
+/// the measurement — no second probe. `None` (no record) is *unknown*, never "down": an attacher
+/// that joined a node whose sentinel predates the embed record keeps the shipped behaviour.
+fn embed_tier_answered(record: Option<&serde_json::Value>) -> Option<bool> {
+    let tier = record?.get("tier").and_then(serde_json::Value::as_str)?;
+    Some(tier != jack_sage::embed_tier::NO_TIER)
+}
+
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
-/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no judge shares the
-/// card, else **CPU only** so SAGE's managed memory judge owns the GPU (#448), then an explicitly
+/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no *present* judge
+/// shares the card, else **CPU only** so SAGE's managed memory judge owns the GPU (#448), then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
 /// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
 /// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
@@ -1772,7 +1811,10 @@ fn start_embed() -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
     match start_tiered_with(
-        embed_order(judge_server::gate_enabled()),
+        embed_order(
+            judge_server::gate_enabled(),
+            judge_server::managed_runtime_present(),
+        ),
         remote,
         &HttpProbe,
     ) {
@@ -1810,7 +1852,10 @@ fn start_embed() -> Option<serde_json::Value> {
             set_embed_notice(Some(format!(
                 "Jack: no embedding tier answered — recall has no semantic tier ({reason})"
             )));
-            Some(serde_json::json!({ "tier": "none", "reason": reason }))
+            Some(serde_json::json!({
+                "tier": jack_sage::embed_tier::NO_TIER,
+                "reason": reason
+            }))
         }
     }
 }
@@ -3562,12 +3607,33 @@ mod tests {
         assert!(rec["pid"].is_null());
     }
 
-    /// #448: the managed memory judge owns the card when the gate is configured; with no judge
-    /// (or with the gate disabled) the shipped GPU → CPU order is unchanged.
+    /// #448: the managed memory judge owns the card only when it is configured **and present**;
+    /// with no judge, or with the gate disabled, the shipped GPU → CPU order is unchanged.
+    ///
+    /// The darwin bundle is the second row: the gate defaults ON there but no judge ships and no
+    /// managed Ollama exists, so "configured" alone claimed a yield the device could not honour
+    /// (job 155484: the embedder logged the yield, had no CPU tier, and the turn hung to the kill).
     #[test]
-    fn the_embedder_yields_the_card_only_when_the_memory_gate_is_configured() {
-        assert_eq!(embed_order(true), LocalOrder::CpuOnly);
-        assert_eq!(embed_order(false), LocalOrder::GpuFirst);
+    fn the_embedder_yields_the_card_only_when_the_judge_is_configured_and_present() {
+        assert_eq!(embed_order(true, true), LocalOrder::CpuOnly);
+        assert_eq!(embed_order(true, false), LocalOrder::GpuFirst);
+        assert_eq!(embed_order(false, true), LocalOrder::GpuFirst);
+        assert_eq!(embed_order(false, false), LocalOrder::GpuFirst);
+    }
+
+    /// #448: the embed record is the measurement of "is there a semantic tier", and an absent
+    /// record is unknown — never "down", or an attacher joining an older node would skip SAGE's
+    /// provisioned judge and reranker for no reason.
+    #[test]
+    fn the_embed_record_says_whether_a_tier_answered() {
+        let answered = serde_json::json!({ "tier": "cpu", "reason": "" });
+        assert_eq!(embed_tier_answered(Some(&answered)), Some(true));
+        let none = serde_json::json!({
+            "tier": jack_sage::embed_tier::NO_TIER,
+            "reason": "no embedding tier answered a 1536-dim probe (…)"
+        });
+        assert_eq!(embed_tier_answered(Some(&none)), Some(false));
+        assert_eq!(embed_tier_answered(None), None);
     }
 
     /// #386 runtime half, shape B: a skipped local tier becomes a pre-screen line that NAMES the
