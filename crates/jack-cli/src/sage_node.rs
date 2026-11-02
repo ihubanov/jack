@@ -1859,10 +1859,7 @@ fn read_node_rerank(addr: &str) -> NodeRerankRead {
     let Some(reranker) = body.get("embedder").and_then(|e| e.get("reranker")) else {
         return NodeRerankRead::NoBlock;
     };
-    match reranker
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-    {
+    match reranker.get("enabled").and_then(serde_json::Value::as_bool) {
         Some(enabled) => NodeRerankRead::Reported(NodeRerank {
             enabled,
             model: reranker
