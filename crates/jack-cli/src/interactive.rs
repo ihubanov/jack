@@ -588,13 +588,14 @@ pub async fn run_interactive(
     //     so a launch that started a node could miss the first frame's deadline entirely — the
     //     composer never appeared, in whatever pty gate happened to race the start (#442).
     //     The FIRST FRAME must not wait for a background tier, so this runs now that the frame is
-    //     up. It goes to the DEBUG SINK, not the frame: a startup notice is not part of the
-    //     conversation, and painting one as a row pushes the banner off the top — the tui-parity
-    //     gate compares line-for-line against the reference, whose captured frames carry NO
-    //     `[note]` row (`conformance/fixtures/tui/parity/paint.txt` opens with `<BANNER>`, the
-    //     rule, the composer). This is the rule `rerank_line`/`tier_line` already follow after the
-    //     screen grab: stderr is discarded on restore, the transcript is for turns, debug is where
-    //     a lifecycle line goes. Nothing here is fatal, so nothing here needs a row.
+    //     up. It goes to the DEBUG SINK, not the frame, because a startup notice is not part of the
+    //     conversation: the first frame is the banner, the top rule and the composer, and nothing
+    //     else. A notice painted as a row pushes the banner off the top, so the frame would open
+    //     with a note where the banner belongs (`conformance/fixtures/tui/parity/paint.txt` opens
+    //     with `<BANNER>`, the rule, the composer). This is the rule `rerank_line`/`tier_line`
+    //     already follow after the screen grab: stderr is discarded on restore, the transcript is
+    //     for turns, debug is where a lifecycle line goes. Nothing here is fatal, so nothing here
+    //     needs a row.
     for notice in [
         crate::sage::startup_notice(),
         crate::sage::review_notice(),
