@@ -633,7 +633,10 @@ mod tests {
 
         let wrong_index =
             decode_scores(br#"{"results":[{"index":2,"relevance_score":0.5}]}"#).unwrap_err();
-        assert!(wrong_index.contains("pointed at document 2"), "{wrong_index}");
+        assert!(
+            wrong_index.contains("pointed at document 2"),
+            "{wrong_index}"
+        );
 
         let twice = decode_scores(
             br#"{"results":[{"index":0,"relevance_score":-1.0},
@@ -644,7 +647,10 @@ mod tests {
 
         let not_numeric =
             decode_scores(br#"{"results":[{"index":0,"relevance_score":"high"}]}"#).unwrap_err();
-        assert!(not_numeric.contains("no numeric `relevance_score`"), "{not_numeric}");
+        assert!(
+            not_numeric.contains("no numeric `relevance_score`"),
+            "{not_numeric}"
+        );
     }
 
     #[test]
