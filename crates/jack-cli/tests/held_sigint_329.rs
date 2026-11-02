@@ -43,6 +43,15 @@ fn stderr_tail(path: &Path) -> String {
 
 #[test]
 fn sigint_on_a_held_session_unlinks_the_peer_socket_and_exits_130() {
+    // #329: the watcher's re-raise and the peer arm's exit race on the watcher's 50 ms tick phase,
+    // so ONE pass proves nothing — p8239 msrv-floor 153302 went red on a tree whose previous
+    // pipeline passed the same binary twice. Repeat so a lost race cannot escape.
+    for _ in 0..16 {
+        sigint_once();
+    }
+}
+
+fn sigint_once() {
     let home = scratch("held-sigint-329");
     let sock = home.join("held-329.sock");
 

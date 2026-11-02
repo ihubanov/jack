@@ -377,6 +377,34 @@ static SHUTDOWN_ARMED: AtomicBool = AtomicBool::new(false);
 /// block on it ([`await_signal_shutdown`]) instead of exiting out from under a teardown in progress.
 static SHUTDOWN_WATCHER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
+/// #329: a held session's peer arm OWNS `SIGTERM`/`SIGINT` — it runs the socket + node teardown and
+/// exits with its own conventional code. Without this handoff BOTH owners act on the same signal:
+/// `signal_hook_registry` (which tokio's registration goes through) CHAINS to the
+/// `record_fatal_signal` handler armed here instead of replacing it, so the watcher below re-raises
+/// the signal with `SIG_DFL` while the peer arm is still tearing down. Whichever thread wins decides
+/// the exit status, which made the `held_sigint_329` gate flake (p8239 msrv-floor 153302: status 2
+/// instead of 130, on a tree whose previous pipeline ran the same binary twice green). `SIGHUP`
+/// stays with the watcher — the peer arm does not register it.
+static PEER_OWNS_SIGTERM: AtomicBool = AtomicBool::new(false);
+
+/// #329: see [`PEER_OWNS_SIGTERM`]. Separate because a failed SIGINT registration must leave
+/// `SIGINT` with the watcher while `SIGTERM` still moves to the peer arm.
+static PEER_OWNS_SIGINT: AtomicBool = AtomicBool::new(false);
+
+/// #329: hand the held session's peer arm the terminating signals it actually registered. Called
+/// after those registrations and before the socket binds, so "the socket path exists" still implies
+/// "a teardown owner is armed".
+///
+/// Gated with `turn`, its only caller: the peer arm exists only under `live-transport`, so the
+/// default build must not carry an unused setter (`-D dead-code` is a fmt-clippy row).
+#[cfg(feature = "live-transport")]
+pub(crate) fn yield_termination_to_peer(sigint_registered: bool) {
+    PEER_OWNS_SIGTERM.store(true, Ordering::SeqCst);
+    if sigint_registered {
+        PEER_OWNS_SIGINT.store(true, Ordering::SeqCst);
+    }
+}
+
 /// #239: the **async-signal-safe** half — record which fatal signal arrived and return.
 ///
 /// The teardown cannot run HERE: [`detach_on_exit`] takes a lock and touches the filesystem, and a
@@ -407,9 +435,18 @@ pub(crate) fn install_shutdown_teardown() {
     let watcher = std::thread::spawn(|| loop {
         let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
-            detach_on_exit();
-            // Die OF the signal — but only after the node is stopped and the sentinel removed.
-            die_of_recorded_signal(sig);
+            // #329: a held session's peer arm owns SIGTERM/SIGINT — it runs the same teardown and
+            // exits 0/130, so re-raising here would race it and die OF the signal instead.
+            #[cfg(unix)]
+            let peer_owns = (sig == libc::SIGTERM && PEER_OWNS_SIGTERM.load(Ordering::SeqCst))
+                || (sig == libc::SIGINT && PEER_OWNS_SIGINT.load(Ordering::SeqCst));
+            #[cfg(not(unix))]
+            let peer_owns = false;
+            if !peer_owns {
+                detach_on_exit();
+                // Die OF the signal — but only after the node is stopped and the sentinel removed.
+                die_of_recorded_signal(sig);
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     });
