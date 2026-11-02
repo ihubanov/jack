@@ -35,6 +35,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,20 @@ const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 /// The capture's sampling window: "Output is sampled every ~5 seconds".
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a closing job waits for its pipe drains before taking the residue (#431).
+///
+/// A bound, not a `join()`: a descendant can outlive the script while still holding a pipe's write
+/// end, and joining that drain would stall the closing notification forever — the one wake the
+/// lead is guaranteed. On a normal exit the script's own write ends are closed, so its drains are
+/// one `read` returning 0 from finishing and this wait ends in microseconds; the deadline is only
+/// reached by a straggler, and it caps how late the terminal event can be by exactly this much.
+///
+/// 500 ms buys ~10x the slowest plausible scheduling delay for a drain thread that is merely
+/// behind, while leaving 9.5 s of headroom inside the 10 s bound every test here waits on. Waiting
+/// longer cannot rescue the descendant case at all — that drain never finishes — so a bigger
+/// number would only delay the close it cannot improve.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// One batch of output, or the script's exit — what a [`MonitorSink`] is handed.
 ///
@@ -377,10 +392,14 @@ impl Tool for MonitorTool {
         if let Some(err) = child.stderr.take() {
             pipes.push(Box::new(err));
         }
+        // The drains announce their own completion, so the sampler can wait for the *finish* rather
+        // than for the handles — joining is not an option (see `DRAIN_GRACE`).
+        let draining = Arc::new(AtomicUsize::new(pipes.len()));
         let mut readers = Vec::new();
         for mut pipe in pipes {
             let pending = Arc::clone(&pending);
             let log = Arc::clone(&log);
+            let draining = Arc::clone(&draining);
             readers.push(std::thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 loop {
@@ -404,6 +423,9 @@ impl Tool for MonitorTool {
                         }
                     }
                 }
+                // Published AFTER the last `push_str`, so a sampler that sees this at zero knows
+                // every byte read has already landed in `pending`.
+                draining.fetch_sub(1, Ordering::AcqRel);
             }));
         }
 
@@ -457,12 +479,23 @@ impl Tool for MonitorTool {
                     Err(_) => break MonitorExit::Exited(None),
                 }
             };
-            // The pipes are closed by now on a normal exit; the readers finish and their last
-            // bytes land in `pending`. Give them a bounded moment, then take whatever is there —
-            // a descendant still holding the pipe must not stall the closing notification.
-            for reader in readers {
-                let _ = reader;
+            // The script's exit is visible to `try_wait` before its drains have necessarily moved
+            // their last bytes into `pending`, so the residue must not be taken until they are
+            // done — otherwise the script's tail is dropped from the notification (the log file
+            // still has it, but the lead is never told).
+            //
+            // Bounded, deliberately, and NOT a `join()`: a descendant can keep a pipe's write end
+            // open past the script's exit, and then the drain blocks in `read` with no end in
+            // sight. Joining would hold the closing notification hostage to a process the job does
+            // not own — the #431 failure shape over again. The grace covers a drain that is merely
+            // one `read` behind; after it the residue is taken once and the job closes regardless.
+            let grace_deadline = Instant::now() + DRAIN_GRACE;
+            while draining.load(Ordering::Acquire) > 0 && Instant::now() < grace_deadline {
+                std::thread::sleep(Duration::from_millis(2));
             }
+            // Handles are dropped, not joined: the threads are unowned from here. A straggler still
+            // blocked in `read` exits when the pipe closes or when the process ends.
+            drop(readers);
             let window = take(&pending);
             #[cfg(unix)]
             crate::bash::untrack_group_of(child.id());
@@ -498,7 +531,8 @@ impl Tool for MonitorTool {
 /// Mint a job id. Unique per process without pulling in a uuid dependency: the clock plus a
 /// counter, in the same shape `Bash`'s background jobs use.
 fn next_job_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    // `Ordering` is the module-level import, shared with the drain counter.
+    use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let millis = std::time::SystemTime::now()
@@ -532,7 +566,10 @@ mod tests {
         }
 
         /// Block until a terminal event for the job has been recorded, or the bound expires.
-        fn wait_for_exit(&self, events: &Arc<Mutex<Vec<MonitorEvent>>>, bound: Duration) {
+        ///
+        /// Returns whether the terminal event was seen, so a caller asserts on that instead of
+        /// indexing a list that may still be empty and panicking out of bounds.
+        fn wait_for_exit(&self, events: &Arc<Mutex<Vec<MonitorEvent>>>, bound: Duration) -> bool {
             let deadline = Instant::now() + bound;
             loop {
                 if events
@@ -540,10 +577,10 @@ mod tests {
                     .map(|e| e.iter().any(|e| e.is_terminal()))
                     .unwrap_or(false)
                 {
-                    return;
+                    return true;
                 }
                 if Instant::now() >= deadline {
-                    return;
+                    return false;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -642,18 +679,36 @@ mod tests {
         );
 
         let recorder = Recorder::new(dir.clone()).0;
-        recorder.wait_for_exit(&events, Duration::from_secs(10));
+        let closed = recorder.wait_for_exit(&events, Duration::from_secs(10));
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
-        assert_eq!(
-            recorded.len(),
-            2,
-            "one window per line, then the exit: {recorded:?}"
-        );
-        assert_eq!(recorded[1].exit, Some(MonitorExit::Exited(Some(0))));
-        assert!(
-            recorded[1].output.contains("SECOND") || recorded[0].output.contains("SECOND"),
-            "the second line must be delivered: {recorded:?}"
-        );
+        assert!(closed, "no terminal event within 10s: {recorded:?}");
+        // The contract is the sequence, not how many windows it took. The number of mid-stream
+        // windows is the sampler's phase — a 50 ms interval against a ~1 s gap can put FIRST in
+        // one window or in two — so the count is deliberately not asserted.
+        let terminals = recorded.iter().filter(|event| event.is_terminal()).count();
+        assert_eq!(terminals, 1, "one terminal event: {recorded:?}");
+        // The sink appends in call order, so the LAST recorded event being the terminal one is
+        // what says nothing arrived after the close.
+        let terminal = recorded.last().expect("a terminal event");
+        assert!(terminal.is_terminal(), "last must close: {recorded:?}");
+        assert_eq!(terminal.exit, Some(MonitorExit::Exited(Some(0))));
+        // Each line is delivered exactly once across every window and the terminal event. The
+        // concatenation is the stream, because the sink appends in call order.
+        //
+        // Concatenating rather than matching per event is deliberate. A line may land in a
+        // mid-stream window or in the terminal event's residue — both are fine, that is the
+        // sampler's phase — and a single read could in principle split one across a boundary,
+        // which a per-event `contains` would call lost. "Exactly once in the stream" accepts all
+        // of those and rejects the two real failures: the tail-take race this test exists to
+        // catch drops SECOND entirely (count 0), and a double-take would repeat it (count 2).
+        let mut delivered = String::new();
+        for event in &recorded {
+            delivered.push_str(&event.output);
+        }
+        let firsts = delivered.matches("FIRST").count();
+        let seconds = delivered.matches("SECOND").count();
+        assert_eq!(firsts, 1, "FIRST exactly once: {recorded:?}");
+        assert_eq!(seconds, 1, "SECOND exactly once: {recorded:?}");
     }
 
     /// The script's whole output is written to the path the tool result names, so the lead can
@@ -678,9 +733,10 @@ mod tests {
             .as_str()
             .expect("outputPath")
             .to_string();
-        Recorder::new(dir.clone())
+        let closed = Recorder::new(dir.clone())
             .0
             .wait_for_exit(&events, Duration::from_secs(10));
+        assert!(closed, "no terminal event arrived within 10s");
         let text = std::fs::read_to_string(&path).expect("the log file is written");
         assert!(text.contains("LOGGED-LINE"), "log was {text:?}");
     }
@@ -707,9 +763,10 @@ mod tests {
         else {
             panic!("expected the call to be accepted");
         };
-        Recorder::new(dir.clone())
+        let closed = Recorder::new(dir.clone())
             .0
             .wait_for_exit(&events, Duration::from_secs(10));
+        assert!(closed, "the timed-out job must still close");
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
         let last = recorded.last().expect("a terminal event");
         assert_eq!(last.exit, Some(MonitorExit::TimedOut(1)));
