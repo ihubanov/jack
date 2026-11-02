@@ -701,6 +701,17 @@ impl SageSurface {
             status_word(outcome.status()),
             outcome.envelope().recall_mode
         ));
+        // #436: "via hybrid" says which LANE served the call, not whether its reranker did. The
+        // node answers with neither a score nor a flag, so the only witness is the reranker
+        // itself — re-score the records it returned and check the order. Only under `--debug`:
+        // it costs one rerank call of K documents.
+        if outcome.status() == RecallStatus::Records
+            && outcome.envelope().recall_mode == jack_sage::RECALL_MODE_HYBRID
+        {
+            if let Some(line) = rerank_evidence(query, outcome.envelope()) {
+                jack_provider::debug::log(&line);
+            }
+        }
         Ok(outcome)
     }
 
@@ -1712,6 +1723,62 @@ pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
     }
 }
 
+/// #436: measured evidence that THIS recall was reordered by the node's reranker — or that it was
+/// not — as one `--debug` line. `None` when there is nothing to check: no local reranker recorded
+/// for this node, no records, or a record with no text to score.
+///
+/// The pinned node's hybrid path sorts its candidate pool by the reranker's scores and returns the
+/// top-K in that order, and its response carries neither a score nor a flag, so re-scoring the
+/// returned records against the same query is the only witness a client can take. `--debug` only:
+/// it costs one rerank call of K documents.
+fn rerank_evidence(query: &str, envelope: &jack_sage::RecallEnvelope) -> Option<String> {
+    if !jack_provider::debug::enabled() {
+        return None;
+    }
+    let (url, model) = crate::sage_node::rerank_endpoint()?;
+    let documents: Vec<&str> = envelope
+        .memories
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    if documents.is_empty() || documents.iter().any(|d| d.trim().is_empty()) {
+        return None;
+    }
+    match jack_sage::rerank_server::score_documents(&url, &model, query, &documents) {
+        Ok(scores) => {
+            let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let last = scores.iter().copied().fold(f32::INFINITY, f32::min);
+            if is_reranked_order(&scores) {
+                Some(format!(
+                    "jack-rerank-evidence: the {} returned record(s) are in the reranker's own \
+                     order (top {top:.3}, last {last:.3}) — this recall WAS reranked",
+                    scores.len()
+                ))
+            } else {
+                Some(format!(
+                    "jack-rerank-evidence: the {} returned record(s) are NOT in the reranker's \
+                     own order (top {top:.3}, last {last:.3}) — the recall kept RRF order, the \
+                     node did not rerank it (a failed or timed-out rerank keeps RRF silently)",
+                    scores.len()
+                ))
+            }
+        }
+        Err(reason) => Some(format!(
+            "jack-rerank-evidence: the reranker at {url} did not answer the check ({reason}) — \
+             whether this recall was reranked is UNVERIFIED"
+        )),
+    }
+}
+
+/// Whether `scores`, in the order the node served its records, is already the reranker's
+/// descending order. The sort is stable, so a tie keeps the served order — the node's own
+/// `sort.SliceStable` does the same, and a tie must never read as a mismatch.
+fn is_reranked_order(scores: &[f32]) -> bool {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    order.iter().enumerate().all(|(rank, idx)| rank == *idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1798,6 +1865,37 @@ mod tests {
     /// is against the observed route, never an invented one. It compiles against the pre-change
     /// tree (it uses only `register_with`/`ToolSet::get`/`Tool::call`), so the before-state is a
     /// real RED.
+    /// #436: the evidence check has to say YES only for the reranker's own descending order, and a
+    /// TIE must not read as a mismatch — the node sorts stably, so equal scores keep the served
+    /// order and are still "reranked".
+    #[test]
+    fn rerank_evidence_accepts_only_the_descending_order_and_keeps_ties() {
+        assert!(
+            is_reranked_order(&[2.0, -1.0, -9.5]),
+            "descending is reranked"
+        );
+        assert!(
+            !is_reranked_order(&[2.0, -9.5, -1.0]),
+            "a swap against the reranker's scores is RRF order, not a rerank"
+        );
+        assert!(
+            is_reranked_order(&[2.0, 2.0, -1.0]),
+            "a tie keeps the served order"
+        );
+        assert!(
+            !is_reranked_order(&[-1.0, 2.0]),
+            "an inverted pair whose first is lower is never the reranker's order"
+        );
+        assert!(
+            is_reranked_order(&[0.5]),
+            "one record is trivially in order"
+        );
+        assert!(
+            is_reranked_order(&[]),
+            "no records is nothing to contradict"
+        );
+    }
+
     #[test]
     fn sage_recall_is_a_model_tool_and_returns_the_node_answer() {
         use std::io::Write;

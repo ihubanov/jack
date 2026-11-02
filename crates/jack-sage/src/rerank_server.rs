@@ -46,6 +46,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// rerank quickly or is still loading, and the caller's own startup timeout bounds the retries.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Budget for the per-recall evidence call ([`score_documents`]). It runs on the recall path under
+/// `--debug`, so it is generous enough for a CPU-tier ten-document call and still bounded: a
+/// reranker that cannot answer this in the budget has nothing to say about the recall either.
+const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// The fixed query the readiness probe scores, constant so every tier is asked the SAME question.
 const PROBE_QUERY: &str = "jack rerank tier probe";
 
@@ -236,6 +241,40 @@ impl RerankProbe for HttpRerankProbe {
     }
 }
 
+/// Score arbitrary `documents` against `query` on the node's reranker — the exact call shape the
+/// node's hybrid path makes (#436).
+///
+/// This exists so a caller can CHECK a served recall instead of assuming one: the pinned node
+/// sorts its candidate pool by these scores and returns the top-K in that order, and its response
+/// carries neither a score nor a flag (`applyReranker` returns records only; `MemoryResult` has no
+/// similarity field). Re-scoring the returned records against the same query therefore reproduces
+/// the served order if and only if the reranker ran. The scores are raw logits; only their order
+/// is meaningful here.
+///
+/// # Errors
+///
+/// Any transport or protocol failure, as a human-readable string.
+pub fn score_documents(
+    base_url: &str,
+    model: &str,
+    query: &str,
+    documents: &[&str],
+) -> Result<Vec<f32>, String> {
+    let url = format!("{}/v1/rerank", base_url.trim_end_matches('/'));
+    let body = serde_json::to_vec(&json!({
+        "model": model,
+        "query": query,
+        "documents": documents,
+    }))
+    .map_err(|e| format!("encode rerank call: {e}"))?;
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let response = http::request_timeout(&url, "POST", &headers, &body, EVIDENCE_TIMEOUT)?;
+    if response.status != 200 {
+        return Err(format!("HTTP {} from the reranker", response.status));
+    }
+    decode_scores_n(&response.body, documents.len())
+}
+
 /// Read `results[{index, relevance_score}]` from a llama.cpp rerank body and require a sane set:
 /// one **finite** score for every document position.
 ///
@@ -249,13 +288,18 @@ impl RerankProbe for HttpRerankProbe {
 /// A server in the wrong dialect tends to answer 200 with an embedding-shaped body; that decodes
 /// to "no `results` array" and is rejected here rather than accepted as a zero-scored pass.
 fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
+    decode_scores_n(body, PROBE_DOCUMENTS.len())
+}
+
+/// [`decode_scores`] for a caller that sent `expected` documents instead of the probe pair.
+fn decode_scores_n(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
     let parsed: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("malformed /v1/rerank response: {e}"))?;
     let results = parsed
         .get("results")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "response had no `results` array (wrong rerank dialect?)".to_string())?;
-    let mut scores = vec![f32::NAN; PROBE_DOCUMENTS.len()];
+    let mut scores = vec![f32::NAN; expected];
     for item in results {
         let index =
             item.get("index")
@@ -691,6 +735,30 @@ mod tests {
             .expect("stub answers");
         assert_eq!(scores.len(), 2);
         assert!(scores[0] > scores[1]);
+    }
+
+    #[test]
+    fn score_documents_scores_every_document_of_the_call() {
+        // The evidence call sends the node's RETURNED records, not the probe pair: the decoder has
+        // to size itself from the request, or a 5-document check would decode against 2 and fail.
+        let url = serve_once(
+            r#"{"results":[{"index":0,"relevance_score":2.0},
+                            {"index":1,"relevance_score":-1.5},
+                            {"index":2,"relevance_score":0.25}]}"#,
+        );
+        let docs = ["a record", "another record", "a third record"];
+        let scores =
+            score_documents(&url, MODEL_NAME, "jack rerank evidence", &docs).expect("stub answers");
+        assert_eq!(scores, vec![2.0, -1.5, 0.25]);
+
+        // A server that answers fewer documents than were sent must reject the whole check: a
+        // partial answer cannot confirm an ordering.
+        let short = serve_once(r#"{"results":[{"index":0,"relevance_score":2.0}]}"#);
+        let err = score_documents(&short, MODEL_NAME, "jack rerank evidence", &docs).unwrap_err();
+        assert!(
+            err.contains("no score was returned for document 1"),
+            "{err}"
+        );
     }
 
     fn unique_scratch(tag: &str) -> PathBuf {

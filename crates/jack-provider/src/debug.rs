@@ -62,6 +62,15 @@ pub fn install(sink: Arc<dyn DebugSink>) -> bool {
     SINK.set(sink).is_ok()
 }
 
+/// Whether a debug sink is installed — i.e. whether [`log`] would write anything.
+///
+/// Callers that must PAY for a diagnostic (an extra network call, a probe) check this first: a
+/// line nobody can see is not worth the work that produces it.
+#[must_use]
+pub fn enabled() -> bool {
+    SINK.get().is_some()
+}
+
 /// Write one diagnostic line to the installed sink, or do nothing when debug mode is off.
 ///
 /// Never fails the caller: no sink means a no-op, and the installed sink owns swallowing its own
