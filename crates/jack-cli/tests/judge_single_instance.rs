@@ -23,8 +23,10 @@
 //!   Ollama: it is the device's, shared with every node on it, and SAGE owns its lifecycle.
 //!
 //! Stand-ins only: `sage-gui` is a python HTTP listener that answers the dashboard routes this
-//! feature uses and HOLDS every other connection (so a `--dump-tasks` run stays attached); the
-//! route log is the witness for what was asked. No model, no Ollama, no network.
+//! feature uses and HOLDS every other connection (so a `--dump-tasks` run stays attached); a
+//! loopback OpenAI-compatible embedder stands in for the semantic tier, because #448 deliberately
+//! skips judge/reranker provisioning when no tier answered; the route log is the witness for what
+//! was asked. No model, no Ollama, no network.
 
 mod common;
 
@@ -183,6 +185,62 @@ with open(os.environ["JUDGE_TEST_LAUNCH_RECORD"], "a") as f:
 sys.exit(1)
 "#;
 
+/// A remote embedding stand-in (#448). Provisioning is now skipped when the embed record says no
+/// semantic tier answered, and an integration install has no local engine — so a test that
+/// exercises provisioning MUST supply a tier, or it measures the keyword-only path instead. This
+/// answers the 1536-dim OpenAI probe and records the hit.
+const FAKE_EMBED: &str = r#"#!/usr/bin/env python3
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+hits = os.environ["JUDGE_TEST_EMBED_HITS"]
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with open(hits, "a") as f:
+            f.write("hit\n")
+        body = json.dumps({"data": [{"embedding": [0.0] * 1536}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(os.environ["JUDGE_TEST_EMBED_PORT"], "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+"#;
+
+/// Start [`FAKE_EMBED`] and return `(child, full /v1/embeddings URL)` once it publishes its port.
+fn start_remote_embedder(dir: &Path) -> (Child, String) {
+    let bin = write_executable(&dir.join("remote-embedder"), FAKE_EMBED);
+    let port_file = dir.join("embed.port");
+    let mut child = Command::new(&bin)
+        .env("JUDGE_TEST_EMBED_PORT", &port_file)
+        .env("JUDGE_TEST_EMBED_HITS", dir.join("embed.hits"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the remote embedder stand-in");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(port) = std::fs::read_to_string(&port_file) {
+            if let Ok(port) = port.trim().parse::<u16>() {
+                return (child, format!("http://127.0.0.1:{port}/v1/embeddings"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    reap(&mut child);
+    panic!("the remote embedder stand-in never published its port");
+}
+
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("jack436-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -215,7 +273,17 @@ fn count(path: &Path, want: &str) -> usize {
 /// A `jack` invocation with a clean environment, an isolated HOME/data root and a readable 32-byte
 /// agent key (the live transport rejects any other seed length before dialing the node). Mirrors
 /// `embed_tier_wiring.rs` so this file measures the SAME entry path.
-fn base_command(dir: &Path, stderr_name: &str, routes: &Path, env_record: &Path) -> Command {
+///
+/// `embed_url` is the remote stand-in's `/v1/embeddings` endpoint: the measured semantic tier that
+/// keeps provisioning enabled (#448). Without it this install is keyword-only and the gate is
+/// deliberately never provisioned, which is a different feature.
+fn base_command(
+    dir: &Path,
+    stderr_name: &str,
+    routes: &Path,
+    env_record: &Path,
+    embed_url: &str,
+) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -226,6 +294,8 @@ fn base_command(dir: &Path, stderr_name: &str, routes: &Path, env_record: &Path)
         .env("HOME", dir)
         .env(jack_config::CONFIG_DIR_KEYS[0], dir)
         .env("JACK_SAGE_BIN", dir.join("sage-gui"))
+        // #448: a measured semantic tier, so the no-tier provisioning skip cannot mask this test.
+        .env("JACK_EMBED_URL", embed_url)
         // The ruling's opt-in: the gate is on for this test only.
         .env("JACK_SAGE_MEMORY_GATE", "1")
         // A launch environment that still carries route (b)'s judge service. Jack must remove
@@ -384,11 +454,14 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let launches = dir.join("judge-launches.txt");
+    // #448: a real semantic tier. Provisioning is skipped when no tier answered, so without this
+    // the gate would never be built and the assertions below would be measuring the skip.
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
 
     // 1. Jack A starts the node. The managed runtime is absent on the first status read, so A asks
     //    for install + start ONCE and restarts the node (SAGE builds its judge at boot).
     let mut jack_a = {
-        let mut cmd = base_command(&dir, "jack-a.err", &routes, &env_record);
+        let mut cmd = base_command(&dir, "jack-a.err", &routes, &env_record, &embed_url);
         cmd.spawn().expect("spawn jack A")
     };
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack_a], 1, &["jack-a.err"]);
@@ -472,7 +545,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
 
     // 2. Jack B attaches beside A, to the SAME node.
     let mut jack_b = {
-        let mut cmd = base_command(&dir, "jack-b.err", &routes, &env_record);
+        let mut cmd = base_command(&dir, "jack-b.err", &routes, &env_record, &embed_url);
         cmd.spawn().expect("spawn jack B")
     };
     let snap_b = wait_attached_with_judge(
@@ -551,5 +624,6 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
         "teardown must not start a judge process either (SAGE owns the managed runtime)"
     );
 
+    reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
