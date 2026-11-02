@@ -458,6 +458,7 @@ mod tests {
         // The pin makes the loop non-vacuous and makes a registration change deliberate.
         let advertised: Vec<&str> = set.names().collect();
         let mut expected_names = vec![
+            "AskUserQuestion",
             "Bash",
             "Edit",
             "ExitPlanMode",

@@ -198,6 +198,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
 

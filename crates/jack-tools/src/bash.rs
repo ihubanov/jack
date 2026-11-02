@@ -929,6 +929,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
     /// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child
@@ -1177,6 +1178,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
@@ -1272,6 +1274,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         };
         // A command whose side effect is visible, so "refused" cannot be confused with "ran".
         let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
@@ -1336,6 +1339,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: Some(sinks.clone()),
+            interviewer: None,
         };
         (sinks, ctx)
     }
@@ -1351,6 +1355,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         };
         let marker =
             std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));

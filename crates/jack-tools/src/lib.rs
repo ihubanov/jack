@@ -155,6 +155,15 @@ pub struct ToolContext {
     /// session has no supervision seam (a test, an embedder, a spawn with no registry), so the
     /// tool refuses a background request instead of running it synchronously and lying about it.
     pub background: Option<Arc<dyn BackgroundShells>>,
+    /// The human this session can ask (#431), or `None` when nobody can be reached.
+    ///
+    /// `AskUserQuestion` is the one built-in whose whole job is an interaction, and a tool cannot
+    /// reach a terminal. This is the seam: the **caller** installs an
+    /// [`ask_user_question::Interviewer`] when a human is on the end of a keystroke, and leaves it
+    /// `None` on `-p`, in tests, and in a child with no terminal — which is exactly when the tool
+    /// refuses. Same shape as [`Self::output`]: interaction wiring the tool may *use*, never policy
+    /// (whether the call is allowed stays with `jack-perm`).
+    pub interviewer: Option<ask_user_question::Interviewer>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -204,6 +213,21 @@ impl ToolContext {
         let target = canonical_or_self(path);
         self.readable_roots()
             .any(|root| target.starts_with(canonical_or_self(root)))
+    }
+    /// Install the human this session can ask (#431), returning `self` for builder chains.
+    ///
+    /// The caller owns this, the way it owns [`Self::output`]: a runner with a terminal wires an
+    /// asker, every other runner leaves the field `None`.
+    #[must_use]
+    pub fn with_interviewer(mut self, interviewer: Option<ask_user_question::Interviewer>) -> Self {
+        self.interviewer = interviewer;
+        self
+    }
+
+    /// The human this session can ask, if any.
+    #[must_use]
+    pub fn interviewer(&self) -> Option<ask_user_question::Interviewer> {
+        self.interviewer.clone()
     }
 }
 
@@ -384,6 +408,7 @@ impl ToolSet {
     }
 }
 
+mod ask_user_question;
 mod bash;
 mod deferred;
 pub mod description;
@@ -406,6 +431,7 @@ mod webfetch;
 mod websearch;
 mod write;
 
+pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};
 #[cfg(unix)]
 pub use bash::kill_live_children;
 pub use bash::stop_shell_group;
@@ -500,6 +526,10 @@ pub fn default_set_with_history_in(
     // `ToolSet::register` is a replace). So `--dump-tools` and a subagent see the tool, and the
     // two live launches see the same name wired to a real surface.
     set.register(Arc::new(MonitorTool::unwired()));
+    // #431: the interactive question producer. Its call refuses unless the caller installed an
+    // `Asker` on the context, so registering it is safe on every path — and necessary, because
+    // `jack-core`'s prompt copy and `ExitPlanMode`'s description both tell the model to use it.
+    set.register(Arc::new(AskUserQuestion::new()));
     set
 }
 
@@ -544,6 +574,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         }
     }
 
@@ -602,6 +633,7 @@ mod tests {
             allowed_roots: Vec::new(),
             output: None,
             background: None,
+            interviewer: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(
