@@ -1075,12 +1075,18 @@ async fn prepare(
         crate::surface::advertised_tool_definitions(&set, denied.removed());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
+    let mut mcp_sessions: Vec<Arc<ServerSession>> = Vec::new();
     let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
-        Some(cfg) => connect_mcp_servers(cfg).await.map_err(|msg| {
-            eprintln!("error: --mcp-config: {msg}");
-            ExitCode::from(1)
-        })?,
+        Some(cfg) => {
+            let connected = connect_mcp_servers(cfg).await.map_err(|msg| {
+                eprintln!("error: --mcp-config: {msg}");
+                ExitCode::from(1)
+            })?;
+            // #431: marked mutable here so the built-in round below can append to it too.
+            mcp_sessions.extend(connected.sessions);
+            (connected.tools, connected.defs, connected.instructions)
+        }
     };
     // #315: the built-in roster. `Default` offers its descriptors and starts nothing; a
     // user-configured `mcpServers.squire` replaces the launch and connects eagerly like any other
@@ -1094,13 +1100,14 @@ async fn prepare(
             let mut servers = serde_json::Map::new();
             servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
             let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
-            let (tools_, defs, instructions) = connect_mcp_servers(&cfg).await.map_err(|msg| {
+            let connected = connect_mcp_servers(&cfg).await.map_err(|msg| {
                 eprintln!("error: mcpServers.squire: {msg}");
                 ExitCode::from(1)
             })?;
-            mcp_tools.extend(tools_);
-            mcp_defs.extend(defs);
-            mcp_instructions.extend(instructions);
+            mcp_tools.extend(connected.tools);
+            mcp_defs.extend(connected.defs);
+            mcp_instructions.extend(connected.instructions);
+            mcp_sessions.extend(connected.sessions);
         }
         crate::builtin_mcp::Setting::Default => {
             let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
@@ -1115,6 +1122,26 @@ async fn prepare(
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
     tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
+    // #431: the MCP resource tools, registered only when a server actually connected — with none,
+    // `resources_tool_set` is empty and the model is never offered a tool that can only say it has
+    // nothing to read. Their definitions join the catalogue the same way a bridged tool's do, so
+    // they are selectable, deferrable and removable exactly like the rest.
+    if !mcp_sessions.is_empty() {
+        let resource_set =
+            jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(mcp_sessions)));
+        for name in resource_set.names() {
+            if let Some(tool) = resource_set.get(name) {
+                mcp_defs.push(ToolDefinition {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    input_schema: tool.schema(),
+                });
+                set.register(tool);
+            }
+        }
+        crate::surface::without_removed(&mut mcp_defs, denied.removed());
+        tools.extend(mcp_defs.iter().cloned());
+    }
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
     // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.
@@ -1623,6 +1650,22 @@ fn emit_turn(
 /// MCP tools bridged into the loop, held for dispatch by name.
 pub(crate) type McpTools = Vec<Arc<jack_mcp::McpTool>>;
 
+/// What a `--mcp-config` connection round hands back.
+///
+/// `sessions` is what the MCP **resource** tools read through (#431): the bridged tools are
+/// per-tool, but a resource belongs to a server, so the resource tools need the servers. Shared as
+/// `Arc`s so one handshake serves both.
+pub(crate) struct McpConnected {
+    /// The bridged tools, one per advertised tool.
+    pub tools: McpTools,
+    /// Their model-facing definitions.
+    pub defs: Vec<ToolDefinition>,
+    /// The instructions of the servers that actually connected (P-16).
+    pub instructions: Vec<jack_core::prompt::McpInstructions>,
+    /// The connected servers themselves, for the resource tools (#431).
+    pub sessions: Vec<Arc<ServerSession>>,
+}
+
 /// Connect every server in the `--mcp-config` value and collect their bridged tools + defs, **plus**
 /// the instructions supplied by the servers that **actually connected** (P-16).
 ///
@@ -1630,41 +1673,41 @@ pub(crate) type McpTools = Vec<Arc<jack_mcp::McpTool>>;
 /// to connect is warned about and skipped (it does not abort the run), matching §4's per-server
 /// `failed` status — and, crucially, it is **absent** from the returned instruction list, so a dead
 /// server is never advertised to the model as available.
-pub(crate) async fn connect_mcp_servers(
-    cfg: &str,
-) -> Result<
-    (
-        McpTools,
-        Vec<ToolDefinition>,
-        Vec<jack_core::prompt::McpInstructions>,
-    ),
-    String,
-> {
+pub(crate) async fn connect_mcp_servers(cfg: &str) -> Result<McpConnected, String> {
     let servers = load_mcp_servers(cfg)?;
     let mut tools: McpTools = Vec::new();
     let mut defs: Vec<ToolDefinition> = Vec::new();
     let mut instructions: Vec<jack_core::prompt::McpInstructions> = Vec::new();
+    let mut sessions: Vec<Arc<ServerSession>> = Vec::new();
     for server in servers {
         match spawn_and_connect(&server).await {
             Ok(session) => {
-                for tool in session.tools {
+                let session = Arc::new(session);
+                for tool in &session.tools {
                     defs.push(ToolDefinition {
                         name: tool.name().to_string(),
                         description: tool.description().to_string(),
                         input_schema: tool.schema(),
                     });
-                    tools.push(Arc::new(tool));
+                    tools.push(Arc::new(tool.clone()));
                 }
                 // P-16: only a CONNECTED server reaches here, so only its instructions are kept.
                 instructions.push(jack_core::prompt::McpInstructions {
-                    name: session.name,
-                    instructions: session.instructions,
+                    name: session.name.clone(),
+                    instructions: session.instructions.clone(),
                 });
+                // #431: the session outlives the round so the resource tools can reach it.
+                sessions.push(Arc::clone(&session));
             }
             Err(err) => eprintln!("warning: MCP server `{}` unavailable: {err}", server.name),
         }
     }
-    Ok((tools, defs, instructions))
+    Ok(McpConnected {
+        tools,
+        defs,
+        instructions,
+        sessions,
+    })
 }
 
 /// Parse the `mcpServers` map and map each `name → entry` to a [`McpServerConfig`] (#55 —

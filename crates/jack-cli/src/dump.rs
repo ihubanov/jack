@@ -694,7 +694,7 @@ pub async fn dump_system_prompt(
     let connected_mcp = match mcp_config {
         None => Vec::new(),
         Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok((_, _, instructions)) => instructions,
+            Ok(connected) => connected.instructions,
             Err(msg) => {
                 eprintln!("error: --mcp-config: {msg}");
                 return ExitCode::from(2);

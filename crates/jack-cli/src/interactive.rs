@@ -706,10 +706,15 @@ pub async fn run_interactive(
     ));
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
+    // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
+    let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
     let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok(triple) => triple,
+            Ok(connected) => {
+                mcp_sessions.extend(connected.sessions);
+                (connected.tools, connected.defs, connected.instructions)
+            }
             Err(msg) => {
                 eprintln!("error: --mcp-config: {msg}");
                 return ExitCode::from(1);
@@ -727,10 +732,11 @@ pub async fn run_interactive(
             servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
             let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
             match crate::turn::connect_mcp_servers(&cfg).await {
-                Ok((servers, defs, instructions)) => {
-                    mcp_tools.extend(servers);
-                    mcp_defs.extend(defs);
-                    mcp_instructions.extend(instructions);
+                Ok(connected) => {
+                    mcp_tools.extend(connected.tools);
+                    mcp_defs.extend(connected.defs);
+                    mcp_instructions.extend(connected.instructions);
+                    mcp_sessions.extend(connected.sessions);
                 }
                 Err(msg) => {
                     eprintln!("error: mcpServers.squire: {msg}");
@@ -748,6 +754,27 @@ pub async fn run_interactive(
     crate::surface::without_removed(&mut mcp_defs, denied.removed());
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
     tools.extend(builtin_defs.iter().cloned());
+    tools.extend(mcp_defs.iter().cloned());
+    // #431: the MCP resource tools, present only when a server actually connected. Registered into
+    // the set (so dispatch reaches them through the runtime) and advertised with the catalogue.
+    let resource_tools = if mcp_sessions.is_empty() {
+        jack_tools::ToolSet::new()
+    } else {
+        jack_tools::resources_tool_set(Arc::new(jack_mcp::SessionServers::new(
+            mcp_sessions.clone(),
+        )))
+    };
+    for name in resource_tools.names() {
+        if let Some(tool) = resource_tools.get(name) {
+            mcp_defs.push(ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.schema(),
+            });
+            set.register(tool);
+        }
+    }
+    crate::surface::without_removed(&mut mcp_defs, denied.removed());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
