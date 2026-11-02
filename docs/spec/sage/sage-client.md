@@ -203,23 +203,53 @@ The banner: *"board curator ON — a Stop sub-agent reconciles the SAGE kanban w
 `idempotency_key` makes creation permanent-idempotent). Observed live: `sage_backlog` returns
 **only tasks assigned to the calling agent id** — unassigned and other agents' work is never returned.
 
-**The task write is on the agent-signed wire** (#382). Create is a `POST /v1/memory/submit` with
-`memory_type:"task"` and `task_status:"planned"`; advance is a signed
-`PUT /v1/memory/{memory_id}/task-status` with `{"task_status": "<status>"}`. These are the calls the
-bundled node's own `sage-gui mcp` server makes. The dashboard's
-`PATCH/PUT /v1/dashboard/tasks/{id}/status` is operator-only (403 unauthenticated) and is **not**
+**Observed, historical background (#382; superseded by §5.1).** SAGE's own agent wire put the task
+write on `POST /v1/memory/submit` with `memory_type:"task"` and `task_status:"planned"`, and the
+advance on a signed `PUT /v1/memory/{memory_id}/task-status`. A node below `app-v23` refused a task
+submit that carried an `idempotency_key` (`409`, `app-v23-required`); a create retried without it.
+The dashboard's `PATCH/PUT /v1/dashboard/tasks/{id}/status` is operator-only (403) and was never
 the agent path.
 
-**The idempotency key is a node CAPABILITY, not a given.** A node below `app-v23` refuses a task
-submit that carries one: `409` with `title:"App-v23 required"` and
-`type:"https://sage.dev/errors/app-v23-required"` (a fresh node is below v23 until it climbs).
-Nothing is signed or committed by that refusal, so the create retries the identical body **without**
-the key and states the degradation in its result (`idempotency: "unavailable: SAGE node below
-app-v23"`). A create that had to drop the key is **not** permanent-idempotent — the caller must not
-assume the #238 guarantee on such a node.
+### 5.1 #436 — tasks live in Jack's own store, not SAGE memory
+
+Operator ruling, 2026-11-02: **Jack keeps its tasks in its own store, not SAGE memory**, so SAGE's
+managed judge (which judges every memory domain, including `memory_type:"task"`) never sees them;
+the judge can then be default-on for the rest. Jack also stops writing lifecycle noise (see §5.2).
+
+The client surface is unchanged — `sage_backlog` and `sage_task` keep their names, schemas, ids and
+status words (`planned`/`in_progress`/`done`/`dropped`) — but the transport is local:
+
+- **Store:** `jack-tasks::LocalTaskStore`, one JSON document at
+  `<config-home>/tasks/local-tasks.json`. Rows carry the same keys the board read returned
+  (`memory_id`, `content`, `task_status`, `domain_tag`, `idempotency_key`), plus `source` and
+  `created_at`. Writes go through a sibling temp file and a rename.
+- **Reads served locally:** create, advance/status, list/board (`sage_backlog` and
+  `Hooks::curate`), and the harness's task-tier writes. `CliTransport` intercepts both task tools
+  before any `TransportMode`, so they work with a live, staging, or broken node; `--dump-tasks`
+  reads the same store.
+- **Idempotency:** a create is convergent on an agent-independent key derived from
+  `domain` + `content` (or an explicit `idempotency_key`), the same derivation #238 used.
+- **No wire writes:** `POST /v1/memory/submit` with `memory_type:"task"` and
+  `PUT /v1/memory/{id}/task-status` are **removed from `jack-sage`**. A task-tier submit is refused
+  before anything is signed or sent, so no code path can emit either call.
+- **Migration (one-time, idempotent):** at the first **live** session start the CLI reads the legacy
+  `GET /v1/memory/tasks` board once and imports rows the local store does not already know by
+  `memory_id` or `idempotency_key`, then writes
+  `<config-home>/tasks/migrated-from-sage.json`. Re-runs with the marker are no-ops; a failed read
+  leaves the marker absent so a later live session retries. The import itself also skips known
+  rows, so deleting the marker cannot duplicate a task.
 
 **Not reproduced:** the **curator sub-agent's** invocation cadence/decision logic (a Stop-hook
-sub-agent) — banner-described, not observed end-to-end.
+sub-agent) — banner-described, not observed end-to-end. `sage_reflect`/`sage_turn` remain on no
+captured route and fail loudly.
+
+### 5.2 #436 — lifecycle noise is filtered before the submit
+
+The harness's turn-end observation (`"Turn ended (…)"`, tag `turn-end`) and session-end
+observation (`"Session ended (…)"`, tag `session-end`) are lifecycle-only records. Jack now drops
+them **before** the submit, mirroring SAGE's own `isLowValueObservation`
+(`jack_core::memory::is_low_value_observation`); they never reach the node. Genuine observations
+and every fact still submit. Task-tier records are not filtered — they go to the local store.
 
 ---
 
@@ -299,7 +329,8 @@ Other endpoints seen on the same wire (context warming / writes, not the recall 
 /v1/memory/list?domain=…&limit=…&offset=…&provider=beast-sage&sort=newest&status=committed` (paged),
 `GET /v1/dashboard/settings/{recall,memory-mode,boot-instructions}`, `GET /v1/embed/info`,
 `POST /v1/memory/submit`, `POST /v1/memory/links`, `POST /v1/memory/pre-validate`, `PUT
-/v1/memory/{memory_id}/task-status` (the agent-signed task advance, #382); `GET
+/v1/memory/{memory_id}/task-status` (the observed agent-signed task advance, #382 — Jack no longer
+calls it, #436 §5.1); `GET
 /v1/dashboard/health` is operator-only. Fixtures: `beast/sage-recall-wire.json` (shapes) +
 `beast/sage-recall-wire.log` (raw bytes).
 

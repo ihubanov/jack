@@ -281,6 +281,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-tasks/src/lib.rs"
+        },
+        {
           "name": "JACK_CONTEXT_WINDOW",
           "path": "crates/jack-core/src/dynmem.rs"
         },
@@ -764,7 +768,7 @@
           "path_deps": []
         },
         {
-          "description": "Jack's SAGE-backed task-board VIEW + a non-authoritative pending-write journal (operator ruling 143cabe; spec docs/spec/core/task-board.md, issue #175). NOT a store.",
+          "description": "Jack's authoritative LOCAL task store (#436) plus the legacy SAGE-board view/journal helpers (spec docs/spec/core/task-board.md, issues #175 and #436). Tasks live in Jack's own store, never in SAGE memory.",
           "features": [],
           "name": "jack-tasks",
           "path_deps": [
@@ -1050,7 +1054,7 @@
           "eager": false,
           "kind": "sage",
           "name": "sage_backlog",
-          "summary": "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with its status, content and id. Only the calling agent's tasks are returned — unassigned and other agents' work is never shown. Use it at the start of wor"
+          "summary": "List Jack's task board (a local store, not SAGE memory): the OPEN tasks, one line per task with its status, content and id. Use it at the start of work to pick up what you have been assigned, and before creating a task so you advance an exi"
         },
         {
           "eager": false,
@@ -1068,7 +1072,7 @@
           "eager": false,
           "kind": "sage",
           "name": "sage_task",
-          "summary": "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance an existing task's `status`. The result reports the task id and its new status. U"
+          "summary": "Create or update a task on Jack's local task board (tasks are never SAGE memories). Omit `memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); pass `memory_id` to advance an existing task's `status`. The r"
         },
         {
           "eager": false,

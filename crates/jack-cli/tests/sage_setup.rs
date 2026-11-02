@@ -207,10 +207,11 @@ fn fresh_setup_completes_with_zero_questions() {
         "the minted identity must be a 32-byte Ed25519 seed"
     );
 
-    // The LIVE transport answered: the empty board rendered (not the loud Broken fallback).
+    // #436: the board is LOCAL now, so a fresh home renders an honest empty board with no node
+    // read at all (and still not the loud Broken fallback).
     assert!(
-        stdout.contains("SAGE board: no tasks"),
-        "the empty board must be rendered through a live transport; stdout:\n{stdout}"
+        stdout.contains("Task board: no tasks"),
+        "the empty local board must be rendered; stdout:\n{stdout}"
     );
     let broken =
         stderr.contains("SAGE node unavailable") || stderr.contains("SAGE configuration error");

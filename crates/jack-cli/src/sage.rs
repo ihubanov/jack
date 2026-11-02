@@ -21,17 +21,15 @@
 //!   `POST /v1/embed` + `POST /v1/memory/hybrid` wire (falling open to `POST /v1/memory/query` on
 //!   a node without the hybrid route — #436 S1b), so it needs no write route at all. The hidden
 //!   `--sage-recall` CLI surface still exposes it for scripts.
-//! - **Kanban** (#140, re-aimed by #185) — the SAGE board client (`sage_backlog`/`sage_task`/
-//!   `sage_reflect`/`sage_turn`, spec §5/§1) is wired through this transport and **advertised to
-//!   the model**. #185 deleted the `is_kanban_tool` bypass that sent all four to a process-local
-//!   `KanbanStore`: a second task store violates the operator ruling `143cabe` (SAGE is the single
-//!   store, and a task is never deleted — it moves by status). Now all four route through
-//!   [`TransportMode`] to the node like every other SAGE tool: `sage_backlog` reads the observed
-//!   signed `GET /v1/memory/tasks`; `sage_task` creates through the observed `POST
-//!   /v1/memory/submit` (`memory_type:"task"`) and advances through the observed signed `PUT
-//!   /v1/memory/{id}/task-status` (#382, the same calls the bundled node's own MCP server makes).
-//!   `sage_reflect` and `sage_turn` remain on no captured route and fail **loudly** rather than
-//!   being invented. Per the operator's ruling
+//! - **Kanban** (#140, re-aimed by #185 and again by #436) — `sage_backlog`/`sage_task` are
+//!   **advertised to the model** and served by Jack's **own persisted task store**
+//!   (`jack-tasks`), never SAGE memory: SAGE's managed judge judges every memory domain, so a task
+//!   submitted through `POST /v1/memory/submit` would be judged like any other memory. The
+//!   `CliTransport` intercepts both tools in **every** mode, so the board is readable with no node
+//!   at all and no task submit/task-status request can be emitted. `sage_reflect` and `sage_turn`
+//!   remain on no captured route and fail **loudly** rather than being invented. One-time
+//!   migration of the legacy SAGE task rows runs at the first live session
+//!   (`docs/spec/sage/sage-client.md` §5). Per the operator's ruling
 //!   (`docs/operator-decisions.md`, commit `758b236`) the SAGE layer is **CORE/original** — plan
 //!   §2 does not apply. The curator *decision logic* (`jack-sage`'s `hooks.rs` reconcile pass) and
 //!   the node's assignment semantics remain **OPEN** — declared as non-coverage, not silently
@@ -65,7 +63,9 @@ use async_trait::async_trait;
 // themselves `live-transport`-gated), so it carries the same gate: the default build must not
 // carry a write path it cannot reach.
 #[cfg(feature = "live-transport")]
-use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit};
+use jack_core::memory::{
+    is_low_value_observation, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit,
+};
 use jack_sage::{
     BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallRequest, RecallStatus,
     ReflectRequest, RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest,
@@ -117,13 +117,11 @@ const REMEMBER_FACT_SCHEMA: &str = r#"{
 /// `ops/tool-descriptions-gate.py` cannot hold it. That absence is recorded here and in
 /// `docs/provenance/tools.md`; the text is pinned by the `sage.rs` tests below.
 pub(crate) const SAGE_BACKLOG_DESCRIPTION: &str = concat!(
-    "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with ",
-    "its status, content and id. Only the calling agent's tasks are returned — unassigned and ",
-    "other agents' work is never shown. Use it at the start of work to pick up what you have ",
-    "been assigned, and before creating a task so you advance an existing one instead of ",
-    "duplicating it. Do not use it to look for other agents' or unassigned work, or as a general ",
-    "memory search — use sage_recall for that. An empty board means no open tasks are assigned ",
-    "to you; it is not a failure."
+    "List Jack's task board (a local store, not SAGE memory): the OPEN tasks, one line per task ",
+    "with its status, content and id. Use it at the start of work to pick up what you have been ",
+    "assigned, and before creating a task so you advance an existing one instead of duplicating ",
+    "it. Do not use it as a general memory search — use sage_recall for that. An empty board ",
+    "means no open tasks; it is not a failure."
 );
 
 /// The `sage_backlog` input schema (spec §5: `domain`/`limit`/`offset`, all optional).
@@ -141,13 +139,14 @@ const SAGE_BACKLOG_SCHEMA: &str = r#"{
 /// The `sage_task` description (#415: an authored usage guide; no capture — see
 /// `SAGE_BACKLOG_DESCRIPTION` for the recorded decision and the pin).
 pub(crate) const SAGE_TASK_DESCRIPTION: &str = concat!(
-    "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` ",
-    "to make creation permanent-idempotent); pass `memory_id` to advance an existing task's ",
-    "`status`. The result reports the task id and its new status. Use it for a unit of work that ",
-    "outlives this turn: record it as `planned`, move it to `in_progress` when you start, and ",
-    "`done` when it lands. Do not use it for ephemeral in-turn steps (track those with the todo ",
-    "list), and never to delete work — a task is dropped by moving it to `dropped`, not removed. ",
-    "Read the board back with sage_backlog, and close the task with a fitness note via sage_reflect."
+    "Create or update a task on Jack's local task board (tasks are never SAGE memories). Omit ",
+    "`memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); ",
+    "pass `memory_id` to advance an existing task's `status`. The result reports the task id and ",
+    "its new status. Use it for a unit of work that outlives this turn: record it as `planned`, ",
+    "move it to `in_progress` when you start, and `done` when it lands. Do not use it for ",
+    "ephemeral in-turn steps (track those with the todo list), and never to delete work — a task ",
+    "is dropped by moving it to `dropped`, not removed. Read the board back with sage_backlog, ",
+    "and close the task with a fitness note via sage_reflect."
 );
 
 /// The `sage_task` input schema (spec §1/§5).
@@ -299,20 +298,20 @@ impl SageTransport for StagingTransport {
     }
 }
 
-// (The process-local `KanbanStore` that lived here was DELETED by #185: it was a second task
-// store — in-memory, process-local, never persisted, never sent to SAGE — which violates the
-// operator ruling `143cabe` (SAGE is the single store; a task is never deleted). All four kanban
-// tools now route through [`TransportMode`] to the node, and a board read with no reachable node
-// is a LOUD error, never a silent empty store.)
+// #436 (operator ruling, 2026-11-02) supersedes #185 for **tasks**: Jack keeps them in its own
+// persisted store, never in SAGE memory, so SAGE's managed judge never sees them. The task tools
+// are intercepted below and answered locally in EVERY transport mode; only recall and the two
+// uncaptured write tools still depend on the node.
 
 /// The transport selected for a CLI run: the offline staging surface, the live SAGE wire, or a
 /// loud configuration failure (the node is configured but no agent key is readable — #106).
 ///
-/// #185: there is **no** kanban store here. Every SAGE tool — including the four kanban tools —
-/// goes through [`TransportMode`] to the node, so an absent brain can never read as an empty board.
+/// #436: `tasks` is Jack's authoritative local task store. `sage_backlog`/`sage_task` are served
+/// from it before [`TransportMode`] is consulted, so an absent brain can never hide the board.
 #[derive(Debug, Clone)]
 struct CliTransport {
     mode: TransportMode,
+    tasks: Arc<jack_tasks::LocalTaskStore>,
 }
 
 /// The node-facing mode of a [`CliTransport`].
@@ -328,12 +327,96 @@ enum TransportMode {
 
 impl CliTransport {
     fn new(mode: TransportMode) -> Self {
-        Self { mode }
+        Self::with_store(mode, Arc::new(jack_tasks::LocalTaskStore::from_env()))
+    }
+
+    fn with_store(mode: TransportMode, tasks: Arc<jack_tasks::LocalTaskStore>) -> Self {
+        Self { mode, tasks }
     }
 
     /// Whether this transport can reach a node (used by the `--sage-board` honesty probe).
     fn is_live(&self) -> bool {
         matches!(self.mode, TransportMode::Live(_))
+    }
+
+    /// Jack's local task store (the harness's task-tier writes land here, #436).
+    #[cfg(feature = "live-transport")]
+    fn task_store(&self) -> &jack_tasks::LocalTaskStore {
+        &self.tasks
+    }
+
+    /// `sage_backlog` (#436): the board read, from the local store.
+    fn local_backlog(&self, input: &Value) -> Result<Value, SageError> {
+        let request: BacklogRequest =
+            serde_json::from_value(input.clone()).map_err(|err| SageError::Malformed {
+                tool: "sage_backlog".into(),
+                detail: err.to_string(),
+            })?;
+        let rows = self
+            .tasks
+            .list(request.domain.as_deref(), request.limit, request.offset)
+            .map_err(|err| SageError::Store(err.to_string()))?;
+        Ok(Value::Array(rows))
+    }
+
+    /// `sage_task` (#436): a create or a status advance, against the local store.
+    fn local_task(&self, input: &Value) -> Result<Value, SageError> {
+        let request: TaskRequest =
+            serde_json::from_value(input.clone()).map_err(|err| SageError::Malformed {
+                tool: "sage_task".into(),
+                detail: err.to_string(),
+            })?;
+        match (request.memory_id.as_deref(), request.status) {
+            (Some(memory_id), Some(status)) => self
+                .tasks
+                .advance(memory_id, task_status_word(status))
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => SageError::Rejected {
+                        tool: "sage_task".into(),
+                        detail: err.to_string(),
+                    },
+                    _ => SageError::Store(err.to_string()),
+                }),
+            (Some(_), None) => Err(SageError::Malformed {
+                tool: "sage_task".into(),
+                detail: "`memory_id` given without `status`; pass the status to advance".into(),
+            }),
+            (None, _) => {
+                let content = request
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|content| !content.is_empty())
+                    .ok_or_else(|| SageError::Malformed {
+                        tool: "sage_task".into(),
+                        detail: "`content` is required to create a task".into(),
+                    })?;
+                self.tasks
+                    .create(
+                        content,
+                        request.domain.as_deref(),
+                        request.idempotency_key.as_deref(),
+                    )
+                    .map_err(|err| match err.kind() {
+                        std::io::ErrorKind::InvalidInput => SageError::Malformed {
+                            tool: "sage_task".into(),
+                            detail: err.to_string(),
+                        },
+                        _ => SageError::Store(err.to_string()),
+                    })
+            }
+        }
+    }
+}
+
+/// The wire word for a task status (the four observed words).
+fn task_status_word(status: jack_sage::TaskStatus) -> &'static str {
+    use jack_sage::TaskStatus;
+    match status {
+        TaskStatus::Planned => "planned",
+        TaskStatus::InProgress => "in_progress",
+        TaskStatus::Done => "done",
+        TaskStatus::Dropped => "dropped",
     }
 }
 
@@ -364,9 +447,13 @@ impl SageTransport for CliTransport {
     }
 
     fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
-        // #185: the kanban tools are NOT special-cased. They route through the mode exactly like
-        // `sage_recall`/`sage_remember`, so `Broken` and `Staging` fail them LOUDLY with the reason
-        // instead of answering from a process-local store.
+        // #436: the task board is Jack's OWN, so both task tools are answered here — in every
+        // mode, including `Broken`. They never reach the node and never enter SAGE memory.
+        match tool {
+            "sage_backlog" => return self.local_backlog(input),
+            "sage_task" => return self.local_task(input),
+            _ => {}
+        }
         match &self.mode {
             TransportMode::Staging(t) => t.call(tool, input),
             TransportMode::Live(t) => t.call(tool, input),
@@ -428,6 +515,9 @@ impl SageSurface {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
+        // #436: one local task store shared by the tools and the one-time migration.
+        let tasks = Arc::new(jack_tasks::LocalTaskStore::from_env());
+
         let transport = match explicit {
             Some(url) => {
                 // THE OWNERSHIP CHECK RUNS HERE TOO. The node at `url` must be provably Jack's OWN
@@ -442,7 +532,10 @@ impl SageSurface {
                          node sentinel records this address). Unset JACK_SAGE_URL to let Jack \
                          start and use its own node, or point it at Jack's own node's address."
                     );
-                    CliTransport::new(TransportMode::Broken(SageError::Transport(reason)))
+                    CliTransport::with_store(
+                        TransportMode::Broken(SageError::Transport(reason)),
+                        Arc::clone(&tasks),
+                    )
                 } else {
                     // Jack's own node, named explicitly: wire the transport for this process only
                     // (no global config is written). `url` is already set in the env, but
@@ -452,11 +545,12 @@ impl SageSurface {
                     match HttpSageTransport::from_env()? {
                         Some(live) => {
                             Self::enroll(&live);
-                            CliTransport::new(TransportMode::Live(live))
+                            CliTransport::with_store(TransportMode::Live(live), Arc::clone(&tasks))
                         }
-                        None => {
-                            CliTransport::new(TransportMode::Staging(StagingTransport::default()))
-                        }
+                        None => CliTransport::with_store(
+                            TransportMode::Staging(StagingTransport::default()),
+                            Arc::clone(&tasks),
+                        ),
                     }
                 }
             }
@@ -474,22 +568,51 @@ impl SageSurface {
                         match HttpSageTransport::from_env()? {
                             Some(live) => {
                                 Self::enroll(&live);
-                                CliTransport::new(TransportMode::Live(live))
+                                CliTransport::with_store(
+                                    TransportMode::Live(live),
+                                    Arc::clone(&tasks),
+                                )
                             }
-                            None => CliTransport::new(TransportMode::Staging(
-                                StagingTransport::default(),
-                            )),
+                            None => CliTransport::with_store(
+                                TransportMode::Staging(StagingTransport::default()),
+                                Arc::clone(&tasks),
+                            ),
                         }
                     }
                     // Node unreachable/unstartable: keep the **loud** broken signal — an absent
                     // brain must never read as a silent empty store.
-                    Err(reason) => {
-                        CliTransport::new(TransportMode::Broken(SageError::Transport(reason)))
-                    }
+                    Err(reason) => CliTransport::with_store(
+                        TransportMode::Broken(SageError::Transport(reason)),
+                        Arc::clone(&tasks),
+                    ),
                 }
             }
         };
+        // #436: one-time import of the legacy SAGE task rows. Best-effort and only when the node
+        // is live (the only time the old board can be read); a failure leaves the marker absent
+        // so a later live session retries, and never affects the local board's availability.
+        if let TransportMode::Live(live) = &transport.mode {
+            Self::migrate_tasks_once(&tasks, live);
+        }
         Ok(Self::wrap(transport))
+    }
+
+    /// Run the #436 migration once. `migrate_once` is a no-op when the marker exists; a source
+    /// failure is debug-logged, never fatal.
+    fn migrate_tasks_once(tasks: &jack_tasks::LocalTaskStore, live: &HttpSageTransport) {
+        if tasks.is_migrated() {
+            return;
+        }
+        match tasks.migrate_once(|| live.legacy_task_rows().map_err(|err| err.to_string())) {
+            Ok(migration) if migration.imported > 0 => eprintln!(
+                "task store: imported {} task(s) from SAGE into Jack's local store (#436)",
+                migration.imported
+            ),
+            Ok(_) => {}
+            Err(err) => jack_provider::debug::log(&format!(
+                "task store migration deferred (the local board is unaffected): {err}"
+            )),
+        }
     }
 
     /// #260 §3: when this session ATTACHED to a brain another Jack session already started, say so
@@ -563,9 +686,10 @@ impl SageSurface {
                 Ok(jack_sage::Enrollment::Registered) => {}
                 Ok(jack_sage::Enrollment::RootIdentity) => eprintln!(
                     "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
-                     The node refuses the open-task board and agent enrollment for Root, so \
-                     `sage_backlog`/`sage_task`/`sage_turn` will be refused. Remedy: a node \
-                     created with its own identity file, leaving this key an ordinary agent."
+                     The node refuses agent enrollment for Root, so SAGE recall and \
+                     `sage_reflect`/`sage_turn` will be refused; the task board is local and \
+                     keeps working. Remedy: a node created with its own identity file, leaving \
+                     this key an ordinary agent."
                 ),
                 Ok(jack_sage::Enrollment::Rejected { status, detail }) => eprintln!(
                     "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
@@ -767,11 +891,12 @@ impl SageSurface {
         self.sage.client().drop_staged()
     }
 
-    /// `sage_backlog` (spec §5): the calling agent's open tasks, through `jack-sage`.
+    /// `sage_backlog` (spec §5): Jack's task board, from the local store (#436).
     ///
-    /// `JACK_SAGE_ROLE` is **not** applied as a `domain` filter: it is the signing *principal*,
-    /// not a query filter (spec §7; `jack-sage`'s `wire.rs` makes the same distinction), and the
-    /// node already scopes `sage_backlog` to the calling agent.
+    /// The read no longer depends on the node: an absent brain cannot hide the board, and the
+    /// mistake #185 guarded against (a silent empty board when no node exists) is now correct —
+    /// the board really is local, and a read of an empty store is an honest empty board.
+    /// `JACK_SAGE_ROLE` is not applied as a `domain` filter, exactly as before.
     pub(crate) fn backlog(&self, input: &Value) -> Outcome {
         let request: BacklogRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
@@ -782,21 +907,19 @@ impl SageSurface {
                 let data = serde_json::to_value(&tasks).unwrap_or(Value::Null);
                 Outcome::ok_with_data(render_backlog(&tasks), data)
             }
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_backlog failed: {err}")),
-            },
+            Err(err) => Outcome::error(format!("sage_backlog failed: {err}")),
         }
     }
 
-    /// `sage_task` (spec §5): create (or update) a kanban task, through `jack-sage`. Idempotent
+    /// `sage_task` (spec §5): create or advance a task on Jack's local store (#436). Idempotent
     /// on `idempotency_key`.
     pub(crate) fn task(&self, input: &Value) -> Outcome {
-        let request: TaskRequest = match serde_json::from_value(input.clone()) {
-            Ok(request) => request,
-            Err(err) => return Outcome::error(format!("sage_task: invalid input: {err}")),
-        };
-        match self.sage.client().task(&request) {
+        if let Err(err) = serde_json::from_value::<TaskRequest>(input.clone()) {
+            return Outcome::error(format!("sage_task: invalid input: {err}"));
+        }
+        // `jack-sage`'s typed client no longer carries a task method (#436): the tool route is
+        // served by the local store inside `CliTransport::call`, so it is dispatched there.
+        match self.sage.client().transport().call("sage_task", input) {
             Ok(value) => {
                 let id = value
                     .get("memory_id")
@@ -807,12 +930,9 @@ impl SageSurface {
                     .get("task_status")
                     .and_then(Value::as_str)
                     .unwrap_or("?");
-                Outcome::ok_with_data(format!("SAGE task {id}: {status}"), value)
+                Outcome::ok_with_data(format!("task {id}: {status}"), value)
             }
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_task failed: {err}")),
-            },
+            Err(err) => Outcome::error(format!("sage_task failed: {err}")),
         }
     }
 
@@ -856,10 +976,10 @@ impl SageSurface {
 /// The model-facing text for a `sage_backlog` result: one line per task.
 fn render_backlog(tasks: &[Value]) -> String {
     if tasks.is_empty() {
-        return "SAGE board: no open tasks (only the calling agent's tasks are returned)"
+        return "Task board (local): no open tasks (Jack keeps its tasks in its own store)"
             .to_string();
     }
-    let mut out = format!("SAGE board: {} open task(s):\n", tasks.len());
+    let mut out = format!("Task board (local): {} open task(s):\n", tasks.len());
     for task in tasks {
         out.push_str(&format!(
             "- [{}] {} ({})\n",
@@ -1114,8 +1234,8 @@ impl Tool for SageRecallTool {
 /// A model-facing SAGE kanban tool (#140), backed by a shared [`SageSurface`].
 ///
 /// The four tools (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) are the client surface
-/// of spec §5/§1, advertised to the model so the SAGE board is reachable from a session. They
-/// carry the same `sage_*` names as the underlying [`SageTransport`] calls.
+/// of spec §5/§1, advertised to the model so Jack's task board is reachable from a session. Since
+/// #436 the board and its writes are served locally by `jack-tasks`; the tools keep their names.
 macro_rules! sage_kanban_tool {
     ($struct_name:ident, $name:expr, $description:expr, $schema:expr, $method:ident) => {
         #[doc = concat!("The `", $name, "` model tool (SAGE kanban, #140).")]
@@ -1220,11 +1340,28 @@ struct SageMemorySink {
 #[cfg(feature = "live-transport")]
 impl MemorySink for SageMemorySink {
     fn write(&self, record: &MemoryRecord) -> Result<(), String> {
+        // #436: a **task** record is Jack's own bookkeeping, not SAGE memory. It goes to the local
+        // task store, so it never reaches the node or SAGE's managed judge.
+        if record.kind == MemoryKind::Task {
+            return self
+                .surface
+                .sage
+                .client()
+                .transport()
+                .task_store()
+                .create(&record.content, Some(record.domain.as_str()), None)
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+        }
+        // #436: lifecycle noise ("Turn ended (…)", "Session ended (…)") is dropped BEFORE the
+        // submit, mirroring SAGE's own `isLowValueObservation`. A genuine observation still
+        // flows; a low-value record is a successful no-op, not a failure.
+        if is_low_value_observation(record) {
+            return Ok(());
+        }
         let mut request = RememberRequest::new(record.content.clone());
-        request.memory_type = Some(match record.kind {
-            MemoryKind::Observation => jack_sage::MemoryType::Observation,
-            MemoryKind::Task => jack_sage::MemoryType::Task,
-        });
+        // The Task arm returned above; every remaining record is an observation.
+        request.memory_type = Some(jack_sage::MemoryType::Observation);
         request.domain = Some(record.domain.clone());
         request.confidence = Some(record.confidence);
         request.tags = Some(record.tags.clone());
@@ -1427,14 +1564,14 @@ pub(crate) fn startup_notice() -> Option<String> {
     match SageSurface::from_env() {
         Ok(surface) => match &surface.sage.client().transport().mode {
             TransportMode::Broken(err) => Some(format!(
-                "warning: SAGE node unavailable — {err}. The SAGE board and recall will fail \
-                 loudly; they will NOT read as empty."
+                "warning: SAGE node unavailable — {err}. Recall will fail loudly; the task board \
+                 is local and keeps working."
             )),
             _ => None,
         },
         Err(err) => Some(format!(
-            "warning: SAGE configuration error — {err}. The SAGE board and recall will fail loudly; \
-             they will NOT read as empty."
+            "warning: SAGE configuration error — {err}. Recall will fail loudly; the task board \
+             is local and keeps working."
         )),
     }
 }
@@ -1651,14 +1788,16 @@ fn render_held_item(item: &jack_sage::HeldItem) -> String {
     )
 }
 
-/// The `--sage-board` probe (#140, re-aimed by #185): run all four kanban tools through the
-/// **same** registered `Tool` surface the live turn advertises, and report whether the board
-/// **told the truth** — i.e. no kanban tool returned `ok` while no node was reachable. An absent
-/// brain read as a silent empty board is the #185 defect; a loud error (or, with a live node, real
-/// data) is honest.
+/// The `--sage-board` probe (#140, re-aimed by #185 and #436): run all four kanban tools through
+/// the **same** registered `Tool` surface the live turn advertises, and report whether the
+/// **node-dependent** tools told the truth — i.e. neither `sage_reflect` nor `sage_turn` returned
+/// `ok` while no node was reachable.
 ///
-/// Returns the raw per-step records and whether the board stayed honest. With no node (CI), every
-/// kanban step must be a loud error → `honest == true`.
+/// #436: `sage_backlog`/`sage_task` are intentionally `ok` with no node — they are served by
+/// Jack's local task store, so that is the honest answer, not the #185 lie. A probe that counted
+/// them would now be checking the wrong contract.
+///
+/// Returns the raw per-step records and whether the node-dependent steps stayed honest.
 pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
     // On a diagnostic surface stdout carries the steps, so the startup notice goes to stderr.
     if let Some(notice) = startup_notice() {
@@ -1689,10 +1828,10 @@ pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
     );
     steps.push(board_step(&set, "sage_turn", json!({ "topic": "jack kanban probe" })).await);
 
-    // Honest == no kanban tool reported `ok` while the node was unreachable. With a live node any
-    // result (data or a loud write-route error) is honest.
-    let any_ok = steps.iter().any(|s| s["status"] == "ok");
-    let honest = live || !any_ok;
+    // Honest == no NODE-DEPENDENT tool reported `ok` while the node was unreachable. With a live
+    // node any result (data or a loud write-route error) is honest.
+    let node_ok = steps[2..].iter().any(|step| step["status"] == "ok");
+    let honest = live || !node_ok;
     (steps, honest)
 }
 
@@ -1784,8 +1923,8 @@ mod tests {
     }
 
     /// Read the head + exactly `Content-Length` body bytes, so the server's close cannot reset
-    /// the client's read before it sees the response.
-    fn read_full_request(sock: &mut std::net::TcpStream) {
+    /// the client's read before it sees the response. Returns the raw request text.
+    fn read_full_request(sock: &mut std::net::TcpStream) -> String {
         use std::io::Read;
         let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         let mut buf = Vec::new();
@@ -1815,6 +1954,76 @@ mod tests {
                 break;
             }
         }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// The JSON body of a recorded HTTP request (after the header terminator).
+    #[cfg(feature = "live-transport")]
+    fn request_body(raw: &str) -> Value {
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default();
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    /// A server serving each canned response in turn, one per connection, recording every request.
+    #[cfg(feature = "live-transport")]
+    fn serve_scripted(responses: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_full_request(&mut sock);
+                sink.lock().unwrap().push(request);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// A recording server that serves NOTHING and polls for a short window: any connection it
+    /// sees is recorded and the join returns the log. Used to prove a call makes no request.
+    fn serve_expecting_no_requests() -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+            let mut seen = Vec::new();
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut sock, _)) => seen.push(read_full_request(&mut sock)),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    /// A unique scratch directory for a test's local task store.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-cli-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     /// The observed live wire config: no dedicated embedder, so recall uses the node's
@@ -2341,15 +2550,134 @@ mod tests {
         assert_eq!(items[0].text, "a durable fact");
     }
 
-    /// #185: with **no node** (Staging), all four kanban tools are ERRORS — never a silent
-    /// success. This is the exact defect: the old bypass answered `sage_backlog` from a
-    /// process-local store with `is_error:false` and an empty board while no node existed.
+    /// #436 proof (1): a task create, advance and board read make **no node request at all**.
+    /// The surface sits on a **live** transport pointed at a recording server; every task answer
+    /// comes from the local store, so the log stays empty and neither `/v1/memory/submit` nor
+    /// `/v1/memory/{id}/task-status` is ever emitted.
     #[test]
-    fn kanban_tools_without_a_node_are_errors_not_silent_success() {
-        let surface = SageSurface::new(None);
+    fn task_create_and_advance_issue_no_sage_task_writes() {
+        let (endpoint, requests) = serve_expecting_no_requests();
+        let live = HttpSageTransport::new(observed_wire_config(&endpoint)).unwrap();
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
+            "no-task-writes",
+        )));
+        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::Live(live), store));
+
+        let created = surface.task(&json!({ "content": "do the thing", "domain": "core" }));
+        let id = match created {
+            Outcome::Ok {
+                data: Some(value), ..
+            } => value["memory_id"]
+                .as_str()
+                .expect("the local create returns an id")
+                .to_string(),
+            other => panic!("a local create must succeed: {other:?}"),
+        };
+        let advanced = surface.task(&json!({ "memory_id": id, "status": "in_progress" }));
+        assert!(
+            matches!(&advanced, Outcome::Ok { .. }),
+            "the local advance must succeed: {advanced:?}"
+        );
+        match surface.backlog(&json!({})) {
+            Outcome::Ok {
+                data: Some(value), ..
+            } => {
+                let rows = value.as_array().expect("the board is an array");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["memory_id"], id.as_str());
+                assert_eq!(rows[0]["task_status"], "in_progress");
+            }
+            other => panic!("the local board read must succeed: {other:?}"),
+        }
+
+        let seen = requests.join().expect("the recording server joins");
+        assert!(
+            seen.is_empty(),
+            "no task call may reach the node, saw: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|request| {
+                !request.contains("/v1/memory/submit") && !request.contains("task-status")
+            }),
+            "there must be zero task submits: {seen:?}"
+        );
+    }
+
+    /// #436 proof (2): the lifecycle filter runs BEFORE the submit. A turn-end observation and a
+    /// session-end observation produce NO request, while a genuine observation still lands.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn lifecycle_observations_never_reach_the_node() {
+        let ok = http_json(r#"{"memory_id":"m1","status":"committed","committed":true}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok]);
+        let live = HttpSageTransport::new(observed_wire_config(&endpoint)).unwrap();
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
+            "lifecycle-filter",
+        )));
+        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::Live(live), store));
+        let sink = SageMemorySink { surface };
+
+        let turn_end = MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: "core".into(),
+            content: "Turn ended (end-turn) after 3 model call(s) and 1 tool call(s), session s."
+                .into(),
+            confidence: 0.8,
+            tags: vec!["turn-end".into()],
+        };
+        let session_end = MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: "core".into(),
+            content: "Session ended (eof).".into(),
+            confidence: 0.8,
+            tags: vec!["session-end".into()],
+        };
+        let genuine = MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: "core".into(),
+            content: "A genuine observation about the build".into(),
+            confidence: 0.8,
+            tags: vec!["observation".into()],
+        };
+        MemorySink::write(&sink, &turn_end).expect("a dropped lifecycle record is a no-op");
+        MemorySink::write(&sink, &session_end).expect("a dropped lifecycle record is a no-op");
+        MemorySink::write(&sink, &genuine).expect("a genuine observation must land");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the genuine observation may submit, saw: {seen:?}"
+        );
+        let body = request_body(&seen[0]);
+        assert_eq!(body["content"], "A genuine observation about the build");
+        assert_eq!(body["memory_type"], "observation");
+    }
+
+    /// #436: with **no node** (Staging), the task board and its writes still work locally; the
+    /// tools that genuinely need the node (`sage_reflect`/`sage_turn`) fail loudly.
+    #[test]
+    fn task_tools_work_without_a_node_and_node_tools_fail_loudly() {
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
+            "staging-tasks",
+        )));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Staging(StagingTransport::default()),
+            store,
+        ));
+        match surface.backlog(&json!({})) {
+            Outcome::Ok {
+                data: Some(value), ..
+            } => {
+                assert_eq!(value.as_array().map(Vec::len), Some(0));
+            }
+            other => panic!("an empty local board is an honest empty board: {other:?}"),
+        }
+        match surface.task(&json!({ "content": "x" })) {
+            Outcome::Ok { .. } => {}
+            other => panic!("the local task create needs no node: {other:?}"),
+        }
         for (tool, outcome) in [
-            ("sage_backlog", surface.backlog(&json!({}))),
-            ("sage_task", surface.task(&json!({ "content": "x" }))),
             (
                 "sage_reflect",
                 surface.reflect(&json!({ "task_summary": "x" })),
@@ -2357,44 +2685,42 @@ mod tests {
             ("sage_turn", surface.turn(&json!({ "topic": "x" }))),
         ] {
             match outcome {
-                Outcome::Error { message } => {
-                    assert!(
-                        message.contains(tool),
-                        "`{tool}` error must name the tool: {message}"
-                    );
-                }
-                Outcome::Ok { content, data } => panic!(
-                    "`{tool}` returned a SUCCESS with no node — the #185 lie. content={content:?} \
-                     data={data:?}"
+                Outcome::Error { message } => assert!(
+                    message.contains(tool),
+                    "`{tool}` error must name the tool: {message}"
                 ),
-                other => panic!("`{tool}` returned {other:?}"),
+                other => panic!("`{tool}` must fail without a node: {other:?}"),
             }
         }
     }
 
-    /// #185: a **Broken** mode (a node was configured but could not be reached/started) fails the
-    /// board LOUDLY with the reason — the model-visible result names the failure.
+    /// #436: a **Broken** mode no longer blocks the board — tasks are local. The node-dependent
+    /// tools still fail loudly with the reason.
     #[test]
-    fn broken_mode_fails_the_board_loudly_with_the_reason() {
-        let surface = SageSurface::broken(SageError::Transport(
-            "no node listening on 127.0.0.1:8097".into(),
+    fn broken_mode_still_serves_the_local_board() {
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir("broken-tasks")));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Broken(SageError::Transport(
+                "no node listening on 127.0.0.1:8097".into(),
+            )),
+            store,
         ));
-        match surface.backlog(&json!({})) {
-            Outcome::Error { message } => assert!(
-                message.contains("no node listening on 127.0.0.1:8097"),
-                "the broken reason must reach the model-visible result: {message}"
-            ),
-            other => panic!("an absent brain must not read as an empty board: {other:?}"),
-        }
-        for outcome in [
+        assert!(matches!(surface.backlog(&json!({})), Outcome::Ok { .. }));
+        assert!(matches!(
             surface.task(&json!({ "content": "x" })),
+            Outcome::Ok { .. }
+        ));
+        for outcome in [
             surface.reflect(&json!({ "task_summary": "x" })),
             surface.turn(&json!({ "topic": "x" })),
         ] {
-            assert!(
-                matches!(outcome, Outcome::Error { .. }),
-                "a broken node must fail every kanban tool: {outcome:?}"
-            );
+            match outcome {
+                Outcome::Error { message } => assert!(
+                    message.contains("no node listening on 127.0.0.1:8097"),
+                    "the broken reason must reach the model-visible result: {message}"
+                ),
+                other => panic!("a broken node must fail the node tools: {other:?}"),
+            }
         }
     }
 
@@ -2450,13 +2776,11 @@ mod tests {
         assert_eq!(
             set.get("sage_backlog").expect("advertised").description(),
             concat!(
-                "List the SAGE kanban board: the OPEN tasks assigned to your agent, one line per task with ",
-                "its status, content and id. Only the calling agent's tasks are returned — unassigned and ",
-                "other agents' work is never shown. Use it at the start of work to pick up what you have ",
-                "been assigned, and before creating a task so you advance an existing one instead of ",
-                "duplicating it. Do not use it to look for other agents' or unassigned work, or as a general ",
-                "memory search — use sage_recall for that. An empty board means no open tasks are assigned ",
-                "to you; it is not a failure."
+                "List Jack's task board (a local store, not SAGE memory): the OPEN tasks, one line per task ",
+                "with its status, content and id. Use it at the start of work to pick up what you have been ",
+                "assigned, and before creating a task so you advance an existing one instead of duplicating ",
+                "it. Do not use it as a general memory search — use sage_recall for that. An empty board ",
+                "means no open tasks; it is not a failure."
             ),
             "sage_backlog drifted from its authored usage guide (#415)"
         );
@@ -2468,13 +2792,14 @@ mod tests {
         assert_eq!(
             set.get("sage_task").expect("advertised").description(),
             concat!(
-                "Create or update a SAGE kanban task. Omit `memory_id` to create (give an `idempotency_key` ",
-                "to make creation permanent-idempotent); pass `memory_id` to advance an existing task's ",
-                "`status`. The result reports the task id and its new status. Use it for a unit of work that ",
-                "outlives this turn: record it as `planned`, move it to `in_progress` when you start, and ",
-                "`done` when it lands. Do not use it for ephemeral in-turn steps (track those with the todo ",
-                "list), and never to delete work — a task is dropped by moving it to `dropped`, not removed. ",
-                "Read the board back with sage_backlog, and close the task with a fitness note via sage_reflect."
+                "Create or update a task on Jack's local task board (tasks are never SAGE memories). Omit ",
+                "`memory_id` to create (give an `idempotency_key` to make creation permanent-idempotent); ",
+                "pass `memory_id` to advance an existing task's `status`. The result reports the task id and ",
+                "its new status. Use it for a unit of work that outlives this turn: record it as `planned`, ",
+                "move it to `in_progress` when you start, and `done` when it lands. Do not use it for ",
+                "ephemeral in-turn steps (track those with the todo list), and never to delete work — a task ",
+                "is dropped by moving it to `dropped`, not removed. Read the board back with sage_backlog, ",
+                "and close the task with a fitness note via sage_reflect."
             ),
             "sage_task drifted from its authored usage guide (#415)"
         );

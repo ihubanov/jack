@@ -51,9 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
-use crate::request::{
-    BacklogRequest, MemoryType, RecallRequest, RememberRequest, TaskRequest, TaskStatus,
-};
+use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
@@ -79,13 +77,6 @@ pub const NON_SEMANTIC_EMBEDDING_SPACE: &str = "hash";
 /// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
 /// `docs/provenance/core/140-sage-kanban-wiring.md`).
 pub const TASKS_PATH: &str = "/v1/memory/tasks";
-/// The per-memory **task-status write** route (observed, #382): a signed
-/// `PUT /v1/memory/{memory_id}/task-status` with `{"task_status": "<status>"}`. This is the same
-/// call the bundled node's own `sage-gui mcp` server makes to advance a task. A task **create**
-/// is a plain [`SUBMIT_PATH`] submit with `memory_type:"task"` and `task_status:"planned"`.
-pub const TASK_STATUS_ROUTE: &str = "/v1/memory";
-/// The path segment appended to `/v1/memory/{memory_id}` for a status write (#382).
-pub const TASK_STATUS_SEGMENT: &str = "task-status";
 /// The observed `provider` field sent on recall (and submit).
 pub const OBSERVED_PROVIDER: &str = "beast-sage";
 /// The domain the captured agent's own writes carried (submit requires a non-empty domain;
@@ -935,20 +926,6 @@ fn held_retry_log(attempt: usize, max: usize) -> String {
     format!("sage-submit: held, retry {attempt}/{max}")
 }
 
-/// The **agent-independent** idempotency key for a **task create**, derived from `domain` +
-/// `content` only (#238). Two concurrent sessions of the same user creating the same task compute
-/// the same key, so SAGE converges on one task. The signing agent id is deliberately **not** an
-/// input: a per-session key would defeat exactly the convergence the fence needs.
-fn task_idempotency_key(domain: &str, content: &str) -> String {
-    let mut canonical = Vec::with_capacity(domain.len() + content.len() + 1);
-    canonical.extend_from_slice(domain.as_bytes());
-    // A `\0` separator so ("ab","c") and ("a","bc") do NOT collide.
-    canonical.push(0);
-    canonical.extend_from_slice(content.as_bytes());
-    let hash = digest::digest(&digest::SHA256, &canonical);
-    format!("sage-task:{}", hex(hash.as_ref()))
-}
-
 impl HttpSageTransport {
     /// Build from explicit configuration.
     ///
@@ -1295,18 +1272,21 @@ impl HttpSageTransport {
         })
     }
 
-    /// The observed `POST /v1/memory/submit` body, with the #238 **agent-independent** idempotency
-    /// key added for a **task** create — and the #382 key switch explicit:
-    /// `with_idempotency_key=false` is the degradation for a node **below app-v23**. It refuses the
-    /// key (409 `app-v23-required`), nothing was signed, and a task create is the only caller that
-    /// has a key to drop — so the second attempt carries the identical body minus the key instead
-    /// of failing the write.
-    fn submit_body_opts(
-        &self,
-        request: &RememberRequest,
-        with_idempotency_key: bool,
-    ) -> Result<Vec<u8>, SageError> {
+    /// The observed `POST /v1/memory/submit` body for a **non-task** memory write.
+    ///
+    /// #436: a `memory_type:"task"` submit is REFUSED here **before anything is signed or sent**.
+    /// Tasks live in Jack's local store (`jack-tasks`), never in SAGE memory, so no code path can
+    /// put one in front of SAGE's managed judge.
+    fn submit_body(&self, request: &RememberRequest) -> Result<Vec<u8>, SageError> {
         let memory_type = request.memory_type.unwrap_or(MemoryType::Fact);
+        if memory_type == MemoryType::Task {
+            return Err(SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: "#436: task records are kept in Jack's local task store and are never \
+                         submitted to SAGE memory"
+                    .into(),
+            });
+        }
         let memory_type = serde_json::to_value(memory_type)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -1319,12 +1299,6 @@ impl HttpSageTransport {
             .or_else(|| self.config.domain_tag.clone())
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
-        // Non-task memory has NO idempotency key (see `submit_class.rs`), which is why an
-        // `Indeterminate` write must never be resubmitted; a TASK create does, so concurrent
-        // sessions converge on one task (#238).
-        let is_task = memory_type == "task";
-        let idempotency_key = (is_task && with_idempotency_key)
-            .then(|| task_idempotency_key(&domain, &request.content));
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
@@ -1333,14 +1307,6 @@ impl HttpSageTransport {
             "memory_type": memory_type,
             "provider": self.config.provider,
         });
-        if let Some(key) = idempotency_key {
-            body["idempotency_key"] = json!(key);
-        }
-        // The bundled node's own `sage_task` create submits `task_status:"planned"` (#382); the
-        // board projects the task from that field, so a task submit must carry it too.
-        if is_task {
-            body["task_status"] = json!("planned");
-        }
         if let Some(tags) = &request.tags {
             body["tags"] = json!(tags);
         }
@@ -1356,9 +1322,8 @@ impl HttpSageTransport {
     /// of the same user, a response naming the signing-key fence is retried **identically** up to
     /// three times at 2/4/6 s plus additive jitter ([`HELD_RETRY_BACKOFF_SECS`],
     /// [`HELD_RETRY_JITTER_MS`]). An `Indeterminate` response is
-    /// **never** retried — it is a 2xx whose tx may already have committed and there is no
-    /// idempotency key for non-task memory, so a resubmit would double-write (the node reconciles
-    /// by `tx_hash`).
+    /// **never** retried — it is a 2xx whose tx may already have committed and these writes carry
+    /// no idempotency key, so a resubmit would double-write (the node reconciles by `tx_hash`).
     fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
         let schedule: Vec<Duration> = HELD_RETRY_BACKOFF_SECS
             .iter()
@@ -1376,7 +1341,7 @@ impl HttpSageTransport {
 
     /// §13.8: take everything staged this turn out of the buffer. Draining before submitting is
     /// deliberate — a record that already landed must never be resubmitted (no idempotency key
-    /// for non-task memory would double-write it).
+    /// would double-write it).
     fn take_staged(&self) -> Vec<RememberRequest> {
         std::mem::take(
             &mut *self
@@ -1398,27 +1363,15 @@ impl HttpSageTransport {
     }
 
     /// The retry/classification loop shared by every submit, returning the node's final parsed
-    /// response. A task **create** needs the response body (its `memory_id`, #382), so the loop
-    /// cannot discard it; the `remember` callers ignore the value.
+    /// response. The `remember` callers ignore the value; it is returned so a test can grade the
+    /// exact node answer.
     fn submit_capturing(
         &self,
         tool: &str,
         request: &RememberRequest,
         schedule: &[Duration],
     ) -> Result<Value, SageError> {
-        self.submit_capturing_opts(tool, request, schedule, true)
-    }
-
-    /// [`Self::submit_capturing`] with the #382 key switch explicit (see
-    /// [`Self::submit_body_opts`]).
-    fn submit_capturing_opts(
-        &self,
-        tool: &str,
-        request: &RememberRequest,
-        schedule: &[Duration],
-        with_idempotency_key: bool,
-    ) -> Result<Value, SageError> {
-        let body = self.submit_body_opts(request, with_idempotency_key)?;
+        let body = self.submit_body(request)?;
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -1453,9 +1406,9 @@ impl HttpSageTransport {
                         detail: format!("signing key still held after {retries} held-retries"),
                     });
                 }
-                // #382: the node is below app-v23, so it refused the key — nothing was signed and
-                // nothing committed. Surfaced as its own error so a task create can retry the
-                // identical body without the key rather than reporting the write as failed.
+                // #382: the node is below app-v23 and refused the request — nothing was signed
+                // and nothing committed. Surfaced as its own error so the caller can tell a
+                // capability refusal from a dead node.
                 SubmitClass::AppV23Required => {
                     return Err(SageError::AppV23Required {
                         tool: tool.into(),
@@ -1470,114 +1423,6 @@ impl HttpSageTransport {
                         detail: format!("HTTP {status}: {parsed}"),
                     });
                 }
-            }
-        }
-    }
-
-    /// `sage_task` create (#382): the observed `POST /v1/memory/submit` with `memory_type:"task"`
-    /// and `task_status:"planned"` — the same call the bundled node's own `sage-gui mcp` server
-    /// makes. Returns the node's submit response plus the projected status.
-    fn create_task(&self, request: &TaskRequest, content: &str) -> Result<Value, SageError> {
-        let mut remember = RememberRequest::new(content);
-        remember.memory_type = Some(MemoryType::Task);
-        remember.domain = request.domain.clone();
-        // Observed: the node's own `sage_task` submits tasks at confidence 0.9.
-        remember.confidence = Some(0.9);
-        let schedule: Vec<Duration> = HELD_RETRY_BACKOFF_SECS
-            .iter()
-            .map(|&secs| Duration::from_secs(secs))
-            .collect();
-        // A node BELOW app-v23 refuses the idempotency key (#382, observed 409
-        // `app-v23-required`). Nothing was signed or committed, so the same body WITHOUT the key
-        // is the safe second attempt — and the result must SAY the create is not
-        // permanent-idempotent here, never look like the keyed create it is not.
-        let (parsed, idempotency) = match self.submit_capturing("sage_task", &remember, &schedule) {
-            Ok(parsed) => (parsed, None),
-            Err(SageError::AppV23Required { .. }) => (
-                self.submit_capturing_opts("sage_task", &remember, &schedule, false)?,
-                Some("unavailable: SAGE node below app-v23"),
-            ),
-            Err(err) => return Err(err),
-        };
-        let mut out = match parsed {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        out.insert("task_status".into(), json!("planned"));
-        if let Some(note) = idempotency {
-            out.insert("idempotency".into(), json!(note));
-        }
-        Ok(Value::Object(out))
-    }
-
-    /// `sage_task` advance (#382): the observed `PUT /v1/memory/{memory_id}/task-status`. The node's
-    /// own MCP server uses this exact route; the dashboard's `/v1/dashboard/tasks/{id}/status` is
-    /// operator-only (403) and is NOT the agent path.
-    fn advance_task(&self, memory_id: &str, status: TaskStatus) -> Result<Value, SageError> {
-        let status = serde_json::to_value(status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "planned".to_string());
-        let body = serde_json::to_vec(&json!({ "task_status": status.clone() })).map_err(|e| {
-            SageError::Malformed {
-                tool: "sage_task".into(),
-                detail: format!("serialize task-status request: {e}"),
-            }
-        })?;
-        let url = format!(
-            "{}{TASK_STATUS_ROUTE}/{}/{TASK_STATUS_SEGMENT}",
-            self.config.endpoint,
-            url_encode(memory_id),
-        );
-        // One process write in flight, like every submit (#238).
-        let _writing = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let headers = self.auth_headers("PUT", signed_path(&url), &body)?;
-        self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "PUT", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
-        let parsed = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
-        if !(200..300).contains(&response.status) {
-            return Err(SageError::Rejected {
-                tool: "sage_task".into(),
-                detail: format!("HTTP {}: {parsed}", response.status),
-            });
-        }
-        let mut out = match parsed {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        out.insert("memory_id".into(), json!(memory_id));
-        out.insert("task_status".into(), json!(status));
-        Ok(Value::Object(out))
-    }
-
-    /// `sage_task` dispatch: `memory_id` + `status` advances an existing task; `content` creates
-    /// one. Anything else is a loud malformed error, never a silent no-op (#382).
-    fn sage_task(&self, request: &TaskRequest) -> Result<Value, SageError> {
-        match (&request.memory_id, request.status) {
-            (Some(memory_id), Some(status)) => self.advance_task(memory_id, status),
-            (Some(_), None) => Err(SageError::Malformed {
-                tool: "sage_task".into(),
-                detail: "`memory_id` given without `status`; pass the status to advance".into(),
-            }),
-            (None, _) => {
-                let content = request
-                    .content
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|content| !content.is_empty())
-                    .ok_or_else(|| SageError::Malformed {
-                        tool: "sage_task".into(),
-                        detail: "`content` is required to create a task".into(),
-                    })?;
-                self.create_task(request, content)
             }
         }
     }
@@ -1683,6 +1528,23 @@ impl HttpSageTransport {
             _ => Err(SageError::Malformed {
                 tool: "sage_backlog".into(),
                 detail: "response was neither an array nor an object with `tasks`".into(),
+            }),
+        }
+    }
+
+    /// #436 **migration read**: the legacy SAGE task board, used ONLY by the one-time import into
+    /// Jack's local store. Regular task reads never reach this method — the CLI serves them from
+    /// `jack-tasks`.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] when the node cannot be read or answers with a non-array.
+    pub fn legacy_task_rows(&self) -> Result<Vec<Value>, SageError> {
+        match self.backlog(&BacklogRequest::default())? {
+            Value::Array(rows) => Ok(rows),
+            _ => Err(SageError::Malformed {
+                tool: "sage_backlog".into(),
+                detail: "task board response was not an array".into(),
             }),
         }
     }
@@ -1864,28 +1726,18 @@ impl SageTransport for HttpSageTransport {
                     detail: e.to_string(),
                 })
             }
-            // The board READ is the one observed kanban route (#185): a signed `GET
-            // /v1/memory/tasks`. It goes to the NODE — never to a process-local store.
-            "sage_backlog" => {
-                let request: BacklogRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                self.backlog(&request)
-            }
-            // The kanban **write** is now on the observed wire (#382): create is a
-            // `POST /v1/memory/submit` task submit, advance is `PUT /v1/memory/{id}/task-status`.
-            // Both are the calls the bundled node's own `sage-gui mcp` server makes; they are
-            // captured in `docs/provenance/sage/382-sage-task-write.md`, not invented.
-            "sage_task" => {
-                let request: TaskRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                self.sage_task(&request)
-            }
+            // #436: the task board and its writes are Jack's **local** store. `CliTransport`
+            // intercepts both tools before any transport mode is consulted, so a direct call on
+            // the wire is a mistake: fail loudly instead of reaching the node.
+            "sage_backlog" => Err(SageError::Transport(
+                "#436: the task board is served by Jack's local task store, not the SAGE wire"
+                    .into(),
+            )),
+            "sage_task" => Err(SageError::Transport(
+                "#436: task writes are local; the SAGE task submit and task-status routes were \
+                 removed"
+                    .into(),
+            )),
             // The remaining kanban **write** tools (`sage_reflect`/`sage_turn`) are NOT part of the
             // captured wire and are deliberately not invented. They fail LOUDLY with the reason,
             // never a silent success (#185) — an absent write route must be distinguishable from a
@@ -1897,7 +1749,7 @@ impl SageTransport for HttpSageTransport {
             other @ ("sage_reflect" | "sage_turn") => Err(SageError::Transport(format!(
                 "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
                      of the captured wire; Jack refuses to invent a route. Semantic recall is \
-                     available as `sage_recall`, and the board READ (`sage_backlog`) is available."
+                     available as `sage_recall`; the task board is Jack's local store."
             ))),
             other => Err(SageError::Transport(format!(
                 "SAGE tool `{other}` is not on the observed wire"
@@ -2294,11 +2146,10 @@ mod egress_tests {
         format!("http://127.0.0.1:{}", addr.port())
     }
 
-    /// #185: `sage_backlog` reaches the NODE — a signed `GET /v1/memory/tasks` — and unwraps the
-    /// observed `{tasks:[…]}` envelope into the `BacklogResponse` array. It never consults a local
-    /// store.
+    /// #436: the legacy board read is retained **only** for the one-time migration. It unwraps the
+    /// observed `{tasks:[…]}` envelope; the ordinary `call("sage_backlog")` route is gone.
     #[test]
-    fn backlog_reads_the_tasks_envelope_from_the_node() {
+    fn the_legacy_migration_read_returns_the_tasks_envelope() {
         let body = r#"{"returned":1,"total":1,"scan_capped":false,
             "tasks":[{"memory_id":"t1","content":"do the thing","domain_tag":"d",
             "task_status":"planned","assignee":"a","confidence_score":0.9,
@@ -2311,17 +2162,35 @@ mod egress_tests {
         let response: &'static str = Box::leak(response.into_boxed_str());
         let endpoint = serve_once(response);
         let t = transport(&endpoint);
-        let out = t.call("sage_backlog", &json!({})).unwrap();
-        let tasks = out.as_array().expect("a tasks array");
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0]["memory_id"], "t1");
-        assert_eq!(tasks[0]["task_status"], "planned");
+        let rows = t.legacy_task_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["memory_id"], "t1");
+        assert_eq!(rows[0]["task_status"], "planned");
+    }
+
+    /// #436: the task tools are no longer on the wire at all. A direct call is a loud error, and
+    /// it makes NO request — the task store is local.
+    #[test]
+    fn task_tools_are_not_on_the_wire() {
+        let (endpoint, seen) = serve_scripted(Vec::new());
+        let t = transport(&endpoint);
+        for tool in ["sage_backlog", "sage_task"] {
+            let err = t.call(tool, &json!({"content": "x"})).unwrap_err();
+            assert!(err.is_transport(), "`{tool}` must fail loudly: {err}");
+            assert!(
+                err.to_string().contains("#436"),
+                "`{tool}` must name the local-store ruling: {err}"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no task tool may reach the node"
+        );
     }
 
     /// #185: a kanban **write** tool still on no captured route (`sage_reflect`/`sage_turn`) fails
     /// LOUDLY (Transport), never a silent success, so an absent write route is distinguishable from
-    /// a completed one. `sage_task` is no longer in this set — it rides the observed submit and
-    /// task-status routes (#382).
+    /// a completed one.
     #[test]
     fn uncaptured_kanban_write_tools_fail_loudly_not_silently() {
         let t = transport("http://127.0.0.1:1");
@@ -2338,142 +2207,28 @@ mod egress_tests {
         }
     }
 
-    /// #382: a task create is the observed `POST /v1/memory/submit` with `memory_type:"task"`,
-    /// `task_status:"planned"` and the agent-independent idempotency key. The response's
-    /// `memory_id` is returned so the model can advance the task afterwards.
+    /// #436: a `memory_type:"task"` record is REFUSED **before anything is signed or sent**, on
+    /// any submit path. Tasks live in Jack's local store.
     #[test]
-    fn a_task_create_submits_with_task_status_planned_and_returns_the_id() {
-        let created = http_response(
-            "201 Created",
-            r#"{"memory_id":"t-123","tx_hash":"h","status":"proposed","committed":true}"#,
-        );
-        let (endpoint, seen) = serve_scripted(vec![created]);
+    fn a_task_tier_submit_is_refused_before_it_reaches_the_node() {
+        let (endpoint, seen) = serve_scripted(Vec::new());
         let t = transport(&endpoint);
-        let out = t
-            .call("sage_task", &json!({"content":"do the thing","domain":"d"}))
-            .unwrap();
-        assert_eq!(out["memory_id"], "t-123");
-        assert_eq!(out["task_status"], "planned");
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "one submit, no invented extra route");
+        let mut task = RememberRequest::new("do the thing");
+        task.memory_type = Some(MemoryType::Task);
+        task.domain = Some("d".into());
+        let err = t.submit_with_schedule(&task, &[]).unwrap_err();
         assert!(
-            seen[0].starts_with("POST /v1/memory/submit "),
-            "create must be the submit route: {}",
-            seen[0].lines().next().unwrap_or("")
+            !err.is_transport(),
+            "this is a refusal, not a dead node: {err}"
         );
-        let body = request_body(&seen[0]);
-        assert_eq!(body["memory_type"], "task");
-        assert_eq!(body["task_status"], "planned");
-        assert_eq!(body["content"], "do the thing");
-        assert_eq!(body["domain_tag"], "d");
-        assert_eq!(body["confidence_score"], 0.9);
-        assert_eq!(
-            body["idempotency_key"],
-            task_idempotency_key("d", "do the thing")
-        );
-    }
-
-    /// #382: a node BELOW app-v23 refuses the idempotency key (409 `app-v23-required`). The create
-    /// must NOT fail there: it retries the same body WITHOUT the key — one extra round-trip, no
-    /// invented route — and the returned data SAYS the create is not permanent-idempotent, so the
-    /// model never believes it got the #238 guarantee.
-    #[test]
-    fn a_task_create_on_a_pre_v23_node_drops_the_key_and_says_so() {
-        let refused = http_response(
-            "409 Conflict",
-            r#"{"detail":"Durable task idempotency requires app-v23. Upgrade the node before retrying with idempotency_key.","status":409,"title":"App-v23 required","type":"https://sage.dev/errors/app-v23-required"}"#,
-        );
-        let created = http_response(
-            "201 Created",
-            r#"{"memory_id":"t-9","tx_hash":"h","status":"proposed","committed":true}"#,
-        );
-        let (endpoint, seen) = serve_scripted(vec![refused, created]);
-        let t = transport(&endpoint);
-        let out = t
-            .call("sage_task", &json!({"content":"do the thing","domain":"d"}))
-            .unwrap();
-        assert_eq!(out["memory_id"], "t-9", "{out}");
-        assert_eq!(out["task_status"], "planned");
-        assert_eq!(
-            out["idempotency"], "unavailable: SAGE node below app-v23",
-            "the degradation must be STATED, never silent: {out}"
-        );
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "exactly one retry, both on the submit route");
-        for raw in seen.iter() {
-            assert!(
-                raw.starts_with("POST /v1/memory/submit "),
-                "create must stay on the submit route: {}",
-                raw.lines().next().unwrap_or("")
-            );
-        }
-        let first = request_body(&seen[0]);
-        assert_eq!(
-            first["idempotency_key"],
-            task_idempotency_key("d", "do the thing"),
-            "the FIRST attempt must carry the key — otherwise the degradation is untested"
-        );
-        let second = request_body(&seen[1]);
         assert!(
-            second.get("idempotency_key").is_none(),
-            "the retry must drop the key entirely: {second}"
+            err.to_string().contains("local task store"),
+            "the refusal must name the local store: {err}"
         );
-        // Everything else is identical: the retry is the same create, not a different one.
-        assert_eq!(second["content"], first["content"]);
-        assert_eq!(second["memory_type"], "task");
-        assert_eq!(second["task_status"], "planned");
-        assert_eq!(second["confidence_score"], 0.9);
-        assert_eq!(second["domain_tag"], "d");
-    }
-
-    /// #382: advancing a task is the observed signed `PUT /v1/memory/{id}/task-status` with
-    /// `{"task_status": …}` — the same route the bundled node's own MCP server uses, not the
-    /// operator-only dashboard route.
-    #[test]
-    fn a_task_advance_puts_the_status_route() {
-        let updated = http_response(
-            "200 OK",
-            r#"{"action":"updated","memory_id":"t-123","status":"in_progress"}"#,
-        );
-        let (endpoint, seen) = serve_scripted(vec![updated]);
-        let t = transport(&endpoint);
-        let out = t
-            .call(
-                "sage_task",
-                &json!({"memory_id":"t-123","status":"in_progress"}),
-            )
-            .unwrap();
-        assert_eq!(out["memory_id"], "t-123");
-        assert_eq!(out["task_status"], "in_progress");
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
         assert!(
-            seen[0].starts_with("PUT /v1/memory/t-123/task-status "),
-            "advance must be the task-status route: {}",
-            seen[0].lines().next().unwrap_or("")
+            seen.lock().unwrap().is_empty(),
+            "no task submit may reach the node"
         );
-        assert_eq!(request_body(&seen[0])["task_status"], "in_progress");
-    }
-
-    /// #382: a `sage_task` call that names neither a create nor a complete advance is a loud
-    /// malformed error — never a silent no-op.
-    #[test]
-    fn a_task_call_without_content_or_a_complete_advance_is_malformed() {
-        let t = transport("http://127.0.0.1:1");
-        let empty = t.call("sage_task", &json!({})).unwrap_err();
-        assert!(
-            !empty.is_transport(),
-            "this is a bad request, not a dead node"
-        );
-        assert!(empty.to_string().contains("content"), "{empty}");
-
-        let no_status = t
-            .call("sage_task", &json!({"memory_id":"t-1"}))
-            .unwrap_err();
-        assert!(no_status.to_string().contains("status"), "{no_status}");
     }
 
     // ---- #303 S2: stage-then-commit (§13.8 `:530`) ---------------------------------------------
@@ -2973,55 +2728,22 @@ mod egress_tests {
         assert!(line.contains("retry 2/3"), "{line}");
     }
 
-    /// The task idempotency key depends on `domain` + `content` only — never on the signing agent —
-    /// so two sessions converge on one task, and the `\0` separator prevents a concatenation
-    /// collision.
+    /// A non-task submit carries no idempotency key (there is no key for non-task memory, which is
+    /// why `Indeterminate` must never be resubmitted).
     #[test]
-    fn the_task_idempotency_key_is_agent_independent_domain_content() {
-        assert_eq!(
-            task_idempotency_key("d", "c"),
-            task_idempotency_key("d", "c")
-        );
-        assert_ne!(
-            task_idempotency_key("d", "c"),
-            task_idempotency_key("d", "c2")
-        );
-        assert_ne!(
-            task_idempotency_key("d", "c"),
-            task_idempotency_key("d2", "c")
-        );
-        assert_ne!(
-            task_idempotency_key("ab", "c"),
-            task_idempotency_key("a", "bc")
-        );
-    }
-
-    /// A task-tier submit carries the derived idempotency key; a fact-tier submit does not (there
-    /// is no key for non-task memory, which is why `Indeterminate` must never be resubmitted).
-    #[test]
-    fn a_task_submit_carries_the_key_and_a_fact_submit_does_not() {
+    fn a_fact_submit_carries_no_idempotency_key() {
         let ok = || http_response("200 OK", "{}");
-        let (endpoint, seen) = serve_scripted(vec![ok(), ok()]);
+        let (endpoint, seen) = serve_scripted(vec![ok()]);
         let t = transport(&endpoint);
-
-        let mut task = RememberRequest::new("do the thing");
-        task.memory_type = Some(MemoryType::Task);
-        task.domain = Some("d".into());
-        let request = RememberRequest::new("a fact");
-        t.submit_with_schedule(&task, &[]).unwrap();
-        t.submit_with_schedule(&request, &[]).unwrap();
-
+        t.submit_with_schedule(&RememberRequest::new("a fact"), &[])
+            .unwrap();
         let seen = seen.lock().unwrap();
-        let task_body = request_body(&seen[0]);
-        assert_eq!(
-            task_body["idempotency_key"],
-            task_idempotency_key("d", "do the thing")
-        );
-        let fact_body = request_body(&seen[1]);
+        let body = request_body(&seen[0]);
         assert!(
-            fact_body.get("idempotency_key").is_none(),
-            "no key for non-task memory"
+            body.get("idempotency_key").is_none(),
+            "no key for non-task memory: {body}"
         );
+        assert_eq!(body["memory_type"], "fact");
     }
 
     /// Every clone of a transport shares **one** write lock, so the process allows at most one SAGE

@@ -940,16 +940,15 @@ pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `jack --dump-tasks [--json]` (#175).
+/// `jack --dump-tasks [--json]` (#175, re-based by #436).
 ///
-/// Render the **SAGE-backed task board** (`docs/spec/core/task-board.md`): it asks SAGE
-/// (`sage_backlog`, #140's client) for the tasks and accounts them per `status`. There is **no
-/// local store** — SAGE is authoritative (operator ruling `143cabe`). The one local artefact is the
-/// non-authoritative pending-write journal under `<config-home>/tasks-journal`, which can only
-/// *add* a clearly-`pending` row and can never change a SAGE task's status.
+/// Render **Jack's local task board** (`docs/spec/core/task-board.md`): `sage_backlog` is served
+/// from `<config-home>/tasks/local-tasks.json` by `jack-tasks`, and the rows are accounted per
+/// `status`. A legacy pending-write journal under `<config-home>/tasks-journal` can only *add* a
+/// clearly-`pending` row.
 ///
-/// **Empty vs broken is preserved:** a SAGE reply with zero tasks is an empty board (exit 0); a
-/// SAGE call that could not be made is **broken** (exit 2), never a silent empty board.
+/// **Empty vs broken is preserved:** a successful read with zero tasks is an empty board (exit 0);
+/// an unreadable store is **broken** (exit 2), never a silent empty board.
 pub fn dump_tasks(json_out: bool) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
@@ -961,11 +960,11 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
         } => value,
         jack_tools::Outcome::Ok { data: None, .. } => Value::Array(Vec::new()),
         jack_tools::Outcome::Error { message } => {
-            eprintln!("error: SAGE board is broken, not empty: {message}");
+            eprintln!("error: local task board is broken, not empty: {message}");
             return ExitCode::from(2);
         }
         jack_tools::Outcome::Denied { reason } => {
-            eprintln!("error: SAGE board read was denied: {reason}");
+            eprintln!("error: task board read was denied: {reason}");
             return ExitCode::from(2);
         }
     };
@@ -1000,7 +999,7 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
         let sage_rows: Vec<Value> = sage.rows().iter().map(row_json).collect();
         let tasks: Vec<Value> = view.rows().iter().map(row_json).collect();
         let value = json!({
-            "source": "sage",
+            "source": "local",
             "count": view.rows().len(),
             "pending": view.rows().iter().filter(|r| r.pending).count(),
             "counts": {
@@ -1016,11 +1015,11 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
         println!("{value}");
     } else {
         if view.rows().is_empty() {
-            println!("SAGE board: no tasks");
+            println!("Task board: no tasks");
         }
         for r in view.rows() {
             let mark = if r.pending {
-                " (pending, not in SAGE)"
+                " (pending, not in the local store)"
             } else {
                 ""
             };

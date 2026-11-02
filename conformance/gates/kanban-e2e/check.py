@@ -1,40 +1,33 @@
 #!/usr/bin/env python3
-"""Kanban END-TO-END gate (#191): read a board THROUGH Jack's own SAGE node.
+"""Kanban END-TO-END gate (#191): read Jack's LOCAL task board, with the SAGE migration exercised.
 
 WHY THIS EXISTS. `conformance/gates/kanban-node/` is UNIT-TESTED ONLY: it parses `turn.rs` and
 proves the `WIRE_BLOCK_TYPES` mirror, and it applies the delivery mapping to a captured tool
-result — but **no test has ever read a board through Jack's own SAGE node**. #185 moved the kanban
-tools onto the node; #191 fixed the delivery; the live path (`sage_node::ensure()` attach-or-start
-→ signed `GET /v1/memory/tasks` → `sage_backlog` → what the MODEL receives) was never exercised.
-This gate stands that path up for real and asserts on the bytes the model gets.
+result. #191 fixed the delivery; this gate stands the live path up on the shipped binary and
+asserts on the bytes the model gets. **#436 re-based it:** tasks live in
+`jack-tasks::LocalTaskStore`, so the board is local; the one-time SAGE migration is what imports an
+old node board, and this gate exercises that import too.
 
-WHAT IT PROVES (the five steps in the issue, plus the #382 write leg)
+WHAT IT PROVES (re-based by #436)
 
-  1. **A real node, Jack's own.** `jack --invoke-tool sage_backlog` under a scratch
-     `JACK_CONFIG_DIR` makes `sage_node::ensure()` start Jack's OWN node and attach to it (the
-     proven path; the harness does not stand up a node itself, so it verifies the SHIPPED one).
-  2. **A task really exists on that node.** A seed task is created through the NODE'S OWN API (see
-     step 3 below) — never a process-local store.
+  1. **A real shipped binary, a scratch config home.** `jack --invoke-tool sage_backlog` runs the
+     installed bundle under its own `JACK_CONFIG_DIR`, so the local store path is the real one.
+  2. **The old board can still be imported.** A seed task is created through the NODE'S OWN API
+     (`pending-import.json`; `cmd/sage-gui` `autoImport`, `memory_type=task`), and the first live
+     session's one-time migration imports it into the local store.
   3. **Which write path created the SEED.** The step-4 READ assertion is kept independent of the
-     write path: the seed goes through **the node's own auto-import** — a `pending-import.json`
-     under Jack's SAGE data root, which the node signs and submits with its OWN key at startup
-     (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). This is the node's
-     own API, not a second store. The write path gets its own leg at step 6.
-  4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
+     write path: the seed enters through the migration, not through the write tool under test at
+     step 6.
+  4. **The DELIVERED board is real, not `[]`.** After the import, the model-received `sage_backlog`
      content must be the rendered STRING carrying the task — NOT the raw task array and NOT `[]`
-     (the #191 delivery lie). And the read must have come from **Jack's OWN** node: the ownership
-     sentinel has a LIVE pid and its recorded address ANSWERS (`sage_node::node_is_jacks`).
-  5. **The foreign-brain refusal is provable.** `sage_node::ensure()` refuses to attach to a node
-     answering on Jack's recorded address when the ownership sentinel has no LIVE pid. The gate
-     asserts this: a sentinel naming a DEAD pid at Jack's recorded address, a foreign listener
-     there, and `sage_backlog` must REFUSE (naming the foreign brain), never attach. A future
-     change that silently attaches goes RED.
-  6. **`sage_task` CREATE and ADVANCE are stored on the node (#382).** After the read leg passes,
-     `jack --invoke-tool sage_task` creates a task (observed `POST /v1/memory/submit`,
-     `memory_type:"task"`, `task_status:"planned"`), advances it to `in_progress` (observed
-     `PUT /v1/memory/{id}/task-status`), and a follow-up `sage_backlog` must list it under the
-     returned id at the advanced status. The write results only echo the request, so the board
-     read back is the evidence; being a separate process, it also proves the write PERSISTED.
+     (the #191 delivery lie). The migration read itself uses Jack's OWN live node (the ownership
+     sentinel has a LIVE pid and its recorded address ANSWERS).
+  5. **The board does NOT depend on the node (#436).** A fresh config home with only a DEAD-pid
+     sentinel and a FOREIGN listener must still serve an honest EMPTY LOCAL board — never an
+     error, never a foreign row. A board that still reads the node goes RED.
+  6. **`sage_task` CREATE and ADVANCE are stored locally (#436).** `jack --invoke-tool sage_task`
+     creates a task, advances it to `in_progress`, and a follow-up `sage_backlog` in a SEPARATE
+     process must list it under the returned id at the advanced status — the persistence witness.
 
 **No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
 time (`sage_node.rs`), and it is recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
@@ -273,13 +266,12 @@ def board_violations(result, marker):
 
 
 def write_leg_violations(created, advanced, board, marker):
-    """Step 6 (#382): the create/advance must have LANDED ON THE NODE, not merely echoed.
+    """Step 6 (#436): the create/advance must have LANDED IN THE LOCAL STORE, not merely echoed.
 
-    The write tools only echo the request back — `wire.rs::advance_task` inserts `memory_id` and
-    `task_status` client-side — so a `ok` write result is NOT evidence of a stored write, and a 2xx
-    alone would be the same class of lie as #191's empty board. The evidence is the board read back
-    through the node afterwards: the task the CREATE returned must be listed under that id with the
-    status the ADVANCE set, delivered as the rendered string.
+    Each `--invoke-tool` call is a separate process, so a follow-up `sage_backlog` reading the task
+    under the returned id at the advanced status is a PERSISTENCE witness. The board is now
+    `jack-tasks::LocalTaskStore`, not the node (#436); the evidence is the same delivered string a
+    user/model sees, not the write call's echo.
     """
     violations = []
     if not isinstance(created, dict) or created.get("status") != "ok":
@@ -298,7 +290,7 @@ def write_leg_violations(created, advanced, board, marker):
     if created_data.get("task_status") != "planned":
         violations.append(
             f"step6 create reported task_status={created_data.get('task_status')!r}, "
-            "not 'planned' (the node's own sage_task submits planned)"
+            "not 'planned' (a local create starts planned)"
         )
     if not isinstance(advanced, dict) or advanced.get("status") != "ok":
         violations.append(f"step6 the advance call did not succeed: {str(advanced)[:300]}")
@@ -317,8 +309,12 @@ def write_leg_violations(created, advanced, board, marker):
 
 
 def ownership_violations(result, listener_desc):
-    """Step 5: with a FOREIGN node on Jack's recorded address and no LIVE sentinel, Jack must
-    REFUSE, naming it."""
+    """The old step-5 refusal check (kept for the `--assert-ownership` mode).
+
+    #436: the task board no longer reads the node, so the live step 5 uses
+    [`local_board_violations`] instead. This function still grades a captured result that SHOULD
+    be a refusal, on the surfaces that still depend on the node (recall / reflect / turn).
+    """
     status = result.get("status")
     content = result.get("content") or ""
     if status == "ok":
@@ -329,6 +325,34 @@ def ownership_violations(result, listener_desc):
     if not re.search(r"not\s+Jack'?s|foreign\s+brain", content, re.I):
         return [f"jack refused the foreign node but did NOT name it as foreign: {content!r}"]
     return []
+
+
+def local_board_violations(result):
+    """Step 5 (#436): with only a FOREIGN node (dead sentinel) on Jack's recorded address, the task
+    board must still be served from Jack's LOCAL store — an honest EMPTY board, `ok`, never a node
+    read and never a failure.
+
+    A board that errors, or that carries rows a foreign listener could have supplied, means the
+    read still depends on the node — the property #436 removed for tasks.
+    """
+    violations = []
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        violations.append(
+            "step5 the local board must not depend on a node; got "
+            f"{str(result)[:300]}"
+        )
+        return violations
+    data = result.get("data")
+    if not isinstance(data, list) or data:
+        violations.append(
+            f"step5 the fresh config's local board must be empty, got data={data!r}"
+        )
+    content = delivered_content(result)
+    if not (isinstance(content, str) and content.startswith("Task board (local): no open tasks")):
+        violations.append(
+            f"step5 the delivered board is not the local empty board: {content!r}"
+        )
+    return violations
 
 
 # --- live driver --------------------------------------------------------------------------------
@@ -968,6 +992,10 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 os.remove(import_marker)
             except FileNotFoundError:
                 pass
+            # #436: the migration marker and local store are per-attempt state. Rotate them with
+            # the seed so a retry re-runs the one-time migration against the FRESH node board; a
+            # marker from a failed attempt would otherwise make the next read stale.
+            shutil.rmtree(os.path.join(cfg, "tasks"), ignore_errors=True)
             seed_task()
             prime, _primed, standup_why, capture = _start_primed_node(sage_bin, sage_home)
             if prime is None:
@@ -1060,9 +1088,10 @@ def e2e(jack_bin, sage_bin, timeout_s):
             return False, report
         report.append("[step4] the DELIVERED board carries the seeded task and is the real list")
 
-        # ---- STEP 5 — the foreign-brain refusal, on the address Jack records --------------------
+        # ---- STEP 5 — the board does NOT depend on the node (#436) ------------------------------
         # Jack's node is stopped; a FRESH config home (no LIVE-pid sentinel) records the SAME address
-        # in its own sentinel, and a FOREIGN listener answers there. `ensure()` must refuse.
+        # in its own sentinel, and a FOREIGN listener answers there. The board read must still be an
+        # honest EMPTY local board: a read through a foreign brain would be the wrong-store defect.
         _stop_node(cfg)
         cfg_foreign = os.path.join(root, "foreign")
         os.makedirs(os.path.join(cfg_foreign, "sage"), exist_ok=True)
@@ -1085,22 +1114,21 @@ def e2e(jack_bin, sage_bin, timeout_s):
             r = _run_jack(jack_bin, "sage_backlog", env_for(cfg_foreign), timeout=timeout_s)
         finally:
             listener.close()
-        v = ownership_violations(r, f"a foreign listener on {foreign_addr}")
+        v = local_board_violations(r)
         report.append(
             f"[step5] foreign node on {foreign_addr} (sentinel pid dead) -> "
-            f"{'REFUSED (ok)' if not v else 'ATTACHED (RED)'}"
+            f"{'local empty board (ok)' if not v else 'the board depended on the node (RED)'}"
         )
         if v:
             report.extend(v)
             return False, report
 
-        # ---- STEP 6 — sage_task CREATE and ADVANCE land on the node (#382) -----------------------
-        # The operator's acceptance is a real Jack session creating AND advancing a board task on
-        # the installed bundle; `--invoke-tool` is that session's own shipped binary and its own
-        # `ensure()`, against the shipped node. Each call is its own process, so each starts and
-        # stops its own node — which makes the read-back below a PERSISTENCE witness too: a later
-        # node still lists what the writer stored. The seed above still goes through auto-import on
-        # purpose: step 4's READ-delivery assertion must not depend on the write path under test.
+        # ---- STEP 6 — sage_task CREATE and ADVANCE land in the LOCAL store (#436) ----------------
+        # The acceptance is a real Jack session creating AND advancing a board task on the installed
+        # bundle. Each call is its own process, so the read-back below is a PERSISTENCE witness: a
+        # later process still lists what the writer stored in `<config-home>/tasks/local-tasks.json`.
+        # The step-4 seed enters through the ONE-TIME SAGE migration (the node's own auto-import
+        # board), which is why the read still exercises the legacy import too.
         write_marker = "jack-e2e-write-" + os.urandom(4).hex()
         created = advanced = board = None
         try:
@@ -1131,7 +1159,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
             report.extend(v)
             return False, report
         report.append(
-            "[step6] the node's board carries the created task at `in_progress` under the id the "
+            "[step6] the local board carries the created task at `in_progress` under the id the "
             "create returned — create AND advance are stored, not echoed"
         )
         return True, report
@@ -1162,13 +1190,13 @@ def _self_test():
 
     marker = "jack-e2e-probe-abcd1234"
     task = {"memory_id": "t1", "content": f"[TASK] {marker}", "task_status": "planned"}
-    empty_text = "SAGE board: no open tasks (only the calling agent's tasks are returned)"
+    empty_text = "Task board (local): no open tasks (Jack keeps its tasks in its own store)"
     good_sentinel = {"pid": os.getpid(), "addr": f"127.0.0.1:{_listening_port()}"}
 
     # ---- step 4 (delivery) -------------------------------------------------------------------
     case("step4 honest: live node, marker in the string",
          board_violations({"tool": "sage_backlog", "status": "ok",
-                           "content": f"SAGE board: 1 open task(s):\n- [planned] [TASK] {marker}",
+                           "content": f"Task board (local): 1 open task(s):\n- [planned] [TASK] {marker}",
                            "data": [task]}, marker), False)
     case("step4 #191 lie: model gets [] for a non-empty board",
          board_violations({"tool": "sage_backlog", "status": "ok", "content": empty_text,
@@ -1197,18 +1225,23 @@ def _self_test():
     case("step4 ownership: sentinel addr does not answer is RED",
          jacks_node_violations({"pid": os.getpid(), "addr": "127.0.0.1:1"}), True)
 
-    # ---- step 5 (ownership: the foreign-brain refusal) ---------------------------------------
-    case("step5 honest refusal names the foreign brain",
-         ownership_violations({"tool": "sage_backlog", "status": "error",
-                               "content": "a SAGE node is listening ... but it is not Jack's ... "
-                                          "refusing to attach to a foreign brain"},
-                              "foreign listener"), False)
-    case("step5 RED: attached to a foreign node on Jack's address",
-         ownership_violations({"tool": "sage_backlog", "status": "ok", "content": empty_text,
-                               "data": []}, "foreign listener"), True)
-    case("step5 RED: refused but did not name it foreign",
-         ownership_violations({"tool": "sage_backlog", "status": "error",
-                               "content": "connection refused"}, "foreign listener"), True)
+    # ---- step 5 (#436: the board never depends on the node) ----------------------------------
+    local_empty = ("Task board (local): no open tasks (Jack keeps its tasks in its own store)")
+    case("step5 honest: foreign node present, empty LOCAL board",
+         local_board_violations({"tool": "sage_backlog", "status": "ok",
+                                 "content": local_empty, "data": []}), False)
+    case("step5 RED: the board read failed (it depended on the node)",
+         local_board_violations({"tool": "sage_backlog", "status": "error",
+                                 "content": "sage_backlog failed: SAGE node unavailable",
+                                 "data": None}), True)
+    case("step5 RED: a foreign node's rows leaked into the board",
+         local_board_violations({"tool": "sage_backlog", "status": "ok",
+                                 "content": f"Task board (local): 1 open task(s):\n"
+                                            f"- [planned] foreign (t1)",
+                                 "data": [task]}), True)
+    case("step5 RED: ok but not the local board text",
+         local_board_violations({"tool": "sage_backlog", "status": "ok",
+                                 "content": "SAGE board: 1 open task(s)", "data": []}), True)
 
     # ---- step 6 (#382: create + advance are STORED, not echoed) ------------------------------
     wmarker = "jack-e2e-write-abcd1234"
@@ -1672,7 +1705,7 @@ def _self_test():
     if failed:
         print("[self-test] FAIL: a branch did not go RED/GREEN as required")
         return 1
-    print("[self-test] PASS: step4 (delivery/store/ownership), step5 (foreign refusal) and step6 "
+    print("[self-test] PASS: step4 (delivery/store/ownership), step5 (local board, no node) and step6 "
           "(create/advance stored) all go RED on a lie; the #191 mirror matches the shipped "
           "source; no port is hardcoded; the stand-up reasons DIFFER and attempt 3 of a failing "
           "child is a FRESH launch")

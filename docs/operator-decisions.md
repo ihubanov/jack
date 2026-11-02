@@ -1017,3 +1017,19 @@ Relayed by the supervisor. The operator's words:
 
 - **#258: mid-turn peek (AGENTIC_HARNESS_SPEC.md §4.7).** The queued user prompt is folded into the turn **whole, never truncated**, and is deduped once per run (the #252 fix). The spec text "truncated to 2,000 chars, once per turn" is amended to match. The operator questioned the cut itself, so no character cap is added back.
 - **SAGE setup §5 assertion 4: keys.** **One signing key per user** (this restates the 2026-10-18 ruling, #238). Sessions are told apart only by their minted registration, and concurrent writes are serialized. The assertion is rewritten to say that; per-session keys are not a goal.
+
+---
+
+## Tasks live in Jack's own store; the SAGE judge goes on for everything else — 2026-11-02
+
+**Status: RULED (#436).**
+
+- **Jack keeps its tasks in its own store, not SAGE memory.** SAGE's managed judge judges every
+  memory domain, and a task submitted through `POST /v1/memory/submit` is judged like any other
+  memory. Keeping tasks local removes them from the judge's input, so the judge can be default-on
+  for the rest (`docs/spec/core/task-board.md` §1, `docs/spec/sage/sage-client.md` §5.1).
+- **Jack stops writing lifecycle noise.** `"Turn ended (…)"` observations and the session-end
+  lifecycle observation are dropped **before** the submit, mirroring SAGE's own
+  `isLowValueObservation` (`docs/spec/sage/sage-client.md` §5.2).
+- **The client surface and the never-delete rule stand.** `sage_backlog`/`sage_task` keep their
+  names, schemas, ids and status words; a task moves by status and is never deleted.

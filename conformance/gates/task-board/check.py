@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Task-board gate (#175). Stdlib only; no Cargo, no network.
+"""Task-board gate (#175; re-based by #436). Stdlib only; no Cargo, no network.
 
-Under the operator ruling (143cabe, docs/operator-decisions.md) **SAGE is the single task store**;
-the board is a *view* over SAGE, with at most a non-authoritative pending-write journal. So this
-gate's load-bearing check is not the on-disk shape (which a second store would pass happily) but the
-**DIRECTION**: on any disagreement, SAGE wins.
+#436 (operator ruling, 2026-11-02) made Jack's task store local; the task tools are served by
+`jack-tasks::LocalTaskStore`. This gate's load-bearing checks are unchanged for the pieces that
+remain: the **legacy view + journal** must keep the #175 DIRECTION (the source wins on any
+disagreement), and the crate must have **no delete path**. The on-disk shape is not checked (a
+second store would pass it happily).
 
-  check.py --dump FILE       # validate a `jack --dump-tasks --json` payload (view agrees with SAGE)
-  check.py --sage-wins A B   # A = raw SAGE rows JSON, B = view rows JSON; exit 1 unless SAGE wins
+  check.py --dump FILE       # validate a `jack --dump-tasks --json` payload (view agrees with source)
+  check.py --sage-wins A B   # A = raw rows JSON, B = view rows JSON; exit 1 unless the source wins
   check.py --no-delete SRC   # scan a crate source file (non-test code) for a delete/cleanup verb
   check.py --self-test       # prove EVERY check goes RED when it should (plan §6.4.1)
 
