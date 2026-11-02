@@ -225,7 +225,8 @@ for non-blocking check of current status\n- Task IDs can be found using the /tas
 with all task types: background shells, async agents, and remote sessions";
 
 /// The captured `TaskStop` description (`conformance/fixtures/tools/tools.json`), byte for byte.
-const TASK_STOP_TOOL_DESCRIPTION: &str = "\n- Stops a running background task by its ID\n- Takes a \
+const TASK_STOP_TOOL_DESCRIPTION: &str =
+    "\n- Stops a running background task by its ID\n- Takes a \
 task_id parameter identifying the task to stop\n- Returns a success or failure status\n- Use this \
 tool when you need to terminate a long-running task\n";
 
@@ -489,7 +490,10 @@ impl ToolRunner for TaskOutputRunner {
         }
         let timed_out = entry.status.is_live();
         let path = self.tasks.output_path(&entry.id);
-        task_tool_output(render_task_output(&entry, path.as_deref(), timed_out), false)
+        task_tool_output(
+            render_task_output(&entry, path.as_deref(), timed_out),
+            false,
+        )
     }
 }
 
@@ -1399,10 +1403,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("the capture has no `{name}` entry"))
         }
 
-        for def in [
-            task_output_tool_definition(),
-            task_stop_tool_definition(),
-        ] {
+        for def in [task_output_tool_definition(), task_stop_tool_definition()] {
             let entry = captured(&def.name);
             assert_eq!(def.name, entry["name"].as_str().unwrap());
             assert_eq!(
@@ -1412,8 +1413,7 @@ mod tests {
                 def.name
             );
             assert_eq!(
-                &def.input_schema,
-                &entry["input_schema"],
+                &def.input_schema, &entry["input_schema"],
                 "`{}` input schema drifted from the capture",
                 def.name
             );
@@ -1428,12 +1428,18 @@ mod tests {
         registry.register(entry("shell-1", "run the build", true));
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
-        registry.set_stopper("shell-1", Arc::new(move || flag.store(true, Ordering::SeqCst)));
+        registry.set_stopper(
+            "shell-1",
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+        );
 
         assert!(registry.cancel("shell-1"));
         assert!(stopped.load(Ordering::SeqCst), "the stopper ran");
         assert!(
-            registry.cancellation("shell-1").expect("registered").is_cancelled(),
+            registry
+                .cancellation("shell-1")
+                .expect("registered")
+                .is_cancelled(),
             "the token is set too, so a polling agent stops as well"
         );
     }
@@ -1457,11 +1463,17 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(
-            registry.cancellation("shell-7").expect("registered").is_cancelled(),
+            registry
+                .cancellation("shell-7")
+                .expect("registered")
+                .is_cancelled(),
             "the named task stopped"
         );
         assert!(
-            !registry.cancellation("keep").expect("registered").is_cancelled(),
+            !registry
+                .cancellation("keep")
+                .expect("registered")
+                .is_cancelled(),
             "the other task carries on"
         );
 
@@ -1476,7 +1488,10 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("deprecated"), "{}", out.content);
         assert!(
-            registry.cancellation("shell-8").expect("registered").is_cancelled(),
+            registry
+                .cancellation("shell-8")
+                .expect("registered")
+                .is_cancelled(),
             "the alias stopped the named task"
         );
 

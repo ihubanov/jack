@@ -180,10 +180,7 @@ mod tests {
         assert!(before.contains("TaskOutput"), "TaskOutput is advertised");
         assert!(before.contains("TaskStop"), "TaskStop is advertised");
 
-        let removed: BTreeSet<String> = ["TaskOutput"]
-            .iter()
-            .map(|n| (*n).to_string())
-            .collect();
+        let removed: BTreeSet<String> = ["TaskOutput"].iter().map(|n| (*n).to_string()).collect();
         let after = names(&advertised_tool_definitions(&set, &removed));
         assert!(!after.contains("TaskOutput"));
         assert!(after.contains("TaskStop"));
