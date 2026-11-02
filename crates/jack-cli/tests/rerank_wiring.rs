@@ -85,7 +85,9 @@ def request_headers(head):
     out = {}
     for line in head.split(b"\r\n")[1:]:
         k, _, v = line.partition(b":")
-        out[k.strip().lower()] = v.strip().decode("latin-1", "replace")
+        # The key must be decoded: `operator_ok` looks headers up by `str`, and a bytes key made
+        # every lookup miss, so this gate answered 403 to a correctly-shaped request (#447).
+        out[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1", "replace")
     return out
 
 # The node's REAL operator gate on the guided-setup wizard: the browser shape ONLY. `Origin` must
@@ -97,6 +99,17 @@ def operator_ok(head):
     host = h.get("host", "")
     return bool(host) and h.get("sec-fetch-site") == "same-origin" \
         and h.get("origin") == "http://" + host
+
+# Negative control for the gate ITSELF: accept the canonical browser shape, reject a bare request.
+# Without it an always-True check would let a signature-only regression pass, and an always-False
+# one reds a correct product — the exact failure that hid here (#447).
+def _operator_probe(extra):
+    return b"GET /probe HTTP/1.1\r\nHost: 127.0.0.1:1\r\n" + extra + b"\r\n"
+if not (operator_ok(_operator_probe(
+            b"Origin: http://127.0.0.1:1\r\nSec-Fetch-Site: same-origin\r\n"))
+        and not operator_ok(_operator_probe(b""))):
+    record("SELF-CHECK", "operator_ok is not discriminating")
+    raise SystemExit("stand-in self-check failed: operator_ok is not discriminating")
 
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
