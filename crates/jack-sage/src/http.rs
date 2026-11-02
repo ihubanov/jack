@@ -90,7 +90,12 @@ pub(crate) fn request(
 
 /// The same round-trip with an explicit deadline. The review surface (#436 S2) is typed into a
 /// live TUI, so its calls must not hang the composer on a wedged node; recall and the write path
-/// keep the 60 s budget of [`request`].
+/// keep the 60 s budget of [`request`]. The reranker readiness poll (#436 S1) uses it too, so a
+/// probe does not sit on that budget while a loopback child is still coming up.
+///
+/// # Errors
+///
+/// As [`request`], including a read error when the endpoint does not answer within `timeout`.
 pub(crate) fn request_timeout(
     url: &str,
     method: &str,

@@ -997,6 +997,11 @@ async fn prepare(
     if let Some(notice) = crate::sage_node::embed_notice() {
         eprintln!("{notice}");
     }
+    // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on the same
+    // ordinary screen as the skipped embedder tier. Silent when the local reranker is serving.
+    if let Some(notice) = crate::sage_node::rerank_notice() {
+        eprintln!("{notice}");
+    }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 

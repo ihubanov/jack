@@ -730,11 +730,13 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // request. Counting connections is what made this assertion read `<none>` for correct
     // behaviour.
     //
-    // #364: the ONE request the product sends unsigned is `GET /ready`. That route is in the
-    // node's unauthenticated allowlist by design (`api/rest/server.go:731`) and is the setup
-    // probe that runs BEFORE the agent registers, so it cannot carry an identity — it is not a
-    // second identity and must not be read as one. Every OTHER request must carry the one id.
-    const UNSIGNED_BY_DESIGN: [&str; 1] = ["/ready"];
+    // #364: `GET /ready` is the setup probe that runs BEFORE the agent registers, so it cannot
+    // carry an identity. #436: `GET /health` joins it — the reranker reconciliation reads the
+    // node's own report (`embedder.reranker`) to check that a stored preference is not overriding
+    // `SAGE_RERANK_*`. BOTH routes are under the node's "Public endpoints (no auth)" block by
+    // design (pinned node `api/rest/server.go:729-731`), so neither is a second identity and
+    // neither must be read as one. Every OTHER request must carry the one id.
+    const UNSIGNED_BY_DESIGN: [&str; 2] = ["/ready", "/health"];
     let requests = recorded_requests(&io.record);
     let board_reads: Vec<_> = requests
         .iter()

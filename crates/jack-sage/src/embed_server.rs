@@ -91,28 +91,28 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// The install record (#226/#227). Only the fields the runtime needs are read; unknown ones are
 /// ignored, so the installer can add facts without breaking an older Jack.
 #[derive(Debug, serde::Deserialize)]
-struct InstallRecord {
+pub(crate) struct InstallRecord {
     /// The pinned GGUF.
-    model: ModelRecord,
+    pub(crate) model: ModelRecord,
     /// The prebuilt engines, GPU first (`vulkan`/`metal`, then `cpu`).
     #[serde(default)]
-    engines: Vec<EngineEntry>,
+    pub(crate) engines: Vec<EngineEntry>,
 }
 
 /// The model half of the install record.
 #[derive(Debug, serde::Deserialize)]
-struct ModelRecord {
+pub(crate) struct ModelRecord {
     /// Prefix-relative path to the GGUF.
-    path: String,
+    pub(crate) path: String,
 }
 
 /// One prebuilt engine in the install record.
 #[derive(Debug, serde::Deserialize)]
-struct EngineEntry {
+pub(crate) struct EngineEntry {
     /// The launch profile the prebuilt was built for: `vulkan`, `metal`, or `cpu`.
     backend: String,
     /// Prefix-relative path to its `llama-server`.
-    path: String,
+    pub(crate) path: String,
 }
 
 /// Where the local embedding server and its model live, once found.
@@ -606,7 +606,7 @@ fn wait_ready<P: EmbedProbe>(
 /// Pick a free loopback port by binding port 0 and reading it back. There is a small window
 /// between this bind and the child's own bind; a collision makes the child fail to bind, which
 /// shows up as a readiness failure and a fallback, never as a silently wrong endpoint.
-fn free_port() -> Result<u16, String> {
+pub(crate) fn free_port() -> Result<u16, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("could not pick a loopback port for the embedding server: {e}"))?;
     let port = listener
@@ -618,7 +618,7 @@ fn free_port() -> Result<u16, String> {
 }
 
 /// A non-empty env value as a path, or `None` when unset/empty.
-fn env_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -627,7 +627,7 @@ fn env_path(key: &str) -> Option<PathBuf> {
 /// Choose the GPU-preferred engine and the separate CPU engine, if the install shipped one.
 /// The installer orders the record GPU first, but the backend name is what decides — a record
 /// that lists `cpu` first must still be tried on the GPU before it falls back.
-fn pick_engines(
+pub(crate) fn pick_engines(
     engines: &[EngineEntry],
     prefix: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -650,7 +650,7 @@ fn pick_engines(
 }
 
 /// Resolve a manifest path: absolute stays absolute, relative joins the record's directory.
-fn resolve(base: &Path, path: &str) -> PathBuf {
+pub(crate) fn resolve(base: &Path, path: &str) -> PathBuf {
     let candidate = Path::new(path);
     if candidate.is_absolute() {
         candidate.to_path_buf()

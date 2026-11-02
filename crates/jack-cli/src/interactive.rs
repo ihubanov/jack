@@ -426,6 +426,11 @@ pub async fn run_interactive(
     if let Some(notice) = crate::sage_node::embed_notice() {
         eprintln!("{notice}");
     }
+    // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on the same
+    // ordinary screen as the skipped embedder tier. Silent when the local reranker is serving.
+    if let Some(notice) = crate::sage_node::rerank_notice() {
+        eprintln!("{notice}");
+    }
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
@@ -447,6 +452,19 @@ pub async fn run_interactive(
             return ExitCode::from(1);
         }
     };
+    // 3. From here the renderer owns the terminal. The reranker is probed from a BACKGROUND thread
+    //    mid-turn and used to write its line straight to stderr, which landed on the composer row
+    //    (#436 p8082). While this flag is set those lines wait for the transcript status path at
+    //    the top of the loop below; the guard restores the ordinary screen on every exit path.
+    crate::sage_node::set_screen_owned(true);
+    struct ScreenOwned;
+    impl Drop for ScreenOwned {
+        fn drop(&mut self) {
+            crate::sage_node::set_screen_owned(false);
+        }
+    }
+    let _screen_owned = ScreenOwned;
+
     // 3a. The key table (T-49): the pinned defaults with the user's `keybindings` merged over
     //     them. Resolved BEFORE the key reader starts, so dispatch, the dialogs and the status
     //     hints all read one table. A bad entry is reported and skipped (fail-open), never fatal.
@@ -514,6 +532,7 @@ pub async fn run_interactive(
                     // screen is held writes into the alternate buffer, which the restore then
                     // discards — the "silent exit 1" the dogfood report measured.
                     drop(screen);
+                    crate::sage_node::set_screen_owned(false);
                     eprintln!("jack: could not record trust for {}: {err}", cwd.display());
                     return ExitCode::from(1);
                 }
@@ -521,6 +540,7 @@ pub async fn run_interactive(
         } else {
             // #290: the refusal must survive the restore — leave the screen first, then say why.
             drop(screen);
+            crate::sage_node::set_screen_owned(false);
             eprintln!("{}", crate::trust::refusal(&cwd));
             return ExitCode::from(1);
         }

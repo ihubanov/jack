@@ -87,6 +87,7 @@
 
 use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
+use jack_sage::rerank_server::{HttpRerankProbe, LocalRerankServer, RerankLocation};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -247,6 +248,52 @@ static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
 /// interactive screen said so — only the sentinel showed `tier: remote`. `None` when a local tier
 /// answered (the ordinary case), so a healthy session gains no line.
 static EMBED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The local `llama-server` THIS process started for the RERANKER (#436 S1). Same lifecycle rule as
+/// [`EMBED_LOCAL`]: only the node starter owns a child, later attachers join the sentinel record,
+/// and the last attacher stops the pid by identity.
+static RERANK_LOCAL: Mutex<Option<LocalRerankServer>> = Mutex::new(None);
+
+/// #436: the reranker notice printed on the ordinary screen. SAGE falls back to RRF ordering
+/// SILENTLY when the reranker is off or unreachable, so a user whose recall quality dropped must see
+/// the reason rather than a healthy-looking session. `None` when the local reranker answered.
+static RERANK_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why the local reranker did not start, held until the node's sentinel exists to carry it. A
+/// failed start happens BEFORE the node is spawned (the node reads `SAGE_RERANK_*` at boot), so
+/// this is the one reason the record cannot be written on the spot.
+static RERANK_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// #436: set once the interactive TUI owns the terminal. The reranker is probed from a background
+/// thread mid-turn, and a line written to stderr after the screen grab lands on the composer row —
+/// on a fresh install it overwrote what the user was typing (#436 p8082). After the grab a reranker
+/// line must not add a row to the screen at all: it goes to the debug sink, and the outcome stays
+/// visible through the pre-grab startup report, `/status`, and the node's sentinel.
+static SCREEN_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Note that the interactive TUI now owns the terminal (and, on exit, that it no longer does).
+#[cfg(feature = "tui")]
+pub(crate) fn set_screen_owned(owned: bool) {
+    SCREEN_OWNED.store(owned, Ordering::Relaxed);
+}
+
+/// Say one reranker lifecycle line. Before the TUI takes the screen this is the ordinary screen,
+/// as it has always been; after the grab neither stderr nor the transcript may take a new row, so
+/// the line goes to the debug sink only.
+fn rerank_line(line: String) {
+    if SCREEN_OWNED.load(Ordering::Relaxed) {
+        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+/// The URL + model this process hands the node it starts (`SAGE_RERANK_URL` / `SAGE_RERANK_MODEL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RerankTarget {
+    url: String,
+    model: String,
+}
 
 // --- #239 lifecycle: shut the node down on a TERMINATING SIGNAL, not only on a clean exit. ---
 
@@ -771,6 +818,50 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
     serde_json::from_str(body.trim()).ok()
 }
 
+/// A minimal loopback `POST` returning only the status code (#436's stored-preference clear),
+/// signed as Jack's SAGE identity.
+///
+/// The dashboard settings handler answers with a small JSON view; the caller needs the STATUS (did
+/// the clear apply?), and the body would only repeat what the follow-up `/health` read measures.
+///
+/// The reranker settings route lives inside the node's Ed25519 auth group
+/// (`web/handler.go:1422`, under `r.Use(h.authMiddleware)`), so the clear carries the four
+/// observed auth headers the recall wire already sends (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`,
+/// `X-Signature`) over the same canonical message (`jack-sage/src/wire.rs`).
+fn http_post_json_signed(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+    key_path: &Path,
+    timeout: Duration,
+) -> Option<u16> {
+    use std::io::{Read, Write};
+    let sock: SocketAddr = addr.parse().ok()?;
+    let payload = serde_json::to_vec(body).ok()?;
+    let seed = std::fs::read(key_path).ok()?;
+    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
+    let signed = signer.sign("POST", path, &payload).ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
+         X-Signature: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        payload.len(),
+        signed.agent_id,
+        signed.nonce,
+        signed.timestamp,
+        signed.signature
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.write_all(&payload).ok()?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.lines().next()?.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
 /// size the response, so `/status` may arrive chunked where `/ready` does not.
 fn dechunk(body: &str) -> String {
@@ -1230,6 +1321,13 @@ pub(crate) fn ensure() -> Result<String, String> {
     let _held = acquire_lock(&lock)?;
     // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
     let already_running = node_is_jacks(&home);
+    // #436: the RERANKER must be up BEFORE `sage-gui` starts, because the node reads
+    // `SAGE_RERANK_*` once at boot. The embedder is the opposite (Jack's client wire), which is
+    // why it starts after. Starting a reranker must never block the node: a failure is reported
+    // and the node boots with `SAGE_RERANK_ENABLED=0`.
+    // Assigned on both paths below (start → `start_rerank`, attach → `adopt_rerank`), so the
+    // binding has no dead `None` initialiser for clippy to flag.
+    let rerank: Option<RerankTarget>;
     if !already_running {
         if addr_answers(&home) {
             return Err(format!(
@@ -1239,14 +1337,39 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        start_locked(&home)?;
+        rerank = start_rerank();
+        if let Err(e) = start_locked(&home, rerank.as_ref()) {
+            // The node never came up: do not leave its reranker running unattached.
+            if let Ok(mut slot) = RERANK_LOCAL.lock() {
+                if let Some(server) = slot.take() {
+                    let _ = server.stop();
+                }
+            }
+            return Err(e);
+        }
+        if rerank.is_some() {
+            write_rerank_record(&home);
+        }
+        if let Some(reason) = RERANK_FAILURE.lock().ok().and_then(|mut g| g.take()) {
+            write_rerank_value(
+                &home,
+                serde_json::json!({ "tier": "none", "reason": reason }),
+            );
+        }
         // #227: the embedding tier is the NODE's, so it is started by the process that started
         // the node and recorded in the sentinel for every attacher (and for teardown).
         start_embed(&home);
     } else {
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
         adopt_embed(&home);
+        rerank = adopt_rerank(&home);
     }
+    // #436: the node's OWN `/health` is the only witness of what it actually runs. A stored
+    // dashboard preference silently overrides `SAGE_RERANK_*` at boot (a stored "0" turns the
+    // reranker off), so read the node back and clear a preference that disagrees with Jack.
+    // Only the process that STARTED the node owns its boot configuration; an attacher reads the
+    // owner's report but never reconfigures another process's node.
+    reconcile_rerank(&home, rerank.as_ref(), !already_running);
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
     ATTACHED_EXISTING.store(already_running, Ordering::SeqCst);
@@ -1387,6 +1510,332 @@ fn adopt_embed(home: &Path) {
             set_embed_notice(embed_notice_for(tier, url, report));
         }
     }
+}
+
+/// The sentinel key recording the reranker this node serves (#436).
+const RERANK_KEY: &str = "rerank";
+
+/// How long the post-start reconciliation may spend on ONE node request. The node is already up;
+/// a `/health` that cannot answer in this window is reported unverified rather than stalling the
+/// session behind a wedged listener.
+const RERANK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Start the local reranker for the node this process is about to start (#436 S1).
+///
+/// The order is the same GPU → CPU probe as the embedder, on the SAME installed engines with the
+/// pinned `bge-reranker-v2-m3` GGUF. A tier that answers is handed to the node via
+/// [`RerankTarget`] and recorded in the sentinel; none answering is NOT fatal — recall then keeps
+/// RRF ordering, and the report says so instead of leaving a healthy-looking session that is
+/// silently un-ranked.
+fn start_rerank() -> Option<RerankTarget> {
+    let located = RerankLocation::locate();
+    let started = located.and_then(|loc| LocalRerankServer::start(&loc, &HttpRerankProbe));
+    match started {
+        Ok(server) => {
+            let target = RerankTarget {
+                url: server.url().to_string(),
+                model: server.model().to_string(),
+            };
+            rerank_line(format!(
+                "jack: reranker tier {} at {} ({})",
+                server.tier(),
+                server.url(),
+                server.report()
+            ));
+            jack_provider::debug::log(&format!(
+                "jack-rerank: tier={} url={} model={} {}",
+                server.tier(),
+                server.url(),
+                server.model(),
+                server.report()
+            ));
+            // The model's first answer is the load-inclusive worst case; SAGE's steady-state
+            // budget is `SAGE_RERANK_TIMEOUT_MS` (default 2000). Report, never raise blindly.
+            let startup_ms = server.startup().as_millis();
+            if startup_ms > 2000 {
+                rerank_line(format!(
+                    "jack: the reranker took {startup_ms} ms to answer its first call (model \
+                         load) — steady-state requests are shorter; SAGE's timeout stays at its \
+                         default unless a measured p50 says otherwise"
+                ));
+            }
+            set_rerank_notice(None);
+            if let Ok(mut slot) = RERANK_LOCAL.lock() {
+                *slot = Some(server);
+            }
+            Some(target)
+        }
+        Err(reason) => {
+            rerank_line(format!(
+                "jack: no local reranker tier answered — SAGE recall keeps RRF ordering: \
+                     {reason}"
+            ));
+            jack_provider::debug::log(&format!("jack-rerank: not started: {reason}"));
+            set_rerank_notice(Some(format!(
+                "Jack: no local reranker tier answered — recall keeps RRF ordering ({reason})"
+            )));
+            // #436: stored in the sentinel (written AFTER the node exists) like the embedder's,
+            // so a later attacher repeats the reason instead of joining a silently un-ranked node.
+            if let Ok(mut slot) = RERANK_FAILURE.lock() {
+                *slot = Some(reason);
+            }
+            None
+        }
+    }
+}
+
+/// Join the reranker the node OWNER recorded (#436). No server is spawned: one node, one reranker.
+fn adopt_rerank(home: &Path) -> Option<RerankTarget> {
+    let v = read_sentinel_json(home)?;
+    let rerank = v.get(RERANK_KEY)?;
+    let url = rerank
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.is_empty())?;
+    let model = rerank
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(tier) = rerank.get("tier").and_then(serde_json::Value::as_str) {
+        rerank_line(format!(
+            "jack: joined the running SAGE node's reranker tier {tier} at {url}"
+        ));
+        if let Some(report) = rerank.get("report").and_then(serde_json::Value::as_str) {
+            if tier != "gpu" {
+                set_rerank_notice(Some(format!(
+                    "Jack: reranker tier {tier} at {url} ({report})"
+                )));
+            }
+        }
+    }
+    Some(RerankTarget {
+        url: url.to_string(),
+        model,
+    })
+}
+
+/// The reranker notice, if no local tier answered (#436). `None` when the reranker is serving.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn rerank_notice() -> Option<String> {
+    RERANK_NOTICE.lock().ok().and_then(|slot| slot.clone())
+}
+
+fn set_rerank_notice(notice: Option<String>) {
+    if let Ok(mut slot) = RERANK_NOTICE.lock() {
+        *slot = notice;
+    }
+}
+
+/// The sentinel record for the reranker this process started: tier/url/model/report, plus the
+/// child's pid and start time so the last attacher stops it by identity with the node.
+fn write_rerank_record(home: &Path) {
+    let Some(record) = RERANK_LOCAL.lock().ok().and_then(|slot| {
+        slot.as_ref().map(|s| {
+            let mut record = serde_json::json!({
+                "tier": s.tier(),
+                "url": s.url(),
+                "model": s.model(),
+                "report": s.report(),
+            });
+            if let (Some(pid), Some(obj)) = (s.pid(), record.as_object_mut()) {
+                obj.insert("pid".into(), serde_json::json!(pid));
+                obj.insert(
+                    "starttime".into(),
+                    serde_json::json!(proc_starttime(u64::from(pid))),
+                );
+            }
+            record
+        })
+    }) else {
+        return;
+    };
+    write_rerank_value(home, record);
+}
+
+/// Merge a reranker record into the node sentinel. Best effort, like the embedder's: the node is
+/// already up and a sentinel that cannot be rewritten must not take it down.
+fn write_rerank_value(home: &Path, record: serde_json::Value) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let mut obj = into_object(v);
+    obj.insert(RERANK_KEY.into(), record);
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(obj));
+}
+
+/// Read the node back and make its ACTUAL reranker state match what Jack configured (#436 S1).
+///
+/// Two silent shapes are closed here. A stored dashboard preference (`reranker_enabled`,
+/// `reranker_url`, …) overrides `SAGE_RERANK_*` at node boot, so an old "off" or a stale managed
+/// URL can defeat the environment Jack just passed; and SAGE falls back to RRF ordering without a
+/// word when a rerank call fails. `/health` is the node's own report (`embedder.reranker`), so it is
+/// the witness of what ran. When it disagrees, Jack says why and POSTs the intended settings (the
+/// dashboard handler hot-swaps AND persists, which is what clears the stored preference); when the
+/// read itself fails, the line names that instead of assuming success.
+fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
+    let Some(addr) = sentinel_addr(home) else {
+        return;
+    };
+    let Some(node) = parse_node_rerank(&addr) else {
+        let line = "Jack: could not read the node's /health — a stored dashboard preference could \
+                    still override SAGE_RERANK_* (rerank mode unverified)";
+        eprintln!("{line}");
+        jack_provider::debug::log(&format!(
+            "jack-rerank: {}",
+            line.trim_start_matches("Jack: ")
+        ));
+        return;
+    };
+    let matches = match intended {
+        Some(t) => node.enabled && node.model == t.model,
+        None => !node.enabled,
+    };
+    if matches {
+        let line = match intended {
+            Some(t) => format!(
+                "Jack: node reports reranker enabled (model {}) at {} — matches SAGE_RERANK_*",
+                t.model, t.url
+            ),
+            None => {
+                "Jack: node reports the reranker off — matches SAGE_RERANK_ENABLED=0".to_string()
+            }
+        };
+        jack_provider::debug::log(&format!(
+            "jack-rerank: {}",
+            line.trim_start_matches("Jack: ")
+        ));
+        write_rerank_node_note(home, &line);
+        return;
+    }
+    let found = if node.enabled {
+        format!("enabled (model {})", node.model)
+    } else {
+        "off".to_string()
+    };
+    if !apply {
+        let line = format!(
+            "Jack: the running node reports the reranker {found} (Jack did not configure this \
+             node's boot, so it is left alone)"
+        );
+        eprintln!("{line}");
+        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+        write_rerank_node_note(home, &line);
+        return;
+    }
+    // Disagreement on a node JACK started: say WHICH way and that a stored preference is the
+    // expected cause.
+    let wanted = match intended {
+        Some(t) => format!("enabled at {}", t.url),
+        None => "off".to_string(),
+    };
+    eprintln!(
+        "Jack: the node reports the reranker {found} but Jack configured {wanted} — a stored \
+         dashboard preference overrides SAGE_RERANK_*; clearing it"
+    );
+    let body = match intended {
+        Some(t) => serde_json::json!({
+            "enabled": true,
+            "url": t.url,
+            "model": t.model,
+            "kind": "llamacpp",
+        }),
+        None => serde_json::json!({ "enabled": false }),
+    };
+    // The settings route sits INSIDE the node's Ed25519 auth group (`web/handler.go:1422`, under
+    // `r.Use(h.authMiddleware)`), so the clear must be SIGNED as Jack's client identity. An
+    // unsigned POST is a 401, and reporting that as "could NOT clear" would blame a stored
+    // preference for what is our own missing header.
+    let posted = match ensure_client_key_in(home) {
+        Ok(key) => http_post_json_signed(
+            &addr,
+            "/v1/dashboard/settings/reranker",
+            &body,
+            &key,
+            RERANK_PROBE_TIMEOUT,
+        ),
+        Err(_) => None,
+    };
+    let after = parse_node_rerank(&addr);
+    match (posted, after) {
+        (Some(status), Some(after)) if (200..300).contains(&status) => {
+            let now = if after.enabled {
+                format!("enabled (model {})", after.model)
+            } else {
+                "off".to_string()
+            };
+            let line =
+                format!("Jack: cleared the stored reranker preference; the node now reports {now}");
+            eprintln!("{line}");
+            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            write_rerank_node_note(home, &line);
+        }
+        (Some(status), _) if !(200..300).contains(&status) => {
+            let line = format!(
+                "Jack: could NOT clear the stored reranker preference (HTTP {status}) — the node \
+                 keeps {found} until the dashboard setting is changed"
+            );
+            eprintln!("{line}");
+            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            write_rerank_node_note(home, &line);
+        }
+        (_, Some(after)) => {
+            let now = if after.enabled {
+                format!("enabled (model {})", after.model)
+            } else {
+                "off".to_string()
+            };
+            write_rerank_node_note(
+                home,
+                &format!("node reports reranker {now} after reconcile"),
+            );
+        }
+        _ => {
+            eprintln!(
+                "Jack: could not confirm the reranker setting after the clear attempt — the node \
+                 may still run {found}"
+            );
+        }
+    }
+}
+
+/// The node's own report of its reranker: `embedder.reranker {enabled, model}` from `/health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeRerank {
+    enabled: bool,
+    model: String,
+}
+
+fn parse_node_rerank(addr: &str) -> Option<NodeRerank> {
+    let body = http_get_json(addr, "/health", RERANK_PROBE_TIMEOUT)?;
+    let reranker = body.get("embedder")?.get("reranker")?;
+    Some(NodeRerank {
+        enabled: reranker
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)?,
+        model: reranker
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// Record the node's measured state under `rerank.node` so `--debug` and later attachers read the
+/// same witness (the node's report, not Jack's intent).
+fn write_rerank_node_note(home: &Path, note: &str) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let mut obj = into_object(v);
+    let mut rerank = obj
+        .get(RERANK_KEY)
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    rerank.insert("node".into(), serde_json::json!(note));
+    obj.insert(RERANK_KEY.into(), serde_json::Value::Object(rerank));
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(obj));
 }
 
 /// Export the serving tier for THIS process: the wire is built immediately after [`ensure`]
@@ -1767,6 +2216,7 @@ fn stop_locked(home: &Path, v: &serde_json::Value) {
         }
     }
     stop_embed_locked(v);
+    stop_rerank_locked(v);
     let _ = std::fs::remove_file(sentinel(home));
 }
 
@@ -1796,6 +2246,29 @@ fn stop_embed_locked(v: &serde_json::Value) {
 /// Take (if any) the `sage-gui` child this process spawned.
 fn take_child() -> Option<Child> {
     NODE_CHILD.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Stop the local RERANKER that belongs to the node (#436). Same identity rule as the embedder:
+/// only a pid whose recorded start time still matches is signalled; an owned child is reaped, an
+/// adopted one is signalled and left to its real parent.
+fn stop_rerank_locked(v: &serde_json::Value) {
+    let Some(rerank) = v.get(RERANK_KEY) else {
+        return;
+    };
+    let Some(pid) = rerank.get("pid").and_then(serde_json::Value::as_u64) else {
+        return;
+    };
+    let starttime = rerank.get("starttime").and_then(serde_json::Value::as_u64);
+    if !process_matches(pid, starttime) {
+        return;
+    }
+    let owned = RERANK_LOCAL.lock().ok().and_then(|mut g| g.take());
+    match owned.filter(|s| u64::from(s.pid().unwrap_or(0)) == pid) {
+        Some(server) => {
+            let _ = server.stop();
+        }
+        None => stop_pid(pid, None),
+    }
 }
 
 /// Stop `pid`: SIGTERM, wait up to ~3s, then SIGKILL, waiting for it to disappear. When `child` is
@@ -1963,7 +2436,7 @@ fn bind_addr(addr: &str) -> Option<SocketAddr> {
 /// #195: ports are SELECTED FRESH each attempt. Between probing a free port and `sage-gui` binding
 /// it, something else can take it — so a failed start retries with a NEW selection, bounded, and
 /// exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
-fn start_locked(home: &Path) -> Result<(), String> {
+fn start_locked(home: &Path, rerank: Option<&RerankTarget>) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
         format!(
             "Jack's SAGE node binary (sage-gui) was not found: set JACK_SAGE_BIN or run \
@@ -1978,7 +2451,7 @@ fn start_locked(home: &Path) -> Result<(), String> {
     for _ in 0..START_ATTEMPTS {
         let ports = select_ports()?;
         tried = ports.describe();
-        match spawn_and_wait(home, &bin, ports) {
+        match spawn_and_wait(home, &bin, ports, rerank) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
@@ -1999,7 +2472,12 @@ fn start_locked(home: &Path) -> Result<(), String> {
 /// service, and without it every start — and every test run — opens the SAGE dashboard in a browser
 /// tab on the operator's machine. Opening the dashboard can become an explicit user command later,
 /// but a background service must never do it implicitly (#237).
-fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
+fn spawn_command(
+    bin: &Path,
+    home: &Path,
+    ports: NodePorts,
+    rerank: Option<&RerankTarget>,
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("serve")
         .env("SAGE_HOME", home)
@@ -2014,6 +2492,22 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
+    // #436 S1: the reranker is the NODE's, and the node reads `SAGE_RERANK_*` once at boot. The
+    // URL/KIND pair is what SAGE's `BuildReranker` needs; `MODEL` is informational (llama-server
+    // serves one model per process). With no local reranker the switch is set EXPLICITLY to 0 —
+    // a launcher's `SAGE_RERANK_ENABLED=1 KIND=managed` in the operator's shell must not leak into
+    // Jack's node and point it at an endpoint nothing serves (the pre-#436 silent failure).
+    match rerank {
+        Some(t) => {
+            cmd.env("SAGE_RERANK_ENABLED", "1")
+                .env("SAGE_RERANK_KIND", "llamacpp")
+                .env("SAGE_RERANK_URL", &t.url)
+                .env("SAGE_RERANK_MODEL", &t.model);
+        }
+        None => {
+            cmd.env("SAGE_RERANK_ENABLED", "0");
+        }
+    }
     // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
     // its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never places its key there), and this
     // enrols Jack's separate companion key as an ordinary Member with an owned home domain in one
@@ -2098,12 +2592,17 @@ fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
 /// readiness failure the child is killed and REAPED so the next attempt can re-select ports
 /// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
 /// it when the last attacher exits (#218 item 3).
-fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
+fn spawn_and_wait(
+    home: &Path,
+    bin: &Path,
+    ports: NodePorts,
+    rerank: Option<&RerankTarget>,
+) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
-    let mut node_cmd = spawn_command(bin, home, ports);
+    let mut node_cmd = spawn_command(bin, home, ports, rerank);
     node_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2275,6 +2774,7 @@ mod tests {
             Path::new("/nonexistent/sage-gui"),
             Path::new("/tmp/sage-home"),
             ports,
+            None,
         );
         let has = cmd
             .get_envs()
@@ -2282,6 +2782,51 @@ mod tests {
         assert!(
             has,
             "the spawn command must set SAGE_NO_BROWSER=1 so no browser tab opens"
+        );
+    }
+
+    /// #436 S1: a started reranker is handed to the node in the exact SAGE dialect/URL pair, and
+    /// with none started the switch is set EXPLICITLY to 0 so a launcher's `managed` value cannot
+    /// leak through the inherited environment.
+    #[test]
+    fn spawned_node_carries_the_rerank_switch_both_ways() {
+        let with = RerankTarget {
+            url: "http://127.0.0.1:9502".to_string(),
+            model: "BAAI/bge-reranker-v2-m3".to_string(),
+        };
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            Path::new("/tmp/sage-home"),
+            test_ports(),
+            Some(&with),
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_ENABLED").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_KIND").as_deref(),
+            Some(std::ffi::OsStr::new("llamacpp"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_URL").as_deref(),
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9502"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_MODEL").as_deref(),
+            Some(std::ffi::OsStr::new("BAAI/bge-reranker-v2-m3"))
+        );
+
+        let none = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            Path::new("/tmp/sage-home"),
+            test_ports(),
+            None,
+        );
+        assert_eq!(
+            env_of(&none, "SAGE_RERANK_ENABLED").as_deref(),
+            Some(std::ffi::OsStr::new("0")),
+            "no local reranker must set the switch to 0 explicitly"
         );
     }
 
@@ -2365,7 +2910,12 @@ mod tests {
         }
 
         // The built command carries the genesis-only bootstrap ...
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            None,
+        );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
             Some(companion.as_os_str()),
@@ -2428,7 +2978,12 @@ mod tests {
             "no companion identity is created on a legacy home"
         );
 
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            None,
+        );
         assert!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
             "an initialized legacy node must not be re-bootstrapped"
