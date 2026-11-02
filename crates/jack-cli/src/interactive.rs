@@ -875,8 +875,10 @@ pub async fn run_interactive(
     let mut dispatch_settings = jack_core::DispatchSettings::from_env();
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
-    // §10.2 turn-end verification gate (#303 S3): resolved from the environment
-    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). Off unless set.
+    // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
+    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
+    // runs it ON; an explicit `JACK_VERIFY_GATE=0` (or another falsy spelling) is the off switch,
+    // and an explicit `=1` from an existing launcher keeps it on.
     let verify_settings = jack_core::VerificationSettings::from_env();
     agent_config.verify = verify_settings.clone();
     // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
@@ -998,6 +1000,9 @@ pub async fn run_interactive(
         // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
         // `Agent` tool spawned is continuable from this surface too (#341).
         Some(Arc::clone(&spawned)),
+        // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
+        // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
+        Some(judges.transport()),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,

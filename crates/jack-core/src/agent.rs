@@ -131,8 +131,11 @@ pub struct AgentConfig {
     pub dispatch: DispatchSettings,
     /// §10.2 turn-end verification gate (#303 S3): the gate switch, the confirm pass, and the
     /// optional pre-gate tool list. Plain data only — the judge transport is armed on the agent
-    /// ([`Agent::with_verify_judge`]) because it is not comparable. Default **off**: the turn path
-    /// is byte-identical until a caller or the environment turns it on.
+    /// ([`Agent::with_verify_judge`]) because it is not comparable.
+    ///
+    /// [`crate::VerificationSettings::default`] is **off** (neutral library value), while the
+    /// install resolver [`crate::VerificationSettings::from_env`] defaults it **on** (#445) and
+    /// `JACK_VERIFY_GATE=0` switches it off.
     pub verify: crate::verify::VerificationSettings,
     /// The model's **context window** in tokens (#385). The dynmem fold derives its **in-turn**
     /// limits from it ([`jack_dynmem::FoldLimits::for_window`]: the verbatim tail is trimmed at a
@@ -1180,6 +1183,20 @@ fn has_answer_text(blocks: &[ContentBlock]) -> bool {
     })
 }
 
+/// One §10.2 block the loop must enforce: a confirmed content failure (`axis` A/B/C) or an
+/// unavailable judge (`axis` U). Both take the same path — one correction turn, then
+/// [`TurnOutcome::StopGatePrevented`].
+struct StopDecision {
+    /// `A`/`B`/`C` for a content block; `U` when the judge could not answer.
+    axis: &'static str,
+    /// The instruction injected as the one correction turn and reported on prevention.
+    reason: String,
+    /// The deciding probability; absent when the judge never voted.
+    score: Option<f64>,
+    /// The first-attempt trace word: `confirmed` or `unavailable`.
+    decision: &'static str,
+}
+
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
@@ -1415,8 +1432,11 @@ impl Agent {
         self
     }
 
-    /// Arm the §10.2 turn-end verification gate's **judge** (#303 S3). `None` fails open: the
-    /// gate still runs only when `config.verify.gate` is on, and without a judge it never blocks.
+    /// Arm the §10.2 turn-end verification gate's **judge** (#303 S3).
+    ///
+    /// `None` does **not** fail open (#445): when `config.verify.gate` is on, a missing judge is
+    /// reported as `judge unavailable — cannot verify` and takes the normal block/prevent path.
+    /// The install default is on, so every shipped arming path passes a transport.
     #[must_use]
     pub fn with_verify_judge(
         mut self,
@@ -1427,9 +1447,11 @@ impl Agent {
     }
 
     /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
-    /// the live transport ([`jack_dynmem::live_judge_transport_with_model`]) — fail-open, so a
-    /// build without `live-transport`, or with no provisioned judge, answers `None` and the turn
-    /// concludes (the gate never blocks on doubt).
+    /// the live transport ([`jack_dynmem::live_judge_transport_with_model`]). A build without
+    /// `live-transport`, or with no provisioned judge, answers `None` — which #445 treats as
+    /// `judge unavailable — cannot verify` (a block, not a pass). The turn path never calls this
+    /// without the install resolver; a caller that means to run unverified sets
+    /// `settings.gate = false`.
     #[must_use]
     pub fn with_verify_gate(mut self, settings: crate::verify::VerificationSettings) -> Self {
         if settings.gate {
@@ -2573,17 +2595,23 @@ impl Agent {
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces exactly ONE more turn (forced non-streaming); a second
-            // block is honored as prevent-continuation, so a stubborn model cannot loop.
-            if let Some(verdict) = self.stop_verify(&used, &messages, blocked_once, observer) {
+            // block is honored as prevent-continuation, so a stubborn model cannot loop. #445: an
+            // unavailable judge is the same shape — one correction turn, then prevention — so a
+            // turn that could never be judged is not recorded as verified.
+            if let Some(decision) = self.stop_verify(&used, &messages, blocked_once, observer) {
                 if !blocked_once {
+                    let tail = if decision.decision == "unavailable" {
+                        "The turn continues once. If the judge is still unavailable the \
+                         continuation will be prevented, so do not claim completion you cannot \
+                         support."
+                    } else {
+                        "The turn continues: address this, then end the turn with the check \
+                         satisfied."
+                    };
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
-                            text: format!(
-                                "{}\n\nThe turn continues: address this, then end the turn with \
-                                 the check satisfied.",
-                                verdict.reason
-                            ),
+                            text: format!("{}\n\n{tail}", decision.reason),
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
@@ -2594,10 +2622,10 @@ impl Agent {
                 }
                 if let Some(observer) = observer {
                     observer.stop_gate_verdict(
-                        verdict.axis,
+                        decision.axis,
                         "prevented",
-                        Some(verdict.score),
-                        &verdict.reason,
+                        decision.score,
+                        &decision.reason,
                     );
                 }
                 return Ok(RunResult {
@@ -4184,23 +4212,29 @@ impl Agent {
         TurnOutcome::EndTurn
     }
 
-    /// §10.2 (#303 S3): judge this tool-free turn's three axes and return a **confirmed** block —
-    /// the caller gives the model one self-correction turn, then prevents continuation. `None`
-    /// means the turn may conclude: the gate is off, the turn is a hand-off, the pre-gate skipped
-    /// it, the judge did not answer, no axis was a confident failure, or the confirm pass
-    /// overturned the proposed block. Every decision is reported to the observer and the debug
-    /// trace, so a gate that never fires is distinguishable from a gate that passed.
+    /// §10.2 (#303 S3): judge this tool-free turn's three axes and return the block the caller
+    /// must enforce — the model gets one self-correction turn, then the continuation is prevented.
+    /// `None` means the turn may conclude: the gate is off, the turn is a hand-off, the pre-gate
+    /// skipped it, no axis was a confident failure, or the confirm pass overturned the proposed
+    /// block. Every decision is reported to the observer and the debug trace, so a gate that never
+    /// fires is distinguishable from a gate that passed.
+    ///
+    /// **An unavailable judge is a block, not a pass (#445).** No judge armed, no answer, or an
+    /// answer whose probabilities are missing/invalid returns an `axis=U` decision whose reason
+    /// says `judge unavailable — cannot verify` and names `JACK_VERIFY_GATE=0`. A turn that was
+    /// never judged may not be recorded as verified.
     ///
     /// The live judge blocks on its own runtime, which would panic inside this session's async
     /// runtime — so both calls run on a dedicated OS thread and are joined, exactly as
-    /// [`Self::report_back_gate_fires`] does.
+    /// [`Self::report_back_gate_fires`] does. A panicked judge thread is treated as unavailable
+    /// (fail closed), never as a pass.
     fn stop_verify(
         &self,
         used: &[crate::verify::ToolCall],
         messages: &[Message],
         blocked_once: bool,
         observer: Option<&dyn TurnObserver>,
-    ) -> Option<crate::verify::StopVerdict> {
+    ) -> Option<StopDecision> {
         let settings = &self.config.verify;
         if !settings.gate {
             return None;
@@ -4214,6 +4248,21 @@ impl Agent {
                 "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
             ));
         };
+        let make_unavailable = |detail: String| {
+            let reason = crate::verify::Unavailable { detail }.reason();
+            emit(
+                crate::verify::AXIS_UNAVAILABLE,
+                "unavailable",
+                None,
+                &reason,
+            );
+            StopDecision {
+                axis: crate::verify::AXIS_UNAVAILABLE,
+                reason,
+                score: None,
+                decision: "unavailable",
+            }
+        };
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
             return None;
@@ -4223,8 +4272,9 @@ impl Agent {
             return None;
         }
         let Some(judge) = &self.verify_judge else {
-            emit("-", "unjudged", None, "no judge armed");
-            return None;
+            return Some(make_unavailable(
+                "no judge is armed for this run".to_string(),
+            ));
         };
         let request = messages
             .iter()
@@ -4240,15 +4290,25 @@ impl Agent {
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
         let proposed = std::thread::scope(|scope| {
-            scope
+            match scope
                 .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, !blocked_once))
                 .join()
-                .ok()
-                .flatten()
+            {
+                Ok(evaluation) => evaluation,
+                Err(_) => crate::verify::Evaluation::Unavailable(crate::verify::Unavailable {
+                    detail: "the judge thread panicked".to_string(),
+                }),
+            }
         });
-        let Some(verdict) = proposed else {
-            emit("-", "ok", None, "no confident failure");
-            return None;
+        let verdict = match proposed {
+            crate::verify::Evaluation::Passed => {
+                emit("-", "ok", None, "no confident failure");
+                return None;
+            }
+            crate::verify::Evaluation::Unavailable(unavailable) => {
+                return Some(make_unavailable(unavailable.detail))
+            }
+            crate::verify::Evaluation::Blocked(verdict) => verdict,
         };
         emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
         // The confirm pass (spec :317, :320): an absent or silent judge leaves the block standing.
@@ -4278,7 +4338,12 @@ impl Agent {
             Some(verdict.score),
             &verdict.reason,
         );
-        Some(verdict)
+        Some(StopDecision {
+            axis: verdict.axis,
+            reason: verdict.reason,
+            score: Some(verdict.score),
+            decision: "confirmed",
+        })
     }
 
     /// Drain the background-report channel and inject anything pending as a lead-visible user

@@ -448,6 +448,111 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
     witness("WITNESS #303-S3 judge_request=user context_tools=1 outcome=end-turn");
 }
 
+/// A transport that never reaches a judge: the fail-open floor, now interpreted as *unavailable*.
+struct SilentJudge;
+
+impl JudgeTransport for SilentJudge {
+    fn judge(
+        &self,
+        _context: &Value,
+        _checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
+    // #445: the judge never answers. The old floor called this a clean `ok` and recorded the turn
+    // `verified=true`; the install default now blocks it once and then stops continuation.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed the release gate"))
+            .with_script(text_turn("done — definitely fixed it"))
+            .with_script(text_turn("third reply, never requested")),
+    );
+    let recorder = Recorder::default();
+    let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
+        .with_verify_judge(Some(Arc::new(SilentJudge) as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::StopGatePrevented,
+        "an unjudgeable turn is prevented, never silently passed"
+    );
+    assert_eq!(result.turns, 2, "one correction turn, then prevention");
+    assert!(!result.verified, "a turn no judge saw is never verified");
+    assert_eq!(provider.requests().len(), 2);
+
+    // The feedback must NAME the failure and the operator's off switch — not a generic nudge.
+    let feedback: Vec<&Message> = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .collect();
+    assert_eq!(feedback.len(), 1, "one harness feedback turn");
+    let text = text_of(feedback[0]);
+    assert!(
+        text.contains("judge unavailable — cannot verify"),
+        "the feedback states the judge never voted: {text}"
+    );
+    assert!(
+        text.contains("JACK_VERIFY_GATE=0"),
+        "the feedback names the operator's off switch: {text}"
+    );
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("U".to_string(), "unavailable".to_string()),
+            ("U".to_string(), "unavailable".to_string()),
+            ("U".to_string(), "prevented".to_string()),
+        ],
+        "both attempts trace the non-answer, then the prevention"
+    );
+    witness("WITNESS #445 judge=unavailable outcome=stop-gate-prevented turns=2 verified=false");
+}
+
+#[tokio::test]
+async fn a_gate_on_without_a_judge_is_not_a_silent_pass() {
+    // #445: the "unjudged" case the lane logs showed. The gate is on but nothing can judge it, so
+    // the turn must not conclude `verified=true` by default.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed it"))
+            .with_script(text_turn("done — still fixed")),
+    );
+    let recorder = Recorder::default();
+    let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(result.outcome, TurnOutcome::StopGatePrevented);
+    assert_eq!(result.turns, 2);
+    assert!(!result.verified);
+    let text = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("no judge is armed"),
+        "the verdict names the missing arm, not a generic skip: {text}"
+    );
+    assert_eq!(
+        observed(&recorder).first().cloned(),
+        Some(("U".to_string(), "unavailable".to_string()))
+    );
+    witness("WITNESS #445 judge=unarmed outcome=stop-gate-prevented turns=2 verified=false");
+}
+
 #[tokio::test]
 async fn a_gate_that_is_off_asks_no_judge() {
     let provider =

@@ -464,8 +464,15 @@ PY
 # --- 3. one session, run exactly as a user would --------------------------------------------
 start_arm 3
 run_turn() {
-    # $1 = judge backend URL, $2 = judge child path, $3 = stdout file
+    # $1 = judge backend URL, $2 = judge child path, $3 = stdout file, $4 = verify gate (on|off)
     local judge_url=$1 child=$2 out=$3 managed="$SB/managed.json"
+    # #445: the turn-end gate is ON by default in an install. The positive arms keep it on (the
+    # judge stub answers every Y/N at 0.9, so the gate passes); the negative control switches it
+    # off, because it measures the JUDGE TRANSPORT, not the gate. With the gate on and the child
+    # deliberately absent, the fail-closed gate would force a non-streaming retry this SSE-only
+    # model stub cannot serve — a harness artifact, not the transport absence under test.
+    local gate_arg="JACK_VERIFY_GATE=1"
+    [ "${4:-on}" = "off" ] && gate_arg="JACK_VERIFY_GATE=0"
     write_managed "$managed" "$judge_url"
     # The turn MUST run in $WORK: that is the directory :369 recorded trust for, and the #188 gate
     # refuses any other. Without this cd the turn inherits the CI checkout (never trusted) and arms
@@ -477,6 +484,7 @@ run_turn() {
         JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
         JACK_JUDGE_MODE="library" JACK_JUDGE_CHILD="$child" \
         JACK_JUDGE_MANAGED_CONFIG="$managed" JACK_JUDGE_MODEL="smoke-model" \
+        "$gate_arg" \
         timeout --signal=TERM --kill-after=10 "$TURN_BOUND" \
         "$PREFIX/bin/jack" --print --output-format json \
         "Use the sage_turn tool for the topic 'bundle session smoke'." \
@@ -618,14 +626,14 @@ until judge_answered "$SB/judge-positive.log"; do
     sleep 0.5
 done
 judge_answered "$SB/judge-positive.log" ||
-    die "judge: the bundled jack-hunch never reached the backend stub (jack's judge is fail-open and silent; the missing child is the named component)"
+    die "judge: the bundled jack-hunch never reached the backend stub (the missing child is the named component)"
 
 # NEGATIVE CONTROL — the acceptance. With the child removed the same turn MUST leave the stub
 # untouched. If it does not, the positive assertion above proves nothing and this script says so.
 judge_stub "$SB/judge-negative.log"; NEG_URL=$JUDGE_STUB_URL
 [ -n "$NEG_URL" ] ||
     refuse "the negative-control stub published no URL — the control cannot run here, so this arm asserts nothing"
-run_turn "$NEG_URL" "$SB/absent/jack-hunch" "$SB/turn-negative.json" 2>/dev/null; neg_rc=$?
+run_turn "$NEG_URL" "$SB/absent/jack-hunch" "$SB/turn-negative.json" off 2>/dev/null; neg_rc=$?
 if [ "$neg_rc" -eq 0 ]; then
     sleep 2  # give a wrongly-provisioned child the same window the positive arm had
     if judge_answered "$SB/judge-negative.log"; then
@@ -637,8 +645,10 @@ else
         die "judge: NEGATIVE CONTROL FAILED — a turn with no judge child still reached the backend"
     # #104: a turn that FAILED for any other reason (a signal, a broken bundle, a missing tool)
     # leaves the control untested. "No verdict" is only evidence if the turn RAN and the absent
-    # judge child was the only thing missing — and jack's judge is fail-open and SILENT, so there
-    # is no stderr to grep. An unrelated failure is INCONCLUSIVE, never a pass.
+    # judge child was the only thing missing — this control runs with `JACK_VERIFY_GATE=0` (#445)
+    # so a judge-transport absence can still END a turn rather than being turned into a
+    # fail-closed block, and the turn itself is visible in its own stderr. An unrelated failure is
+    # INCONCLUSIVE, never a pass.
     die "judge: NEGATIVE CONTROL INCONCLUSIVE — the turn exited $neg_rc without a verdict, so the absent judge child is not the proven cause; the control asserts nothing"
 fi
 pass_arm

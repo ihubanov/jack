@@ -175,6 +175,8 @@ fn a_background_shell_job_is_dispatched_and_its_completion_is_relayed() {
             "stub-lead-431",
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)

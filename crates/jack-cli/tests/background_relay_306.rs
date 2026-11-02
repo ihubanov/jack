@@ -225,6 +225,8 @@ fn single_turn_run_waits_for_the_background_child_and_relays_its_report() {
             "stub-lead-306",
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)
@@ -292,6 +294,8 @@ fn held_stream_json_run_relays_a_report_between_turns() {
         ])
         .arg(home.join("held-ok.sock"))
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         // Deliberately NO `JACK_BACKGROUND_WAIT_SECS`: the default wait is unbounded, and the
@@ -372,6 +376,8 @@ fn an_opted_in_wait_bound_that_fires_exits_non_zero_and_says_the_report_was_not_
         ])
         .arg(home.join("held-bound.sock"))
         .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .env("JACK_BACKGROUND_WAIT_SECS", "1")

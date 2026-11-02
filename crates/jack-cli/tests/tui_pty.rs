@@ -1073,6 +1073,11 @@ impl Session {
             // must not stall a gate for the shipped two-minute ladder (it would read as BLOCKED
             // in an unrelated gate). Attempt counts are unchanged; `child_env` may override.
             ("JACK_RETRY_WAIT_CAP_MS".into(), "1".into()),
+            // #445: the turn-end gate is ON by default in an install, but these gates drive
+            // scripted stubs with no judge — a fail-closed unjudgeable turn would block every
+            // submitted prompt. Opt out here; a gate that MEASURES verification arms a judge and
+            // overrides this through `child_env`.
+            ("JACK_VERIFY_GATE".into(), "0".into()),
         ];
         overrides.extend(child_env.iter().map(|&(k, v)| (k.into(), v.into())));
         // Last writer wins, exactly as the `set_var` loop did: an `envp` carrying the same key
@@ -4461,6 +4466,8 @@ fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
         .args(["--print", "--resume", &id, "continue"])
         .env("JACK_BASE_URL", &resume_base)
+        // #445: the scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
         .env("JACK_API_KEY", "placeholder")
         .env("JACK_CONFIG_DIR", &home)
@@ -10591,6 +10598,8 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
         .args(["-p", "go"])
         .env("JACK_BASE_URL", &base)
+        // #445: the scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         // The same three vars gate 56's `--print` launch sets: a `-p` run still needs a model and a
         // key, and this home holds neither a settings file nor a SAGE node (`sage_node::ensure`
         // only WARNS when the binary is missing — an absent brain is loud, not fatal). Without the

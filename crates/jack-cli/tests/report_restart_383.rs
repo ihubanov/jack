@@ -242,6 +242,8 @@ fn run_the_gap(home: &Path, session_id: &str) {
             "stub-lead-383",
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: these scripted stubs have no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", home)
         .env("HOME", home)
         .current_dir(home)
@@ -278,6 +280,8 @@ fn resume_and_capture_first_request(home: &Path, session_id: &str) -> String {
             "stub-lead-383",
         ])
         .env("JACK_BASE_URL", &base_url)
+        // #445: these scripted stubs have no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", home)
         .env("HOME", home)
         .current_dir(home)
