@@ -685,6 +685,9 @@ impl SageSurface {
     /// [`SageError`] iff the recall is **broken**; an empty store is `Ok(RecallOutcome::Empty)`
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
+        // #436: take the sidecar-log snapshot BEFORE the call, so the witness can only see what
+        // this recall made the node do.
+        let watch = crate::sage_node::rerank_watch_start();
         let recalled = self.sage.mid_turn_recall(query);
         let outcome = recalled.map_err(|err| match Self::startup_grace_error(&err) {
             Some(msg) => SageError::Rejected {
@@ -702,14 +705,15 @@ impl SageSurface {
             outcome.envelope().recall_mode
         ));
         // #436: "via hybrid" says which LANE served the call, not whether its reranker did. The
-        // node answers with neither a score nor a flag, so the only witness is the reranker
-        // itself — re-score the records it returned and check the order. Only under `--debug`:
-        // it costs one rerank call of K documents.
+        // witness is the reranker's OWN log: the node's request to it is recorded there (a
+        // finished task, or `stop: cancel task` when the node's deadline fired). Reading that log
+        // costs no rerank call, so the check cannot time out and cannot contend with the recall it
+        // is describing — which is exactly what the old re-score probe did under load.
         if outcome.status() == RecallStatus::Records
             && outcome.envelope().recall_mode == jack_sage::RECALL_MODE_HYBRID
         {
-            if let Some(line) = rerank_evidence(query, outcome.envelope()) {
-                jack_provider::debug::log(&line);
+            if let Some(watch) = watch {
+                jack_provider::debug::log(&rerank_evidence(&watch));
             }
         }
         Ok(outcome)
@@ -1723,60 +1727,47 @@ pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
     }
 }
 
-/// #436: measured evidence that THIS recall was reordered by the node's reranker — or that it was
-/// not — as one `--debug` line. `None` when there is nothing to check: no local reranker recorded
-/// for this node, no records, or a record with no text to score.
-///
-/// The pinned node's hybrid path sorts its candidate pool by the reranker's scores and returns the
-/// top-K in that order, and its response carries neither a score nor a flag, so re-scoring the
-/// returned records against the same query is the only witness a client can take. `--debug` only:
-/// it costs one rerank call of K documents.
-fn rerank_evidence(query: &str, envelope: &jack_sage::RecallEnvelope) -> Option<String> {
-    if !jack_provider::debug::enabled() {
-        return None;
-    }
-    let (url, model) = crate::sage_node::rerank_endpoint()?;
-    let documents: Vec<&str> = envelope
-        .memories
-        .iter()
-        .map(|m| m.content.as_str())
-        .collect();
-    if documents.is_empty() || documents.iter().any(|d| d.trim().is_empty()) {
-        return None;
-    }
-    match jack_sage::rerank_server::score_documents(&url, &model, query, &documents) {
-        Ok(scores) => {
-            let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let last = scores.iter().copied().fold(f32::INFINITY, f32::min);
-            if is_reranked_order(&scores) {
-                Some(format!(
-                    "jack-rerank-evidence: the {} returned record(s) are in the reranker's own \
-                     order (top {top:.3}, last {last:.3}) — this recall WAS reranked",
-                    scores.len()
-                ))
-            } else {
-                Some(format!(
-                    "jack-rerank-evidence: the {} returned record(s) are NOT in the reranker's \
-                     own order (top {top:.3}, last {last:.3}) — the recall kept RRF order, the \
-                     node did not rerank it (a failed or timed-out rerank keeps RRF silently)",
-                    scores.len()
-                ))
-            }
-        }
-        Err(reason) => Some(format!(
-            "jack-rerank-evidence: the reranker at {url} did not answer the check ({reason}) — \
-             whether this recall was reranked is UNVERIFIED"
-        )),
-    }
+/// #436: what the node's OWN rerank call did, as one `--debug` line — the reranker's log is the
+/// witness, read from the window this recall opened. No rerank call is made here, so the check
+/// cannot time out, contend with the recall, or report a same-query replay instead of the real
+/// thing.
+fn rerank_evidence(watch: &crate::sage_node::RerankWatch) -> String {
+    let outcome = crate::sage_node::rerank_witness(watch).map_err(|e| e.to_string());
+    rerank_evidence_line(outcome, watch.budget_ms())
 }
 
-/// Whether `scores`, in the order the node served its records, is already the reranker's
-/// descending order. The sort is stable, so a tie keeps the served order — the node's own
-/// `sort.SliceStable` does the same, and a tie must never read as a mismatch.
-fn is_reranked_order(scores: &[f32]) -> bool {
-    let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-    order.iter().enumerate().all(|(rank, idx)| rank == *idx)
+/// The exact words of the evidence line, split out so every outcome is asserted without the IO.
+fn rerank_evidence_line(
+    outcome: Result<jack_sage::rerank_server::RerankCall, String>,
+    budget_ms: u64,
+) -> String {
+    use jack_sage::rerank_server::RerankCall;
+    match outcome {
+        Ok(RerankCall::Completed) => format!(
+            "jack-rerank-evidence: the node's own rerank call FINISHED — this recall WAS reranked \
+             (deadline {budget_ms} ms)"
+        ),
+        Ok(RerankCall::Cancelled) => format!(
+            "jack-rerank-evidence: the node CANCELLED its own rerank call at the {budget_ms} ms \
+             deadline — this recall kept RRF order (FALLBACK: a timed-out rerank is silent)"
+        ),
+        Ok(RerankCall::Mixed) => "jack-rerank-evidence: the reranker's log holds BOTH a finished \
+                                   and a cancelled call in this recall's window (overlapping \
+                                   recalls) — whether THIS recall was reranked is UNVERIFIED"
+            .to_string(),
+        Ok(RerankCall::InFlight) => format!(
+            "jack-rerank-evidence: a rerank call started but had not finished when the recall \
+             answered — UNVERIFIED (deadline {budget_ms} ms)"
+        ),
+        Ok(RerankCall::NoCall) => "jack-rerank-evidence: the reranker logged NO call during this \
+                                    recall — the node did not rerank it (reranker off, or the \
+                                    recall was not hybrid)"
+            .to_string(),
+        Err(reason) => format!(
+            "jack-rerank-evidence: could not read the reranker's log ({reason}) — whether this \
+             recall was reranked is UNVERIFIED"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1856,6 +1847,32 @@ mod tests {
         }
     }
 
+    /// #436: every outcome of the node's OWN call has exactly one unambiguous line, and only a
+    /// finished call may claim the recall was reranked. A cancelled call names the fallback and
+    /// the deadline it hit; a missing or unreadable witness says UNVERIFIED rather than passing.
+    #[test]
+    fn rerank_evidence_names_the_real_call_or_says_unverified() {
+        use jack_sage::rerank_server::RerankCall;
+        let line = |o| rerank_evidence_line(o, 30_000);
+        let done = line(Ok(RerankCall::Completed));
+        assert!(done.contains("WAS reranked"), "{done}");
+        assert!(done.contains("30000 ms"), "the deadline is named: {done}");
+        let fell = line(Ok(RerankCall::Cancelled));
+        assert!(fell.contains("FALLBACK"), "{fell}");
+        assert!(fell.contains("30000 ms"), "the deadline is named: {fell}");
+        assert!(!fell.contains("WAS reranked"), "{fell}");
+        for (outcome, needle) in [
+            (Ok(RerankCall::Mixed), "UNVERIFIED"),
+            (Ok(RerankCall::InFlight), "UNVERIFIED"),
+            (Ok(RerankCall::NoCall), "did not rerank"),
+            (Err("no such file".to_string()), "UNVERIFIED"),
+        ] {
+            let l = line(outcome);
+            assert!(l.contains(needle), "{needle}: {l}");
+            assert!(!l.contains("WAS reranked"), "{l}");
+        }
+    }
+
     /// #322 point 1 (fail-before / pass-after): `sage_recall` must be **advertised to the model**
     /// and must return what the observed recall wire serves. Before this change it was not
     /// registered at all, so `set.get("sage_recall")` was `None` and this witness reds.
@@ -1865,37 +1882,6 @@ mod tests {
     /// is against the observed route, never an invented one. It compiles against the pre-change
     /// tree (it uses only `register_with`/`ToolSet::get`/`Tool::call`), so the before-state is a
     /// real RED.
-    /// #436: the evidence check has to say YES only for the reranker's own descending order, and a
-    /// TIE must not read as a mismatch — the node sorts stably, so equal scores keep the served
-    /// order and are still "reranked".
-    #[test]
-    fn rerank_evidence_accepts_only_the_descending_order_and_keeps_ties() {
-        assert!(
-            is_reranked_order(&[2.0, -1.0, -9.5]),
-            "descending is reranked"
-        );
-        assert!(
-            !is_reranked_order(&[2.0, -9.5, -1.0]),
-            "a swap against the reranker's scores is RRF order, not a rerank"
-        );
-        assert!(
-            is_reranked_order(&[2.0, 2.0, -1.0]),
-            "a tie keeps the served order"
-        );
-        assert!(
-            !is_reranked_order(&[-1.0, 2.0]),
-            "an inverted pair whose first is lower is never the reranker's order"
-        );
-        assert!(
-            is_reranked_order(&[0.5]),
-            "one record is trivially in order"
-        );
-        assert!(
-            is_reranked_order(&[]),
-            "no records is nothing to contradict"
-        );
-    }
-
     #[test]
     fn sage_recall_is_a_model_tool_and_returns_the_node_answer() {
         use std::io::Write;

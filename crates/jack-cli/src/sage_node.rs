@@ -1521,6 +1521,22 @@ const RERANK_KEY: &str = "rerank";
 /// session behind a wedged listener.
 const RERANK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The rerank deadline Jack gives the node it starts (`SAGE_RERANK_TIMEOUT_MS`).
+///
+/// SAGE's default is 2000 ms, and its hybrid path keeps RRF order **silently** when the call runs
+/// longer — so at a default-sized deadline the local reranker almost never counts. Measured on the
+/// target (2 GB laptop, CPU tier, the same argv §2 launches, ambient load 5.9–8.8, REAL memory
+/// records from Jack's own corpus: 20 candidates = 7,651 chars): n=10, p50 **22.8 s**, p95
+/// **25.8 s**, max 26.8 s. 30 s covers that p95 with ~16% head room. The recall refresh is off the
+/// request path, so a larger ceiling costs the turn nothing on that path; the value is a deadline,
+/// not a delay, so a faster tier (GPU) simply answers sooner.
+pub(crate) const RERANK_TIMEOUT_MS: u64 = 30_000;
+
+/// How long the evidence check waits for the sidecar to append the terminal line of a call that
+/// already happened. The recall itself has returned, so this is only a flush race — never a way to
+/// re-wait the rerank. A miss is reported, not retried.
+const RERANK_WITNESS_WAIT: Duration = Duration::from_millis(500);
+
 /// Start the local reranker for the node this process is about to start (#436 S1).
 ///
 /// The order is the same GPU → CPU probe as the embedder, on the SAME installed engines with the
@@ -1530,7 +1546,13 @@ const RERANK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// silently un-ranked.
 fn start_rerank() -> Option<RerankTarget> {
     let located = RerankLocation::locate();
-    let started = located.and_then(|loc| LocalRerankServer::start(&loc, &HttpRerankProbe));
+    // #436: the sidecar's own log is where the node's REAL rerank call becomes visible (llama.cpp
+    // logs every slot task and a client disconnect as `stop: cancel task`). Without it the only
+    // witness a client has is a second, speculative rerank call — which is what timed out under
+    // load, so it could not answer the question it was asked.
+    let log = sage_home().map(|home| jack_sage::rerank_server::log_path(&home));
+    let started =
+        located.and_then(|loc| LocalRerankServer::start(&loc, &HttpRerankProbe, log.as_deref()));
     match started {
         Ok(server) => {
             let target = RerankTarget {
@@ -1550,14 +1572,15 @@ fn start_rerank() -> Option<RerankTarget> {
                 server.model(),
                 server.report()
             ));
-            // The model's first answer is the load-inclusive worst case; SAGE's steady-state
-            // budget is `SAGE_RERANK_TIMEOUT_MS` (default 2000). Report, never raise blindly.
+            // The model's first answer is the load-inclusive worst case. Report it against the
+            // deadline the node is actually booted with — a first answer that already exceeds
+            // that deadline means no hybrid recall can ever be reranked on this host.
             let startup_ms = server.startup().as_millis();
-            if startup_ms > 2000 {
+            if startup_ms > RERANK_TIMEOUT_MS as u128 {
                 rerank_line(format!(
-                    "jack: the reranker took {startup_ms} ms to answer its first call (model \
-                         load) — steady-state requests are shorter; SAGE's timeout stays at its \
-                         default unless a measured p50 says otherwise"
+                    "jack: the reranker took {startup_ms} ms to answer its first call, past the \
+                     {RERANK_TIMEOUT_MS} ms deadline this node is booted with — hybrid recall \
+                     will keep RRF order"
                 ));
             }
             set_rerank_notice(None);
@@ -1585,26 +1608,92 @@ fn start_rerank() -> Option<RerankTarget> {
     }
 }
 
-/// The reranker this node is serving, as `(url, model)` (#436).
+/// A snapshot of the reranker's own log taken BEFORE a recall, so only the lines the node writes
+/// for THIS call are classified (#436).
+pub(crate) struct RerankWatch {
+    log: PathBuf,
+    offset: u64,
+    budget_ms: u64,
+}
+
+impl RerankWatch {
+    /// The deadline the node was booted with, for the evidence line.
+    pub(crate) fn budget_ms(&self) -> u64 {
+        self.budget_ms
+    }
+}
+
+/// Take the pre-recall snapshot of the sidecar log (#436).
 ///
-/// Read from the node sentinel, which the starting process writes for BOTH paths (it started the
-/// tier, or it recorded `tier:"none"`), so an attacher answers the same question the owner does.
-/// `None` when Jack configured no reranker for this node — the caller must then report the
-/// ordering as unverified instead of assuming the node reranked.
-pub(crate) fn rerank_endpoint() -> Option<(String, String)> {
+/// `None` when there is nothing to check: not under `--debug`, no local reranker recorded for this
+/// node (a managed/remote endpoint has no local log), or the log does not exist yet (a node started
+/// by a build that did not redirect it).
+pub(crate) fn rerank_watch_start() -> Option<RerankWatch> {
+    if !jack_provider::debug::enabled() {
+        return None;
+    }
     let home = sage_home()?;
     let v = read_sentinel_json(&home)?;
     let rerank = v.get(RERANK_KEY)?;
-    let url = rerank
+    rerank
         .get("url")
         .and_then(serde_json::Value::as_str)
         .filter(|u| !u.is_empty())?;
-    let model = rerank
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Some((url.to_string(), model))
+    let log = jack_sage::rerank_server::log_path(&home);
+    let offset = std::fs::metadata(&log).ok()?.len();
+    let budget_ms = rerank
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(RERANK_TIMEOUT_MS);
+    Some(RerankWatch {
+        log,
+        offset,
+        budget_ms,
+    })
+}
+
+/// What the sidecar's own log says happened during [`RerankWatch`]'s window — the node's REAL
+/// rerank call, not a speculative second one.
+///
+/// The recall has already returned, so the only reason a line can be missing is flush ordering;
+/// poll for [`RERANK_WITNESS_WAIT`] and then report what is there (an in-flight or absent call is
+/// a verdict, not a reason to hang).
+pub(crate) fn rerank_witness(
+    watch: &RerankWatch,
+) -> Result<jack_sage::rerank_server::RerankCall, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let deadline = Instant::now() + RERANK_WITNESS_WAIT;
+    loop {
+        let mut file =
+            std::fs::File::open(&watch.log).map_err(|e| format!("{}: {e}", watch.log.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", watch.log.display()))?
+            .len();
+        if len < watch.offset {
+            return Err(format!(
+                "{} was truncated under this recall (the reranker restarted)",
+                watch.log.display()
+            ));
+        }
+        file.seek(SeekFrom::Start(watch.offset))
+            .map_err(|e| format!("{}: {e}", watch.log.display()))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("{}: {e}", watch.log.display()))?;
+        let call = jack_sage::rerank_server::classify_log(&String::from_utf8_lossy(&bytes));
+        if !matches!(
+            call,
+            jack_sage::rerank_server::RerankCall::NoCall
+                | jack_sage::rerank_server::RerankCall::InFlight
+        ) {
+            return Ok(call);
+        }
+        if Instant::now() >= deadline {
+            return Ok(call);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Join the reranker the node OWNER recorded (#436). No server is spawned: one node, one reranker.
@@ -1660,6 +1749,9 @@ fn write_rerank_record(home: &Path) {
                 "url": s.url(),
                 "model": s.model(),
                 "report": s.report(),
+                // What the node was actually booted with, so an attacher prints the SAME deadline
+                // the owner gave it rather than this process's constant.
+                "timeout_ms": RERANK_TIMEOUT_MS,
             });
             if let (Some(pid), Some(obj)) = (s.pid(), record.as_object_mut()) {
                 obj.insert("pid".into(), serde_json::json!(pid));
@@ -2575,7 +2667,11 @@ fn spawn_command(
             cmd.env("SAGE_RERANK_ENABLED", "1")
                 .env("SAGE_RERANK_KIND", "llamacpp")
                 .env("SAGE_RERANK_URL", &t.url)
-                .env("SAGE_RERANK_MODEL", &t.model);
+                .env("SAGE_RERANK_MODEL", &t.model)
+                // SAGE reads this ONCE at boot. Its 2000 ms default is shorter than a measured
+                // twenty-candidate call, so the node would keep RRF order on nearly every hybrid
+                // recall without a word (see [`RERANK_TIMEOUT_MS`]).
+                .env("SAGE_RERANK_TIMEOUT_MS", RERANK_TIMEOUT_MS.to_string());
         }
         None => {
             cmd.env("SAGE_RERANK_ENABLED", "0");
@@ -2888,6 +2984,13 @@ mod tests {
         assert_eq!(
             env_of(&cmd, "SAGE_RERANK_MODEL").as_deref(),
             Some(std::ffi::OsStr::new("BAAI/bge-reranker-v2-m3"))
+        );
+        // #436: the node must be booted with the MEASURED deadline, not SAGE's 2000 ms default,
+        // or a twenty-candidate call on the CPU tier can never finish in time.
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_TIMEOUT_MS").as_deref(),
+            Some(std::ffi::OsStr::new("30000")),
+            "the measured rerank deadline is passed to the node"
         );
 
         let none = spawn_command(

@@ -20,6 +20,7 @@ use crate::embed_server::{env_path, free_port, pick_engines, resolve, InstallRec
 use crate::embed_tier::EmbedTier;
 use crate::http;
 use serde_json::json;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,6 +32,16 @@ pub const MODEL_NAME: &str = "BAAI/bge-reranker-v2-m3";
 /// The pinned reranker GGUF's GGUF path override; the pair rule is the embedder's — set BOTH this
 /// and [`crate::embed_server::BIN_ENV`], or neither.
 pub const GGUF_ENV: &str = "JACK_RERANK_GGUF";
+
+/// The sidecar's own log file, relative to the node's config home.
+///
+/// llama.cpp at its DEFAULT verbosity (3) logs every slot task and logs a client disconnect as
+/// `stop: cancel task` (measured on the pinned b11510: a twenty-document call the node abandoned at
+/// its 2 s deadline produced sixteen such lines 2.012 s after the tasks started). That makes this
+/// file the only in-band witness of whether the node's OWN rerank call finished or fell back —
+/// the node's REST response carries neither a score nor a flag. The file is truncated on each
+/// spawn, so its growth is bounded by one node's lifetime.
+pub const LOG_FILE_NAME: &str = "rerank-sidecar.log";
 
 /// The install record `install.sh` writes for the reranker, resolved from `<exe_dir>/..`.
 const MANIFEST_REL: &str = "../etc/jack/rerank-engine.json";
@@ -45,11 +56,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// One probe call's socket budget. Short on purpose: the loopback child either answers a 2-document
 /// rerank quickly or is still loading, and the caller's own startup timeout bounds the retries.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Budget for the per-recall evidence call ([`score_documents`]). It runs on the recall path under
-/// `--debug`, so it is generous enough for a CPU-tier ten-document call and still bounded: a
-/// reranker that cannot answer this in the budget has nothing to say about the recall either.
-const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The fixed query the readiness probe scores, constant so every tier is asked the SAME question.
 const PROBE_QUERY: &str = "jack rerank tier probe";
@@ -241,40 +247,6 @@ impl RerankProbe for HttpRerankProbe {
     }
 }
 
-/// Score arbitrary `documents` against `query` on the node's reranker — the exact call shape the
-/// node's hybrid path makes (#436).
-///
-/// This exists so a caller can CHECK a served recall instead of assuming one: the pinned node
-/// sorts its candidate pool by these scores and returns the top-K in that order, and its response
-/// carries neither a score nor a flag (`applyReranker` returns records only; `MemoryResult` has no
-/// similarity field). Re-scoring the returned records against the same query therefore reproduces
-/// the served order if and only if the reranker ran. The scores are raw logits; only their order
-/// is meaningful here.
-///
-/// # Errors
-///
-/// Any transport or protocol failure, as a human-readable string.
-pub fn score_documents(
-    base_url: &str,
-    model: &str,
-    query: &str,
-    documents: &[&str],
-) -> Result<Vec<f32>, String> {
-    let url = format!("{}/v1/rerank", base_url.trim_end_matches('/'));
-    let body = serde_json::to_vec(&json!({
-        "model": model,
-        "query": query,
-        "documents": documents,
-    }))
-    .map_err(|e| format!("encode rerank call: {e}"))?;
-    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-    let response = http::request_timeout(&url, "POST", &headers, &body, EVIDENCE_TIMEOUT)?;
-    if response.status != 200 {
-        return Err(format!("HTTP {} from the reranker", response.status));
-    }
-    decode_scores_n(&response.body, documents.len())
-}
-
 /// Read `results[{index, relevance_score}]` from a llama.cpp rerank body and require a sane set:
 /// one **finite** score for every document position.
 ///
@@ -288,11 +260,7 @@ pub fn score_documents(
 /// A server in the wrong dialect tends to answer 200 with an embedding-shaped body; that decodes
 /// to "no `results` array" and is rejected here rather than accepted as a zero-scored pass.
 fn decode_scores(body: &[u8]) -> Result<Vec<f32>, String> {
-    decode_scores_n(body, PROBE_DOCUMENTS.len())
-}
-
-/// [`decode_scores`] for a caller that sent `expected` documents instead of the probe pair.
-fn decode_scores_n(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
+    let expected = PROBE_DOCUMENTS.len();
     let parsed: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("malformed /v1/rerank response: {e}"))?;
     let results = parsed
@@ -359,16 +327,25 @@ pub struct LocalRerankServer {
     skipped: Vec<Skipped>,
     /// Time from spawn to the first answered probe (model load included).
     startup: Duration,
+    /// The file the child's log was redirected to, when the caller wanted a witness.
+    log: Option<PathBuf>,
 }
 
 impl LocalRerankServer {
     /// Start the first local tier that answers a sane rerank probe, GPU before CPU.
     ///
+    /// `log` is where the child's stderr is written (created/truncated). Passing a path is what
+    /// makes the node's own rerank calls observable later; `None` keeps the child silent.
+    ///
     /// # Errors
     ///
     /// One reason naming every tier's rejection when neither came up.
-    pub fn start<P: RerankProbe>(loc: &RerankLocation, probe: &P) -> Result<Self, String> {
-        Self::start_within(loc, probe, STARTUP_TIMEOUT)
+    pub fn start<P: RerankProbe>(
+        loc: &RerankLocation,
+        probe: &P,
+        log: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::start_within(loc, probe, STARTUP_TIMEOUT, log)
     }
 
     /// [`Self::start`] with an explicit readiness timeout (tests use a short one).
@@ -380,6 +357,7 @@ impl LocalRerankServer {
         loc: &RerankLocation,
         probe: &P,
         timeout: Duration,
+        log: Option<&Path>,
     ) -> Result<Self, String> {
         let mut skipped = Vec::new();
         for tier in [EmbedTier::Gpu, EmbedTier::Cpu] {
@@ -392,7 +370,7 @@ impl LocalRerankServer {
             };
             let url = format!("http://127.0.0.1:{port}");
             let started = Instant::now();
-            let mut child = match spawn(loc, tier, port) {
+            let mut child = match spawn(loc, tier, port, log) {
                 Ok(child) => child,
                 Err(reason) => {
                     skipped.push(Skipped { tier, reason });
@@ -408,6 +386,7 @@ impl LocalRerankServer {
                         model: MODEL_NAME.to_string(),
                         skipped,
                         startup: started.elapsed(),
+                        log: log.map(Path::to_path_buf),
                     });
                 }
                 Err(reason) => {
@@ -455,6 +434,12 @@ impl LocalRerankServer {
     #[must_use]
     pub fn startup(&self) -> Duration {
         self.startup
+    }
+
+    /// The file the child's log is written to, when this server was started with a witness.
+    #[must_use]
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log.as_deref()
     }
 
     /// The tier in use and why every other candidate lost — always non-empty.
@@ -518,22 +503,93 @@ fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
     ]
 }
 
-/// Spawn `llama-server` on one loopback port, output discarded like the node child's.
-fn spawn(loc: &RerankLocation, tier: EmbedTier, port: u16) -> Result<Child, String> {
+/// Spawn `llama-server` on one loopback port. stdout is discarded like the node child's; stderr —
+/// where llama.cpp writes its slot log — goes to `log` when the caller asked for a witness.
+fn spawn(
+    loc: &RerankLocation,
+    tier: EmbedTier,
+    port: u16,
+    log: Option<&Path>,
+) -> Result<Child, String> {
     let bin = loc.bin_for(tier);
-    Command::new(bin)
-        .args(launch_args(&loc.gguf, tier, port))
+    let mut cmd = Command::new(bin);
+    cmd.args(launch_args(&loc.gguf, tier, port))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "could not start {} ({} tier): {e}",
-                bin.display(),
-                tier.as_str()
-            )
-        })
+        .stdout(Stdio::null());
+    match log {
+        Some(path) => {
+            // The witness must never be the reason the tier fails to start: create the parent and
+            // fall back to a silent child if the file cannot be opened.
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            // Truncate on EVERY spawn attempt: lines from a previous node must never sit in the
+            // window a recall reads.
+            if let Ok(file) = File::create(path) {
+                cmd.stderr(Stdio::from(file));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+        }
+        None => {
+            cmd.stderr(Stdio::null());
+        }
+    }
+    cmd.spawn().map_err(|e| {
+        format!(
+            "could not start {} ({} tier): {e}",
+            bin.display(),
+            tier.as_str()
+        )
+    })
+}
+
+/// The log file a sidecar writes under `home`, truncated at spawn when it is already oversized.
+pub fn log_path(home: &Path) -> PathBuf {
+    home.join(LOG_FILE_NAME)
+}
+
+/// What the reranker's own log says happened to the calls appended during one recall's window.
+///
+/// The classification reads ONLY the lines appended after an offset the caller took before issuing
+/// the recall, so startup probes and earlier recalls cannot leak in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerankCall {
+    /// A task finished (`slot release: … stop processing:`).
+    Completed,
+    /// The node abandoned its call (`stop: cancel task`) — its deadline fired, recall kept RRF.
+    Cancelled,
+    /// Both lines appear in the window: two recalls overlapped, so attribution is impossible.
+    Mixed,
+    /// A task started but has not produced either terminal line yet.
+    InFlight,
+    /// No task touched the reranker in the window.
+    NoCall,
+}
+
+/// Classify the lines appended to the sidecar log during one recall.
+#[must_use]
+pub fn classify_log(tail: &str) -> RerankCall {
+    let mut completed = false;
+    let mut cancelled = false;
+    let mut started = false;
+    for line in tail.lines() {
+        // Measured b11510 default-verbosity lines (see LOG_FILE_NAME).
+        if line.contains("stop: cancel task") {
+            cancelled = true;
+        } else if line.contains("release:") && line.contains("stop processing:") {
+            completed = true;
+        } else if line.contains("new prompt") || line.contains("launch_slot_") {
+            started = true;
+        }
+    }
+    match (completed, cancelled) {
+        (true, true) => RerankCall::Mixed,
+        (false, true) => RerankCall::Cancelled,
+        (true, false) => RerankCall::Completed,
+        (false, false) if started => RerankCall::InFlight,
+        (false, false) => RerankCall::NoCall,
+    }
 }
 
 /// Poll the probe until the server answers, exits, or the timeout elapses.
@@ -738,26 +794,40 @@ mod tests {
     }
 
     #[test]
-    fn score_documents_scores_every_document_of_the_call() {
-        // The evidence call sends the node's RETURNED records, not the probe pair: the decoder has
-        // to size itself from the request, or a 5-document check would decode against 2 and fail.
-        let url = serve_once(
-            r#"{"results":[{"index":0,"relevance_score":2.0},
-                            {"index":1,"relevance_score":-1.5},
-                            {"index":2,"relevance_score":0.25}]}"#,
-        );
-        let docs = ["a record", "another record", "a third record"];
-        let scores =
-            score_documents(&url, MODEL_NAME, "jack rerank evidence", &docs).expect("stub answers");
-        assert_eq!(scores, vec![2.0, -1.5, 0.25]);
+    fn the_sidecar_log_says_finished_or_cancelled() {
+        // MEASURED b11510 lines, default verbosity 3. A twenty-document call that the node lets
+        // run: one release per slot task.
+        let finished = "\
+0.03.592.154 I slot      release: id  2 | task 1 | stop processing: n_tokens = 41, truncated = 0
+0.03.593.354 I slot      release: id  3 | task 0 | stop processing: n_tokens = 190, truncated = 0
+";
+        assert_eq!(classify_log(finished), RerankCall::Completed);
 
-        // A server that answers fewer documents than were sent must reject the whole check: a
-        // partial answer cannot confirm an ordering.
-        let short = serve_once(r#"{"results":[{"index":0,"relevance_score":2.0}]}"#);
-        let err = score_documents(&short, MODEL_NAME, "jack rerank evidence", &docs).unwrap_err();
-        assert!(
-            err.contains("no score was returned for document 1"),
-            "{err}"
+        // The MEASURED fallback: a twenty-document call the node abandoned at its 2000 ms deadline
+        // (proxy wall 2011.6 ms, client_cancelled). llama.cpp logs one cancel per batch task.
+        let cancelled = "\
+11.17.037.713 I slot   operator(): id  0 | task 20 | new prompt, n_ctx_slot = 2048, n_keep = 0, task.n_tokens = 30
+11.19.049.420 W srv          stop: cancel task, id_task = 37
+11.19.049.461 W srv          stop: cancel task, id_task = 36
+";
+        assert_eq!(classify_log(cancelled), RerankCall::Cancelled);
+
+        // A window that holds one of each cannot be attributed to a single recall.
+        assert_eq!(
+            classify_log(&format!("{finished}{cancelled}")),
+            RerankCall::Mixed
+        );
+
+        // A task that started and has produced no terminal line yet (a long prompt logs
+        // `launch_slot_` rather than `new prompt`), and a window with no call at all.
+        assert_eq!(
+            classify_log("5.43.808.553 I slot launch_slot_: id  1 | task 512 | processing task\n"),
+            RerankCall::InFlight
+        );
+        assert_eq!(classify_log(""), RerankCall::NoCall);
+        assert_eq!(
+            classify_log("0.00.100.344 I srv  llama_server: initializing ...\n"),
+            RerankCall::NoCall
         );
     }
 

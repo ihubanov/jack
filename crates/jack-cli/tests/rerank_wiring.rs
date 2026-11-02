@@ -43,7 +43,8 @@ import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 host, _, port = addr.rpartition(":")
 with open(os.environ["RERANK_TEST_ENV"], "w") as f:
-    for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL"):
+    for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL",
+              "SAGE_RERANK_TIMEOUT_MS"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
 block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
 s = socket.socket()
@@ -233,6 +234,12 @@ fn the_binary_reranks_through_a_local_server() {
     assert_eq!(
         env_file_value(&env_file, "SAGE_RERANK_URL").as_deref(),
         Some(url.as_str())
+    );
+    // #436: a node booted with SAGE's 2000 ms default cannot finish a measured 20-candidate call,
+    // so the wiring must carry the measured deadline or every hybrid recall keeps RRF silently.
+    assert_eq!(
+        env_file_value(&env_file, "SAGE_RERANK_TIMEOUT_MS").as_deref(),
+        Some("30000")
     );
 
     // The argv carries the rank flags, and a real rerank probe (not an HTTP ping) gated the start.
