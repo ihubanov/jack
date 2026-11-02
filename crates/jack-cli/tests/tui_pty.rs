@@ -9889,3 +9889,120 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// GATE 77 (#431) — the team lifecycle is on the INTERACTIVE surface AND wired behind it.
+///
+/// The gap was a pair of tools the capture shows (`TeamCreate`, `TeamDelete`) that Jack did not
+/// ship at all: the capture's descriptions promise a team file at `teams/<name>/config.json`, a
+/// task list under `teams/<name>/`, and a delete that refuses while members are live. Advertising
+/// the names would satisfy nothing — the #140 shape is a definition with no runner behind it — so
+/// this gate drives the whole mechanism through a real pty against the shipped binary.
+///
+/// Three measured facts, none of them inferred from the builder function:
+///
+/// (a) the interactive lead's FIRST request advertises both tools;
+/// (b) a `TeamCreate` round really writes the layout the capture names — proved by the delete, not
+///     by the result string: `TeamDelete` finds its team by reading a `config.json` that names
+///     this session, so a delete that succeeds is evidence the create WROTE it. The create's own
+///     result (carrying the config path it used) is read off the NEXT request's tool_result;
+/// (c) the `TeamDelete` round removes both directories the capture names, and the tree is gone
+///     from the scratch config home when the turn ends.
+#[test]
+fn gate77_team_create_and_delete_are_advertised_and_wired_on_the_interactive_path() {
+    let _serial = pty_lock();
+    let home = private_home("431-team");
+    let team = "alpha";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call_431_create",
+                "TeamCreate",
+                &serde_json::json!({
+                    "team_name": team,
+                    "description": "Working on feature X",
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(tool_use_turn_body(
+                "call_431_delete",
+                "TeamDelete",
+                &serde_json::json!({}).to_string(),
+            )),
+            GatewayReply::now(text_turn_body("TEAM_431_DONE")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "set up a team and then tear it down");
+
+    let finished = sess.wait_until(|s| s.grid_text().contains("TEAM_431_DONE"));
+    // (a) The advertised tool array names both tools on the interactive surface.
+    let first = log.lock().unwrap().lead_body_text(0);
+    assert!(
+        !first.is_empty(),
+        "the interactive session sent no model request at all; grid:\n{}",
+        sess.grid_text()
+    );
+    let advertised: Vec<String> = serde_json::from_str::<serde_json::Value>(&first)
+        .ok()
+        .and_then(|v| {
+            v.get("tools").and_then(|t| t.as_array()).map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    for name in ["TeamCreate", "TeamDelete"] {
+        assert!(
+            advertised.iter().any(|tool| tool == name),
+            "#431: the interactive request does not advertise {name} — the model cannot manage a \
+             team. advertised={advertised:?}"
+        );
+    }
+    // (b) The create ran and reported the layout the capture names. This result string is on the
+    // NEXT request because a tool_result travels back as part of the following turn's messages.
+    let second = log.lock().unwrap().lead_body_text(1);
+    let config_path = home.join("teams").join(team).join("config.json");
+    assert!(
+        second.contains(&format!("Created team {team}")),
+        "#431: the TeamCreate round produced no create result. It must reach the config home at \
+         {}.\nrequest:\n{second}\ngrid:\n{}",
+        config_path.display(),
+        sess.grid_text()
+    );
+    assert!(
+        second.contains(&config_path.display().to_string()),
+        "#431: the create result did not name the config path the capture specifies \
+         ({}).\nrequest:\n{second}",
+        config_path.display()
+    );
+    // (c) The delete found the team (which requires the create to have WRITTEN the config naming
+    // this session) and removed both directories.
+    let third = log.lock().unwrap().lead_body_text(2);
+    assert!(
+        third.contains(&format!("Deleted team {team}")),
+        "#431: the TeamDelete round did not delete the team this session created. A delete finds \
+         its team only by reading a config that names this session, so a failure here also means \
+         the create wrote nothing.\nrequest:\n{third}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !config_path.exists(),
+        "#431: TeamDelete reported success but {} still exists",
+        config_path.display()
+    );
+    assert!(
+        !home.join("teams").join(team).exists(),
+        "#431: TeamDelete left the team directory behind: {}",
+        home.join("teams").join(team).display()
+    );
+    assert!(
+        finished,
+        "the turn never reported its final text after the team rounds; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
