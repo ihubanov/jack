@@ -224,11 +224,12 @@ trace line.
 
 ## 5. Acceptance mapping (note 15730)
 
-1. **One associative recall per turn, ≤4, after the tool results** — scripted `StubProvider` +
-   `StubToolRunner`: prompt → tool call → result naming file X → next request carries the memo after
-   the tool-result message; a counting recall dep sees exactly one `NEWFILE` query; the memo row
-   asserts the header and the after-the-tool-result position. The once-per-turn latch has its own
-   unit row (`mid_turn_recall_fires_once_and_rides_after_the_tool_results`, a second batch sees no
+1. **One associative recall per turn, ≤4, in the tool batch's request** — scripted `StubProvider` +
+   `StubToolRunner`: prompt → tool call → result naming file X → the next request carries the memo;
+   a counting recall dep sees exactly one `NEWFILE` query; the memo row asserts the header. #434
+   (note 23337) moved the position: the memo is context, so it rides **under the live ask and above
+   the newest tool result**, never as the request's final user text. The once-per-turn latch has its
+   own unit row (`mid_turn_recall_fires_once_and_rides_below_the_live_ask`, a second batch sees no
    second query); `skipped reason=already-fired` is emitted on that path.
 2. **⚠ / ↓ rendering** — producer and renderer landed (split A); the ⚠-on-both-sides and `↓`
    ranked-last parts remain open per §3.
