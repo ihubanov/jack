@@ -426,10 +426,6 @@
         },
         {
           "name": "JACK_LLAMA_SERVER_BIN",
-          "path": "crates/jack-cli/tests/rerank_wiring.rs"
-        },
-        {
-          "name": "JACK_LLAMA_SERVER_BIN",
           "path": "crates/jack-sage/src/embed_server.rs"
         },
         {
@@ -503,14 +499,6 @@
         {
           "name": "JACK_READ_BUDGET",
           "path": "crates/jack-core/src/read_budget.rs"
-        },
-        {
-          "name": "JACK_RERANK_GGUF",
-          "path": "crates/jack-cli/tests/rerank_wiring.rs"
-        },
-        {
-          "name": "JACK_RERANK_GGUF",
-          "path": "crates/jack-sage/src/rerank_server.rs"
         },
         {
           "name": "JACK_RETRY_WAIT_CAP_MS",

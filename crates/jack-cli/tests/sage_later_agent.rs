@@ -731,13 +731,12 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // behaviour.
     //
     // #364: `GET /ready` is the setup probe that runs BEFORE the agent registers, so it cannot
-    // carry an identity. #436: `GET /v1/dashboard/health` joins it — the reranker reconciliation
-    // reads the node's own report (`embedder.reranker`) to check that a stored preference is not
-    // overriding `SAGE_RERANK_*`. That route is public BY CONSTRUCTION ("Health is public (needed
-    // by CLI status command)", pinned node `web/handler.go` `RegisterRoutes`), unlike the metrics
-    // `/health` which answers only `{"status":"healthy"}` and carries no reranker block. Neither
-    // probe is a second identity and neither must be read as one. Every OTHER request must carry
-    // the one id.
+    // carry an identity. #436: the reranker read-back is `GET /v1/dashboard/health` — public BY
+    // CONSTRUCTION ("Health is public (needed by CLI status command)", pinned node
+    // `web/handler.go` `RegisterRoutes`), unlike the metrics `/health` which answers only
+    // `{"status":"healthy"}` and carries no reranker block. The managed-reranker SETUP routes
+    // (`/v1/dashboard/reranker/setup/*`) are inside the auth group and ARE signed, so they belong
+    // on the identity-bearing side. Neither unsigned probe is a second identity.
     const UNSIGNED_BY_DESIGN: [&str; 2] = ["/ready", "/v1/dashboard/health"];
     let requests = recorded_requests(&io.record);
     let board_reads: Vec<_> = requests

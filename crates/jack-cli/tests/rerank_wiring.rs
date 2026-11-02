@@ -1,52 +1,82 @@
 #![cfg(unix)]
-//! #436 S1: the **binary** makes SAGE actually rerank.
+//! #436 S1: the **binary** uses SAGE's own managed reranker.
 //!
-//! SAGE reranks hybrid-recall candidates only when it boots with `SAGE_RERANK_ENABLED` +
-//! `SAGE_RERANK_URL`, and it falls back to RRF ordering **silently** when that endpoint is absent
-//! or unreachable. The library tests prove the spawner and the argv; this file asserts the
-//! half that was missing — the wiring reached by a real `jack` process:
+//! SAGE owns the reranker: `rerankd` starts one llama.cpp sidecar on loopback 8082, adopts a
+//! healthy one across restarts, and re-starts a managed sidecar at each boot. Jack must NOT spawn
+//! its own and must NOT set `SAGE_RERANK_*`; it asks the node's setup routes instead
+//! (`status → install-engine/download → start`) and calls `start` again when the node's own probe
+//! says the sidecar is down. The stand-in node implements those routes and answers
+//! `POST /v1/rerank` itself, so the whole wiring is exercised without a model or a real node.
 //!
-//! * a started local reranker is handed to `sage-gui` as `KIND=llamacpp` + its loopback URL, is
-//!   recorded in the sentinel, is confirmed by the node's own `/v1/dashboard/health`, and dies
-//!   with the node ([`the_binary_reranks_through_a_local_server`]);
-//! * a node whose health route does not carry the reranker block is reported UNVERIFIED, never as
-//!   a match ([`a_health_without_the_reranker_block_is_reported_unverified`]) — the pinned node's
-//!   metrics `/health` answers only `{"status":"healthy"}`, so reading that route could never
-//!   verify anything;
-//! * with no reranker installed the child is told so EXPLICITLY (`SAGE_RERANK_ENABLED=0`), so a
-//!   launcher's `managed` value cannot leak in, and the ordinary screen carries the loud line
-//!   ([`no_local_reranker_is_loud_and_switches_the_node_off`]).
+//! What each test pins:
 //!
-//! The stand-ins are deliberate: `sage-gui` binds Jack's REST port, answers `GET
-//! /v1/dashboard/health` with the reranker block SAGE reports (`GET /health` keeps the pinned
-//! node's `{"status":"healthy"}` shape), records the `SAGE_RERANK_*` env it was spawned with, and
-//! holds every other connection (so jack stays alive long enough to be signalled — the
-//! `embed_tier_wiring` fixture). `llama-server` is a python HTTP server that records its argv and
-//! answers the llama.cpp `/v1/rerank` shape. No real model, no real node: the wiring does not
-//! depend on either.
+//! * a sidecar the node reports down is started through `POST …/setup/start`, then Jack's own real
+//!   rerank probe (not an HTTP ping) is the evidence, and the sentinel names the managed tier, the
+//!   sidecar log, and the measured 10-document cost
+//!   ([`a_down_sidecar_is_started_through_the_nodes_setup_route`]);
+//! * a healthy, already-managed sidecar is ADOPTED — `start` is never called, so an operator's
+//!   running reranker is not disturbed ([`an_adopted_sidecar_is_not_started_again`]);
+//! * a running sidecar with no managed preference is started once so SAGE will bring it back at
+//!   the next boot ([`a_running_unmanaged_sidecar_is_marked_managed`]);
+//! * a node without the managed reranker is reported LOUDLY and recall falls back to RRF
+//!   ([`no_managed_reranker_is_loud`]);
+//! * a dashboard health body without `embedder.reranker` is reported unverified
+//!   ([`a_health_without_the_reranker_block_is_reported_unverified`]).
+//!
+//! Every test also asserts the child environment carries NO `SAGE_RERANK_*`: a launcher's value
+//! must not override SAGE's stored managed preference.
 
 mod common;
 
-use common::{pid_alive, write_executable};
+use common::write_executable;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A `sage-gui serve` stand-in: record the rerank env, answer the DASHBOARD health route with
-/// SAGE's reranker block, keep the metrics `/health` at the pinned node's `{"status":"healthy"}`
-/// shape, and hold every other connection open so jack stays up.
+/// A `sage-gui serve` stand-in implementing the managed-reranker setup routes.
 ///
-/// `RERANK_TEST_HEALTH_BLOCK=0` makes both routes answer the metrics shape — the pinned node's
-/// own answer — so the unverified path is exercised.
+/// State is per-process: `RERANK_TEST_RUNNING` seeds the sidecar as up/down, `RERANK_TEST_MANAGED`
+/// seeds the persisted preference, `RERANK_TEST_AVAILABLE=0` makes the node a build with no
+/// rerankd manager, and `RERANK_TEST_HEALTH_BLOCK=0` makes the dashboard health answer the metrics
+/// shape. Every request line is appended to `RERANK_TEST_CALLS`.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 host, _, port = addr.rpartition(":")
+url = "http://%s" % addr
+calls_path = os.environ.get("RERANK_TEST_CALLS", "")
 with open(os.environ["RERANK_TEST_ENV"], "w") as f:
     for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL",
               "SAGE_RERANK_TIMEOUT_MS"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
-block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
+available = os.environ.get("RERANK_TEST_AVAILABLE", "1") == "1"
+running = os.environ.get("RERANK_TEST_RUNNING", "0") == "1"
+managed = os.environ.get("RERANK_TEST_MANAGED", "0") == "1"
+health_block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
+
+def record(method, path):
+    if calls_path:
+        with open(calls_path, "a") as f:
+            f.write("%s %s\n" % (method, path))
+
+def respond(c, status, body, ctype="application/json"):
+    c.sendall(("HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+               % (status, ctype, len(body))).encode() + body)
+
+def full_body(c, head, rest):
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            length = int(v.strip() or 0)
+    body = rest
+    while len(body) < length:
+        chunk = c.recv(length - len(body))
+        if not chunk:
+            break
+        body += chunk
+    return body
+
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((host, int(port)))
@@ -55,52 +85,51 @@ held = []
 while True:
     c, _ = s.accept()
     data = c.recv(4096)
-    if data.startswith(b"GET /v1/dashboard/health") and block:
-        body = json.dumps({"embedder": {"reranker": {
-            "enabled": os.environ.get("RERANK_TEST_NODE_ENABLED", "1") == "1",
-            "model": "BAAI/bge-reranker-v2-m3"}}}).encode()
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                  + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    if not data:
         c.close()
-    elif data.startswith(b"GET /health") or data.startswith(b"GET /v1/dashboard/health"):
-        body = b'{"status":"healthy"}'
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                  + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        continue
+    head, _, rest = data.partition(b"\r\n\r\n")
+    parts = head.split(b"\r\n")[0].decode("latin-1").split(" ")
+    if len(parts) < 2:
         c.close()
+        continue
+    method, path = parts[0], parts[1]
+    record(method, path)
+    body = full_body(c, head, rest)
+    if path == "/v1/dashboard/reranker/setup/status":
+        payload = {"available": available}
+        if available:
+            payload.update({"os": "linux", "binary_found": True, "binary_path": "/bin/llama-server",
+                            "engine_installed": True, "install_supported": True, "engine_bytes": 1,
+                            "model_name": "bge-reranker-v2-m3 (Q8_0)", "model_bytes": 1,
+                            "model_ready": True, "downloading": False, "installing": False,
+                            "running": running, "url": url, "managed": managed})
+        respond(c, 200, json.dumps(payload).encode())
+    elif path in ("/v1/dashboard/reranker/setup/install-engine",
+                  "/v1/dashboard/reranker/setup/download"):
+        respond(c, 200, b"done: 0\n", "text/plain; charset=utf-8")
+    elif path == "/v1/dashboard/reranker/setup/start":
+        running = True
+        managed = True
+        respond(c, 200, json.dumps({"ok": True, "url": url}).encode())
+    elif path == "/v1/dashboard/health" and health_block:
+        respond(c, 200, json.dumps({"embedder": {"reranker": {
+            "enabled": running, "model": "bge-reranker-v2-m3 (Q8_0)"}}}).encode())
+    elif path == "/v1/dashboard/health":
+        respond(c, 200, json.dumps({"status": "healthy"}).encode())
+    elif path == "/v1/rerank":
+        count = 2
+        try:
+            count = len(json.loads(body.decode("utf-8")).get("documents", []))
+        except Exception:
+            pass
+        scores = [{"index": i, "relevance_score": (-0.083 if i == 0 else -10.64)}
+                  for i in range(count)]
+        respond(c, 200, json.dumps({"results": scores}).encode())
+    elif path in ("/health", "/ready"):
+        respond(c, 200, json.dumps({"status": "healthy"}).encode())
     else:
         held.append(c)
-"#;
-
-/// A `llama-server` stand-in: record the argv, answer the llama.cpp rerank shape.
-const FAKE_LLAMA: &str = r#"#!/usr/bin/env python3
-import json, os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-args = sys.argv[1:]
-with open(os.environ["RERANK_TEST_ARGV"], "w") as f:
-    f.write(" ".join(args))
-host = args[args.index("--host") + 1]
-port = int(args[args.index("--port") + 1])
-
-class Handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        # The pinned b11510 + bge-reranker-v2-m3-Q8_0 answer for Jack's own probe pair: raw
-        # logits, not probabilities (measured; spec page §6). The probe must accept this, and
-        # must order it — the first document is the one that names the probe.
-        body = json.dumps({"results": [
-            {"index": 0, "relevance_score": -0.08315254747867584},
-            {"index": 1, "relevance_score": -10.643598556518555}]}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-HTTPServer((host, port), Handler).serve_forever()
 "#;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -138,6 +167,7 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
     cmd
 }
 
+/// Wait for an attached sentinel carrying a `rerank` record.
 fn wait_attached_with_rerank(dir: &Path, jack: &mut Child) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -147,7 +177,7 @@ fn wait_attached_with_rerank(dir: &Path, jack: &mut Child) -> serde_json::Value 
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|a| !a.is_empty());
             if attached && v.get("rerank").is_some() {
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::sleep(Duration::from_millis(300));
                 return v;
             }
         }
@@ -161,21 +191,12 @@ fn wait_attached_with_rerank(dir: &Path, jack: &mut Child) -> serde_json::Value 
     }
 }
 
-fn wait_gone(pid: u64, secs: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while Instant::now() < deadline {
-        if !pid_alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    !pid_alive(pid)
-}
-
-fn signal(pid: u64, sig: libc::c_int) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, sig);
-    }
+fn calls(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 fn env_file_value(path: &Path, key: &str) -> Option<String> {
@@ -185,105 +206,188 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn assert_no_rerank_environment(env_file: &Path, log: &str) {
+    for key in [
+        "SAGE_RERANK_ENABLED",
+        "SAGE_RERANK_KIND",
+        "SAGE_RERANK_URL",
+        "SAGE_RERANK_MODEL",
+    ] {
+        assert_eq!(
+            env_file_value(env_file, key).as_deref(),
+            Some(""),
+            "{key} must be left to SAGE's managed preference; jack.err:\n{log}"
+        );
+    }
+}
+
 #[test]
-fn the_binary_reranks_through_a_local_server() {
-    let dir = scratch("on");
+fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
+    let dir = scratch("start");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
-    let gguf = dir.join("bge-reranker-v2-m3-Q8_0.gguf");
-    std::fs::write(&gguf, b"stub").expect("gguf stub");
-    let argv_file = dir.join("argv");
     let env_file = dir.join("node-env");
 
     let mut jack = base_command(&dir, &node, &env_file)
-        .env("JACK_LLAMA_SERVER_BIN", &llama)
-        .env("JACK_RERANK_GGUF", &gguf)
-        .env("RERANK_TEST_ARGV", &argv_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        .env("RERANK_TEST_RUNNING", "0")
         .spawn()
         .expect("spawn jack");
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
-    let rerank = snap.get("rerank").expect("rerank record");
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+
+    // The node's own probe said "down", so Jack ran the guided setup.
+    let seen = calls(&dir);
+    assert!(
+        seen.contains(&"POST /v1/dashboard/reranker/setup/start".to_string()),
+        "a down sidecar must be started through the node's route; saw:\n{seen:?}"
+    );
     assert_eq!(
         rerank.get("tier").and_then(serde_json::Value::as_str),
-        Some("gpu"),
+        Some("managed"),
         "sentinel:\n{snap:#}\njack.err:\n{log}"
     );
     let url = rerank
         .get("url")
         .and_then(serde_json::Value::as_str)
-        .expect("rerank url")
-        .to_string();
+        .expect("rerank url");
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
-    let server_pid = rerank
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .expect("the rerank child's pid is recorded");
+    assert!(
+        rerank
+            .get("log")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| p.ends_with("rerankd.log")),
+        "the sentinel must name SAGE's sidecar log; sentinel:\n{snap:#}"
+    );
 
-    // The node was told the exact dialect + URL Jack started.
-    assert_eq!(
-        env_file_value(&env_file, "SAGE_RERANK_ENABLED").as_deref(),
-        Some("1"),
+    // Jack's OWN probe is the evidence, and it reports the steady-state cost against the budget.
+    assert!(log.contains("managed reranker at"), "jack.err:\n{log}");
+    assert!(log.contains("10-doc probe"), "jack.err:\n{log}");
+    assert!(log.contains("SAGE_RERANK_TIMEOUT_MS="), "jack.err:\n{log}");
+    assert!(
+        log.contains("node reports its managed reranker enabled"),
         "jack.err:\n{log}"
     );
-    assert_eq!(
-        env_file_value(&env_file, "SAGE_RERANK_KIND").as_deref(),
-        Some("llamacpp")
-    );
-    assert_eq!(
-        env_file_value(&env_file, "SAGE_RERANK_URL").as_deref(),
-        Some(url.as_str())
-    );
-    // #436: a node booted with SAGE's 2000 ms default cannot finish a measured 20-candidate call,
-    // so the wiring must carry the measured deadline or every hybrid recall keeps RRF silently.
-    assert_eq!(
-        env_file_value(&env_file, "SAGE_RERANK_TIMEOUT_MS").as_deref(),
-        Some("30000")
-    );
+    assert_no_rerank_environment(&env_file, &log);
 
-    // The argv carries the rank flags, and a real rerank probe (not an HTTP ping) gated the start.
-    let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
-    assert!(argv.contains("--rerank"), "{argv}");
-    assert!(argv.contains("--pooling rank"), "{argv}");
-    assert!(argv.contains("--embedding"), "{argv}");
-    assert!(log.contains("reranker tier gpu"), "jack.err:\n{log}");
-
-    // The node's own dashboard health is the witness, and it agrees with what Jack configured.
-    // Reading `/health` instead would answer `{"status":"healthy"}` and land in the NEXT test's
-    // "unverified" line, so this assertion pins the route.
-    assert!(
-        log.contains("node reports reranker enabled") || rerank.get("node").is_some(),
-        "the reconcile step must record the node's measured state; \
-         jack.err:\n{log}\nsentinel:\n{snap:#}"
-    );
-
-    // A SIGTERM to jack tears the node down; the reranker must not outlive it.
-    let jack_pid = u64::from(jack.id());
-    signal(jack_pid, libc::SIGTERM);
+    let _ = jack.kill();
     let _ = jack.wait();
-    assert!(
-        wait_gone(server_pid, 10),
-        "the rerank server (pid {server_pid}) outlived its node"
-    );
 }
 
-/// The pinned node's metrics `/health` answers `{"status":"healthy"}` and carries no reranker
-/// block. A node whose DASHBOARD health answers the same way (an older build, or a store without
-/// `rerankerInfoProvider`) must be reported unverified — never as "matches what Jack configured".
+/// An operator's (or a previous boot's) healthy sidecar is already on 8082 and already managed:
+/// Jack must adopt it and must NOT call `start` again.
+#[test]
+fn an_adopted_sidecar_is_not_started_again() {
+    let dir = scratch("adopt");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        .env("RERANK_TEST_RUNNING", "1")
+        .env("RERANK_TEST_MANAGED", "1")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let seen = calls(&dir);
+    assert!(
+        seen.contains(&"GET /v1/dashboard/reranker/setup/status".to_string()),
+        "the health check must probe the node; saw:\n{seen:?}"
+    );
+    assert!(
+        !seen.contains(&"POST /v1/dashboard/reranker/setup/start".to_string()),
+        "a healthy managed sidecar must be adopted, never restarted; saw:\n{seen:?}"
+    );
+    assert_eq!(
+        snap.get("rerank")
+            .and_then(|r| r.get("tier"))
+            .and_then(serde_json::Value::as_str),
+        Some("managed"),
+        "jack.err:\n{log}"
+    );
+    assert_no_rerank_environment(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
+/// A running sidecar with no managed preference will NOT survive the next node boot. `start`
+/// adopts it and persists `reranker_managed=1`; it does not disturb the process.
+#[test]
+fn a_running_unmanaged_sidecar_is_marked_managed() {
+    let dir = scratch("persist");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        .env("RERANK_TEST_RUNNING", "1")
+        .env("RERANK_TEST_MANAGED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let seen = calls(&dir);
+    assert!(
+        seen.contains(&"POST /v1/dashboard/reranker/setup/start".to_string()),
+        "start is what persists the managed preference; saw:\n{seen:?}"
+    );
+    assert_eq!(
+        snap.get("rerank")
+            .and_then(|r| r.get("managed"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "jack.err:\n{log}"
+    );
+    assert_no_rerank_environment(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
+#[test]
+fn no_managed_reranker_is_loud() {
+    let dir = scratch("unavailable");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_AVAILABLE", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        log.contains("does not expose the managed reranker"),
+        "the silent fallback must be loud; jack.err:\n{log}"
+    );
+    assert_eq!(
+        snap.get("rerank")
+            .and_then(|r| r.get("tier"))
+            .and_then(serde_json::Value::as_str),
+        Some("none"),
+        "jack.err:\n{log}"
+    );
+    assert_no_rerank_environment(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
+/// The pinned node's metrics `/health` carries no reranker block. A dashboard health that answers
+/// the same way must be reported unverified — never as "the reranker is on".
 #[test]
 fn a_health_without_the_reranker_block_is_reported_unverified() {
     let dir = scratch("noblock");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
-    let gguf = dir.join("bge-reranker-v2-m3-Q8_0.gguf");
-    std::fs::write(&gguf, b"stub").expect("gguf stub");
     let env_file = dir.join("node-env");
 
     let mut jack = base_command(&dir, &node, &env_file)
-        .env("JACK_LLAMA_SERVER_BIN", &llama)
-        .env("JACK_RERANK_GGUF", &gguf)
-        .env("RERANK_TEST_ARGV", dir.join("argv"))
         .env("RERANK_TEST_HEALTH_BLOCK", "0")
         .spawn()
         .expect("spawn jack");
@@ -296,57 +400,8 @@ fn a_health_without_the_reranker_block_is_reported_unverified() {
          jack.err:\n{log}\nsentinel:\n{snap:#}"
     );
     assert!(
-        !log.contains("node reports reranker enabled"),
+        !log.contains("node reports its managed reranker enabled"),
         "a body without the block must never read as a match; jack.err:\n{log}"
-    );
-
-    let _ = jack.kill();
-    let _ = jack.wait();
-}
-
-#[test]
-fn no_local_reranker_is_loud_and_switches_the_node_off() {
-    let dir = scratch("off");
-    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let env_file = dir.join("node-env");
-
-    let mut jack = base_command(&dir, &node, &env_file)
-        // A launcher-style environment: the OLD silent-failure shape. Jack must override it.
-        .env("SAGE_RERANK_ENABLED", "1")
-        .env("SAGE_RERANK_KIND", "managed")
-        .spawn()
-        .expect("spawn jack");
-
-    // No rerank record is written on failure, so wait for the attacher alone.
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        if let Some(v) = sentinel_json(&dir) {
-            let attached = v
-                .get("attachers")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|a| !a.is_empty());
-            if attached && v.get("rerank").is_some() {
-                break;
-            }
-        }
-        if Instant::now() >= deadline {
-            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
-            let _ = jack.kill();
-            let _ = jack.wait();
-            panic!("jack never attached; jack.err:\n{log}");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
-    assert!(
-        log.contains("no local reranker tier answered"),
-        "the silent fallback must be loud; jack.err:\n{log}"
-    );
-    assert_eq!(
-        env_file_value(&env_file, "SAGE_RERANK_ENABLED").as_deref(),
-        Some("0"),
-        "an inherited launcher value must not reach the node; jack.err:\n{log}"
     );
 
     let _ = jack.kill();

@@ -62,11 +62,10 @@ pub mod embed_tier;
 // entry point jack-cli calls; the configured remote is its third candidate, never an override.
 pub mod embed_server;
 
-// The reranker tier (#436 S1): the SAME installed llama-server engines, one extra pinned GGUF,
-// spawned on a second loopback port with `--embedding --pooling rank --rerank`. SAGE reranks
-// hybrid-recall candidates only when `SAGE_RERANK_ENABLED` + `SAGE_RERANK_URL` are set, and a
-// failed rerank silently keeps RRF ordering — so the server is probed with a real rerank call and
-// its measured latency is reported beside the `SAGE_RERANK_TIMEOUT_MS` budget.
+// The reranker tier (#436 S1): SAGE owns the managed llama.cpp sidecar on loopback 8082 and starts
+// it at each node boot; Jack asks the node's own setup routes to install/download/start it and
+// probes it with a real rerank call. A failed rerank silently keeps RRF ordering — so the probe's
+// measured latency is reported beside the `SAGE_RERANK_TIMEOUT_MS` budget.
 pub mod rerank_server;
 
 // The **operator review surface** for memories the SAGE memory gate holds (#436 S2): the node's
