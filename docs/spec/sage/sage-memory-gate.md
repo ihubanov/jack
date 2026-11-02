@@ -65,6 +65,11 @@ on it. `crates/jack-cli/tests/judge_single_instance.rs` drives two real `jack` p
 one home and asserts all of the above: install/start asked once, no judge binary launched, the
 same node reused, and the sentinel removed by the last attacher.
 
+A terminating signal must not queue behind a peer's start: the start lock is held for the whole of
+a node boot, SAGE's managed-Ollama install, or a reranker download, so the signal teardown waits
+`TEARDOWN_LOCK_WAIT` (2 s) and then leaves the node to age out, exactly as a `SIGKILL` does. A
+SIGTERMed Jack exits of its signal; it never waits out a peer's install.
+
 ## 3. Domains, and the default
 
 Jack writes three memory classes to three sub-domains of its knowledge base domain

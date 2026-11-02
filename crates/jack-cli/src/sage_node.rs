@@ -223,6 +223,20 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const START_ATTEMPTS: u32 = 3;
 const LOCK_STALE: Duration = Duration::from_secs(120);
 
+/// How long a terminating signal's teardown may wait for the start lock.
+///
+/// The lock is held for the WHOLE of a start: a node boot, SAGE's managed-Ollama install
+/// (`JUDGE_INSTALL_TIMEOUT`, 900 s), a reranker download, and the judge restart. A SIGTERMed jack
+/// that queues behind that for [`LOCK_WAIT`] is, from the operator's chair, a jack that ignores
+/// SIGTERM — the very #239 symptom. So the SIGNAL path waits only this long and then skips the
+/// teardown: the claim simply ages out via [`live_attachers`] and the next attacher (or [`stop`])
+/// reclaims the node, exactly the recovery a SIGKILL already relies on (#218). `stop`/`wipe` keep
+/// the long wait — those are deliberate operator actions, not a termination deadline.
+const TEARDOWN_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a NON-signal caller may wait for the start lock ([`ensure`], [`stop`], [`wipe`]).
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
 // --- #218 lifecycle state, process-global. ---
 
 /// Set once this process has attached to (or started) Jack's node, so [`detach_on_exit`] knows
@@ -2665,9 +2679,15 @@ fn hold_node(home: &Path, v: serde_json::Value, vote_hold_since: Option<u64>) {
 /// backlog to drain (#364), where the claim is dropped and the node is left running instead. It
 /// never fires while another live instance still uses the node.
 ///
-/// Called once from `main` after the session ends. A Jack that is **SIGKILLed** runs no hook at
-/// all; its claim then ages out via [`live_attachers`] and the node is reclaimable by the next
-/// attacher or by [`stop`].
+/// Called once from `main` after the session ends, and from the signal watcher
+/// ([`install_shutdown_teardown`]) on a `SIGTERM`/`SIGHUP`/`SIGINT`. A Jack that is **SIGKILLed**
+/// runs no hook at all; its claim then ages out via [`live_attachers`] and the node is reclaimable
+/// by the next attacher or by [`stop`].
+///
+/// The lock wait is [`TEARDOWN_LOCK_WAIT`], not [`LOCK_WAIT`]: a PEER can hold this lock for
+/// minutes (a node boot, SAGE's managed-Ollama install, a reranker download), and a terminating
+/// signal must not be queued behind that. On a timeout the teardown is skipped and the claim ages
+/// out — the same recovery a SIGKILL uses — rather than delaying the process's exit (#239).
 pub(crate) fn detach_on_exit() {
     if !ATTACHED.swap(false, Ordering::SeqCst) {
         return;
@@ -2676,8 +2696,18 @@ pub(crate) fn detach_on_exit() {
         return;
     };
     let lock = home.join("start.lock");
-    let Ok(_held) = acquire_lock(&lock) else {
-        return; // best-effort: the age-out path still recovers a stuck node
+    let Ok(_held) = acquire_lock_within(&lock, TEARDOWN_LOCK_WAIT) else {
+        // Best-effort: the age-out path still recovers a stuck node. On the SIGNAL path say so on
+        // stderr, because a silent skip is indistinguishable from "there was nothing to do"; a
+        // clean exit stays quiet (it shares this function).
+        if FATAL_SIGNAL.load(Ordering::SeqCst) != 0 {
+            eprintln!(
+                "jack: could not take the SAGE start lock within {:?} (another process is \
+                 starting the node) — leaving the node for the next attacher to reclaim",
+                TEARDOWN_LOCK_WAIT
+            );
+        }
+        return;
     };
     let Some(v) = read_sentinel_json(&home) else {
         return;
@@ -3367,7 +3397,14 @@ impl Drop for HeldLock {
 /// A create-new lock file, with a stale-lock takeover so a crashed holder cannot wedge the node.
 /// The returned guard unlinks the file on drop (see [`HeldLock`]).
 fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
-    for _ in 0..100 {
+    acquire_lock_within(path, LOCK_WAIT)
+}
+
+/// [`acquire_lock`] with an explicit budget. The SIGNAL teardown passes [`TEARDOWN_LOCK_WAIT`]
+/// (short: a dead process must not wait out a live peer's start), everything else [`LOCK_WAIT`].
+fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> {
+    let deadline = Instant::now() + wait;
+    loop {
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -3388,15 +3425,18 @@ fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
                     let _ = std::fs::remove_file(path);
                     continue;
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "could not acquire Jack's SAGE start lock at {} within {wait:?}",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(300).min(left));
             }
             Err(e) => return Err(format!("lock {}: {e}", path.display())),
         }
     }
-    Err(format!(
-        "could not acquire Jack's SAGE start lock at {}",
-        path.display()
-    ))
 }
 
 #[cfg(test)]

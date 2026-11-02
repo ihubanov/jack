@@ -260,6 +260,62 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// How long a SIGTERMed jack may take to exit: DERIVED from the product's own worst case, not
+/// picked as a round number.
+///
+/// The signal teardown (`sage_node::detach_on_exit`) waits at most `TEARDOWN_LOCK_WAIT` (2 s) for
+/// the start lock; if it is the LAST attacher it may then spend `VOTE_SETTLE` (3 s) polling the
+/// node's voter and up to 3 s + 3 s per owned child in `stop_pid` (SIGTERM, then SIGKILL). That is
+/// ~11 s of PRODUCT-sanctioned waiting, plus spawn/reap and a loaded-runner margin. An 8 s bound —
+/// below the product's own floor — failed a correct build (job 153389: `jack A did not exit on
+/// SIGTERM`), so the ceiling is that worst case, not a guess. It stays a DEADLINE, not a sleep: a
+/// green run returns on the first poll that sees the exit.
+const SIGTERM_EXIT_BOUND: Duration = Duration::from_secs(20);
+
+/// What a still-running child is doing, for the failure message only: its state, per-thread
+/// `wchan` (where a blocked thread is sleeping — the one fact that says WHICH wait it is stuck
+/// in), and whether the node is still up. Read-only; safe before reaping.
+fn stuck_report(pid: u64, node_pid: u64) -> String {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let state = status
+        .lines()
+        .find(|l| l.starts_with("State:"))
+        .unwrap_or("State: (no /proc entry)");
+    let mut threads = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            // Field 3 is the state, after `(comm)`, which may itself contain spaces/parens.
+            let st = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("?");
+            let wchan = std::fs::read_to_string(entry.path().join("wchan"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            threads.push(format!("tid {name}: {st} wchan={wchan}"));
+        }
+    }
+    format!(
+        "{state}; node {node_pid} alive={}; threads: {}",
+        pid_alive(node_pid),
+        if threads.is_empty() {
+            "(none readable)".to_string()
+        } else {
+            threads.join(", ")
+        }
+    )
+}
+
+/// Reap a child we are about to stop caring about (the failure path), so a panicking test never
+/// leaves an unreaped child behind (`clippy::zombie_processes`).
+fn reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn signal(pid: u64, sig: libc::c_int) {
     unsafe {
         libc::kill(pid as libc::pid_t, sig);
@@ -382,19 +438,32 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     // 3. The owner leaves; B is still attached, so the node and its judge survive. The last
     //    attacher removes the sentinel and stops the node. Jack never signals SAGE's Ollama.
     signal(u64::from(jack_a.id()), libc::SIGTERM);
-    assert!(
-        wait_child_exit(&mut jack_a, 8),
-        "jack A did not exit on SIGTERM"
-    );
+    if !wait_child_exit(&mut jack_a, SIGTERM_EXIT_BOUND.as_secs()) {
+        // Distinguish "did not exit" from "exited but unreaped", and say WHERE it is stuck: the
+        // thread table names the wait (a lock, a pipe, a socket) the report alone cannot.
+        let report = stuck_report(u64::from(jack_a.id()), node_pid);
+        let jack_err = std::fs::read_to_string(dir.join("jack-a.err")).unwrap_or_default();
+        reap(&mut jack_a);
+        reap(&mut jack_b);
+        panic!(
+            "jack A did not exit on SIGTERM within {:?} ({report}); jack-a.err:\n{jack_err}",
+            SIGTERM_EXIT_BOUND
+        );
+    }
     assert!(
         sentinel(&dir).exists(),
         "the node must survive the owner's exit while B is still attached"
     );
     signal(u64::from(jack_b.id()), libc::SIGTERM);
-    assert!(
-        wait_child_exit(&mut jack_b, 8),
-        "jack B did not exit on SIGTERM"
-    );
+    if !wait_child_exit(&mut jack_b, SIGTERM_EXIT_BOUND.as_secs()) {
+        let report = stuck_report(u64::from(jack_b.id()), node_pid);
+        let jack_err = std::fs::read_to_string(dir.join("jack-b.err")).unwrap_or_default();
+        reap(&mut jack_b);
+        panic!(
+            "jack B did not exit on SIGTERM within {:?} ({report}); jack-b.err:\n{jack_err}",
+            SIGTERM_EXIT_BOUND
+        );
+    }
     assert!(
         wait_gone(node_pid, 8),
         "the SAGE node (pid {node_pid}) outlived the last attacher"
