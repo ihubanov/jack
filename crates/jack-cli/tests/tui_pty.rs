@@ -10146,7 +10146,10 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
         "mcpServers": { "probe": { "command": "python3", "args": [probe.display().to_string()] } }
     })
     .to_string();
-    let mcp_arg = format!("--mcp-config {cfg}");
+    // The args are spliced into the child's `/bin/sh -c` line, so the JSON must be SINGLE-quoted or
+    // the shell strips its double quotes and `--mcp-config` receives `{mcpServers:{...}}` — which
+    // fails parsing as "key must be a string", launching a CLI that never reaches the composer.
+    let mcp_arg = format!("--mcp-config '{cfg}'");
 
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
