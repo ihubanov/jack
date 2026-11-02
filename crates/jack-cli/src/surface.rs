@@ -17,7 +17,10 @@
 //! separate builder that omitted `SendMessage` because it wired no runner for it (#216); #341
 //! wired the runner, so a second list would be an identical copy that can only drift.
 
-use jack_core::{agent_tool_definition, send_message_tool_definition};
+use jack_core::{
+    agent_tool_definition, send_message_tool_definition, team_create_tool_definition,
+    team_delete_tool_definition,
+};
 use jack_provider::ToolDefinition;
 
 /// The jack-tools built-ins, as `ToolDefinition`s — the shared core of every advertised surface.
@@ -68,6 +71,16 @@ pub fn advertised_tool_definitions(
     // targeted stop is advertised beside the launcher it manages.
     if !removed.contains("StopWorker") {
         tools.push(jack_core::stop_worker_tool_definition());
+    }
+    // #431: the team lifecycle, advertised beside `SendMessage` and `Agent` because it is the same
+    // mechanism — `TeamCreate` writes the `teams/<name>/` directory `SendMessage` mails and the
+    // `Agent {team_name}` joins, and `TeamDelete` removes it. Without the pair a team could be
+    // addressed but never created, and the capture shows both tools on the observed surface.
+    if !removed.contains(jack_core::TEAM_CREATE_TOOL_NAME) {
+        tools.push(team_create_tool_definition());
+    }
+    if !removed.contains(jack_core::TEAM_DELETE_TOOL_NAME) {
+        tools.push(team_delete_tool_definition());
     }
     tools
 }

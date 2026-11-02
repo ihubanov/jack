@@ -981,6 +981,18 @@
           "summary": "Stop ONE running worker and leave every other worker running. Name it with `worker`: the label you gave it, or a unique fragment of that label. Use this instead of stopping all background agents when only one is finished, wrong, or no longe"
         },
         {
+          "eager": false,
+          "kind": "cli",
+          "name": "TeamCreate",
+          "summary": "# TeamCreate"
+        },
+        {
+          "eager": false,
+          "kind": "cli",
+          "name": "TeamDelete",
+          "summary": "# TeamDelete"
+        },
+        {
           "eager": true,
           "kind": "builtin",
           "name": "TodoWrite",
