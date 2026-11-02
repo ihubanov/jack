@@ -88,6 +88,7 @@ impl MemorySink for StagingSink {
         Ok(TurnCommit {
             committed: if verified { 2 } else { 0 },
             dropped: 0,
+            held: 0,
         })
     }
 }
@@ -516,6 +517,7 @@ async fn a_verified_commit_receipt_says_the_facts_are_stored() {
     let sink = Arc::new(CommitSink(TurnCommit {
         committed: 2,
         dropped: 0,
+        held: 0,
     }));
     let agent = agent_with(MemoryCapture::new(sink, "project.test"), stub);
 
@@ -567,6 +569,7 @@ async fn an_unverified_turn_receipt_says_what_was_dropped() {
     let sink = Arc::new(CommitSink(TurnCommit {
         committed: 0,
         dropped: 2,
+        held: 0,
     }));
     let agent = Agent::new(
         Box::new(stub),

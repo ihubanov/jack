@@ -615,6 +615,7 @@ impl MemorySink for TurnSink {
         Ok(TurnCommit {
             committed,
             dropped: 0,
+            held: 0,
         })
     }
 }

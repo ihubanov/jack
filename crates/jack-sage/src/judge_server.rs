@@ -24,7 +24,16 @@
 //! task reaches the judge) and lifecycle observations are filtered before write; an operator can
 //! still disable it per device with `JACK_SAGE_MEMORY_GATE=off`.
 
+use std::time::Duration;
+
 use serde_json::Value;
+
+/// The OpenAI-compatible chat route on SAGE's managed Ollama (the route `hunch.LocalClient` asks).
+pub const JUDGE_CHAT_PATH: &str = "/v1/chat/completions";
+
+/// The managed Ollama address SAGE serves when its status route does not name one. The pinned node
+/// pins this loopback port (`internal/ollamad`), and Jack never starts a second engine.
+pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
 /// The switch that controls the memory gate. Default **on**: tasks never reach the judge (they
 /// live in Jack's local store) and lifecycle observations are filtered before write, so the only
@@ -166,6 +175,176 @@ pub fn gate_report(body: &Value) -> GateReport {
     }
 }
 
+/// The managed judge's ability to answer, not merely to be configured.
+///
+/// The node's `memory_gate.enabled` says SAGE BUILT a gate from `SAGE_LOCAL_JUDGE_MODEL`; it does
+/// not say the model can load. On a device whose only GPU is already full, the first judge call is
+/// a runner allocation failure (`failed to allocate compute pp buffers`) and every write is held.
+/// A gate that cannot answer must be reported as unavailable, never as ON (#448).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeHealth {
+    /// The judge answered a minimal call: it loaded and produced a choice.
+    Ready,
+    /// The judge could not load or answer; the value is the user-facing reason.
+    Unavailable(String),
+}
+
+/// Ask the managed judge to answer one token. This is the same OpenAI-compatible route SAGE's own
+/// `hunch.LocalClient` asks, so a success means the model that will judge writes actually loaded
+/// and produced a choice; a non-2xx, a body with no choice, or a transport error is UNAVAILABLE.
+///
+/// The call is bounded by `timeout`; a judge that cannot answer within the caller's budget is
+/// reported unavailable (the safe direction — the gate holds rather than accepts).
+#[must_use]
+pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealth {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return JudgeHealth::Unavailable("the node reported no managed-Ollama URL".to_string());
+    }
+    let url = format!("{base}{JUDGE_CHAT_PATH}");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": "Answer with the single letter Y." }],
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": false,
+        "reasoning_effort": "none",
+    }))
+    .unwrap_or_default();
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
+    match crate::http::request_timeout(&url, "POST", &headers, &body, timeout) {
+        Ok(response) if (200..300).contains(&response.status) => {
+            match serde_json::from_slice::<Value>(&response.body) {
+                Ok(value)
+                    if value
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| !choices.is_empty()) =>
+                {
+                    JudgeHealth::Ready
+                }
+                Ok(_) => {
+                    JudgeHealth::Unavailable("the judge answered without a choice".to_string())
+                }
+                Err(err) => {
+                    JudgeHealth::Unavailable(format!("the judge answered unreadable JSON: {err}"))
+                }
+            }
+        }
+        Ok(response) => JudgeHealth::Unavailable(format!(
+            "HTTP {}: {}",
+            response.status,
+            snippet(&response.body_text())
+        )),
+        Err(err) => JudgeHealth::Unavailable(err),
+    }
+}
+
+/// A short body excerpt for a notice: enough to identify the node's own error, never its whole
+/// answer.
+fn snippet(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(200).collect();
+    if trimmed.chars().count() > 200 {
+        out.push('…');
+    }
+    out
+}
+
+/// What the startup reconciliation must say and do about the memory gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeOutcome {
+    /// The node runs a gate. Recall still asks for held (`proposed`) rows: a gate that cannot
+    /// judge HOLDS writes, so they must stay visible.
+    pub active: bool,
+    /// The healthy banner may be emitted. False whenever the judge did not prove it can answer.
+    pub banner: bool,
+    /// The user-facing notice, if any.
+    pub notice: Option<String>,
+    /// The sentinel's `judge.runtime`. `None` is the healthy `prepare ok`.
+    pub runtime: Option<String>,
+    /// Why the judge is unavailable; `None` when it answered or was not consulted.
+    pub unavailable: Option<String>,
+}
+
+/// The pure reconciliation decision: node report + provisioning result + judge health → what Jack
+/// may claim. `health` is consulted only when the node reports the gate ON, so a gate that is off
+/// (or unreadable) needs no probe.
+#[must_use]
+pub fn judge_outcome(
+    report: Option<GateReport>,
+    asked: bool,
+    prepared: Result<(), String>,
+    health: JudgeHealth,
+) -> JudgeOutcome {
+    let prepare_runtime = prepared
+        .err()
+        .map(|reason| format!("prepare failed: {reason}"));
+    match report {
+        Some(GateReport::On) => match health {
+            JudgeHealth::Ready => JudgeOutcome {
+                active: true,
+                banner: true,
+                notice: None,
+                runtime: prepare_runtime,
+                unavailable: None,
+            },
+            JudgeHealth::Unavailable(reason) => JudgeOutcome {
+                active: true,
+                banner: false,
+                notice: Some(format!(
+                    "Jack: the SAGE node's memory judge is UNAVAILABLE ({reason}). The gate \
+                     cannot judge, so every memory write is HELD for review and none becomes \
+                     recallable until the judge can load. Facts are NOT being judged."
+                )),
+                runtime: Some(format!("judge unavailable: {reason}")),
+                unavailable: Some(reason),
+            },
+        },
+        Some(GateReport::Off) if asked => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: Some(
+                "Jack: the SAGE node reports its memory gate is OFF — facts are being stored \
+                 WITHOUT judging. Stop the node (`jack sage stop`) and start it again so SAGE \
+                 builds the gate from its managed Ollama."
+                    .to_string(),
+            ),
+            runtime: prepare_runtime,
+            unavailable: None,
+        },
+        Some(GateReport::Off) => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: None,
+            runtime: prepare_runtime,
+            unavailable: None,
+        },
+        Some(GateReport::Absent) => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: Some(
+                "Jack: the node's /v1/dashboard/health carries no memory_gate block (an older \
+                 node build?) — the gate's state is unverified"
+                    .to_string(),
+            ),
+            runtime: prepare_runtime,
+            unavailable: None,
+        },
+        None => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: Some(
+                "Jack: could not read the node's /v1/dashboard/health — the memory gate's state \
+                 is unverified"
+                    .to_string(),
+            ),
+            runtime: prepare_runtime,
+            unavailable: None,
+        },
+    }
+}
+
 /// What SAGE's own embeddings-status route reports about the managed Ollama runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OllamaStatus {
@@ -193,6 +372,7 @@ pub fn ollama_status(body: &Value) -> OllamaStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     /// #448: presence is a MEASUREMENT, not the switch. A bound listener on the Ollama address is
     /// "present"; a port with nothing behind it is "absent". The darwin bundle answered absent
@@ -312,5 +492,128 @@ mod tests {
     fn the_local_judge_model_is_sages_pinned_tag() {
         assert_eq!(JUDGE_MODEL, "sage-memory-judge:v16");
         assert_eq!(LOCAL_JUDGE_MODEL_ENV, "SAGE_LOCAL_JUDGE_MODEL");
+    }
+
+    /// #448: the node's `enabled: true` is not evidence the judge can load. When the health probe
+    /// fails, the state is HELD and the healthy banner must not be emitted — the exact lie the real
+    /// install printed.
+    #[test]
+    fn an_unloadable_judge_is_reported_as_held_and_never_as_gate_on() {
+        let outcome = judge_outcome(
+            Some(GateReport::On),
+            true,
+            Ok(()),
+            JudgeHealth::Unavailable("HTTP 500: failed to allocate compute pp buffers".to_string()),
+        );
+        assert!(
+            outcome.active,
+            "recall must still ask for held rows: the gate is running, it just cannot judge"
+        );
+        assert!(
+            !outcome.banner,
+            "the gate-ON banner must NOT be printed when the judge cannot load"
+        );
+        let notice = outcome.notice.expect("an unavailable judge must be loud");
+        assert!(
+            notice.contains("HELD"),
+            "the notice must say writes are held: {notice}"
+        );
+        assert!(
+            !notice.contains("gate ON"),
+            "the unavailable notice must not read as a gate ON: {notice}"
+        );
+        assert_eq!(
+            outcome.runtime.as_deref(),
+            Some("judge unavailable: HTTP 500: failed to allocate compute pp buffers"),
+            "the sentinel must not record `prepare ok`"
+        );
+        assert!(outcome.unavailable.is_some());
+    }
+
+    /// The good path is unchanged: an answering judge still yields the ON banner and the healthy
+    /// `prepare ok` sentinel (runtime `None`).
+    #[test]
+    fn a_healthy_judge_keeps_the_gate_on_banner_and_prepare_ok() {
+        let outcome = judge_outcome(Some(GateReport::On), true, Ok(()), JudgeHealth::Ready);
+        assert!(outcome.active);
+        assert!(outcome.banner, "a judge that answered is a gate ON");
+        assert_eq!(outcome.notice, None);
+        assert_eq!(outcome.runtime, None, "None is the sentinel's `prepare ok`");
+        assert_eq!(outcome.unavailable, None);
+    }
+
+    /// The probe must read the managed judge's own answer, and its negative control — a 2xx body
+    /// with no choice — must NOT read as ready.
+    #[test]
+    fn the_judge_probe_needs_an_answer_not_merely_a_2xx() {
+        assert_eq!(
+            probe_judge(
+                &serve_once(http_response(
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"Y"}}]}"#
+                )),
+                JUDGE_MODEL,
+                Duration::from_secs(5),
+            ),
+            JudgeHealth::Ready
+        );
+        match probe_judge(
+            &serve_once(http_response(
+                "500 Internal Server Error",
+                r#"{"error":"failed to allocate compute pp buffers"}"#,
+            )),
+            JUDGE_MODEL,
+            Duration::from_secs(5),
+        ) {
+            JudgeHealth::Unavailable(reason) => {
+                assert!(
+                    reason.contains("500"),
+                    "the reason names the status: {reason}"
+                );
+                assert!(
+                    reason.contains("allocate"),
+                    "the node's own error reaches the report: {reason}"
+                );
+            }
+            JudgeHealth::Ready => panic!("a 500 from the judge must never read as ready"),
+        }
+        assert!(
+            matches!(
+                probe_judge(
+                    &serve_once(http_response("200 OK", r#"{"choices":[]}"#)),
+                    JUDGE_MODEL,
+                    Duration::from_secs(5)
+                ),
+                JudgeHealth::Unavailable(_)
+            ),
+            "a 2xx with no choice is not an answer"
+        );
+    }
+
+    /// A JSON HTTP response with the body's own `Content-Length`.
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Serve one request and return the loopback base URL.
+    fn serve_once(response: String) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a judge stub");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
     }
 }
