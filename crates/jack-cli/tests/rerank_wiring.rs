@@ -62,6 +62,10 @@ def record(method, path):
 def respond(c, status, body, ctype="application/json"):
     c.sendall(("HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
                % (status, ctype, len(body))).encode() + body)
+    # The header promises `Connection: close`, so the stand-in must actually close: a peer that
+    # writes a complete sized body and then keeps the socket open made a close-delimited reader
+    # sit on its read timeout and throw the answer away (job 152318 red).
+    c.close()
 
 def full_body(c, head, rest):
     length = 0
