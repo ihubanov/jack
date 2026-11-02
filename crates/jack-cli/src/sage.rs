@@ -300,14 +300,18 @@ impl SageTransport for StagingTransport {
 
 // #436 (operator ruling, 2026-11-02) supersedes #185 for **tasks**: Jack keeps them in its own
 // persisted store, never in SAGE memory, so SAGE's managed judge never sees them. The task tools
-// are intercepted below and answered locally in EVERY transport mode; only recall and the two
-// uncaptured write tools still depend on the node.
+// are intercepted below and answered locally in every transport mode EXCEPT `Refused` — a
+// configured-but-unowned `JACK_SAGE_URL` must still fail loudly, not read the local board as if
+// that node had answered (#207 CASE B); only recall and the two uncaptured write tools still
+// depend on the node.
 
 /// The transport selected for a CLI run: the offline staging surface, the live SAGE wire, or a
 /// loud configuration failure (the node is configured but no agent key is readable — #106).
 ///
 /// #436: `tasks` is Jack's authoritative local task store. `sage_backlog`/`sage_task` are served
-/// from it before [`TransportMode`] is consulted, so an absent brain can never hide the board.
+/// from it before [`TransportMode`] is consulted, so an absent brain can never hide the board —
+/// except under [`TransportMode::Refused`], where the explicit node was refused and the local board
+/// must not stand in for it.
 #[derive(Debug, Clone)]
 struct CliTransport {
     mode: TransportMode,
@@ -323,6 +327,13 @@ enum TransportMode {
     Live(HttpSageTransport),
     /// Configuration failed before any call could succeed; every call carries the reason.
     Broken(SageError),
+    /// The node named by the explicit `JACK_SAGE_URL` opt-in is **not provably Jack's own**, so the
+    /// whole surface is refused. Distinct from [`TransportMode::Broken`] on purpose: a generic
+    /// broken node still serves Jack's own local task board (#436), but a refused *configuration*
+    /// must not be papered over by that board — the operator named a brain and would otherwise be
+    /// shown rows from a different store, the silent-dead-path class the #207 gate (CASE B) exists
+    /// to catch. Every tool call, including the locally-served task tools, carries the refusal.
+    Refused(SageError),
 }
 
 impl CliTransport {
@@ -426,29 +437,40 @@ impl SageTransport for CliTransport {
         // and the capture seam is armed only over a live surface, so this is unreachable there.
         match &self.mode {
             TransportMode::Live(t) => t.commit_remember(request),
-            TransportMode::Staging(_) | TransportMode::Broken(_) => Err(SageError::Transport(
-                "this session has no live SAGE node; the record cannot be committed".into(),
-            )),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Err(SageError::Transport(
+                    "this session has no live SAGE node; the record cannot be committed".into(),
+                ))
+            }
         }
     }
 
     fn commit_staged(&self) -> Result<usize, SageError> {
         match &self.mode {
             TransportMode::Live(t) => t.commit_staged(),
-            TransportMode::Staging(_) | TransportMode::Broken(_) => Ok(0),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Ok(0)
+            }
         }
     }
 
     fn drop_staged(&self) -> usize {
         match &self.mode {
             TransportMode::Live(t) => t.drop_staged(),
-            TransportMode::Staging(_) | TransportMode::Broken(_) => 0,
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => 0,
         }
     }
 
     fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
+        // The ONE mode where the local board must not answer (#207 CASE B): the operator named an
+        // unowned `JACK_SAGE_URL`, so every tool — including the locally-served task tools — must
+        // carry that refusal. Serving the local rows here would present Jack's own board as if the
+        // configured node had answered. See [`TransportMode::Refused`].
+        if let TransportMode::Refused(err) = &self.mode {
+            return Err(err.clone());
+        }
         // #436: the task board is Jack's OWN, so both task tools are answered here — in every
-        // mode, including `Broken`. They never reach the node and never enter SAGE memory.
+        // other mode, including `Broken`. They never reach the node and never enter SAGE memory.
         match tool {
             "sage_backlog" => return self.local_backlog(input),
             "sage_task" => return self.local_task(input),
@@ -466,6 +488,9 @@ impl SageTransport for CliTransport {
                     Err(err.clone())
                 }
             }
+            // Unreachable: the early return above rejects every call in this mode. Kept so the
+            // match stays total (and future-proof if that early return is ever narrowed).
+            TransportMode::Refused(err) => Err(err.clone()),
         }
     }
 }
@@ -525,7 +550,9 @@ impl SageSurface {
                 // operator's working node on another tool's port, say — is refused and NAMED, not
                 // read: reading a stranger's brain and presenting it as Jack's board is the
                 // silent-dead-path family, where the answer looks perfect and is attributed to the
-                // wrong store (#207).
+                // wrong store (#207). `Refused` (not `Broken`) because the local task board must
+                // not answer in place of the named node either: an operator who configured a brain
+                // is told it was declined, on every tool — the #207 gate's CASE B.
                 if !crate::sage_node::owns_url(&url) {
                     let reason = format!(
                         "refusing SAGE node at {url}: it is not provably Jack's own (no live Jack \
@@ -533,7 +560,7 @@ impl SageSurface {
                          start and use its own node, or point it at Jack's own node's address."
                     );
                     CliTransport::with_store(
-                        TransportMode::Broken(SageError::Transport(reason)),
+                        TransportMode::Refused(SageError::Transport(reason)),
                         Arc::clone(&tasks),
                     )
                 } else {
@@ -1567,6 +1594,12 @@ pub(crate) fn startup_notice() -> Option<String> {
                 "warning: SAGE node unavailable — {err}. Recall will fail loudly; the task board \
                  is local and keeps working."
             )),
+            // The explicit node was refused: the board is NOT local-and-working here, it is
+            // refused with the rest of the surface (#207 CASE B).
+            TransportMode::Refused(err) => Some(format!(
+                "warning: SAGE node refused — {err}. Recall and the task board will fail loudly; \
+                 unset JACK_SAGE_URL to use Jack's own node."
+            )),
             _ => None,
         },
         Err(err) => Some(format!(
@@ -1584,7 +1617,9 @@ pub(crate) fn startup_notice() -> Option<String> {
 /// empty when the node could not be asked.
 fn review_client() -> Result<jack_sage::ReviewClient, String> {
     let surface = SageSurface::for_session();
-    if let TransportMode::Broken(err) = &surface.sage.client().transport().mode {
+    if let TransportMode::Broken(err) | TransportMode::Refused(err) =
+        &surface.sage.client().transport().mode
+    {
         return Err(format!("SAGE node unavailable — {err}"));
     }
     jack_sage::ReviewClient::from_env()
@@ -2720,6 +2755,36 @@ mod tests {
                     "the broken reason must reach the model-visible result: {message}"
                 ),
                 other => panic!("a broken node must fail the node tools: {other:?}"),
+            }
+        }
+    }
+
+    /// #207 CASE B: an explicit `JACK_SAGE_URL` naming a node Jack does NOT own is refused, and the
+    /// local board must **not** answer in its place. `Broken` (above) still serves the board; only a
+    /// refused *configuration* reaches every tool, so a configured stranger cannot be masked by
+    /// Jack's local rows — the silent-dead-path the ownership gate exists to catch. This is what
+    /// `jack --dump-tasks` must surface (non-zero, naming the declined address).
+    #[test]
+    fn refused_mode_fails_the_local_board_and_names_the_address() {
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
+            "refused-tasks",
+        )));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Refused(SageError::Transport(
+                "refusing SAGE node at http://198.51.100.9:8099".into(),
+            )),
+            store,
+        ));
+        for outcome in [
+            surface.backlog(&json!({})),
+            surface.task(&json!({ "content": "x" })),
+        ] {
+            match outcome {
+                Outcome::Error { message } => assert!(
+                    message.contains("198.51.100.9"),
+                    "the refused address must reach the caller: {message}"
+                ),
+                other => panic!("a refused node must fail every tool: {other:?}"),
             }
         }
     }
