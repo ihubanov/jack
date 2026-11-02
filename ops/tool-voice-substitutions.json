@@ -1,5 +1,5 @@
 {
-  "why": "The captured descriptions are the reference CLI's own prose; Jack ships them with only these declared renames and nothing else changed. This file is the ONE declaration both readers use — ops/tool-descriptions-gate.py over the published export, and the Rust drift test in crates/jack-tools/src/description.rs over every advertised tool — so the two copies cannot silently diverge. It lives in ops/ because the observed side names the vendor and ops/** is pruned from the publish export (a vendor literal in shipped source reds ops/publish-voice-gate.sh and ops/anthropic-trace-gate.sh). Order matters: longest first, since the footer and trailer contain the bare vendor name.",
+  "why": "The captured descriptions are the reference CLI's own prose; Jack ships them with only these declared renames and nothing else changed. This file is the ONE declaration both readers use — ops/tool-descriptions-gate.py over the published export, and the Rust drift test in crates/jack-tools/src/description.rs over every advertised tool — so the two copies cannot silently diverge. It lives in ops/ because the observed side names the vendor and ops/** is pruned from the publish export (a vendor literal in shipped source reds ops/publish-voice-gate.sh and ops/anthropic-trace-gate.sh). Order matters: longest first, since the footer and trailer contain the bare vendor name. ORDER NOTE (#431): this row is LAST because the short `Claude` pair above would otherwise rewrite `.claude-local/`'s second word first and leave a scarred path.",
   "substitutions": [
     {
       "observed": "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
@@ -34,7 +34,12 @@
     {
       "observed": ".claude-local/worktrees/",
       "shipped": ".jack/worktrees/",
-      "why": "#431: Jack's real worktree root. The captured EnterWorktree text names the reference's own directory; shipping it would tell the model to look where Jack never writes."
+      "why": "#431: Jack's real worktree root. The captured EnterWorktree text names the reference's own directory; shipping it would tell the model to look where Jack never writes. This longer pair precedes the general `.claude-local/` pair below, which would otherwise produce the same rewrite one step later."
+    },
+    {
+      "observed": ".claude-local/",
+      "shipped": ".jack/",
+      "why": "#431: the captured team/skill paths name the reference's own config home — `.claude-local/agents/`, `~/.claude-local/teams/{team-name}/config.json`, `~/.claude-local/tasks/{team-name}/` (TeamCreate/TeamDelete). Jack's config home is `~/.jack`, which is where `TeamInbox` already writes its `teams/<team>/inboxes/`, so one general pair keeps every captured path true instead of one row per path."
     }
   ]
 }

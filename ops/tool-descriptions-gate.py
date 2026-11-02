@@ -335,7 +335,12 @@ def check_verbatim(
 
 
 def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
-    """`jack-core`: the shipped `SendMessage` file is the capture after declared voice swaps.
+    """`jack-core`: every shipped file is its capture after declared voice swaps.
+
+    `SendMessage` was the only one until #431; `TeamCreate`/`TeamDelete` join it there because the
+    team tools are `jack-core`'s (`crate::team`), beside the inbox they manage — not `jack-tools`
+    built-ins. All three are verbatim captures: the only edits are the declared substitutions
+    (the config-home path pair), so a paraphrase still reds here.
 
     `Agent.txt` is generated, so it is exempt here and checked by `check_generated` instead.
     `strict` stays on, as it was when this arm swept the directory: any other `*.txt` appearing
@@ -345,7 +350,7 @@ def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> l
         fixture_path,
         desc_dir,
         src_root,
-        ("SendMessage",),
+        ("SendMessage", "TeamCreate", "TeamDelete"),
         exempt=("Agent.txt",),
         strict=True,
     )

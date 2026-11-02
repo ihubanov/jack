@@ -63,6 +63,9 @@ mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.
 pub mod tasks;
 pub mod team;
+// #431: the team LIFECYCLE tools (`TeamCreate`/`TeamDelete`) beside the addressing they feed — a
+// team is the `teams/<name>/` directory the inbox above already writes into.
+pub mod team_tools;
 pub mod testing;
 // Shared `cfg(test)` fixtures: one process-wide debug-sink install for every unit test that needs
 // log lines (#327).
