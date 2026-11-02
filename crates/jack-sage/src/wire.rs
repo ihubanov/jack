@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
+use crate::judge_server;
 use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
@@ -82,8 +83,72 @@ pub const OBSERVED_PROVIDER: &str = "beast-sage";
 /// The domain the captured agent's own writes carried (submit requires a non-empty domain;
 /// recall with `domain_tag: ""` searches across domains).
 pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";
+
+/// The `facts` leaf appended to the base knowledge domain (#436 S3).
+pub const FACTS_LEAF: &str = "facts";
+/// The `tasks` leaf appended to the base knowledge domain (#436 S3).
+pub const TASKS_LEAF: &str = "tasks";
+/// The `observations` leaf appended to the base knowledge domain (#436 S3).
+pub const OBSERVATIONS_LEAF: &str = "observations";
+
+/// The base domain every split memory domain is built on (#436 S3).
+///
+/// `JACK_SAGE_DOMAIN` wins when set (the operator's explicit knowledge domain); otherwise the
+/// companion agent's own home domain, which it owns, so its sub-domains inherit write authority
+/// (SAGE's `ResolveAppV23OwningAncestor`). The split must be by **sub-domain**: the gate scopes by
+/// domain PREFIX, so a facts leaf under the home domain cannot pull tasks or observations in.
+#[must_use]
+pub fn split_base_domain() -> String {
+    std::env::var("JACK_SAGE_DOMAIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string())
+}
+
+/// One split domain: the base plus `leaf`.
+#[must_use]
+pub fn split_domain(leaf: &str) -> String {
+    format!("{}.{}", split_base_domain(), leaf)
+}
+
+/// The domain `fact` memories are written to, and the ONLY domain the memory gate judges.
+#[must_use]
+pub fn facts_domain() -> String {
+    split_domain(FACTS_LEAF)
+}
+
+/// The domain `task` memories are written to (never judged: a rejected task deprecates
+/// irreversibly, and 22 of 37 tasks were rejected when the gate saw them).
+#[must_use]
+pub fn tasks_domain() -> String {
+    split_domain(TASKS_LEAF)
+}
+
+/// The domain `observation`/`inference` memories are written to (never judged: 9 of 9
+/// observations were rejected in the S3 measurement).
+#[must_use]
+pub fn observations_domain() -> String {
+    split_domain(OBSERVATIONS_LEAF)
+}
+
+/// The split domain for one memory tier. `inference` is session-shaped like an observation.
+#[must_use]
+pub fn domain_for_memory_type(memory_type: crate::request::MemoryType) -> String {
+    match memory_type {
+        crate::request::MemoryType::Fact => facts_domain(),
+        crate::request::MemoryType::Task => tasks_domain(),
+        crate::request::MemoryType::Observation | crate::request::MemoryType::Inference => {
+            observations_domain()
+        }
+    }
+}
+
 /// The observed `status_filter` (recall only sees committed memory).
 pub const OBSERVED_STATUS_FILTER: &str = "committed";
+/// The status a memory the gate HELD for review carries (#436 S3): still `proposed`, not
+/// committed, so a committed-only recall cannot see it.
+pub const HELD_STATUS_FILTER: &str = "proposed";
 /// The observed `embedding_provider` triple: `provider:model:dimension`.
 pub const OBSERVED_EMBEDDING_PROVIDER: &str =
     "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536";
@@ -1100,13 +1165,15 @@ impl HttpSageTransport {
         request: &RecallRequest,
         embedding: Vec<f64>,
         space: Option<&str>,
+        status_filter: &str,
     ) -> Result<Vec<u8>, SageError> {
         let wire = MemoryQueryRequest {
-            domain_tag: request
-                .domain
-                .clone()
-                .or_else(|| self.config.domain_tag.clone())
-                .unwrap_or_default(),
+            // #436 S3: recall is UNSCOPED unless the caller names a domain. The node filters
+            // `domain_tag` by EXACT equality, and memories now live in sibling sub-domains
+            // (facts/tasks/observations) while legacy rows live in the base itself; scoping to
+            // the configured base would miss every new write. A caller that truly wants one
+            // domain passes `domain` on the request.
+            domain_tag: request.domain.clone().unwrap_or_default(),
             embedding,
             embedding_provider: space
                 .filter(|s| !s.trim().is_empty())
@@ -1114,7 +1181,7 @@ impl HttpSageTransport {
             min_confidence: request.min_confidence.unwrap_or(self.config.min_confidence),
             provider: self.config.provider.clone(),
             query: request.query.clone(),
-            status_filter: OBSERVED_STATUS_FILTER.to_string(),
+            status_filter: status_filter.to_string(),
             top_k: request.top_k.unwrap_or(self.config.top_k),
         };
         serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
@@ -1189,12 +1256,13 @@ impl HttpSageTransport {
         request: &RecallRequest,
         embedding: Vec<f64>,
         space: Option<&str>,
+        status_filter: &str,
     ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
         if space == Some(NON_SEMANTIC_EMBEDDING_SPACE) {
-            let response = self.search_text(request)?;
+            let response = self.search_text(request, status_filter)?;
             return Ok((response, RecallLane::Keyword, None));
         }
-        let body = self.recall_body(request, embedding, space)?;
+        let body = self.recall_body(request, embedding, space, status_filter)?;
         match self.post_recall(HYBRID_PATH, &body) {
             Ok(response) => Ok((response, RecallLane::Hybrid, None)),
             // A misconfiguration (an unreadable agent key, a blocked egress declaration) is not a
@@ -1227,24 +1295,83 @@ impl HttpSageTransport {
         request: &RecallRequest,
     ) -> Result<(WireQueryResponse, RecallLane), SageError> {
         let (embedding, space) = self.recall_embed(request)?;
-        let (response, lane, _) = self.recall_fetch(request, embedding, space.as_deref())?;
+        let (response, lane, _) =
+            self.recall_fetch(request, embedding, space.as_deref(), OBSERVED_STATUS_FILTER)?;
         Ok((response, lane))
+    }
+
+    /// #436 S3: append the node's **held** memories to a recall (#436 S3).
+    ///
+    /// A gate-held memory stays `proposed`; a committed-only query cannot see it, so the user's
+    /// fact would look like it vanished. The same embedded query is asked once more with
+    /// [`HELD_STATUS_FILTER`], and only rows the node really marks `proposed` are appended —
+    /// **after** the committed records, and flagged in the envelope's `filter_note`. A failed
+    /// second query is stated on the recall; it is never a silent zero.
+    fn merge_held(
+        &self,
+        request: &RecallRequest,
+        embedding: &[f64],
+        space: Option<&str>,
+        envelope: &mut RecallEnvelope,
+    ) {
+        // The confidence floor is a RECALL ranking device, not a visibility one: a held memory
+        // must be visible even when its submitted confidence would put it under the floor, so
+        // this lane asks with no floor.
+        let mut held_request = request.clone();
+        held_request.min_confidence = Some(0.0);
+        match self.recall_fetch(&held_request, embedding.to_vec(), space, HELD_STATUS_FILTER) {
+            Ok((response, lane, _)) => {
+                let held = response.into_envelope(lane);
+                let mut added = 0usize;
+                for record in held.memories {
+                    if record.status == HELD_STATUS_FILTER
+                        && !envelope
+                            .memories
+                            .iter()
+                            .any(|known| known.memory_id == record.memory_id)
+                    {
+                        envelope.memories.push(record);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    envelope.total_count = envelope.memories.len() as i64;
+                    let note = format!(
+                        "{added} memory(ies) are HELD FOR REVIEW (status `proposed`), not \
+                         committed knowledge; accept or reject them in the review surface. They \
+                         are listed after the committed records."
+                    );
+                    envelope.filter_note = Some(match envelope.filter_note.take() {
+                        Some(existing) => format!("{existing} {note}"),
+                        None => note,
+                    });
+                }
+            }
+            Err(err) => {
+                let note = format!("could not check for memories held by the memory gate: {err}");
+                envelope.filter_note = Some(match envelope.filter_note.take() {
+                    Some(existing) => format!("{existing} {note}"),
+                    None => note,
+                });
+            }
+        }
     }
 
     /// #364: the node's text lane (`POST /v1/memory/search`). Same access control, filters and
     /// response body as the vector query — only the match is different (FTS5 over content rather
     /// than cosine over an embedding), so it parses as [`WireQueryResponse`].
-    fn search_text(&self, request: &RecallRequest) -> Result<WireQueryResponse, SageError> {
+    fn search_text(
+        &self,
+        request: &RecallRequest,
+        status_filter: &str,
+    ) -> Result<WireQueryResponse, SageError> {
         let body = serde_json::to_vec(&json!({
-            "domain_tag": request
-                .domain
-                .clone()
-                .or_else(|| self.config.domain_tag.clone())
-                .unwrap_or_default(),
+            // #436 S3: unscoped unless the caller names a domain (see `query`).
+            "domain_tag": request.domain.clone().unwrap_or_default(),
             "min_confidence": request.min_confidence.unwrap_or(self.config.min_confidence),
             "provider": self.config.provider.clone(),
             "query": request.query.clone(),
-            "status_filter": OBSERVED_STATUS_FILTER.to_string(),
+            "status_filter": status_filter.to_string(),
             "top_k": request.top_k.unwrap_or(self.config.top_k),
         }))
         .map_err(|e| SageError::Malformed {
@@ -1599,7 +1726,12 @@ impl SageTransport for HttpSageTransport {
                 // The embed is a named dependency: its failure is this call's error, never a
                 // degraded empty answer (#345).
                 let (embedding, space) = self.recall_embed(&request)?;
-                let fetched = self.recall_fetch(&request, embedding, space.as_deref());
+                let fetched = self.recall_fetch(
+                    &request,
+                    embedding.clone(),
+                    space.as_deref(),
+                    OBSERVED_STATUS_FILTER,
+                );
                 let (response, lane, fallback_note) = match fetched {
                     Ok(fetched) => fetched,
                     // #345: a failed semantic query degrades THIS recall instead of aborting the
@@ -1641,6 +1773,14 @@ impl SageTransport for HttpSageTransport {
                         Some(existing) => format!("{existing} {note}"),
                         None => note,
                     });
+                }
+                // #436 S3: a held (proposed) memory is invisible to a committed-only recall, so a
+                // low score would look like a memory that vanished. When the attached node runs
+                // the gate, ask the same query for `proposed` and append those rows — marked by
+                // their status, never presented as committed knowledge. On the shipped default
+                // (gate off) this is one env check and no round-trip.
+                if judge_server::gate_active() {
+                    self.merge_held(&request, &embedding, space.as_deref(), &mut envelope);
                 }
                 if lane == RecallLane::Keyword {
                     // The mode fields already say keyword-only; the note says **why**, so an
@@ -2067,7 +2207,12 @@ mod egress_tests {
     fn a_config_error_is_not_masked_by_the_hybrid_fall_open() {
         let t = transport("https://statsig.com");
         let err = t
-            .recall_fetch(&RecallRequest::new("q"), vec![0.1, 0.2], None)
+            .recall_fetch(
+                &RecallRequest::new("q"),
+                vec![0.1, 0.2],
+                None,
+                OBSERVED_STATUS_FILTER,
+            )
             .unwrap_err();
         assert!(matches!(err, SageError::Config(_)), "got {err:?}");
         assert!(err.to_string().contains("egress guard refused"), "{err}");

@@ -1,0 +1,144 @@
+# The memory gate (Jack, #436 S3)
+
+SAGE can ask a local judge whether a proposed memory is *lasting* knowledge before its voter
+accepts it. Jack wires that gate to **SAGE's own judge**, served by SAGE's **managed Ollama**, and
+keeps the review path visible. Jack ships **no** judge model, **no** serving engine, and **no**
+shim.
+
+## 1. Who owns the judge
+
+Nobody on Jack's side (operator ruling 23955). The pinned node builds the gate itself from
+`SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16` at boot; the model lives in the **one managed
+Ollama per device**, on `127.0.0.1:11434`, which SAGE installs, starts, probes and restarts.
+
+Route (b) — a Jack-spawned `llama-server` plus a bundled Hunch service, with a lasting-floor
+shim — was qualified (SAGE maintainer note 23223) but is **not shipped**. The operator chose
+route (a); this branch deletes route (b)'s launch path, the shim, the GGUF pin in `bundle.lock`,
+and the install-time judge record. `hunch.pyz` remains in the bundle, but only as Jack's own
+**dynamic-memory** judge (#224/#271), which is per session and is not SAGE's write gate.
+
+The gate's decision behaviour is SAGE's own: accept at `p >= 0.9`, hold in `[0.5, 0.9)`, reject
+below `0.5` (irreversibly). There is no intervening process: a held memory is surfaced by the
+review/recall path; a rejected one is rejected. §3 explains why the gate is safe to run by
+default: tasks never reach the judge and lifecycle noise is filtered before write.
+
+## 2. Startup wiring
+
+The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
+disables it per device. When it is on, Jack:
+
+1. boots the node with **one** env value, `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16`, and
+   removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
+   prefer a judge *service* over its managed judge). With the switch off, all three are removed,
+   so a launch environment cannot enable the gate behind Jack's back;
+2. reads the node's `GET /v1/dashboard/embeddings/status` (signed, like every dashboard route in
+   the auth group). The status fields are the node's own: `ollama_engine_installed`,
+   `ollama_running`, `ollama_install_supported`;
+3. when the runtime is absent, calls the node's own `POST /v1/dashboard/embeddings/install-ollama`
+   (a `text/plain` stream terminating in `done: 0`) and then
+   `POST /v1/dashboard/embeddings/start-ollama` (which spawns/adopts `ollama serve` on 11434 and
+   persists the managed choice). Both sit behind the node's operator-session gate, which admits a
+   non-browser signed caller (no `Origin`/`Sec-Fetch`);
+4. when either call **changed** the runtime, restarts the node **once** so SAGE's
+   `EnsureJudgeModel` runs against a runtime that did not exist at the first boot. The node is
+   stopped by pid + start-time (the same identity rule as every teardown) and started again; the
+   embedding and rerank tiers are independent servers and stay up. A later run whose status
+   already reports installed + running does **not** restart;
+5. reads the gate's state back from the node's **own** report, `GET /v1/dashboard/health` →
+   `memory_gate.enabled` (the dashboard health route is unsigned by design). `On` sets
+   `JACK_SAGE_GATE_ACTIVE` (which turns on the held-memory recall pass); `Off` while Jack asked
+   for the gate, an `Absent` block (an older build), or an unreadable report each produce a loud
+   pre-screen line saying facts are being stored **without** judging. Jack never probes the model
+   itself and never assumes the env it supplied took effect. The node's verdict is merged into the
+   sentinel under `judge` as `{mode: "managed-ollama", model, enabled}` — a report, never a pid.
+
+The restart is a first-run cost only. A failure to prepare the runtime is never fatal: the node
+keeps running and the notice says the gate is off.
+
+### One judge per device
+
+No launch path may create a second instance. Jack starts exactly one process — the node — and
+never `ollama`, `llama-server`, or `hunch.pyz` for the gate. A later Jack attaches to the running
+node, calls no install/start route, and reuses the same node pid. Teardown stops the node; Jack
+does **not** signal the managed Ollama, which belongs to the device and is shared with every node
+on it. `crates/jack-cli/tests/judge_single_instance.rs` drives two real `jack` processes against
+one home and asserts all of the above: install/start asked once, no judge binary launched, the
+same node reused, and the sentinel removed by the last attacher.
+
+## 3. Domains, and the default
+
+Jack writes three memory classes to three sub-domains of its knowledge base domain
+(`JACK_SAGE_DOMAIN` when set, else the companion's owned home domain):
+
+| Memory | Domain leaf | Judged? |
+|---|---|---|
+| `fact` | `.facts` | yes |
+| `task` | Jack's local store | **no** — never submitted to the node |
+| `observation` / `inference` | `.observations` | yes, but lifecycle records are dropped before write |
+
+**The managed local judge is UNSCOPED.** Unlike route (b)'s service adapter, there is no
+`SAGE_HUNCH_INCLUDE_DOMAINS` equivalent: once SAGE builds the managed gate it judges every domain
+the node stores. The domain split above remains for storage and recall organisation; it does not
+protect tasks or observations from the gate.
+
+The unscoped judge was measured to reject 22 of 37 tasks and 9 of 9 observations, and a reject
+permanently deprecates a memory. A task observation and a lifecycle summary are not what the
+`lasting` question is about. Two changes make default-on safe, and both land with this flip:
+
+* Jack's task memories live in a **local store**, so no task reaches `POST /v1/memory/submit`;
+* "Turn ended"/"Session ended" lifecycle observations are **filtered before write**, mirroring
+  SAGE's `isLowValueObservation`, so no lifecycle noise reaches the judge.
+
+The gate is therefore **on by default**. `JACK_SAGE_MEMORY_GATE` remains the switch — set it
+falsy (`0`/`off`/`false`/`no`) to disable the gate per device; any other value keeps it on.
+
+**Migration.** Under app-v23 a committed memory's domain is part of its chain history and cannot
+be rewritten (`canonical_domain_immutable`). Existing memories stay in the legacy domain(s) they
+already carry, and recall is unscoped (`domain_tag: ""`), so they remain readable. New writes use
+the split. There is no supported re-tag of an existing committed memory; an operator who wants a
+legacy record under the gate must re-assert it as a new fact.
+
+## 4. Held memories do not vanish
+
+A memory the gate holds stays `proposed`; a recall filtered to `committed` would not see it, so
+the user's fact would look deleted. When this process knows its attached node runs a gate
+(`JACK_SAGE_GATE_ACTIVE`), recall asks the same embedded query once more with
+`status_filter: "proposed"` and **no confidence floor** (the floor ranks recall; it must not hide
+a held memory), and **appends** those rows, marked `[HELD FOR REVIEW: proposed]` and summarised
+in `filter_note`. They are never presented as committed knowledge. If the second query fails, the
+recall says so; it is never a silent zero.
+
+The review surface (!1043, merged 2026-11-01) lists held rows with the judge's **raw** `p_yes`
+(never clamped or hidden) and accepts/rejects them. It is the only recovery for a held memory.
+
+## 5. Junk must never be accepted
+
+The gate holds in `[0.5, 0.9)`, rejects below `0.5` (irreversibly) and accepts at `>= 0.9`.
+`bench/judge-qualify/abstain.py` asks the real `lasting` question about gibberish and fails if any
+sample is **accepted** (`p >= 0.9`) — the direction that stores junk as durable memory.
+
+**Measured divergence (2026-11-02, the x86 route-(b) stack).** The raw judge does **not** abstain
+on junk: the five samples scored `0.2120, 0.0318, 0.1074, 0.0686, 0.5168` — four confidently
+rejected, one held. Rejecting junk is the gate's job and is not data loss; the note's premise
+("junk comes back abstain") is false for that stack. This measurement is retained as model
+evidence; it describes `sage-memory-judge:v16`, which route (a) serves through Ollama. The
+SAGE maintainer's Ollama comparison over 859 items (note 23223) reported mean |dp| 0.005, max
+0.107, 9 verdicts changed near the thresholds, identical false passes on every labelled set, and a
+flip rate of 0.
+
+## 6. No shim
+
+There is no lasting-floor shim. A low score holds or rejects exactly as SAGE decides. The shim,
+`ops/hunch-zipapp-main.py`'s `shim`/`shim-selftest` subcommands, and the `JACK_JUDGE_FLOOR_SHIM`
+env are deleted from the branch and from CI. A held memory is recoverable through `/review`; a
+rejected one is not, which is what the review surface and the loud unjudged-facts line exist to
+make visible.
+
+## 7. Not measured
+
+- Route (a) end-to-end on Jack's bundle: the wiring, the managed-Ollama install/start, and the
+  node restart are exercised in CI against a stand-in node; no real Ollama or model runs there.
+- Durability on Jack's own write mix after the storage split lands, and RAM/latency on the target
+  small machine.
+- The default-on flip is made by this change, but no real Ollama, bundle or write mix has been
+  exercised with it; the first real-install run is the measurement.

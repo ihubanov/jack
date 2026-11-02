@@ -602,6 +602,9 @@ pub async fn run_interactive(
         crate::sage_node::first_setup_notice(),
         crate::sage_node::embed_notice(),
         crate::sage_node::rerank_notice(),
+        // #436 S3: an ENABLED gate whose judge did not start would otherwise commit facts
+        // unjudged in silence. `None` whenever the gate is off or the judge is healthy.
+        crate::sage_node::judge_notice(),
     ]
     .into_iter()
     .flatten()

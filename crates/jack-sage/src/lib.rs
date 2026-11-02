@@ -73,6 +73,12 @@ pub mod rerank_server;
 // signed agent transport on purpose — a signed agent is not an operator on these routes.
 pub mod review;
 
+// The memory gate (#436 S3), route (a): SAGE's OWN local judge through its managed Ollama. Jack
+// supplies `SAGE_LOCAL_JUDGE_MODEL`, asks the node to install/start Ollama at first run, and
+// VERIFIES the gate from the node's own `/v1/dashboard/health` report. It never serves or spawns
+// the judge. The gate itself stays OFF by default.
+pub mod judge_server;
+
 mod client;
 mod hooks;
 mod http;
@@ -104,11 +110,13 @@ pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
 };
 pub use wire::{
-    configured_embed_target, ensure_agent_key, signed_message, EmbedRequest, EmbedResponse,
-    Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest, RecallLane, SageSigner,
-    SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse,
+    configured_embed_target, domain_for_memory_type, ensure_agent_key, facts_domain,
+    observations_domain, signed_message, split_base_domain, split_domain, tasks_domain,
+    EmbedRequest, EmbedResponse, Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest,
+    RecallLane, SageSigner, SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse,
     DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV,
-    HYBRID_PATH, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
-    OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID,
-    RECALL_MODE_KEYWORD, RECALL_MODE_SEMANTIC, REGISTER_PATH, SUBMIT_PATH,
+    FACTS_LEAF, HELD_STATUS_FILTER, HYBRID_PATH, OBSERVATIONS_LEAF, OBSERVED_AGENT_DOMAIN,
+    OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER,
+    OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID, RECALL_MODE_KEYWORD,
+    RECALL_MODE_SEMANTIC, REGISTER_PATH, SUBMIT_PATH, TASKS_LEAF,
 };

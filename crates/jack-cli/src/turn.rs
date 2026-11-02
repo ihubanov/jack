@@ -1002,6 +1002,10 @@ async fn prepare(
     if let Some(notice) = crate::sage_node::rerank_notice() {
         eprintln!("{notice}");
     }
+    // #436 S3: the `-p` path gets the same loud line when an enabled gate could not start.
+    if let Some(notice) = crate::sage_node::judge_notice() {
+        eprintln!("{notice}");
+    }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 

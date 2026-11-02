@@ -805,7 +805,12 @@ impl SageSurface {
                 "<tool_use_error>missing required parameter `fact`</tool_use_error>",
             );
         };
-        let request = RememberRequest::new(fact);
+        // #436 S3: facts go to the ONE domain the memory gate judges. The gate scopes by domain
+        // prefix, so a fact filed anywhere else would be stored without a verdict; a task or
+        // observation filed HERE would be judged and could be rejected irreversibly.
+        let mut request = RememberRequest::new(fact);
+        request.memory_type = Some(jack_sage::MemoryType::Fact);
+        request.domain = Some(jack_sage::facts_domain());
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
@@ -965,10 +970,13 @@ impl SageSurface {
 
     /// `sage_reflect` (spec §4): submit a per-task fitness reflection.
     pub(crate) fn reflect(&self, input: &Value) -> Outcome {
-        let request: ReflectRequest = match serde_json::from_value(input.clone()) {
+        let mut request: ReflectRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_reflect: invalid input: {err}")),
         };
+        // #436 S3: a fitness reflection is session-shaped, not durable knowledge; file it with
+        // the observations the gate never judges.
+        request.domain = Some(jack_sage::observations_domain());
         match self.sage.client().reflect(&request) {
             Ok(value) => Outcome::ok_with_data(
                 format!("SAGE reflection recorded for: {}", request.task_summary),
@@ -983,10 +991,13 @@ impl SageSurface {
 
     /// `sage_turn` (spec §1/§6): the mid-turn recall+store cycle.
     pub(crate) fn turn(&self, input: &Value) -> Outcome {
-        let request: TurnRequest = match serde_json::from_value(input.clone()) {
+        let mut request: TurnRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_turn: invalid input: {err}")),
         };
+        // #436 S3: the turn observation is session-shaped; it must never enter the facts domain
+        // the gate judges.
+        request.domain = Some(jack_sage::observations_domain());
         match self.sage.client().turn(&request) {
             Ok(value) => Outcome::ok_with_data(
                 format!("SAGE turn recorded for topic: {}", request.topic),
@@ -1494,38 +1505,11 @@ pub(crate) fn memory_capture(surface: &SageSurface) -> Result<MemoryCapture, Str
         Arc::new(SageMemorySink {
             surface: surface.clone(),
         }),
-        knowledge_domain(),
+        // #436 S3: the capture's own `domain` field is a legacy single-domain value; the sink
+        // derives the real split domain per record kind. Seed it with the observation domain (the
+        // default record kind) so the field can never read as the judged facts domain.
+        jack_sage::observations_domain(),
     ))
-}
-
-/// The project-scoped knowledge domain every harness record carries (§13.3).
-///
-/// `JACK_SAGE_DOMAIN` wins when set; otherwise a stable hash of the working directory, so two
-/// projects sharing one brain never mix their knowledge. This is deliberately **not** the session
-/// role: `JACK_SAGE_ROLE` is the signing principal, not a domain (spec §7).
-#[cfg(feature = "live-transport")]
-fn knowledge_domain() -> String {
-    if let Some(domain) = std::env::var("JACK_SAGE_DOMAIN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return domain;
-    }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    format!("project.{:016x}", fnv1a64(cwd.to_string_lossy().as_bytes()))
-}
-
-/// FNV-1a (64-bit): small, dependency-free and stable across builds — a domain must not change
-/// when the toolchain does.
-#[cfg(feature = "live-transport")]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// One `--sage-board` step record: `{tool, status, content, data}` (the same shape
@@ -1819,7 +1803,12 @@ fn render_held_item(item: &jack_sage::HeldItem) -> String {
         "  {id} [{kind} · {domain}]{held}\n\
          \x20     {body}\n\
          \x20     why: {reason}\n\
-         \x20     /review accept {id}   ·   /review reject {id}"
+         \x20     judge p_yes: {}\n\
+         \x20     /review accept {id}   ·   /review reject {id}",
+        // #436 S3: the RAW `lasting` probability, never clamped or hidden. It is the number the
+        // decision is actually about; a floor shim makes a different value decide, which is
+        // exactly why the raw one must stay visible here.
+        item.p_yes
     )
 }
 
@@ -2318,6 +2307,9 @@ mod tests {
                 content: "a fact that needs a decision".into(),
                 reason: "below the yes threshold".into(),
                 held_at: "2026-11-01T00:00:00Z".into(),
+                // #436 S3: the raw probability, below the reject threshold on purpose — the
+                // surface must show it UNCLAMPED, not a floored or hidden value.
+                p_yes: 0.37,
                 ..jack_sage::HeldItem::default()
             }],
             ..jack_sage::ReviewQueue::default()
@@ -2327,8 +2319,33 @@ mod tests {
         assert!(text.contains("mem-1 [fact · core]"), "{text}");
         assert!(text.contains("a fact that needs a decision"), "{text}");
         assert!(text.contains("why: below the yes threshold"), "{text}");
+        assert!(text.contains("judge p_yes: 0.37"), "{text}");
         assert!(text.contains("/review accept mem-1"), "{text}");
         assert!(text.contains("/review reject mem-1"), "{text}");
+    }
+
+    /// #436 S3 recovery path: a memory held because the judge was UNAVAILABLE is listed with the
+    /// node's reason and remains decidable — the turn proceeded, and the memory is visible, not
+    /// dropped and not silently committed.
+    #[test]
+    fn a_judge_unavailable_hold_is_listed_and_decidable() {
+        let item = jack_sage::HeldItem {
+            memory_id: "mem-u".into(),
+            domain_tag: "home.facts".into(),
+            memory_type: "fact".into(),
+            content: "a fact written while the judge was down".into(),
+            reason: "judge unavailable".into(),
+            p_yes: 0.0,
+            ..jack_sage::HeldItem::default()
+        };
+        let text = render_held_item(&item);
+        assert!(text.contains("judge unavailable"), "{text}");
+        assert!(
+            text.contains("a fact written while the judge was down"),
+            "{text}"
+        );
+        assert!(text.contains("/review accept mem-u"), "{text}");
+        assert!(text.contains("/review reject mem-u"), "{text}");
     }
 
     #[test]

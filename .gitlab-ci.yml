@@ -1700,7 +1700,7 @@ tui-parity:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1764,7 +1764,12 @@ hunch-zipapp:
     - bash ops/build-hunch-zipapp.sh --out "$CI_PROJECT_DIR/hunch.pyz"
     - python3 hunch.pyz --version
     - python3 hunch.pyz --selftest
+    # #436 S3 route (a): the gate is SAGE's OWN managed judge, so Jack ships no lasting-floor
+    # shim and the zipapp has no `shim-selftest` subcommand to run.
     - python3 ops/hunch-child-contract-test.py hunch.pyz
+    # #436 S3: the `serve` fallback (stdlib, no ASGI) must actually answer SAGE over HTTP —
+    # model-free, against an in-process stub backend.
+    - python3 ops/hunch-http-selftest.py hunch.pyz
     # #271 acceptance: Jack's OWN `LibraryTransport` must spawn the REAL archive and read a
     # verdict. The other halves stop one seam short (a fake child in the unit tests, Python
     # driving the real one in the contract test, `bundle-smoke` for the installed tree), so this
@@ -2076,6 +2081,107 @@ build:
     # coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing every rust
     # MR at artifact upload (413 Request Entity Too Large) even though the build succeeded.
     paths: [dist/*.tar.gz, dist/*.sha256]
+    expire_in: 1 week
+
+# --- the memory-gate judge MODEL evidence (#436 S3), on an x86 route-(b) stack -----------------
+# RETENTION, not a qualification of the shipped route: route (a) serves `sage-memory-judge:v16`
+# through SAGE's managed Ollama (operator ruling 23955), and Jack ships no judge model. This job is
+# kept because it measures the MODEL itself on a known x86 serving stack: it takes `build`'s
+# linux-x64 tarball, runs the BUNDLE'S OWN `hunch.pyz` in front of a pinned llama.cpp b11510 CPU
+# engine serving the pinned v16 GGUF, and grades SAGE's own judge-qualify seed set through
+# `POST /v1/judge`. The pins live here because Jack no longer bundles the model (`bundle.lock`
+# carries none); a route-(a) qualification over Ollama is the SAGE maintainer's note 23223.
+#
+# `qualify.py` exits 0 for every verdict, so this grades its OUTPUT: exactly two per-axis
+# `VERDICT: QUALIFIED (...)` lines and no NOT-QUALIFIED/USABLE-BUT-NOT-QUALIFIED line. `abstain.py`
+# then asserts junk is never ACCEPTED (>= 0.9) and prints the measured band: on this exact x86
+# bundle the raw judge rejects junk rather than abstaining (measured 2026-11-02), so the test
+# asserts the safety property and leaves the divergence visible. Both talk to Hunch, never the shim.
+judge-qualify:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  interruptible: false
+  cache: { key: "judge-qualify", paths: [] }
+  timeout: 1h
+  rules: *release-inputs
+  # KEEP the default before_script: it exports the authenticated egress proxy (the model and the
+  # llama.cpp asset are fetched over it) and NO_PROXY for 127.0.0.1, which the health probes need.
+  script:
+    - apt-get update -qq
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-numpy curl xz-utils
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "judge-qualify artifact $ART"'
+    - 'test -f "$ART" || { echo "UNMEASURED: build produced no linux-x64 tarball"; exit 1; }'
+    - mkdir -p qx && tar -xzf "$ART" -C qx
+    - 'test -f qx/hunch.pyz || { echo "UNMEASURED: the bundle carries no hunch.pyz"; exit 1; }'
+    - python3 qx/hunch.pyz --version
+    # Pinned llama.cpp CPU engine (the sha install.sh pins) and the pinned v16 GGUF.
+    - LLAMA_ASSET=llama-b11510-bin-ubuntu-x64.tar.gz
+    - LLAMA_SHA=3301b0208d999f28c4ca4b9690d8d86ec9df78e9f30fd7ec791c361e0fad55fb
+    - curl -fsSL "https://github.com/ggml-org/llama.cpp/releases/download/b11510/$LLAMA_ASSET" -o "$LLAMA_ASSET"
+    - echo "$LLAMA_SHA  $LLAMA_ASSET" | sha256sum -c -
+    - mkdir -p llama && tar -xzf "$LLAMA_ASSET" -C llama
+    - LLAMA_BIN=$(find llama -type f -name llama-server | head -1)
+    - 'test -n "$LLAMA_BIN" || { echo "UNMEASURED: the pinned engine has no llama-server"; exit 1; }'
+    - JUDGE_GGUF=sage-judge-v16-q8_0.gguf
+    - JUDGE_SHA=8fd5c44ce34dace51fe187acdca267f29a0c35a4e46eb12a52fdbc6a5ed9a501
+    - curl -fsSL "https://huggingface.co/Infosec-Consult/sage-memory-judge/resolve/848cbe9c80f7b5e5dbfdb7b20fee7e63b4ab906e/$JUDGE_GGUF" -o "$JUDGE_GGUF"
+    - echo "$JUDGE_SHA  $JUDGE_GGUF" | sha256sum -c -
+    - |
+      "$LLAMA_BIN" -m "$JUDGE_GGUF" --alias sage-memory-judge:v16 \
+        --host 127.0.0.1 --port 18080 -c 4096 -np 1 --jinja --cache-ram 0 \
+        > llama.log 2>&1 &
+      LLAMA_PID=$!
+      echo "llama-server pid $LLAMA_PID"
+      for i in $(seq 1 600); do
+        if curl -fsS -m 2 http://127.0.0.1:18080/health >/dev/null 2>&1; then break; fi
+        kill -0 "$LLAMA_PID" 2>/dev/null || { echo "UNMEASURED: llama-server exited"; tail -50 llama.log; exit 1; }
+        sleep 1
+      done
+      curl -fsS -m 2 http://127.0.0.1:18080/health >/dev/null || { echo "UNMEASURED: llama-server never became ready"; tail -50 llama.log; exit 1; }
+    - |
+      cat > hunch.toml <<'TOML'
+      [backend]
+      url = "http://127.0.0.1:18080"
+
+      [service]
+      default_model = "judge"
+      max_concurrency = 1
+      timeout_s = 120
+      retries = 1
+
+      [models.judge]
+      backend_model = "sage-memory-judge:v16"
+      mode = "one_token"
+      TOML
+      HUNCH_CONFIG="$CI_PROJECT_DIR/hunch.toml" HUNCH_HOST=127.0.0.1 HUNCH_PORT=18791 \
+        HUNCH_LOG=warning python3 qx/hunch.pyz serve > hunch.log 2>&1 &
+      echo "hunch pid $!"
+      for i in $(seq 1 120); do
+        if curl -fsS -m 2 http://127.0.0.1:18791/health >/dev/null 2>&1; then break; fi
+        sleep 1
+      done
+      curl -fsS -m 2 http://127.0.0.1:18791/health || { echo "UNMEASURED: Hunch never became ready"; tail -50 hunch.log; exit 1; }
+    - |
+      set +e
+      python3 bench/judge-qualify/qualify.py --backend hunch --url http://127.0.0.1:18791 \
+        --model judge --repeat 2 --json judge-qualify.json 2>&1 | tee qualify.log
+      rc=${PIPESTATUS[0]}
+      set -e
+      test "$rc" -eq 0 || { echo "FAIL: qualify.py exited $rc"; exit 1; }
+      qualified=$(grep -cE '^VERDICT: QUALIFIED \(' qualify.log || true)
+      failed=$(grep -cE '^VERDICT: (NOT QUALIFIED|QUALIFIED BUT NOT USABLE)' qualify.log || true)
+      echo "judge-qualify: qualified=$qualified failed=$failed"
+      test "$qualified" -eq 2 && test "$failed" -eq 0 || {
+        echo "FAIL: the x86 bundle's judge stack did not qualify on both axes"; exit 1; }
+    - "grep -E '^VERDICT: ' qualify.log"
+    # Junk must never be ACCEPTED (>= 0.9). It RUNS AFTER the qualification so a red here still
+    # leaves the qualification verdict in the trace; it PRINTS the measured band because the raw
+    # judge rejects junk rather than abstaining (measured 2026-11-02 on this exact bundle).
+    - python3 bench/judge-qualify/abstain.py --url http://127.0.0.1:18791 --model judge
+  artifacts:
+    paths: [judge-qualify.json, qualify.log, hunch.log, llama.log]
     expire_in: 1 week
 
 # --- the DARWIN SESSION acceptance (#357): one turn that starts Jack's OWN node and recalls -------
