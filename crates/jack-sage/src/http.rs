@@ -1,6 +1,7 @@
 //! A minimal blocking HTTP/1.1 client for the SAGE node (spec `docs/spec/sage/sage-client.md` §7).
 //!
-//! The recall wire is a plain REST call (`POST /v1/embed`, `POST /v1/memory/query`), but
+//! The recall wire is a plain REST call (`POST /v1/embed`, then `POST /v1/memory/hybrid`, falling
+//! open to `POST /v1/memory/query` on a node without the hybrid route — #436 S1b), but
 //! `jack-sage`'s [`SageTransport`](crate::SageTransport) is **synchronous** and is called from
 //! within the live turn's async task. A `reqwest` *blocking* client starts its own runtime and
 //! panics inside an existing one, and an async client would force an async transport. So this

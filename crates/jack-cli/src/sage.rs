@@ -17,9 +17,10 @@
 //!   (`docs/spec/sage/sage-client.md` §2.1/§2.2/§2.3) through [`HookedSage::mid_turn_recall`] /
 //!   [`HookedSage::recall_request`]. #322 point 1 made it a **model-facing tool**: `sage_turn`
 //!   was the main agent's only recall path and it needs a kanban write RPC the bundled node does
-//!   not serve (observed: no POST turn/task/reflect route). Recall itself rides the observed
-//!   `POST /v1/embed` + `POST /v1/memory/query` wire, so it needs no write route at all. The
-//!   hidden `--sage-recall` CLI surface still exposes it for scripts.
+//!   not serve (observed: no POST turn/task/reflect route). Recall itself rides the
+//!   `POST /v1/embed` + `POST /v1/memory/hybrid` wire (falling open to `POST /v1/memory/query` on
+//!   a node without the hybrid route — #436 S1b), so it needs no write route at all. The hidden
+//!   `--sage-recall` CLI surface still exposes it for scripts.
 //! - **Kanban** (#140, re-aimed by #185) — the SAGE board client (`sage_backlog`/`sage_task`/
 //!   `sage_reflect`/`sage_turn`, spec §5/§1) is wired through this transport and **advertised to
 //!   the model**. #185 deleted the `is_kanban_tool` bypass that sent all four to a process-local
@@ -684,21 +685,29 @@ impl SageSurface {
     /// [`SageError`] iff the recall is **broken**; an empty store is `Ok(RecallOutcome::Empty)`
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        self.sage
-            .mid_turn_recall(query)
-            .map_err(|err| match Self::startup_grace_error(&err) {
-                Some(msg) => SageError::Rejected {
-                    tool: "sage_recall".into(),
-                    detail: msg,
-                },
-                None => err,
-            })
+        let recalled = self.sage.mid_turn_recall(query);
+        let outcome = recalled.map_err(|err| match Self::startup_grace_error(&err) {
+            Some(msg) => SageError::Rejected {
+                tool: "sage_recall".into(),
+                detail: msg,
+            },
+            None => err,
+        })?;
+        // #436 S1b: `--debug` names the lane that actually served the recall. `hybrid` is the
+        // only lane the node's reranker orders, so a `semantic_only` line is the visible
+        // fall-open (the envelope's `filter_note` carries the reason).
+        jack_provider::debug::log(&format!(
+            "jack-sage-recall: {} via {}",
+            status_word(outcome.status()),
+            outcome.envelope().recall_mode
+        ));
+        Ok(outcome)
     }
 
     /// `sage_recall` (spec §2.1): the model-facing semantic recall. This is the read path the main
-    /// agent was missing (#322 point 1) — it rides the observed embed+query wire, so it needs **no**
-    /// kanban write RPC. An empty store is `Ok` (rendered as an explicit "no memories" line); only a
-    /// node that could not be asked is an error.
+    /// agent was missing (#322 point 1) — it rides the embed + recall wire (hybrid by default,
+    /// #436 S1b), so it needs **no** kanban write RPC. An empty store is `Ok` (rendered as an
+    /// explicit "no memories" line); only a node that could not be asked is an error.
     pub(crate) fn recall_tool(&self, input: &Value) -> Outcome {
         let request: RecallRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
@@ -955,9 +964,20 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                             }
                             // Measured on this side because it is the number that explains the
                             // timeouts: with one shared embedder, a lane's embed queues.
+                            //
+                            // #436 S1b: the route is part of the line. Whether this tier was
+                            // ordered by the node's reranker is the claim the S1 A/B rests on,
+                            // and a line that only says "refresh records" cannot tell a `hybrid`
+                            // answer from a `semantic_only` fall-open.
+                            let mode = outcome.envelope().recall_mode.as_str();
                             jack_provider::debug::log(&format!(
-                                "jack-sage-decisions: refresh {} in {} ms; tier now holds {n}",
+                                "jack-sage-decisions: refresh {}{} in {} ms; tier now holds {n}",
                                 status_word(outcome.status()),
+                                if mode.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" via {mode}")
+                                },
                                 started.elapsed().as_millis()
                             ));
                         }
@@ -1044,9 +1064,9 @@ impl Tool for RememberFactTool {
 /// The `sage_recall` model tool (#322 point 1), backed by the same shared [`SageSurface`].
 ///
 /// This is the read half of the observed `sage_turn` surface, split out because the bundled node
-/// serves **no** turn/kanban write RPC: recall is the observed `POST /v1/embed` +
-/// `POST /v1/memory/query` wire. Exposing it gives the main agent a recall path that needs no
-/// write route at all.
+/// serves **no** turn/kanban write RPC: recall is the `POST /v1/embed` +
+/// `POST /v1/memory/hybrid` wire (fall-open to `POST /v1/memory/query`, #436 S1b). Exposing it
+/// gives the main agent a recall path that needs no write route at all.
 pub(crate) struct SageRecallTool {
     surface: SageSurface,
 }
@@ -1664,10 +1684,11 @@ pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
 /// **broken** into **empty**.
 ///
 /// #226: `recall_mode`/`semantic_degraded` are the client-side report of the mode recall actually
-/// ran in (derived from whether an embedder is configured — see `jack-sage`'s
-/// `WireQueryResponse::into_envelope`). They are emitted only when the envelope CARRIES a mode: an
-/// envelope with no `recall_mode` (a canned `--sage-response`, an older node) must report nothing
-/// rather than a defaulted `semantic_only`, which would assert a mode nothing measured (#217).
+/// ran in — the lane the transport posted and parsed (#364's embed stamp, #436 S1b's hybrid route
+/// or its fall-open), see `jack-sage`'s `WireQueryResponse::into_envelope`. They are emitted only
+/// when the envelope CARRIES a mode: an envelope with no `recall_mode` (a canned
+/// `--sage-response`, an older node) must report nothing rather than a defaulted `semantic_only`,
+/// which would assert a mode nothing measured (#217).
 pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
     match result {
         Ok(outcome) => {
@@ -1772,10 +1793,11 @@ mod tests {
     /// and must return what the observed recall wire serves. Before this change it was not
     /// registered at all, so `set.get("sage_recall")` was `None` and this witness reds.
     ///
-    /// It drives the real [`HttpSageTransport`] over a scripted node that speaks the captured
-    /// order — `POST /v1/embed` then `POST /v1/memory/query` — so the assertion is against the
-    /// observed route, never an invented one. It compiles against the pre-change tree (it uses
-    /// only `register_with`/`ToolSet::get`/`Tool::call`), so the before-state is a real RED.
+    /// It drives the real [`HttpSageTransport`] over a scripted node that speaks the recall
+    /// order — `POST /v1/embed` then the recall call (hybrid since #436 S1b) — so the assertion
+    /// is against the observed route, never an invented one. It compiles against the pre-change
+    /// tree (it uses only `register_with`/`ToolSet::get`/`Tool::call`), so the before-state is a
+    /// real RED.
     #[test]
     fn sage_recall_is_a_model_tool_and_returns_the_node_answer() {
         use std::io::Write;
@@ -1834,8 +1856,8 @@ mod tests {
     /// #322 done-when, at the transport level: a fact **committed through the submit path** comes
     /// back through the `sage_recall` tool. The scripted node serves the three observed routes in
     /// order — `POST /v1/memory/submit` (the commit), then the recall pair `POST /v1/embed` and
-    /// `POST /v1/memory/query`. This is the `remember_fact`/submit → recall round trip, driven
-    /// through the real transport, with no invented route.
+    /// the recall call (hybrid since #436 S1b). This is the `remember_fact`/submit → recall round
+    /// trip, driven through the real transport, with no invented route.
     ///
     /// Gated with the §13.8 commit call it exercises (it runs in the `feature-live-transport` and
     /// `msrv-floor` sets). It compiles pre-change and reds at the `set.get` — the pre-change

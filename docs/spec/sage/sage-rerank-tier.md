@@ -103,6 +103,24 @@ through the pre-screen notice above, `/status`, and the sentinel record.
 Teardown mirrors the embedder: the last attacher stops the recorded pid by identity (pid +
 starttime) with the node; an owned child is reaped.
 
+## 5b. The recall route the reranker actually orders (S1b)
+
+A reranker tier that nothing routes through changes no ordering. The node's rerank pass lives
+inside the **hybrid** search, so:
+
+- Jack's recall clients — the decisions tier (`SageDecisionRecall`) and `sage_recall` /
+  mid-turn recall — POST **`/v1/memory/hybrid`** by default, carrying the same body the vector
+  lane carried (embedding, `embedding_provider`, `query`, filters).
+- A node without the route (or one that refuses the call) **falls open** to the observed
+  `/v1/memory/query`: the recall never fails just because the upgrade is unavailable. A node
+  whose embed stamped the non-semantic `hash` space still takes the text lane (`keyword_only`).
+- Only when **both** lanes fail does the recall degrade, as in `#345`.
+- The route that actually ran is **reported, never inferred from the route requested**:
+  `recall_mode` is `hybrid` (fused, reranker-ordered), `semantic_only` (vector lane, including
+  the fall-open), or `keyword_only` (text lane). A fall-open also sets a `filter_note` naming
+  the hybrid failure and the lane that served, and `--debug` logs
+  `jack-sage-recall: <status> via <recall_mode>` plus the decisions-refresh line's `via` suffix.
+
 ## 6. Measured on the pinned assets, and what is still open
 
 Run on a clean macOS arm64 host (not the operator's node, no live SAGE touched) with `install.sh`'s
