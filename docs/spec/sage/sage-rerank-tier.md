@@ -72,21 +72,29 @@ endpoint nothing serves.
 
 SAGE lets a **stored dashboard preference** override the environment at boot (`reranker_enabled`,
 `reranker_url`, `reranker_model`, `reranker_kind`); a stored `0` turns the reranker off no matter
-what `SAGE_RERANK_*` says. After the node answers, Jack reads `GET /health` (`embedder.reranker`)
-— the node's own report — and compares it with what it configured:
+what `SAGE_RERANK_*` says. After the node answers, Jack reads **`GET /v1/dashboard/health`**
+(`embedder.reranker`) — the node's own report — and compares it with what it configured:
 
 - **agree** → one debug-log line; the measured note is recorded under `rerank.node`.
 - **disagree on a node Jack started** → a loud line naming both sides and the stored-preference
   cause, then `POST /v1/dashboard/settings/reranker` with the intended settings (that handler
-  hot-swaps and persists, which is what clears the stored choice), then a second `/health` read
-  whose outcome is printed and recorded. The POST is **signed as Jack's client identity**: the
-  settings route is inside the node's Ed25519 auth group while `/health` is a public endpoint, so
-  an unsigned clear would only ever be a 401. A refused or unreachable clear is reported as
-  **not cleared**, never as success.
+  hot-swaps and persists, which is what clears the stored choice), then a second dashboard-health
+  read whose outcome is printed and recorded. The POST is **signed as Jack's client identity**: the
+  settings route is inside the node's Ed25519 auth group, so an unsigned clear would only ever be a
+  401. A refused or unreachable clear is reported as **not cleared**, never as success.
 - **disagree on a node Jack only attached to** → reported and left alone: the attacher does not
   reconfigure another process's node.
-- **`/health` unreadable** → a line saying the rerank mode is **unverified**, not a claim that it
-  works.
+- **dashboard health unreadable** → a line saying the rerank mode is **unverified**, not a claim
+  that it works.
+- **dashboard health answers without `embedder.reranker`** → the same verdict with a DIFFERENT
+  reason (a build that does not carry the report), never a silent "agrees".
+
+The route is not `/health`: the pinned node's metrics route answers only `{"status":"healthy"}`,
+and reading it made every reconciliation land in "unverified" — the report has always lived on the
+dashboard route (`web/handler.go` `handleHealth`, which type-asserts the store to a
+`rerankerInfoProvider`). That route is public **by construction** ("Health is public (needed by CLI
+status command)", registered outside the auth group), so reading it is not a second identity and
+the settings POST's signature is the only identity Jack sends here.
 
 ## 5. Visible failure, both surfaces
 

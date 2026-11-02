@@ -1364,7 +1364,8 @@ pub(crate) fn ensure() -> Result<String, String> {
         adopt_embed(&home);
         rerank = adopt_rerank(&home);
     }
-    // #436: the node's OWN `/health` is the only witness of what it actually runs. A stored
+    // #436: the node's OWN health report (`/v1/dashboard/health`) is the only witness of what it
+    // actually runs — the metrics `/health` answers only `{"status":"healthy"}`. A stored
     // dashboard preference silently overrides `SAGE_RERANK_*` at boot (a stored "0" turns the
     // reranker off), so read the node back and clear a preference that disagrees with Jack.
     // Only the process that STARTED the node owns its boot configuration; an attacher reads the
@@ -1516,7 +1517,7 @@ fn adopt_embed(home: &Path) {
 const RERANK_KEY: &str = "rerank";
 
 /// How long the post-start reconciliation may spend on ONE node request. The node is already up;
-/// a `/health` that cannot answer in this window is reported unverified rather than stalling the
+/// a health read that cannot answer in this window is reported unverified rather than stalling the
 /// session behind a wedged listener.
 const RERANK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1669,23 +1670,38 @@ fn write_rerank_value(home: &Path, record: serde_json::Value) {
 /// Two silent shapes are closed here. A stored dashboard preference (`reranker_enabled`,
 /// `reranker_url`, …) overrides `SAGE_RERANK_*` at node boot, so an old "off" or a stale managed
 /// URL can defeat the environment Jack just passed; and SAGE falls back to RRF ordering without a
-/// word when a rerank call fails. `/health` is the node's own report (`embedder.reranker`), so it is
-/// the witness of what ran. When it disagrees, Jack says why and POSTs the intended settings (the
-/// dashboard handler hot-swaps AND persists, which is what clears the stored preference); when the
-/// read itself fails, the line names that instead of assuming success.
+/// word when a rerank call fails. The node's DASHBOARD health route is the report
+/// (`embedder.reranker`), so it is the witness of what ran. When it disagrees, Jack says why and
+/// POSTs the intended settings (the dashboard handler hot-swaps AND persists, which is what clears
+/// the stored preference); when the read itself fails, the line names that instead of assuming
+/// success.
 fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
     let Some(addr) = sentinel_addr(home) else {
         return;
     };
-    let Some(node) = parse_node_rerank(&addr) else {
-        let line = "Jack: could not read the node's /health — a stored dashboard preference could \
-                    still override SAGE_RERANK_* (rerank mode unverified)";
-        eprintln!("{line}");
-        jack_provider::debug::log(&format!(
-            "jack-rerank: {}",
-            line.trim_start_matches("Jack: ")
-        ));
-        return;
+    let node = match read_node_rerank(&addr) {
+        NodeRerankRead::Reported(node) => node,
+        NodeRerankRead::NoBlock => {
+            let line = "Jack: the node's /v1/dashboard/health carries no embedder.reranker block \
+                        (a node build older than the report?) — a stored dashboard preference \
+                        could still override SAGE_RERANK_* (rerank mode unverified)";
+            eprintln!("{line}");
+            jack_provider::debug::log(&format!(
+                "jack-rerank: {}",
+                line.trim_start_matches("Jack: ")
+            ));
+            return;
+        }
+        NodeRerankRead::Unreadable => {
+            let line = "Jack: could not read the node's /v1/dashboard/health — a stored dashboard \
+                        preference could still override SAGE_RERANK_* (rerank mode unverified)";
+            eprintln!("{line}");
+            jack_provider::debug::log(&format!(
+                "jack-rerank: {}",
+                line.trim_start_matches("Jack: ")
+            ));
+            return;
+        }
     };
     let matches = match intended {
         Some(t) => node.enabled && node.model == t.model,
@@ -1756,7 +1772,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
         ),
         Err(_) => None,
     };
-    let after = parse_node_rerank(&addr);
+    let after = read_node_rerank(&addr).reported();
     match (posted, after) {
         (Some(status), Some(after)) if (200..300).contains(&status) => {
             let now = if after.enabled {
@@ -1799,26 +1815,64 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
     }
 }
 
-/// The node's own report of its reranker: `embedder.reranker {enabled, model}` from `/health`.
+/// The node's own report of its reranker: `embedder.reranker {enabled, model}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeRerank {
     enabled: bool,
     model: String,
 }
 
-fn parse_node_rerank(addr: &str) -> Option<NodeRerank> {
-    let body = http_get_json(addr, "/health", RERANK_PROBE_TIMEOUT)?;
-    let reranker = body.get("embedder")?.get("reranker")?;
-    Some(NodeRerank {
-        enabled: reranker
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)?,
-        model: reranker
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    })
+/// Why the node's reranker state could not be read as a report — the two cases are different
+/// defects (a listener that does not answer vs a build that does not carry the block) and the
+/// line Jack prints must name the one that happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NodeRerankRead {
+    /// The node answered with `embedder.reranker`.
+    Reported(NodeRerank),
+    /// The node answered, and its body has no `embedder.reranker` block.
+    NoBlock,
+    /// No JSON answer on the dashboard health route.
+    Unreadable,
+}
+
+impl NodeRerankRead {
+    /// The report, when the node gave one.
+    fn reported(self) -> Option<NodeRerank> {
+        match self {
+            Self::Reported(node) => Some(node),
+            Self::NoBlock | Self::Unreadable => None,
+        }
+    }
+}
+
+/// Read the node's reranker report from **`/v1/dashboard/health`**.
+///
+/// NOT `/health`: the pinned node's metrics route answers only `{"status":"healthy"}` — the
+/// reranker block has always been on the dashboard route (`web/handler.go` `handleHealth`, which
+/// type-asserts the store to `rerankerInfoProvider`). That route is registered OUTSIDE the node's
+/// auth group with the comment "Health is public (needed by CLI status command)", so reading it
+/// needs no signature and is not a second identity.
+fn read_node_rerank(addr: &str) -> NodeRerankRead {
+    let Some(body) = http_get_json(addr, "/v1/dashboard/health", RERANK_PROBE_TIMEOUT) else {
+        return NodeRerankRead::Unreadable;
+    };
+    let Some(reranker) = body.get("embedder").and_then(|e| e.get("reranker")) else {
+        return NodeRerankRead::NoBlock;
+    };
+    match reranker
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(enabled) => NodeRerankRead::Reported(NodeRerank {
+            enabled,
+            model: reranker
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        None => NodeRerankRead::NoBlock,
+    }
 }
 
 /// Record the node's measured state under `rerank.node` so `--debug` and later attachers read the
