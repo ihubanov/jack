@@ -39,7 +39,7 @@
     {
       "observed": ".claude-local/",
       "shipped": ".jack/",
-      "why": "#431: the captured team/skill paths name the reference's own config home — `.claude-local/agents/`, `~/.claude-local/teams/{team-name}/config.json`, `~/.claude-local/tasks/{team-name}/` (TeamCreate/TeamDelete). Jack's config home is `~/.jack`, which is where `TeamInbox` already writes its `teams/<team>/inboxes/`, so one general pair keeps every captured path true instead of one row per path."
+      "why": "#431: the captured team/skill paths name the observed build's own config home — `.claude-local/agents/`, `~/.claude-local/teams/{team-name}/config.json`, `~/.claude-local/tasks/{team-name}/` (TeamCreate/TeamDelete). Jack's config home is `~/.jack`, which is where `TeamInbox` already writes its `teams/<team>/inboxes/`, so one general pair keeps every captured path true instead of one row per path."
     }
   ]
 }
