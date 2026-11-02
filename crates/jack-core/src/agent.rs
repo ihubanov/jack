@@ -3025,6 +3025,13 @@ impl Agent {
     /// an assistant `tool_use` and the `tool_result` that answers it, and never at the expense of
     /// the last transcript row. In both arms `shaped` bounds the drain, so a meta row that came
     /// from the transcript is never moved: only blocks this function's caller synthesized are.
+    ///
+    /// Only a **mid-turn** request reaches the lift. When the transcript's newest row is the
+    /// user's own text, the turn is opening and [`Self::reseat_live_ask_on_turn_open`] owns that
+    /// shape instead: it moves the ask to the end, below the appended run. Lifting there as well
+    /// would insert the run under the fold-pinned head ask and reseat would then move that ask
+    /// down, leaving the whole run at the head of the request — still ending on the ask, but with
+    /// every positional #201/#416 arm seeing the blocks first.
     fn lift_synthetic_blocks(
         &self,
         transcript: &[Message],
@@ -3032,7 +3039,13 @@ impl Agent {
         shaped: usize,
         out: &mut Vec<Message>,
     ) {
-        if shaped == 0 || shaped > out.len() {
+        let opening = transcript.last().is_some_and(|newest| {
+            newest.is_user_turn()
+                && !newest.is_meta()
+                && newest.tool_result_ids().is_empty()
+                && !newest.user_text().trim().is_empty()
+        });
+        if opening || shaped == 0 || shaped > out.len() {
             return;
         }
         let blocks: Vec<Message> = out.drain(shaped..).collect();
@@ -12716,11 +12729,22 @@ mod tests {
         // that synthesized blocks go before it, carried, not dropped), so the two requests no
         // longer share an index-0 message; that one reorder per turn is the accepted uncached
         // prefill. The #201 property is the transcript rows themselves: both requests carry them
-        // byte-for-byte, in transcript order, never rewritten by the read side.
-        assert_eq!(
-            second[..2],
-            history[..2],
-            "both transcript rows reach request 2 byte-for-byte, in order"
+        // byte-for-byte, in transcript order, never rewritten by the read side. Positions are
+        // deliberately NOT the bound: #434 (note 23337) rides the mid-turn memo directly under the
+        // live ask, so a synthesized block may sit between the ask and its tool result — what this
+        // arm pins is that neither row is dropped, reordered or rewritten.
+        let positions: Vec<usize> = history[..2]
+            .iter()
+            .map(|row| {
+                second
+                    .iter()
+                    .position(|m| m == row)
+                    .unwrap_or_else(|| panic!("transcript row dropped from request 2: {row:?}"))
+            })
+            .collect();
+        assert!(
+            positions[0] < positions[1],
+            "both transcript rows reach request 2 byte-for-byte, in order: {positions:?} in {second:#?}"
         );
         // The transcript itself carries the objective, so the dropped pin loses nothing: a later
         // request inside the same turn still sees ALPHA in the user turn above.
