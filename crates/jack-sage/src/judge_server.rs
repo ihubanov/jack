@@ -36,7 +36,8 @@ pub const GATE_ENV: &str = "JACK_SAGE_MEMORY_GATE";
 ///
 /// A later attacher cannot change the gate a running node built at boot, and the gate's state
 /// lives in the node. This marker is what lets recall ask for held (proposed) memories only when
-/// a gate is actually running: on the shipped default (gate off) recall pays no extra round-trip.
+/// a gate is actually running: when the node reports no gate (or an operator disabled it per
+/// device) recall pays no extra round-trip.
 pub const GATE_ACTIVE_ENV: &str = "JACK_SAGE_GATE_ACTIVE";
 
 /// The model name that selects SAGE's pinned local judge. SAGE reads this env name at boot

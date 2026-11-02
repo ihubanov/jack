@@ -1812,7 +1812,45 @@ const JUDGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 /// `start-ollama` waits for `/api/tags` inside the node; SAGE's own handler budgets 75 s.
 const JUDGE_START_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// What one managed-Ollama status read asks Jack to do next (#436 S3 route (a)).
+///
+/// `Nothing` is the second-Jack arm, and the one that keeps the judge singular: a status that
+/// reports the engine installed and `ollama serve` answering means the engine SAGE started with
+/// the node is the device's one judge, so Jack sends neither an install nor a start. Sending one
+/// here is exactly how a second Jack would spawn a second engine on a single GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgePrep {
+    /// The managed runtime is installed and serving; touch nothing.
+    Nothing,
+    /// The runtime is missing and must be installed, then started.
+    Install,
+    /// The runtime is installed but `ollama serve` is down; start the device's one engine.
+    Start,
+    /// The runtime is missing and this node build cannot install one.
+    Unsupported,
+}
+
+/// The prep decision, pure so the no-second-engine arm is a unit test.
+fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
+    if status.engine_installed {
+        if status.running {
+            JudgePrep::Nothing
+        } else {
+            JudgePrep::Start
+        }
+    } else if status.install_supported {
+        JudgePrep::Install
+    } else {
+        JudgePrep::Unsupported
+    }
+}
+
 /// Ask the node to prepare SAGE's managed Ollama (#436 S3 route (a)).
+///
+/// Called ONLY by the process that started the node (the `!already_running` branch of
+/// [`ensure`]); an attacher joins the judge the node already built and never reaches this
+/// function. That, plus [`JudgePrep::Nothing`], is what makes the judge one instance per device:
+/// no later Jack can install or start a second one.
 ///
 /// `Ok(true)` means the runtime had to be installed or started NOW, so the node's boot predates
 /// the runtime and must be repeated for SAGE's `EnsureJudgeModel` to run. `Ok(false)` means the
@@ -1833,13 +1871,14 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
         )
     })?;
     let status = judge_server::ollama_status(&body);
-    let mut changed = false;
-    if !status.engine_installed {
-        // `install_supported` only matters when an install is actually needed: an already
-        // installed runtime (or an external `ollama serve`) can still serve the managed model.
-        if !status.install_supported {
-            return Err("this node build does not support a managed Ollama runtime".to_string());
+    match judge_prep(status) {
+        JudgePrep::Nothing => return Ok(false),
+        JudgePrep::Unsupported => {
+            return Err("this node build does not support a managed Ollama runtime".to_string())
         }
+        JudgePrep::Install | JudgePrep::Start => {}
+    }
+    if !status.engine_installed {
         let (code, body) = http_post_signed_stream(
             addr,
             judge_server::OLLAMA_INSTALL_PATH,
@@ -1868,30 +1907,29 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
                 "the managed-Ollama install did not finish: {reason}"
             ));
         }
-        changed = true;
     }
-    if !status.running || changed {
-        let (code, _) = http_post_signed_stream(
-            addr,
-            judge_server::OLLAMA_START_PATH,
-            &key,
-            JUDGE_START_TIMEOUT,
+    // Both remaining arms reach the start call: a fresh install needs the engine started, and
+    // `Start` means it is installed but down. `Nothing` returned above, so this cannot start a
+    // second engine.
+    let (code, _) = http_post_signed_stream(
+        addr,
+        judge_server::OLLAMA_START_PATH,
+        &key,
+        JUDGE_START_TIMEOUT,
+    )
+    .ok_or_else(|| {
+        format!(
+            "the node did not answer {}",
+            judge_server::OLLAMA_START_PATH
         )
-        .ok_or_else(|| {
-            format!(
-                "the node did not answer {}",
-                judge_server::OLLAMA_START_PATH
-            )
-        })?;
-        if code != 200 {
-            return Err(format!(
-                "{} answered HTTP {code}",
-                judge_server::OLLAMA_START_PATH
-            ));
-        }
-        changed = true;
+    })?;
+    if code != 200 {
+        return Err(format!(
+            "{} answered HTTP {code}",
+            judge_server::OLLAMA_START_PATH
+        ));
     }
-    Ok(changed)
+    Ok(true)
 }
 
 /// Restart the node this process owns, so a boot with `SAGE_LOCAL_JUDGE_MODEL` set runs SAGE's
@@ -3466,10 +3504,40 @@ mod tests {
         apply_judge_env(&mut off, false);
         assert!(
             env_of(&off, "SAGE_LOCAL_JUDGE_MODEL").is_none(),
-            "the gate is opt-in: an inherited model name must not enable it"
+            "with the switch OFF even an inherited model name must not enable the gate"
         );
         assert!(env_of(&off, "SAGE_HUNCH_URL").is_none());
         assert!(env_of(&off, "SAGE_HUNCH_INCLUDE_DOMAINS").is_none());
+    }
+
+    /// #436 S3 route (a): the judge is ONE per device — SAGE's managed Ollama, started with the
+    /// node. The only path that can add an engine is the prep call, and only the process that
+    /// started the node reaches it; an attacher joins. The `Nothing` arm is what proves a second
+    /// Jack cannot spawn a second judge: a status that says installed + running sends neither
+    /// `install-ollama` nor `start-ollama`.
+    #[test]
+    fn a_second_jack_reads_the_running_engine_and_starts_no_second_judge() {
+        let status =
+            |engine_installed, running, install_supported| jack_sage::judge_server::OllamaStatus {
+                engine_installed,
+                running,
+                install_supported,
+            };
+        assert_eq!(
+            judge_prep(status(true, true, true)),
+            JudgePrep::Nothing,
+            "a second Jack must adopt the engine the node started"
+        );
+        assert_eq!(
+            judge_prep(status(true, false, true)),
+            JudgePrep::Start,
+            "a downed engine is the device's one engine being started, not a second one"
+        );
+        assert_eq!(judge_prep(status(false, false, true)), JudgePrep::Install);
+        assert_eq!(
+            judge_prep(status(false, false, false)),
+            JudgePrep::Unsupported
+        );
     }
 
     #[test]

@@ -1777,8 +1777,9 @@ impl SageTransport for HttpSageTransport {
                 // #436 S3: a held (proposed) memory is invisible to a committed-only recall, so a
                 // low score would look like a memory that vanished. When the attached node runs
                 // the gate, ask the same query for `proposed` and append those rows — marked by
-                // their status, never presented as committed knowledge. On the shipped default
-                // (gate off) this is one env check and no round-trip.
+                // their status, never presented as committed knowledge. When the node reports no
+                // gate (or an operator disabled it per device) this is one env check and no
+                // round-trip.
                 if judge_server::gate_active() {
                     self.merge_held(&request, &embedding, space.as_deref(), &mut envelope);
                 }
