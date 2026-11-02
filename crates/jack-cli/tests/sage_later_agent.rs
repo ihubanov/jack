@@ -629,6 +629,11 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         .expect("encode local seed"),
     )
     .expect("write local seed");
+    // #436: the one-time migration runs in the FIRST live session — this fresh run — and that is
+    // the ONLY node board read. The record is reset below so the identity assertions cover A and
+    // B alone, so keep the setup's rows: without them the migration's read would be erased and
+    // the proof would read as "never read", even though it is exactly what makes A and B local.
+    let setup_requests = recorded_requests(&io.record);
     std::fs::write(&io.seed, b"{}").expect("write the empty node seed");
     std::fs::write(&io.record, b"").expect("reset the recorded ids");
     let _ = std::fs::remove_file(&io.release);
@@ -746,15 +751,21 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // on the identity-bearing side. Neither unsigned probe is a second identity.
     const UNSIGNED_BY_DESIGN: [&str; 2] = ["/ready", "/v1/dashboard/health"];
     let requests = recorded_requests(&io.record);
-    let board_reads: Vec<_> = requests
+    let board_reads: Vec<_> = setup_requests
         .iter()
         .filter(|(method, path, _)| method == "GET" && path.starts_with("/v1/memory/tasks"))
         .collect();
-    // #436: only the FIRST live session runs the one-time migration; later sessions read the
-    // local store. The LATER session still must sign its own requests as the one shared identity.
+    // #436: only the FIRST live session (the fresh setup run above) runs the one-time migration;
+    // later sessions read the local store. Its board read is therefore in the PRE-reset record —
+    // and it must have signed as the one identity this run minted. (A and B below never read the
+    // node board, which is the point of the local store.)
     assert!(
         !board_reads.is_empty(),
-        "the first session's one-time migration must have read the node board; saw:\n{requests:?}"
+        "the fresh run's one-time migration must have read the node board; setup saw:\n{setup_requests:?}"
+    );
+    assert!(
+        board_reads.iter().all(|(_, _, seen)| seen == &id),
+        "the migration's board read must carry the one shared identity; setup saw:\n{setup_requests:?}"
     );
     let identity_bearing: Vec<_> = requests
         .iter()
