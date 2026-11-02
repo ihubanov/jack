@@ -5,11 +5,14 @@
 //! was missing: `sage_node::ensure` — reached by a real `jack` process, not a unit test — spawns
 //! the installed `llama-server`, records it in the node sentinel, and stops it with the node.
 //!
-//! Two contracts, each on its own test:
+//! Three contracts, each on its own test:
 //!
-//! * a working local engine wins the **gpu** tier with the operator's measured argv, while an
-//!   *explicitly configured remote* is never even probed — a fallback, not an override
-//!   ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
+//! * with no judge configured, a working local engine wins the **gpu** tier with the operator's
+//!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
+//!   an override ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
+//! * with the managed memory judge configured (the gate defaults on), the embedder is **CPU
+//!   only** — it does not claim the card the judge needs (#448)
+//!   ([`the_configured_judge_takes_the_gpu_so_the_embedder_runs_on_cpu`]);
 //! * with no local install, the configured remote is the **third** tier
 //!   ([`the_configured_remote_is_the_third_tier_from_the_binary`]).
 //!
@@ -22,12 +25,19 @@
 mod common;
 
 use common::{pid_alive, write_executable};
+// The gate's env NAME comes from the product, not a second literal: the generated self-map scans
+// every `JACK_` string literal in `crates/**` (integration tests included), so a copied spelling
+// here would drift the conformance artifact (#448).
+use jack_sage::judge_server::GATE_ENV;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: bind the REST address jack chose and hold every connection open
-/// WITHOUT answering, so jack's SAGE call blocks and jack stays up.
+/// WITHOUT answering, so jack's SAGE call blocks and jack stays up. The dashboard setup reads
+/// (judge Ollama status, reranker status, health) are the exception: a direct 404 keeps the
+/// judge/rerank reconciliation off their socket timeouts, so a gate-on run stays inside the test's
+/// own deadline rather than spending ~20 s waiting out the fake (#448).
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
@@ -39,7 +49,15 @@ s.listen(16)
 held = []
 while True:
     c, _ = s.accept()
-    held.append(c)
+    try:
+        head = c.recv(65536)
+    except OSError:
+        continue
+    if b"/v1/dashboard/" in head.split(b"\r\n", 1)[0]:
+        c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        c.close()
+    else:
+        held.append(c)
 "#;
 
 /// A `llama-server` stand-in: record the argv the product launched, then serve the pinned model's
@@ -216,8 +234,8 @@ fn signal(pid: u64, sig: libc::c_int) {
     }
 }
 
-/// The local engine wins, with the measured argv; a configured remote is never probed; the server
-/// dies with the node.
+/// With the gate off (no judge), the local engine wins with the measured GPU argv; a configured
+/// remote is never probed; the server dies with the node.
 #[test]
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let dir = scratch("gpu");
@@ -229,6 +247,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let (mut remote, remote_url) = start_remote(&dir);
 
     let mut jack = base_command(&dir, &node)
+        // #448: this is the control arm — with no judge configured the embedder keeps the card
+        // and the shipped GPU → CPU order. The gate-on arm is the sibling test below.
+        .env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("JACK_EMBED_URL", &remote_url)
@@ -355,5 +376,71 @@ fn the_configured_remote_is_the_third_tier_from_the_binary() {
     );
     let _ = remote.kill();
     let _ = remote.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: when the managed memory judge is configured (the gate defaults ON), the embedder must run
+/// **CPU only** and must not claim the GPU tier. On the 2 GiB MX130 the GPU embedder held 1934 of
+/// 2048 MiB, so SAGE's judge could not allocate and every write was held "judge unavailable".
+/// This test fails on the old order: the fake server would record `-ngl 99` and the sentinel would
+/// report `gpu`.
+#[test]
+fn the_configured_judge_takes_the_gpu_so_the_embedder_runs_on_cpu() {
+    let dir = scratch("judge-cpu");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
+    let gguf = dir.join("gte.gguf");
+    std::fs::write(&gguf, b"stub").expect("gguf stub");
+    let argv_file = dir.join("argv");
+
+    let mut jack = base_command(&dir, &node)
+        .env(GATE_ENV, "on")
+        .env("JACK_LLAMA_SERVER_BIN", &llama)
+        .env("JACK_EMBED_GGUF", &gguf)
+        .env("EMBED_TEST_ARGV", &argv_file)
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
+    assert_eq!(
+        embed.get("tier").and_then(serde_json::Value::as_str),
+        Some("cpu"),
+        "the managed judge owns the card, so the embedder must be CPU-only; sentinel:\n{snap:#}\n\
+         jack.err:\n{}",
+        std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+    );
+    let report = embed
+        .get("report")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        report.contains("yielded to the managed memory judge"),
+        "the report must name the GPU yield: {report}"
+    );
+    let server_pid = embed
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .expect("the cpu tier records the child's pid");
+    let argv = std::fs::read_to_string(&argv_file).expect("the server was launched");
+    assert!(
+        argv.contains("-ngl 0"),
+        "the CPU tier keeps every layer on the CPU: {argv}"
+    );
+    assert!(
+        !argv.contains("-ngl 99"),
+        "the embedder must not offload to the GPU while the judge needs it: {argv}"
+    );
+    assert!(pid_alive(server_pid), "the embedding server must be live");
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    assert!(
+        wait_gone(server_pid, 5),
+        "the CPU embedding server (pid {server_pid}) outlived the node"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

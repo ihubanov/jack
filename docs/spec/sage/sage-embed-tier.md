@@ -110,6 +110,24 @@ so a later attacher (and any diagnosis) had nothing to repeat. Pinned by
 
 The no-tier case writes `{"tier":"none","reason":<start_tiered's reason>}`.
 
+### 3.1 The managed judge owns the card (#448)
+
+When SAGE's managed memory judge is configured (`JACK_SAGE_MEMORY_GATE` unset or on — the
+default), the embedder starts **CPU only**: the GPU tier is not a candidate, and the report names
+the yield (`gpu: yielded to the managed memory judge`). The card then belongs to the judge.
+
+- **Why not leave partial headroom?** llama.cpp has no VRAM-cap flag — `-ngl` selects layers, not
+  bytes — so a cap would be a guessed layer count on a device the runtime cannot measure. Pure CPU
+  is deterministic and leaves the whole card.
+- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy): the shipped GPU → CPU order is
+  unchanged, so the embedder keeps the card.
+- **No GPU at all:** unchanged — the GPU tier fails and the CPU tier wins, as it always did.
+- **Cost:** the embedder is the hot path; on a large GPU this trades embedding speed for guaranteed
+  adjudication. An operator who prefers the GPU embedder can disable the gate per device.
+
+Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why` and
+`embed_tier_wiring::the_configured_judge_takes_the_gpu_so_the_embedder_runs_on_cpu`.
+
 ---
 
 ## 4. Contract — the TUI visibility

@@ -1,0 +1,12 @@
+# Provenance — sage — #448: the managed judge owns the device's one GPU budget
+
+The observation is the operator's real install on main `9c6aa318` (NVIDIA MX130, 2048 MiB), filed
+in issue #448: Jack's Vulkan embedder showed 1934 MiB held in `nvidia-smi`, SAGE's managed Ollama
+picked CUDA0 for `sage-memory-judge:v16`, and its runner logged `failed to allocate compute pp
+buffers`, segfaulted, and returned HTTP 500. Both writes were then held
+`abstain 0.0 "held for review: judge unavailable"`. No reference source was read for this change.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-02 | **When the managed memory judge is configured, the embedder runs CPU-only; otherwise its order is unchanged.** `LocalOrder::CpuOnly` skips the GPU tier and records `gpu: yielded to the managed memory judge` in the tier report; `JACK_SAGE_MEMORY_GATE` unset/on selects it (the gate defaults on), an explicit falsy value keeps the shipped GPU → CPU order, and a device with no GPU still falls back to CPU exactly as before. Chosen over a partial-VRAM cap because llama.cpp exposes no VRAM-budget flag (`-ngl` selects layers, not bytes), so a cap would be a guessed layer count on a device the runtime cannot measure. SAGE is not patched, vendored or forked. | Issue #448's real-install measurement (`nvidia-smi` 1934/2048 MiB, Ollama `failed to allocate compute pp buffers` + segfault + HTTP 500, writes held "judge unavailable"). This branch's `crates/jack-sage/src/embed_server.rs` (`LocalOrder`, `start_in_order`, `start_tiered_with`) and `crates/jack-cli/src/sage_node.rs` (`embed_order`, `start_embed`). CI-only: `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why`, `sage_node::tests::the_embedder_yields_the_card_only_when_the_memory_gate_is_configured`, and the binary-level `embed_tier_wiring::the_configured_judge_takes_the_gpu_so_the_embedder_runs_on_cpu` (gate on → tier `cpu`, argv `-ngl 0`; the sibling gate-off case still records `-ngl 99`). | `docs/spec/sage/sage-embed-tier.md` §3.1 | `crates/jack-cli/tests/embed_tier_wiring.rs` |
+| 2026-11-02 | **NOT measured on this branch:** the judge actually loading on a 2 GiB card after the embedder yields. CI has no GPU, so the proof here is the tier/argv decision; the real-install judge load is the operator's next end-to-end run, not a claim of this row. | Declared gap. | `docs/spec/sage/sage-embed-tier.md` §3.1 | — |

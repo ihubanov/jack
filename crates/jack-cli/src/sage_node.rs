@@ -85,7 +85,7 @@
 //! says so (`semantic_degraded` + `jack_sage::EMBED_DOWN_ENV`), instead of claiming a semantic
 //! tier nothing measured (#217 class).
 
-use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
+use jack_sage::embed_server::{start_tiered_with, LocalOrder, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
 use jack_sage::rerank_server::{
@@ -1737,10 +1737,28 @@ pub(crate) fn attached_existing() -> bool {
 /// The sentinel key recording the embedding tier this node serves (#227).
 const EMBED_KEY: &str = "embed";
 
+/// #448: the local tier order the embedder starts with.
+///
+/// When SAGE's managed memory judge is configured (the gate defaults on), the device's ONE VRAM
+/// budget belongs to the judge. On the operator's 2 GiB MX130 the full-offload embedder held 1934
+/// of 2048 MiB, so Ollama's runner could not allocate its compute buffers and every write was
+/// held "judge unavailable". llama.cpp has no VRAM cap (`-ngl` selects layers, not bytes), so a
+/// partial offload would be a guessed layer count on a device Jack cannot measure; CPU-only is
+/// deterministic and leaves the whole card. With the gate off the shipped GPU → CPU order is
+/// unchanged, and on a device with no GPU the CPU tier wins as it always did.
+fn embed_order(judge_configured: bool) -> LocalOrder {
+    if judge_configured {
+        LocalOrder::CpuOnly
+    } else {
+        LocalOrder::GpuFirst
+    }
+}
+
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
-/// The order is the operator's: the installed local server **GPU → CPU**, then an explicitly
+/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no judge shares the
+/// card, else **CPU only** so SAGE's managed memory judge owns the GPU (#448), then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
 /// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
 /// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
@@ -1753,7 +1771,11 @@ const EMBED_KEY: &str = "embed";
 fn start_embed() -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
-    match start_tiered(remote, &HttpProbe) {
+    match start_tiered_with(
+        embed_order(judge_server::gate_enabled()),
+        remote,
+        &HttpProbe,
+    ) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
             tier_line(
@@ -3538,6 +3560,14 @@ mod tests {
         );
         // The remote tier has no child, so the record omits pid — it must not invent one.
         assert!(rec["pid"].is_null());
+    }
+
+    /// #448: the managed memory judge owns the card when the gate is configured; with no judge
+    /// (or with the gate disabled) the shipped GPU → CPU order is unchanged.
+    #[test]
+    fn the_embedder_yields_the_card_only_when_the_memory_gate_is_configured() {
+        assert_eq!(embed_order(true), LocalOrder::CpuOnly);
+        assert_eq!(embed_order(false), LocalOrder::GpuFirst);
     }
 
     /// #386 runtime half, shape B: a skipped local tier becomes a pre-screen line that NAMES the
