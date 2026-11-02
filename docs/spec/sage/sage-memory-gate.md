@@ -31,15 +31,20 @@ disables it per device. When it is on, Jack:
    removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
    prefer a judge *service* over its managed judge). With the switch off, all three are removed,
    so a launch environment cannot enable the gate behind Jack's back;
-2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting **both** the Ed25519
-   signature (every dashboard route in the auth group) **and** the same-origin browser shape —
-   `Origin` equal to the request authority plus `Sec-Fetch-Site: same-origin`. The status fields
-   are the node's own: `ollama_engine_installed`, `ollama_running`, `ollama_install_supported`;
+2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting the dashboard SPA's
+   **browser shape only** — `Origin` equal to the request authority plus
+   `Sec-Fetch-Site: same-origin` — and **no agent identity**. The node rejects any request
+   carrying `X-Agent-Id` from its browser arm (`isLoopbackCEREBRUMBrowserRequest`) and 403s it in
+   `cerebrumBrowserLocalityGate`, so the signed shape cannot be admitted however the headers are
+   set (#447, measured on a scratch node: browser-only 200, signed 403, bare 403). The status
+   fields are the node's own: `ollama_engine_installed`, `ollama_running`,
+   `ollama_install_supported`;
 3. when the runtime is absent, calls the node's own `POST /v1/dashboard/embeddings/install-ollama`
    (a `text/plain` stream terminating in `done: 0`) and then
    `POST /v1/dashboard/embeddings/start-ollama` (which spawns/adopts `ollama serve` on 11434 and
-   persists the managed choice). Both are operator routes: the signature alone was answered
-   **403** on a real install (#447), so the same-origin headers above are sent on both;
+   persists the managed choice). Both are operator routes on the same gate, so they carry the
+   same unsigned browser shape. A 401 or 403 is reported by name (encrypted dashboard / operator
+   authority declined), never as "the node did not answer";
 4. when either call **changed** the runtime, restarts the node **once** so SAGE's
    `EnsureJudgeModel` runs against a runtime that did not exist at the first boot. The node is
    stopped by pid + start-time (the same identity rule as every teardown) and started again; the
