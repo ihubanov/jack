@@ -775,7 +775,20 @@ pub async fn run_interactive(
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
-    let selector = crate::deferred::arm(&mut set, &tools);
+    // #272: the judge child is told the SESSION's model, which includes the `JACK_MODEL` fallback —
+    // so resolve it here, before the judge is built (the raw `--model` option is `None` on a session
+    // launched by env alone, and a model-less child issues no constrained verdict).
+    let model = crate::resolve_model(model);
+    // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
+    // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
+    // Hunch child instead of one per site.
+    let judges = jack_dynmem::SessionJudge::resolve(
+        jack_dynmem::judge_config(),
+        jack_dynmem::JudgeProvision::from_env(),
+        Some(model.as_str()),
+        jack_dynmem::sink(),
+    );
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
     set.disallow(denied.removed());
     tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
@@ -789,7 +802,6 @@ pub async fn run_interactive(
     crate::deferred::sync_catalogue(&selector, &tools);
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
-    let model = crate::resolve_model(model);
     // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
     // code that knows these; the renderer just draws the string. `~`-abbreviate the cwd, and a
     // `✱` marks a dirty tree. git absent / not a repo → no branch segment (the builder omits it).
@@ -1075,15 +1087,17 @@ pub async fn run_interactive(
     )))
     // #221 arming: build the active-thread tier (its done file beside the dynmem store,
     // restored for this session) and the live judge, then arm it. Fail-open.
-    .with_thread_tier_for_session(&config_home, &plan.id)
-    // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
-    // background work report did not tell the user the outcome. Default ON, fail-open.
-    .with_report_back_from_env()
-    // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate,
-    // and share the spawn record with the `Agent`-tool runner above.
-    .with_auto_dispatch(dispatch_settings)
-    // §10.2 (#303 S3): arm the turn-end verification gate and its judge (gate off by default).
-    .with_verify_gate(verify_settings)
+    //
+    // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
+    // verification gate from the SAME transport the deferred selector above holds, so the session
+    // runs one Hunch child rather than one per call site.
+    .with_session_judges(
+        judges,
+        &config_home,
+        &plan.id,
+        dispatch_settings,
+        verify_settings,
+    )
     .with_task_registry(tasks.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice printed before the screen is the only warning, and

@@ -114,8 +114,8 @@ pub use thread_judge::{
     live_thread_judge_with, live_thread_judge_with_model, objective_from_verdict, pin_check,
     report_back_check, report_back_from_verdict, reportback_enabled, reportback_enabled_from,
     retire_check, retired_from_verdicts, sufficiency_check, sufficiency_from_verdict, switch_check,
-    topic_key, HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS,
-    REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS, SUFFICIENCY_TIMEOUT_MS,
+    topic_key, HttpThreadJudge, JudgeTransport, NoTransport, SessionJudge, JUDGE_BAR,
+    PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS, SUFFICIENCY_TIMEOUT_MS,
 };
 pub use vector::{
     add_chunk, open_vector_store, search, search_scoped, size, unnamespaced_rows, Chunk,

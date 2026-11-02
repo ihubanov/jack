@@ -127,6 +127,21 @@ pub fn arm(set: &mut ToolSet, defs: &[ToolDefinition]) -> Arc<DeferredSelector> 
     arm_with(set, defs, judge_gate_from_env())
 }
 
+/// #443: the same wiring over the **session's shared judge**, so the deferred stage-2 gate holds the
+/// same transport — and the same Hunch child — as every other judge site in the session.
+///
+/// Gated with the live launches: a default build has no `turn`/`interactive` to call it, and an
+/// unused `pub fn` in a binary crate is a dead-code error.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn arm_shared(
+    set: &mut ToolSet,
+    defs: &[ToolDefinition],
+    judge: Arc<dyn JudgeTransport>,
+) -> Arc<DeferredSelector> {
+    arm_with(set, defs, Some(Arc::new(JudgeGate { transport: judge })))
+}
+
 /// The same wiring with an injected gate — the seam the unit tests drive without a judge.
 ///
 /// The gate is shared: §7's two-stage selection applies to BOTH the turn-start preload and the
