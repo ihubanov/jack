@@ -982,9 +982,23 @@ pub async fn run_interactive(
     let runner: Box<dyn jack_core::ToolRunner> = {
         let inner = runner;
         let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);
+        // #431: the team lifecycle, inside the deny gate (a removed `TeamCreate` is refused before
+        // it writes) and outside the `SendMessage` layer, which mails into the same two directories
+        // this owns. The lead's own type is the documented `general-purpose` default: this session
+        // names no type, and an omitted one selects exactly that built-in.
+        let teams = jack_core::TeamToolRunner::new(
+            jack_core::TeamStore::new(config_home.clone()),
+            jack_core::TeamMember::new(
+                jack_core::DEFAULT_SENDER,
+                plan.id.clone(),
+                "general-purpose",
+            ),
+        )
+        .with_tasks(tasks.clone())
+        .with_inner(Box::new(stop));
         // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
         // label; every other tool falls through unchanged.
-        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(stop))
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
             .with_live_bypass(bypass.clone());
         Box::new(denied_runner)
     };

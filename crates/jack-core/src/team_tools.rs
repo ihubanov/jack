@@ -921,8 +921,8 @@ mod tests {
             input: &Value,
         ) -> Option<ToolOutput> {
             let mut future = self.run(call_id, tool, input);
-            let waker = futures_util::task::noop_waker();
-            let mut context = std::task::Context::from_waker(&waker);
+            // `Waker::noop` is stable since 1.85; the workspace MSRV is 1.86.
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             match std::future::Future::poll(future.as_mut(), &mut context) {
                 std::task::Poll::Ready(output) => Some(output),
                 std::task::Poll::Pending => None,

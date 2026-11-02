@@ -1301,7 +1301,21 @@ async fn prepare(
     // #399: inside the gate, `StopWorker` fronts the whole set so a lead can stop exactly one of
     // several running workers; every other tool falls through unchanged.
     let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(runner);
-    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(stop)));
+    // #431: the team lifecycle. It sits INSIDE the deny gate (a removed `TeamCreate` must be
+    // refused before it writes a directory) and outside the `SendMessage` layer, because it owns
+    // the two directories that bus mails into. The lead's own `agent_type` is `general-purpose`:
+    // this session names no type, and an omitted type is the documented `general-purpose` default.
+    let teams = jack_core::TeamToolRunner::new(
+        jack_core::TeamStore::new(config_home.clone()),
+        jack_core::TeamMember::new(
+            jack_core::DEFAULT_SENDER,
+            plan.id.clone(),
+            "general-purpose",
+        ),
+    )
+    .with_tasks(tasks.clone())
+    .with_inner(Box::new(stop));
+    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(teams)));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
