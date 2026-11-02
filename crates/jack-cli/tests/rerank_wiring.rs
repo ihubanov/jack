@@ -137,10 +137,12 @@ while True:
     body = full_body(c, head, rest)
     if path.startswith("/v1/dashboard/reranker/setup/"):
         if not operator_ok(head):
-            record("403 " + method + " " + path)
+            # `record` takes (method, path); a one-arg call raised TypeError at the accept
+            # decision and killed this single-threaded stand-in before it replied (#447).
+            record("403", method + " " + path)
             respond(c, 403, b'{"error":"operator request needs Origin + Sec-Fetch-Site"}')
             continue
-        record("same-origin " + method + " " + path)
+        record("same-origin", method + " " + path)
     if path == "/v1/dashboard/reranker/setup/status":
         payload = {"available": available}
         if available:
