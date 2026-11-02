@@ -10385,17 +10385,20 @@ fn gate79_ask_user_question_answers_the_model_from_the_tui() {
         .iter()
         .map(|r| String::from_utf8_lossy(r).into_owned())
         .collect();
+    // The captured request is a JSON body, so the quotes in the observed string arrive escaped
+    // (`\"`). The unescaped needle can never occur inside it; compare the JSON-escaped form.
+    let want_json = want.replace('"', "\\\"");
     assert!(
-        bodies.iter().any(|b| b.contains(want)),
-        "the answered question never reached the model (#431); wanted {want:?} in one of {} \
-         captured request(s)",
+        bodies.iter().any(|b| b.contains(&want_json)),
+        "the answered question never reached the model (#431); wanted {want:?} (JSON-escaped) in \
+         one of {} captured request(s)",
         bodies.len()
     );
     // …and it is a TOOL RESULT, not an error: the answer must not carry `is_error: true`.
     assert!(
         !bodies
             .iter()
-            .any(|b| b.contains("Answer questions?") && b.contains("\"is_error\":true")),
+            .any(|b| b.contains("Answer questions?") && b.contains("\\\"is_error\\\":true")),
         "the interactive path answered with the `-p` refusal (#431)"
     );
 }
@@ -10423,6 +10426,9 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
         text_turn_body("ASKPROBE_TURN_DONE"),
     ]);
     let home = temp_home();
+    // A fresh config home holds no trust record, and the trust gate REFUSES there by design
+    // (#188): record THIS test's cwd — the `-p` child inherits it — exactly as `start_full` does.
+    trust_dir(&home, std::path::Path::new("."));
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
         .args(["-p", "go"])
         .env("JACK_BASE_URL", &base)
