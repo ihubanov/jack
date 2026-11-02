@@ -923,6 +923,7 @@
         "Grep",
         "TodoWrite",
         "ExitPlanMode",
+        "AskUserQuestion",
         "Agent",
         "SendMessage",
         "find_tools",
@@ -935,6 +936,12 @@
           "kind": "cli",
           "name": "Agent",
           "summary": "Launch a new agent to handle complex, multi-step tasks autonomously."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "AskUserQuestion",
+          "summary": "Use this tool when you need to ask the user questions during execution. This allows you to:"
         },
         {
           "eager": true,
