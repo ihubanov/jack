@@ -277,15 +277,27 @@ pub(crate) fn set_screen_owned(owned: bool) {
     SCREEN_OWNED.store(owned, Ordering::Relaxed);
 }
 
-/// Say one reranker lifecycle line. Before the TUI takes the screen this is the ordinary screen,
-/// as it has always been; after the grab neither stderr nor the transcript may take a new row, so
-/// the line goes to the debug sink only.
-fn rerank_line(line: String) {
-    if SCREEN_OWNED.load(Ordering::Relaxed) {
-        jack_provider::debug::log(&format!("jack-rerank: {line}"));
-    } else {
+/// Say one TIER lifecycle line (`kind` is `"embed"` or `"rerank"`). Before the TUI takes the
+/// screen this is the ordinary screen, as it has always been; after the grab neither stderr nor
+/// the transcript may take a new row — the line lands on the composer row and overwrites what the
+/// user is typing (#436 p8082, !1057 p8172) — so it goes to the debug sink only and the outcome
+/// stays visible through the pre-grab startup report, `/status`, and the node's sentinel.
+///
+/// EVERY tier message goes through here. One unguarded `eprintln!` on a tier path is enough to
+/// corrupt the frame, and the tier that runs last is the one that gets caught.
+fn tier_line(kind: &str, line: &str) {
+    let bare = line
+        .trim_start_matches("Jack: ")
+        .trim_start_matches("jack: ");
+    jack_provider::debug::log(&format!("jack-{kind}: {bare}"));
+    if !SCREEN_OWNED.load(Ordering::Relaxed) {
         eprintln!("{line}");
     }
+}
+
+/// One reranker lifecycle line — [`tier_line`] under the reranker's name.
+fn rerank_line(line: String) {
+    tier_line("rerank", &line);
 }
 
 /// The URL + model this process hands the node it starts (`SAGE_RERANK_URL` / `SAGE_RERANK_MODEL`).
@@ -1437,11 +1449,14 @@ fn start_embed() -> Option<serde_json::Value> {
     match start_tiered(remote, &HttpProbe) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
-            eprintln!(
-                "jack: embedding tier {} at {} ({})",
-                tier.tier(),
-                tier.url(),
-                tier.report()
+            tier_line(
+                "embed",
+                &format!(
+                    "jack: embedding tier {} at {} ({})",
+                    tier.tier(),
+                    tier.url(),
+                    tier.report()
+                ),
             );
             // #386: a remote fallback means the local tier was SKIPPED. Remember the reason so
             // the interactive screen can say it before it takes over, not only the sentinel.
@@ -1456,7 +1471,12 @@ fn start_embed() -> Option<serde_json::Value> {
         }
         Err(reason) => {
             std::env::set_var(jack_sage::EMBED_DOWN_ENV, "1");
-            eprintln!("jack: no embedding tier answered — recall has no semantic tier: {reason}");
+            tier_line(
+                "embed",
+                &format!(
+                    "jack: no embedding tier answered — recall has no semantic tier: {reason}"
+                ),
+            );
             // #386: no tier at all is the OTHER silent shape — say it on the ordinary screen too.
             set_embed_notice(Some(format!(
                 "Jack: no embedding tier answered — recall has no semantic tier ({reason})"
@@ -1516,7 +1536,10 @@ fn adopt_embed(home: &Path) {
             .unwrap_or_default(),
     );
     if let Some(tier) = embed.get("tier").and_then(serde_json::Value::as_str) {
-        eprintln!("jack: joined the running SAGE node's embedding tier {tier} at {url}");
+        tier_line(
+            "embed",
+            &format!("jack: joined the running SAGE node's embedding tier {tier} at {url}"),
+        );
         // #386: the record's `report` repeats the owner's skip reasons to THIS session's screen.
         // An older record has no report; then the tier alone cannot explain a skip, so stay silent.
         if let Some(report) = embed.get("report").and_then(serde_json::Value::as_str) {
@@ -1716,24 +1739,20 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
     let node = match read_node_rerank(&addr) {
         NodeRerankRead::Reported(node) => node,
         NodeRerankRead::NoBlock => {
-            let line = "Jack: the node's /v1/dashboard/health carries no embedder.reranker block \
-                        (a node build older than the report?) — a stored dashboard preference \
-                        could still override SAGE_RERANK_* (rerank mode unverified)";
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!(
-                "jack-rerank: {}",
-                line.trim_start_matches("Jack: ")
-            ));
+            tier_line(
+                "rerank",
+                "Jack: the node's /v1/dashboard/health carries no embedder.reranker block \
+                 (a node build older than the report?) — a stored dashboard preference \
+                 could still override SAGE_RERANK_* (rerank mode unverified)",
+            );
             return;
         }
         NodeRerankRead::Unreadable => {
-            let line = "Jack: could not read the node's /v1/dashboard/health — a stored dashboard \
-                        preference could still override SAGE_RERANK_* (rerank mode unverified)";
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!(
-                "jack-rerank: {}",
-                line.trim_start_matches("Jack: ")
-            ));
+            tier_line(
+                "rerank",
+                "Jack: could not read the node's /v1/dashboard/health — a stored dashboard \
+                 preference could still override SAGE_RERANK_* (rerank mode unverified)",
+            );
             return;
         }
     };
@@ -1768,8 +1787,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             "Jack: the running node reports the reranker {found} (Jack did not configure this \
              node's boot, so it is left alone)"
         );
-        eprintln!("{line}");
-        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+        tier_line("rerank", &line);
         write_rerank_node_note(home, &line);
         return;
     }
@@ -1779,9 +1797,12 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
         Some(t) => format!("enabled at {}", t.url),
         None => "off".to_string(),
     };
-    eprintln!(
-        "Jack: the node reports the reranker {found} but Jack configured {wanted} — a stored \
-         dashboard preference overrides SAGE_RERANK_*; clearing it"
+    tier_line(
+        "rerank",
+        &format!(
+            "Jack: the node reports the reranker {found} but Jack configured {wanted} — a stored \
+             dashboard preference overrides SAGE_RERANK_*; clearing it"
+        ),
     );
     let body = match intended {
         Some(t) => serde_json::json!({
@@ -1816,8 +1837,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             };
             let line =
                 format!("Jack: cleared the stored reranker preference; the node now reports {now}");
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            tier_line("rerank", &line);
             write_rerank_node_note(home, &line);
         }
         (Some(status), _) if !(200..300).contains(&status) => {
@@ -1825,8 +1845,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
                 "Jack: could NOT clear the stored reranker preference (HTTP {status}) — the node \
                  keeps {found} until the dashboard setting is changed"
             );
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            tier_line("rerank", &line);
             write_rerank_node_note(home, &line);
         }
         (_, Some(after)) => {
@@ -1841,9 +1860,12 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             );
         }
         _ => {
-            eprintln!(
-                "Jack: could not confirm the reranker setting after the clear attempt — the node \
-                 may still run {found}"
+            tier_line(
+                "rerank",
+                &format!(
+                    "Jack: could not confirm the reranker setting after the clear attempt — the \
+                     node may still run {found}"
+                ),
             );
         }
     }
