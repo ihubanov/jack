@@ -526,6 +526,10 @@
         },
         {
           "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/judge_single_instance.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/rerank_wiring.rs"
         },
         {
@@ -546,15 +550,23 @@
         },
         {
           "name": "JACK_SAGE_DOMAIN",
-          "path": "crates/jack-cli/src/sage.rs"
-        },
-        {
-          "name": "JACK_SAGE_DOMAIN",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
           "name": "JACK_SAGE_EMBEDDING_PROVIDER",
           "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
+          "name": "JACK_SAGE_GATE_ACTIVE",
+          "path": "crates/jack-sage/src/judge_server.rs"
+        },
+        {
+          "name": "JACK_SAGE_MEMORY_GATE",
+          "path": "crates/jack-cli/tests/judge_single_instance.rs"
+        },
+        {
+          "name": "JACK_SAGE_MEMORY_GATE",
+          "path": "crates/jack-sage/src/judge_server.rs"
         },
         {
           "name": "JACK_SAGE_ROLE",

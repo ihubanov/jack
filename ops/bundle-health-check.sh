@@ -105,6 +105,9 @@ check_judge() {
     say "OK: judge — hunch --selftest answered against its stub model"
 }
 
+# #436 S3 route (a): the memory gate's judge is SAGE's OWN, served by the managed Ollama the
+# node installs. Jack bundles no judge model, so there is no judge-model artifact to verify here.
+
 # --- self-test: prove every check goes RED on a named drift, no bundle needed ---------------
 self_test() {
     local fails=0

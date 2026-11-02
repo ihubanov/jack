@@ -29,8 +29,10 @@ Shipped modes (all offline; every dependency is vendored under ``_vendor/``):
       backend preflight, model qualification).
 
   python3 hunch.pyz serve
-      Not bundled: the ASGI server stack (fastapi/uvicorn/pydantic-core) is binary and the bundle
-      ships the stdio child instead (#269/A3: no daemon, no port). Exits 2 with that reason.
+      The HTTP API (``POST /v1/judge``, ``GET /v1/models``, ``GET /health``) on
+      ``HUNCH_HOST``/``HUNCH_PORT`` (default 127.0.0.1:8791). The ASGI stack is not bundled
+      (#269/A3), so this falls back to a pure-stdlib server over the same ``hunch`` library and
+      the same ``HUNCH_CONFIG`` file. SAGE's memory gate points ``SAGE_HUNCH_URL`` here (#436 S3).
 """
 from __future__ import annotations
 
@@ -360,6 +362,180 @@ def run_child(config_path: str) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- HTTP service (stdlib fallback)
+
+def _is_loopback(host: str) -> bool:
+    import ipaddress
+
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _backend_models(settings) -> dict:
+    """Ask the configured backend which models it serves, with a short timeout.
+
+    Mirrors Hunch's own ``GET /health``: it proves the model this service names is actually
+    loaded, not merely configured. A failure is ``{"ok": False, ...}``, never an exception.
+    """
+    import urllib.error
+    import urllib.request
+
+    headers = (
+        {"Authorization": f"Bearer {settings.backend_api_key}"}
+        if settings.backend_api_key
+        else {}
+    )
+    try:
+        request = urllib.request.Request(
+            f"{settings.backend_url}/v1/models", headers=headers, method="GET"
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            served = {m["id"] for m in json.loads(response.read().decode()).get("data", [])}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"ok": False, "models_served": {}, "error": repr(exc)}
+    status = {s.name: s.backend_model in served for s in settings.models.values()}
+    return {"ok": bool(status) and all(status.values()), "models_served": status}
+
+
+def run_http_server() -> int:
+    """The bundled HTTP API, pure stdlib (#436 S3).
+
+    The archive deliberately does not carry the ASGI stack (#269/A3), but SAGE's memory gate
+    speaks HTTP to a Hunch service (`POST /v1/judge`). This serves the *same* contract from the
+    *same* ``hunch`` library and ``HUNCH_CONFIG`` file, so the wire the gate sees is Hunch's,
+    not a Jack invention. Judgements are serialized: the measured stack runs one call at a time.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from hunch.client import judge
+    from hunch.config import load_settings
+    from hunch.engine import HunchError
+
+    settings = load_settings()
+    if not settings.models:
+        print(
+            "hunch serve: no models configured — write a HUNCH_CONFIG file with "
+            "[models.<name>] and [backend] url",
+            file=sys.stderr,
+        )
+        return 2
+    host = os.environ.get("HUNCH_HOST", "127.0.0.1")
+    port = int(os.environ.get("HUNCH_PORT", "8791"))
+    if not _is_loopback(host) and not settings.api_keys:
+        print(
+            f"refusing to listen on {host} without HUNCH_API_KEYS "
+            "(set keys, or HUNCH_ALLOW_NOAUTH=1 if a proxy in front enforces auth)",
+            file=sys.stderr,
+        )
+        return 2
+
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args) -> None:  # keep stderr for real failures
+            pass
+
+        def _send(self, code: int, body: dict) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _authorized(self) -> bool:
+            if not settings.api_keys:
+                return True
+            header = self.headers.get("Authorization") or ""
+            return header.removeprefix("Bearer ").strip() in settings.api_keys
+
+        def do_GET(self) -> None:  # noqa: N802 (http.server API)
+            if not self._authorized():
+                self._send(401, {"error": {"code": "unauthorized", "message": "invalid API key"}})
+                return
+            if self.path == "/health":
+                report = _backend_models(settings)
+                self._send(200 if report["ok"] else 503, report)
+                return
+            if self.path == "/v1/models":
+                self._send(
+                    200,
+                    {
+                        "models": [
+                            {
+                                "name": spec.name,
+                                "backend_model": spec.backend_model,
+                                "mode": spec.mode,
+                                "default": spec.name == settings.default_model,
+                            }
+                            for spec in settings.models.values()
+                        ]
+                    },
+                )
+                return
+            self._send(404, {"error": {"code": "not_found", "message": self.path}})
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            if self.path != "/v1/judge":
+                self._send(404, {"error": {"code": "not_found", "message": self.path}})
+                return
+            if not self._authorized():
+                self._send(401, {"error": {"code": "unauthorized", "message": "invalid API key"}})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                request = json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError:
+                self._send(400, {"error": {"code": "invalid_request", "message": "invalid JSON"}})
+                return
+            if not isinstance(request, dict) or not request.get("checks"):
+                self._send(
+                    400,
+                    {"error": {"code": "invalid_request", "message": "`checks` is required"}},
+                )
+                return
+            try:
+                # One judgement at a time: the measured stack is max_concurrency 1.
+                with lock:
+                    out = judge(
+                        request.get("context", ""),
+                        request["checks"],
+                        images=request.get("images"),
+                        model=request.get("model"),
+                        effort=request.get("effort"),
+                    )
+            except HunchError as exc:
+                self._send(exc.status, {"error": {"code": exc.code, "message": exc.message}})
+                return
+            except Exception as exc:  # noqa: BLE001 - one bad call must not kill the service
+                self._send(
+                    500,
+                    {"error": {"code": "internal", "message": f"{type(exc).__name__}: {exc}"}},
+                )
+                return
+            self._send(
+                200,
+                {"model": out.get("model"), "results": out.get("results")},
+            )
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    print(
+        f"hunch serve: {', '.join(sorted(settings.models))} at http://{host}:{port} "
+        f"(backend {settings.backend_url})",
+        file=sys.stderr,
+    )
+    server.serve_forever()
+    return 0
+
+
 # --------------------------------------------------------------------------------- dispatch
 
 
@@ -417,12 +593,10 @@ def main(argv: list[str] | None = None) -> int:
             import fastapi  # noqa: F401
             import uvicorn  # noqa: F401
         except ModuleNotFoundError:
-            print(
-                "hunch: the ASGI server stack is not bundled; this archive ships the stdio judge "
-                "child (`--config <managed.json>`), the MCP server (`mcp`) and `--selftest`",
-                file=sys.stderr,
-            )
-            return 2
+            # #436 S3: the bundle carries no ASGI stack (#269/A3), but SAGE's memory gate needs
+            # an HTTP Hunch. Serve Hunch's own POST /v1/judge from the same library and config on
+            # stdlib http.server rather than refusing the one caller the bundle exists for.
+            return run_http_server()
         from hunch.__main__ import serve as run
 
         return run()

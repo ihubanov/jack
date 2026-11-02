@@ -27,6 +27,12 @@ HUNCH_TAG=v1.6.2
 HUNCH_SHA=5016deb108ad1511794cd75fc63fb83090cdaa14
 HUNCH_MODE=library
 HUNCH_LICENCE=MIT
+
+# The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned
+# `sage-memory-judge:v16` is served by SAGE's managed Ollama, which the node installs and starts
+# on demand. Jack bundles no judge model and no serving engine for it, so there is deliberately
+# no JUDGE_GGUF_* pin here. The Hunch zipapp above is Jack's own dynamic-memory judge
+# (#224/#271), not SAGE's write gate.
 # HUNCH_REQUIRED=1 since the CI build produces hunch.pyz (#271): `build` now `needs:` the
 # hunch-zipapp job and passes `--hunch` under --require-bundle, so an artifact without a judge
 # is never built. At INSTALL time a missing hunch is therefore a hard failure, not a shrug.

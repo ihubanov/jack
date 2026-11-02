@@ -263,6 +263,11 @@ GGUF_SHA256=8bc296bcdb8f71d4c00aa98add5688c5a5721f329bf9dd329fa4106377a58254
 GGUF_BYTES=1893576384
 EMBED_DIM=1536
 
+# #436 S3: the memory gate's judge is SAGE's OWN (route (a), operator ruling 23955) — the node
+# installs and starts its managed Ollama and serves `sage-memory-judge:v16` from it. The installer
+# therefore fetches NO judge model and writes NO judge record; `hunch.pyz` below is Jack's own
+# dynamic-memory judge (#224/#271), not SAGE's write gate.
+
 # --- pinned local reranker (#436 S1) — measured pins, never guessed --------------------
 # bge-reranker-v2-m3 Q8_0 from gpustack (SAGE's own managed sidecar pins the same file);
 # size and sha256 are SAGE note 23062's measured pair. Re-pin = update this block only.
@@ -743,6 +748,11 @@ SHIM
             die "failed to write $ETCDIR/judge-managed.json"
         say "$PROG install: wrote the judge managed config to $ETCDIR/judge-managed.json"
     fi
+
+    # #436 S3 route (a): the memory gate's judge is SAGE's OWN. There is deliberately no
+    # install-time judge record and no bundled judge model here; at first run Jack asks the node
+    # to install/start its managed Ollama. The gate is ON by default; set
+    # `JACK_SAGE_MEMORY_GATE=off` to disable it per device.
 fi
 
 # --- 2d. the SHIPPED bundle checks (#269 A1 / #272) ------------------------------------

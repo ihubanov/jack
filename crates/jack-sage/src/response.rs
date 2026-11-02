@@ -180,12 +180,36 @@ impl RecallOutcome {
         match self {
             Self::Records { .. } => {
                 let mut out = format!("{MEMORY_SENTINEL}\n");
+                let held = env
+                    .memories
+                    .iter()
+                    .filter(|r| r.status != "committed")
+                    .count();
                 out.push_str(&format!("{} memory record(s):\n", env.memories.len()));
                 for r in &env.memories {
+                    // #436 S3: a held (non-committed) record is marked so the model can never
+                    // mistake a memory awaiting review for durable knowledge.
+                    let marker = if r.status == "committed" {
+                        String::new()
+                    } else {
+                        format!(" [HELD FOR REVIEW: {}]", r.status)
+                    };
                     out.push_str(&format!(
-                        "- [{}] {} ({:.3}, {})\n",
-                        r.memory_id, r.content, r.confidence, r.domain
+                        "- [{}] {} ({:.3}, {}){}\n",
+                        r.memory_id, r.content, r.confidence, r.domain, marker
                     ));
+                }
+                if held > 0 {
+                    out.push_str(&format!(
+                        "{held} of these is/are held for review (not committed knowledge); \
+                         accept or reject in the review surface\n"
+                    ));
+                }
+                // #436 S3: the wire appends why a held check failed (or how many were held) here;
+                // show it rather than keeping a note the model never reads.
+                if let Some(note) = &env.filter_note {
+                    out.push_str(note);
+                    out.push('\n');
                 }
                 out
             }
@@ -263,3 +287,61 @@ impl StagedRecord {
 /// assigned to the calling agent id** (§5); the per-task shape is **OPEN**, so tasks are held
 /// as raw [`Value`].
 pub type BacklogResponse = Vec<Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(status: &str) -> MemoryRecord {
+        MemoryRecord {
+            memory_id: "mem-1".into(),
+            content: "a fact the gate held".into(),
+            confidence: 0.8,
+            memory_type: "fact".into(),
+            domain: "home.facts".into(),
+            status: status.into(),
+            created_at: "2026-11-01T00:00:00Z".into(),
+            content_hash: "hash".into(),
+            submitting_agent: "agent".into(),
+            corroboration_count: 0,
+            challenge_count: 0,
+            source_kind: "local_native".into(),
+            foreign: false,
+            classification: 0,
+            trust: String::new(),
+            evidence_counts_available: false,
+        }
+    }
+
+    fn envelope(record: MemoryRecord) -> RecallEnvelope {
+        RecallEnvelope {
+            memories: vec![record],
+            total_count: 1,
+            confidence_floor: 0.7,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+        }
+    }
+
+    /// #436 S3: a held (proposed) fact is VISIBLE in the rendered recall and marked, so it can
+    /// never read as committed knowledge — and never silently vanish.
+    #[test]
+    fn a_proposed_record_renders_as_held() {
+        let text = RecallOutcome::from_envelope(envelope(record("proposed"))).render();
+        assert!(text.contains("a fact the gate held"), "{text}");
+        assert!(text.contains("HELD FOR REVIEW: proposed"), "{text}");
+        assert!(text.contains("held for review"), "{text}");
+    }
+
+    /// The marker is for held rows only: a committed fact must not be labelled as awaiting a
+    /// decision.
+    #[test]
+    fn a_committed_record_is_not_marked_held() {
+        let text = RecallOutcome::from_envelope(envelope(record("committed"))).render();
+        assert!(text.contains("a fact the gate held"), "{text}");
+        assert!(!text.contains("HELD FOR REVIEW"), "{text}");
+        assert!(!text.contains("held for review"), "{text}");
+    }
+}

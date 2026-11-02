@@ -87,6 +87,7 @@
 
 use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
+use jack_sage::judge_server;
 use jack_sage::rerank_server::{
     HttpRerankProbe, RerankProbe, MANAGED_MODEL, MANAGED_PORT, SIDECAR_LOG,
 };
@@ -222,6 +223,20 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const START_ATTEMPTS: u32 = 3;
 const LOCK_STALE: Duration = Duration::from_secs(120);
 
+/// How long a terminating signal's teardown may wait for the start lock.
+///
+/// The lock is held for the WHOLE of a start: a node boot, SAGE's managed-Ollama install
+/// (`JUDGE_INSTALL_TIMEOUT`, 900 s), a reranker download, and the judge restart. A SIGTERMed jack
+/// that queues behind that for [`LOCK_WAIT`] is, from the operator's chair, a jack that ignores
+/// SIGTERM — the very #239 symptom. So the SIGNAL path waits only this long and then skips the
+/// teardown: the claim simply ages out via [`live_attachers`] and the next attacher (or [`stop`])
+/// reclaims the node, exactly the recovery a SIGKILL already relies on (#218). `stop`/`wipe` keep
+/// the long wait — those are deliberate operator actions, not a termination deadline.
+const TEARDOWN_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a NON-signal caller may wait for the start lock ([`ensure`], [`stop`], [`wipe`]).
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
 // --- #218 lifecycle state, process-global. ---
 
 /// Set once this process has attached to (or started) Jack's node, so [`detach_on_exit`] knows
@@ -243,6 +258,11 @@ static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// spawns a second server — one 2 GB GPU cannot hold two. Holding it lets the last attacher
 /// `stop` (kill + wait) the server with the node, and a reaped `Child` cannot become a zombie.
 static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
+
+/// The one-line judge notice the session prints before the TUI takes the screen. `None` when the
+/// gate is off or the node reports it ON; a gate that could not be prepared or that the node does
+/// not report as on says so LOUDLY rather than letting facts commit unjudged in silence.
+static JUDGE_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
 /// #386: the one-line embedding-tier notice the session prints before the TUI takes the screen,
 /// set while the tier is chosen (or while adopting a running node's record). The bug was silent:
@@ -1003,6 +1023,114 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Status and FULL body of one loopback response, read to EOF (sized or chunked).
+///
+/// The name differs from `read_http_response` (the bare-bytes reader used by the older planning
+/// probes): the two have different return types, and Rust has no overloading.
+///
+/// The managed-Ollama install route streams `text/plain` progress for as long as the download
+/// runs, so the response is read to its terminator rather than the first buffer; the size cap is a
+/// runaway guard, not a length anyone expects.
+fn read_http_response_full(stream: &mut TcpStream) -> Option<(u16, String)> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    Some((status, body))
+}
+
+/// A signed loopback `GET` returning the parsed JSON body. The dashboard read routes sit inside
+/// the node's Ed25519 auth group, so the same four signed headers the recall wire sends are used;
+/// a non-2xx answer is `None`, never a parsed error body dressed as a report.
+fn http_get_json_signed(
+    addr: &str,
+    path: &str,
+    key_path: &Path,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
+    use std::io::Write;
+    let sock: SocketAddr = addr.parse().ok()?;
+    let seed = std::fs::read(key_path).ok()?;
+    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
+    let signed = signer.sign("GET", path, &[]).ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\n\
+         X-Timestamp: {}\r\nX-Signature: {}\r\nAccept: application/json\r\n\
+         Connection: close\r\n\r\n",
+        signed.agent_id, signed.nonce, signed.timestamp, signed.signature
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    let (status, body) = read_http_response_full(&mut stream)?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    serde_json::from_str(body.trim()).ok()
+}
+
+/// A signed loopback `POST` returning the status and FULL body. `install-ollama` streams progress
+/// lines and terminates with `done: 0`, so the body is what decides success; the status alone is
+/// the stream's *opening* verdict.
+fn http_post_signed_stream(
+    addr: &str,
+    path: &str,
+    key_path: &Path,
+    timeout: Duration,
+) -> Option<(u16, String)> {
+    use std::io::Write;
+    let sock: SocketAddr = addr.parse().ok()?;
+    let payload = b"{}";
+    let seed = std::fs::read(key_path).ok()?;
+    let signer = jack_sage::SageSigner::from_seed(&seed).ok()?;
+    let signed = signer.sign("POST", path, payload).ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
+         X-Signature: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        payload.len(),
+        signed.agent_id,
+        signed.nonce,
+        signed.timestamp,
+        signed.signature
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.write_all(payload).ok()?;
+    read_http_response_full(&mut stream)
+}
+
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
 /// size the response, so `/status` may arrive chunked where `/ready` does not.
 fn dechunk(body: &str) -> String {
@@ -1482,8 +1610,34 @@ pub(crate) fn ensure() -> Result<String, String> {
             }
             return Err(e);
         }
+        // #436 S3 route (a): at first run Jack asks the node it just started to install and
+        // start SAGE's managed Ollama. The node builds its judge from `SAGE_LOCAL_JUDGE_MODEL`
+        // at boot; when the runtime had to be installed or started NOW, that boot happened
+        // before the runtime existed, so restart the node once so SAGE's `EnsureJudgeModel`
+        // runs. A failure is never fatal: the node keeps running and the notice says so.
+        if judge_server::gate_enabled() {
+            if let Some(addr) = sentinel_addr(&home) {
+                match prepare_managed_judge(&home, &addr) {
+                    Ok(true) => {
+                        if let Err(e) = restart_node_for_judge(&home) {
+                            if let Some(server) = take_embed_local() {
+                                let _ = server.stop();
+                            }
+                            return Err(e);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(reason) => set_judge_notice(Some(format!(
+                        "Jack: the memory gate is enabled but SAGE's managed Ollama could not be \
+                         prepared — facts will be stored WITHOUT judging ({reason})"
+                    ))),
+                }
+            }
+        }
         // #227: the embedding tier is the NODE's, so it is started by the process that started
-        // the node and recorded in the sentinel for every attacher (and for teardown).
+        // the node and recorded in the sentinel for every attacher (and for teardown). The
+        // records are written AFTER any judge restart: `spawn_and_wait` replaces the whole
+        // sentinel document.
         if let Some(record) = embed_record {
             write_embed_record(&home, record);
         }
@@ -1500,6 +1654,12 @@ pub(crate) fn ensure() -> Result<String, String> {
     // dead sidecar by itself.
     if let Some(addr) = sentinel_addr(&home) {
         ensure_managed_rerank(&home, &addr);
+    }
+    // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
+    // the owner just started the node, an attacher joined one — and never infer it from the env
+    // Jack supplied. A node that reports the gate off while Jack asked for it gets a loud line.
+    if let Some(addr) = sentinel_addr(&home) {
+        reconcile_judge(&home, &addr);
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
@@ -1652,6 +1812,220 @@ fn adopt_embed(home: &Path) {
     }
 }
 
+/// The sentinel key recording what the node's OWN report says about its memory gate (#436 S3).
+const JUDGE_KEY: &str = "judge";
+
+/// How long one managed-Ollama status/report read may take. The node is already up; a wedged
+/// listener is reported unverified rather than stalling the session on it.
+const JUDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pinned managed-Ollama runtime archive is ~129 MB; a first install may take minutes. This is
+/// a ceiling on the whole download stream, not an expected duration.
+const JUDGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// `start-ollama` waits for `/api/tags` inside the node; SAGE's own handler budgets 75 s.
+const JUDGE_START_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What one managed-Ollama status read asks Jack to do next (#436 S3 route (a)).
+///
+/// `Nothing` is the second-Jack arm, and the one that keeps the judge singular: a status that
+/// reports the engine installed and `ollama serve` answering means the engine SAGE started with
+/// the node is the device's one judge, so Jack sends neither an install nor a start. Sending one
+/// here is exactly how a second Jack would spawn a second engine on a single GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgePrep {
+    /// The managed runtime is installed and serving; touch nothing.
+    Nothing,
+    /// The runtime is missing and must be installed, then started.
+    Install,
+    /// The runtime is installed but `ollama serve` is down; start the device's one engine.
+    Start,
+    /// The runtime is missing and this node build cannot install one.
+    Unsupported,
+}
+
+/// The prep decision, pure so the no-second-engine arm is a unit test.
+fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
+    if status.engine_installed {
+        if status.running {
+            JudgePrep::Nothing
+        } else {
+            JudgePrep::Start
+        }
+    } else if status.install_supported {
+        JudgePrep::Install
+    } else {
+        JudgePrep::Unsupported
+    }
+}
+
+/// Ask the node to prepare SAGE's managed Ollama (#436 S3 route (a)).
+///
+/// Called ONLY by the process that started the node (the `!already_running` branch of
+/// [`ensure`]); an attacher joins the judge the node already built and never reaches this
+/// function. That, plus [`JudgePrep::Nothing`], is what makes the judge one instance per device:
+/// no later Jack can install or start a second one.
+///
+/// `Ok(true)` means the runtime had to be installed or started NOW, so the node's boot predates
+/// the runtime and must be repeated for SAGE's `EnsureJudgeModel` to run. `Ok(false)` means the
+/// managed runtime was already in place. `Err` is a named reason the gate cannot be prepared;
+/// the caller reports it and keeps the node running.
+fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
+    let key = ensure_client_key_in(home)?;
+    let body = http_get_json_signed(
+        addr,
+        judge_server::EMBEDDINGS_STATUS_PATH,
+        &key,
+        JUDGE_STATUS_TIMEOUT,
+    )
+    .ok_or_else(|| {
+        format!(
+            "the node did not answer {}",
+            judge_server::EMBEDDINGS_STATUS_PATH
+        )
+    })?;
+    let status = judge_server::ollama_status(&body);
+    match judge_prep(status) {
+        JudgePrep::Nothing => return Ok(false),
+        JudgePrep::Unsupported => {
+            return Err("this node build does not support a managed Ollama runtime".to_string())
+        }
+        JudgePrep::Install | JudgePrep::Start => {}
+    }
+    if !status.engine_installed {
+        let (code, body) = http_post_signed_stream(
+            addr,
+            judge_server::OLLAMA_INSTALL_PATH,
+            &key,
+            JUDGE_INSTALL_TIMEOUT,
+        )
+        .ok_or_else(|| {
+            format!(
+                "the node did not answer {}",
+                judge_server::OLLAMA_INSTALL_PATH
+            )
+        })?;
+        if code != 200 {
+            return Err(format!(
+                "{} answered HTTP {code}",
+                judge_server::OLLAMA_INSTALL_PATH
+            ));
+        }
+        if !body.lines().any(|line| line.trim() == "done: 0") {
+            let reason = body
+                .lines()
+                .rev()
+                .find(|line| line.starts_with("error:"))
+                .unwrap_or("the stream ended without `done: 0`");
+            return Err(format!(
+                "the managed-Ollama install did not finish: {reason}"
+            ));
+        }
+    }
+    // Both remaining arms reach the start call: a fresh install needs the engine started, and
+    // `Start` means it is installed but down. `Nothing` returned above, so this cannot start a
+    // second engine.
+    let (code, _) = http_post_signed_stream(
+        addr,
+        judge_server::OLLAMA_START_PATH,
+        &key,
+        JUDGE_START_TIMEOUT,
+    )
+    .ok_or_else(|| {
+        format!(
+            "the node did not answer {}",
+            judge_server::OLLAMA_START_PATH
+        )
+    })?;
+    if code != 200 {
+        return Err(format!(
+            "{} answered HTTP {code}",
+            judge_server::OLLAMA_START_PATH
+        ));
+    }
+    Ok(true)
+}
+
+/// Restart the node this process owns, so a boot with `SAGE_LOCAL_JUDGE_MODEL` set runs SAGE's
+/// `EnsureJudgeModel` against a managed Ollama that now exists (#436 S3 route (a)).
+///
+/// The node's own restart route requires the operator's key, which Jack does not hold; the
+/// process that STARTED the node owns its lifecycle, so it stops the node by the same pid +
+/// start-time identity rule every teardown uses and starts it again. The embedding tier is an
+/// independent server and is deliberately left running, and the reranker is SAGE's managed
+/// sidecar (one per device), so the node restart does not touch it.
+fn restart_node_for_judge(home: &Path) -> Result<(), String> {
+    if let Some(v) = read_sentinel_json(home) {
+        if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
+            let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+            if process_matches(pid, starttime) {
+                let child = take_child().filter(|c| u64::from(c.id()) == pid);
+                stop_pid(pid, child);
+            }
+        }
+    }
+    start_locked(home)
+}
+
+/// Read the node's OWN gate report and make this process's state match it (#436 S3).
+///
+/// This is the verification the ruling asks for: `GET /v1/dashboard/health` →
+/// `memory_gate.enabled`. Jack never probes the judge model itself and never assumes the env it
+/// supplied took effect. A node that says OFF (or cannot say anything) while Jack asked for the
+/// gate gets a notice saying facts are unjudged.
+fn reconcile_judge(home: &Path, addr: &str) {
+    let asked = judge_server::gate_enabled();
+    let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
+        .map(|body| judge_server::gate_report(&body));
+    let (active, line) = match report {
+        Some(judge_server::GateReport::On) => (true, None),
+        Some(judge_server::GateReport::Off) if asked => (false, Some(
+            "Jack: the SAGE node reports its memory gate is OFF — facts are being stored WITHOUT \
+             judging. Stop the node (`jack sage stop`) and start it again so SAGE builds the gate \
+             from its managed Ollama."
+                .to_string(),
+        )),
+        Some(judge_server::GateReport::Off) => (false, None),
+        Some(judge_server::GateReport::Absent) => (false, Some(
+            "Jack: the node's /v1/dashboard/health carries no memory_gate block (an older node \
+             build?) — the gate's state is unverified"
+                .to_string(),
+        )),
+        None => (false, Some(
+            "Jack: could not read the node's /v1/dashboard/health — the memory gate's state is \
+             unverified"
+                .to_string(),
+        )),
+    };
+    if active {
+        // Recall asks the node for held (proposed) memories only when this marker is set.
+        std::env::set_var(judge_server::GATE_ACTIVE_ENV, "1");
+    } else {
+        std::env::remove_var(judge_server::GATE_ACTIVE_ENV);
+    }
+    set_judge_notice(line.clone());
+    write_judge_report(home, active, line.as_deref());
+}
+
+/// Merge the node's gate verdict into the sentinel so a later `--debug`/attacher reads the same
+/// witness (the NODE's report, not the env Jack supplied). Best effort: the node is up either way.
+fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let mut object = into_object(v);
+    let mut record = serde_json::json!({
+        "mode": "managed-ollama",
+        "model": judge_server::JUDGE_MODEL,
+        "enabled": enabled,
+    });
+    if let (Some(note), Some(map)) = (notice, record.as_object_mut()) {
+        map.insert("report".into(), serde_json::json!(note));
+    }
+    object.insert(JUDGE_KEY.into(), record);
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
+}
+
 /// The sentinel key recording the reranker this node serves (#436).
 const RERANK_KEY: &str = "rerank";
 
@@ -1801,6 +2175,13 @@ fn ensure_managed_rerank(home: &Path, addr: &str) {
         }),
     );
     record_node_rerank(home, addr);
+}
+
+/// Remember the judge notice for the session's pre-screen print, replacing any earlier one.
+fn set_judge_notice(notice: Option<String>) {
+    if let Ok(mut slot) = JUDGE_NOTICE.lock() {
+        *slot = notice;
+    }
 }
 
 /// A snapshot of the reranker's own log taken BEFORE a recall, so only the lines the node writes
@@ -2043,6 +2424,12 @@ fn set_rerank_notice(notice: Option<String>) {
     }
 }
 
+/// The memory-gate notice, if the enabled gate could not run its judge (#436 S3). `None` when the
+/// gate is off or the judge is healthy, so a healthy session prints nothing.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn judge_notice() -> Option<String> {
+    JUDGE_NOTICE.lock().ok().and_then(|slot| slot.clone())
+}
 /// Merge a reranker record into the node sentinel. Best effort, like the embedder's: the node is
 /// already up and a sentinel that cannot be rewritten must not take it down.
 fn write_rerank_value(home: &Path, record: serde_json::Value) {
@@ -2292,9 +2679,15 @@ fn hold_node(home: &Path, v: serde_json::Value, vote_hold_since: Option<u64>) {
 /// backlog to drain (#364), where the claim is dropped and the node is left running instead. It
 /// never fires while another live instance still uses the node.
 ///
-/// Called once from `main` after the session ends. A Jack that is **SIGKILLed** runs no hook at
-/// all; its claim then ages out via [`live_attachers`] and the node is reclaimable by the next
-/// attacher or by [`stop`].
+/// Called once from `main` after the session ends, and from the signal watcher
+/// ([`install_shutdown_teardown`]) on a `SIGTERM`/`SIGHUP`/`SIGINT`. A Jack that is **SIGKILLed**
+/// runs no hook at all; its claim then ages out via [`live_attachers`] and the node is reclaimable
+/// by the next attacher or by [`stop`].
+///
+/// The lock wait is [`TEARDOWN_LOCK_WAIT`], not [`LOCK_WAIT`]: a PEER can hold this lock for
+/// minutes (a node boot, SAGE's managed-Ollama install, a reranker download), and a terminating
+/// signal must not be queued behind that. On a timeout the teardown is skipped and the claim ages
+/// out — the same recovery a SIGKILL uses — rather than delaying the process's exit (#239).
 pub(crate) fn detach_on_exit() {
     if !ATTACHED.swap(false, Ordering::SeqCst) {
         return;
@@ -2303,8 +2696,18 @@ pub(crate) fn detach_on_exit() {
         return;
     };
     let lock = home.join("start.lock");
-    let Ok(_held) = acquire_lock(&lock) else {
-        return; // best-effort: the age-out path still recovers a stuck node
+    let Ok(_held) = acquire_lock_within(&lock, TEARDOWN_LOCK_WAIT) else {
+        // Best-effort: the age-out path still recovers a stuck node. On the SIGNAL path say so on
+        // stderr, because a silent skip is indistinguishable from "there was nothing to do"; a
+        // clean exit stays quiet (it shares this function).
+        if FATAL_SIGNAL.load(Ordering::SeqCst) != 0 {
+            eprintln!(
+                "jack: could not take the SAGE start lock within {:?} (another process is \
+                 starting the node) — leaving the node for the next attacher to reclaim",
+                TEARDOWN_LOCK_WAIT
+            );
+        }
+        return;
     };
     let Some(v) = read_sentinel_json(&home) else {
         return;
@@ -2548,6 +2951,9 @@ fn stop_locked(home: &Path, v: &serde_json::Value) {
     // The RERANKER is SAGE's managed sidecar on 8082, shared with the operator's node. Stopping
     // this node must not take a sidecar another node (or a later boot) is using: SAGE owns its
     // lifecycle and re-adopts it on the next start.
+    // #436 S3 route (a): the judge and its Ollama are SAGE's, shared per device with the
+    // operator's own node. Jack never stops them; SAGE owns their lifecycle and probes/restarts
+    // the managed runtime itself.
     let _ = std::fs::remove_file(sentinel(home));
 }
 
@@ -2772,6 +3178,30 @@ fn start_locked(home: &Path) -> Result<(), String> {
     ))
 }
 
+/// Apply SAGE's memory-gate contract to a node build (#436 S3 route (a)).
+///
+/// The gate is Jack's **opt-in**, and SAGE builds its OWN local judge from exactly ONE env value,
+/// `SAGE_LOCAL_JUDGE_MODEL`, against SAGE's managed Ollama. `SAGE_HUNCH_URL` /
+/// `SAGE_HUNCH_INCLUDE_DOMAINS` name a judge SERVICE instead (SAGE's documented precedence), so
+/// they are removed: the gate Jack enables is the managed one, and [`reconcile_judge`] reads what
+/// the node actually built. With the switch OFF every one of the three is removed, so a launch
+/// environment that carries them cannot turn the gate on behind Jack's back.
+///
+/// `enabled` is a parameter rather than a process-env read so both arms are a unit test instead of
+/// a race under the parallel harness.
+fn apply_judge_env(cmd: &mut Command, enabled: bool) {
+    if enabled {
+        cmd.env(
+            judge_server::LOCAL_JUDGE_MODEL_ENV,
+            judge_server::JUDGE_MODEL,
+        );
+    } else {
+        cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV);
+    }
+    cmd.env_remove("SAGE_HUNCH_URL")
+        .env_remove("SAGE_HUNCH_INCLUDE_DOMAINS");
+}
+
 /// Build the `sage-gui serve` command Jack spawns, carrying the FULL environment the node runs
 /// under.
 ///
@@ -2795,6 +3225,7 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
+    apply_judge_env(&mut cmd, judge_server::gate_enabled());
     // #436 S1: no `SAGE_RERANK_*` is set. The reranker is SAGE's managed sidecar; Jack starts it
     // through the node's own setup routes after boot (which persist `reranker_managed=1`), and a
     // stored preference then governs every later boot. Forcing an env switch here would mask that
@@ -2966,7 +3397,14 @@ impl Drop for HeldLock {
 /// A create-new lock file, with a stale-lock takeover so a crashed holder cannot wedge the node.
 /// The returned guard unlinks the file on drop (see [`HeldLock`]).
 fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
-    for _ in 0..100 {
+    acquire_lock_within(path, LOCK_WAIT)
+}
+
+/// [`acquire_lock`] with an explicit budget. The SIGNAL teardown passes [`TEARDOWN_LOCK_WAIT`]
+/// (short: a dead process must not wait out a live peer's start), everything else [`LOCK_WAIT`].
+fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> {
+    let deadline = Instant::now() + wait;
+    loop {
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -2987,15 +3425,18 @@ fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
                     let _ = std::fs::remove_file(path);
                     continue;
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "could not acquire Jack's SAGE start lock at {} within {wait:?}",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(300).min(left));
             }
             Err(e) => return Err(format!("lock {}: {e}", path.display())),
         }
     }
-    Err(format!(
-        "could not acquire Jack's SAGE start lock at {}",
-        path.display()
-    ))
 }
 
 #[cfg(test)]
@@ -3073,6 +3514,72 @@ mod tests {
     /// #436 S1: Jack does not spawn or pre-configure the reranker any more. It sets NO
     /// `SAGE_RERANK_*` variable, so the node's own managed state (the `reranker_managed` preference
     /// persisted by `POST …/setup/start`) governs every boot instead of an env switch.
+    /// #436 S3 route (a): the gate is SAGE's OWN managed judge, selected by ONE env value.
+    /// `SAGE_HUNCH_URL`/`_INCLUDE_DOMAINS` name a judge SERVICE and are always removed; with the
+    /// switch OFF even the managed model name is removed, so a launch environment cannot turn the
+    /// gate on behind Jack's back.
+    #[test]
+    fn the_gate_switch_names_sages_managed_judge_and_nothing_else() {
+        let mut on = Command::new("/nonexistent/sage-gui");
+        on.env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
+            .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
+        apply_judge_env(&mut on, true);
+        assert_eq!(
+            env_of(&on, "SAGE_LOCAL_JUDGE_MODEL").as_deref(),
+            Some(std::ffi::OsStr::new(jack_sage::judge_server::JUDGE_MODEL))
+        );
+        assert!(
+            env_of(&on, "SAGE_HUNCH_URL").is_none(),
+            "a judge SERVICE must never override SAGE's managed judge"
+        );
+        assert!(env_of(&on, "SAGE_HUNCH_INCLUDE_DOMAINS").is_none());
+
+        let mut off = Command::new("/nonexistent/sage-gui");
+        off.env(
+            "SAGE_LOCAL_JUDGE_MODEL",
+            jack_sage::judge_server::JUDGE_MODEL,
+        )
+        .env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
+        .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
+        apply_judge_env(&mut off, false);
+        assert!(
+            env_of(&off, "SAGE_LOCAL_JUDGE_MODEL").is_none(),
+            "with the switch OFF even an inherited model name must not enable the gate"
+        );
+        assert!(env_of(&off, "SAGE_HUNCH_URL").is_none());
+        assert!(env_of(&off, "SAGE_HUNCH_INCLUDE_DOMAINS").is_none());
+    }
+
+    /// #436 S3 route (a): the judge is ONE per device — SAGE's managed Ollama, started with the
+    /// node. The only path that can add an engine is the prep call, and only the process that
+    /// started the node reaches it; an attacher joins. The `Nothing` arm is what proves a second
+    /// Jack cannot spawn a second judge: a status that says installed + running sends neither
+    /// `install-ollama` nor `start-ollama`.
+    #[test]
+    fn a_second_jack_reads_the_running_engine_and_starts_no_second_judge() {
+        let status =
+            |engine_installed, running, install_supported| jack_sage::judge_server::OllamaStatus {
+                engine_installed,
+                running,
+                install_supported,
+            };
+        assert_eq!(
+            judge_prep(status(true, true, true)),
+            JudgePrep::Nothing,
+            "a second Jack must adopt the engine the node started"
+        );
+        assert_eq!(
+            judge_prep(status(true, false, true)),
+            JudgePrep::Start,
+            "a downed engine is the device's one engine being started, not a second one"
+        );
+        assert_eq!(judge_prep(status(false, false, true)), JudgePrep::Install);
+        assert_eq!(
+            judge_prep(status(false, false, false)),
+            JudgePrep::Unsupported
+        );
+    }
+
     #[test]
     fn spawned_node_sets_no_rerank_environment() {
         let cmd = spawn_command(

@@ -1,0 +1,483 @@
+#![cfg(unix)]
+//! The memory gate is ONE judge per device (#436, operator rulings note 23930 / 23955).
+//!
+//! Route (a): the judge is **SAGE's own** local model, served by SAGE's **managed Ollama**. Jack
+//! neither serves the model nor spawns an engine: it supplies `SAGE_LOCAL_JUDGE_MODEL`, asks the
+//! node to install/start the one managed runtime at first run, and reads the gate's state back
+//! from the node. The invariant this file exists for is the ruling's: **a second Jack joins the
+//! node-managed judge and starts no process**, and no launch path can create a second instance.
+//!
+//! Asserted against the shipped binary:
+//!
+//! * the first Jack asks the node for the managed runtime when it is absent (`install-ollama`
+//!   once, `start-ollama` once), restarts the node the single time that makes SAGE build the
+//!   judge, and records the NODE's report (`judge.enabled`, never a pid);
+//! * the node is booted with `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16` and with any
+//!   `SAGE_HUNCH_URL`/`_INCLUDE_DOMAINS` removed — route (b)'s judge service can never be selected;
+//! * a SECOND `jack` attaching beside the first calls neither install nor start, reuses the same
+//!   node pid, and adds no judge record of its own;
+//! * an `ollama` and a `llama-server` seated on `PATH` are NEVER launched by either Jack: the only
+//!   process Jack starts is the node. (`hunch.pyz` is Jack's own per-session dynamic-memory judge
+//!   (#224), a separate mechanism the ruling carves out, so it is not part of this guard.)
+//! * the last attacher removes the sentinel and stops the node. Jack never signals SAGE's managed
+//!   Ollama: it is the device's, shared with every node on it, and SAGE owns its lifecycle.
+//!
+//! Stand-ins only: `sage-gui` is a python HTTP listener that answers the dashboard routes this
+//! feature uses and HOLDS every other connection (so a `--dump-tasks` run stays attached); the
+//! route log is the witness for what was asked. No model, no Ollama, no network.
+
+mod common;
+
+use common::{pid_alive, write_executable};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// A `sage-gui serve` stand-in. It answers the managed-Ollama status/install/start routes, the
+/// dashboard health report (`memory_gate.enabled` follows the route log, so the gate only reports
+/// ON after `start-ollama`), and holds everything else. It appends one line per dashboard route to
+/// `JUDGE_TEST_ROUTES`, per launch of an armed judge binary to its own record, and its
+/// gate-related environment to `JUDGE_TEST_NODE_ENV` once per boot.
+const FAKE_NODE: &str = r#"#!/usr/bin/env python3
+import json, os, socket, threading, time
+
+addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
+host, _, port = addr.rpartition(":")
+routes = os.environ["JUDGE_TEST_ROUTES"]
+
+with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
+    for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS"):
+        f.write("%s=%s\n" % (k, os.environ.get(k, "")))
+    f.write("boot\n")
+
+def record(line):
+    with open(routes, "a") as f:
+        f.write(line + "\n")
+        f.flush()
+
+def asked(line):
+    try:
+        with open(routes) as f:
+            return any(l.rstrip("\n") == line for l in f)
+    except FileNotFoundError:
+        return False
+
+def read_request(c):
+    c.settimeout(2.0)
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    except Exception:
+        pass
+    return data
+
+def respond(c, body, content_type="application/json"):
+    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "
+              + content_type.encode()
+              + b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    c.close()
+
+def handle(c):
+    data = read_request(c)
+    first = data.split(b"\r\n", 1)[0].decode("latin1", "replace")
+    path = first.split(" ")[1] if " " in first else ""
+    if path == "/v1/dashboard/embeddings/status":
+        record("status")
+        body = json.dumps({
+            "ollama_engine_installed": asked("install"),
+            "ollama_running": asked("start"),
+            "ollama_install_supported": True,
+        }).encode()
+        respond(c, body)
+    elif path == "/v1/dashboard/embeddings/install-ollama":
+        record("install")
+        respond(c, b"progress: 1 1\ndone: 0\n", "text/plain; charset=utf-8")
+    elif path == "/v1/dashboard/embeddings/start-ollama":
+        record("start")
+        respond(c, b'{"ok":true,"url":"http://127.0.0.1:11434"}')
+    elif path == "/v1/dashboard/health":
+        record("health")
+        body = json.dumps({
+            "status": "healthy",
+            "memory_gate": {"enabled": asked("start"), "judges": 1,
+                            "judge_version": "local:test"},
+        }).encode()
+        respond(c, body)
+    elif path in ("/health", "/ready"):
+        respond(c, b'{"status":"healthy"}')
+    else:
+        # The board/recall read a `--dump-tasks` run makes: hold it so jack stays attached.
+        record("held " + path)
+        time.sleep(3600)
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"#;
+
+/// An armed gate engine (`ollama` or `llama-server`): one line per launch. Route (a) starts NEITHER,
+/// so any line here is the "second instance" the ruling forbids.
+const FAKE_JUDGE: &str = r#"#!/usr/bin/env python3
+import os, sys
+with open(os.environ["JUDGE_TEST_LAUNCH_RECORD"], "a") as f:
+    f.write("launch\n")
+sys.exit(1)
+"#;
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jack436-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+fn sentinel(dir: &Path) -> PathBuf {
+    dir.join("sage").join("jack-node.json")
+}
+
+fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(sentinel(dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|raw| raw.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn count(path: &Path, want: &str) -> usize {
+    lines(path)
+        .iter()
+        .filter(|line| line.as_str() == want)
+        .count()
+}
+
+/// A `jack` invocation with a clean environment, an isolated HOME/data root and a readable 32-byte
+/// agent key (the live transport rejects any other seed length before dialing the node). Mirrors
+/// `embed_tier_wiring.rs` so this file measures the SAME entry path.
+fn base_command(dir: &Path, stderr_name: &str, routes: &Path, env_record: &Path) -> Command {
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.arg("--dump-tasks")
+        .env_clear()
+        // A judge binary on PATH that logs every launch: route (a) must never run one.
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("HOME", dir)
+        .env(jack_config::CONFIG_DIR_KEYS[0], dir)
+        .env("JACK_SAGE_BIN", dir.join("sage-gui"))
+        // The ruling's opt-in: the gate is on for this test only.
+        .env("JACK_SAGE_MEMORY_GATE", "1")
+        // A launch environment that still carries route (b)'s judge service. Jack must remove
+        // both from the node it starts and must never select them.
+        .env("SAGE_HUNCH_URL", "http://127.0.0.1:1")
+        .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts")
+        .env("JUDGE_TEST_ROUTES", routes)
+        .env("JUDGE_TEST_NODE_ENV", env_record)
+        .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join(stderr_name)).expect("jack stderr file"),
+        ));
+    cmd
+}
+
+/// Wait until the sentinel records at least `want` live attachers AND a judge report saying the
+/// node built the gate, returning the parsed sentinel. Fails with both Jacks' stderr.
+fn wait_attached_with_judge(
+    dir: &Path,
+    jacks: &mut [&mut Child],
+    want: usize,
+    stderr_names: &[&str],
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            let gate_on = v
+                .get("judge")
+                .and_then(|j| j.get("enabled"))
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|on| on);
+            if attached >= want && gate_on {
+                // Give `ensure()` the instant it needs to set ATTACHED after writing the claim.
+                std::thread::sleep(Duration::from_millis(250));
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let logs: String = stderr_names
+                .iter()
+                .map(|name| {
+                    format!(
+                        "--- {name} ---\n{}",
+                        std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+                    )
+                })
+                .collect();
+            for jack in jacks.iter_mut() {
+                let _ = jack.kill();
+                let _ = jack.wait();
+            }
+            panic!("jack never attached its node with an enabled gate; jack stderr:\n{logs}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_gone(pid: u64, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !pid_alive(pid)
+}
+
+fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// How long a SIGTERMed jack may take to exit: DERIVED from the product's own worst case, not
+/// picked as a round number.
+///
+/// The signal teardown (`sage_node::detach_on_exit`) waits at most `TEARDOWN_LOCK_WAIT` (2 s) for
+/// the start lock; if it is the LAST attacher it may then spend `VOTE_SETTLE` (3 s) polling the
+/// node's voter and up to 3 s + 3 s per owned child in `stop_pid` (SIGTERM, then SIGKILL). That is
+/// ~11 s of PRODUCT-sanctioned waiting, plus spawn/reap and a loaded-runner margin. An 8 s bound —
+/// below the product's own floor — failed a correct build (job 153389: `jack A did not exit on
+/// SIGTERM`), so the ceiling is that worst case, not a guess. It stays a DEADLINE, not a sleep: a
+/// green run returns on the first poll that sees the exit.
+const SIGTERM_EXIT_BOUND: Duration = Duration::from_secs(20);
+
+/// What a still-running child is doing, for the failure message only: its state, per-thread
+/// `wchan` (where a blocked thread is sleeping — the one fact that says WHICH wait it is stuck
+/// in), and whether the node is still up. Read-only; safe before reaping.
+fn stuck_report(pid: u64, node_pid: u64) -> String {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let state = status
+        .lines()
+        .find(|l| l.starts_with("State:"))
+        .unwrap_or("State: (no /proc entry)");
+    let mut threads = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            // Field 3 is the state, after `(comm)`, which may itself contain spaces/parens.
+            let st = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("?");
+            let wchan = std::fs::read_to_string(entry.path().join("wchan"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            threads.push(format!("tid {name}: {st} wchan={wchan}"));
+        }
+    }
+    format!(
+        "{state}; node {node_pid} alive={}; threads: {}",
+        pid_alive(node_pid),
+        if threads.is_empty() {
+            "(none readable)".to_string()
+        } else {
+            threads.join(", ")
+        }
+    )
+}
+
+/// Reap a child we are about to stop caring about (the failure path), so a panicking test never
+/// leaves an unreaped child behind (`clippy::zombie_processes`).
+fn reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn signal(pid: u64, sig: libc::c_int) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+/// The ruling's test: a second Jack joins the node-managed judge and starts NO second judge.
+#[test]
+fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
+    let dir = scratch("single-judge");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    for name in ["ollama", "llama-server"] {
+        write_executable(&dir.join(name), FAKE_JUDGE);
+    }
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let launches = dir.join("judge-launches.txt");
+
+    // 1. Jack A starts the node. The managed runtime is absent on the first status read, so A asks
+    //    for install + start ONCE and restarts the node (SAGE builds its judge at boot).
+    let mut jack_a = {
+        let mut cmd = base_command(&dir, "jack-a.err", &routes, &env_record);
+        cmd.spawn().expect("spawn jack A")
+    };
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack_a], 1, &["jack-a.err"]);
+    let node_pid = snap
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .expect("the node pid after the judge restart");
+    let judge = snap.get("judge").expect("judge report");
+    assert_eq!(
+        judge.get("enabled").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the sentinel records the NODE's report, not an assumption; got:\n{snap:#}"
+    );
+    assert_eq!(
+        judge.get("mode").and_then(serde_json::Value::as_str),
+        Some("managed-ollama"),
+        "the judge is SAGE's managed one; got:\n{snap:#}"
+    );
+    assert_eq!(
+        judge.get("model").and_then(serde_json::Value::as_str),
+        Some("sage-memory-judge:v16")
+    );
+    // Route (a) owns no judge process, so there is no pid to stop with the node.
+    assert!(
+        judge.get("llama").is_none() && judge.get("hunch").is_none(),
+        "Jack must not record a judge child it does not own; got:\n{snap:#}"
+    );
+    assert_eq!(
+        count(&routes, "install"),
+        1,
+        "the first run installs SAGE's managed runtime exactly once"
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        1,
+        "the first run starts SAGE's managed runtime exactly once"
+    );
+
+    // The node was booted with SAGE's managed-judge selector and WITHOUT route (b)'s judge service.
+    let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
+    assert!(
+        node_env
+            .lines()
+            .any(|l| l == "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16"),
+        "the node must be told the managed judge model; node env:\n{node_env}"
+    );
+    assert!(
+        !node_env
+            .lines()
+            .any(|l| l.starts_with("SAGE_HUNCH_URL=") && l != "SAGE_HUNCH_URL="),
+        "a judge SERVICE must never override the managed judge; node env:\n{node_env}"
+    );
+    assert!(
+        !node_env
+            .lines()
+            .any(|l| l.starts_with("SAGE_HUNCH_INCLUDE_DOMAINS=")
+                && l != "SAGE_HUNCH_INCLUDE_DOMAINS="),
+        "the managed judge is unscoped; a service scope must not leak; node env:\n{node_env}"
+    );
+
+    // 2. Jack B attaches beside A, to the SAME node.
+    let mut jack_b = {
+        let mut cmd = base_command(&dir, "jack-b.err", &routes, &env_record);
+        cmd.spawn().expect("spawn jack B")
+    };
+    let snap_b = wait_attached_with_judge(
+        &dir,
+        &mut [&mut jack_a, &mut jack_b],
+        2,
+        &["jack-a.err", "jack-b.err"],
+    );
+    assert_eq!(
+        snap_b.get("pid").and_then(serde_json::Value::as_u64),
+        Some(node_pid),
+        "B must attach to A's node, not restart the brain"
+    );
+    // THE ASSERTION THIS FILE EXISTS FOR. A second install/start or a second node would move
+    // these; the route log and the sentinel are launch counts, not guesses.
+    assert_eq!(
+        count(&routes, "install"),
+        1,
+        "a second Jack must not install a second managed runtime; jack-b.err:\n{}",
+        std::fs::read_to_string(dir.join("jack-b.err")).unwrap_or_default()
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        1,
+        "a second Jack must not start a second managed runtime; jack-b.err:\n{}",
+        std::fs::read_to_string(dir.join("jack-b.err")).unwrap_or_default()
+    );
+    assert!(
+        std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .is_empty(),
+        "no launch path may start a gate engine: ollama/llama-server must never run"
+    );
+
+    // 3. The owner leaves; B is still attached, so the node and its judge survive. The last
+    //    attacher removes the sentinel and stops the node. Jack never signals SAGE's Ollama.
+    signal(u64::from(jack_a.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack_a, SIGTERM_EXIT_BOUND.as_secs()) {
+        // Distinguish "did not exit" from "exited but unreaped", and say WHERE it is stuck: the
+        // thread table names the wait (a lock, a pipe, a socket) the report alone cannot.
+        let report = stuck_report(u64::from(jack_a.id()), node_pid);
+        let jack_err = std::fs::read_to_string(dir.join("jack-a.err")).unwrap_or_default();
+        reap(&mut jack_a);
+        reap(&mut jack_b);
+        panic!(
+            "jack A did not exit on SIGTERM within {:?} ({report}); jack-a.err:\n{jack_err}",
+            SIGTERM_EXIT_BOUND
+        );
+    }
+    assert!(
+        sentinel(&dir).exists(),
+        "the node must survive the owner's exit while B is still attached"
+    );
+    signal(u64::from(jack_b.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack_b, SIGTERM_EXIT_BOUND.as_secs()) {
+        let report = stuck_report(u64::from(jack_b.id()), node_pid);
+        let jack_err = std::fs::read_to_string(dir.join("jack-b.err")).unwrap_or_default();
+        reap(&mut jack_b);
+        panic!(
+            "jack B did not exit on SIGTERM within {:?} ({report}); jack-b.err:\n{jack_err}",
+            SIGTERM_EXIT_BOUND
+        );
+    }
+    assert!(
+        wait_gone(node_pid, 8),
+        "the SAGE node (pid {node_pid}) outlived the last attacher"
+    );
+    assert!(
+        !sentinel(&dir).exists(),
+        "the last attacher's teardown must remove the node sentinel"
+    );
+    assert!(
+        std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .is_empty(),
+        "teardown must not start a judge process either (SAGE owns the managed runtime)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
