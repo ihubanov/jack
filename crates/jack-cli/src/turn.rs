@@ -2234,21 +2234,28 @@ fn is_mutating(request: &PermissionRequest) -> bool {
 ///   while `mode` stays `Plan` (T-43 — an engine-local override, not a mode transition).
 ///
 /// Independently of `mode`, the registered [`ENTER_PLAN_TOOL`] (#431) is the **entry** path: a
-/// call to it asks while the plan gate is not already open, and an approval **closes** the gate —
-/// `plan_approved` and `plan_entered` are set together, so `plan_approved` means "the human
-/// entered plan mode (via this tool, or the launch's `plan` mode) and has not approved a plan
-/// yet". [`EXIT_PLAN_TOOL`] approval then opens it again in the same two-flag step. The pair is
-/// therefore one small state machine over a single piece of human intent:
+/// call to it always asks, and an approval **closes** the gate — `plan_approved` and `plan_entered`
+/// are set together, so `plan_approved` means "the human entered plan mode (via this tool, or the
+/// launch's `plan` mode) and has not approved a plan yet". [`EXIT_PLAN_TOOL`] approval then opens
+/// it again in the same two-flag step. The pair is therefore one small state machine over a single
+/// piece of human intent:
 ///
 /// | state | `plan_approved` | `plan_entered` | mutation | `EnterPlanMode` | `ExitPlanMode` |
 /// |---|---|---|---|---|---|
 /// | not planning | false | false | normal | **Ask** | `Allow` (no-op) |
-/// | planning, no plan yet | false | true | `Deny` | `Allow` (no-op) | **Ask** |
+/// | planning, no plan yet | false | true | `Deny` | **Ask** (no-op) | **Ask** |
 /// | plan approved | true | true | normal | **Ask** (re-plan) | `Allow` (no-op) |
+///
+/// The entry asks in every state, including "planning, no plan yet": it is the human's consent to
+/// being read-only, so it is never skipped — a second entry is a no-op by EFFECT (its approval
+/// re-closes the gate and never latches an approval), not by verdict.
 ///
 /// That is why the entry arm asks in a *non-`plan`* mode as well: on entry the engine itself
 /// becomes the read-only gate (`plan_entered`), which is what makes "read-only until the plan is
 /// approved" true without moving `PermissionMode` — the mode stays exactly as the launch set it.
+/// The mutation refusal is keyed on the **gate** for the same reason
+/// ([`ModeEngine::plan_is_read_only`]): keying it on `mode == plan` would leave a session that
+/// entered from `default` mutating freely.
 ///
 /// **Declared non-coverage (§8).** The mode-specific effects are *unobserved*
 /// (`docs/spec/perm/permission-model.md` §8: "plan (no writes), acceptEdits (auto-approve
@@ -2259,7 +2266,8 @@ pub(crate) struct ModeEngine {
     inner: RulesEngine,
     /// T-43 plan-approval latch. Set only when the human approves the registered plan-exit
     /// request; shared across clones so every layer of one launch (and a cross-mode test) sees the
-    /// same approval. `mode` is never rewritten — the latch is consulted by the plan arms.
+    /// same approval. `mode` is never rewritten — the latch is consulted by
+    /// [`ModeEngine::plan_is_read_only`], which gates mutations independently of `mode`.
     plan_approved: Arc<AtomicBool>,
     /// #431 plan-**entry** gate. Set when the human approves the registered `EnterPlanMode`
     /// request (or cleared together with `plan_approved` on that same approval) and consulted by
@@ -2320,21 +2328,30 @@ impl PermissionEngine for ModeEngine {
                 reason: plan_approval_reason(),
             };
         }
-        // #431: the registered plan-ENTRY tool asks in every non-bypass mode while the plan gate is
-        // not already open — in `plan` mode too (asking again is a no-op, never a second latch),
-        // and in a normal mode where the approval is what *creates* the read-only gate. Like the
-        // exit arm this precedes an explicit `Allow`: a pre-approval must not skip the human's
-        // consent to going read-only. Bypass already returned above; an explicit `Deny` still wins.
-        if request.tool == ENTER_PLAN_TOOL && !self.plan_approved.load(Ordering::SeqCst) {
+        // #431: the registered plan-ENTRY tool asks in every non-bypass mode. It is the human's
+        // consent to going read-only, so there is no state in which it may run silently — a second
+        // entry (or a re-plan after an approved plan) asks again, and approving it re-closes the
+        // gate without ever latching an approval. Gating the ask on `!plan_approved` instead made
+        // a re-plan silent while the engine still closed the gate on its approval. Like the exit
+        // arm this precedes an explicit `Allow`; bypass already returned above, an explicit `Deny`
+        // still wins.
+        if request.tool == ENTER_PLAN_TOOL {
             return Decision::Ask {
                 reason: plan_entry_reason(),
             };
         }
-        // The plan arms consult the gate: a mutating request is refused while plan mode is
-        // entered-but-unapproved — whether it was entered by the launch's `plan` mode or by an
-        // approved `EnterPlanMode` — and proceeds through the normal verdict once a plan is
-        // approved, while `mode` stays whatever the launch set (#431).
-        let plan_read_only = self.plan_is_read_only();
+        // The plan gate applies to the GATE, not to `mode` (#431). A session that entered plan mode
+        // through `EnterPlanMode` keeps `mode` exactly as the launch set it, so keying the refusal
+        // on `PermissionMode::Plan` left that session mutating freely while its own entry prompt
+        // had just told the human it was read-only. A mutating request is therefore refused
+        // whenever the gate is closed — entered-but-unapproved, by either path — ahead of every
+        // mode arm, including an explicit `Allow`: a pre-approval must not outrank the plan block.
+        // The explicit `Deny` above and the two ask arms above still precede it.
+        if self.plan_is_read_only() && is_mutating(request) {
+            return Decision::Deny {
+                reason: plan_deny_reason(&request.tool),
+            };
+        }
         if matched {
             match self.mode {
                 // auto-approve edits: an `Ask` on an edit tool becomes `Allow`.
@@ -2351,32 +2368,24 @@ impl PermissionEngine for ModeEngine {
                         };
                     }
                 }
-                // plan forbids mutations even when an explicit rule would have allowed them —
-                // until the plan block is approved.
-                PermissionMode::Plan if is_mutating(request) && plan_read_only => {
-                    return Decision::Deny {
-                        reason: plan_deny_reason(&request.tool),
-                    };
-                }
                 _ => {}
             }
             return verdict;
         }
-        // No explicit rule — the mode's default verdict.
+        // No explicit rule — the mode's default verdict. The plan block is already settled above,
+        // so `plan` reaches its own `Allow` here: a mutation under a closed gate never gets this
+        // far, and a read-only call is analysis either way.
         match self.mode {
             PermissionMode::Default
             | PermissionMode::AcceptEdits
-            | PermissionMode::BypassPermissions => Decision::Allow,
+            | PermissionMode::BypassPermissions
+            | PermissionMode::Plan => Decision::Allow,
             PermissionMode::DontAsk => Decision::Deny {
                 reason: format!(
                     "Permission to use {} is not pre-approved (permission mode dontAsk).",
                     request.tool
                 ),
             },
-            PermissionMode::Plan if is_mutating(request) && plan_read_only => Decision::Deny {
-                reason: plan_deny_reason(&request.tool),
-            },
-            PermissionMode::Plan => Decision::Allow,
         }
     }
 
