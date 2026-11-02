@@ -861,8 +861,9 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
 /// canonical message the recall wire uses (`jack-sage/src/wire.rs`). A non-browser caller sending
 /// no `Origin` passes the same-origin gate.
 ///
-/// A streamed `install-engine` / `download` response is read to EOF (the handler closes at `done`),
-/// so `timeout` is a per-read bound and the caller supplies the overall budget.
+/// A streamed `install-engine` / `download` response is close-delimited (the handler closes at
+/// `done`), so those are read to EOF; a sized or chunked response stops as soon as its frame is
+/// complete. `timeout` is a per-read bound and the caller supplies the overall budget.
 fn http_request_signed(
     addr: &str,
     method: &str,
@@ -871,7 +872,7 @@ fn http_request_signed(
     key_path: &Path,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let sock: SocketAddr = addr
         .parse()
         .map_err(|e| format!("bad node address {addr}: {e}"))?;
@@ -903,10 +904,7 @@ fn http_request_signed(
         .and_then(|()| stream.write_all(body))
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write request: {e}"))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
+    let raw = read_http_response(&mut stream)?;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -931,6 +929,78 @@ fn http_request_signed(
         body.to_string()
     };
     Ok((status, body.into_bytes()))
+}
+
+/// Read one HTTP/1.1 response off `stream`, framed by `Content-Length` (or the chunked terminator)
+/// rather than by the peer's close.
+///
+/// `read_to_end` waits for EOF, so a node that writes a complete sized body and then keeps the
+/// socket open sat on the read timeout and threw the answer away (`read response: Resource
+/// temporarily unavailable`). A timed-out read after a COMPLETE frame is not an error; an
+/// incomplete head is.
+fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    /// How the body's end is known.
+    enum Frame {
+        /// The head has not arrived yet.
+        Unframed,
+        /// `sep + 4 + len` bytes total.
+        Sized(usize),
+        /// Ends at the zero chunk's terminator.
+        Chunked,
+        /// No length and no chunking: the peer's close is the only terminator.
+        Close,
+    }
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut frame = Frame::Unframed;
+    loop {
+        if matches!(frame, Frame::Unframed) {
+            if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..sep]).to_ascii_lowercase();
+                frame = if head.contains("transfer-encoding: chunked") {
+                    Frame::Chunked
+                } else if let Some(len) = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                }) {
+                    Frame::Sized(sep + 4 + len)
+                } else {
+                    Frame::Close
+                };
+            }
+        }
+        match frame {
+            Frame::Sized(total) if raw.len() >= total => break,
+            Frame::Chunked if raw.ends_with(b"0\r\n\r\n") => break,
+            _ => {}
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            // A close-delimited body can end on the deadline; the caller's parser decides whether
+            // what arrived is a usable frame.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
+            Err(e) => return Err(format!("read response: {e}")),
+        }
+    }
+    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        Ok(raw)
+    } else {
+        Err("read response: no header terminator".to_string())
+    }
 }
 
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
@@ -1998,7 +2068,9 @@ fn record_node_rerank(home: &Path, addr: &str) {
                 "off".to_string()
             };
             let line = format!("Jack: the node reports its managed reranker {now}");
-            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            // The read-back is operator evidence of what the node ACTUALLY runs, so it rides the
+            // tier line (stderr + debug log) rather than the debug log alone.
+            rerank_line(line.clone());
             write_rerank_node_note(home, &line);
             if !node.enabled {
                 rerank_line(format!(

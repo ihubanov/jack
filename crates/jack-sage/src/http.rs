@@ -13,7 +13,7 @@
 //! (`Transfer-Encoding: chunked`, `Content-Length`, `Content-Type: application/problem+json`) is
 //! pinned by the capture (`sage-recall-wire.log`).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -132,11 +132,80 @@ pub(crate) fn request_timeout(
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write request: {e}"))?;
 
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
+    let raw = read_response(&mut stream)?;
     parse_response(&raw)
+}
+
+/// Read one HTTP/1.1 response off `stream`, framed by `Content-Length` (or the chunked terminator)
+/// rather than by the peer's close.
+///
+/// `read_to_end` waits for EOF, so a server that writes a complete sized body and then keeps the
+/// socket open sat on the read timeout and threw the answer away (`read response: Resource
+/// temporarily unavailable`). A timed-out read after a COMPLETE frame is not an error; an
+/// incomplete head is.
+fn read_response(stream: &mut std::net::TcpStream) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    /// How the body's end is known.
+    enum Frame {
+        /// The head has not arrived yet.
+        Unframed,
+        /// `sep + 4 + len` bytes total.
+        Sized(usize),
+        /// Ends at the zero chunk's terminator.
+        Chunked,
+        /// No length and no chunking: the peer's close is the only terminator.
+        Close,
+    }
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut frame = Frame::Unframed;
+    loop {
+        if matches!(frame, Frame::Unframed) {
+            if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..sep]).to_ascii_lowercase();
+                frame = if head.contains("transfer-encoding: chunked") {
+                    Frame::Chunked
+                } else if let Some(len) = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                }) {
+                    Frame::Sized(sep + 4 + len)
+                } else {
+                    Frame::Close
+                };
+            }
+        }
+        match frame {
+            Frame::Sized(total) if raw.len() >= total => break,
+            Frame::Chunked if raw.ends_with(b"0\r\n\r\n") => break,
+            _ => {}
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            // A close-delimited body can end on the deadline; the caller's parser decides whether
+            // what arrived is a usable frame.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
+            Err(e) => return Err(format!("read response: {e}")),
+        }
+    }
+    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        Ok(raw)
+    } else {
+        Err("read response: no header terminator".to_string())
+    }
 }
 
 /// The browser `Origin` a request to `url` would carry: `http://<authority>`, exactly the tuple
@@ -212,6 +281,7 @@ fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::net::TcpListener;
 
     fn serve_once(response: &'static str) -> String {
