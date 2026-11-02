@@ -148,7 +148,10 @@ mod tests {
     /// This is what the lead actually reads, so it is asserted rather than assumed.
     #[test]
     fn a_window_names_the_job_and_keeps_the_scripts_bytes() {
-        let text = render("tail the deploy log", "line one\nline two\n", None);
+        let text = render(
+            "tail the deploy log",
+            &event("tail the deploy log", "line one\nline two\n", None),
+        );
         assert!(
             text.starts_with("[monitor \"tail the deploy log\""),
             "{text}"
@@ -162,14 +165,16 @@ mod tests {
     fn the_terminal_event_states_the_ending() {
         let done = render(
             "wait for ready",
-            "",
-            Some(jack_tools::MonitorExit::Exited(Some(0))),
+            &event(
+                "wait for ready",
+                "",
+                Some(jack_tools::MonitorExit::Exited(Some(0))),
+            ),
         );
         assert!(done.contains("finished: exit code 0"), "{done}");
         let failed = render(
             "wait for ready",
-            "",
-            Some(jack_tools::MonitorExit::TimedOut(60)),
+            &event("wait for ready", "", Some(jack_tools::MonitorExit::TimedOut(60))),
         );
         assert!(failed.contains("finished: killed after 60s"), "{failed}");
     }
@@ -189,7 +194,8 @@ mod tests {
         );
         assert!(reports.is_empty(), "the channel starts empty");
         relay.event(event("watch", "READY-431\n", None));
-        assert_eq!(reports.len(), 1, "the window was deposited exactly once");
+        let deposited = reports.drain();
+        assert_eq!(deposited.len(), 1, "the window was deposited exactly once");
         assert!(woken.load(Ordering::SeqCst), "the driver was woken");
     }
 
@@ -200,7 +206,7 @@ mod tests {
         let reports = NotificationChannel::new();
         let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None);
         relay.event(event("watch", "hi\n", None));
-        assert_eq!(reports.len(), 1);
+        assert_eq!(reports.drain().len(), 1);
     }
 
     /// A failure is marked as one, so the fold says "failed" rather than "completed".
@@ -213,7 +219,9 @@ mod tests {
             "",
             Some(jack_tools::MonitorExit::TimedOut(5)),
         ));
-        assert_eq!(reports.len(), 1);
+        let deposited = reports.drain();
+        assert_eq!(deposited.len(), 1);
+        assert!(deposited[0].is_error, "a failure reads as one");
     }
 
     /// The job log lives under this session's own directory, so two sessions never share a file.
