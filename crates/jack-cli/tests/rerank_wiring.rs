@@ -81,6 +81,36 @@ def full_body(c, head, rest):
         body += chunk
     return body
 
+def request_headers(head):
+    out = {}
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        # The key must be decoded: `operator_ok` looks headers up by `str`, and a bytes key made
+        # every lookup miss, so this gate answered 403 to a correctly-shaped request (#447).
+        out[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1", "replace")
+    return out
+
+# The node's REAL operator gate on the guided-setup wizard: the browser shape ONLY. `Origin` must
+# equal the request authority and `Sec-Fetch-Site` must be `same-origin`; the agent signature is
+# not a substitute. A real install answered a signature-only status request with 403 (#447), so
+# this stand-in answers 403 too — the wiring cannot pass CI without the headers again.
+def operator_ok(head):
+    h = request_headers(head)
+    host = h.get("host", "")
+    return bool(host) and h.get("sec-fetch-site") == "same-origin" \
+        and h.get("origin") == "http://" + host
+
+# Negative control for the gate ITSELF: accept the canonical browser shape, reject a bare request.
+# Without it an always-True check would let a signature-only regression pass, and an always-False
+# one reds a correct product — the exact failure that hid here (#447).
+def _operator_probe(extra):
+    return b"GET /probe HTTP/1.1\r\nHost: 127.0.0.1:1\r\n" + extra + b"\r\n"
+if not (operator_ok(_operator_probe(
+            b"Origin: http://127.0.0.1:1\r\nSec-Fetch-Site: same-origin\r\n"))
+        and not operator_ok(_operator_probe(b""))):
+    record("SELF-CHECK", "operator_ok is not discriminating")
+    raise SystemExit("stand-in self-check failed: operator_ok is not discriminating")
+
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((host, int(port)))
@@ -88,7 +118,12 @@ s.listen(16)
 held = []
 while True:
     c, _ = s.accept()
-    data = c.recv(4096)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = c.recv(4096)
+        if not chunk:
+            break
+        data += chunk
     if not data:
         c.close()
         continue
@@ -100,6 +135,14 @@ while True:
     method, path = parts[0], parts[1]
     record(method, path)
     body = full_body(c, head, rest)
+    if path.startswith("/v1/dashboard/reranker/setup/"):
+        if not operator_ok(head):
+            # `record` takes (method, path); a one-arg call raised TypeError at the accept
+            # decision and killed this single-threaded stand-in before it replied (#447).
+            record("403", method + " " + path)
+            respond(c, 403, b'{"error":"operator request needs Origin + Sec-Fetch-Site"}')
+            continue
+        record("same-origin", method + " " + path)
     if path == "/v1/dashboard/reranker/setup/status":
         payload = {"available": available}
         if available:
@@ -246,6 +289,17 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     assert!(
         seen.contains(&"POST /v1/dashboard/reranker/setup/start".to_string()),
         "a down sidecar must be started through the node's route; saw:\n{seen:?}"
+    );
+    // #447: the stand-in enforces the node's same-origin gate, so this line is the witness that
+    // Jack's signed request ALSO carried Origin + Sec-Fetch-Site. Without them the route 403s and
+    // the start above never happens.
+    assert!(
+        seen.contains(&"same-origin GET /v1/dashboard/reranker/setup/status".to_string()),
+        "the status probe must present the node's same-origin browser shape; saw:\n{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|line| !line.starts_with("403 ")),
+        "no setup route may be refused by the node's operator rule; saw:\n{seen:?}"
     );
     assert_eq!(
         rerank.get("tier").and_then(serde_json::Value::as_str),
