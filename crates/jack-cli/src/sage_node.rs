@@ -312,6 +312,18 @@ fn rerank_line(line: String) {
     tier_line("rerank", &line);
 }
 
+/// One memory-gate lifecycle line — [`tier_line`] under the judge's name, so a failed setup is
+/// visible in `--debug` and on the pre-screen stderr stream, never only in a sentinel (#447).
+fn judge_line(line: String) {
+    tier_line("judge", &line);
+}
+
+/// A memory-gate setup step that succeeded (or was skipped). `--debug` only: a healthy setup is
+/// not screen noise, but "nothing was logged" must never again be the report for this path (#447).
+fn judge_debug(line: &str) {
+    jack_provider::debug::log(&format!("jack-judge: {line}"));
+}
+
 /// The node's own report of its managed reranker
 /// (`GET /v1/dashboard/reranker/setup/status`, `web/reranker_setup_handler.go`).
 ///
@@ -830,17 +842,38 @@ fn parse_height(body: &serde_json::Value) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
+/// The node's **same-origin operator boundary**, as its dashboard SPA presents it.
+///
+/// On the pinned node the dashboard/admin router admits a loopback request as an operator only in
+/// the browser shape: an `Origin` equal to the request authority plus `Sec-Fetch-Site:
+/// same-origin`. The Ed25519 agent headers are NOT a substitute there — a real install answered
+/// `GET /v1/dashboard/reranker/setup/status` with **403** for a signed caller that sent neither
+/// (#447). Jack holds no dashboard cookie, so it presents exactly these two values (derived from
+/// the address it dials) on every dashboard call. Extra headers on a public route are ignored.
+fn same_origin_headers(addr: &str) -> String {
+    format!("Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n")
+}
+
 /// A minimal loopback `GET` returning the parsed JSON body, or `None` on any failure. Hand-rolled
 /// over `TcpStream` for the same reason `jack-sage`'s wire is: these are two fixed loopback probes
 /// and pulling an HTTP client into the CLI for them is not worth a dependency.
+///
+/// A `/v1/dashboard/…` path also carries the same-origin operator headers (#447); `/ready`,
+/// `/status` and the other plain routes do not need them.
 fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json::Value> {
     use std::io::{Read, Write};
     let sock: SocketAddr = addr.parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&sock, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
+    let origin = if path.starts_with("/v1/dashboard/") {
+        same_origin_headers(addr)
+    } else {
+        String::new()
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{origin}Accept: application/json\r\n\
+         Connection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut raw = Vec::new();
@@ -875,11 +908,12 @@ fn http_get_json(addr: &str, path: &str, timeout: Duration) -> Option<serde_json
 
 /// One loopback request signed as Jack's SAGE identity, returning `(status, body)`.
 ///
-/// The managed-reranker setup routes live inside the node's Ed25519 auth group plus its
+/// The managed-reranker setup routes live inside the node's Ed25519 auth group **and** its
 /// same-origin wizard gate (`web/handler.go` `RegisterRerankerSetupRoutes`); the four observed
 /// auth headers (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`) are computed over the same
-/// canonical message the recall wire uses (`jack-sage/src/wire.rs`). A non-browser caller sending
-/// no `Origin` passes the same-origin gate.
+/// canonical message the recall wire uses (`jack-sage/src/wire.rs`). Being signed is not enough on
+/// this router: a real install answered a signature-only request with **403** (#447), so the
+/// same-origin operator headers are sent too ([`same_origin_headers`]).
 ///
 /// A streamed `install-engine` / `download` response is close-delimited (the handler closes at
 /// `done`), so those are read to EOF; a sized or chunked response stops as soon as its frame is
@@ -912,12 +946,13 @@ fn http_request_signed(
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
-         X-Signature: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+         X-Signature: {}\r\n{origin}Accept: application/json\r\nConnection: close\r\n\r\n",
         body.len(),
         signed.agent_id,
         signed.nonce,
         signed.timestamp,
-        signed.signature
+        signed.signature,
+        origin = same_origin_headers(addr)
     );
     stream
         .write_all(head.as_bytes())
@@ -1068,8 +1103,9 @@ fn read_http_response_full(stream: &mut TcpStream) -> Option<(u16, String)> {
 }
 
 /// A signed loopback `GET` returning the parsed JSON body. The dashboard read routes sit inside
-/// the node's Ed25519 auth group, so the same four signed headers the recall wire sends are used;
-/// a non-2xx answer is `None`, never a parsed error body dressed as a report.
+/// the node's Ed25519 auth group, so the same four signed headers the recall wire sends are used —
+/// and, because that group also carries the same-origin operator gate (#447), the browser headers
+/// go with them. A non-2xx answer is `None`, never a parsed error body dressed as a report.
 fn http_get_json_signed(
     addr: &str,
     path: &str,
@@ -1086,9 +1122,13 @@ fn http_get_json_signed(
     stream.set_write_timeout(Some(timeout)).ok()?;
     let head = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\n\
-         X-Timestamp: {}\r\nX-Signature: {}\r\nAccept: application/json\r\n\
+         X-Timestamp: {}\r\nX-Signature: {}\r\n{origin}Accept: application/json\r\n\
          Connection: close\r\n\r\n",
-        signed.agent_id, signed.nonce, signed.timestamp, signed.signature
+        signed.agent_id,
+        signed.nonce,
+        signed.timestamp,
+        signed.signature,
+        origin = same_origin_headers(addr)
     );
     stream.write_all(head.as_bytes()).ok()?;
     let (status, body) = read_http_response_full(&mut stream)?;
@@ -1100,7 +1140,8 @@ fn http_get_json_signed(
 
 /// A signed loopback `POST` returning the status and FULL body. `install-ollama` streams progress
 /// lines and terminates with `done: 0`, so the body is what decides success; the status alone is
-/// the stream's *opening* verdict.
+/// the stream's *opening* verdict. Both embeddings routes are dashboard/operator routes, so the
+/// same-origin headers go with the signature (#447).
 fn http_post_signed_stream(
     addr: &str,
     path: &str,
@@ -1119,12 +1160,13 @@ fn http_post_signed_stream(
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nX-Agent-Id: {}\r\nX-Nonce: {}\r\nX-Timestamp: {}\r\n\
-         X-Signature: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+         X-Signature: {}\r\n{origin}Accept: */*\r\nConnection: close\r\n\r\n",
         payload.len(),
         signed.agent_id,
         signed.nonce,
         signed.timestamp,
-        signed.signature
+        signed.signature,
+        origin = same_origin_headers(addr)
     );
     stream.write_all(head.as_bytes()).ok()?;
     stream.write_all(payload).ok()?;
@@ -1590,6 +1632,10 @@ pub(crate) fn ensure() -> Result<String, String> {
     let _held = acquire_lock(&lock)?;
     // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
     let already_running = node_is_jacks(&home);
+    // #436 S3 / #447: what the first-run judge provisioning did, carried into the gate report so a
+    // failed install/start is never replaced by a later green read without a trace. An attacher
+    // prepares nothing (it joins the node's own judge), so its arm is `Ok`.
+    let mut judge_prep: Result<(), String> = Ok(());
     // The EMBEDDER is Jack's: it runs before the node because the node reads the remote/local
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
     // lives in the node's own sentinel file, which does not exist until the node is up.
@@ -1615,9 +1661,9 @@ pub(crate) fn ensure() -> Result<String, String> {
         // at boot; when the runtime had to be installed or started NOW, that boot happened
         // before the runtime existed, so restart the node once so SAGE's `EnsureJudgeModel`
         // runs. A failure is never fatal: the node keeps running and the notice says so.
-        if judge_server::gate_enabled() {
-            if let Some(addr) = sentinel_addr(&home) {
-                match prepare_managed_judge(&home, &addr) {
+        judge_prep = if judge_server::gate_enabled() {
+            match sentinel_addr(&home) {
+                Some(addr) => match prepare_managed_judge(&home, &addr) {
                     Ok(true) => {
                         if let Err(e) = restart_node_for_judge(&home) {
                             if let Some(server) = take_embed_local() {
@@ -1625,15 +1671,16 @@ pub(crate) fn ensure() -> Result<String, String> {
                             }
                             return Err(e);
                         }
+                        Ok(())
                     }
-                    Ok(false) => {}
-                    Err(reason) => set_judge_notice(Some(format!(
-                        "Jack: the memory gate is enabled but SAGE's managed Ollama could not be \
-                         prepared — facts will be stored WITHOUT judging ({reason})"
-                    ))),
-                }
+                    Ok(false) => Ok(()),
+                    Err(reason) => Err(reason),
+                },
+                None => Err("the node sentinel carries no address".to_string()),
             }
-        }
+        } else {
+            Ok(())
+        };
         // #227: the embedding tier is the NODE's, so it is started by the process that started
         // the node and recorded in the sentinel for every attacher (and for teardown). The
         // records are written AFTER any judge restart: `spawn_and_wait` replaces the whole
@@ -1659,7 +1706,7 @@ pub(crate) fn ensure() -> Result<String, String> {
     // the owner just started the node, an attacher joined one — and never infer it from the env
     // Jack supplied. A node that reports the gate off while Jack asked for it gets a loud line.
     if let Some(addr) = sentinel_addr(&home) {
-        reconcile_judge(&home, &addr);
+        reconcile_judge(&home, &addr, judge_prep);
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
@@ -1885,14 +1932,28 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
         )
     })?;
     let status = judge_server::ollama_status(&body);
+    judge_debug(&format!(
+        "managed Ollama status on {}: engine_installed={}, running={}, install_supported={}",
+        judge_server::EMBEDDINGS_STATUS_PATH,
+        status.engine_installed,
+        status.running,
+        status.install_supported
+    ));
     match judge_prep(status) {
-        JudgePrep::Nothing => return Ok(false),
+        JudgePrep::Nothing => {
+            judge_debug("managed Ollama is already installed and running; no install/start");
+            return Ok(false);
+        }
         JudgePrep::Unsupported => {
             return Err("this node build does not support a managed Ollama runtime".to_string())
         }
         JudgePrep::Install | JudgePrep::Start => {}
     }
     if !status.engine_installed {
+        judge_debug(&format!(
+            "installing SAGE's managed Ollama through {}",
+            judge_server::OLLAMA_INSTALL_PATH
+        ));
         let (code, body) = http_post_signed_stream(
             addr,
             judge_server::OLLAMA_INSTALL_PATH,
@@ -1921,10 +1982,15 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
                 "the managed-Ollama install did not finish: {reason}"
             ));
         }
+        judge_debug("the managed Ollama install finished (`done: 0`)");
     }
     // Both remaining arms reach the start call: a fresh install needs the engine started, and
     // `Start` means it is installed but down. `Nothing` returned above, so this cannot start a
     // second engine.
+    judge_debug(&format!(
+        "starting SAGE's managed Ollama through {}",
+        judge_server::OLLAMA_START_PATH
+    ));
     let (code, _) = http_post_signed_stream(
         addr,
         judge_server::OLLAMA_START_PATH,
@@ -1943,6 +2009,7 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
             judge_server::OLLAMA_START_PATH
         ));
     }
+    judge_debug("managed Ollama started; the node will be restarted once so SAGE builds its judge");
     Ok(true)
 }
 
@@ -1973,19 +2040,43 @@ fn restart_node_for_judge(home: &Path) -> Result<(), String> {
 /// `memory_gate.enabled`. Jack never probes the judge model itself and never assumes the env it
 /// supplied took effect. A node that says OFF (or cannot say anything) while Jack asked for the
 /// gate gets a notice saying facts are unjudged.
-fn reconcile_judge(home: &Path, addr: &str) {
+///
+/// `prep` is what the first-run provisioning (`prepare_managed_judge`) did. It is carried into the
+/// sentinel even when the node's report is ON: "no judge line in --debug" was exactly how a real
+/// install's 403 stayed invisible (#447), so every setup outcome now has a witness.
+fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>) {
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
+    let runtime_note = match &prep {
+        Ok(()) => None,
+        Err(reason) => {
+            // Loud: this is a SETUP failure, and it is why the gate may not be running.
+            judge_line(format!(
+                "jack: SAGE's managed Ollama could not be prepared — facts may be stored WITHOUT \
+                 judging: {reason}"
+            ));
+            Some(reason.clone())
+        }
+    };
     let (active, line) = match report {
-        Some(judge_server::GateReport::On) => (true, None),
+        Some(judge_server::GateReport::On) => {
+            judge_debug(&format!(
+                "the SAGE node reports its memory gate ON (managed-ollama {})",
+                judge_server::JUDGE_MODEL
+            ));
+            (true, None)
+        }
         Some(judge_server::GateReport::Off) if asked => (false, Some(
             "Jack: the SAGE node reports its memory gate is OFF — facts are being stored WITHOUT \
              judging. Stop the node (`jack sage stop`) and start it again so SAGE builds the gate \
              from its managed Ollama."
                 .to_string(),
         )),
-        Some(judge_server::GateReport::Off) => (false, None),
+        Some(judge_server::GateReport::Off) => {
+            judge_debug("the SAGE node reports its memory gate OFF (Jack did not ask for it)");
+            (false, None)
+        }
         Some(judge_server::GateReport::Absent) => (false, Some(
             "Jack: the node's /v1/dashboard/health carries no memory_gate block (an older node \
              build?) — the gate's state is unverified"
@@ -1997,6 +2088,9 @@ fn reconcile_judge(home: &Path, addr: &str) {
                 .to_string(),
         )),
     };
+    if let Some(notice) = &line {
+        judge_line(notice.clone());
+    }
     if active {
         // Recall asks the node for held (proposed) memories only when this marker is set.
         std::env::set_var(judge_server::GATE_ACTIVE_ENV, "1");
@@ -2004,12 +2098,15 @@ fn reconcile_judge(home: &Path, addr: &str) {
         std::env::remove_var(judge_server::GATE_ACTIVE_ENV);
     }
     set_judge_notice(line.clone());
-    write_judge_report(home, active, line.as_deref());
+    write_judge_report(home, active, line.as_deref(), runtime_note.as_deref());
 }
 
 /// Merge the node's gate verdict into the sentinel so a later `--debug`/attacher reads the same
 /// witness (the NODE's report, not the env Jack supplied). Best effort: the node is up either way.
-fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>) {
+///
+/// `runtime` is the first-run provisioning's own outcome, kept even when the report is ON, so a
+/// silent 403 on install/start cannot disappear behind a later green read (#447).
+fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime: Option<&str>) {
     let Some(v) = read_sentinel_json(home) else {
         return;
     };
@@ -2019,8 +2116,17 @@ fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>) {
         "model": judge_server::JUDGE_MODEL,
         "enabled": enabled,
     });
-    if let (Some(note), Some(map)) = (notice, record.as_object_mut()) {
-        map.insert("report".into(), serde_json::json!(note));
+    if let Some(map) = record.as_object_mut() {
+        if let Some(note) = notice {
+            map.insert("report".into(), serde_json::json!(note));
+        }
+        map.insert(
+            "runtime".into(),
+            match runtime {
+                Some(reason) => serde_json::json!(format!("prepare failed: {reason}")),
+                None => serde_json::json!("prepare ok"),
+            },
+        );
     }
     object.insert(JUDGE_KEY.into(), record);
     let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
@@ -3991,6 +4097,58 @@ mod tests {
             got,
             Some(serde_json::json!({"status": "not_ready"})),
             "a 503 with a JSON body is still the node's answer, not a probe failure"
+        );
+    }
+
+    /// #447: the operator boundary is derived from the address Jack dials. `Origin` must match the
+    /// request authority (the same shape the !1043 `ReviewClient` sends), never a compiled host.
+    #[test]
+    fn the_dashboard_headers_present_the_loopback_origin() {
+        assert_eq!(
+            same_origin_headers("127.0.0.1:8099"),
+            "Origin: http://127.0.0.1:8099\r\nSec-Fetch-Site: same-origin\r\n"
+        );
+    }
+
+    /// #447, load-bearing: a `/v1/dashboard/…` GET really puts both headers on the wire, so a node
+    /// that follows its own same-origin rule does not answer 403. The plain `/ready` route must NOT
+    /// pay for them.
+    #[test]
+    fn a_dashboard_get_carries_the_same_origin_headers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"memory_gate":{"enabled":true}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            request
+        });
+        let got = http_get_json(
+            &addr.to_string(),
+            "/v1/dashboard/health",
+            Duration::from_secs(2),
+        );
+        let request = server.join().unwrap();
+        assert_eq!(
+            got,
+            Some(serde_json::json!({"memory_gate": {"enabled": true}}))
+        );
+        assert!(
+            request.contains(&format!("Origin: http://{addr}\r\n")),
+            "the dashboard call must present the request authority as its Origin: {request:?}"
+        );
+        assert!(
+            request.contains("Sec-Fetch-Site: same-origin"),
+            "the dashboard call must present Sec-Fetch-Site: {request:?}"
         );
     }
 

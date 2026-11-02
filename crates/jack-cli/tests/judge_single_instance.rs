@@ -75,16 +75,48 @@ def read_request(c):
         pass
     return data
 
+def request_headers(data):
+    out = {}
+    for line in data.split(b"\r\n")[1:]:
+        key, _, value = line.partition(b":")
+        out[key.strip().lower()] = value.strip().decode("latin1", "replace")
+    return out
+
+# The node's REAL operator gate on its dashboard router: the browser shape ONLY. `Origin` must
+# equal the request authority and `Sec-Fetch-Site` must be `same-origin`; the Ed25519 agent
+# signature is not a substitute. A signed caller sending neither was answered 403 on a real
+# install (#447), so this stand-in answers 403 too — the wiring cannot pass CI without the
+# headers again.
+def operator_ok(data):
+    h = request_headers(data)
+    host = h.get("host", "")
+    return bool(host) and h.get("sec-fetch-site") == "same-origin" \
+        and h.get("origin") == "http://" + host
+
 def respond(c, body, content_type="application/json"):
     c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "
               + content_type.encode()
               + b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
     c.close()
 
+def forbid(c, path):
+    record("403 " + path)
+    body = b'{"error":"operator request needs Origin + Sec-Fetch-Site"}'
+    c.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: application/json\r\n"
+              b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    c.close()
+
 def handle(c):
     data = read_request(c)
     first = data.split(b"\r\n", 1)[0].decode("latin1", "replace")
     path = first.split(" ")[1] if " " in first else ""
+    # The embeddings routes are dashboard/operator routes: enforce the node's rule before any
+    # answer, as the real node does.
+    if path.startswith("/v1/dashboard/embeddings/"):
+        if not operator_ok(data):
+            forbid(c, path)
+            return
+        record("same-origin " + path)
     if path == "/v1/dashboard/embeddings/status":
         record("status")
         body = json.dumps({
@@ -375,6 +407,27 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
         1,
         "the first run starts SAGE's managed runtime exactly once"
     );
+    // #447: the stand-in enforces the node's same-origin rule, so these lines exist only because
+    // Jack's signed requests ALSO carried Origin + Sec-Fetch-Site. A signature-only regression is
+    // a 403 here and the install/start counts above collapse to zero.
+    for path in [
+        "/v1/dashboard/embeddings/status",
+        "/v1/dashboard/embeddings/install-ollama",
+        "/v1/dashboard/embeddings/start-ollama",
+    ] {
+        assert_eq!(
+            count(&routes, &format!("same-origin {path}")),
+            1,
+            "Jack must present the node's same-origin browser shape on {path}; routes:\n{}",
+            lines(&routes).join("\n")
+        );
+        assert_eq!(
+            count(&routes, &format!("403 {path}")),
+            0,
+            "the node's operator rule must accept Jack's request on {path}; routes:\n{}",
+            lines(&routes).join("\n")
+        );
+    }
 
     // The node was booted with SAGE's managed-judge selector and WITHOUT route (b)'s judge service.
     let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();

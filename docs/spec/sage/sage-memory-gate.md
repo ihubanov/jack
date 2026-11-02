@@ -31,26 +31,35 @@ disables it per device. When it is on, Jack:
    removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
    prefer a judge *service* over its managed judge). With the switch off, all three are removed,
    so a launch environment cannot enable the gate behind Jack's back;
-2. reads the node's `GET /v1/dashboard/embeddings/status` (signed, like every dashboard route in
-   the auth group). The status fields are the node's own: `ollama_engine_installed`,
-   `ollama_running`, `ollama_install_supported`;
+2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting **both** the Ed25519
+   signature (every dashboard route in the auth group) **and** the same-origin browser shape —
+   `Origin` equal to the request authority plus `Sec-Fetch-Site: same-origin`. The status fields
+   are the node's own: `ollama_engine_installed`, `ollama_running`, `ollama_install_supported`;
 3. when the runtime is absent, calls the node's own `POST /v1/dashboard/embeddings/install-ollama`
    (a `text/plain` stream terminating in `done: 0`) and then
    `POST /v1/dashboard/embeddings/start-ollama` (which spawns/adopts `ollama serve` on 11434 and
-   persists the managed choice). Both sit behind the node's operator-session gate, which admits a
-   non-browser signed caller (no `Origin`/`Sec-Fetch`);
+   persists the managed choice). Both are operator routes: the signature alone was answered
+   **403** on a real install (#447), so the same-origin headers above are sent on both;
 4. when either call **changed** the runtime, restarts the node **once** so SAGE's
    `EnsureJudgeModel` runs against a runtime that did not exist at the first boot. The node is
    stopped by pid + start-time (the same identity rule as every teardown) and started again; the
    embedding and rerank tiers are independent servers and stay up. A later run whose status
    already reports installed + running does **not** restart;
 5. reads the gate's state back from the node's **own** report, `GET /v1/dashboard/health` →
-   `memory_gate.enabled` (the dashboard health route is unsigned by design). `On` sets
+   `memory_gate.enabled` (the dashboard health route is unsigned, but carries the same-origin
+   headers too, so it passes whichever way the node's router treats it). `On` sets
    `JACK_SAGE_GATE_ACTIVE` (which turns on the held-memory recall pass); `Off` while Jack asked
    for the gate, an `Absent` block (an older build), or an unreadable report each produce a loud
    pre-screen line saying facts are being stored **without** judging. Jack never probes the model
    itself and never assumes the env it supplied took effect. The node's verdict is merged into the
-   sentinel under `judge` as `{mode: "managed-ollama", model, enabled}` — a report, never a pid.
+   sentinel under `judge` as `{mode: "managed-ollama", model, enabled, runtime}` — a report, never
+   a pid.
+
+Every step of this setup is witnessed (#447). Successful steps log `jack-judge: …` in `--debug`
+(the status read, the install/start calls, the restart); a **failure** is loud on stderr, in
+`--debug`, in the pre-screen notice, and in the sentinel's `judge.runtime` — including when the
+node's health read later says ON. There is no path where "nothing was logged" is the only report
+of a judge setup that did not happen.
 
 The restart is a first-run cost only. A failure to prepare the runtime is never fatal: the node
 keeps running and the notice says the gate is off.

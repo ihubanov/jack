@@ -52,8 +52,10 @@ operator's node shares it, and SAGE re-adopts it on the next boot.
 
 The guided setup is `web/reranker_setup_handler.go`, inside the node's Ed25519 auth group **and**
 its same-origin wizard gate. Jack signs every call as its own SAGE client identity
-(`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`; a non-browser caller sends no `Origin`, so
-the same-origin gate passes).
+(`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`) **and** presents the dashboard SPA's
+browser shape — `Origin` equal to the request authority plus `Sec-Fetch-Site: same-origin`. The
+signature alone is not enough: a real install answered a signature-only `status` request with
+**403** (#447), so both are sent on every setup route.
 
 | route | what Jack does |
 |---|---|
