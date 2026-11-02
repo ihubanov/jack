@@ -1132,8 +1132,10 @@ async fn prepare(
     // `--disallowed-tools find_tools` is not silently undone (#348).
     set.disallow(denied.removed());
     tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
-    tools.extend(mcp_defs);
-    tools.extend(builtin_defs);
+    // #431: the re-advertise already emitted everything registered in the set — including the MCP
+    // resource tools — so the vectors are re-appended without re-adding a name the request carries.
+    crate::surface::extend_absent(&mut tools, mcp_defs);
+    crate::surface::extend_absent(&mut tools, builtin_defs);
     // #341: bound the eager/loaded split by the catalogue this turn advertises, so a build
     // without `Grep` never claims it preloaded and `find_tools` is claimed only once it exists.
     crate::deferred::sync_catalogue(&selector, &tools);

@@ -10153,6 +10153,14 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
 
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
+            // The resource tools are DEFERRED by design (§7): they are pooled, so the turn-start
+            // request carries the eager core and the model discovers them with `find_tools`
+            // first. This gate does what a model does rather than expecting them for free.
+            GatewayReply::now(tool_use_turn_body(
+                "call_431_find",
+                "find_tools",
+                &serde_json::json!({ "query": "MCP resource", "max_results": 10 }).to_string(),
+            )),
             GatewayReply::now(tool_use_turn_body(
                 "call_431_list",
                 "ListMcpResourcesTool",
@@ -10183,37 +10191,67 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
     );
 
     let finished = sess.wait_until(|s| s.grid_text().contains("MCP_RES_431_DONE"));
-    // (a) Both tools are on the advertised catalogue.
     let first = log.lock().unwrap().lead_body_text(0);
     assert!(
         !first.is_empty(),
         "the interactive session sent no model request at all; grid:\n{}",
         sess.grid_text()
     );
-    let advertised: Vec<String> = serde_json::from_str::<serde_json::Value>(&first)
-        .ok()
-        .and_then(|v| {
-            v.get("tools").and_then(|t| t.as_array()).map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
-                    .map(str::to_string)
-                    .collect()
+    let names_in = |body: &str| -> Vec<String> {
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("tools").and_then(|t| t.as_array()).map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    // The turn-start request offers the loader that reaches the deferred half.
+    let advertised = names_in(&first);
+    assert!(
+        advertised.iter().any(|tool| tool == "find_tools"),
+        "#431: the turn-start request does not offer `find_tools`, so a deferred tool is \
+         unreachable. advertised={advertised:?}"
+    );
+    // (a) After the `find_tools` round the loaded resource tools are on the catalogue. This is the
+    // reachability claim: registered at launch, deferred by policy, surfaced once the model asks.
+    let after_load = log.lock().unwrap().lead_body_text(1);
+    let advertised = names_in(&after_load);
     for name in ["ListMcpResourcesTool", "ReadMcpResourceTool"] {
         assert!(
             advertised.iter().any(|tool| tool == name),
-            "#431: the interactive request does not advertise {name}, so the model cannot reach \
-             an MCP resource. advertised={advertised:?}"
+            "#431: after a `find_tools` round the request still does not advertise {name}, so the \
+             model cannot reach an MCP resource. advertised={advertised:?}"
         );
     }
+    // (a2) No name appears twice. The catalogue is assembled twice — once to arm the deferred
+    // selector, then again from the live set, with the bridged/builtin vectors re-appended on top —
+    // and a name carried by both halves reaches the model twice. A tool advertised twice in one
+    // request is one a provider can refuse outright, so this is a correctness check, not tidiness:
+    // the `any()` above passes just as happily on a duplicated list.
+    let mut seen = std::collections::BTreeSet::new();
+    let dupes: Vec<&String> = advertised
+        .iter()
+        .filter(|name| !seen.insert((*name).clone()))
+        .collect();
+    assert!(
+        dupes.is_empty(),
+        "#431: the interactive request advertises {} tool name(s) more than once: {:?}. \
+         advertised={advertised:?}",
+        dupes.len(),
+        dupes
+    );
     // (b) The list round reached the server and reported the resource under its own server. The
     // structured `{"server":"probe"}` goes to the transcript; what reaches the model is the rendered
     // line, so THAT is what this asserts — a structured payload alone would not be a parity the
-    // model ever sees. A tool_result travels back on the NEXT request's messages.
-    let second = log.lock().unwrap().lead_body_text(1);
+    // model ever sees. A tool_result travels back on the NEXT request's messages, and the request
+    // numbering is shifted by the `find_tools` round: 0 turn start, 1 after the load.
+    let second = log.lock().unwrap().lead_body_text(2);
     assert!(
         second.contains("probe://hello"),
         "#431: the ListMcpResourcesTool round reported no probe resource. request:\n{second}\ngrid:\n{}",
@@ -10225,7 +10263,7 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
          cannot tell where to read it from. request:\n{second}"
     );
     // (c) The read round returned the body only the server holds.
-    let third = log.lock().unwrap().lead_body_text(2);
+    let third = log.lock().unwrap().lead_body_text(3);
     assert!(
         third.contains("hello-resource body"),
         "#431: the ReadMcpResourceTool round did not return the resource body, so resources/read \
