@@ -161,12 +161,7 @@ impl TeamStore {
     ///
     /// When the team already exists (a directory or a config file is present), or when a
     /// directory cannot be created / the config cannot be written.
-    pub fn create(
-        &self,
-        team: &str,
-        description: &str,
-        member: TeamMember,
-    ) -> io::Result<PathBuf> {
+    pub fn create(&self, team: &str, description: &str, member: TeamMember) -> io::Result<PathBuf> {
         if !team_is_a_plain_name(team) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -180,7 +175,10 @@ impl TeamStore {
         if config.exists() || self.team_dir(team).exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("team {team:?} already exists at {}", self.team_dir(team).display()),
+                format!(
+                    "team {team:?} already exists at {}",
+                    self.team_dir(team).display()
+                ),
             ));
         }
         std::fs::create_dir_all(self.team_dir(team))?;
@@ -507,10 +505,7 @@ impl TeamToolRunner {
 
     /// `TeamDelete`: remove the team's directories, refusing while a member is running.
     fn delete(&self, input: &Value) -> ToolOutput {
-        let force = input
-            .get("force")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let force = input.get("force").and_then(Value::as_bool).unwrap_or(false);
         // The team is "automatically determined from the current session's team context" — this
         // runner is armed by one session and knows that context from the team files naming it.
         // The captured input schema has no team-name parameter, so nothing else is read from it.
@@ -597,10 +592,8 @@ mod tests {
     use crate::team::{TeamInbox, TeamMessage, DEFAULT_TEAM};
 
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "jack-team-tools-{}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-team-tools-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -706,10 +699,14 @@ mod tests {
         );
 
         let out = runner
-            .run_call("c1", TEAM_CREATE_TOOL_NAME, &json!({
-                "team_name": "alpha",
-                "description": "Working on feature X",
-            }))
+            .run_call(
+                "c1",
+                TEAM_CREATE_TOOL_NAME,
+                &json!({
+                    "team_name": "alpha",
+                    "description": "Working on feature X",
+                }),
+            )
             .await;
         assert!(!out.is_error, "{}", out.content);
         let value: Value = serde_json::from_str(&out.content).unwrap();

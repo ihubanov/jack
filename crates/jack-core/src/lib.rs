@@ -119,7 +119,7 @@ pub use team::{
 };
 pub use team_tools::{
     team_create_tool_definition, team_delete_tool_definition, DeleteOutcome, TeamMember, TeamStore,
-    TeamToolRunner, TEAM_CREATE_TOOL_NAME, TEAM_CREATE_TOOL_DESCRIPTION, TEAM_DELETE_TOOL_NAME,
-    TEAM_DELETE_TOOL_DESCRIPTION,
+    TeamToolRunner, TEAM_CREATE_TOOL_DESCRIPTION, TEAM_CREATE_TOOL_NAME,
+    TEAM_DELETE_TOOL_DESCRIPTION, TEAM_DELETE_TOOL_NAME,
 };
 pub use verify::{StopVerdict, ToolCall, VerificationSettings};
