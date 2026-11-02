@@ -382,6 +382,10 @@ static PEER_OWNS_SIGINT: AtomicBool = AtomicBool::new(false);
 /// #329: hand the held session's peer arm the terminating signals it actually registered. Called
 /// after those registrations and before the socket binds, so "the socket path exists" still implies
 /// "a teardown owner is armed".
+///
+/// Gated with `turn`, its only caller: the peer arm exists only under `live-transport`, so the
+/// default build must not carry an unused setter (`-D dead-code` is a fmt-clippy row).
+#[cfg(feature = "live-transport")]
 pub(crate) fn yield_termination_to_peer(sigint_registered: bool) {
     PEER_OWNS_SIGTERM.store(true, Ordering::SeqCst);
     if sigint_registered {
