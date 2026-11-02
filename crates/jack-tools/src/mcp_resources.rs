@@ -30,7 +30,6 @@
 //! [`resources_tool_set`] — so a session with no MCP server installed is never offered a tool that
 //! can only report that it has nothing to talk to.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -391,6 +390,7 @@ mod tests {
         }
     }
 
+    #[async_trait]
     impl McpResourceServers for Stub {
         fn server_names(&self) -> Vec<String> {
             vec!["probe".to_string()]
@@ -558,6 +558,7 @@ mod tests {
     #[test]
     fn no_connected_server_registers_no_resource_tools() {
         struct None2;
+        #[async_trait]
         impl McpResourceServers for None2 {
             fn server_names(&self) -> Vec<String> {
                 Vec::new()
