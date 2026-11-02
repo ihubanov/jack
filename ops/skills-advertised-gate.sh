@@ -48,10 +48,17 @@ gate() {
   out="$(JACK_CONFIG_DIR="$cfg" HOME="$cfg" "$bin" --dump-system-prompt 2>&1 || true)"
 
   echo "skills-advertised-gate: bin=$bin config-home=$cfg"
+  # Grade from a FILE, never `printf '%s' "$out" | grep -qF`: grep -q exits at its first match and
+  # SIGPIPEs a printf that is still writing, and `set -o pipefail` (line 17) turns that into a RED
+  # for a heading that WAS present. Measured on p8247 job 153676: a re-run of the same artifact went
+  # green, so the verdict was size-dependent, not a product defect.
+  local dump="$cfg/.system-prompt.txt"
+  printf '%s' "$out" > "$dump"
+  has() { grep -qF -- "$1" "$dump"; }
   local fail=0
-  printf '%s' "$out" | grep -qF "$PROBE" \
+  has "$PROBE" \
     || { echo "  MISSING: a skill ON DISK ($PROBE) is absent from what the model is sent" >&2; fail=1; }
-  printf '%s' "$out" | grep -qF "$TOKEN" \
+  has "$TOKEN" \
     || { echo "  MISSING: the probe skill's BODY did not reach the model" >&2; fail=1; }
   # EVERY bundled skill, not a sample: this gate's premise is "the model is told the skills the
   # binary HAS", so a skill added to BUNDLED and forgotten here would leave the gate green while
@@ -59,7 +66,7 @@ gate() {
   # (`### <name> (bundled)`, crates/jack-cli/src/skills.rs), not a bare substring, so a match
   # cannot come from skill BODY prose that merely mentions the word.
   for s in $BUNDLED_SKILLS; do
-    printf '%s' "$out" | grep -qF "### $s (bundled)" \
+    has "### $s (bundled)" \
       || { echo "  MISSING: the bundled skill '$s' is not advertised" >&2; fail=1; }
   done
   if [ "$fail" -eq 0 ]; then
@@ -67,6 +74,8 @@ gate() {
     return 0
   fi
   echo "skills-advertised-gate: RED — a present skill was not advertised to the model." >&2
+  # Name what the binary DID emit, so the next RED is diagnosable from the trace alone.
+  grep -E '^### ' "$dump" | sed 's/^/  advertised: /' >&2 || echo "  advertised: (no '### ' skill headings at all)" >&2
   return 1
 }
 
@@ -104,7 +113,7 @@ FAKE
 
   # 1. copy control
   if out="$("$GATE" "$tmp/jack-reads" "$tmp/cfg-copy" 2>&1)"; then
-    printf '%s' "$out" | grep -q 'SKILLS-GATE-COPY' \
+    grep -qF 'SKILLS-GATE-COPY' <<<"$out" \
       && ok "copy control: the run printed the COPY marker (the copy executed, not the original)" \
       || bad "copy control: marker absent"
   else
@@ -118,11 +127,29 @@ FAKE
     bad "expected GREEN, got: $out"
   fi
 
+  # 2b. a LARGE prompt: the verdict must come from the whole capture. Under the old
+  # `printf '%s' "$out" | grep -qF`, grep -q exits at its first match, printf SIGPIPEs into
+  # pipefail, and this case reds although every heading is present (p8247 job 153676).
+  cat > "$tmp/jack-big" <<'FAKE'
+#!/usr/bin/env bash
+printf 'You are Jack.\n\n## Skills\n\n'
+for s in board team peers review security-review; do printf '### %s (bundled)\n%s guidance\n' "$s" "$s"; done
+d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
+for s in "$d"/*/SKILL.md; do [ -e "$s" ] && { printf '### %s (user)\n' "$(basename "$(dirname "$s")")"; cat "$s"; }; done
+dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'x'
+FAKE
+  chmod +x "$tmp/jack-big"
+  if out="$("$GATE" "$tmp/jack-big" "$tmp/cfg-big" 2>&1)"; then
+    ok "GREEN on a 256 KiB prompt — grading reads the whole capture (no printf|grep -q race)"
+  else
+    bad "large prompt: expected GREEN, got: $out"
+  fi
+
   # 3. RED — the injection removed: the skill is on disk but the binary does not advertise it
   if out="$("$GATE" "$tmp/jack-blind" "$tmp/cfg-red" 2>&1)"; then
     bad "un-injected binary: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'MISSING: a skill ON DISK'; then
-    ok "RED — present-on-disk/admin-absent caught: $(printf '%s' "$out" | grep -m1 'MISSING')"
+  elif grep -qF 'MISSING: a skill ON DISK' <<<"$out"; then
+    ok "RED — present-on-disk/admin-absent caught: $(grep -m1 'MISSING' <<<"$out")"
   else
     bad "un-injected binary: RED for the WRONG reason: $out"
   fi
