@@ -92,6 +92,11 @@ pub enum ResourcePayload {
 /// A [`Tool`] is reached through `&self` over `Arc<dyn Tool>`, and the server set is fixed once
 /// discovery has finished, so the seam is a plain `Send + Sync` handle rather than a mutable
 /// registry. `jack-mcp` implements it over its `ServerSession`s; a test implements it over stubs.
+///
+/// `#[async_trait]` rather than native `async fn`: the registry is held as
+/// `Arc<dyn McpResourceServers>`, and a native async-fn-in-trait method would make the trait
+/// non-dyn-compatible — so the boxed future is what lets one tool hold the whole session's servers.
+#[async_trait]
 pub trait McpResourceServers: Send + Sync {
     /// The names of the servers this session has connected, in registration order.
     fn server_names(&self) -> Vec<String>;
@@ -101,10 +106,7 @@ pub trait McpResourceServers: Send + Sync {
     /// # Errors
     ///
     /// A message when the named server is not connected, or when the round fails.
-    fn list_resources(
-        &self,
-        server: &str,
-    ) -> impl std::future::Future<Output = Result<Vec<McpResourceEntry>, String>> + Send;
+    async fn list_resources(&self, server: &str) -> Result<Vec<McpResourceEntry>, String>;
 
     /// `resources/read` against one server for `uri`.
     ///
@@ -112,11 +114,11 @@ pub trait McpResourceServers: Send + Sync {
     ///
     /// A message when the named server is not connected, when the server reports no such
     /// resource, or when the round fails.
-    fn read_resource(
+    async fn read_resource(
         &self,
         server: &str,
         uri: &str,
-    ) -> impl std::future::Future<Output = Result<Vec<McpResourceContent>, String>> + Send;
+    ) -> Result<Vec<McpResourceContent>, String>;
 }
 
 /// The `ListMcpResourcesTool` tool.
@@ -394,7 +396,6 @@ mod tests {
         fn server_names(&self) -> Vec<String> {
             vec!["probe".to_string()]
         }
-
         async fn list_resources(&self, server: &str) -> Result<Vec<McpResourceEntry>, String> {
             self.calls.lock().unwrap().push(format!("list:{server}"));
             Ok(self.resources.clone())
