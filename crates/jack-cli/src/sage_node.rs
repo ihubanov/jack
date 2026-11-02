@@ -1011,10 +1011,13 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 /// Status and FULL body of one loopback response, read to EOF (sized or chunked).
 ///
+/// The name differs from `read_http_response` (the bare-bytes reader used by the older planning
+/// probes): the two have different return types, and Rust has no overloading.
+///
 /// The managed-Ollama install route streams `text/plain` progress for as long as the download
 /// runs, so the response is read to its terminator rather than the first buffer; the size cap is a
 /// runaway guard, not a length anyone expects.
-fn read_http_response(stream: &mut TcpStream) -> Option<(u16, String)> {
+fn read_http_response_full(stream: &mut TcpStream) -> Option<(u16, String)> {
     use std::io::Read;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -1074,7 +1077,7 @@ fn http_get_json_signed(
         signed.agent_id, signed.nonce, signed.timestamp, signed.signature
     );
     stream.write_all(head.as_bytes()).ok()?;
-    let (status, body) = read_http_response(&mut stream)?;
+    let (status, body) = read_http_response_full(&mut stream)?;
     if !(200..300).contains(&status) {
         return None;
     }
@@ -1111,7 +1114,7 @@ fn http_post_signed_stream(
     );
     stream.write_all(head.as_bytes()).ok()?;
     stream.write_all(payload).ok()?;
-    read_http_response(&mut stream)
+    read_http_response_full(&mut stream)
 }
 
 /// Decode an HTTP/1.1 chunked body. `Go`'s `net/http` streams small JSON this way when it cannot
@@ -1602,12 +1605,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             if let Some(addr) = sentinel_addr(&home) {
                 match prepare_managed_judge(&home, &addr) {
                     Ok(true) => {
-                        if let Err(e) = restart_node_for_judge(&home, rerank.as_ref()) {
-                            if let Ok(mut slot) = RERANK_LOCAL.lock() {
-                                if let Some(server) = slot.take() {
-                                    let _ = server.stop();
-                                }
-                            }
+                        if let Err(e) = restart_node_for_judge(&home) {
                             if let Some(server) = take_embed_local() {
                                 let _ = server.stop();
                             }
@@ -1901,9 +1899,10 @@ fn prepare_managed_judge(home: &Path, addr: &str) -> Result<bool, String> {
 ///
 /// The node's own restart route requires the operator's key, which Jack does not hold; the
 /// process that STARTED the node owns its lifecycle, so it stops the node by the same pid +
-/// start-time identity rule every teardown uses and starts it again. The embedding and rerank
-/// tiers are independent servers and are deliberately left running.
-fn restart_node_for_judge(home: &Path, rerank: Option<&RerankTarget>) -> Result<(), String> {
+/// start-time identity rule every teardown uses and starts it again. The embedding tier is an
+/// independent server and is deliberately left running, and the reranker is SAGE's managed
+/// sidecar (one per device), so the node restart does not touch it.
+fn restart_node_for_judge(home: &Path) -> Result<(), String> {
     if let Some(v) = read_sentinel_json(home) {
         if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
             let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
@@ -1913,7 +1912,7 @@ fn restart_node_for_judge(home: &Path, rerank: Option<&RerankTarget>) -> Result<
             }
         }
     }
-    start_locked(home, rerank)
+    start_locked(home)
 }
 
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
