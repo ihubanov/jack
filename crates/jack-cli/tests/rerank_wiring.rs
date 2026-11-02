@@ -7,17 +7,23 @@
 //! half that was missing — the wiring reached by a real `jack` process:
 //!
 //! * a started local reranker is handed to `sage-gui` as `KIND=llamacpp` + its loopback URL, is
-//!   recorded in the sentinel, is confirmed by the node's own `/health`, and dies with the node
-//!   ([`the_binary_reranks_through_a_local_server`]);
+//!   recorded in the sentinel, is confirmed by the node's own `/v1/dashboard/health`, and dies
+//!   with the node ([`the_binary_reranks_through_a_local_server`]);
+//! * a node whose health route does not carry the reranker block is reported UNVERIFIED, never as
+//!   a match ([`a_health_without_the_reranker_block_is_reported_unverified`]) — the pinned node's
+//!   metrics `/health` answers only `{"status":"healthy"}`, so reading that route could never
+//!   verify anything;
 //! * with no reranker installed the child is told so EXPLICITLY (`SAGE_RERANK_ENABLED=0`), so a
 //!   launcher's `managed` value cannot leak in, and the ordinary screen carries the loud line
 //!   ([`no_local_reranker_is_loud_and_switches_the_node_off`]).
 //!
-//! The stand-ins are deliberate: `sage-gui` binds Jack's REST port, answers `GET /health` with the
-//! reranker block SAGE reports, records the `SAGE_RERANK_*` env it was spawned with, and holds
-//! every other connection (so jack stays alive long enough to be signalled — the `embed_tier_wiring`
-//! fixture). `llama-server` is a python HTTP server that records its argv and answers the llama.cpp
-//! `/v1/rerank` shape. No real model, no real node: the wiring does not depend on either.
+//! The stand-ins are deliberate: `sage-gui` binds Jack's REST port, answers `GET
+//! /v1/dashboard/health` with the reranker block SAGE reports (`GET /health` keeps the pinned
+//! node's `{"status":"healthy"}` shape), records the `SAGE_RERANK_*` env it was spawned with, and
+//! holds every other connection (so jack stays alive long enough to be signalled — the
+//! `embed_tier_wiring` fixture). `llama-server` is a python HTTP server that records its argv and
+//! answers the llama.cpp `/v1/rerank` shape. No real model, no real node: the wiring does not
+//! depend on either.
 
 mod common;
 
@@ -26,8 +32,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A `sage-gui serve` stand-in: record the rerank env, answer `/health` with SAGE's reranker
-/// block, hold every other connection open so jack stays up.
+/// A `sage-gui serve` stand-in: record the rerank env, answer the DASHBOARD health route with
+/// SAGE's reranker block, keep the metrics `/health` at the pinned node's `{"status":"healthy"}`
+/// shape, and hold every other connection open so jack stays up.
+///
+/// `RERANK_TEST_HEALTH_BLOCK=0` makes both routes answer the metrics shape — the pinned node's
+/// own answer — so the unverified path is exercised.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
@@ -35,6 +45,7 @@ host, _, port = addr.rpartition(":")
 with open(os.environ["RERANK_TEST_ENV"], "w") as f:
     for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
+block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((host, int(port)))
@@ -43,10 +54,15 @@ held = []
 while True:
     c, _ = s.accept()
     data = c.recv(4096)
-    if data.startswith(b"GET /health"):
+    if data.startswith(b"GET /v1/dashboard/health") and block:
         body = json.dumps({"embedder": {"reranker": {
             "enabled": os.environ.get("RERANK_TEST_NODE_ENABLED", "1") == "1",
             "model": "BAAI/bge-reranker-v2-m3"}}}).encode()
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        c.close()
+    elif data.startswith(b"GET /health") or data.startswith(b"GET /v1/dashboard/health"):
+        body = b'{"status":"healthy"}'
         c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                   + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
         c.close()
@@ -226,7 +242,9 @@ fn the_binary_reranks_through_a_local_server() {
     assert!(argv.contains("--embedding"), "{argv}");
     assert!(log.contains("reranker tier gpu"), "jack.err:\n{log}");
 
-    // The node's own /health is the witness, and it agrees with what Jack configured.
+    // The node's own dashboard health is the witness, and it agrees with what Jack configured.
+    // Reading `/health` instead would answer `{"status":"healthy"}` and land in the NEXT test's
+    // "unverified" line, so this assertion pins the route.
     assert!(
         log.contains("node reports reranker enabled") || rerank.get("node").is_some(),
         "the reconcile step must record the node's measured state; \
@@ -241,6 +259,42 @@ fn the_binary_reranks_through_a_local_server() {
         wait_gone(server_pid, 10),
         "the rerank server (pid {server_pid}) outlived its node"
     );
+}
+
+/// The pinned node's metrics `/health` answers `{"status":"healthy"}` and carries no reranker
+/// block. A node whose DASHBOARD health answers the same way (an older build, or a store without
+/// `rerankerInfoProvider`) must be reported unverified — never as "matches what Jack configured".
+#[test]
+fn a_health_without_the_reranker_block_is_reported_unverified() {
+    let dir = scratch("noblock");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
+    let gguf = dir.join("bge-reranker-v2-m3-Q8_0.gguf");
+    std::fs::write(&gguf, b"stub").expect("gguf stub");
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("JACK_LLAMA_SERVER_BIN", &llama)
+        .env("JACK_RERANK_GGUF", &gguf)
+        .env("RERANK_TEST_ARGV", dir.join("argv"))
+        .env("RERANK_TEST_HEALTH_BLOCK", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        log.contains("carries no embedder.reranker block"),
+        "the unverified path must name the missing block; \
+         jack.err:\n{log}\nsentinel:\n{snap:#}"
+    );
+    assert!(
+        !log.contains("node reports reranker enabled"),
+        "a body without the block must never read as a match; jack.err:\n{log}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
 }
 
 #[test]
