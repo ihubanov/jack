@@ -334,6 +334,12 @@ def check_verbatim(
     return failures
 
 
+# The `jack-core` descriptions that ship their capture verbatim (#307, #431). A named constant, not
+# a literal inside `check_core_verbatim`, so the self-test scaffold below is built from the SAME
+# source: an arm that grows a name the controls never write would pass vacuously for that name.
+CORE_ADOPTED_DESCRIPTIONS = ("SendMessage", "TeamCreate", "TeamDelete")
+
+
 def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
     """`jack-core`: every shipped file is its capture after declared voice swaps.
 
@@ -490,26 +496,51 @@ def self_test() -> int:
             "Intro line.\n\nNo list here.\n",
         )
 
-    # The core verbatim arm (#307): `SendMessage` ships the capture. The controls prove a
-    # verbatim copy passes, a paraphrase fails, and a captured file nothing `include_str!`s
-    # fails — the last one is the stand-in-come-back arm.
+    # The core verbatim arm (#307, #431): every name in CORE_ADOPTED_DESCRIPTIONS ships the
+    # capture. The controls prove a verbatim copy passes, a paraphrase fails, and a captured file
+    # nothing `include_str!`s fails — the last one is the stand-in-come-back arm.
+    #
+    # The scaffold is built FROM that constant rather than from a private list. When #431 widened
+    # the arm to three names, a scaffold that still wrote only `SendMessage` reported the two new
+    # names as "adopted but absent from the fixture" and went red — correctly, but for a reason
+    # that had nothing to do with the descriptions under test. Deriving the scaffold means a name
+    # adopted later is written here too, so its control cannot pass vacuously.
     core_capture = "Send a message to another agent.\n"
+    probe = "SendMessage"
+    assert probe in CORE_ADOPTED_DESCRIPTIONS, (
+        f"the control probes {probe!r}, which the arm no longer adopts"
+    )
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
         desc = tmpdir / "descriptions"
         desc.mkdir()
         fixture = tmpdir / "tools.json"
         fixture.write_text(
-            json.dumps([{"name": "SendMessage", "description": core_capture}]),
+            json.dumps(
+                [
+                    {"name": name, "description": core_capture}
+                    for name in CORE_ADOPTED_DESCRIPTIONS
+                ]
+            ),
             encoding="utf-8",
         )
 
         def case_core(label: str, expected_failures: int, shipped: str, embed: bool) -> None:
-            (desc / "SendMessage.txt").write_text(shipped, encoding="utf-8")
+            # `shipped` and `embed` drive the ONE tool under control (`probe`); every other
+            # adopted name is written clean and stays embedded, so the planted failure is the
+            # only one counted instead of the whole set going red together.
+            for name in CORE_ADOPTED_DESCRIPTIONS:
+                (desc / f"{name}.txt").write_text(
+                    shipped if name == probe else apply_substitutions(core_capture),
+                    encoding="utf-8",
+                )
+            embeds = "".join(
+                f'const D: &str = include_str!("descriptions/{name}.txt");\n'
+                for name in CORE_ADOPTED_DESCRIPTIONS
+                if embed or name != probe
+            )
             (tmpdir / "team.rs").write_text(
-                'const D: &str = include_str!("descriptions/SendMessage.txt");\n'
-                if embed
-                else 'const D: &str = "Send a message to another agent.";\n',
+                embeds or 'const D: &str = "Send a message to another agent.";\n',
                 encoding="utf-8",
             )
             failures = check_core_verbatim(fixture, desc, tmpdir)
