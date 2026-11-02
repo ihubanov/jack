@@ -12754,30 +12754,46 @@ mod tests {
                 .any(|m| message_text(m).contains("objective ALPHA")),
             "the objective is still visible — verbatim in the transcript"
         );
-        // Scan text attachments only: index 1 of `second` is the raw `ToolResult` the transcript
-        // carries below the budget, not an attachment. #434 (note 23337) fixes the positional
-        // requirement at the end that matters — the live ask owns the request's final user text
-        // and the memo rides above it. Context is never the newest thing the model reads.
+        // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
+        // a raw row, not an attachment. #434 (note 23337) fixes the positional requirement that
+        // matters: a mid-turn request rides the memo directly under the live ask — the ask is the
+        // newest user text the model reads — and the newest tool round stays below both, never
+        // between a call and the result that answers it. The live ask here is the transcript's
+        // own row (ALPHA); a request in this fixture never contains "move on to the next topic",
+        // which belongs to the turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
             .expect("a new tool-result subject re-runs recall as a delta");
         let ask_at = second
             .iter()
-            .rposition(|m| {
+            .position(|m| {
                 m.is_user_turn()
                     && !m.is_meta
-                    && m.user_text().trim() == "move on to the next topic"
+                    && m.user_text().trim() == "objective ALPHA: ship the read path"
             })
-            .expect("the new ask is in the request");
+            .expect("the live ask is in the request");
         assert!(
-            memo_at < ask_at,
-            "the memo must ride ABOVE the live ask (memo at {memo_at}, ask at {ask_at})"
+            ask_at < memo_at,
+            "the memo must ride BELOW the live ask (ask at {ask_at}, memo at {memo_at})"
+        );
+        let tool_result_at = second
+            .iter()
+            .position(|m| {
+                m.content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            })
+            .expect("the tool result is still in the request");
+        assert!(
+            memo_at < tool_result_at,
+            "the memo must ride ABOVE the newest tool round (memo at {memo_at}, tool result at \
+             {tool_result_at})"
         );
         assert_eq!(
-            ask_at,
+            tool_result_at,
             second.len() - 1,
-            "the live ask is the request's final user block"
+            "the newest transcript row owns the request's end"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
