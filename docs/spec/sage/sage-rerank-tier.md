@@ -121,6 +121,25 @@ inside the **hybrid** search, so:
   the hybrid failure and the lane that served, and `--debug` logs
   `jack-sage-recall: <status> via <recall_mode>` plus the decisions-refresh line's `via` suffix.
 
+## 5c. Proving a recall was reranked
+
+`recall_mode: hybrid` names the **lane**, not its reranker: the node's hybrid path falls back to
+plain RRF ordering without a word when the rerank call fails or the node booted with no reranker.
+The response cannot be asked either — it carries neither a score nor a flag (the store returns
+records only; the REST `MemoryResult` has no similarity field).
+
+So the witness is the reranker itself. Under `--debug` Jack re-scores the **returned records**
+against the same query through `POST /v1/rerank` and prints one line:
+
+- records in the reranker's own descending order → `this recall WAS reranked`;
+- records not in that order → `the recall kept RRF order, the node did not rerank it`;
+- the reranker does not answer the check → `whether this recall was reranked is UNVERIFIED`.
+
+The check is what the node itself does: it sorts its candidate pool by these scores (stably, ties
+keeping the served order) and returns the top-K in that order, so re-scoring the returned records
+reproduces the order if and only if the reranker ran. It costs one rerank call of K documents and
+runs only when a debug sink is installed.
+
 ## 6. Measured on the pinned assets, and what is still open
 
 Run on a clean macOS arm64 host (not the operator's node, no live SAGE touched) with `install.sh`'s

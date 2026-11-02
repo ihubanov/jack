@@ -1584,6 +1584,28 @@ fn start_rerank() -> Option<RerankTarget> {
     }
 }
 
+/// The reranker this node is serving, as `(url, model)` (#436).
+///
+/// Read from the node sentinel, which the starting process writes for BOTH paths (it started the
+/// tier, or it recorded `tier:"none"`), so an attacher answers the same question the owner does.
+/// `None` when Jack configured no reranker for this node — the caller must then report the
+/// ordering as unverified instead of assuming the node reranked.
+pub(crate) fn rerank_endpoint() -> Option<(String, String)> {
+    let home = sage_home()?;
+    let v = read_sentinel_json(&home)?;
+    let rerank = v.get(RERANK_KEY)?;
+    let url = rerank
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.is_empty())?;
+    let model = rerank
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some((url.to_string(), model))
+}
+
 /// Join the reranker the node OWNER recorded (#436). No server is spawned: one node, one reranker.
 fn adopt_rerank(home: &Path) -> Option<RerankTarget> {
     let v = read_sentinel_json(home)?;
