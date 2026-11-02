@@ -29,9 +29,19 @@ written, or health-checked.
 
 The stand-in node is a `sage-gui` script: it binds the REST port Jack chooses, serves each
 connection on its own thread, answers `GET /v1/memory/tasks` from the map for the request's
-`X-Agent-Id`, and HOLDS every board read until the test writes a release file. The hold is what
-keeps A attached while B joins (the node stops when the last attacher exits), so B genuinely
-attaches rather than restarting the brain. Its negative control,
+`X-Agent-Id`, and HOLDS the enrollment RPC and every board read until the test writes a release
+file. The hold is what keeps A attached while B joins (the node stops when the last attacher
+exits), so B genuinely attaches rather than restarting the brain.
+
+**2026-11-02 — the hold moved to enrollment, because #436 made the board local.** After the local
+task store landed, a session's only node call is its enrollment (`POST /v1/agent/register`); the
+board is read from `<config>/tasks/local-tasks.json`. The stand-in still held only the board GET,
+so A and B both completed within the test's 20 ms poll and the sentinel never showed two live
+attachers: the mac census job reported the `later` suite red on pipelines 8244 and 8245
+(`test-macos-census` job 153568: `CENSUS-VERDICT some-suite-red (fail=1 unmeasured=0)`, suite
+`later` rc=101), the child gone with `ExitStatus(0)` and `last sentinel: Some((<pid>, 1))`. The
+remedy is the harness's, not the product's: the stand-in now holds the enrollment as well — it
+happens after the attacher claim, so both sessions stay visible for the assertion. Its negative control,
 `stand_in_node_keys_the_board_on_the_agent_header`, sends a direct request with no header and one
 with an unknown id and gets an EMPTY board, while the known id gets its task.
 
