@@ -207,6 +207,14 @@ Rules applied:
   alongside the resources that succeeded, and errors only when nothing could be listed.
 - **An unknown `server` name is an error** naming what *is* connected, so the model can retry.
 
+**Declared limit — the lazily-started built-in is not covered.** The resource tools are registered
+for servers that have **connected**. The built-in Squire roster is the opposite shape: it starts its
+child on the **first call** (#315), so at the moment the tool set is built nothing has connected and
+it contributes no resources — a session with only the built-in gets neither tool. Wiring it would
+mean `ListMcpResourcesTool` starting a browser-driving process merely to enumerate resources its
+manifest does not carry, which is a behaviour decision this change does not take. `--mcp-config`
+servers (explicit or via the `Overridden` setting) are connected eagerly and **are** covered.
+
 **NOT OBSERVED — no parity claimed for the result text.** Neither tool's model-facing result string
 was captured. Jack's wording for both results is its own (a one-line-per-resource listing, and the
 resource's chunks in order with a blob labelled as base64). The structured `data` payload carries
