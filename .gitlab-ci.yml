@@ -2107,13 +2107,23 @@ build:
 # the distinct verdict INCOMPLETE, never QUALIFIED. A non-timeout backend error still fails
 # immediately. The job itself is not retried: a rerun re-spends ~14 runner-minutes, and a starved
 # runner is a signal to re-arm, not a measurement to repeat.
+#
+# JOB BUDGET (job 154202). The work is ~14 runner-minutes on an idle runner (153863: `elapsed
+# 669.83s`, QUALIFIED on both axes) and ~36 with the pipeline's own 48 jobs competing (154011:
+# `elapsed 1973.25s`, QUALIFIED on both axes, same dataset digest a8e5f4ad30a56dc9). Under three
+# CONCURRENT judge-qualify jobs from overlapping MR pipelines (p8267/p8268/p8269, each starting its
+# own CPU llama-server) one run passed the 1 h job timeout and was killed mid-run (exit 143), which
+# reads as a red though the same inputs had just qualified. Two levers, both here: `resource_group`
+# so two judge servers never share the runner, and a timeout with real headroom over the measured
+# contended run rather than 1.8x it.
 judge-qualify:
   image: rust:1-bookworm
   stage: build
   needs: [build]
   interruptible: false
   cache: { key: "judge-qualify", paths: [] }
-  timeout: 1h
+  resource_group: judge-qualify
+  timeout: 2h
   rules: *release-inputs
   # KEEP the default before_script: it exports the authenticated egress proxy (the model and the
   # llama.cpp asset are fetched over it) and NO_PROXY for 127.0.0.1, which the health probes need.
