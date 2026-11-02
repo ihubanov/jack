@@ -593,7 +593,7 @@ mod tests {
                      "options": [{"label": "A", "description": "a"},
                                  {"label": "B", "description": "b"}],
                      "multiSelect": false}]}),
-                "question is required",
+                "questions[0].`question` is required and must be a non-empty string",
             ),
             (
                 json!({"questions": [
