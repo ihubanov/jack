@@ -201,74 +201,7 @@ fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&raw).ok()
 }
 
-/// A loopback OpenAI-compatible embedder (#448). The reranker is part of SEMANTIC recall, so a
-/// keyword-only install (`tier: "none"`) deliberately skips its setup; these tests exercise that
-/// setup, so they must first measure a semantic tier. Killing the child with the guard keeps a
-/// panicking test from leaking a stub.
-const FAKE_EMBED: &str = r#"#!/usr/bin/env python3
-import json, os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-class Handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        body = json.dumps({"data": [{"embedding": [0.0] * 1536}]}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-server = HTTPServer(("127.0.0.1", 0), Handler)
-with open(os.environ["RERANK_TEST_EMBED_PORT"], "w") as f:
-    f.write(str(server.server_address[1]))
-server.serve_forever()
-"#;
-
-struct Embedder {
-    child: Child,
-    url: String,
-}
-
-impl Drop for Embedder {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Start [`FAKE_EMBED`] and return the guard plus its full `/v1/embeddings` endpoint.
-fn start_embedder(dir: &Path) -> Embedder {
-    let bin = write_executable(&dir.join("embedder"), FAKE_EMBED);
-    let port_file = dir.join("embed.port");
-    let mut child = Command::new(&bin)
-        .env("RERANK_TEST_EMBED_PORT", &port_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the embedder stand-in");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(port) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = port.trim().parse::<u16>() {
-                return Embedder {
-                    child,
-                    url: format!("http://127.0.0.1:{port}/v1/embeddings"),
-                };
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("the embedder stand-in never published its port");
-}
-
-fn base_command(dir: &Path, node: &Path, env_file: &Path, embed_url: &str) -> Command {
+fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -278,8 +211,6 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path, embed_url: &str) -> Co
         .env("HOME", dir)
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
-        // #448: a measured semantic tier, or the reranker setup below is deliberately skipped.
-        .env("JACK_EMBED_URL", embed_url)
         .env("RERANK_TEST_ENV", env_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -348,9 +279,8 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let dir = scratch("start");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
-    let embedder = start_embedder(&dir);
 
-    let mut jack = base_command(&dir, &node, &env_file, &embedder.url)
+    let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "0")
         .spawn()
@@ -416,9 +346,8 @@ fn an_adopted_sidecar_is_not_started_again() {
     let dir = scratch("adopt");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
-    let embedder = start_embedder(&dir);
 
-    let mut jack = base_command(&dir, &node, &env_file, &embedder.url)
+    let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "1")
         .env("RERANK_TEST_MANAGED", "1")
@@ -456,9 +385,8 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
     let dir = scratch("persist");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
-    let embedder = start_embedder(&dir);
 
-    let mut jack = base_command(&dir, &node, &env_file, &embedder.url)
+    let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "1")
         .env("RERANK_TEST_MANAGED", "0")
@@ -490,9 +418,8 @@ fn no_managed_reranker_is_loud() {
     let dir = scratch("unavailable");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
-    let embedder = start_embedder(&dir);
 
-    let mut jack = base_command(&dir, &node, &env_file, &embedder.url)
+    let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_AVAILABLE", "0")
         .spawn()
         .expect("spawn jack");
@@ -523,9 +450,8 @@ fn a_health_without_the_reranker_block_is_reported_unverified() {
     let dir = scratch("noblock");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
-    let embedder = start_embedder(&dir);
 
-    let mut jack = base_command(&dir, &node, &env_file, &embedder.url)
+    let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_HEALTH_BLOCK", "0")
         .spawn()
         .expect("spawn jack");

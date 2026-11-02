@@ -14,8 +14,10 @@
 //!   present** — the gate defaults on, so the switch alone is not enough (#448)
 //!   ([`the_embedder_yields_the_card_only_when_the_managed_judge_is_present`]);
 //! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
-//!   on keyword recall instead of entering SAGE's judge/reranker provisioning — the repro of
-//!   job 155484's 300 s kill ([`a_keyword_only_install_skips_memory_stack_provisioning`]);
+//!   on keyword recall: it never enters SAGE's judge provisioning and never starts the reranker's
+//!   first-time downloads — the repro of job 155484's 300 s kill
+//!   ([`a_keyword_only_install_skips_memory_stack_provisioning`] and
+//!   [`a_keyword_only_install_never_starts_the_reranker_downloads`]);
 //! * but the judge is SAGE's and independent of the embed tier: an explicit gate opt-in on the
 //!   same keyword-only shape DOES ask the node for it, and only the download routes are withheld
 //!   ([`an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`]);
@@ -48,9 +50,13 @@ use std::time::{Duration, Instant};
 /// Every request line is appended to `EMBED_TEST_NODE_LEDGER` when that names a file, so a test
 /// can assert which routes Jack never called (the provisioning routes, #448).
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
-import os, socket
+import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 ledger = os.environ.get("EMBED_TEST_NODE_LEDGER")
+# `EMBED_TEST_RERANKER=down` answers the managed-reranker status as a build that HAS the
+# reranker but has neither installed its engine nor downloaded its model, with nothing running.
+# That is the shape whose guided setup would stream a 15-minute install plus a 636 MB model.
+reranker_down = os.environ.get("EMBED_TEST_RERANKER") == "down"
 host, _, port = addr.rpartition(":")
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -67,7 +73,18 @@ while True:
     if ledger:
         with open(ledger, "a", encoding="utf-8") as f:
             f.write(line.decode("utf-8", "replace").split(" ", 1)[-1] + "\n")
-    if b"/v1/dashboard/" in line:
+    if reranker_down and b"/v1/dashboard/reranker/setup/status" in line:
+        body = json.dumps({
+            "available": True, "os": "linux", "binary_found": False,
+            "engine_installed": False, "install_supported": True, "engine_bytes": 0,
+            "model_name": "bge-reranker-v2-m3 (Q8_0)", "model_bytes": 0,
+            "model_ready": False, "downloading": False, "installing": False,
+            "running": False, "managed": False, "url": "http://%s" % addr,
+        }).encode()
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        c.close()
+    elif b"/v1/dashboard/" in line:
         c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         c.close()
     else:
@@ -516,7 +533,14 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
     }
 
     let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
-    for forbidden in ["/v1/dashboard/embeddings/", "/v1/dashboard/reranker/setup"] {
+    // #448: only the LONG streams are withheld. The reranker's status read (and the adoption of a
+    // sidecar that is already running) is how the session tells the truth about the node, so it
+    // is not tier-gated; its first-time engine/model downloads are.
+    for forbidden in [
+        "/v1/dashboard/embeddings/",
+        "/v1/dashboard/reranker/setup/install-engine",
+        "/v1/dashboard/reranker/setup/download",
+    ] {
         assert!(
             !ledger.contains(forbidden),
             "a keyword-only install must not enter SAGE provisioning ({forbidden}); ledger:\n{ledger}"
@@ -526,6 +550,60 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
     assert!(
         err.contains("skipped this run"),
         "the skip must be named, not silent; jack.err:\n{err}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: a keyword-only install must not START the reranker's first-time downloads. The status
+/// read is allowed — it is how Jack reports what the node serves — but with `tier: "none"` the
+/// `install-engine` (up to 15 minutes) and `download` (a 636 MB model) streams can never be used
+/// by anything, and on the darwin bundle that is the hold the 300 s kill was made of. The node
+/// here HAS the reranker and reports it down with nothing installed, so the refusal can only come
+/// from the tier gate; the ledger proves no stream was entered and the line names the skip.
+#[test]
+fn a_keyword_only_install_never_starts_the_reranker_downloads() {
+    let dir = scratch("keyword-rerank");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+
+    let mut jack = base_command(&dir, &node)
+        .env("EMBED_TEST_RERANKER", "down")
+        .spawn()
+        .expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert_eq!(
+        snap.get("embed")
+            .and_then(|e| e.get("tier"))
+            .and_then(serde_json::Value::as_str),
+        Some("none"),
+        "the fixture has no engine and no remote; sentinel:\n{snap:#}\njack.err:\n{err}"
+    );
+
+    let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
+    assert!(
+        ledger.contains("/v1/dashboard/reranker/setup/status"),
+        "the status read is how the session reports what the node serves; ledger:\n{ledger}"
+    );
+    for forbidden in [
+        "/v1/dashboard/reranker/setup/install-engine",
+        "/v1/dashboard/reranker/setup/download",
+        "/v1/dashboard/reranker/setup/start",
+    ] {
+        assert!(
+            !ledger.contains(forbidden),
+            "a keyword-only install must not enter the reranker's setup stream ({forbidden}); \
+             ledger:\n{ledger}"
+        );
+    }
+    assert!(
+        err.contains("there is no semantic embedding tier to rerank") && err.contains("skipped"),
+        "the skip must be loud and name the reason; jack.err:\n{err}"
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
@@ -571,8 +649,9 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
         "the 404 status must stop the provisioning before any install stream; ledger:\n{ledger}"
     );
     assert!(
-        !ledger.contains("/v1/dashboard/reranker/setup"),
-        "the reranker is semantic recall and stays skipped with no tier; ledger:\n{ledger}"
+        !ledger.contains("/v1/dashboard/reranker/setup/install-engine")
+            && !ledger.contains("/v1/dashboard/reranker/setup/download"),
+        "the reranker's first-time downloads need a semantic tier; ledger:\n{ledger}"
     );
 
     let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();

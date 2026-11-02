@@ -150,7 +150,8 @@ So, when the embed record says no tier answered (`tier: "none"`):
 | route family | a *default-on* gate | an explicit `JACK_SAGE_MEMORY_GATE=on/1` |
 |---|---|---|
 | judge (`embeddings/status`, `install-ollama`, `start-ollama`) | **not called** | **called** — the operator asked for a judge |
-| reranker (`reranker/setup/*`) | not called | not called — semantic recall has nothing to rerank |
+| reranker `status` / `start` / health read-back | **called** | **called** — reading what the node serves, adopting a live sidecar and reporting it are not recall work and do not depend on the tier |
+| reranker first-time downloads (`install-engine`, `download`) | **not called** | **not called** — semantic recall has nothing to rerank |
 
 A *default* is policy, not an ask: the switch defaults on everywhere, so only an explicit, non-empty
 truthy value (`judge_server::gate_requested`) licenses the judge's download on a tierless install.
@@ -158,14 +159,17 @@ With a semantic tier (`tier` is `gpu`/`cpu`/`remote`) the shipped first-run prov
 unchanged (#436). The embedder record is the measurement — no second probe, and an **absent** record
 (an older sentinel) is *unknown*, never "down", so an attacher keeps the shipped behaviour.
 
-Every skip is named on the judge line (`jack: no semantic embedding tier and no explicit gate
-opt-in — SAGE's judge provisioning is skipped this run; …`, and the reranker sibling), never
-silent. Pinned by
+Every skip is named: on the judge line (`jack: no semantic embedding tier and no explicit gate
+opt-in — SAGE's judge provisioning is skipped this run; …`) and, for the reranker's downloads, on
+the reranker line (`… there is no semantic embedding tier to rerank — the first-time install is
+skipped this run`), never silent. Pinned by
 `judge_server::tests::only_an_explicit_switch_counts_as_asking_for_the_gate`,
 `sage_node::tests::a_keyword_only_install_provisions_the_judge_only_when_the_gate_was_asked_for`,
 `sage_node::tests::the_embed_record_says_whether_a_tier_answered`,
-`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning`, and
-`embed_tier_wiring::an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`.
+`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning`,
+`embed_tier_wiring::an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`, and
+`embed_tier_wiring::a_keyword_only_install_never_starts_the_reranker_downloads`; the tier-less
+`rerank_wiring` fixtures pin the other half (status read, adoption, loud report).
 
 ---
 

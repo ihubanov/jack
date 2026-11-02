@@ -1718,20 +1718,15 @@ pub(crate) fn ensure() -> Result<String, String> {
     // `reranker_managed=1`, and SAGE brings the sidecar back at each boot from then on. Every
     // later Jack run re-probes it and calls `start` again if it is down: SAGE never restarts a
     // dead sidecar by itself.
-    // #448: unlike the judge, the reranker IS part of semantic recall: it reranks what the
-    // embedder retrieved. A keyword-only install has nothing for it to rerank, so its setup
-    // (a cross-encoder engine download plus a model) is skipped even when the gate was explicitly
-    // asked for. That download is what held a keyword-only turn to its 300 s kill (job 155484).
+    // #448: the reranker's status read, the adoption of a running sidecar and the loud report of
+    // what happened are NOT semantic-recall work — they are how the session tells the truth about
+    // the node, so they must not depend on the embed tier (an operator's healthy sidecar is
+    // adopted even on a keyword-only install). Only the long FIRST-TIME downloads are tier-gated:
+    // a keyword-only install has nothing for the reranker to rerank, so the pinned engine and its
+    // model can never be used, and on the darwin bundle that stream is what held a 1 s turn to
+    // its 300 s kill (job 155484).
     if let Some(addr) = sentinel_addr(&home) {
-        if embed_up == Some(false) {
-            judge_line(
-                "jack: no semantic embedding tier — SAGE's reranker provisioning is skipped this \
-                 run, so recall runs keyword-only"
-                    .to_string(),
-            );
-        } else {
-            ensure_managed_rerank(&home, &addr);
-        }
+        ensure_managed_rerank(&home, &addr, embed_up != Some(false));
     }
     // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
     // the owner just started the node, an attacher joined one — and never infer it from the env
@@ -2238,7 +2233,13 @@ const RERANK_WITNESS_WAIT: Duration = Duration::from_millis(500);
 ///
 /// A failure is NOT fatal: recall keeps RRF ordering, and the reason is printed, recorded in the
 /// sentinel, and shown on the pre-screen notice.
-fn ensure_managed_rerank(home: &Path, addr: &str) {
+///
+/// #448: `allow_downloads` gates ONLY the two long first-time streams (`install-engine`, up to 15
+/// minutes; `download`, up to an hour). With no semantic embedding tier the install/download step
+/// is skipped and named, because nothing will ever ask that sidecar to rerank — but the status
+/// read, the adoption of an already-running sidecar and the report all still happen, because they
+/// describe what the node is actually serving.
+fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
     let log_path = home.join(SIDECAR_LOG);
     let mut setup = match read_rerank_setup(addr) {
         Ok(setup) => setup,
@@ -2271,12 +2272,30 @@ fn ensure_managed_rerank(home: &Path, addr: &str) {
                 );
                 return;
             }
+            if !allow_downloads {
+                report_rerank_failure(
+                    home,
+                    &log_path,
+                    "SAGE's pinned reranker engine is not installed and there is no semantic \
+                     embedding tier to rerank — the first-time install is skipped this run",
+                );
+                return;
+            }
             if let Err(reason) = post_rerank_setup(addr, "install-engine", INSTALL_ENGINE_TIMEOUT) {
                 report_rerank_failure(home, &log_path, &format!("install-engine: {reason}"));
                 return;
             }
         }
         if !setup.running && !setup.model_ready {
+            if !allow_downloads {
+                report_rerank_failure(
+                    home,
+                    &log_path,
+                    "SAGE's reranker model is not downloaded and there is no semantic embedding \
+                     tier to rerank — the first-time download is skipped this run",
+                );
+                return;
+            }
             if let Err(reason) = post_rerank_setup(addr, "download", DOWNLOAD_TIMEOUT) {
                 report_rerank_failure(home, &log_path, &format!("download: {reason}"));
                 return;
