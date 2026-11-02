@@ -274,9 +274,10 @@ fn count(path: &Path, want: &str) -> usize {
 /// agent key (the live transport rejects any other seed length before dialing the node). Mirrors
 /// `embed_tier_wiring.rs` so this file measures the SAME entry path.
 ///
-/// `embed_url` is the remote stand-in's `/v1/embeddings` endpoint: the measured semantic tier that
-/// keeps provisioning enabled (#448). Without it this install is keyword-only and the gate is
-/// deliberately never provisioned, which is a different feature.
+/// `embed_url` is the remote stand-in's `/v1/embeddings` endpoint: a measured semantic tier. The
+/// judge is independent of that tier (#448) — what provisions it here is the explicit
+/// `JACK_SAGE_MEMORY_GATE=1` opt-in below; the tier is set anyway so the keyword-only recall path
+/// cannot mask this test.
 fn base_command(
     dir: &Path,
     stderr_name: &str,
