@@ -21,9 +21,11 @@
 //! ## Why A is held open
 //!
 //! The node stops when the LAST attacher exits (#218), so a sequential A-then-B run would tear the
-//! brain down between them. The stand-in node therefore HOLDS every board read until the test
-//! writes a release file: A stays attached, B attaches beside it, and both complete together. The
-//! hold is the assertion's mechanism, not latency hiding.
+//! brain down between them. The stand-in node therefore HOLDS the enrollment RPC (and every board
+//! read) until the test writes a release file: A stays attached, B attaches beside it, and both
+//! complete together. The hold is the assertion's mechanism, not latency hiding — and since #436
+//! moved the board into Jack's local store, the session's only node call is the enrollment, so the
+//! hold has to be there.
 //!
 //! ## What is NOT expressible on the shipped wire
 //!
@@ -55,8 +57,10 @@ use std::time::{Duration, Instant};
 /// * binds the REST address Jack chose and serves each connection on its own thread, so two
 ///   sessions can be held at once;
 /// * answers `GET /v1/memory/tasks` with the tasks seeded for the request's `X-Agent-Id`;
-/// * when `JACK260_RELEASE` is set, HOLDS every board read until that file exists (keeps A attached
-///   while B joins);
+/// * when `JACK260_RELEASE` is set, HOLDS the enrollment RPC and every board read until that file
+///   exists (keeps A attached while B joins). The enrollment hold is what keeps a session visible:
+///   #436 made the board local, so a later session's only node call is its enrollment — a hold on
+///   board reads alone would let both sessions bolt before a second attacher could be observed;
 /// * accepts a write-shaped `POST` and stores its content under the submitting id (the current wire
 ///   never sends one — see the module docs);
 /// * appends one line per HTTP request — `METHOD PATH X-Agent-Id` — to `JACK260_RECORD`; a bare
@@ -134,6 +138,10 @@ def handle(c):
         if path == "/v1/agent/register":
             # #322: enrollment is its own RPC. Answer it explicitly so it is not mistaken for a
             # task write (which would put an empty task on the board this test reads).
+            # #436: with the board local this is a session's ONLY node call, so the hold belongs
+            # here — holding only the board GET would hold nobody, and both sessions would exit
+            # before the sentinel could ever show two live attachers.
+            wait_release()
             resp = b'{"tx_hash":"stub","nonce":1,"committed":true,"message":"ok"}'
             head = ("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: "
                     + str(len(resp)) + "\r\nConnection: close\r\n\r\n")
@@ -675,8 +683,9 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         bound.trim()
     );
 
-    // Both reads are held; release them and let the sessions finish.
-    std::fs::write(&io.release, b"go").expect("release the held board reads");
+    // Both sessions are held at their enrollment (#436: their only node call, the board being
+    // local); release them and let them finish.
+    std::fs::write(&io.release, b"go").expect("release the held enrollments");
     let out_a = collect(session_a);
     let out_b = collect(session_b);
 
