@@ -178,8 +178,9 @@ fn signed_message_reproduces_the_captured_embed_request() {
 fn recall_round_trips_and_renames_the_wire_shape() {
     let endpoint = spawn_mock(vec![
         Route { path: "/v1/embed", status: 200, body: EMBED_OK },
+        // #436 S1b: hybrid is the default recall lane; this mock asserts the path it receives.
         Route {
-            path: "/v1/memory/query",
+            path: "/v1/memory/hybrid",
             status: 200,
             body: r#"{"results":[RECORD],"total_count":1,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#
                 .replace("RECORD", record_json())
@@ -215,7 +216,7 @@ fn empty_store_is_ok_empty_not_broken() {
             body: EMBED_OK,
         },
         Route {
-            path: "/v1/memory/query",
+            path: "/v1/memory/hybrid",
             status: 200,
             body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
         },
@@ -237,7 +238,7 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
             body: EMBED_OK,
         },
         Route {
-            path: "/v1/memory/query",
+            path: "/v1/memory/hybrid",
             status: 200,
             body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":1853}}"#,
         },
@@ -252,11 +253,11 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
         .as_deref()
         .unwrap()
         .contains("1853 candidate(s)"));
-    // Synthesised client-side fields name the lane recall actually ran (#364): the shared helper
-    // wires no dedicated embedder and the mock's `/v1/embed` carries no stamp, so the vector lane
-    // ran — `semantic_only`, not degraded. The stamp pairing itself is proven in
-    // `the_embed_stamp_decides_the_reported_mode`.
-    assert_eq!(envelope.recall_mode, "semantic_only");
+    // Synthesised client-side fields name the lane recall actually ran (#364/#436): the shared
+    // helper wires no dedicated embedder and the mock's `/v1/embed` carries no stamp, so the
+    // recall lane ran — the hybrid route is the default since #436 S1b — `hybrid`, not degraded.
+    // The stamp pairing itself is proven in `the_embed_stamp_decides_the_reported_mode`.
+    assert_eq!(envelope.recall_mode, "hybrid");
     assert!(!envelope.semantic_degraded);
     assert_eq!(
         RecallOutcome::from_envelope(envelope).status(),
@@ -268,8 +269,8 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
 /// ran, and the lane is decided by the node's own `embedding_provider` stamp — not by whether a
 /// *dedicated* embedder happens to be configured. A `hash` stamp runs the text lane and must
 /// report `keyword_only`/degraded; a semantic space (here the dedicated-embedder path) keeps the
-/// vector lane and must report `semantic_only`/not degraded. Proven by driving the real transport
-/// both ways, so the pairing can fail in either direction.
+/// recall lane and must report `hybrid`/not degraded since #436 S1b. Proven by driving the real
+/// transport both ways, so the pairing can fail in either direction.
 #[test]
 fn the_embed_stamp_decides_the_reported_mode() {
     // A config whose only difference between the two runs is which embedder path it takes.
@@ -293,7 +294,7 @@ fn the_embed_stamp_decides_the_reported_mode() {
                     body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
                 },
                 Route {
-                    path: "/v1/memory/query",
+                    path: "/v1/memory/hybrid",
                     status: 200,
                     body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
                 },
@@ -333,7 +334,7 @@ fn the_embed_stamp_decides_the_reported_mode() {
         !semantic.semantic_degraded,
         "a configured embedder must NOT report degradation"
     );
-    assert_eq!(semantic.recall_mode, "semantic_only");
+    assert_eq!(semantic.recall_mode, "hybrid");
 }
 
 #[test]
@@ -437,9 +438,11 @@ fn a_prefixed_endpoint_signs_exactly_the_path_it_requests() {
 /// #345: a failed semantic query degrades the recall — an empty envelope that SAYS it is degraded,
 /// carrying the node's reason — instead of aborting the tool call.
 ///
-/// The config here HAS an embedder, so a successful query reports `semantic_only` and
+/// The config here HAS an embedder, so a successful recall reports `hybrid` and
 /// `semantic_degraded=false`; these assertions therefore cannot pass on the happy path (they red
 /// against a harness that never reaches the degraded branch, because the call errors instead).
+/// Since #436 S1b the default lane is hybrid, so BOTH lanes are scripted to fail — the fall-open
+/// must be exhausted before the degraded envelope is the honest answer.
 #[test]
 fn a_failed_query_degrades_the_recall_instead_of_aborting() {
     for status in [500u16, 403] {
@@ -448,6 +451,11 @@ fn a_failed_query_degrades_the_recall_instead_of_aborting() {
                 path: "/v1/embeddings",
                 status: 200,
                 body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+            },
+            Route {
+                path: "/v1/memory/hybrid",
+                status,
+                body: r#"{"title":"Query failed","detail":"node said no"}"#,
             },
             Route {
                 path: "/v1/memory/query",

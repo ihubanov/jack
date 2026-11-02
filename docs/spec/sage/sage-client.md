@@ -56,7 +56,7 @@ request shapes. Observed tools and their request fields:
 | `confidence_floor` | number | the node's floor; records below it are **withheld** |
 | `hidden_by_confidence_floor` | integer | matched-but-withheld count |
 | `filter_note` | string | human note when records were withheld |
-| `recall_mode` | enum (`semantic_only`\|…) | |
+| `recall_mode` | enum (`semantic_only`\|`keyword_only`\|`hybrid`\|…) | the lane that served the call; `hybrid` is the reranker-ordered fused lane (#436 S1b) |
 | `semantic_degraded` | boolean | true if embedding recall degraded (e.g. keyword fallback) |
 
 ### 2.3 Memory record
@@ -93,8 +93,11 @@ not observed; the full `recall_mode` enum; how a caller's `min_confidence` inter
 
 Recall is **two round-trips**: the query is **vectorised before it is searched**. The first call is
 `POST /v1/embed` (captured — `beast/sage-recall-wire.json`); the resulting **1536-dim** vector
-(`gte-Qwen2-1.5B-instruct`, `openai-compatible`) is what `/v1/memory/query` then carries. So recall
-**requires a reachable embedding provider**, configured by env (observed):
+(`gte-Qwen2-1.5B-instruct`, `openai-compatible`) is what the recall call then carries. Jack posts
+`POST /v1/memory/hybrid` by default — the fused lane, and the only one the node's cross-encoder
+reranker orders (#436 S1b) — and falls open to the observed `POST /v1/memory/query` on a node that
+does not serve hybrid. So recall **requires a reachable embedding provider**, configured by env
+(observed):
 
 | Env | Value (observed; host redacted) |
 |---|---|
@@ -314,7 +317,10 @@ Other endpoints seen on the same wire (context warming / writes, not the recall 
 - **Federation** — `scope`/`federated`/`federate_chains` params exist; the cross-node wire was not
   exercised (a single-node recall was captured).
 - **`filter_note` / `recall_mode` / `semantic_degraded` derivation** — these tool-envelope fields are
-  client-side; the exact conditions that produce each `recall_mode` value were not observed.
+  client-side; the node's own `recall_mode` values were not observed. Jack's synthesis names the lane
+  it posted and parsed: `hybrid` (the default fused lane), `semantic_only` (the legacy vector lane,
+  or the hybrid fall-open — the `filter_note` names the refusal), and `keyword_only` (the node's
+  text lane on a non-semantic embed space).
 - **The ordering rule** — wire `results[]` carries no similarity score; rank is array position only,
   and the node's sort was not separately observed.
 - **Fitness aggregate / ratchet** — only per-task `reflect` observed (§4).

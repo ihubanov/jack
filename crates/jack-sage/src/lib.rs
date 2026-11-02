@@ -20,10 +20,13 @@
 //! ## What is deliberately NOT here
 //!
 //! - **The wire to the SAGE node** is now implemented: [`HttpSageTransport`] reproduces the
-//!   captured recall RPC (two signed round-trips — `POST /v1/embed` then `POST /v1/memory/query`
-//!   — with the client-side rename onto the §2.2 envelope). See the crate module
-//!   [`wire`](crate) docs and fixture `sage-recall-wire.json`. Any tool not on that wire
-//!   still reports the node as unreachable.
+//!   captured recall RPC (two signed round-trips — `POST /v1/embed` then the recall call, with
+//!   the client-side rename onto the §2.2 envelope). The recall call is `POST /v1/memory/hybrid`
+//!   by default (#436 S1b): that is the only lane on which the node's cross-encoder reranker
+//!   orders the results; a node without it falls open to `POST /v1/memory/query` (or the text
+//!   lane on a non-semantic embed space), and the envelope's `recall_mode` names the lane that
+//!   actually ran. See the crate module [`wire`](crate) docs and fixture `sage-recall-wire.json`.
+//!   Any tool not on that wire still reports the node as unreachable.
 //! - **The committed `sage_remember` response.** Only the *staging* shape is observed (§3); a
 //!   real commit mutates shared memory. [`StagedRecord`] is the authoritative client-side
 //!   result; the commit *response* is still held (the write request shape is observed).
@@ -103,9 +106,10 @@ pub use submit_class::{
 };
 pub use wire::{
     configured_embed_target, ensure_agent_key, signed_message, EmbedRequest, EmbedResponse,
-    Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest, SageSigner, SignedHeaders,
-    WireFiltered, WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE,
-    EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN,
-    OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER,
-    OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, REGISTER_PATH, SUBMIT_PATH,
+    Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest, RecallLane, SageSigner,
+    SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE,
+    EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV, HYBRID_PATH,
+    OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
+    OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID,
+    RECALL_MODE_KEYWORD, RECALL_MODE_SEMANTIC, REGISTER_PATH, SUBMIT_PATH,
 };

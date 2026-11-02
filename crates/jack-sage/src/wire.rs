@@ -5,7 +5,9 @@
 //!
 //! 1. **A recall is two signed round-trips.** The client vectorises the query itself with
 //!    `POST /v1/embed {"text": q}` → `{"embedding": [1536 floats]}`, then sends that vector to
-//!    `POST /v1/memory/query`. The node does **not** embed server-side on this path.
+//!    `POST /v1/memory/hybrid` (#436 S1b — the fused lane, and the only one the node's
+//!    cross-encoder reranker orders), falling open to `POST /v1/memory/query` when the node does
+//!    not serve the hybrid route. The node does **not** embed server-side on this path.
 //! 2. **The wire keys differ from the tool envelope.** The node returns
 //!    `{results, total_count, filtered:{by, confidence_floor, hidden_by_confidence_floor}}`, and a
 //!    record carries `memory_type`/`domain_tag`/`confidence_score` (plus `initial_confidence`/
@@ -59,6 +61,11 @@ use crate::submit_class::{classify_submit, SubmitClass};
 pub const EMBED_PATH: &str = "/v1/embed";
 /// The recall RPC (observed: `POST /v1/memory/query`).
 pub const QUERY_PATH: &str = "/v1/memory/query";
+/// The **hybrid** recall RPC (`POST /v1/memory/hybrid`): the node fuses its FTS5/BM25 and vector
+/// lanes with reciprocal-rank fusion, and **the only recall lane on which the node's
+/// cross-encoder reranker runs** (#436 S1b — the store's rerank pass lives inside the hybrid
+/// search, so a `/v1/memory/query` recall can never be reordered by it).
+pub const HYBRID_PATH: &str = "/v1/memory/hybrid";
 /// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
 pub const SUBMIT_PATH: &str = "/v1/memory/submit";
 /// The node's **text** recall lane (`POST /v1/memory/search`, an FTS5 match over content rather
@@ -126,6 +133,46 @@ pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
 /// honest "no" — the report names the lane that actually ran rather than always claiming
 /// `semantic_only`.
 pub const RECALL_MODE_KEYWORD: &str = "keyword_only";
+/// The `recall_mode` reported when the **hybrid** lane served the recall (#436 S1b). This is the
+/// only lane whose ordering the node's reranker produced, so the report can say which ordering a
+/// result actually carries instead of calling every non-text-lane answer `semantic_only`. The
+/// spec's `recall_mode` enum is OPEN (§7); this is the honest name of the lane that ran.
+pub const RECALL_MODE_HYBRID: &str = "hybrid";
+
+/// The recall lane that **actually served** a call, for the [`RecallEnvelope`] report (#436 S1b).
+///
+/// A recall is never labelled by the lane it *asked for*: the hybrid lane is the default, but an
+/// older node without `POST /v1/memory/hybrid` falls open to the vector query, and a node whose
+/// embed stamps the non-semantic `hash` space runs the text lane. The mode field names whichever
+/// of these ran, so "hybrid" in a log is a claim about ordering that was measured, not intended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallLane {
+    /// `POST /v1/memory/hybrid` served the recall — RRF fusion, reranker-ordered when the node has
+    /// one attached.
+    Hybrid,
+    /// `POST /v1/memory/query` served the recall (legacy vector lane, or the hybrid fall-open).
+    Semantic,
+    /// `POST /v1/memory/search` served the recall (the node's text lane on a non-semantic space).
+    Keyword,
+}
+
+impl RecallLane {
+    /// The `recall_mode` value this lane reports.
+    #[must_use]
+    pub fn mode(self) -> &'static str {
+        match self {
+            Self::Hybrid => RECALL_MODE_HYBRID,
+            Self::Semantic => RECALL_MODE_SEMANTIC,
+            Self::Keyword => RECALL_MODE_KEYWORD,
+        }
+    }
+
+    /// Whether the lane is the degraded (non-semantic) one — only the text lane is.
+    #[must_use]
+    pub fn semantic_degraded(self) -> bool {
+        self == Self::Keyword
+    }
+}
 /// The observed agent-key env (an explicit override of the default key path).
 pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 /// Opt-in read-back of a committed write (#210): a 2xx proves the call was accepted, not that the
@@ -412,21 +459,15 @@ impl WireQueryResponse {
     /// | — | `filter_note`, `recall_mode`, `semantic_degraded` **synthesised** |
     ///
     /// `semantic_degraded`/`recall_mode` are **not** hardcoded "semantic". They name the lane
-    /// recall actually ran — `true`/`keyword_only` only when the node's embedding-space stamp
-    /// forced the text lane — so the report can say "no" (#226, the #217 defect class: a skipped
-    /// gate and a passing gate must not read identically). The caller derives the flag from that
-    /// lane (#364), not from whether a dedicated embedder is configured.
+    /// recall actually ran — `keyword_only` only when the node's embedding-space stamp forced the
+    /// text lane, `hybrid` when the fused lane served the call (#436 S1b) — so the report can say
+    /// "no" (#226, the #217 defect class: a skipped gate and a passing gate must not read
+    /// identically). The caller derives the lane from what it actually posted and parses (#364,
+    /// #436), not from whether a dedicated embedder is configured.
     #[must_use]
-    pub fn into_envelope(self, semantic_degraded: bool) -> RecallEnvelope {
+    pub fn into_envelope(self, lane: RecallLane) -> RecallEnvelope {
         let hidden = self.filtered.hidden_by_confidence_floor;
         let floor = self.filtered.confidence_floor;
-        // Synthesised client-side (not sent by the node); the caller passes the lane recall ran
-        // (#364), so `keyword_only` can never describe a query that was in fact semantic.
-        let recall_mode = if semantic_degraded {
-            RECALL_MODE_KEYWORD
-        } else {
-            RECALL_MODE_SEMANTIC
-        };
         RecallEnvelope {
             memories: self
                 .results
@@ -437,8 +478,8 @@ impl WireQueryResponse {
             confidence_floor: floor,
             hidden_by_confidence_floor: hidden,
             filter_note: synthesise_filter_note(hidden, floor),
-            recall_mode: recall_mode.to_string(),
-            semantic_degraded,
+            recall_mode: lane.mode().to_string(),
+            semantic_degraded: lane.semantic_degraded(),
         }
     }
 }
@@ -1072,11 +1113,17 @@ impl HttpSageTransport {
             })
     }
 
-    fn query(
+    /// The recall body, shared by the hybrid and legacy lanes: the node's hybrid handler takes the
+    /// same field set as its vector query (`/v1/memory/hybrid`'s request type adds only optional
+    /// `expansions`/federation fields). `embedding_provider` prefers the **stamp the embed step
+    /// returned** — the space the vector was actually produced in — and falls back to the
+    /// configured triple when the node stamped nothing (an older node).
+    fn recall_body(
         &self,
         request: &RecallRequest,
         embedding: Vec<f64>,
-    ) -> Result<WireQueryResponse, SageError> {
+        space: Option<&str>,
+    ) -> Result<Vec<u8>, SageError> {
         let wire = MemoryQueryRequest {
             domain_tag: request
                 .domain
@@ -1084,22 +1131,29 @@ impl HttpSageTransport {
                 .or_else(|| self.config.domain_tag.clone())
                 .unwrap_or_default(),
             embedding,
-            embedding_provider: self.config.embedding_provider.clone(),
+            embedding_provider: space
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| self.config.embedding_provider.clone(), str::to_string),
             min_confidence: request.min_confidence.unwrap_or(self.config.min_confidence),
             provider: self.config.provider.clone(),
             query: request.query.clone(),
             status_filter: OBSERVED_STATUS_FILTER.to_string(),
             top_k: request.top_k.unwrap_or(self.config.top_k),
         };
-        let body = serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
+        serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
-            detail: format!("serialize query request: {e}"),
-        })?;
-        let url = format!("{}{QUERY_PATH}", self.config.endpoint);
+            detail: format!("serialize recall request: {e}"),
+        })
+    }
+
+    /// One signed recall round-trip on `path` (hybrid or legacy vector), parsed as the shared
+    /// response shape. The error names the path so a fallback can say which lane failed.
+    fn post_recall(&self, path: &str, body: &[u8]) -> Result<WireQueryResponse, SageError> {
+        let url = format!("{}{path}", self.config.endpoint);
         // #344: sign the path the request will actually carry (endpoint prefix included).
-        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        let headers = self.auth_headers("POST", signed_path(&url), body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+        let response = crate::http::request(&url, "POST", &headers, body).map_err(|e| {
             SageError::Transport(format!(
                 "SAGE node unreachable at {}: {e}",
                 self.config.endpoint
@@ -1108,12 +1162,16 @@ impl HttpSageTransport {
         if response.status != 200 {
             return Err(SageError::Rejected {
                 tool: "sage_recall".into(),
-                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+                detail: format!(
+                    "POST {path}: HTTP {}: {}",
+                    response.status,
+                    response.body_text()
+                ),
             });
         }
         serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
-            detail: format!("parse query response: {e}"),
+            detail: format!("parse {path} response: {e}"),
         })
     }
 
@@ -1127,36 +1185,73 @@ impl HttpSageTransport {
     /// `sage_recall` call site (#345): a dead embedder is its own named dependency, not an empty
     /// answer. Folding both steps into one `Result` handed the embed error to the #345 degradation
     /// arm, which reported a dead embedder as `keyword_only` with no memories.
-    fn recall_embed(&self, request: &RecallRequest) -> Result<(Vec<f64>, bool), SageError> {
-        let (embedding, space) = if self.config.embedder_configured {
-            (self.embed_openai(&request.query)?, None)
+    fn recall_embed(
+        &self,
+        request: &RecallRequest,
+    ) -> Result<(Vec<f64>, Option<String>), SageError> {
+        if self.config.embedder_configured {
+            Ok((self.embed_openai(&request.query)?, None))
         } else {
-            self.embed_node(&request.query)?
-        };
-        let text_lane = space.as_deref() == Some(NON_SEMANTIC_EMBEDDING_SPACE);
-        Ok((embedding, text_lane))
+            self.embed_node(&request.query)
+        }
     }
 
-    /// #364: run the lane [`Self::recall_embed`] chose — the node's text lane on a non-semantic
-    /// stamp, the vector query otherwise.
+    /// #364/#436: run the lane the embed's stamp allows — the node's text lane on a non-semantic
+    /// stamp, hybrid otherwise — and report the lane that **actually served** the call plus, when
+    /// it is not the lane asked for, why not.
+    ///
+    /// The hybrid lane is the default because it is the only one whose ordering the node's
+    /// cross-encoder reranker produces (#436 S1b). It is a **best-effort upgrade, never a hard
+    /// dependency**: an older node without `POST /v1/memory/hybrid` (404/405), or one that refuses
+    /// the call, falls open to the legacy vector query, and the returned note names the failure so
+    /// the fallback is visible rather than silent. Only when **both** lanes fail does the error
+    /// travel up to the #345 degradation arm; a [`SageError::Config`] (unreadable key, blocked
+    /// egress) is not a missing route and is returned as-is.
     fn recall_fetch(
         &self,
         request: &RecallRequest,
         embedding: Vec<f64>,
-        text_lane: bool,
-    ) -> Result<WireQueryResponse, SageError> {
-        if text_lane {
-            self.search_text(request)
-        } else {
-            self.query(request, embedding)
+        space: Option<&str>,
+    ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
+        if space == Some(NON_SEMANTIC_EMBEDDING_SPACE) {
+            let response = self.search_text(request)?;
+            return Ok((response, RecallLane::Keyword, None));
+        }
+        let body = self.recall_body(request, embedding, space)?;
+        match self.post_recall(HYBRID_PATH, &body) {
+            Ok(response) => Ok((response, RecallLane::Hybrid, None)),
+            // A misconfiguration (an unreadable agent key, a blocked egress declaration) is not a
+            // missing route: the legacy lane would fail the same way, and falling into the #345
+            // degraded arm would report the cause as a recall failure instead of a config error.
+            Err(err) if matches!(&err, SageError::Config(_)) => Err(err),
+            Err(hybrid_err) => match self.post_recall(QUERY_PATH, &body) {
+                Ok(response) => Ok((
+                    response,
+                    RecallLane::Semantic,
+                    Some(format!(
+                        "hybrid recall failed ({hybrid_err}); fell back to POST {QUERY_PATH}, \
+                         which returns RRF/cosine order without the node's reranker"
+                    )),
+                )),
+                Err(query_err) => Err(SageError::Rejected {
+                    tool: "sage_recall".into(),
+                    detail: format!(
+                        "hybrid recall failed ({hybrid_err}); the legacy fallback also failed \
+                         ({query_err})"
+                    ),
+                }),
+            },
         }
     }
 
     /// Both steps, for callers that treat any failure the same way (the write-visibility probe).
-    fn recall_lane(&self, request: &RecallRequest) -> Result<(WireQueryResponse, bool), SageError> {
-        let (embedding, text_lane) = self.recall_embed(request)?;
-        let response = self.recall_fetch(request, embedding, text_lane)?;
-        Ok((response, text_lane))
+    fn recall_lane(
+        &self,
+        request: &RecallRequest,
+    ) -> Result<(WireQueryResponse, RecallLane), SageError> {
+        let (embedding, space) = self.recall_embed(request)?;
+        let (response, lane, _) = self.recall_fetch(request, embedding, space.as_deref())?;
+        Ok((response, lane))
     }
 
     /// #364: the node's text lane (`POST /v1/memory/search`). Same access control, filters and
@@ -1521,7 +1616,7 @@ impl HttpSageTransport {
         // #364: read back through the same lane a recall takes — on a hash node the vector lane
         // can never see ANY non-identical text, so checking there would report a landed write as
         // missing.
-        let (response, _text_lane) = self.recall_lane(&query)?;
+        let (response, _lane) = self.recall_lane(&query)?;
         Ok(response
             .results
             .iter()
@@ -1641,8 +1736,9 @@ impl SageTransport for HttpSageTransport {
                     })?;
                 // The embed is a named dependency: its failure is this call's error, never a
                 // degraded empty answer (#345).
-                let (embedding, text_lane) = self.recall_embed(&request)?;
-                let response = match self.recall_fetch(&request, embedding, text_lane) {
+                let (embedding, space) = self.recall_embed(&request)?;
+                let fetched = self.recall_fetch(&request, embedding, space.as_deref());
+                let (response, lane, fallback_note) = match fetched {
                     Ok(fetched) => fetched,
                     // #345: a failed semantic query degrades THIS recall instead of aborting the
                     // tool call. The mode fields are the existing channel: `semantic_degraded`
@@ -1668,13 +1764,23 @@ impl SageTransport for HttpSageTransport {
                         });
                     }
                 };
-                // #364: the mode field names the lane recall **actually ran**. A node-embed path
-                // is not degraded merely because no *dedicated* embedder is configured — the
+                // #364/#436: the mode field names the lane recall **actually ran**. A node-embed
+                // path is not degraded merely because no *dedicated* embedder is configured — the
                 // node's own `/v1/embed` produced a real vector, and its `embedding_provider`
-                // stamp alone decides the lane. This replaces #226's inference that "no configured
-                // embedder" means keyword-only, which reported `keyword_only` over a vector query.
-                let mut envelope = response.into_envelope(text_lane);
-                if text_lane {
+                // stamp alone decides the lane (as does whether the hybrid route accepted the
+                // call). This replaces #226's inference that "no configured embedder" means
+                // keyword-only, which reported `keyword_only` over a vector query.
+                let mut envelope = response.into_envelope(lane);
+                if let Some(note) = fallback_note {
+                    // #436 S1b: a hybrid refusal is an ordering change, not a semantic
+                    // degradation — `semantic_degraded` stays false, but the note says the route
+                    // that ran so the loss of reranker ordering is visible, never silent.
+                    envelope.filter_note = Some(match envelope.filter_note.take() {
+                        Some(existing) => format!("{existing} {note}"),
+                        None => note,
+                    });
+                }
+                if lane == RecallLane::Keyword {
                     // The mode fields already say keyword-only; the note says **why**, so an
                     // empty result on a hash node is diagnosable rather than looking like a
                     // store that lost the record. Appended, never replacing the node's own
@@ -1984,32 +2090,129 @@ mod egress_tests {
         assert_eq!(request_body(&seen[1])["query"], "the fact");
     }
 
-    /// #364: the same recall on a node that stamps a SEMANTIC space (or no stamp at all, an older
-    /// node) keeps the vector lane — the hash workaround must never hijack a semantic node.
+    /// #436 S1b: a recall on a node that stamps a SEMANTIC space (or no stamp at all, an older
+    /// node) posts `POST /v1/memory/hybrid` — the only lane on which the node's cross-encoder
+    /// reranker orders the results — and reports `recall_mode: "hybrid"`.
     #[test]
-    fn a_semantic_or_unstamped_node_recalls_through_the_vector_lane() {
+    fn a_semantic_or_unstamped_node_recalls_through_the_hybrid_lane() {
         for embed in [
             r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#,
             r#"{"embedding":[0.1,0.2],"dim":2}"#,
         ] {
-            let query = http_response(
+            let hybrid = http_response(
                 "200 OK",
                 r#"{"results":[{"memory_id":"m2","content":"the fact","memory_type":"fact",
                     "domain_tag":"d","confidence_score":0.8,"status":"committed",
                     "created_at":"2026-10-30T08:30:00Z"}],"total_count":1}"#,
             );
-            let (endpoint, seen) = serve_scripted(vec![http_response("200 OK", embed), query]);
+            let (endpoint, seen) = serve_scripted(vec![http_response("200 OK", embed), hybrid]);
             let t = transport(&endpoint);
             let out = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
-            assert_eq!(out["recall_mode"], RECALL_MODE_SEMANTIC, "{out}");
-            let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 2, "one embed, one vector query");
+            assert_eq!(out["recall_mode"], RECALL_MODE_HYBRID, "{out}");
+            assert_eq!(out["semantic_degraded"], false, "{out}");
+            assert_eq!(out["memories"][0]["memory_id"], "m2", "{out}");
             assert!(
-                seen[1].starts_with("POST /v1/memory/query "),
-                "a semantic/stampless node must keep the vector lane: {}",
+                out["filter_note"].is_null(),
+                "the happy hybrid lane carries no warning note: {out}"
+            );
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one embed, one hybrid recall");
+            assert!(
+                seen[1].starts_with("POST /v1/memory/hybrid "),
+                "the default recall lane is hybrid: {}",
                 seen[1].lines().next().unwrap_or("")
             );
+            assert_eq!(request_body(&seen[1])["query"], "the fact");
+            assert_eq!(
+                request_body(&seen[1])["embedding"],
+                json!([0.1, 0.2]),
+                "the hybrid body carries the vector the embed produced: {}",
+                request_body(&seen[1])
+            );
         }
+    }
+
+    /// #436 S1b, fall-open: an older node that does not serve `/v1/memory/hybrid` (404) must not
+    /// lose the recall. It falls back to the vector query, and the envelope says the route that
+    /// actually ran (`semantic_only`) plus why — the loss of reranker ordering is visible, never
+    /// silent.
+    #[test]
+    fn a_hybrid_404_falls_open_to_the_vector_lane_and_says_so() {
+        for status in ["404 Not Found", "405 Method Not Allowed", "501 Not Implemented"] {
+            let embed = http_response(
+                "200 OK",
+                r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#,
+            );
+            let no_hybrid = http_response(status, r#"{"title":"not registered on this node"}"#);
+            let query = http_response(
+                "200 OK",
+                r#"{"results":[{"memory_id":"m3","content":"the fact","memory_type":"fact",
+                    "domain_tag":"d","confidence_score":0.8,"status":"committed",
+                    "created_at":"2026-10-30T08:30:00Z"}],"total_count":1}"#,
+            );
+            let (endpoint, seen) = serve_scripted(vec![embed, no_hybrid, query]);
+            let t = transport(&endpoint);
+            let out = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
+            assert_eq!(
+                out["recall_mode"], RECALL_MODE_SEMANTIC,
+                "the fall-open route must be the one reported ({status}): {out}"
+            );
+            assert_eq!(
+                out["semantic_degraded"], false,
+                "a hybrid refusal is an ordering change, not a semantic degradation: {out}"
+            );
+            assert_eq!(out["memories"][0]["memory_id"], "m3", "{out}");
+            let note = out["filter_note"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the fallback must be visible: {out}"));
+            assert!(
+                note.contains("hybrid recall failed") && note.contains("/v1/memory/query"),
+                "the note must name the failed lane and the one that served: {note:?}"
+            );
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "embed, refused hybrid, fallback query");
+            assert!(seen[1].starts_with("POST /v1/memory/hybrid "));
+            assert!(seen[2].starts_with("POST /v1/memory/query "));
+            assert_eq!(
+                request_body(&seen[1])["query"],
+                request_body(&seen[2])["query"],
+                "both lanes ask the same question"
+            );
+        }
+    }
+
+    /// #436 S1b: a hash-stamped node must not post hybrid either — its vector arm would be hash
+    /// noise — and the text lane still reports `keyword_only`.
+    #[test]
+    fn a_hash_node_never_posts_hybrid() {
+        let embed = http_response(
+            "200 OK",
+            r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"hash"}"#,
+        );
+        let search = http_response("200 OK", r#"{"results":[],"total_count":0}"#);
+        let (endpoint, seen) = serve_scripted(vec![embed, search]);
+        let t = transport(&endpoint);
+        let _ = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one embed, one text-lane recall");
+        assert!(
+            !seen.iter().any(|r| r.starts_with("POST /v1/memory/hybrid ")),
+            "a hash node must not post a hybrid vector that cannot match"
+        );
+    }
+
+    /// #436 S1b: a misconfiguration is not a missing route. The fall-open exists for a node that
+    /// does not serve hybrid; a blocked egress declaration (like an unreadable agent key) would
+    /// fail identically on the legacy lane, so it must surface as the config error — not as a
+    /// `semantic_only` fallback and not as the #345 degraded envelope.
+    #[test]
+    fn a_config_error_is_not_masked_by_the_hybrid_fall_open() {
+        let t = transport("https://statsig.com");
+        let err = t
+            .recall_fetch(&RecallRequest::new("q"), vec![0.1, 0.2], None)
+            .unwrap_err();
+        assert!(matches!(err, SageError::Config(_)), "got {err:?}");
+        assert!(err.to_string().contains("egress guard refused"), "{err}");
     }
 
     /// The **node-embed** path (no dedicated embedder): `/v1/embed` `{text}`.
@@ -2334,7 +2537,12 @@ mod egress_tests {
         );
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "one embeddings call + one query");
+        assert_eq!(seen.len(), 2, "one embeddings call + one hybrid recall");
+        assert!(
+            seen[1].starts_with("POST /v1/memory/hybrid "),
+            "the dedicated-embedder path recalls through the hybrid lane too: {}",
+            seen[1].lines().next().unwrap_or("")
+        );
         let first = &seen[0];
         assert!(
             first.starts_with("POST /v1/embeddings "),

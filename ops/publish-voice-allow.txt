@@ -79,8 +79,8 @@ crates/jack-provider/src/lib.rs:95	Match arm on `ADAPTER_ANTHROPIC` — the Mess
 # The key-path error message no longer repeats the literal: it formats the RESOLVED default from
 # `default_agent_key_path`, so there is exactly one written occurrence of the path (the two join
 # lines below) and no allowlist entry is needed for the message.
-crates/jack-sage/src/wire.rs:83	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept); re-landed from :66 after #345's one-line `use std::sync::atomic` insert, then from :67 after #382's task-status consts shifted it down, then from :75 after #364's SEARCH_PATH/NON_SEMANTIC_EMBEDDING_SPACE consts shifted it down; line re-read
-crates/jack-sage/src/wire.rs:86	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`); re-landed from :69 by the #345 shift, then from :70 by the #382 shift, then from :78 by the #364 shift; line re-read
+crates/jack-sage/src/wire.rs:90	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept); re-landed from :66 after #345's one-line `use std::sync::atomic` insert, then from :67 after #382's task-status consts shifted it down, then from :75 after #364's SEARCH_PATH/NON_SEMANTIC_EMBEDDING_SPACE consts shifted it down, then from :83 when #436 S1b's HYBRID_PATH/RecallLane definitions added seven lines above it; line re-read
+crates/jack-sage/src/wire.rs:93	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`); re-landed from :69 by the #345 shift, then from :70 by the #382 shift, then from :78 by the #364 shift, then from :86 by the #436 S1b shift; line re-read
 # ---------------------------------------------------------------------------------------------
 # jack-cli — the #158 plugin-root contract: the ON-DISK manifest directory name every plugin root
 # carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
