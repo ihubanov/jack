@@ -75,7 +75,7 @@ pub fn advertised_tool_definitions(
     // #431: the team lifecycle, advertised beside `SendMessage` and `Agent` because it is the same
     // mechanism — `TeamCreate` writes the `teams/<name>/` directory `SendMessage` mails and the
     // `Agent {team_name}` joins, and `TeamDelete` removes it. Without the pair a team could be
-    // addressed but never created, and the capture's team tools existed on the reference surface.
+    // addressed but never created, and the capture shows both tools on the observed surface.
     if !removed.contains(jack_core::TEAM_CREATE_TOOL_NAME) {
         tools.push(team_create_tool_definition());
     }
