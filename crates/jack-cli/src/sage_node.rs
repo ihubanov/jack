@@ -1322,9 +1322,17 @@ pub(crate) fn ensure() -> Result<String, String> {
     // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
     let already_running = node_is_jacks(&home);
     // #436: the RERANKER must be up BEFORE `sage-gui` starts, because the node reads
-    // `SAGE_RERANK_*` once at boot. The embedder is the opposite (Jack's client wire), which is
-    // why it starts after. Starting a reranker must never block the node: a failure is reported
-    // and the node boots with `SAGE_RERANK_ENABLED=0`.
+    // `SAGE_RERANK_*` once at boot, and starting one must never block the node: a failure is
+    // reported and the node boots with `SAGE_RERANK_ENABLED=0`.
+    //
+    // The EMBEDDER runs FIRST even though the node does not need it: both tiers probe GPU → CPU,
+    // and each llama-server only learns the GPU is taken by failing to allocate (measured on the
+    // 2 GB laptop: the reranker claimed the card and the embedder fell to CPU). The embedder is
+    // the hot path — every recall and write needs an embedding, while the reranker only reorders
+    // hybrid candidates — so the higher-value server claims the scarce card and the optional one
+    // yields to CPU. Its sentinel record waits for `start_locked`: the record lives in the node's
+    // own sentinel file, which does not exist until the node is up.
+    //
     // Assigned on both paths below (start → `start_rerank`, attach → `adopt_rerank`), so the
     // binding has no dead `None` initialiser for clippy to flag.
     let rerank: Option<RerankTarget>;
@@ -1337,15 +1345,24 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
+        let embed_record = start_embed();
         rerank = start_rerank();
         if let Err(e) = start_locked(&home, rerank.as_ref()) {
-            // The node never came up: do not leave its reranker running unattached.
+            // The node never came up: do not leave its tiers running unattached.
             if let Ok(mut slot) = RERANK_LOCAL.lock() {
                 if let Some(server) = slot.take() {
                     let _ = server.stop();
                 }
             }
+            if let Some(server) = take_embed_local() {
+                let _ = server.stop();
+            }
             return Err(e);
+        }
+        // #227: the embedding tier is the NODE's, so it is started by the process that started
+        // the node and recorded in the sentinel for every attacher (and for teardown).
+        if let Some(record) = embed_record {
+            write_embed_record(&home, record);
         }
         if rerank.is_some() {
             write_rerank_record(&home);
@@ -1356,9 +1373,6 @@ pub(crate) fn ensure() -> Result<String, String> {
                 serde_json::json!({ "tier": "none", "reason": reason }),
             );
         }
-        // #227: the embedding tier is the NODE's, so it is started by the process that started
-        // the node and recorded in the sentinel for every attacher (and for teardown).
-        start_embed(&home);
     } else {
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
         adopt_embed(&home);
@@ -1404,19 +1418,20 @@ pub(crate) fn attached_existing() -> bool {
 /// The sentinel key recording the embedding tier this node serves (#227).
 const EMBED_KEY: &str = "embed";
 
-/// Start the embedding tier for the node this process just started, export it for the wire, and
-/// record it in the sentinel (#227).
+/// Start the embedding tier for the node this process is about to start, export it for the wire,
+/// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
 /// The order is the operator's: the installed local server **GPU → CPU**, then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
 /// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
 /// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
-/// what lets later attachers join the same tier and the last attacher stop the same server.
+/// what lets later attachers join the same tier and the last attacher stop the same server, which
+/// is why the caller writes it once the node has written its own file.
 ///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
-fn start_embed(home: &Path) {
+fn start_embed() -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
     match start_tiered(remote, &HttpProbe) {
@@ -1432,12 +1447,12 @@ fn start_embed(home: &Path) {
             // the interactive screen can say it before it takes over, not only the sentinel.
             set_embed_notice(embed_notice_for(tier.tier(), tier.url(), &tier.report()));
             let record = embed_record(&tier);
-            write_embed_record(home, record);
             if let Some(local) = tier.into_local() {
                 if let Ok(mut slot) = EMBED_LOCAL.lock() {
                     *slot = Some(local);
                 }
             }
+            Some(record)
         }
         Err(reason) => {
             std::env::set_var(jack_sage::EMBED_DOWN_ENV, "1");
@@ -1446,10 +1461,7 @@ fn start_embed(home: &Path) {
             set_embed_notice(Some(format!(
                 "Jack: no embedding tier answered — recall has no semantic tier ({reason})"
             )));
-            write_embed_record(
-                home,
-                serde_json::json!({ "tier": "none", "reason": reason }),
-            );
+            Some(serde_json::json!({ "tier": "none", "reason": reason }))
         }
     }
 }

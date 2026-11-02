@@ -42,6 +42,16 @@ llama-server --model <reranker.gguf> --host 127.0.0.1 --port <dynamic>
              --embedding --pooling rank --rerank -ngl <99|0> -c 2048
 ```
 
+### Placement on one GPU
+
+Both tiers probe **GPU → CPU**, and a llama-server only discovers that the card is taken by failing
+to allocate. Starting the reranker first therefore handed it the GPU and pushed the embedder to CPU
+on the 2 GB laptop — the wrong side of the trade: the embedding tier is on the hot path (every
+recall and every write needs it), while the reranker only reorders hybrid candidates. So the
+**embedder starts first** and claims the GPU; a reranker that then cannot allocate falls to its CPU
+tier and names the rejected GPU attempt in its report. When both fit, both stay on the GPU. The
+cost of the order is cold-start time: the embedder's probe now precedes the node too.
+
 Readiness is a **real rerank call** (`POST /v1/rerank`, llama.cpp dialect) with a fixed query and
 two fixed documents; the response must carry one finite `relevance_score` per document **and must
 order the pair** — the document that names the probe has to outrank the unrelated one. The values
