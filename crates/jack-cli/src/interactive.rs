@@ -3396,7 +3396,7 @@ mod tests {
                 // The permission-dialog test drives the built-in registry through the runtime,
                 // never through the on-demand MCP server, so no built-in is wired here.
                 builtin: None,
-                cwd: std::env::temp_dir(),
+                cwd: Arc::new(std::sync::Mutex::new(std::env::temp_dir())),
                 allowed_roots: Vec::new(),
                 live_output: Arc::new(std::sync::Mutex::new(None)),
                 // The dialog test runs in a turn with no shell supervisor wired.
@@ -3497,7 +3497,7 @@ mod tests {
                 // #315: this witness drives the live-output sink directly, never the built-in
                 // server, so it names the field absent exactly as the dialog runner does.
                 builtin: None,
-                cwd: std::env::temp_dir(),
+                cwd: Arc::new(std::sync::Mutex::new(std::env::temp_dir())),
                 allowed_roots: Vec::new(),
                 live_output: slot,
                 // This witness drives the sink directly; no shell supervisor is involved.
