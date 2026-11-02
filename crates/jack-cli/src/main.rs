@@ -1147,6 +1147,14 @@ async fn run(cli: Cli) -> ExitCode {
                 }
                 match sage_node::wipe() {
                     Ok(msg) => {
+                        // #436: tasks are Jack's OWN state now, so "empties the brain" must empty
+                        // the local board too; clearing the marker re-arms the one-time migration.
+                        if let Err(err) = jack_tasks::LocalTaskStore::from_env().reset() {
+                            eprintln!(
+                                "warning: the brain was wiped, but Jack's local task board could \
+                                 not be reset: {err}"
+                            );
+                        }
                         println!("{msg}");
                         ExitCode::SUCCESS
                     }

@@ -1,9 +1,17 @@
-# Gate — task board (SAGE-authoritative)
+# Gate — task board (local store + legacy journal direction)
 
-Under the operator ruling `143cabe` (`docs/operator-decisions.md`) **SAGE is the single task
-store**; the board is a *view* over SAGE (#175), with at most a **non-authoritative** pending-write
-journal. So this gate does **not** check an on-disk shape — an on-disk-shape check would pass a
-second store happily. It checks the **direction**:
+**#436 (operator ruling, 2026-11-02) supersedes `143cabe` for tasks:** the authoritative task
+store is now `jack-tasks::LocalTaskStore`, and the task tools are served locally. The `143cabe`
+direction this gate checks still applies to the **legacy view + journal** (`--sage-wins`), and the
+never-delete rule (`--no-delete`) applies to the whole crate. The gate does **not** check an
+on-disk shape; it checks the **direction**:
+
+```
+run.sh --self-test              # prove every check goes RED when it should (plan §6.4.1)
+run.sh --dump FILE             # validate a `jack --dump-tasks --json` payload
+run.sh --sage-wins SAGE VIEW   # the legacy resolved view must agree with the raw rows
+run.sh --no-delete SRC         # no delete/cleanup verb in the crate's production code
+```
 
 ```
 run.sh --self-test              # prove every check goes RED when it should (plan §6.4.1)
@@ -14,9 +22,10 @@ run.sh --no-delete SRC         # no delete/cleanup verb in the crate's productio
 
 ## What this gate covers
 
-- **SAGE wins on disagreement.** For every task SAGE knows, the view must show SAGE's **status** and
-  must not mark it `pending`; a view row absent from SAGE must be `pending` (non-authoritative). A
-  local journal that disagrees and WINS is a FAIL — the exact "second store" the ruling forbids.
+- **The legacy journal never wins on disagreement.** For every row the legacy source knows, the
+  resolved view must show its **status** and must not mark it `pending`; a view row absent from
+  that source must be `pending` (non-authoritative). This is the #175 accounting surface, not the
+  authoritative #436 store.
 - **No delete path.** `--no-delete` scans `crates/jack-tasks/src/lib.rs` production code (comments
   and the `#[cfg(test)]` module excluded) for a delete/cleanup verb. A finished task moves by
   **status**; the trail is the point.

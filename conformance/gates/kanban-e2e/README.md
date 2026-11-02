@@ -1,9 +1,10 @@
-# Gate — end-to-end board read AND write THROUGH Jack's own SAGE node (#191, #382)
+# Gate — end-to-end LOCAL board read/write, with the SAGE migration exercised (#191, #382, #436)
 
 The kanban-to-node gate (`../kanban-node/`) is **unit-tested only**: it parses `turn.rs`, proves the
-`WIRE_BLOCK_TYPES` mirror, and applies the delivery mapping to a captured tool result — but **no
-test has ever read a board through Jack's own SAGE node**. #185 moved the kanban tools onto the
-node; #191 fixed the delivery; the live path was never exercised. This gate stands it up for real.
+`WIRE_BLOCK_TYPES` mirror, and applies the delivery mapping to a captured tool result. #191 fixed
+the delivery; #436 moved the task board into `jack-tasks::LocalTaskStore`. This gate stands the
+shipped binary's live path up and asserts on the bytes the model gets, including the one-time
+migration that imports an old node board.
 
 ## What it does, step by step
 
@@ -14,35 +15,32 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
    (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
    only the node's *start* is performed by the gate here — see the #218 note below. (The port comes
    from the sentinel at runtime, never invented here.)
-2. **A task really exists on that node.** A seed task is created through the **node's own API** —
-   never a process-local store (operator ruling `143cabe`).
+2. **A task really exists to import.** A seed task is created through the **node's own API** — the
+   legacy source the #436 migration reads once.
 3. **Which write path seeds the READ leg.** The step-4 READ-delivery assertion is deliberately kept
    independent of the write path: the seed goes through **the node's own auto-import** — a
    `pending-import.json` under Jack's SAGE data root, which the node signs and submits with its OWN
-   key at startup (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). That is
-   the node's own API, not a second store (operator ruling `143cabe`). The write path gets its own
-   leg at step 6.
+   key at startup (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). The
+   first live session's one-time migration then imports that row into the local store. The write
+   tool gets its own leg at step 6.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
-5. **The foreign-brain refusal is provable.** With a sentinel naming a **DEAD pid** at Jack's
-   recorded address and a FOREIGN listener answering there, `sage_backlog` must **REFUSE**, naming
-   the foreign brain — never attach (`sage_node::node_is_jacks` requires a LIVE pid **and** a live
-   port).
-6. **`sage_task` CREATE and ADVANCE are STORED on the node (#382).** `jack --invoke-tool sage_task`
-   creates a task (observed `POST /v1/memory/submit` with `memory_type:"task"`,
-   `task_status:"planned"`), advances the returned id to `in_progress` (observed
-   `PUT /v1/memory/{id}/task-status`), and a follow-up `sage_backlog` must list it under that id at
-   the advanced status. The write results only echo the request (`wire.rs::advance_task` inserts
-   `memory_id`/`task_status` client-side), so the board read back is the evidence; each call is its
-   own process, so the read-back is also a **persistence** witness — a later node still lists what
-   the writer stored.
+5. **The board does NOT depend on the node (#436).** With a sentinel naming a **DEAD pid** at
+   Jack's recorded address and a FOREIGN listener answering there, a **fresh** config home must
+   still serve an honest **empty local board** — never an error and never a foreign row. A board that
+   still reads the node goes RED.
+6. **`sage_task` CREATE and ADVANCE are STORED locally (#436).** `jack --invoke-tool sage_task`
+   creates a task, advances the returned id to `in_progress`, and a follow-up `sage_backlog` in a
+   separate process must list it under that id at the advanced status. The write results only echo
+   the request, so the board read back is the evidence; being a separate process, it is also a
+   **persistence** witness for `<config-home>/tasks/local-tasks.json`.
 
 **No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
 time and recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
 (`{"pid","addr","ports":{…}}`). The gate reads the address **from that sentinel at runtime**, for
-both the "the read came from Jack's OWN node" assertion (a LIVE sentinel pid + an answering address,
-step 4) and the foreign-listener control (step 5). A gate asserting a constant passes today and
+both the "the migration read came from Jack's OWN node" assertion (a LIVE sentinel pid + an
+answering address, step 4) and the foreign-listener control (step 5). A gate asserting a constant passes today and
 breaks the moment the host changes — which is exactly what #195 was.
 
 **The sentinel is read DURING the run (#218).** #218 stops the node — and removes the sentinel —

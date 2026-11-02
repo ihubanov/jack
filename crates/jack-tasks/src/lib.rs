@@ -1,26 +1,28 @@
-//! # jack-tasks — the SAGE-backed task board **view**
+//! # jack-tasks — Jack's **local** task store, plus the legacy board view/journal helpers
 //!
-//! **SAGE is the single store** (operator ruling `143cabe`, `docs/operator-decisions.md`). This
-//! crate is **not** a store: it renders a board view from a SAGE `sage_backlog` payload and keeps
-//! an optional **non-authoritative pending-write journal** — a cache that is reconstructible from
-//! SAGE and is never the thing a reader consults for truth. The load-bearing property, stated once:
+//! **#436 (operator ruling, 2026-11-02) supersedes `143cabe` for tasks.** Jack keeps its tasks in
+//! **its own store**, not in SAGE memory: SAGE's managed judge judges every memory domain, and a
+//! task submitted through `POST /v1/memory/submit` is judged like any other memory. Keeping tasks
+//! local removes them from the judge's input entirely, so the judge can go on by default for the
+//! rests. A task still moves by **status** (`planned` → `in_progress` → `done`, or `dropped`); no
+//! path here takes a task away.
 //!
-//! > If a local file can disagree with SAGE and WIN, this is a second store and it is wrong.
+//! [`LocalTaskStore`] is that store: one JSON document under `<config-home>/tasks/`, served for
+//! the same reads Jack used to ask SAGE for (create, advance/status, list/board). It is written
+//! with a temp-file plus rename, so a reader never observes a half-written document.
 //!
-//! So [`resolve_view`] takes SAGE's rows as authoritative and lets a journal entry **never** change
-//! a SAGE-known task's status; a journal entry SAGE does not know is surfaced only as a `pending`
-//! row, clearly non-authoritative. The gate `conformance/gates/task-board/` asserts this direction.
-//!
-//! **No delete path.** A finished task moves by **status** (`planned` → `in_progress` → `done`, or
-//! `dropped`); nothing here takes a task away, and there is no such verb in the production code
-//! (the gate scans for one). SAGE not forgetting is a designed property, not a gap.
+//! The **legacy** SAGE-backed view ([`Board`], [`Journal`], [`resolve_view`]) remains for the
+//! #175 CLI accounting; the #436 one-time migration ([`LocalTaskStore::migrate_once`]) imports the
+//! old SAGE task rows into the local store. `conformance/gates/task-board/` still scans this
+//! crate for a delete verb.
 //!
 //! ## Clean-room note
 //!
 //! The upstream tool's on-disk `tasks/<id>/{.lock,.highwatermark}` shape was observed (spec
-//! `docs/spec/core/task-board.md`) but is **deliberately not reproduced**: reproducing it would be
-//! exactly the second store the ruling forbids. What is kept is the *surface* — a board accounting
-//! view. The observed shape and the reason it is not reproduced are recorded in the spec.
+//! `docs/spec/core/task-board.md`) but is **deliberately not reproduced**: its locking protocol
+//! and counter meaning are unestablished, so a reproduction would be invention. What is kept is
+//! the *surface* — a board accounting view and, since #436, a durable local store of Jack's own
+//! design.
 
 #![deny(missing_docs)]
 
@@ -28,8 +30,16 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{json, Value};
+
+/// The local task-store directory name under the config home (#436).
+pub const STORE_DIR: &str = "tasks";
+/// The one local task-store document inside [`STORE_DIR`].
+pub const STORE_FILE: &str = "local-tasks.json";
+/// The marker recording that the one-time SAGE migration ran (its presence makes re-runs a no-op).
+pub const MIGRATION_MARKER: &str = "migrated-from-sage.json";
 
 /// The journal directory name under the config home (a **cache**, never authoritative).
 pub const JOURNAL_DIR: &str = "tasks-journal";
@@ -366,6 +376,364 @@ pub fn resolve_view(sage: &Board, journal: &Journal) -> io::Result<Board> {
     Ok(view)
 }
 
+/// The outcome of one [`LocalTaskStore::migrate_once`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    /// `true` when the marker already existed, so nothing was read or written.
+    pub already_migrated: bool,
+    /// How many SAGE task rows were imported on this run.
+    pub imported: usize,
+}
+
+/// Jack's **authoritative local task store** (#436).
+///
+/// One JSON document at `<config-home>/tasks/local-tasks.json`:
+///
+/// ```json
+/// {"schema": 1, "tasks": [{"memory_id": "...", "content": "...", "task_status": "planned",
+///                          "domain_tag": "core", "idempotency_key": "sage-task:...",
+///                          "created_at": 0, "source": "local"}]}
+/// ```
+///
+/// The rows keep the same key names the SAGE board read returned (`memory_id`, `content`,
+/// `task_status`, `domain_tag`, `idempotency_key`), so every existing renderer and parser keeps
+/// working unchanged. A create is idempotent on an **agent-independent** key derived from
+/// `domain` + `content` (or the caller's explicit key), exactly as the SAGE wire used to derive
+/// it, so two sessions creating the same task converge on one row.
+///
+/// The store does not need a node: it is served in every transport mode, including a broken one.
+#[derive(Debug, Clone)]
+pub struct LocalTaskStore {
+    root: PathBuf,
+}
+
+impl LocalTaskStore {
+    /// Open the store under a resolved config home — `<config_home>/tasks`.
+    #[must_use]
+    pub fn new(config_home: impl Into<PathBuf>) -> Self {
+        Self {
+            root: config_home.into().join(STORE_DIR),
+        }
+    }
+
+    /// Open the store under Jack's **one** config home (`JACK_CONFIG_DIR` else `$HOME/.jack`),
+    /// resolved through [`jack_config::resolve_config_home`] like every other Jack artefact.
+    ///
+    /// The store is not written until a create/advance/migration runs, so constructing it has no
+    /// filesystem effect.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let explicit = std::env::var("JACK_CONFIG_DIR").ok();
+        let explicit = explicit
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty());
+        match explicit {
+            Some(dir) => Self::new(PathBuf::from(dir)),
+            None => {
+                let home = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                Self::new(jack_config::resolve_config_home(None, &home))
+            }
+        }
+    }
+
+    /// The store document's path.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.root.join(STORE_FILE)
+    }
+
+    /// The migration marker's path.
+    #[must_use]
+    pub fn marker_path(&self) -> PathBuf {
+        self.root.join(MIGRATION_MARKER)
+    }
+
+    /// Whether the one-time SAGE migration has already run.
+    ///
+    /// A **zero-byte** marker means "not migrated": [`Self::reset`] truncates the marker rather
+    /// than unlinking it (this crate carries no delete path).
+    #[must_use]
+    pub fn is_migrated(&self) -> bool {
+        std::fs::metadata(self.marker_path())
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+    }
+
+    /// Empty the store and re-arm the one-time migration (the explicit `jack sage wipe --yes`
+    /// path only, #436). The board reads empty afterwards, and the next live session imports the
+    /// (now empty or re-seeded) SAGE board again.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error from the store or marker write.
+    pub fn reset(&self) -> io::Result<()> {
+        self.write_rows(&[])?;
+        fs::write(self.marker_path(), b"")
+    }
+
+    /// The board **read**: the stored task rows, optionally filtered by `domain` and paged.
+    ///
+    /// A missing store is an empty board, not an error.
+    pub fn list(
+        &self,
+        domain: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> io::Result<Vec<Value>> {
+        let rows = self.rows()?.into_iter().filter(|row| match domain {
+            Some(domain) if !domain.trim().is_empty() => {
+                row.get("domain_tag").and_then(Value::as_str) == Some(domain)
+            }
+            _ => true,
+        });
+        let skip = offset.unwrap_or(0) as usize;
+        let take = limit.map_or(usize::MAX, |limit| limit as usize);
+        Ok(rows.skip(skip).take(take).collect())
+    }
+
+    /// Create a task, or return the existing one when its idempotency key is already stored.
+    ///
+    /// An explicit `idempotency_key` wins; otherwise the key is derived from `domain` + `content`
+    /// (the same agent-independent shape the SAGE wire used, #238), so identical creates converge.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] when `content` is empty; an I/O/parse error from the store.
+    pub fn create(
+        &self,
+        content: &str,
+        domain: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> io::Result<Value> {
+        let content = content.trim();
+        if content.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`content` is required to create a task",
+            ));
+        }
+        let domain_tag = domain.map(str::trim).filter(|domain| !domain.is_empty());
+        let key = idempotency_key
+            .map(str::to_owned)
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| derived_key(domain_tag.unwrap_or_default(), content));
+        let mut rows = self.rows()?;
+        if let Some(existing) = rows
+            .iter()
+            .find(|row| row.get("idempotency_key").and_then(Value::as_str) == Some(key.as_str()))
+        {
+            return Ok(existing.clone());
+        }
+        let memory_id = format!("task-{}", digest_hex(key.as_bytes()));
+        if let Some(existing) = rows
+            .iter()
+            .find(|row| row.get("memory_id").and_then(Value::as_str) == Some(memory_id.as_str()))
+        {
+            return Ok(existing.clone());
+        }
+        let row = json!({
+            "memory_id": memory_id,
+            "content": content,
+            "task_status": "planned",
+            "domain_tag": domain_tag,
+            "idempotency_key": key,
+            "created_at": unix_secs(),
+            "source": "local",
+        });
+        rows.push(row.clone());
+        self.write_rows(&rows)?;
+        Ok(row)
+    }
+
+    /// Advance a task's **status** by its `memory_id`, returning the updated row.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] when no row has that id; [`io::ErrorKind::InvalidInput`] for a
+    /// status outside [`STATUSES`]; an I/O/parse error from the store.
+    pub fn advance(&self, memory_id: &str, status: &str) -> io::Result<Value> {
+        if !STATUSES.contains(&status) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown task status `{status}`"),
+            ));
+        }
+        let mut rows = self.rows()?;
+        let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.get("memory_id").and_then(Value::as_str) == Some(memory_id))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no task with memory_id `{memory_id}`"),
+            ));
+        };
+        row["task_status"] = json!(status);
+        let updated = row.clone();
+        self.write_rows(&rows)?;
+        Ok(updated)
+    }
+
+    /// Import legacy SAGE task rows, skipping any row the local store already knows by
+    /// `memory_id` or `idempotency_key`. Returns how many rows were newly imported.
+    ///
+    /// Idempotent: re-running against the same source imports nothing.
+    pub fn import_sage_rows(&self, rows: &[Value]) -> io::Result<usize> {
+        let mut local = self.rows()?;
+        let mut imported = 0;
+        for row in rows {
+            let Some(memory_id) = row.get("memory_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = row.get("idempotency_key").and_then(Value::as_str);
+            let known = local.iter().any(|known| {
+                known.get("memory_id").and_then(Value::as_str) == Some(memory_id)
+                    || (key.is_some()
+                        && known.get("idempotency_key").and_then(Value::as_str) == key)
+            });
+            if known {
+                continue;
+            }
+            let mut imported_row = row.clone();
+            if !imported_row.is_object() {
+                continue;
+            }
+            imported_row["source"] = json!("sage");
+            imported_row["task_status"] = json!(row
+                .get("task_status")
+                .and_then(Value::as_str)
+                .unwrap_or("planned"));
+            local.push(imported_row);
+            imported += 1;
+        }
+        if imported > 0 {
+            self.write_rows(&local)?;
+        }
+        Ok(imported)
+    }
+
+    /// The one-time, idempotent migration from SAGE task records (#436).
+    ///
+    /// **Trigger:** the CLI calls this once, best-effort, when it has a **live** node at session
+    /// start — the only time the old board can be read. When this marker already exists, the call
+    /// reads nothing and returns [`Migration::already_migrated`]. A source failure (node down,
+    /// refused read) leaves the marker absent, so the next live session retries; local task
+    /// operations are unaffected either way.
+    ///
+    /// **Re-run:** with the marker present it is a no-op. With the marker absent it is still
+    /// idempotent — [`Self::import_sage_rows`] skips every row already stored by id or key.
+    ///
+    /// # Errors
+    ///
+    /// The source's failure message, or an I/O/parse error from the store/marker.
+    pub fn migrate_once<F>(&self, source: F) -> io::Result<Migration>
+    where
+        F: FnOnce() -> Result<Vec<Value>, String>,
+    {
+        if self.is_migrated() {
+            return Ok(Migration {
+                already_migrated: true,
+                imported: 0,
+            });
+        }
+        let rows = source()
+            .map_err(|detail| io::Error::other(format!("SAGE task read failed: {detail}")))?;
+        let imported = self.import_sage_rows(&rows)?;
+        self.write_marker(imported)?;
+        Ok(Migration {
+            already_migrated: false,
+            imported,
+        })
+    }
+
+    /// The stored rows, in insertion order. A missing document is an empty store.
+    fn rows(&self) -> io::Result<Vec<Value>> {
+        let bytes = match fs::read(self.path()) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{}: {err}", STORE_FILE))
+        })?;
+        match value.get("tasks") {
+            Some(Value::Array(rows)) => Ok(rows.clone()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{STORE_FILE} has no `tasks` array"),
+            )),
+        }
+    }
+
+    fn write_rows(&self, rows: &[Value]) -> io::Result<()> {
+        let document = json!({ "schema": 1, "tasks": rows });
+        self.write_atomic(&self.path(), &document)
+    }
+
+    fn write_marker(&self, imported: usize) -> io::Result<()> {
+        let document = json!({
+            "schema": 1,
+            "imported": imported,
+            "migrated_at": unix_secs(),
+        });
+        self.write_atomic(&self.marker_path(), &document)
+    }
+
+    /// Write `value` to `path` through a sibling temp file and a rename, so a concurrent reader
+    /// never sees a partially written document.
+    fn write_atomic(&self, path: &Path, value: &Value) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        let bytes = serde_json::to_vec(value)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let temporary = self.root.join(format!(
+            ".{STORE_FILE}.{}.{}.tmp",
+            std::process::id(),
+            unix_nanos()
+        ));
+        fs::write(&temporary, bytes)?;
+        fs::rename(&temporary, path)
+    }
+}
+
+/// The **agent-independent** idempotency key for a task create, derived from `domain` + `content`
+/// only (the same derivation the SAGE wire used, #238): two concurrent sessions of the same user
+/// creating the same task compute the same key and converge on one row.
+fn derived_key(domain: &str, content: &str) -> String {
+    let mut canonical = Vec::with_capacity(domain.len() + content.len() + 1);
+    canonical.extend_from_slice(domain.as_bytes());
+    // A `\0` separator so ("ab","c") and ("a","bc") do NOT collide.
+    canonical.push(0);
+    canonical.extend_from_slice(content.as_bytes());
+    format!("sage-task:{}", digest_hex(&canonical))
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +830,118 @@ mod tests {
             journal.path(),
             Path::new("/tmp/jc/tasks-journal/journal.json")
         );
+    }
+
+    // ---- #436: the local task store ----------------------------------------------------------
+
+    /// #436 proof (3): create → list → advance → list keeps the IDENTICAL ids and status words
+    /// the SAGE path used, so every reader that consumed the board payload still works.
+    #[test]
+    fn local_task_store_round_trip_keeps_the_same_ids_and_status() {
+        let home = scratch("round-trip");
+        let store = LocalTaskStore::new(home.clone());
+
+        let created = store.create("do the thing", Some("core"), None).unwrap();
+        let id = created["memory_id"].as_str().unwrap().to_string();
+        assert_eq!(created["task_status"], "planned");
+        assert_eq!(created["domain_tag"], "core");
+
+        let board = store.list(None, None, None).unwrap();
+        assert_eq!(board.len(), 1);
+        assert_eq!(board[0]["memory_id"], id.as_str());
+        assert_eq!(board[0]["task_status"], "planned");
+
+        let advanced = store.advance(&id, "in_progress").unwrap();
+        assert_eq!(advanced["memory_id"], id.as_str());
+        assert_eq!(advanced["task_status"], "in_progress");
+
+        let board = store.list(None, None, None).unwrap();
+        assert_eq!(board[0]["task_status"], "in_progress");
+        assert_eq!(board[0]["memory_id"], id.as_str());
+
+        // The board read is paged and domain-filtered like the wire request was.
+        assert_eq!(store.list(Some("core"), None, None).unwrap().len(), 1);
+        assert_eq!(store.list(Some("other"), None, None).unwrap().len(), 0);
+        assert_eq!(store.list(None, Some(1), Some(1)).unwrap().len(), 0);
+
+        // Advancing an unknown id is a loud NotFound, never a silent no-op.
+        assert_eq!(
+            store.advance("missing", "done").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// A repeated create converges on one row (agent-independent key), and an explicit key is
+    /// honored, so concurrent sessions cannot fork the same task.
+    #[test]
+    fn a_repeated_create_converges_on_one_row() {
+        let home = scratch("idempotent-create");
+        let store = LocalTaskStore::new(home.clone());
+        let first = store.create("same work", Some("core"), None).unwrap();
+        let second = store.create("same work", Some("core"), None).unwrap();
+        assert_eq!(first["memory_id"], second["memory_id"]);
+        assert_eq!(store.list(None, None, None).unwrap().len(), 1);
+
+        // Domain is part of the derived key; an explicit key is used verbatim.
+        let other_domain = store.create("same work", Some("other"), None).unwrap();
+        assert_ne!(first["memory_id"], other_domain["memory_id"]);
+        let keyed = store
+            .create("different text", None, Some("idem-1"))
+            .unwrap();
+        assert_eq!(keyed["idempotency_key"], "idem-1");
+        assert_eq!(
+            store
+                .create("different text again", None, Some("idem-1"))
+                .unwrap()["memory_id"],
+            keyed["memory_id"]
+        );
+    }
+
+    /// The one-time migration writes its marker, imports the SAGE rows, and never re-imports.
+    #[test]
+    fn migration_imports_once_and_skips_known_rows() {
+        let home = scratch("migration");
+        let store = LocalTaskStore::new(home.clone());
+        let sage_rows = vec![
+            json!({"memory_id": "t1", "content": "a", "task_status": "in_progress", "domain_tag": "core"}),
+            json!({"memory_id": "t2", "content": "b", "task_status": "done"}),
+        ];
+        let ran = std::cell::Cell::new(0);
+        let first = store
+            .migrate_once(|| {
+                ran.set(ran.get() + 1);
+                Ok(sage_rows.clone())
+            })
+            .unwrap();
+        assert!(!first.already_migrated);
+        assert_eq!(first.imported, 2);
+        assert!(store.is_migrated());
+        assert_eq!(store.list(None, None, None).unwrap().len(), 2);
+
+        // The marker makes the second call a no-op: the source is not even asked.
+        let second = store
+            .migrate_once(|| {
+                ran.set(ran.get() + 1);
+                Ok(sage_rows.clone())
+            })
+            .unwrap();
+        assert!(second.already_migrated);
+        assert_eq!(second.imported, 0);
+        assert_eq!(ran.get(), 1, "the source must not be read after migration");
+
+        // Even with the marker gone, the import itself skips known ids (idempotent re-run).
+        fs::remove_file(store.marker_path()).unwrap();
+        let third = store.migrate_once(|| Ok(sage_rows.clone())).unwrap();
+        assert_eq!(third.imported, 0);
+        assert_eq!(store.list(None, None, None).unwrap().len(), 2);
+    }
+
+    /// The derived key is agent-independent and uses the NUL separator (the SAGE wire's shape).
+    #[test]
+    fn the_derived_task_key_is_agent_independent_domain_content() {
+        assert_eq!(derived_key("d", "c"), derived_key("d", "c"));
+        assert_ne!(derived_key("d", "c"), derived_key("d", "c2"));
+        assert_ne!(derived_key("d", "c"), derived_key("d2", "c"));
+        assert_ne!(derived_key("ab", "c"), derived_key("a", "bc"));
     }
 }

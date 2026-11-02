@@ -1072,6 +1072,7 @@ name = "jack-tasks"
 version = "0.2.0"
 dependencies = [
  "jack-config",
+ "ring",
  "serde_json",
 ]
 

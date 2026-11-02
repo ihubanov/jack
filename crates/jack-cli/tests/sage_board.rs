@@ -1,17 +1,27 @@
-//! #185: the board must not lie. Run the shipped `--sage-board` probe — which drives the **same**
-//! registered tool surface the live turn advertises — with no node reachable, and assert every
-//! kanban step is a **loud error**, never `ok` with an empty payload.
+//! #185 + #436: the board must not lie. Run the shipped `--sage-board` probe — which drives the
+//! **same** registered tool surface the live turn advertises — with no node reachable.
 //!
-//! The defect this catches: the old `is_kanban_tool` bypass answered `sage_backlog` from a
-//! process-local store with `is_error:false` and an empty board while **no node existed**. A green
-//! suite is not evidence here — the defect lived through a fully green pipeline — so the assertion
-//! is specifically "no kanban tool returned `ok`".
+//! #436: the task board and its writes are Jack's LOCAL store, so `sage_backlog`/`sage_task` are
+//! honestly `ok` without a node (the #185 "silent empty board" concern no longer applies: the board
+//! really is local). The two node-dependent tools (`sage_reflect`/`sage_turn`) must still be loud
+//! errors. A green suite is not evidence here — the #185 defect lived through a fully green
+//! pipeline — so the assertions name each tool's contract explicitly.
 
 use std::process::Command;
 
 /// Run the shipped `--sage-board` probe pinned to the OFFLINE path: no configured node, no bundled
 /// node binary, an empty config home. Returns (exit code, steps, stderr).
 fn run_board() -> (Option<i32>, Vec<serde_json::Value>, String) {
+    // #436: a UNIQUE config home per run — the create step now writes a durable local store there,
+    // so a fixed scratch dir would leak rows into the next run.
+    let home = std::env::temp_dir().join(format!(
+        "jack-436-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--sage-board")
         // Jack's own name (#207); `SAGE_API_URL` is ignored now, removed only for documentation.
@@ -22,10 +32,7 @@ fn run_board() -> (Option<i32>, Vec<serde_json::Value>, String) {
         // Force `ensure()` to fail deterministically (no node can be started), so the probe takes
         // the Broken path rather than a developer's live node.
         .env("JACK_SAGE_BIN", "/nonexistent-sage-gui")
-        .env(
-            "JACK_CONFIG_DIR",
-            std::env::temp_dir().join("jack-185-probe-empty"),
-        )
+        .env("JACK_CONFIG_DIR", &home)
         .output()
         .expect("run jack --sage-board");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -42,17 +49,29 @@ fn run_board() -> (Option<i32>, Vec<serde_json::Value>, String) {
 }
 
 #[test]
-fn board_probe_reports_no_silent_empty_board_without_a_node() {
+fn board_probe_serves_the_local_board_and_fails_node_tools_without_a_node() {
     let (code, steps, stderr) = run_board();
 
-    // Every kanban tool is a loud error — the board did not lie.
     assert_eq!(code, Some(0), "the board stayed honest: {stderr}");
     assert_eq!(steps.len(), 4, "backlog, task, reflect, turn");
-    for step in &steps {
-        assert_ne!(
-            step["status"], "ok",
-            "a kanban tool returned `ok` with no node — the #185 lie: {step}"
-        );
+
+    // #436: the board READ is local and honest with no node.
+    assert_eq!(steps[0]["tool"], "sage_backlog");
+    assert_eq!(steps[0]["status"], "ok", "{}", steps[0]);
+    let board = steps[0]["content"].as_str().unwrap_or("");
+    assert!(
+        board.contains("Task board (local)"),
+        "the board must be the local one: {}",
+        steps[0]
+    );
+    assert_eq!(steps[0]["data"], serde_json::json!([]));
+
+    // #436: the CREATE is local too — never a loud "no node" error.
+    assert_eq!(steps[1]["tool"], "sage_task");
+    assert_eq!(steps[1]["status"], "ok", "{}", steps[1]);
+
+    // The two node-dependent kanban tools must still be loud errors — the #185 contract.
+    for step in &steps[2..] {
         assert_eq!(step["status"], "error", "{step}");
         let content = step["content"].as_str().unwrap_or("");
         assert!(

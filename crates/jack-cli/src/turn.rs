@@ -3414,7 +3414,7 @@ mod tool_result_tests {
     /// through this defect while green.
     #[test]
     fn model_content_is_never_empty_for_a_nonempty_tool_string() {
-        let s = "SAGE board: no open tasks.";
+        let s = "Task board (local): no open tasks.";
         let cases: [(Option<Value>, Option<Value>); 6] = [
             (None, None),
             (Some(json!([])), None),

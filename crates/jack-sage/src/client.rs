@@ -13,9 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::request::{
-    BacklogRequest, RecallRequest, ReflectRequest, RememberRequest, TaskRequest, TurnRequest,
-};
+use crate::request::{BacklogRequest, RecallRequest, ReflectRequest, RememberRequest, TurnRequest};
 use crate::response::{BacklogResponse, RecallEnvelope, RecallOutcome, StagedRecord};
 
 /// A failure asking SAGE. Crucially, a recall that returns **nothing** is *not* an error — it
@@ -69,6 +67,10 @@ pub enum SageError {
     /// here is the #106 rule: never fall back to a placeholder the code actually uses.
     #[error("SAGE configuration error: {0}")]
     Config(String),
+    /// #436: Jack's **local task store** (`jack-tasks`) could not be read or written. This is
+    /// deliberately distinct from a node transport error — a task never needs the node.
+    #[error("Jack's local task store: {0}")]
+    Store(String),
 }
 
 impl SageError {
@@ -239,23 +241,13 @@ impl<T: SageTransport> SageClient<T> {
         self.call_typed("sage_turn", request)
     }
 
-    /// `sage_backlog` (spec §5): open tasks. The node returns **only the calling agent's**
-    /// tasks; the per-task shape is OPEN, so the raw values are returned.
+    /// `sage_backlog` (spec §5): open tasks. Since #436 the CLI's transport serves this from
+    /// Jack's local task store; the per-task shape is OPEN, so the raw values are returned.
     ///
     /// # Errors
     ///
-    /// [`SageError`] if the node is unreachable or the response is not an array.
+    /// [`SageError`] if the store cannot be read.
     pub fn backlog(&self, request: &BacklogRequest) -> Result<BacklogResponse, SageError> {
         self.call_typed("sage_backlog", request)
-    }
-
-    /// `sage_task` (spec §5): create/update a kanban task (idempotent on
-    /// `idempotency_key`).
-    ///
-    /// # Errors
-    ///
-    /// [`SageError`] if the node is unreachable. The response shape is OPEN.
-    pub fn task(&self, request: &TaskRequest) -> Result<Value, SageError> {
-        self.call_typed("sage_task", request)
     }
 }

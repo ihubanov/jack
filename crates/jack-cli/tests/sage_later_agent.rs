@@ -611,18 +611,30 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "exactly ONE identity exists"
     );
 
-    // Seed the task addressed to the identity the key derives. A and B must BOTH see it.
+    // #436: the task board is Jack's LOCAL store, shared through this config home. Seed it once;
+    // A and B must BOTH see it. (The stand-in's node board stays empty: the one-time migration
+    // reads it once, imports nothing, and writes its marker; it cannot supply the shared task.)
     let id = id_of(&fresh_bytes);
-    let mut seed = serde_json::Map::new();
-    seed.insert(
-        id.clone(),
-        serde_json::json!([
-            {"memory_id": "t-shared", "content": TASK, "task_status": "planned"}
-        ]),
-    );
-    let seed = serde_json::Value::Object(seed);
-    let encoded = serde_json::to_vec(&seed).expect("encode seed");
-    std::fs::write(&io.seed, encoded).expect("write seed");
+    let tasks_dir = dir.join("tasks");
+    std::fs::create_dir_all(&tasks_dir).expect("create the local task store dir");
+    std::fs::write(
+        tasks_dir.join("local-tasks.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "tasks": [
+                {"memory_id": "t-shared", "content": TASK, "task_status": "planned",
+                 "idempotency_key": "jack260-seed"}
+            ]
+        }))
+        .expect("encode local seed"),
+    )
+    .expect("write local seed");
+    // #436: the one-time migration runs in the FIRST live session — this fresh run — and that is
+    // the ONLY node board read. The record is reset below so the identity assertions cover A and
+    // B alone, so keep the setup's rows: without them the migration's read would be erased and
+    // the proof would read as "never read", even though it is exactly what makes A and B local.
+    let setup_requests = recorded_requests(&io.record);
+    std::fs::write(&io.seed, b"{}").expect("write the empty node seed");
     std::fs::write(&io.record, b"").expect("reset the recorded ids");
     let _ = std::fs::remove_file(&io.release);
 
@@ -739,13 +751,21 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // on the identity-bearing side. Neither unsigned probe is a second identity.
     const UNSIGNED_BY_DESIGN: [&str; 2] = ["/ready", "/v1/dashboard/health"];
     let requests = recorded_requests(&io.record);
-    let board_reads: Vec<_> = requests
+    let board_reads: Vec<_> = setup_requests
         .iter()
         .filter(|(method, path, _)| method == "GET" && path.starts_with("/v1/memory/tasks"))
         .collect();
+    // #436: only the FIRST live session (the fresh setup run above) runs the one-time migration;
+    // later sessions read the local store. Its board read is therefore in the PRE-reset record —
+    // and it must have signed as the one identity this run minted. (A and B below never read the
+    // node board, which is the point of the local store.)
     assert!(
-        board_reads.len() >= 2,
-        "one board read per session; saw:\n{requests:?}"
+        !board_reads.is_empty(),
+        "the fresh run's one-time migration must have read the node board; setup saw:\n{setup_requests:?}"
+    );
+    assert!(
+        board_reads.iter().all(|(_, _, seen)| seen == &id),
+        "the migration's board read must carry the one shared identity; setup saw:\n{setup_requests:?}"
     );
     let identity_bearing: Vec<_> = requests
         .iter()

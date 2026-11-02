@@ -141,9 +141,9 @@ impl<T: SageTransport> HookedSage<T> {
     /// One curator pass: fetch the calling agent's open tasks (`sage_backlog`).
     ///
     /// **OPEN:** the curator sub-agent hands reconcile decisions to `sage_task`; that *decision
-    /// logic* is banner-described, not observed (§5), so it is not invented here — only the
-    /// observed backlog fetch is reproduced. A caller may follow up with
-    /// [`SageClient::task`](crate::SageClient::task).
+    /// logic* is banner-described, not observed (§5), so it is not invented here — only the board
+    /// fetch is reproduced. Since #436 the transport serves the board and its writes from Jack's
+    /// local task store, so a caller follows up through the `sage_task` tool surface.
     ///
     /// # Errors
     ///

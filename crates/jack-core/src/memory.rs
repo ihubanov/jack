@@ -118,6 +118,29 @@ impl TurnCommit {
     }
 }
 
+/// Whether an observation is **lifecycle noise** that must never reach a memory store (#436).
+///
+/// This is the local mirror of SAGE's own `isLowValueObservation`: a turn-end or session-end
+/// record says only that the session moved, never anything worth recalling in a later session.
+/// The filter runs **before the submit** (the CLI's `SageMemorySink`), so a low-value record
+/// never reaches the node — and never enters the managed judge's input.
+///
+/// Genuine observations and every non-observation record (a fact, an inference, a task) are
+/// unaffected. A task record is deliberately **not** filtered: tasks are routed to Jack's local
+/// store instead of SAGE memory (#436), where they cost the judge nothing.
+#[must_use]
+pub fn is_low_value_observation(record: &MemoryRecord) -> bool {
+    if record.kind != MemoryKind::Observation {
+        return false;
+    }
+    let lifecycle_tag = record
+        .tags
+        .iter()
+        .any(|tag| tag == "turn-end" || tag == "session-end");
+    let content = record.content.trim_start();
+    lifecycle_tag || content.starts_with("Turn ended (") || content.starts_with("Session ended (")
+}
+
 /// The write seam. The CLI implements this over `jack-sage`; core tests implement it over a stub.
 ///
 /// The error is a **plain string** on purpose: the core forwards it into one user-facing notice
@@ -635,5 +658,34 @@ mod tests {
         assert!(!records[0].content.contains("first reply"));
         assert!(!records[0].content.contains("second ask"));
         assert!(records[0].content.contains("0 tool call(s)"));
+    }
+
+    /// #436: the lifecycle filter mirrors SAGE's `isLowValueObservation`. A turn-end or
+    /// session-end observation is dropped; a genuine observation and every non-observation
+    /// (fact/inference/task) is kept.
+    #[test]
+    fn lifecycle_noise_is_low_value_but_genuine_records_are_not() {
+        let mut record = MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: "d".into(),
+            content: "Turn ended (end-turn) after 1 model call(s)".into(),
+            confidence: 0.8,
+            tags: vec!["turn-end".into()],
+        };
+        assert!(is_low_value_observation(&record));
+        record.content = "Session ended (eof).".into();
+        record.tags = vec!["session-end".into()];
+        assert!(is_low_value_observation(&record));
+
+        // A genuine observation with no lifecycle tag is kept even if it mentions the words.
+        record.content = "A genuine observation about the build".into();
+        record.tags = vec!["observation".into()];
+        assert!(!is_low_value_observation(&record));
+
+        // A task record is never filtered here: it is routed to the local store instead.
+        record.kind = MemoryKind::Task;
+        record.content = "Turn ended (end-turn) after 3 model call(s)".into();
+        record.tags = vec!["turn-end".into()];
+        assert!(!is_low_value_observation(&record));
     }
 }
