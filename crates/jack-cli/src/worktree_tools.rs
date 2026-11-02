@@ -470,7 +470,9 @@ impl Tool for ExitWorktreeTool {
 fn validate_name(name: &str) -> Result<(), String> {
     let total = name.chars().count();
     if total == 0 {
-        return Err("`name` must not be empty (omit it to have Jack name the worktree)".to_string());
+        return Err(
+            "`name` must not be empty (omit it to have Jack name the worktree)".to_string(),
+        );
     }
     if total > MAX_NAME_CHARS {
         return Err(format!(
@@ -673,14 +675,13 @@ mod tests {
         let observed = capture();
         let enter = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()));
         let exit = ExitWorktreeTool::new(Arc::new(WorktreeSession::new()));
-        for tool in [
-            &enter as &dyn Tool,
-            &exit as &dyn Tool,
-        ] {
+        for tool in [&enter as &dyn Tool, &exit as &dyn Tool] {
             let entry = observed
                 .get(tool.name())
                 .unwrap_or_else(|| panic!("the capture has no entry for {}", tool.name()));
-            let captured = entry["description"].as_str().expect("a captured description");
+            let captured = entry["description"]
+                .as_str()
+                .expect("a captured description");
             let mut shipped = captured.to_string();
             for (observed, replacement) in voice_substitutions() {
                 shipped = shipped.replace(&observed, &replacement);
@@ -705,7 +706,9 @@ mod tests {
         for good in ["gate", "a.b_c-d", "outer/inner", "wt-1234-abcdef"] {
             assert!(validate_name(good).is_ok(), "{good} should be valid");
         }
-        for bad in ["", "a b", "a/b c", "..", "a/../b", "a//b", "a/", "/a", "sp ace", "é"] {
+        for bad in [
+            "", "a b", "a/b c", "..", "a/../b", "a//b", "a/", "/a", "sp ace", "é",
+        ] {
             assert!(validate_name(bad).is_err(), "{bad:?} should be refused");
         }
         assert!(validate_name(&"a".repeat(MAX_NAME_CHARS)).is_ok());
@@ -715,7 +718,10 @@ mod tests {
     #[test]
     fn a_generated_name_is_itself_valid() {
         let name = random_name();
-        assert!(validate_name(&name).is_ok(), "{name} must pass the same rule");
+        assert!(
+            validate_name(&name).is_ok(),
+            "{name} must pass the same rule"
+        );
     }
 
     #[test]
@@ -740,8 +746,7 @@ mod tests {
         };
         let cell = Arc::new(Mutex::new(dir.clone()));
         let session = Arc::new(WorktreeSession::new());
-        let tool = EnterWorktreeTool::new(session.clone())
-            .with_cwd(cell.clone(), None);
+        let tool = EnterWorktreeTool::new(session.clone()).with_cwd(cell.clone(), None);
         let outcome = tool.call(json!({"name": "gate"}), &ctx(&dir)).await;
         let Outcome::Ok { content, .. } = &outcome else {
             panic!("entering a repository's worktree must succeed: {outcome:?}");
@@ -779,7 +784,10 @@ mod tests {
             message.contains("not a git repository"),
             "the refusal must say why: {message}"
         );
-        assert!(!dir.join(".jack").exists(), "a refused entry must not leave a tree");
+        assert!(
+            !dir.join(".jack").exists(),
+            "a refused entry must not leave a tree"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -813,7 +821,9 @@ mod tests {
         std::fs::write(checkout.join("work.txt"), "uncommitted\n").unwrap();
 
         let exit = ExitWorktreeTool::new(session.clone()).with_cwd(cell.clone(), None);
-        let refused = exit.call(json!({"action": "remove"}), &ctx(&checkout)).await;
+        let refused = exit
+            .call(json!({"action": "remove"}), &ctx(&checkout))
+            .await;
         let Outcome::Error { message } = refused else {
             panic!("a dirty checkout must be refused: {refused:?}");
         };
@@ -821,12 +831,22 @@ mod tests {
             message.contains("refusing to remove"),
             "the refusal must say why: {message}"
         );
-        assert!(checkout.is_dir(), "a refused removal must keep the checkout");
-        assert_eq!(*cell.lock().unwrap(), checkout, "a refusal must not move the cwd");
+        assert!(
+            checkout.is_dir(),
+            "a refused removal must keep the checkout"
+        );
+        assert_eq!(
+            *cell.lock().unwrap(),
+            checkout,
+            "a refusal must not move the cwd"
+        );
 
         // With `discard_changes: true` the same call removes both.
         let removed = exit
-            .call(json!({"action": "remove", "discard_changes": true}), &ctx(&checkout))
+            .call(
+                json!({"action": "remove", "discard_changes": true}),
+                &ctx(&checkout),
+            )
             .await;
         assert!(matches!(removed, Outcome::Ok { .. }), "{removed:?}");
         assert!(!checkout.exists(), "the checkout must be gone");

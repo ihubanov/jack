@@ -601,10 +601,8 @@ pub async fn run_interactive(
         }))
     };
     set.register(Arc::new(
-        crate::worktree_tools::EnterWorktreeTool::new(Arc::clone(&worktree_session)).with_cwd(
-            Arc::clone(&session_cwd),
-            announce.clone(),
-        ),
+        crate::worktree_tools::EnterWorktreeTool::new(Arc::clone(&worktree_session))
+            .with_cwd(Arc::clone(&session_cwd), announce.clone()),
     ));
     set.register(Arc::new(
         crate::worktree_tools::ExitWorktreeTool::new(Arc::clone(&worktree_session))

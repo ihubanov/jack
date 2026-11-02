@@ -9847,7 +9847,9 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
         "the session's Write did not land in the checkout — the cwd did not move (#431); \
          checkout contents: {:?}",
         std::fs::read_dir(&checkout)
-            .map(|d| d.filter_map(|e| e.ok().map(|e| e.file_name())).collect::<Vec<_>>())
+            .map(|d| d
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect::<Vec<_>>())
             .unwrap_or_default()
     );
     assert!(
