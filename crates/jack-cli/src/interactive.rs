@@ -581,17 +581,20 @@ pub async fn run_interactive(
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
     // 3b. (#442) The per-tier startup notices, moved here from before the screen grab. Two of
-    //     them read state that only exists once the node is up, and the elif chain's first call
+    //     them read state that only exists once the node is up, and the first call
     //     (`startup_notice` → `from_env` → `sage_node::ensure`) is what STARTS the node — attach,
     //     or spawn `sage-gui` (and, since #436/!1041, its reranker first). That is a wait of up to
     //     `START_ATTEMPTS` × `START_TIMEOUT` (3 × 30 s), and it used to run before `Screen::enter`,
     //     so a launch that started a node could miss the first frame's deadline entirely — the
     //     composer never appeared, in whatever pty gate happened to race the start (#442).
-    //     The FIRST FRAME must not wait for a background tier: the frame is up by now
-    //     (`TuiUi::new` paints it, and `set_*` redraws), so what used to be pre-screen stderr is
-    //     now a transcript notice the user actually sees — the #290 shape, since stderr written
-    //     while the alternate screen is held is discarded on restore. Nothing here is fatal: an
-    //     absent brain stays LOUD instead of reading as an empty one.
+    //     The FIRST FRAME must not wait for a background tier, so this runs now that the frame is
+    //     up. It goes to the DEBUG SINK, not the frame: a startup notice is not part of the
+    //     conversation, and painting one as a row pushes the banner off the top — the tui-parity
+    //     gate compares line-for-line against the reference, whose captured frames carry NO
+    //     `[note]` row (`conformance/fixtures/tui/parity/paint.txt` opens with `<BANNER>`, the
+    //     rule, the composer). This is the rule `rerank_line`/`tier_line` already follow after the
+    //     screen grab: stderr is discarded on restore, the transcript is for turns, debug is where
+    //     a lifecycle line goes. Nothing here is fatal, so nothing here needs a row.
     for notice in [
         crate::sage::startup_notice(),
         crate::sage::review_notice(),
@@ -602,11 +605,7 @@ pub async fn run_interactive(
     .into_iter()
     .flatten()
     {
-        ui.emit(UiEvent::Notice {
-            level: jack_tui::NoticeLevel::Warn,
-            message: notice,
-        })
-        .await;
+        jack_provider::debug::log(&format!("jack-startup: {notice}"));
     }
     // #431: the `Monitor` tool. `default_set` registers it UNWIRED (advertised, but every call
     // refused) because the sink that turns a script's output into a wake belongs to a session;
