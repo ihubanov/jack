@@ -82,6 +82,15 @@ pub fn advertised_tool_definitions(
     if !removed.contains(jack_core::TEAM_DELETE_TOOL_NAME) {
         tools.push(team_delete_tool_definition());
     }
+    // #431: a lane also needs to READ a background task's output and to STOP it by id. Both are
+    // task-registry tools beside the launcher they manage, advertised on every surface that runs
+    // the launcher's registry.
+    if !removed.contains("TaskOutput") {
+        tools.push(jack_core::task_output_tool_definition());
+    }
+    if !removed.contains("TaskStop") {
+        tools.push(jack_core::task_stop_tool_definition());
+    }
     tools
 }
 
@@ -160,6 +169,22 @@ mod tests {
         without_removed(&mut defs, &removed);
         let left: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
         assert_eq!(left, ["mcp__other__x"], "only the removed tool is dropped");
+    }
+
+    /// #431: both task-registry tools are advertised on the `-p` surface, and each can be removed
+    /// by name without disturbing the launcher or the label-based stop beside it.
+    #[test]
+    fn the_task_tools_are_advertised_and_individually_removable() {
+        let set = jack_tools::default_set();
+        let before = names(&advertised_tool_definitions(&set, &BTreeSet::new()));
+        assert!(before.contains("TaskOutput"), "TaskOutput is advertised");
+        assert!(before.contains("TaskStop"), "TaskStop is advertised");
+
+        let removed: BTreeSet<String> = ["TaskOutput"].iter().map(|n| (*n).to_string()).collect();
+        let after = names(&advertised_tool_definitions(&set, &removed));
+        assert!(!after.contains("TaskOutput"));
+        assert!(after.contains("TaskStop"));
+        assert!(after.contains("StopWorker"), "the label-based stop stays");
     }
 
     /// #341: the interactive lead advertises `SendMessage` like the `-p` turn does — there is one

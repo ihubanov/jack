@@ -532,6 +532,19 @@ pub fn kill_live_children() -> usize {
     pids.len()
 }
 
+/// #431: SIGKILL ONE background shell's whole process group, named by the group id its
+/// [`ShellJob`](crate::ShellJob) carried at start. This is the targeted stop behind `TaskStop`:
+/// every other job keeps running. Best-effort — an already-reaped group is not an error.
+#[cfg(unix)]
+pub fn stop_shell_group(group: u32) {
+    kill_group(group);
+}
+
+/// #431: background jobs are refused where a process group cannot be addressed (Windows), so there
+/// is no group to signal.
+#[cfg(not(unix))]
+pub fn stop_shell_group(_group: u32) {}
+
 /// #431: how many lines of a background job's output its completion carries. The full text stays
 /// in the job's output file; the lead folds the notification again, so this is a bound on the
 /// evidence, not on what the user can read.
@@ -623,6 +636,8 @@ fn spawn_background(
         description: description.to_string(),
         command: command.to_string(),
         output_path: output_path.clone(),
+        // #431: the group id is the shell's pid; a targeted `TaskStop` signals exactly this one.
+        process_group: Some(group),
     });
 
     let job_id = id.clone();
@@ -1395,6 +1410,10 @@ mod tests {
         assert!(
             started_jobs[0].output_path.exists(),
             "the job's output file exists at dispatch"
+        );
+        assert!(
+            started_jobs[0].process_group.is_some(),
+            "a background job records its process group so a targeted stop can signal it"
         );
 
         // The monitor thread reports completion once the command exits.

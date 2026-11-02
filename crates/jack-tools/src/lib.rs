@@ -62,6 +62,9 @@ pub struct ShellJob {
     pub command: String,
     /// The file the job's combined stdout+stderr is being written to.
     pub output_path: PathBuf,
+    /// #431: the process group the job's shell was started in, so a targeted stop can signal the
+    /// whole tree. `Some` where background jobs run (Unix); `None` where they are refused.
+    pub process_group: Option<u32>,
 }
 
 /// A background shell job's **terminal** state (#431): the exit code and a bounded tail of the
@@ -404,6 +407,7 @@ mod write;
 
 #[cfg(unix)]
 pub use bash::kill_live_children;
+pub use bash::stop_shell_group;
 pub use bash::Bash;
 pub use deferred::{
     capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,

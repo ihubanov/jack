@@ -73,6 +73,16 @@ impl BackgroundShells for ShellJobs {
             input_tokens: 0,
             output_tokens: 0,
         });
+        // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
+        // in the registry's side tables so `TaskEntry` stays plain data.
+        self.tasks
+            .set_output_path(job.id.clone(), job.output_path.clone());
+        if let Some(group) = job.process_group {
+            self.tasks.set_stopper(
+                job.id.clone(),
+                Arc::new(move || jack_tools::stop_shell_group(group)),
+            );
+        }
     }
 
     fn finished(&self, completion: ShellCompletion) {
@@ -112,6 +122,7 @@ mod tests {
             description: "build the thing".into(),
             command: "make all".into(),
             output_path: PathBuf::from("/tmp/jack-jobs/shell-1.log"),
+            process_group: None,
         }
     }
 
@@ -136,6 +147,11 @@ mod tests {
         assert_eq!(entry.status, TaskStatus::Running);
         assert_eq!(entry.brief, "make all");
         assert!(entry.background);
+        assert_eq!(
+            tasks.output_path("shell-1"),
+            Some(PathBuf::from("/tmp/jack-jobs/shell-1.log")),
+            "TaskOutput can read the job's captured output file"
+        );
 
         jobs.finished(completion(Some(0)));
 

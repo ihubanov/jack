@@ -993,6 +993,18 @@
         {
           "eager": false,
           "kind": "cli",
+          "name": "TaskOutput",
+          "summary": "DEPRECATED: Prefer using the Read tool on the task's output file path instead. Background tasks return their output file path in the tool result, and you receive a <task-notification> with the same path when the task completes — Read that f"
+        },
+        {
+          "eager": false,
+          "kind": "cli",
+          "name": "TaskStop",
+          "summary": ""
+        },
+        {
+          "eager": false,
+          "kind": "cli",
           "name": "TeamCreate",
           "summary": "# TeamCreate"
         },
