@@ -613,8 +613,8 @@ pub fn agent_tool_runner(
     plugin_agents: Vec<jack_core::PluginAgent>,
     // #420: the same registry the session's `SendMessage` runner holds, so a named spawn can be
     // continued by name instead of only being addressable through a file inbox no child reads.
-    // `None` on a surface that advertises no `SendMessage` (the interactive host, #216) — nothing
-    // there could continue a name, so nothing is recorded.
+    // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
+    // records names too. `None` is for a caller with no continuation surface at all.
     spawned: Option<Arc<jack_core::SpawnedAgents>>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {

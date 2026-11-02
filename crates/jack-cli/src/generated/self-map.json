@@ -901,12 +901,13 @@
         "TodoWrite",
         "ExitPlanMode",
         "Agent",
+        "SendMessage",
         "find_tools",
         "remember_fact"
       ],
       "entries": [
         {
-          "eager": false,
+          "eager": true,
           "kind": "cli",
           "name": "Agent",
           "summary": "Launch a new agent to handle complex, multi-step tasks autonomously."
@@ -948,7 +949,7 @@
           "summary": "Reads a file from the local filesystem. You can access any file directly by using this tool."
         },
         {
-          "eager": false,
+          "eager": true,
           "kind": "cli",
           "name": "SendMessage",
           "summary": "# SendMessage"

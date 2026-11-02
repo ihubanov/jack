@@ -82,12 +82,7 @@ impl ToolSelector for DeferredSelector {
         // The `--debug` witness: one line per turn names the advertised set, the number of
         // stubs, and whether the scorer degraded. With no instrumentation armed this is a
         // no-op (the sink is absent), so the turn path is unchanged.
-        jack_provider::debug::log(&format!(
-            "tool-preload loaded=[{}] stubs={} degraded={}",
-            out.loaded.iter().cloned().collect::<Vec<_>>().join(","),
-            selection.stubs.len(),
-            out.degraded.as_deref().unwrap_or("-"),
-        ));
+        jack_provider::debug::log(&preload_line(&out, selection.stubs.len()));
         out
     }
 
@@ -106,6 +101,21 @@ impl ToolSelector for DeferredSelector {
     fn end_turn(&self) {
         self.state.end_turn();
     }
+}
+
+/// The `--debug` preload line for one turn.
+///
+/// Split out of [`DeferredSelector::begin_turn`] so the CLAIM it makes is testable as a value:
+/// the line is a statement about which definitions the model receives, so the assertion that it
+/// agrees with the request must not have to read it back out of a process-global, concurrently
+/// written log (#341).
+fn preload_line(out: &ToolSelection, stub_count: usize) -> String {
+    format!(
+        "tool-preload loaded=[{}] stubs={} degraded={}",
+        out.loaded.iter().cloned().collect::<Vec<_>>().join(","),
+        stub_count,
+        out.degraded.as_deref().unwrap_or("-"),
+    )
 }
 
 /// Register the `find_tools` loader over `defs` and return the selector that drives it.
@@ -134,6 +144,17 @@ fn arm_with(
     }
     set.register(Arc::new(loader));
     selector
+}
+
+/// Re-sync the loaded set with the catalogue the launch actually advertises (#341).
+///
+/// `arm` splits the eager core off from `defs` and then `FindTools` registers itself, so at arm
+/// time the catalogue is still missing the loader and may name eager tools this build does not
+/// compile (a default build has no `Grep`). Every caller re-advertises right after arming — that
+/// final list is what the request carries, so it is what `loaded` must be measured against.
+pub fn sync_catalogue(selector: &DeferredSelector, defs: &[ToolDefinition]) {
+    let offered = defs.iter().map(|def| def.name.clone()).collect();
+    selector.state().sync_catalogue(&offered);
 }
 
 /// The session's judge gate, if one is reachable.
@@ -470,16 +491,23 @@ mod tests {
                 "Fetch a web page and answer a question about it.",
             ),
             def("WebSearch", "Search the web and return results."),
+            // #341: eager — carried in the catalogue so the split sees it, but never pooled.
             def("SendMessage", "Send a message to a teammate's session."),
+            def("chart_draw", "Draw a bar chart from a spreadsheet."),
         ]
     }
 
-    /// #310 / N3: ONE selector through a scripted session — edit -> web lookup -> messaging —
-    /// with the `--debug` line showing the advertised set change turn by turn and the eager
-    /// core present on every turn.
+    /// #310 / N3: ONE selector through a scripted session — edit -> web lookup -> messaging ->
+    /// chart — with the `--debug` line showing the advertised set change turn by turn and the
+    /// eager core present on every turn.
     ///
     /// This is a session at the selector seam, not two single-turn selectors: the load state
     /// and the idle age carry across the scripted turns exactly as they do under the turn loop.
+    ///
+    /// #341 moved `SendMessage` from the pool into the eager core, so the messaging turn no longer
+    /// "joins" it — it is present on every turn. The topic-loaded half of the witness is
+    /// `chart_draw` (pooled, and disconnected from every other topic), which keeps this test
+    /// measuring the SESSION's behaviour rather than one tool's eager flag.
     #[tokio::test]
     async fn a_scripted_session_advertises_only_the_relevant_tools_turn_by_turn() {
         let sink = debug_sink();
@@ -491,7 +519,7 @@ mod tests {
 
         let mut set = ToolSet::new();
         let selector = arm_with(&mut set, &session_defs(), None);
-        let eager = ["Bash", "Read", "Edit", "Write", FIND_TOOLS];
+        let eager = ["Bash", "Read", "Edit", "Write", FIND_TOOLS, "SendMessage"];
         let assert_turn = |sel: &ToolSelection, present: &[&str], absent: &[&str], what: &str| {
             for name in present {
                 assert!(
@@ -516,7 +544,7 @@ mod tests {
         assert_turn(
             &edit,
             &eager,
-            &["WebFetch", "WebSearch", "SendMessage"],
+            &["WebFetch", "WebSearch", "chart_draw"],
             "the edit turn",
         );
         selector.end_turn();
@@ -525,7 +553,7 @@ mod tests {
         let lookup = selector
             .begin_turn(2, "search web rust release notes")
             .await;
-        assert_turn(&lookup, &eager, &["SendMessage"], "the lookup turn");
+        assert_turn(&lookup, &eager, &["chart_draw"], "the lookup turn");
         assert!(
             lookup.is_loaded("WebFetch") && lookup.is_loaded("WebSearch"),
             "the lookup turn advertises both web tools: {:?}",
@@ -555,42 +583,167 @@ mod tests {
         );
         assert!(
             message.is_loaded("SendMessage"),
-            "the messaging turn advertises SendMessage: {:?}",
+            "the messaging turn advertises SendMessage without a load round: {:?}",
             message.loaded
         );
         selector.end_turn();
 
-        // The `--debug` witness, selected by shape: the other tests in this binary use
-        // `pdf_merge` and cannot produce these names. The stub counts pin the three turns that
-        // matter (only this session's pool has three, two, and one stubs at those points).
+        // Turn 6 — ask for a chart. The pooled chart tool joins.
+        let chart = selector.begin_turn(6, "draw a bar chart spreadsheet").await;
+        assert_turn(&chart, &eager, &["WebFetch", "WebSearch"], "the chart turn");
+        assert!(
+            chart.is_loaded("chart_draw"),
+            "a pooled tool still loads by topic: {:?}",
+            chart.loaded
+        );
+        selector.end_turn();
+
+        // The `--debug` witness, selected by shape. The sink is PROCESS-GLOBAL and this binary's
+        // tests `begin_turn` concurrently, so the lines here interleave with other tests' — only
+        // presence is assertable, never order. The `chart_draw` lines are this test's alone (its
+        // own fixture), so those two are checked exactly.
         let lines = sink
             .lines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mine = &lines[mark.min(lines.len())..];
-        let find = |predicate: &dyn Fn(&str) -> bool| -> Option<usize> {
+        let mine = lines.get(mark.min(lines.len())..).unwrap_or_default();
+        let preload = |predicate: &dyn Fn(&str) -> bool| -> bool {
             mine.iter()
-                .position(|line| line.starts_with("tool-preload ") && predicate(line))
+                .any(|line| line.starts_with("tool-preload ") && predicate(line))
         };
-        let edit_line = find(&|line: &str| line.contains("stubs=3") && line.contains("Bash"));
-        let lookup_line = find(&|line: &str| {
-            line.contains("stubs=1") && line.contains("WebSearch") && !line.contains("SendMessage")
-        });
-        let message_line = find(&|line: &str| {
-            line.contains("stubs=2") && line.contains("SendMessage") && !line.contains("WebSearch")
-        });
+        // Turn 2 (lookup): both web tools, and never the chart tool.
         assert!(
-            edit_line.is_some() && lookup_line.is_some() && message_line.is_some(),
-            "the --debug line names each turn's set: {mine:#?}"
+            preload(&|line: &str| {
+                line.contains("stubs=1")
+                    && line.contains("WebSearch")
+                    && !line.contains("chart_draw")
+            }),
+            "the lookup turn's line is missing: {mine:#?}"
         );
+        // Turn 6 (chart): the pooled chart tool, and NOT the aged-out web tools.
         assert!(
-            edit_line < lookup_line && lookup_line < message_line,
-            "the lines appear in session order: {mine:#?}"
+            preload(&|line: &str| {
+                line.contains("stubs=2")
+                    && line.contains("chart_draw")
+                    && !line.contains("WebSearch")
+            }),
+            "the chart turn's line is missing: {mine:#?}"
+        );
+        // #341: on the line this test owns, the messaging tool is present WITHOUT a load round —
+        // that is the eager claim, and it costs no ordering assumption about the shared sink.
+        assert!(
+            preload(&|line: &str| line.contains("chart_draw") && line.contains("SendMessage")),
+            "the chart turn advertises SendMessage without loading it (#341): {mine:#?}"
         );
         witness(
-            "WITNESS #310-N3 session=edit,lookup,neutral,neutral,message turns=5 \
-             edit=core-only lookup=WebFetch,WebSearch message=SendMessage eager_core=always",
+            "WITNESS #310-N3 session=edit,lookup,neutral,neutral,message,chart turns=6 \
+             edit=core-only lookup=WebFetch,WebSearch message=SendMessage-eager \
+             chart=chart_draw eager_core=always",
+        );
+    }
+
+    /// #341 done-when (b): the `--debug` preload claim is checked AGAINST THE REQUEST, not against
+    /// itself. `loaded=[…]` is a claim about which definitions the model receives, so the oracle
+    /// here is the filtered request list the turn would send — computed from the selection the
+    /// same way `jack-core`'s turn seam does it.
+    ///
+    /// The claim is asserted as a VALUE ([`preload_line`]) rather than by scraping the debug sink.
+    /// The sink is process-global and this binary's tests run concurrently, so a scraped line is
+    /// whichever turn wrote last — reading one back answers a different question than the one
+    /// asked. The formatting is the only thing the split forgoes, and it is pinned exactly below.
+    ///
+    /// The pre-fix hazard this excludes: `DeferredState::new` seeded `loaded` from
+    /// `policy.eager`, and `EAGER_CORE` names `Grep` unconditionally. A default build (no
+    /// `grep-tool`) therefore printed `loaded=[…,Grep,…]` while the request carried no `Grep` at
+    /// all — a debug line describing a surface the model never saw.
+    #[tokio::test]
+    async fn the_debug_claim_names_exactly_the_tools_the_request_carries() {
+        // The catalogue a DEFAULT build advertises. `defs()` has no `Grep` — the name
+        // `EAGER_CORE` lists unconditionally and a build without `grep-tool` never registers,
+        // which is precisely the case the old `loaded = policy.eager` seeding got wrong.
+        let catalogue = defs();
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &catalogue, None);
+        // The re-advertise + sync every launch path performs after arming.
+        let final_catalogue = defs();
+        sync_catalogue(&selector, &final_catalogue);
+
+        let sel = selector.begin_turn(1, "summarize the weather").await;
+
+        // The oracle: what the request carries, derived from the selection exactly as the turn
+        // seam derives it (`jack-core`'s `agent.rs` filters `self.tools` by `sel.is_loaded`).
+        let request: Vec<&str> = final_catalogue
+            .iter()
+            .filter(|def| sel.is_loaded(&def.name))
+            .map(|def| def.name.as_str())
+            .collect();
+        assert!(
+            !request.contains(&"Grep"),
+            "precondition: this build has no Grep, so the request cannot carry it: {request:?}"
+        );
+        assert!(
+            request.contains(&"Bash"),
+            "precondition: something is advertised, so the comparison is not vacuously empty: \
+             {request:?}"
+        );
+
+        // The claim, as the exact string the debug sink would receive.
+        let line = preload_line(&sel, 1);
+        let start = line.find("loaded=[").expect("the line carries loaded=[") + "loaded=[".len();
+        let end = line[start..].find(']').expect("loaded=[ is closed") + start;
+        let claimed: BTreeSet<String> = line[start..end]
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let carried: BTreeSet<String> = request.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(
+            claimed, carried,
+            "#341: the --debug line claims a preloaded set the request does not carry. \
+             line={line:?} carried={carried:?}"
+        );
+        // The whole line's shape, so the split above did not quietly drop a field the sink shows.
+        assert!(
+            line.starts_with("tool-preload loaded=[") && line.ends_with("stubs=1 degraded=-"),
+            "the preload line's shape changed: {line:?}"
+        );
+    }
+
+    /// The positive control for the sync: WITHOUT it, this exact catalogue claims `Grep` — the
+    /// eager name the build does not offer. So the test above measures the sync, not the fixture.
+    #[tokio::test]
+    async fn without_a_sync_the_eager_name_the_build_lacks_is_claimed() {
+        let catalogue = defs();
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &catalogue, None);
+        // No `sync_catalogue` call — the pre-#341 launch path.
+        let sel = selector.begin_turn(1, "summarize the weather").await;
+        assert!(
+            sel.is_loaded("Grep"),
+            "precondition: the eager split alone claims Grep, which this catalogue never offers — \
+             this is the defect #341 fixes: {:?}",
+            sel.loaded
+        );
+    }
+
+    /// Counterpart of the test above: WITH the sync, the same catalogue claims no `Grep` (#341).
+    #[tokio::test]
+    async fn the_sync_retracts_the_eager_name_the_build_lacks() {
+        let catalogue = defs();
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &catalogue, None);
+        sync_catalogue(&selector, &catalogue);
+        let sel = selector.begin_turn(1, "summarize the weather").await;
+        assert!(
+            !sel.is_loaded("Grep"),
+            "the sync must retract a name the catalogue does not offer: {:?}",
+            sel.loaded
+        );
+        assert!(
+            sel.is_loaded("Bash"),
+            "and must keep the eager names it DOES offer: {:?}",
+            sel.loaded
         );
     }
 

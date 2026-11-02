@@ -12,10 +12,10 @@
 //! ungated — `jack_tools::ToolSet`, `jack_core::{send_message_tool_definition, agent_tool_definition}`
 //! (both re-exported from `jack-core`'s root), and `jack_provider::ToolDefinition`.
 //!
-//! Both launch paths build their list here so the builtin-collection loop exists **once**: the
-//! `-p`/`--dump-tools` surface is `advertised_tool_definitions` (set + `SendMessage` + `Agent`),
-//! and the `interactive` surface is `advertised_tool_definitions_interactive` (set + `Agent` only —
-//! it wires no `SendMessage` runner, and advertising a tool with no runner is the #140 shape).
+//! There is ONE builder for every launch path: the `-p` turn, `--dump-tools`, and the interactive
+//! session all advertise `advertised_tool_definitions`. The interactive path used to be a
+//! separate builder that omitted `SendMessage` because it wired no runner for it (#216); #341
+//! wired the runner, so a second list would be an identical copy that can only drift.
 
 use jack_core::{agent_tool_definition, send_message_tool_definition};
 use jack_provider::ToolDefinition;
@@ -36,11 +36,12 @@ fn builtin_definitions(set: &jack_tools::ToolSet) -> Vec<ToolDefinition> {
 
 /// The tool definitions **advertised to the model**, built in ONE place (#216).
 ///
-/// `jack_tools::default_set()` (as registered/disallowed by the caller) plus the two cli-level
+/// `jack_tools::default_set()` (as registered/disallowed by the caller) plus the cli-level
 /// launcher tools that are **not** jack-tools built-ins: `SendMessage` (#104, the peer/teammate
-/// tool) and `Agent` (#181, the sub-agent launcher). `--dump-tools` reports this list and the `-p`
-/// turn advertises this list, so the surface the report describes and the surface the model is
-/// given cannot drift apart (before, the dump path omitted both launchers: 13 vs 15).
+/// tool), `Agent` (#181, the sub-agent launcher) and `StopWorker` (#399, the targeted stop).
+/// `--dump-tools` reports this list and both live launch paths advertise it, so the surface the
+/// report describes and the surface the model is given cannot drift apart (before, the dump path
+/// omitted the launchers: 13 vs 15).
 /// `removed` is `--disallowed-tools`' removal set ([`crate::toolsel::DeniedTools::removed`]): the
 /// two launchers live OUTSIDE the `ToolSet`, so `ToolSet::disallow` could never drop them, and
 /// without this filter `--disallowed-tools Agent` left the tool both advertised and callable
@@ -87,36 +88,6 @@ pub(crate) fn without_removed(
     defs.retain(|def| !removed.contains(&def.name));
 }
 
-/// The definitions the `interactive` path advertises: the set + `Agent`, and **no** `SendMessage`.
-///
-/// Interactive shares one `Agent` across turns but wires no `SendMessage` runner, so it must not
-/// advertise that tool (the #140 shape). Sharing the builtin loop keeps the two surfaces from
-/// drifting in everything *except* the one launcher delayed by the wired runners.
-///
-/// `#[cfg(feature = "tui")]`: its only caller is the `tui`-gated `interactive` module, so in the
-/// default build the fn would be dead code (and clippy runs `-D warnings`). Gating it to its
-/// consumer keeps the default build clean without `allow(dead_code)`.
-#[cfg(feature = "tui")]
-#[must_use]
-pub fn advertised_tool_definitions_interactive(
-    set: &jack_tools::ToolSet,
-    removed: &std::collections::BTreeSet<String>,
-) -> Vec<ToolDefinition> {
-    let mut tools = builtin_definitions(set);
-    // The `Agent` tool (#181): advertised so the model can call `run_in_background`, with its
-    // runner wired to the real dispatcher in `interactive`. `removed` drops it under
-    // `--disallowed-tools Agent` — the same removal the `-p` surface applies (#348).
-    if !removed.contains("Agent") {
-        tools.push(agent_tool_definition());
-    }
-    // #399: same targeted stop as the `-p` surface — the interactive lead shares one `Agent` and
-    // one task registry, so it needs the same one-worker handle.
-    if !removed.contains("StopWorker") {
-        tools.push(jack_core::stop_worker_tool_definition());
-    }
-    tools
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,7 +132,6 @@ mod tests {
         assert!(!after.contains("Agent"));
         assert!(after.contains("SendMessage"));
     }
-
     /// The deferred pool is what `find_tools` loads from, so the removal must reach it too —
     /// otherwise a removed MCP tool stays loadable and the flag is only cosmetic (#348).
     #[cfg(feature = "live-transport")]
@@ -179,17 +149,26 @@ mod tests {
         assert_eq!(left, ["mcp__other__x"], "only the removed tool is dropped");
     }
 
-    /// The interactive surface advertises only `Agent`, so only `Agent` is removable there.
-    #[cfg(feature = "tui")]
+    /// #341: the interactive lead advertises `SendMessage` like the `-p` turn does — there is one
+    /// builder now, so the messaging tool cannot be missing from one launch path and present on
+    /// the other. The `--disallowed-tools SendMessage` removal reaches it too (#348).
     #[test]
-    fn the_interactive_surface_removal_takes_only_agent() {
+    fn the_surface_advertises_send_message_on_both_launch_paths() {
         let set = jack_tools::default_set();
-        let before = advertised_tool_definitions_interactive(&set, &BTreeSet::new());
-        assert!(names(&before).contains("Agent"));
-        let removed: BTreeSet<String> = ["Agent".to_string()].into_iter().collect();
-        let after = names(&advertised_tool_definitions_interactive(&set, &removed));
-        let expected: BTreeSet<String> = names(&before).difference(&removed).cloned().collect();
-        assert_eq!(after, expected);
-        assert_eq!(before.len() - 1, after.len());
+        let before = names(&advertised_tool_definitions(&set, &BTreeSet::new()));
+        assert!(
+            before.contains("SendMessage"),
+            "the one advertised surface carries the messaging tool: {before:?}"
+        );
+        let removed: BTreeSet<String> = ["SendMessage".to_string()].into_iter().collect();
+        let after = names(&advertised_tool_definitions(&set, &removed));
+        assert_eq!(
+            after,
+            before
+                .difference(&removed)
+                .cloned()
+                .collect::<BTreeSet<String>>(),
+            "removal takes exactly the named launcher"
+        );
     }
 }
