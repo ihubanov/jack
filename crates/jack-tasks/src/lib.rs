@@ -453,9 +453,26 @@ impl LocalTaskStore {
     }
 
     /// Whether the one-time SAGE migration has already run.
+    ///
+    /// A **zero-byte** marker means "not migrated": [`Self::reset`] truncates the marker rather
+    /// than unlinking it (this crate carries no delete path).
     #[must_use]
     pub fn is_migrated(&self) -> bool {
-        self.marker_path().is_file()
+        std::fs::metadata(self.marker_path())
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+    }
+
+    /// Empty the store and re-arm the one-time migration (the explicit `jack sage wipe --yes`
+    /// path only, #436). The board reads empty afterwards, and the next live session imports the
+    /// (now empty or re-seeded) SAGE board again.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error from the store or marker write.
+    pub fn reset(&self) -> io::Result<()> {
+        self.write_rows(&[])?;
+        fs::write(self.marker_path(), b"")
     }
 
     /// The board **read**: the stored task rows, optionally filtered by `domain` and paged.

@@ -60,7 +60,9 @@ correct for a private, local brain, so a user who answers nothing still gets one
 | whether anything leaves the machine | **no** | no egress unless the user turns it on |
 | where the data lives, and how to wipe it | **one command, and stated up front** | a memory you cannot reset is a memory people will not trust |
 
-The wipe command must **actually empty the brain** (gate §5), not merely hide it.
+The wipe command must **actually empty the brain** (gate §5), not merely hide it. Since #436 the
+task board is Jack's own store, so `sage wipe --yes` empties it too and re-arms the one-time SAGE
+task migration (`LocalTaskStore::reset`).
 
 ### 2.2 The embedding tier — probed, not asked (#226)
 

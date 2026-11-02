@@ -379,9 +379,21 @@ fn wipe_empties_the_brain_and_a_board_read_returns_nothing() {
         stdout_of(&after)
     );
 
-    // 5. Control: the same binary and stand-in DO show a re-seeded task, so step 4 measured the
-    //    wipe and not a recorder that stopped answering.
-    seed_board(&seed, &id);
+    // 5. Control: the same binary DOES show a task created after the wipe, so step 4 measured the
+    //    wipe and not a store that stopped answering. #436: the board is local, so the task is
+    //    created through the shipped `sage_task` tool (its own write path), not the node seed.
+    let input = format!("{{\"content\":\"{TASK}\",\"domain\":\"jack-436\"}}");
+    let created = run_jack(
+        &dir,
+        &seed,
+        &record,
+        &["--invoke-tool", "sage_task", "--input", &input],
+    );
+    assert!(
+        created.status.success(),
+        "post-wipe task create failed: {}",
+        stderr_of(&created)
+    );
     let control = run_jack(&dir, &seed, &record, &["--sage-board"]);
     assert!(
         control.status.success(),

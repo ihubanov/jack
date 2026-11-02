@@ -611,18 +611,25 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "exactly ONE identity exists"
     );
 
-    // Seed the task addressed to the identity the key derives. A and B must BOTH see it.
+    // #436: the task board is Jack's LOCAL store, shared through this config home. Seed it once;
+    // A and B must BOTH see it. (The stand-in's node board stays empty: the one-time migration
+    // reads it once, imports nothing, and writes its marker; it cannot supply the shared task.)
     let id = id_of(&fresh_bytes);
-    let mut seed = serde_json::Map::new();
-    seed.insert(
-        id.clone(),
-        serde_json::json!([
-            {"memory_id": "t-shared", "content": TASK, "task_status": "planned"}
-        ]),
-    );
-    let seed = serde_json::Value::Object(seed);
-    let encoded = serde_json::to_vec(&seed).expect("encode seed");
-    std::fs::write(&io.seed, encoded).expect("write seed");
+    let tasks_dir = dir.join("tasks");
+    std::fs::create_dir_all(&tasks_dir).expect("create the local task store dir");
+    std::fs::write(
+        tasks_dir.join("local-tasks.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "tasks": [
+                {"memory_id": "t-shared", "content": TASK, "task_status": "planned",
+                 "idempotency_key": "jack260-seed"}
+            ]
+        }))
+        .expect("encode local seed"),
+    )
+    .expect("write local seed");
+    std::fs::write(&io.seed, b"{}").expect("write the empty node seed");
     std::fs::write(&io.record, b"").expect("reset the recorded ids");
     let _ = std::fs::remove_file(&io.release);
 
@@ -743,9 +750,11 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         .iter()
         .filter(|(method, path, _)| method == "GET" && path.starts_with("/v1/memory/tasks"))
         .collect();
+    // #436: only the FIRST live session runs the one-time migration; later sessions read the
+    // local store. The LATER session still must sign its own requests as the one shared identity.
     assert!(
-        board_reads.len() >= 2,
-        "one board read per session; saw:\n{requests:?}"
+        !board_reads.is_empty(),
+        "the first session's one-time migration must have read the node board; saw:\n{requests:?}"
     );
     let identity_bearing: Vec<_> = requests
         .iter()
