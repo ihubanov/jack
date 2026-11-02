@@ -17,7 +17,8 @@
               "ExitPlanMode",
               "Edit",
               "Write",
-              "NotebookEdit"
+              "NotebookEdit",
+              "Monitor"
             ]
           },
           "model": "inherit",
@@ -32,7 +33,8 @@
               "ExitPlanMode",
               "Edit",
               "Write",
-              "NotebookEdit"
+              "NotebookEdit",
+              "Monitor"
             ]
           },
           "model": "inherit",
@@ -47,7 +49,8 @@
               "ExitPlanMode",
               "Edit",
               "Write",
-              "NotebookEdit"
+              "NotebookEdit",
+              "Monitor"
             ]
           },
           "model": "inherit",
@@ -923,7 +926,8 @@
         "Agent",
         "SendMessage",
         "find_tools",
-        "remember_fact"
+        "remember_fact",
+        "Monitor"
       ],
       "entries": [
         {
@@ -961,6 +965,12 @@
           "kind": "builtin",
           "name": "Grep",
           "summary": "A powerful search tool built on ripgrep"
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Monitor",
+          "summary": "Run a script in the background and get woken up by its output as it streams."
         },
         {
           "eager": true,
