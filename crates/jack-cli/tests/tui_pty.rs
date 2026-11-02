@@ -10113,104 +10113,6 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
         "the relay turn's request does not name the monitor job it is reporting:\n{body}"
     );
 
-// -----------------------------------------------------------------------------------------------
-// #431 — ENTERING PLAN MODE MID-SESSION. `ExitPlanMode` alone was a one-way door: read-only plan
-// mode was reachable only by launching with `--permission-mode plan`. The TUI half is the entry
-// ASK (its own dialog) and the engine half is that approving it makes the session read-only — so
-// this gate launches in the DEFAULT (permissive) mode, enters plan mode from the dialog, and
-// proves the lock at the filesystem before proving the exit unlocks it again.
-
-/// GATE 78 (#431) — in `default` mode, an `EnterPlanMode` call renders its own dialog, `Enter`
-/// approves it, and the SAME `Write` that would otherwise run is REFUSED (no file appears); the
-/// later `ExitPlanMode` preview + approval then unlocks it (the file appears). Nothing is proven by
-/// trusting a rendered claim: both decisive assertions read the filesystem.
-#[test]
-fn gate78_entering_plan_mode_mid_session_makes_the_session_read_only() {
-    let _serial = pty_lock();
-    let home = temp_home();
-    let locked = home.join("enterplan-locked.txt");
-    let unlocked = home.join("enterplan-unlocked.txt");
-    let write_locked = serde_json::json!({
-        "file_path": locked.display().to_string(),
-        "content": "ENTERPLAN_MUST_NOT_BE_WRITTEN",
-    })
-    .to_string();
-    let write_unlocked = serde_json::json!({
-        "file_path": unlocked.display().to_string(),
-        "content": "ENTERPLAN_WRITE_OK",
-    })
-    .to_string();
-    let exit = serde_json::json!({
-        "plan": "ENTERPLAN_PLAN_STEP_ONE\nENTERPLAN_PLAN_STEP_TWO",
-    })
-    .to_string();
-    // Entry ask, then a write that must be refused, then the exit ask, then the same write again.
-    let base = serve_seq(vec![
-        tool_use_turn_body("call_e1", "EnterPlanMode", "{}"),
-        tool_use_turn_body("call_w1", "Write", &write_locked),
-        tool_use_turn_body("call_p1", "ExitPlanMode", &exit),
-        tool_use_turn_body("call_w2", "Write", &write_unlocked),
-        text_turn_body("ENTERPLAN_TURN_DONE"),
-    ]);
-    // NOTE: no `--permission-mode` — the launch is permissive, exactly like a real session.
-    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
-
-    // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
-    // plan (there is no plan yet) and not the generic escaped-args dump.
-    await_or_block!(
-        sess.wait_until(|s| {
-            let g = s.grid_text();
-            g.contains("EnterPlanMode") && g.contains("read-only")
-        }),
-        "the plan-entry dialog never rendered (#431):\n{}",
-        sess.grid_text()
-    );
-    assert!(
-        !sess.grid_text().contains("approve this plan"),
-        "entering plan mode must not ask to approve a plan that does not exist yet:\n{}",
-        sess.grid_text()
-    );
-
-    // `Enter` confirms option 1 (Yes) → the session becomes read-only.
-    sess.send(b"\r");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ENTERPLAN_PLAN_STEP_ONE")),
-        "the turn did not reach the plan-exit ask (#431):\n{}",
-        sess.grid_text()
-    );
-    // THE decisive assertion: the Write between entry and plan approval was refused. Read the
-    // filesystem — a dialog that merely claimed "read-only" would still have written the file.
-    assert!(
-        !locked.exists(),
-        "a Write ran while plan mode was holding the session read-only (#431): {locked:?}"
-    );
-
-    // Approve the plan → the gate opens and the second Write runs.
-    sess.send(b"\r");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ENTERPLAN_TURN_DONE")),
-        "the turn never finished after approving the plan (#431):\n{}",
-        sess.grid_text()
-    );
-    let written = std::fs::read_to_string(&unlocked).unwrap_or_default();
-    assert_eq!(
-        written, "ENTERPLAN_WRITE_OK",
-        "approving the plan did not unlock the Write (#431): {unlocked:?}"
-    );
-    assert!(
-        !locked.exists(),
-        "the refused pre-approval Write must never appear, even later: {locked:?}"
-    );
-    sess.quit();
-}
 
 /// gate78 (#431): the two MCP **resource** tools are advertised on the interactive surface and
 /// really reach a connected server — `ListMcpResourcesTool` returns the probe server's resource,
@@ -10564,4 +10466,103 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
         refusal.contains("no one to ask"),
         "the refusal must say why it cannot ask: {refusal}"
     );
+}
+
+// -----------------------------------------------------------------------------------------------
+// #431 — ENTERING PLAN MODE MID-SESSION. `ExitPlanMode` alone was a one-way door: read-only plan
+// mode was reachable only by launching with `--permission-mode plan`. The TUI half is the entry
+// ASK (its own dialog) and the engine half is that approving it makes the session read-only — so
+// this gate launches in the DEFAULT (permissive) mode, enters plan mode from the dialog, and
+// proves the lock at the filesystem before proving the exit unlocks it again.
+
+/// GATE 81 (#431) — in `default` mode, an `EnterPlanMode` call renders its own dialog, `Enter`
+/// approves it, and the SAME `Write` that would otherwise run is REFUSED (no file appears); the
+/// later `ExitPlanMode` preview + approval then unlocks it (the file appears). Nothing is proven by
+/// trusting a rendered claim: both decisive assertions read the filesystem.
+#[test]
+fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let locked = home.join("enterplan-locked.txt");
+    let unlocked = home.join("enterplan-unlocked.txt");
+    let write_locked = serde_json::json!({
+        "file_path": locked.display().to_string(),
+        "content": "ENTERPLAN_MUST_NOT_BE_WRITTEN",
+    })
+    .to_string();
+    let write_unlocked = serde_json::json!({
+        "file_path": unlocked.display().to_string(),
+        "content": "ENTERPLAN_WRITE_OK",
+    })
+    .to_string();
+    let exit = serde_json::json!({
+        "plan": "ENTERPLAN_PLAN_STEP_ONE\nENTERPLAN_PLAN_STEP_TWO",
+    })
+    .to_string();
+    // Entry ask, then a write that must be refused, then the exit ask, then the same write again.
+    let base = serve_seq(vec![
+        tool_use_turn_body("call_e1", "EnterPlanMode", "{}"),
+        tool_use_turn_body("call_w1", "Write", &write_locked),
+        tool_use_turn_body("call_p1", "ExitPlanMode", &exit),
+        tool_use_turn_body("call_w2", "Write", &write_unlocked),
+        text_turn_body("ENTERPLAN_TURN_DONE"),
+    ]);
+    // NOTE: no `--permission-mode` — the launch is permissive, exactly like a real session.
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
+    // plan (there is no plan yet) and not the generic escaped-args dump.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("EnterPlanMode") && g.contains("read-only")
+        }),
+        "the plan-entry dialog never rendered (#431):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("approve this plan"),
+        "entering plan mode must not ask to approve a plan that does not exist yet:\n{}",
+        sess.grid_text()
+    );
+
+    // `Enter` confirms option 1 (Yes) → the session becomes read-only.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ENTERPLAN_PLAN_STEP_ONE")),
+        "the turn did not reach the plan-exit ask (#431):\n{}",
+        sess.grid_text()
+    );
+    // THE decisive assertion: the Write between entry and plan approval was refused. Read the
+    // filesystem — a dialog that merely claimed "read-only" would still have written the file.
+    assert!(
+        !locked.exists(),
+        "a Write ran while plan mode was holding the session read-only (#431): {locked:?}"
+    );
+
+    // Approve the plan → the gate opens and the second Write runs.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ENTERPLAN_TURN_DONE")),
+        "the turn never finished after approving the plan (#431):\n{}",
+        sess.grid_text()
+    );
+    let written = std::fs::read_to_string(&unlocked).unwrap_or_default();
+    assert_eq!(
+        written, "ENTERPLAN_WRITE_OK",
+        "approving the plan did not unlock the Write (#431): {unlocked:?}"
+    );
+    assert!(
+        !locked.exists(),
+        "the refused pre-approval Write must never appear, even later: {locked:?}"
+    );
+    sess.quit();
 }
