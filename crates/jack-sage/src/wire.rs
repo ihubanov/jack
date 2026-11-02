@@ -2138,7 +2138,11 @@ mod egress_tests {
     /// silent.
     #[test]
     fn a_hybrid_404_falls_open_to_the_vector_lane_and_says_so() {
-        for status in ["404 Not Found", "405 Method Not Allowed", "501 Not Implemented"] {
+        for status in [
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "501 Not Implemented",
+        ] {
             let embed = http_response(
                 "200 OK",
                 r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#,
@@ -2196,7 +2200,9 @@ mod egress_tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2, "one embed, one text-lane recall");
         assert!(
-            !seen.iter().any(|r| r.starts_with("POST /v1/memory/hybrid ")),
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /v1/memory/hybrid ")),
             "a hash node must not post a hybrid vector that cannot match"
         );
     }

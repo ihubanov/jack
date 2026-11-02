@@ -107,9 +107,9 @@ pub use submit_class::{
 pub use wire::{
     configured_embed_target, ensure_agent_key, signed_message, EmbedRequest, EmbedResponse,
     Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest, RecallLane, SageSigner,
-    SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE,
-    EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV, HYBRID_PATH,
-    OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
+    SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse,
+    DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV,
+    HYBRID_PATH, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
     OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID,
     RECALL_MODE_KEYWORD, RECALL_MODE_SEMANTIC, REGISTER_PATH, SUBMIT_PATH,
 };
