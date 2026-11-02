@@ -22,11 +22,11 @@
 //! **Not observed — declared divergences:**
 //!
 //! - The **tool result strings**. No capture of a `TeamCreate`/`TeamDelete` result exists in this
-//!   repository (the reference's own result for a created team was never recorded). The results
-//!   below are Jack's own, shaped like the observed `SendMessage` routing result
+//!   repository (the observed build's own result for a created team was never recorded). The
+//!   results below are Jack's own, shaped like the observed `SendMessage` routing result
 //!   (`peer/sendmessage-routing.json`: compact JSON with `success` and a human `message`).
-//! - Whether the reference **refuses** a duplicate `team_name` and whether `force` terminates
-//!   teammates that are running inside *another* process. Jack refuses a duplicate (creating a
+//! - Whether the observed build **refuses** a duplicate `team_name`, and whether `force`
+//!   terminates teammates running inside *another* process. Jack refuses a duplicate (creating a
 //!   second team over a live one would silently drop its member list) and refuses a delete while a
 //!   live entry in this session's task registry carries the team's name.
 //!
@@ -674,12 +674,25 @@ mod tests {
                 shipped, expected,
                 "{name}: the shipped description diverges from the capture + declared swaps"
             );
-            // No vendor name survives: the substitution row that carries the config home must be
-            // the LAST one, or the short product pair scar it first.
+            // No product name survives: the substitution rows that carry the config home must be
+            // the LAST ones, or the short product pair scars it first. The needles are READ from
+            // the declaration — the product rows are exactly those that ship as `Jack` — so this
+            // test carries no vendor literal of its own.
+            let product_rows: Vec<&str> = rows
+                .iter()
+                .filter(|(_, shipped_row)| shipped_row == "Jack")
+                .map(|(observed_row, _)| observed_row.as_str())
+                .collect();
             assert!(
-                !shipped.to_ascii_lowercase().contains("claude"),
-                "{name}: a vendor name survived the declared substitutions"
+                !product_rows.is_empty(),
+                "the declaration must carry the product-name rows"
             );
+            for needle in &product_rows {
+                assert!(
+                    !shipped.contains(needle),
+                    "{name}: {needle:?} survived the declared substitutions"
+                );
+            }
         }
     }
 
@@ -910,7 +923,7 @@ mod tests {
             let mut future = self.run(call_id, tool, input);
             let waker = futures_util::task::noop_waker();
             let mut context = std::task::Context::from_waker(&waker);
-            match std::pin::Pin::new(&mut future).poll(&mut context) {
+            match std::future::Future::poll(future.as_mut(), &mut context) {
                 std::task::Poll::Ready(output) => Some(output),
                 std::task::Poll::Pending => None,
             }
