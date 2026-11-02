@@ -1133,7 +1133,7 @@ async fn prepare(
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
-        Some(agent_config.model.as_str()),
+        model,
         jack_dynmem::sink(),
     );
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
