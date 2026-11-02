@@ -159,27 +159,21 @@ impl JudgeProvision {
 }
 
 /// The managed config body: the model **only when set** (unset lets the child apply its own/session
-/// default), the locked release ref when the manifest named one, and the **resolved judge mode**
-/// (#443). No model name is ever invented.
+/// default) and the locked release ref when the manifest named one. No model name is ever invented.
 ///
-/// The mode belongs in this file for the same reason the model does: an inherited `HUNCH_MODE` in
-/// the launching shell would otherwise reach the child's own environment and change how it judges,
-/// silently. Writing it here makes the mode a property of the install, not of whoever spawned jack.
+/// **The `mode` key is not this function's business.** It is the *child's* Hunch judging mode
+/// (`one_token`, `deliberate`), owned by provisioning, and the zipapp maps it straight onto
+/// `HUNCH_MODE`. Jack's own [`crate::JudgeMode`] is the *transport* selection (`http`/`library`) and
+/// shares the name but not the meaning — writing it here replaced `one_token` with `library`, and
+/// the child then answered nothing at all (#443).
 #[must_use]
-pub fn managed_config_value(
-    model: Option<&str>,
-    child_ref: Option<&str>,
-    mode: Option<&str>,
-) -> Value {
+pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Value {
     let mut body = Map::new();
     if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
         body.insert("model".to_string(), Value::String(model.to_string()));
     }
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
-    }
-    if let Some(mode) = mode.filter(|mode| !mode.trim().is_empty()) {
-        body.insert("mode".to_string(), Value::String(mode.to_string()));
     }
     Value::Object(body)
 }
@@ -190,15 +184,13 @@ pub fn managed_config_value(
 /// own/session default applies. `child_ref` is written when present; when absent the file's
 /// existing value is left alone, so a missing manifest never erases provisioning's lock.
 ///
-/// `mode` (#443) is written whenever the transport resolved one — it is the *dispatch* decision this
-/// process made, so a stale value from an earlier config must never be left to describe a different
-/// run. It is written, never removed: the child's own default is what an absent key gives, and this
-/// process has no business asserting it.
+/// Every other key is **left alone**, and `mode` in particular: it is the child's Hunch judging
+/// mode, written by provisioning and mapped onto `HUNCH_MODE` by the zipapp. Jack's transport mode
+/// carries the same name but a different meaning, so this writer must never touch it (#443).
 fn write_managed_config(
     path: &Path,
     model: Option<&str>,
     child_ref: Option<&str>,
-    mode: Option<&str>,
 ) -> std::io::Result<()> {
     let mut body = std::fs::read_to_string(path)
         .ok()
@@ -218,9 +210,6 @@ fn write_managed_config(
     }
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
-    }
-    if let Some(mode) = mode.filter(|mode| !mode.trim().is_empty()) {
-        body.insert("mode".to_string(), Value::String(mode.to_string()));
     }
     let bytes = serde_json::to_vec_pretty(&Value::Object(body)).map_err(std::io::Error::other)?;
     std::fs::write(path, bytes)
@@ -307,9 +296,10 @@ impl LibraryTransport {
         self
     }
 
-    /// The resolved mode this transport will ask the child for (#443) — written into the managed
-    /// config file so an inherited `HUNCH_MODE` can never change it.
-    fn child_mode(&self) -> &'static str {
+    /// Jack's **transport** mode, for diagnostics (#443) — `library` here, always, because this
+    /// transport is the library one. It is NOT the child's Hunch judging mode: that lives in the
+    /// managed config file as `mode` and is owned by provisioning.
+    fn transport_mode(&self) -> &'static str {
         self.cfg.mode.as_str()
     }
 
@@ -355,14 +345,9 @@ impl LibraryTransport {
         let child_ref = self.locked_ref();
         // #272: the override wins; the session's own model is the fallback the record names.
         let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
-        // #443: the mode goes into the managed FILE, so the child never reads it from an inherited
-        // `HUNCH_MODE` in the launching shell. This is what makes the mode survive a noisy parent.
-        if let Err(err) = write_managed_config(
-            config_path,
-            model,
-            child_ref.as_deref(),
-            Some(self.child_mode()),
-        ) {
+        // #443: the child's judging mode (`one_token`) is provisioning's key in this same file and
+        // is deliberately left untouched. The transport writes only what IT owns.
+        if let Err(err) = write_managed_config(config_path, model, child_ref.as_deref()) {
             self.record_spawn_attempt(Some(format!("config-write: {err}")));
             self.emit(&format!("spawn: config-write failed: {err}"));
             return None;
@@ -413,9 +398,9 @@ impl LibraryTransport {
         }
         self.record_spawn_attempt(None);
         self.emit(&format!(
-            "spawn: pid={} mode={} (one child per session, shared by every judge site)",
+            "spawn: pid={} transport={} (one child per session, shared by every judge site)",
             child.id(),
-            self.child_mode()
+            self.transport_mode()
         ));
         Some(ChildHandle {
             child,
@@ -512,7 +497,10 @@ impl LibraryTransport {
             .map(|(id, p)| format!("{id}={p:.2}"))
             .collect::<Vec<_>>()
             .join(" ");
-        self.emit(&format!("verdict: mode={} {answered}", self.child_mode()));
+        self.emit(&format!(
+            "verdict: transport={} {answered}",
+            self.transport_mode()
+        ));
     }
 }
 
@@ -965,17 +953,24 @@ done"#
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #443: the resolved mode goes into the **managed config file**, so an inherited `HUNCH_MODE`
-    /// in the launching shell cannot change how this session's child judges. The file is the
-    /// install's property; the environment is whoever spawned jack.
+    /// #443 (regression, job 152120): a spawn leaves the child's judging mode exactly as
+    /// provisioning wrote it. Jack's `JudgeMode` is the *transport* selection (`http`/`library`) and
+    /// merely shares a name with the managed file's `mode`; the zipapp turns that key into
+    /// `HUNCH_MODE`, so overwriting it with `library` makes the real bundled child answer nothing.
     #[test]
-    fn the_mode_is_written_to_the_managed_config_not_inherited() {
+    fn a_spawn_never_clobbers_the_child_judging_mode() {
         let dir = temp_dir("mode-file");
         let child = answering_child(&dir, &dir.join("spawns"));
-        // `cfg()` already resolves `JudgeMode::Library` — exactly the case an inherited
-        // `HUNCH_MODE=http` must not be able to undo.
+        // What provisioning leaves in this file: the ENDPOINT and the child's Hunch judging mode.
+        // The zipapp maps `mode` straight onto `HUNCH_MODE`, so `one_token` here is load-bearing —
+        // the real child answers nothing when it is replaced (#443, job 152120).
+        std::fs::write(
+            dir.join("managed.json"),
+            r#"{"base_url":"http://127.0.0.1:1","mode":"one_token"}"#,
+        )
+        .unwrap();
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
-        // One judgement is enough to spawn, and the spawn writes the managed config.
+        // One judgement is enough to spawn, and the spawn rewrites the managed config.
         let verdict = transport.judge(&json!({"turn": "x"}), &checks(), None, ANSWER_CEILING_MS);
         assert!(
             verdict.is_some(),
@@ -985,8 +980,14 @@ done"#
             serde_json::from_str(&std::fs::read_to_string(dir.join("managed.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            managed["mode"], "library",
-            "the mode must be in the managed file: an inherited HUNCH_MODE never reaches the child"
+            managed["mode"], "one_token",
+            "the child's judging mode is provisioning's key and must survive a spawn: Jack's \
+             transport mode (`library`) shares the name but not the meaning, and writing it here \
+             makes the real child answer nothing"
+        );
+        assert_eq!(
+            managed["base_url"], "http://127.0.0.1:1",
+            "the endpoint provisioning wrote is likewise untouched"
         );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1213,13 +1214,13 @@ done"#,
 
     #[test]
     fn the_managed_config_never_hardcodes_a_model() {
-        let body = managed_config_value(None, Some("v1"), None);
+        let body = managed_config_value(None, Some("v1"));
         assert!(
             body.get("model").is_none(),
             "no model name is invented: {body}"
         );
         assert_eq!(body["ref"], "v1");
-        let body = managed_config_value(Some("session-main"), None, None);
+        let body = managed_config_value(Some("session-main"), None);
         assert_eq!(body["model"], "session-main");
         assert!(body.get("ref").is_none());
     }
