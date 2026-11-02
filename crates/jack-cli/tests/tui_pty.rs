@@ -10174,7 +10174,10 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
         ],
         &[mcp_arg.as_str()],
     );
-    submit(&sess, "what resources does the mcp server publish, and what is in the hello one?");
+    submit(
+        &sess,
+        "what resources does the mcp server publish, and what is in the hello one?",
+    );
 
     let finished = sess.wait_until(|s| s.grid_text().contains("MCP_RES_431_DONE"));
     // (a) Both tools are on the advertised catalogue.

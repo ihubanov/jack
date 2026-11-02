@@ -11,11 +11,11 @@
 //! captures show the tools being advertised (`tools/request-shape.json`) and show the client's
 //! `resources/list` discovery round (`mcp/discovery.json`, `mcp/probe-server-traffic.log`), but no
 //! capture of either tool being **called** exists: the probe servers answer `resources/read` only
-//! through their catch-all arm (`conformance/tools/mcp_probe_server.py`), so the reference was
-//! never observed invoking it. Per the supervisor's ruling of 2026-11-02 the wire shapes are
-//! therefore taken from the **published MCP specification** — `resources/list` and
+//! through their catch-all arm (`conformance/tools/mcp_probe_server.py`), so nothing in the pinned
+//! record shows either tool being invoked. Per the supervisor's ruling of 2026-11-02 the wire
+//! shapes are therefore taken from the **published MCP specification** — `resources/list` and
 //! `resources/read`, revision [`PROTOCOL_VERSION`](jack_mcp::PROTOCOL_VERSION) — instead of from a
-//! capture, and the provenance row says so.
+//! capture. The provenance row says which claim rests on the specification rather than a run.
 //!
 //! ## Result text is Jack's own
 //!
@@ -49,7 +49,8 @@ pub const LIST_MCP_RESOURCES_DESCRIPTION: &str =
     include_str!("descriptions/ListMcpResourcesTool.txt");
 
 /// The `ReadMcpResourceTool` description — the capture verbatim (no substitution applies).
-pub const READ_MCP_RESOURCE_DESCRIPTION: &str = include_str!("descriptions/ReadMcpResourceTool.txt");
+pub const READ_MCP_RESOURCE_DESCRIPTION: &str =
+    include_str!("descriptions/ReadMcpResourceTool.txt");
 
 /// A resource as a server advertises it via `resources/list` (MCP spec, `Resource`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,9 +331,7 @@ fn render_contents(uri: &str, contents: &[McpResourceContent]) -> String {
                 out.push_str(&format!("\n\n[{mime}]\n{text}"));
             }
             ResourcePayload::Blob(blob) => {
-                out.push_str(&format!(
-                    "\n\n[{mime}] (binary resource, base64)\n{blob}"
-                ));
+                out.push_str(&format!("\n\n[{mime}] (binary resource, base64)\n{blob}"));
             }
         }
     }
@@ -442,7 +441,8 @@ mod tests {
     #[test]
     fn descriptions_are_the_captured_text() {
         assert!(LIST_MCP_RESOURCES_DESCRIPTION.starts_with("\nList available resources"));
-        assert!(LIST_MCP_RESOURCES_DESCRIPTION.ends_with("resources from all servers will be returned.\n"));
+        assert!(LIST_MCP_RESOURCES_DESCRIPTION
+            .ends_with("resources from all servers will be returned.\n"));
         assert_eq!(LIST_MCP_RESOURCES_DESCRIPTION.len(), 351);
         assert!(READ_MCP_RESOURCE_DESCRIPTION.starts_with("\nReads a specific resource"));
         assert_eq!(READ_MCP_RESOURCE_DESCRIPTION.len(), 234);
@@ -455,7 +455,10 @@ mod tests {
         let list = ListMcpResources::new(servers.clone());
         assert_eq!(list.name(), "ListMcpResourcesTool");
         assert_eq!(list.schema()["properties"]["server"]["type"], "string");
-        assert!(list.schema().get("required").is_none(), "`server` is optional");
+        assert!(
+            list.schema().get("required").is_none(),
+            "`server` is optional"
+        );
 
         let read = ReadMcpResource::new(servers);
         assert_eq!(read.name(), "ReadMcpResourceTool");
@@ -497,7 +500,10 @@ mod tests {
         let out = tool.call(json!({ "server": "nope" }), &ctx()).await;
         match out {
             Outcome::Error { message } => {
-                assert!(message.contains("no connected MCP server named `nope`"), "{message}");
+                assert!(
+                    message.contains("no connected MCP server named `nope`"),
+                    "{message}"
+                );
                 // The error names what IS available, so the model can retry correctly.
                 assert!(message.contains("probe"), "{message}");
             }
@@ -530,14 +536,21 @@ mod tests {
     async fn reading_requires_both_parameters() {
         let stub = Arc::new(Stub::new(vec![entry()]));
         let tool = ReadMcpResource::new(stub.clone());
-        for input in [json!({}), json!({ "server": "probe" }), json!({ "uri": "u" })] {
+        for input in [
+            json!({}),
+            json!({ "server": "probe" }),
+            json!({ "uri": "u" }),
+        ] {
             let out = tool.call(input.clone(), &ctx()).await;
             assert!(
                 matches!(out, Outcome::Error { .. }),
                 "{input} must be an error, got {out:?}"
             );
         }
-        assert!(stub.calls.lock().unwrap().is_empty(), "no round was attempted");
+        assert!(
+            stub.calls.lock().unwrap().is_empty(),
+            "no round was attempted"
+        );
     }
 
     /// A session with no MCP server gets no resource tools at all — the vacuity guard against
@@ -561,7 +574,11 @@ mod tests {
             }
         }
         let set = resources_tool_set(Arc::new(None2));
-        assert!(set.is_empty(), "no server → no tools: {:?}", set.names().collect::<Vec<_>>());
+        assert!(
+            set.is_empty(),
+            "no server → no tools: {:?}",
+            set.names().collect::<Vec<_>>()
+        );
 
         let set = resources_tool_set(Arc::new(Stub::new(vec![entry()])));
         let names: Vec<&str> = set.names().collect();
@@ -584,6 +601,9 @@ mod tests {
         assert!(text.contains("aGVsbG8="), "{text}");
         let data = contents_data(&contents);
         assert_eq!(data[0]["blob"], "aGVsbG8=");
-        assert!(data[0].get("text").is_none(), "a blob carries no text field");
+        assert!(
+            data[0].get("text").is_none(),
+            "a blob carries no text field"
+        );
     }
 }

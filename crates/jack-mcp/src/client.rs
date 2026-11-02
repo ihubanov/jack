@@ -186,12 +186,13 @@ impl jack_tools::McpResourceServers for SessionServers {
         server: &str,
     ) -> Result<Vec<jack_tools::McpResourceEntry>, String> {
         let session = self.find(server)?;
-        let listed: Vec<McpResource> = match session.transport.request("resources/list", json!({})).await {
-            Ok(result) => collect(result, "resources").map_err(|e| e.to_string())?,
-            // A server without the capability answers -32601 — "it has none", not a failure.
-            Err(err) if is_method_not_found(&err) => Vec::new(),
-            Err(err) => return Err(err.to_string()),
-        };
+        let listed: Vec<McpResource> =
+            match session.transport.request("resources/list", json!({})).await {
+                Ok(result) => collect(result, "resources").map_err(|e| e.to_string())?,
+                // A server without the capability answers -32601 — "it has none", not a failure.
+                Err(err) if is_method_not_found(&err) => Vec::new(),
+                Err(err) => return Err(err.to_string()),
+            };
         Ok(listed
             .into_iter()
             .map(|r| jack_tools::McpResourceEntry {
