@@ -41,7 +41,7 @@ pub mod stdio;
 #[cfg(feature = "remote-transport")]
 pub mod transports;
 
-pub use client::{connect, ServerSession};
+pub use client::{connect, read_resource, ServerSession, SessionServers};
 pub use stdio::StdioTransport;
 #[cfg(feature = "remote-transport")]
 pub use transports::{transport_from_config, HttpTransport, SseTransport};
@@ -176,6 +176,27 @@ pub struct McpResource {
     /// The resource MIME type (`mimeType` on the wire).
     #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+}
+
+/// One entry of a `resources/read` result (MCP spec `ResourceContents`).
+///
+/// The spec makes the payload a union: a `text` chunk carries `text`, a binary chunk carries
+/// `blob` (base64). Both are modelled, so a binary resource is reported rather than silently
+/// dropped. This is the **specification's** shape, not a captured one — see
+/// [`client::read_resource`](crate::client::read_resource).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceContent {
+    /// The URI this chunk came from (the spec echoes it per contents entry).
+    pub uri: String,
+    /// The chunk's MIME type, when stated.
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// The text payload, for a text chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The base64 payload, for a binary chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 /// A server's connection status, as reported in the `init` stream record (§4).
