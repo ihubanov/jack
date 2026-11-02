@@ -1762,20 +1762,20 @@ mod tests {
                 json!({ "enterPlanMode": true }),
             ),
         );
-        let texts = texts(&rows);
+        let rendered = texts(&rows);
         assert!(
-            texts[0].contains("read-only"),
-            "the entry row must claim read-only: {texts:?}"
+            rendered[0].contains("read-only"),
+            "the entry row must claim read-only: {rendered:?}"
         );
         assert!(
-            !texts.iter().any(|t| t.contains("edits unlocked")),
-            "an ENTRY must never claim the edits were unlocked: {texts:?}"
+            !rendered.iter().any(|t| t.contains("edits unlocked")),
+            "an ENTRY must never claim the edits were unlocked: {rendered:?}"
         );
         assert!(
-            texts
+            rendered
                 .iter()
                 .any(|t| t.contains("refused until the plan is approved")),
-            "the row must state what is now refused: {texts:?}"
+            "the row must state what is now refused: {rendered:?}"
         );
         // A payload-less result still renders (the wire string is the evidence).
         let bare = result_rows(

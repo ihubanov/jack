@@ -99,6 +99,7 @@ mod tests {
             call_id: "t1".into(),
             allowed_roots: Vec::new(),
             output: None,
+            background: None,
         }
     }
 
