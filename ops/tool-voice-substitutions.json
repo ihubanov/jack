@@ -30,6 +30,11 @@
       "observed": "Claude",
       "shipped": "Jack",
       "why": "#316: the WebSearch capture's prose names the vendor; this pair is LAST, so every longer row above has already rewritten its own occurrence"
+    },
+    {
+      "observed": ".claude-local/worktrees/",
+      "shipped": ".jack/worktrees/",
+      "why": "#431: Jack's real worktree root. The captured EnterWorktree text names the reference's own directory; shipping it would tell the model to look where Jack never writes."
     }
   ]
 }

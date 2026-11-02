@@ -9744,3 +9744,148 @@ fn accept_341_interactive_advertises_send_message_and_it_delivers() {
     );
     sess.quit();
 }
+
+// #431 (T2-4) — the `EnterWorktree` / `ExitWorktree` TOOLS, through the real interactive path.
+// ---------------------------------------------------------------------------------------------
+// The pair is only meaningful as a live session that MOVES: the tool result is not the evidence,
+// the filesystem and the directory the session's next tool call is scoped to are. So this gate
+// drives the shipped binary over a pty, makes the stubbed model call the two tools, and asserts:
+//   1. `EnterWorktree` grows `<repo>/.jack/worktrees/<name>` as a real linked worktree, on a
+//      `jack-wt-<pid>-<name>` branch, and announces it in the transcript;
+//   2. a `Write` in the NEXT turn lands INSIDE that checkout — the session really moved, not just
+//      reported that it did (a tool result alone would be a claim, not a measurement);
+//   3. `ExitWorktree action: "remove"` with `discard_changes: true` leaves the checkout gone and
+//      the session back in the original tree, and a following `Write` lands there again.
+//
+// The scratch repo is `git init` + one commit, so `git worktree add` has a HEAD to branch from;
+// a machine with no usable git makes the gate say it cannot measure rather than assert a
+// capability the host lacks.
+
+/// The one-line announcement the worktree tools emit, as the transcript renders it.
+#[test]
+fn gate_worktree_tools_enter_and_exit_move_the_session() {
+    let _serial = pty_lock();
+    let Some(repo) = scratch_git_repo() else {
+        eprintln!("skipping the #431 worktree-tools gate: no usable git on this machine");
+        return;
+    };
+    let home = temp_home();
+    let checkout = repo.join(".jack").join("worktrees").join("gate");
+    let inside = checkout.join("inside.txt").display().to_string();
+    let outside = repo.join("outside.txt").display().to_string();
+    let enter = serde_json::json!({"name": "gate"}).to_string();
+    let exit = serde_json::json!({"action": "remove", "discard_changes": true}).to_string();
+    let w_inside = serde_json::json!({"file_path": inside, "content": "in"}).to_string();
+    let w_outside = serde_json::json!({"file_path": outside, "content": "out"}).to_string();
+
+    // Turn 1 enters, turn 2 writes (must land in the checkout), turn 3 exits, turn 4 writes (must
+    // land back in the primary tree). One tool_use per model call keeps the script unambiguous.
+    let base = serve_seq(vec![
+        tool_use_turn_body("c1", "EnterWorktree", &enter),
+        text_turn_body("ENTERED_QQ"),
+        tool_use_turn_body("c2", "Write", &w_inside),
+        text_turn_body("INSIDE_QQ"),
+        tool_use_turn_body("c3", "ExitWorktree", &exit),
+        text_turn_body("EXITED_QQ"),
+        tool_use_turn_body("c4", "Write", &w_outside),
+        text_turn_body("OUTSIDE_QQ"),
+    ]);
+    // The child runs in the scratch repo with trust pre-recorded the way a user opts in (#188): the
+    // checkout is a subpath of that same root, so the runtime's workspace trust — resolved once at
+    // launch for the repo — still covers every tool call made after the move. Without this the
+    // launch would stop at the trust dialog and the gate would measure the wrong thing.
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&repo));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // (1) Enter.
+    sess.send(b"enter");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ENTERED_QQ")),
+        "the EnterWorktree turn did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        checkout.is_dir(),
+        "EnterWorktree grew no checkout at {} — the tool reported a move it did not make",
+        checkout.display()
+    );
+    assert!(
+        checkout.join(".git").is_file(),
+        "{} is not a linked worktree (its `.git` is not a gitdir pointer)",
+        checkout.display()
+    );
+    let branch = branch_at(&checkout);
+    assert!(
+        branch.starts_with("jack-wt-") && branch.ends_with("-gate"),
+        "the checkout is not on a Jack worktree branch: {branch:?}"
+    );
+    // The operator SEES it: the announcement is a transcript row, not a stderr line hidden behind
+    // the alternate screen.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("/worktrees/gate")),
+        "the worktree announcement never reached the transcript:\n{}",
+        sess.grid_text()
+    );
+
+    // (2) A following turn's Write is rooted in the checkout — the actual move.
+    sess.send(b"inside");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("INSIDE_QQ")),
+        "the Write turn did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        checkout.join("inside.txt").is_file(),
+        "the session's Write did not land in the checkout — the cwd did not move (#431); \
+         checkout contents: {:?}",
+        std::fs::read_dir(&checkout)
+            .map(|d| d
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+    assert!(
+        !repo.join("inside.txt").exists(),
+        "the Write landed in the ORIGINAL tree, so the session never moved"
+    );
+
+    // (3) Exit with `discard_changes: true` removes the checkout.
+    sess.send(b"exit");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("EXITED_QQ")),
+        "the ExitWorktree turn did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !checkout.exists(),
+        "ExitWorktree stated a removal but the checkout is still at {}",
+        checkout.display()
+    );
+
+    // (4) The session is back in the primary tree: a Write lands there.
+    sess.send(b"outside");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("OUTSIDE_QQ")),
+        "the post-exit Write turn did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        repo.join("outside.txt").is_file(),
+        "after ExitWorktree the session's Write did not land back in {} — the cwd was not \
+         restored",
+        repo.display()
+    );
+    let _ = std::fs::remove_dir_all(&repo);
+}

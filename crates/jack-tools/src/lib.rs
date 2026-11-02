@@ -406,7 +406,9 @@ pub use deferred::{
     Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,
     Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
 };
-pub use description::{Dedicated, DescriptionEnv};
+pub use description::{
+    Dedicated, DescriptionEnv, ENTER_WORKTREE_DESCRIPTION, EXIT_WORKTREE_DESCRIPTION,
+};
 pub use edit::Edit;
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{
