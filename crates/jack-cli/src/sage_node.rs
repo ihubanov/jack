@@ -277,15 +277,27 @@ pub(crate) fn set_screen_owned(owned: bool) {
     SCREEN_OWNED.store(owned, Ordering::Relaxed);
 }
 
-/// Say one reranker lifecycle line. Before the TUI takes the screen this is the ordinary screen,
-/// as it has always been; after the grab neither stderr nor the transcript may take a new row, so
-/// the line goes to the debug sink only.
-fn rerank_line(line: String) {
-    if SCREEN_OWNED.load(Ordering::Relaxed) {
-        jack_provider::debug::log(&format!("jack-rerank: {line}"));
-    } else {
+/// Say one TIER lifecycle line (`kind` is `"embed"` or `"rerank"`). Before the TUI takes the
+/// screen this is the ordinary screen, as it has always been; after the grab neither stderr nor
+/// the transcript may take a new row — the line lands on the composer row and overwrites what the
+/// user is typing (#436 p8082, !1057 p8172) — so it goes to the debug sink only and the outcome
+/// stays visible through the pre-grab startup report, `/status`, and the node's sentinel.
+///
+/// EVERY tier message goes through here. One unguarded `eprintln!` on a tier path is enough to
+/// corrupt the frame, and the tier that runs last is the one that gets caught.
+fn tier_line(kind: &str, line: &str) {
+    let bare = line
+        .trim_start_matches("Jack: ")
+        .trim_start_matches("jack: ");
+    jack_provider::debug::log(&format!("jack-{kind}: {bare}"));
+    if !SCREEN_OWNED.load(Ordering::Relaxed) {
         eprintln!("{line}");
     }
+}
+
+/// One reranker lifecycle line — [`tier_line`] under the reranker's name.
+fn rerank_line(line: String) {
+    tier_line("rerank", &line);
 }
 
 /// The URL + model this process hands the node it starts (`SAGE_RERANK_URL` / `SAGE_RERANK_MODEL`).
@@ -1322,9 +1334,17 @@ pub(crate) fn ensure() -> Result<String, String> {
     // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
     let already_running = node_is_jacks(&home);
     // #436: the RERANKER must be up BEFORE `sage-gui` starts, because the node reads
-    // `SAGE_RERANK_*` once at boot. The embedder is the opposite (Jack's client wire), which is
-    // why it starts after. Starting a reranker must never block the node: a failure is reported
-    // and the node boots with `SAGE_RERANK_ENABLED=0`.
+    // `SAGE_RERANK_*` once at boot, and starting one must never block the node: a failure is
+    // reported and the node boots with `SAGE_RERANK_ENABLED=0`.
+    //
+    // The EMBEDDER runs FIRST even though the node does not need it: both tiers probe GPU → CPU,
+    // and each llama-server only learns the GPU is taken by failing to allocate (measured on the
+    // 2 GB laptop: the reranker claimed the card and the embedder fell to CPU). The embedder is
+    // the hot path — every recall and write needs an embedding, while the reranker only reorders
+    // hybrid candidates — so the higher-value server claims the scarce card and the optional one
+    // yields to CPU. Its sentinel record waits for `start_locked`: the record lives in the node's
+    // own sentinel file, which does not exist until the node is up.
+    //
     // Assigned on both paths below (start → `start_rerank`, attach → `adopt_rerank`), so the
     // binding has no dead `None` initialiser for clippy to flag.
     let rerank: Option<RerankTarget>;
@@ -1337,15 +1357,24 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
+        let embed_record = start_embed();
         rerank = start_rerank();
         if let Err(e) = start_locked(&home, rerank.as_ref()) {
-            // The node never came up: do not leave its reranker running unattached.
+            // The node never came up: do not leave its tiers running unattached.
             if let Ok(mut slot) = RERANK_LOCAL.lock() {
                 if let Some(server) = slot.take() {
                     let _ = server.stop();
                 }
             }
+            if let Some(server) = take_embed_local() {
+                let _ = server.stop();
+            }
             return Err(e);
+        }
+        // #227: the embedding tier is the NODE's, so it is started by the process that started
+        // the node and recorded in the sentinel for every attacher (and for teardown).
+        if let Some(record) = embed_record {
+            write_embed_record(&home, record);
         }
         if rerank.is_some() {
             write_rerank_record(&home);
@@ -1356,9 +1385,6 @@ pub(crate) fn ensure() -> Result<String, String> {
                 serde_json::json!({ "tier": "none", "reason": reason }),
             );
         }
-        // #227: the embedding tier is the NODE's, so it is started by the process that started
-        // the node and recorded in the sentinel for every attacher (and for teardown).
-        start_embed(&home);
     } else {
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
         adopt_embed(&home);
@@ -1404,52 +1430,58 @@ pub(crate) fn attached_existing() -> bool {
 /// The sentinel key recording the embedding tier this node serves (#227).
 const EMBED_KEY: &str = "embed";
 
-/// Start the embedding tier for the node this process just started, export it for the wire, and
-/// record it in the sentinel (#227).
+/// Start the embedding tier for the node this process is about to start, export it for the wire,
+/// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
 /// The order is the operator's: the installed local server **GPU → CPU**, then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
 /// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
 /// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
-/// what lets later attachers join the same tier and the last attacher stop the same server.
+/// what lets later attachers join the same tier and the last attacher stop the same server, which
+/// is why the caller writes it once the node has written its own file.
 ///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
-fn start_embed(home: &Path) {
+fn start_embed() -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
     match start_tiered(remote, &HttpProbe) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
-            eprintln!(
-                "jack: embedding tier {} at {} ({})",
-                tier.tier(),
-                tier.url(),
-                tier.report()
+            tier_line(
+                "embed",
+                &format!(
+                    "jack: embedding tier {} at {} ({})",
+                    tier.tier(),
+                    tier.url(),
+                    tier.report()
+                ),
             );
             // #386: a remote fallback means the local tier was SKIPPED. Remember the reason so
             // the interactive screen can say it before it takes over, not only the sentinel.
             set_embed_notice(embed_notice_for(tier.tier(), tier.url(), &tier.report()));
             let record = embed_record(&tier);
-            write_embed_record(home, record);
             if let Some(local) = tier.into_local() {
                 if let Ok(mut slot) = EMBED_LOCAL.lock() {
                     *slot = Some(local);
                 }
             }
+            Some(record)
         }
         Err(reason) => {
             std::env::set_var(jack_sage::EMBED_DOWN_ENV, "1");
-            eprintln!("jack: no embedding tier answered — recall has no semantic tier: {reason}");
+            tier_line(
+                "embed",
+                &format!(
+                    "jack: no embedding tier answered — recall has no semantic tier: {reason}"
+                ),
+            );
             // #386: no tier at all is the OTHER silent shape — say it on the ordinary screen too.
             set_embed_notice(Some(format!(
                 "Jack: no embedding tier answered — recall has no semantic tier ({reason})"
             )));
-            write_embed_record(
-                home,
-                serde_json::json!({ "tier": "none", "reason": reason }),
-            );
+            Some(serde_json::json!({ "tier": "none", "reason": reason }))
         }
     }
 }
@@ -1504,7 +1536,10 @@ fn adopt_embed(home: &Path) {
             .unwrap_or_default(),
     );
     if let Some(tier) = embed.get("tier").and_then(serde_json::Value::as_str) {
-        eprintln!("jack: joined the running SAGE node's embedding tier {tier} at {url}");
+        tier_line(
+            "embed",
+            &format!("jack: joined the running SAGE node's embedding tier {tier} at {url}"),
+        );
         // #386: the record's `report` repeats the owner's skip reasons to THIS session's screen.
         // An older record has no report; then the tier alone cannot explain a skip, so stay silent.
         if let Some(report) = embed.get("report").and_then(serde_json::Value::as_str) {
@@ -1704,24 +1739,20 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
     let node = match read_node_rerank(&addr) {
         NodeRerankRead::Reported(node) => node,
         NodeRerankRead::NoBlock => {
-            let line = "Jack: the node's /v1/dashboard/health carries no embedder.reranker block \
-                        (a node build older than the report?) — a stored dashboard preference \
-                        could still override SAGE_RERANK_* (rerank mode unverified)";
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!(
-                "jack-rerank: {}",
-                line.trim_start_matches("Jack: ")
-            ));
+            tier_line(
+                "rerank",
+                "Jack: the node's /v1/dashboard/health carries no embedder.reranker block \
+                 (a node build older than the report?) — a stored dashboard preference \
+                 could still override SAGE_RERANK_* (rerank mode unverified)",
+            );
             return;
         }
         NodeRerankRead::Unreadable => {
-            let line = "Jack: could not read the node's /v1/dashboard/health — a stored dashboard \
-                        preference could still override SAGE_RERANK_* (rerank mode unverified)";
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!(
-                "jack-rerank: {}",
-                line.trim_start_matches("Jack: ")
-            ));
+            tier_line(
+                "rerank",
+                "Jack: could not read the node's /v1/dashboard/health — a stored dashboard \
+                 preference could still override SAGE_RERANK_* (rerank mode unverified)",
+            );
             return;
         }
     };
@@ -1756,8 +1787,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             "Jack: the running node reports the reranker {found} (Jack did not configure this \
              node's boot, so it is left alone)"
         );
-        eprintln!("{line}");
-        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+        tier_line("rerank", &line);
         write_rerank_node_note(home, &line);
         return;
     }
@@ -1767,9 +1797,12 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
         Some(t) => format!("enabled at {}", t.url),
         None => "off".to_string(),
     };
-    eprintln!(
-        "Jack: the node reports the reranker {found} but Jack configured {wanted} — a stored \
-         dashboard preference overrides SAGE_RERANK_*; clearing it"
+    tier_line(
+        "rerank",
+        &format!(
+            "Jack: the node reports the reranker {found} but Jack configured {wanted} — a stored \
+             dashboard preference overrides SAGE_RERANK_*; clearing it"
+        ),
     );
     let body = match intended {
         Some(t) => serde_json::json!({
@@ -1804,8 +1837,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             };
             let line =
                 format!("Jack: cleared the stored reranker preference; the node now reports {now}");
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            tier_line("rerank", &line);
             write_rerank_node_note(home, &line);
         }
         (Some(status), _) if !(200..300).contains(&status) => {
@@ -1813,8 +1845,7 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
                 "Jack: could NOT clear the stored reranker preference (HTTP {status}) — the node \
                  keeps {found} until the dashboard setting is changed"
             );
-            eprintln!("{line}");
-            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            tier_line("rerank", &line);
             write_rerank_node_note(home, &line);
         }
         (_, Some(after)) => {
@@ -1829,9 +1860,12 @@ fn reconcile_rerank(home: &Path, intended: Option<&RerankTarget>, apply: bool) {
             );
         }
         _ => {
-            eprintln!(
-                "Jack: could not confirm the reranker setting after the clear attempt — the node \
-                 may still run {found}"
+            tier_line(
+                "rerank",
+                &format!(
+                    "Jack: could not confirm the reranker setting after the clear attempt — the \
+                     node may still run {found}"
+                ),
             );
         }
     }
