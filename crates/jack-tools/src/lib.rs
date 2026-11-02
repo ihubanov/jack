@@ -394,6 +394,7 @@ mod glob;
 #[cfg(feature = "grep-tool")]
 mod grep;
 mod ledger;
+mod mcp_resources;
 // #431: `Monitor` — a script whose output wakes the lead while it is still running. Registered by
 // default in its UNWIRED form (see `default_set_with_history_in`) because the sink that turns
 // output into wakes belongs to a session, not to this crate.
@@ -426,6 +427,11 @@ pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
 pub use ledger::{new_ledger, ReadLedger};
+pub use mcp_resources::{
+    resources_tool_set, ListMcpResources, McpResourceContent, McpResourceEntry, McpResourceServers,
+    ReadMcpResource, ResourcePayload, LIST_MCP_RESOURCES_DESCRIPTION, LIST_MCP_RESOURCES_TOOL_NAME,
+    READ_MCP_RESOURCE_DESCRIPTION, READ_MCP_RESOURCE_TOOL_NAME,
+};
 pub use monitor::{
     session_output_dir, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
     SAMPLE_INTERVAL,
