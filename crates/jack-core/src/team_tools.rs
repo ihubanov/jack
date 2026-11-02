@@ -696,8 +696,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn create_makes_the_layout_the_capture_names() {
+    #[tokio::test]
+    async fn create_makes_the_layout_the_capture_names() {
         let root = scratch("create");
         let store = TeamStore::new(&root);
         let runner = TeamToolRunner::new(
@@ -706,11 +706,11 @@ mod tests {
         );
 
         let out = runner
-            .run_blocking("c1", TEAM_CREATE_TOOL_NAME, &json!({
+            .run_call("c1", TEAM_CREATE_TOOL_NAME, &json!({
                 "team_name": "alpha",
                 "description": "Working on feature X",
             }))
-            .expect("TeamCreate runs");
+            .await;
         assert!(!out.is_error, "{}", out.content);
         let value: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(value["success"], json!(true));
@@ -756,18 +756,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn a_second_create_of_the_same_team_is_refused() {
+    #[tokio::test]
+    async fn a_second_create_of_the_same_team_is_refused() {
         let root = scratch("dup");
         let store = TeamStore::new(&root);
         let runner = TeamToolRunner::new(store.clone(), TeamMember::new("team-lead", "a", "lead"));
         let first = runner
-            .run_blocking("c1", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
-            .unwrap();
+            .run_call("c1", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
+            .await;
         assert!(!first.is_error);
         let second = runner
-            .run_blocking("c2", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
-            .unwrap();
+            .run_call("c2", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
+            .await;
         assert!(second.is_error, "a duplicate team must be refused");
         // The original member list is intact.
         assert_eq!(store.members("alpha").len(), 1);
@@ -787,32 +787,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn delete_removes_both_directories() {
+    #[tokio::test]
+    async fn delete_removes_both_directories() {
         let root = scratch("delete");
         let store = TeamStore::new(&root);
         let runner = TeamToolRunner::new(store.clone(), TeamMember::new("team-lead", "a", "lead"));
         runner
-            .run_blocking("c1", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
-            .unwrap();
+            .run_call("c1", TEAM_CREATE_TOOL_NAME, &json!({"team_name": "alpha"}))
+            .await;
 
         let out = runner
-            .run_blocking("d1", TEAM_DELETE_TOOL_NAME, &json!({}))
-            .unwrap();
+            .run_call("d1", TEAM_DELETE_TOOL_NAME, &json!({}))
+            .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(!store.team_dir("alpha").exists());
         assert!(!store.task_dir("alpha").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn delete_with_no_team_context_refuses() {
+    #[tokio::test]
+    async fn delete_with_no_team_context_refuses() {
         let root = scratch("noteam");
         let store = TeamStore::new(&root);
         let runner = TeamToolRunner::new(store, TeamMember::new("team-lead", "a", "lead"));
         let out = runner
-            .run_blocking("d1", TEAM_DELETE_TOOL_NAME, &json!({}))
-            .unwrap();
+            .run_call("d1", TEAM_DELETE_TOOL_NAME, &json!({}))
+            .await;
         assert!(out.is_error);
         assert!(out.content.contains("no team context"), "{}", out.content);
         let _ = std::fs::remove_dir_all(&root);
@@ -868,8 +868,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn a_non_team_tool_falls_through_to_the_inner_runner() {
+    #[tokio::test]
+    async fn a_non_team_tool_falls_through_to_the_inner_runner() {
         struct Echo;
         #[async_trait]
         impl ToolRunner for Echo {
@@ -889,8 +889,8 @@ mod tests {
         )
         .with_inner(Box::new(Echo));
         let out = runner
-            .run_blocking("x", "Bash", &json!({"command": "true"}))
-            .unwrap();
+            .run_call("x", "Bash", &json!({"command": "true"}))
+            .await;
         assert_eq!(out.content, "inner:Bash");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -912,21 +912,11 @@ mod tests {
     }
 
     impl TeamToolRunner {
-        /// Drive one call from a synchronous test: the two team tools never await, so the runner's
-        /// future resolves immediately and a test needs no executor.
-        fn run_blocking(
-            &self,
-            call_id: &str,
-            tool: &str,
-            input: &Value,
-        ) -> Option<ToolOutput> {
-            let mut future = self.run(call_id, tool, input);
-            // `Waker::noop` is stable since 1.85; the workspace MSRV is 1.86.
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::future::Future::poll(future.as_mut(), &mut context) {
-                std::task::Poll::Ready(output) => Some(output),
-                std::task::Poll::Pending => None,
-            }
+        /// Drive one call from a test. `tokio` is a dev-dependency of this crate, so the tests that
+        /// need a call are `#[tokio::test]` and simply await it — no hand-rolled polling of a boxed
+        /// future, which would have to reason about `Unpin` for no benefit.
+        async fn run_call(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+            self.run(call_id, tool, input).await
         }
     }
 }
