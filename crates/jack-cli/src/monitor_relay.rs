@@ -174,7 +174,11 @@ mod tests {
         assert!(done.contains("finished: exit code 0"), "{done}");
         let failed = render(
             "wait for ready",
-            &event("wait for ready", "", Some(jack_tools::MonitorExit::TimedOut(60))),
+            &event(
+                "wait for ready",
+                "",
+                Some(jack_tools::MonitorExit::TimedOut(60)),
+            ),
         );
         assert!(failed.contains("finished: killed after 60s"), "{failed}");
     }
