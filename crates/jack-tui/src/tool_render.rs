@@ -69,6 +69,8 @@ pub enum ToolKind {
     WebSearch,
     /// A sub-agent dispatch (its report preview).
     Task,
+    /// The plan-entry signal (the session goes read-only).
+    EnterPlanMode,
     /// The plan-exit approval signal.
     ExitPlanMode,
     /// Any tool without a dedicated renderer — the generic capped block.
@@ -93,6 +95,7 @@ impl ToolKind {
             Some("WebFetch") => Self::WebFetch,
             Some("WebSearch") => Self::WebSearch,
             Some("Task") => Self::Task,
+            Some("EnterPlanMode") => Self::EnterPlanMode,
             Some("ExitPlanMode") => Self::ExitPlanMode,
             _ => Self::Unknown,
         }
@@ -112,6 +115,7 @@ impl ToolKind {
             Self::WebFetch => "WebFetch",
             Self::WebSearch => "WebSearch",
             Self::Task => "Task",
+            Self::EnterPlanMode => "EnterPlanMode",
             Self::ExitPlanMode => "ExitPlanMode",
             Self::Unknown => "",
         }
@@ -260,6 +264,7 @@ pub fn call_args(name: &str, input: &Value) -> String {
         ToolKind::WebFetch => get_str(input, "url"),
         ToolKind::WebSearch => get_str(input, "query"),
         ToolKind::Task => get_str(input, "description"),
+        ToolKind::EnterPlanMode => "read-only".to_string(),
         ToolKind::ExitPlanMode => "plan ready".to_string(),
         ToolKind::Unknown => generic_args(input),
     }
@@ -309,6 +314,7 @@ pub fn headless_summary(tool: Option<&str>, outcome: &ToolOutcome) -> String {
             | ToolKind::Write
             | ToolKind::TodoWrite
             | ToolKind::WebFetch
+            | ToolKind::EnterPlanMode
             | ToolKind::ExitPlanMode => result_rows(tool, outcome)
                 .into_iter()
                 .map(|row| strip_row_prefix(&row.text).to_string())
@@ -334,6 +340,7 @@ fn ok_rows(kind: ToolKind, content: &str, data: Option<&Value>) -> Vec<ToolRow> 
         ToolKind::Glob => glob_rows(content, data),
         ToolKind::TodoWrite => todo_rows(content, data),
         ToolKind::WebFetch => webfetch_rows(content, data),
+        ToolKind::EnterPlanMode => enter_plan_rows(content, data),
         ToolKind::ExitPlanMode => exit_plan_rows(content, data),
         ToolKind::Task | ToolKind::WebSearch | ToolKind::Unknown => raw_block(content, false),
     }
@@ -663,6 +670,31 @@ fn webfetch_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
     rows
 }
 
+/// `EnterPlanMode` (#431): the entry signal — the session is read-only from here until a plan is
+/// approved.
+fn enter_plan_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let Some(d) = data else {
+        return vec![ToolRow::detail(content, Tone::Success)];
+    };
+    let mut rows = vec![ToolRow::detail(
+        "plan mode \u{b7} read-only until a plan is approved",
+        Tone::Success,
+    )];
+    check_enter_plan_marker(d, &mut rows);
+    rows
+}
+
+/// The one structured fact an approved entry reports. Kept as a helper so the renderer and its
+/// tests read the payload the same way (the tool answers `{ "enterPlanMode": true }`).
+fn check_enter_plan_marker(data: &Value, rows: &mut Vec<ToolRow>) {
+    if data.get("enterPlanMode").and_then(Value::as_bool) == Some(true) {
+        rows.push(ToolRow::cont(
+            "edits and mutating commands are refused until the plan is approved",
+            Tone::Dim,
+        ));
+    }
+}
+
 /// `ExitPlanMode`: the approval signal, plus the number of prompts it pre-cleared.
 fn exit_plan_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
     let Some(d) = data else {
@@ -932,7 +964,7 @@ pub fn run_verb(name: &str) -> &'static str {
         ToolKind::Edit => "edit",
         ToolKind::Write => "write",
         ToolKind::Bash => "command",
-        ToolKind::TodoWrite | ToolKind::ExitPlanMode => "plan",
+        ToolKind::TodoWrite | ToolKind::EnterPlanMode | ToolKind::ExitPlanMode => "plan",
         ToolKind::WebFetch => "fetch",
         ToolKind::Task => "agent",
         ToolKind::Unknown => "tool",
@@ -1045,6 +1077,7 @@ pub fn card_body(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<String> {
             | ToolKind::Glob
             | ToolKind::TodoWrite
             | ToolKind::WebFetch
+            | ToolKind::EnterPlanMode
             | ToolKind::ExitPlanMode
             | ToolKind::Task
             | ToolKind::WebSearch
@@ -1709,5 +1742,49 @@ mod tests {
             card_error_preview("Exit code 7", "stdout_line\nstderr_line\nthird\n", 2),
             vec!["stdout_line".to_string(), "stderr_line".to_string()]
         );
+    }
+
+    /// #431: the plan-ENTRY signal renders as its own kind — never a generic block, never the
+    /// exit's "edits unlocked" line (the opposite claim). The header says `read-only`, and the
+    /// approval row states what is now refused.
+    #[test]
+    fn enter_plan_mode_renders_as_a_read_only_entry() {
+        assert_eq!(
+            ToolKind::from_name(Some("EnterPlanMode")),
+            ToolKind::EnterPlanMode
+        );
+        assert_eq!(ToolKind::EnterPlanMode.label(), "EnterPlanMode");
+        assert_eq!(call_args("EnterPlanMode", &json!({})), "read-only");
+        let rows = result_rows(
+            Some("EnterPlanMode"),
+            &ok(
+                "EnterPlanMode: allowed. Read-only until the plan is approved.",
+                json!({ "enterPlanMode": true }),
+            ),
+        );
+        let rendered = texts(&rows);
+        assert!(
+            rendered[0].contains("read-only"),
+            "the entry row must claim read-only: {rendered:?}"
+        );
+        assert!(
+            !rendered.iter().any(|t| t.contains("edits unlocked")),
+            "an ENTRY must never claim the edits were unlocked: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|t| t.contains("refused until the plan is approved")),
+            "the row must state what is now refused: {rendered:?}"
+        );
+        // A payload-less result still renders (the wire string is the evidence).
+        let bare = result_rows(
+            Some("EnterPlanMode"),
+            &ToolOutcome::Ok {
+                content: "EnterPlanMode: allowed.".into(),
+                data: None,
+            },
+        );
+        assert!(texts(&bare)[0].contains("EnterPlanMode: allowed."));
     }
 }

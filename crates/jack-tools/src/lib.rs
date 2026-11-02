@@ -413,6 +413,7 @@ mod bash;
 mod deferred;
 pub mod description;
 mod edit;
+mod enter_plan;
 mod exit_plan;
 mod file_history;
 mod glob;
@@ -445,6 +446,7 @@ pub use description::{
     Dedicated, DescriptionEnv, ENTER_WORKTREE_DESCRIPTION, EXIT_WORKTREE_DESCRIPTION,
 };
 pub use edit::Edit;
+pub use enter_plan::EnterPlanMode;
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{
     Checkpoint, ContentHash, FileHistory, FileVersion, RestoreReport, SessionHistory,
@@ -530,6 +532,10 @@ pub fn default_set_with_history_in(
     // `Asker` on the context, so registering it is safe on every path — and necessary, because
     // `jack-core`'s prompt copy and `ExitPlanMode`'s description both tell the model to use it.
     set.register(Arc::new(AskUserQuestion::new()));
+    // The plan-entry producer (#431): the other half of the same latch — this identity is what a
+    // model calls to ASK for read-only plan mode, and the engine refuses an unregistered name
+    // before any permission verdict.
+    set.register(Arc::new(EnterPlanMode::new()));
     set
 }
 

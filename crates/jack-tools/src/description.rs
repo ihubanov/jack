@@ -461,6 +461,7 @@ mod tests {
             "AskUserQuestion",
             "Bash",
             "Edit",
+            "EnterPlanMode",
             "ExitPlanMode",
             "Glob",
             "Monitor",
