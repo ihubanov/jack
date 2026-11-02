@@ -775,13 +775,17 @@ pub async fn run_interactive(
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
     // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
+    // #272: the judge child is told the SESSION's model, which includes the `JACK_MODEL` fallback —
+    // so resolve it here, before the judge is built (the raw `--model` option is `None` on a session
+    // launched by env alone, and a model-less child issues no constrained verdict).
+    let model = crate::resolve_model(model);
     // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
     // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
     // Hunch child instead of one per site.
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
-        model,
+        Some(model.as_str()),
         jack_dynmem::sink(),
     );
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
@@ -798,7 +802,6 @@ pub async fn run_interactive(
     crate::deferred::sync_catalogue(&selector, &tools);
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
-    let model = crate::resolve_model(model);
     // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
     // code that knows these; the renderer just draws the string. `~`-abbreviate the cwd, and a
     // `✱` marks a dirty tree. git absent / not a repo → no branch segment (the builder omits it).

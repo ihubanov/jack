@@ -1128,12 +1128,17 @@ async fn prepare(
     // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
     // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.
     //
+    // #272: the judge child is told the SESSION's model, which includes the `JACK_MODEL` fallback —
+    // so resolve it here, before the judge is built. Handing the raw `--model` option to the
+    // transport left the managed config model-less on a session launched by env alone (smoke arm 6:
+    // a model-less child issues no constrained verdict, so no call reached the stub).
+    let model = crate::resolve_model(model);
     // #443: the selector's judge gate is the SESSION's shared judge, built once here and cloned into
     // every other arming call below. One transport ⇒ one Hunch child for the session.
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
-        model,
+        Some(model.as_str()),
         jack_dynmem::sink(),
     );
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
@@ -1181,7 +1186,6 @@ async fn prepare(
         .with_spawned(Arc::clone(&spawned))
         .with_inner(Box::new(inner));
 
-    let model = crate::resolve_model(model);
     // #193: refuse BEFORE the request leaves the process. An unset model is the cheap, early
     // failure — the same way an unset endpoint already reports itself (`base_url_from_env`:
     // "no base URL set: export JACK_BASE_URL"). Sending a request with no model and reading the
