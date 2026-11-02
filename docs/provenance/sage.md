@@ -491,6 +491,7 @@ already in the parent.
 | 2026-11-02 | **OFF arm on the pinned arm64 node (Jetson AGX Orin, CPU tier, n=40).** `POST /v1/memory/hybrid` RRF-only: **p50 193.6 ms, p95 293.2 ms** (min 120.0, max 310.3); vector control route p50 269.1 ms, p95 317.5 ms; 0 out-of-seed results both lanes; run wall 23.2 s. | Disposable SAGE deployment on the Jetson, own home/ports, private 117-memory export; pinned node `sage-gui-v11.23.23` sha256 `92dbc47d…`; reranker disabled (#436 note 23954). | §6 | — |
 | 2026-11-02 | **ON arm UNMEASURED — the pinned node sends docs=100 per `/v1/rerank` call.** Not `top_k 10 × oversample 2 = 20`; every call exceeded the node's 30 s timeout and was cancelled by the client: **14/14 `client_cancelled`** at ~30.0 s, ON hybrid ~30.1 s. Aborted after 13/40 queries; no reranked ordering and no ON p50/p95 exist. | Same Jetson run, counting proxy + per-query `off.json` + node log (#436 note 23954). | §6 (open) | — |
 | 2026-11-02 | **Jack sets no `SAGE_RERANK_*` environment** so the node's stored managed preference governs; the runtime drives `status → install-engine/download → start` and reports the sidecar log path (`<SAGE_HOME>/rerankd.log`). | `spawned_node_sets_no_rerank_environment` + `rerank_wiring` stand-in node exercising the setup routes (this MR). | §3–§5 | `rerank_wiring` (integration test) |
+
 # Provenance — sage — #436 S3: SAGE's managed memory gate, split domains, and held visibility
 
 Slice plan and the measured setup: issue #436 notes `n436` (Hunch maintainer), `n436b` (SAGE
