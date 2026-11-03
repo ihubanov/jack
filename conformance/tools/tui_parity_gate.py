@@ -493,6 +493,20 @@ def _banner_visible(grid_text: str) -> bool:
     return "<BANNER>" in normalise(grid_text)
 
 
+def _utf8_stream_decoder():
+    """A pty read boundary lands ANYWHERE — including in the middle of a multi-byte character.
+
+    The 160x40 grid is mostly 3-byte box-drawing runes (a rule row is 160 × `\\u2500`), so a read
+    boundary splits one on roughly two of every three chunks. Decoding each read on its own turns
+    the half-read rune into U+FFFD and DISCARDS its bytes; pyte then renders a torn rule, and the
+    app never repaints it because its own cell diff never saw the damage. That tear is what made
+    two recordings of the SAME binary differ at the u6 `submit` step (row 10, #442). An
+    incremental decoder HOLDS a split sequence until the rest of it arrives, so what the screen
+    sees is the BYTE STREAM's text, not the read boundaries'."""
+    import codecs
+    return codecs.getincrementaldecoder("utf-8")("replace")
+
+
 def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
@@ -508,6 +522,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
 
     screen = pyte.Screen(cols, rows)
     stream = pyte.Stream(screen)
+    decoder = _utf8_stream_decoder()
     raw = bytearray()
 
     def pump(sec):
@@ -522,7 +537,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 if not c:
                     return False
                 raw.extend(c)
-                stream.feed(c.decode("utf-8", "replace"))
+                stream.feed(decoder.decode(c))
         return True
 
     def quiet(sec, cap=10.0):
@@ -541,7 +556,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 if not c:
                     return False
                 raw.extend(c)
-                stream.feed(c.decode("utf-8", "replace"))
+                stream.feed(decoder.decode(c))
                 last = time.time()
             elif time.time() - last >= sec:
                 return True
@@ -1186,6 +1201,22 @@ def self_test():
     else:
         bad("normalise wrongly collapsed a content change")
 
+    # A pty read may split a multi-byte rune; the driver must HOLD the fragment, not replace it.
+    # Negative control first: per-read decoding really does tear that rune, so a regression test
+    # built on the split would otherwise prove nothing.
+    rule = "\u2500"
+    torn = b"\xe2\x94".decode("utf-8", "replace") + b"\x80".decode("utf-8", "replace")
+    if torn != rule:
+        ok("a mid-rune read boundary tears under a per-read decode (the control is real)")
+    else:
+        bad("the split-rune control did not tear — a regression test on it would be vacuous")
+    dec = _utf8_stream_decoder()
+    held = dec.decode(b"\xe2\x94") + dec.decode(b"\x80") + dec.decode(b"", final=True)
+    if held == rule:
+        ok("an incremental decoder holds a rune split across reads (#442 u6 torn rule)")
+    else:
+        bad(f"a split rune was replaced instead of held: {held!r}")
+
     # The diff FAILS on a perturbed grid and passes on an equal one.
     base = [("paint", "❯\n? for shortcuts"), ("type hello world", "❯ hello world")]
     same = [("paint", "❯   \n? for shortcuts"), ("type hello world", "❯ hello world   ")]
@@ -1811,7 +1842,8 @@ def self_test():
           "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the paint step "
           "waits for the BANNER, not the composer, so a re-record is never headerless (job 155476); "
           "the committed chain's newest capture loads as a 160x40 operand and the arm's entry point "
-          "prints both verdicts on it (#422).")
+          "prints both verdicts on it (#422); and a pty read that splits a multi-byte rune is HELD "
+          "across reads, not replaced with U+FFFD (#442 u6 torn rule).")
     return 0
 
 
