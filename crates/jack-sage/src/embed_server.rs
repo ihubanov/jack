@@ -36,17 +36,15 @@
 //! log/`/props`) can. That confirmation is a follow-up for the install that pins the
 //! Vulkan-and-CPU pair, and until it exists the tier name must not be read as a speed claim.
 //!
-//! ## The card is shared with SAGE's judge (#448)
+//! ## The card is the FREQUENT path's (#452)
 //!
-//! On the operator's 2 GiB MX130 the full-offload embedder held 1934 of 2048 MiB, so SAGE's
-//! managed judge (`sage-memory-judge` through the managed Ollama) failed to allocate its compute
-//! buffers and every write was held "judge unavailable". The device has ONE VRAM budget and the
-//! judge's adjudication is the correctness path, so when the gate is configured the embedder
-//! yields the card: [`LocalOrder::CpuOnly`] skips the GPU tier and records why. llama.cpp has no
-//! "maximum VRAM" flag — `-ngl` selects layers, not bytes — so a partial cap would be a guessed
-//! layer count on a device this code cannot measure; CPU-only is deterministic and leaves the
-//! whole card. With no judge configured the shipped order is unchanged (GPU → CPU), and on a
-//! device with no GPU the CPU tier wins as it always did.
+//! #448 moved the embedder to CPU whenever SAGE's managed judge was installed, so the
+//! every-recall embedder ran at 80-113% CPU and recall regressed to p50 11.9 s. The split is
+//! flipped: this server keeps the GPU (the embedder answers on every recall), and the judge —
+//! written once per judged turn — is pinned to the CPU on the SAGE node environment
+//! (`OLLAMA_LLM_LIBRARY=cpu`, `crates/jack-cli/src/sage_node.rs::apply_judge_env`). There is
+//! therefore no order to choose here: the shipped GPU → CPU fallback is the only order, and a
+//! device with no GPU still falls back to the CPU tier as it always did.
 
 use crate::embed_tier::{Candidate, EmbedProbe, EmbedTier, Skipped, TierChoice, EMBED_DIM};
 use std::net::TcpListener;
@@ -262,35 +260,6 @@ impl ServerLocation {
     }
 }
 
-/// Which local tier the embedder may claim when it starts (#448).
-///
-/// The device's VRAM is ONE budget, shared with SAGE's managed memory judge and its managed
-/// reranker. On a 2 GiB card the full-offload embedder held 1934 of 2048 MiB, so the judge's
-/// runner failed to allocate and every write was held "judge unavailable" (#448). When the judge
-/// is configured the embedder runs CPU-only; otherwise the shipped order is unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LocalOrder {
-    /// GPU first, then CPU — the shipped order when no judge shares the card.
-    #[default]
-    GpuFirst,
-    /// CPU only — the managed memory judge owns the card (#448).
-    CpuOnly,
-}
-
-impl LocalOrder {
-    /// The reason recorded for a GPU tier the managed judge reserved. It travels in the tier
-    /// report, so "why is the embedder on CPU?" is answered by the same line as every other skip.
-    pub const GPU_YIELDED: &str = "yielded to the managed memory judge";
-
-    /// The local tiers to try, in order.
-    fn tiers(self) -> &'static [EmbedTier] {
-        match self {
-            Self::GpuFirst => &[EmbedTier::Gpu, EmbedTier::Cpu],
-            Self::CpuOnly => &[EmbedTier::Cpu],
-        }
-    }
-}
-
 /// A running local embedding server, with the tier it actually serves and why the other lost.
 ///
 /// Dropping it `kill` + `wait`s the child, so a [`LocalServer`] that goes out of scope can
@@ -329,33 +298,8 @@ impl LocalServer {
         probe: &P,
         timeout: Duration,
     ) -> Result<Self, String> {
-        Self::start_in_order(loc, probe, timeout, LocalOrder::GpuFirst)
-    }
-
-    /// Start the first local tier the caller allows that answers a probe (#448).
-    ///
-    /// [`LocalOrder::CpuOnly`] never spawns the GPU tier — it records the yield with
-    /// [`LocalOrder::GPU_YIELDED`] so the report says why — and probes only the CPU tier. That
-    /// is how the embedder gives the card to SAGE's managed judge on a device too small to hold
-    /// both. [`LocalOrder::GpuFirst`] is the shipped GPU → CPU order.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::start`], with the GPU yield (if any) named in the reason.
-    pub fn start_in_order<P: EmbedProbe>(
-        loc: &ServerLocation,
-        probe: &P,
-        timeout: Duration,
-        order: LocalOrder,
-    ) -> Result<Self, String> {
         let mut skipped: Vec<Skipped> = Vec::new();
-        if order == LocalOrder::CpuOnly {
-            skipped.push(Skipped {
-                tier: EmbedTier::Gpu,
-                reason: LocalOrder::GPU_YIELDED.to_string(),
-            });
-        }
-        for &tier in order.tiers() {
+        for tier in [EmbedTier::Gpu, EmbedTier::Cpu] {
             match try_tier(loc, tier, probe, timeout) {
                 Ok((child, candidate, startup)) => {
                     return Ok(Self {
@@ -533,45 +477,25 @@ pub fn start_tiered<P: EmbedProbe>(
     remote: Option<Candidate>,
     probe: &P,
 ) -> Result<StartedTier, String> {
-    start_tiered_with(LocalOrder::GpuFirst, remote, probe)
+    start_tiered_at(ServerLocation::locate(), remote, probe)
 }
 
-/// [`start_tiered`] with an explicit local order (#448). The remote is still the fallback, never
-/// an override; [`LocalOrder::CpuOnly`] makes the managed judge the GPU's only claimant.
-///
-/// # Errors
-///
-/// Every candidate's rejection in one line when no tier answered — never a bare "no embedder".
-pub fn start_tiered_with<P: EmbedProbe>(
-    order: LocalOrder,
-    remote: Option<Candidate>,
-    probe: &P,
-) -> Result<StartedTier, String> {
-    start_tiered_at(order, ServerLocation::locate(), remote, probe)
-}
-
-/// [`start_tiered_with`] with the local lookup already resolved, so the order is testable
+/// [`start_tiered`] with the local lookup already resolved, so the fallback is testable
 /// without an install.
 fn start_tiered_at<P: EmbedProbe>(
-    order: LocalOrder,
     local: Result<ServerLocation, String>,
     remote: Option<Candidate>,
     probe: &P,
 ) -> Result<StartedTier, String> {
     let mut skipped: Vec<String> = Vec::new();
     match local {
-        Ok(loc) => match LocalServer::start_in_order(&loc, probe, STARTUP_TIMEOUT, order) {
+        Ok(loc) => match LocalServer::start(&loc, probe) {
             Ok(server) => return Ok(StartedTier::Local(server)),
             Err(reason) => skipped.push(reason),
         },
         Err(reason) => {
-            // No installed server: both local tiers are unavailable, for that same reason —
-            // except a GPU tier the judge reserved, whose outcome is the yield, not the lookup.
-            if order == LocalOrder::CpuOnly {
-                skipped.push(format!("gpu: {}", LocalOrder::GPU_YIELDED));
-            } else {
-                skipped.push(format!("gpu: {reason}"));
-            }
+            // No installed server: both local tiers are unavailable, for that same reason.
+            skipped.push(format!("gpu: {reason}"));
             skipped.push(format!("cpu: {reason}"));
         }
     }
@@ -906,7 +830,7 @@ mod tests {
             "http://127.0.0.1:1/v1/embeddings",
             "stub-model",
         );
-        let tier = start_tiered_at(LocalOrder::GpuFirst, Ok(loc), Some(remote), &LocalWins)
+        let tier = start_tiered_at(Ok(loc), Some(remote), &LocalWins)
             .unwrap_or_else(|e| panic!("the local GPU tier should have won: {e}"));
         assert_eq!(tier.tier(), "gpu");
         assert!(tier.into_local().is_some(), "a local win owns a child");
@@ -920,13 +844,8 @@ mod tests {
             cpu: Err("unused"),
             remote: Err("unused"),
         };
-        let err = start_tiered_at(
-            LocalOrder::GpuFirst,
-            Err("no install record at /nope".to_string()),
-            None,
-            &probe,
-        )
-        .unwrap_err();
+        let err = start_tiered_at(Err("no install record at /nope".to_string()), None, &probe)
+            .unwrap_err();
         assert!(err.contains("gpu: no install record"), "{err}");
         assert!(err.contains("cpu: no install record"), "{err}");
         assert!(err.contains("remote: not configured"), "{err}");
@@ -944,13 +863,8 @@ mod tests {
             "http://remote.invalid/v1/embeddings",
             "stub-model",
         );
-        let tier = start_tiered_at(
-            LocalOrder::GpuFirst,
-            Err("no install record".to_string()),
-            Some(remote),
-            &probe,
-        )
-        .expect("the remote tier was scripted to answer");
+        let tier = start_tiered_at(Err("no install record".to_string()), Some(remote), &probe)
+            .expect("the remote tier was scripted to answer");
         assert_eq!(tier.tier(), "remote");
         assert_eq!(tier.pid(), None, "the remote tier owns no child");
         assert!(tier.report().contains("gpu:"), "{}", tier.report());
@@ -1024,54 +938,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #448: the order is the shipped GPU → CPU unless the judge reserves the card, in which
-    /// case the GPU tier is not a candidate at all.
-    #[test]
-    fn the_order_drops_the_gpu_tier_only_when_the_judge_reserves_the_card() {
-        assert_eq!(
-            LocalOrder::GpuFirst.tiers(),
-            &[EmbedTier::Gpu, EmbedTier::Cpu]
-        );
-        assert_eq!(LocalOrder::CpuOnly.tiers(), &[EmbedTier::Cpu]);
-    }
-
-    /// #448: `CpuOnly` must never spawn (or probe) the GPU tier, and the report must say why.
-    /// The GPU arm PANICS, so this test fails on the old GPU-first order rather than passing
-    /// vacuously.
+    /// #452: the embedder has ONE order — the shipped GPU → CPU fallback. The #448 "yield the
+    /// card to the judge" behaviour must not reappear: the GPU tier is still tried first even
+    /// when SAGE's judge is installed, because the judge is pinned to the CPU instead.
     #[cfg(unix)]
     #[test]
-    fn cpu_only_yields_the_gpu_tier_and_names_why() {
-        let dir = unique_scratch("cpu-only");
+    fn the_embedder_still_tries_the_gpu_tier_first() {
+        let dir = unique_scratch("gpu-first");
         let server = fake_server(&dir);
         let loc = ServerLocation::new(server, dir.join("unused.gguf"));
 
-        struct CpuOrPanic;
-        impl EmbedProbe for CpuOrPanic {
+        struct GpuOrPanic;
+        impl EmbedProbe for GpuOrPanic {
             fn embedding(&self, candidate: &Candidate) -> Result<Vec<f32>, String> {
                 match candidate.tier {
-                    EmbedTier::Gpu => {
-                        panic!("the GPU tier must not be probed when the judge owns the card")
-                    }
-                    EmbedTier::Cpu => Ok(vec![0.0_f32; EMBED_DIM]),
+                    EmbedTier::Gpu => Ok(vec![0.0_f32; EMBED_DIM]),
+                    EmbedTier::Cpu => panic!("the CPU tier must not be tried when the GPU answers"),
                     EmbedTier::Remote => Err("unused".to_string()),
                 }
             }
         }
 
-        let running = LocalServer::start_in_order(
-            &loc,
-            &CpuOrPanic,
-            Duration::from_millis(300),
-            LocalOrder::CpuOnly,
-        )
-        .unwrap_or_else(|e| panic!("the CPU tier should have won: {e}"));
-        assert_eq!(running.tier(), "cpu");
-        let report = running.report();
-        assert!(report.contains("cpu: answered"), "{report}");
-        assert!(
-            report.contains(LocalOrder::GPU_YIELDED),
-            "the report must name the yield: {report}"
-        );
+        let running = LocalServer::start_within(&loc, &GpuOrPanic, Duration::from_millis(300))
+            .unwrap_or_else(|e| panic!("the GPU tier should have won: {e}"));
+        assert_eq!(running.tier(), "gpu");
         running.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
