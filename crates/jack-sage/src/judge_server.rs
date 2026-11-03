@@ -27,7 +27,6 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use std::path::Path;
 
 /// The OpenAI-compatible chat route on SAGE's managed Ollama (the route `hunch.LocalClient` asks).
 pub const JUDGE_CHAT_PATH: &str = "/v1/chat/completions";
@@ -58,6 +57,22 @@ pub const JUDGE_MODEL: &str = "sage-memory-judge:v16";
 /// managed Ollama is the backend, so no URL is configured.
 pub const LOCAL_JUDGE_MODEL_ENV: &str = "SAGE_LOCAL_JUDGE_MODEL";
 
+/// The env var that pins Ollama's runner library (#452).
+///
+/// Ollama 0.34.4 documents `OLLAMA_LLM_LIBRARY` in `ollama serve --help` as "Set LLM library to
+/// bypass autodetection". The bundled runtime ships CPU runners plus `cuda_v12`/`cuda_v13`; `cpu`
+/// selects the CPU runner unconditionally. SAGE's managed Ollama inherits this from the node
+/// environment (`internal/ollamad.childEnv` preserves every `OLLAMA_*` except HOST/MODELS/NO_CLOUD),
+/// so Jack shapes it on `sage-gui` and never patches SAGE.
+pub const OLLAMA_LLM_LIBRARY_ENV: &str = "OLLAMA_LLM_LIBRARY";
+
+/// The library value that keeps the judge on the CPU (#452).
+///
+/// The embedder is the frequent consumer and keeps the GPU; the judge runs once per judged write,
+/// so its CPU cost is paid rarely. Measured on the Jetson with the bundled Ollama 0.34.4:
+/// `library=cpu`, `runner.vram="0 B"`, `/api/ps size_vram: 0`, and ~2 s per real verdict.
+pub const OLLAMA_CPU_LIBRARY: &str = "cpu";
+
 /// SAGE's reported state of its managed Ollama (`GET` on the status route).
 pub const EMBEDDINGS_STATUS_PATH: &str = "/v1/dashboard/embeddings/status";
 
@@ -70,78 +85,6 @@ pub const OLLAMA_START_PATH: &str = "/v1/dashboard/embeddings/start-ollama";
 
 /// The node's own health report; `memory_gate.enabled` is the witness [`gate_report`] reads.
 pub const HEALTH_PATH: &str = "/v1/dashboard/health";
-
-/// The directory, under the SAGE home, SAGE installs its managed Ollama runtime into.
-const MANAGED_ENGINE_DIR: &str = "ollama";
-
-/// The model store SAGE serves the managed runtime from (`OLLAMA_MODELS`).
-const MANAGED_MODEL_DIR: &str = "ollama-models";
-
-/// The managed runtime's engine binary name inside [`MANAGED_ENGINE_DIR`]`/bin`.
-const MANAGED_ENGINE_BIN: &str = "ollama";
-
-/// How deep the model-manifest scan walks. SAGE/Ollama lay a manifest out as
-/// `manifests/<registry>/<namespace>/<name>/<tag>`; five levels covers that with headroom.
-const MANIFEST_SCAN_DEPTH: usize = 8;
-
-/// Whether SAGE's managed judge is **installed** under the SAGE home this device uses (#448).
-///
-/// [`gate_enabled`] is a switch, not evidence: it defaults ON everywhere, including a bundled
-/// darwin node that ships no judge and a fresh device where SAGE has not installed Ollama yet.
-/// The honest measurement is the node's own on-disk record — the managed engine binary and the
-/// pinned judge model — both persisted under `<SAGE_HOME>` *before any node starts*. A live
-/// listener on `127.0.0.1:11434` cannot be that signal: on a fresh start the embedder is chosen
-/// before Jack's node starts SAGE's Ollama, so the probe always saw nothing and the embedder kept
-/// the card even with the judge installed (the operator's 2026-11-03 laptop retest of
-/// `c7ac5723`). Reading the home also keeps the answer per device: tests get their own scratch
-/// home instead of whatever the CI host happens to listen on.
-///
-/// Both halves are required: an engine with no judge model can never serve the gate, and a model
-/// with no engine cannot run.
-#[must_use]
-pub fn managed_judge_installed(home: &Path) -> bool {
-    managed_engine_installed(home) && judge_model_installed(home)
-}
-
-/// The managed runtime's engine binary is present under `home`.
-fn managed_engine_installed(home: &Path) -> bool {
-    let bin = home.join(MANAGED_ENGINE_DIR).join("bin");
-    bin.join(MANAGED_ENGINE_BIN).is_file()
-        || bin.join(format!("{MANAGED_ENGINE_BIN}.exe")).is_file()
-}
-
-/// SAGE's pinned judge model ([`JUDGE_MODEL`]) is present in the managed model store.
-fn judge_model_installed(home: &Path) -> bool {
-    let Some((name, tag)) = JUDGE_MODEL.split_once(':') else {
-        return false;
-    };
-    let manifests = home.join(MANAGED_MODEL_DIR).join("manifests");
-    manifest_named(&manifests, &Path::new(name).join(tag), 0)
-}
-
-/// A bounded walk for a manifest file whose path ends with `suffix` (`<name>/<tag>`).
-///
-/// The registry/namespace prefix is SAGE's and may change between builds, so only the pinned
-/// model's own tail is fixed.
-fn manifest_named(dir: &Path, suffix: &Path, depth: usize) -> bool {
-    if depth > MANIFEST_SCAN_DEPTH {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if manifest_named(&path, suffix, depth + 1) {
-                return true;
-            }
-        } else if path.ends_with(suffix) {
-            return true;
-        }
-    }
-    false
-}
 
 /// Whether the memory gate is enabled for this process. Default **on**.
 #[must_use]
@@ -413,66 +356,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
-
-    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    /// A private SAGE home for one test — never the host's own home, never a shared path.
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("jack-judge-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch home");
-        dir
-    }
-
-    fn write_file(path: &Path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create a scratch dir");
-        }
-        std::fs::write(path, b"stub").expect("write a scratch file");
-    }
-
-    /// #448: the judge is measured from the SAGE home, not from a host-global listener. A home
-    /// with the managed engine but no judge model cannot run the gate; a home with neither is the
-    /// darwin/fresh-device shape the gate's default-on switch must not turn into a yield claim.
-    #[test]
-    fn the_managed_judge_is_installed_only_when_the_engine_and_its_model_are_under_the_home() {
-        let home = scratch("judge-installed");
-        assert!(
-            !managed_judge_installed(&home),
-            "an empty home has no managed judge"
-        );
-
-        write_file(&home.join(MANAGED_ENGINE_DIR).join("bin").join("ollama"));
-        assert!(
-            !managed_judge_installed(&home),
-            "an engine with no judge model can never serve the gate"
-        );
-
-        let (name, tag) = JUDGE_MODEL
-            .split_once(':')
-            .expect("JUDGE_MODEL names a tag");
-        let manifest = home
-            .join(MANAGED_MODEL_DIR)
-            .join("manifests")
-            .join("test-registry")
-            .join("library")
-            .join(name)
-            .join(tag);
-        write_file(&manifest);
-        assert!(
-            managed_judge_installed(&home),
-            "the engine and the pinned judge model are both installed"
-        );
-
-        let stale = manifest.with_file_name("v15");
-        std::fs::rename(&manifest, &stale).expect("rename the manifest to an older tag");
-        assert!(
-            !managed_judge_installed(&home),
-            "a different tag is a different model, not the pinned judge"
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
 
     #[test]
     fn the_gate_defaults_on_and_only_an_explicit_off_disables_it() {
