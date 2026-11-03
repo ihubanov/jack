@@ -6920,8 +6920,13 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     const MAIN_MARK: &str = "MAIN_DURING_AGENT_VIEW";
     const AGENT_A_MARK: &str = "AGENT_A_TOOL_MARK";
     const AGENT_B_MARK: &str = "AGENT_B_TOOL_MARK";
-    // Each child makes one Read call whose argument carries a unique marker, then is HELD: the
-    // agent stays live (its row says `running` and its transcript grows) for the whole gate.
+    // Each child makes one Read call whose argument carries a unique marker, then its final reply
+    // is HELD for the whole gate (120 s, as the sibling `accept_387_background_*` gate holds its
+    // child): the agent stays live — its header says `running` and its transcript grows — while the
+    // view is cycled. A 20 s hold was NOT the whole gate: on a loaded runner the navigation can
+    // outlast it, the held reply is served, and the header legitimately flips to `done` at the very
+    // read that expects `running` (#453). 120 s is beyond any single gate's runtime, so the race is
+    // gone; the `child_served == 1` check at the header read then PROVES the child was running.
     let child_script = |mark: &str| {
         vec![
             GatewayReply::now(tool_use_turn_body(
@@ -6929,7 +6934,7 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
                 "Read",
                 &serde_json::json!({ "file_path": format!("/tmp/{mark}") }).to_string(),
             )),
-            GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(20)),
+            GatewayReply::held(text_turn_body("child finished"), Duration::from_secs(120)),
         ]
     };
     let (url, log) = serve_gateway(GatewayScript {
@@ -6980,6 +6985,21 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
         sess.wait_until(|s| s.transcript_region().contains(AGENT_A_MARK)),
         "the first agent's own output is not in its transcript:\n{}",
         sess.grid_text()
+    );
+    // #453: "running" must be MEASURED at the header read, not inferred from the hold's clock.
+    // `served` counts a reply only when it is actually WRITTEN, so `>= 1` proves A started (its
+    // tool-use round was answered); `== 1` proves its held final reply was never written, i.e. A is
+    // still in its second model call. The header is read immediately after that proof, so a header
+    // that said `done` (only reachable once the final reply is served) could not slip through.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_served("child-a") >= 1),
+        "agent A never started at the header assertion point"
+    );
+    let served = log.lock().unwrap().child_served("child-a");
+    assert_eq!(
+        served, 1,
+        "agent A's held final reply was already served (served={served}); the header could not be \
+         read while the agent was running"
     );
     let a = transcript_pane(&sess.grid_text());
     assert!(
