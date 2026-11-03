@@ -577,8 +577,8 @@ mod tests {
     use std::io::Cursor;
 
     /// Read a provider fixture at RUNTIME, not `include_str!`: the publish export prunes
-    /// `conformance/` (the captures are recordings of the reference and carry its wire tokens),
-    /// so a compile-time embed made the exported tree's test binaries unbuildable (#242, #304).
+    /// `conformance/` (the captures carry the recorded vendor wire tokens), so a compile-time
+    /// embed made the exported tree's test binaries unbuildable (#242, #304).
     /// `None` means ABSENT; the caller reports the SKIP and returns — never a vacuous pass.
     fn read_fixture(rel: &str) -> Option<String> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -954,8 +954,11 @@ mod tests {
         let Some(text_turn) = read_fixture("provider/sse-text-turn.sse") else {
             return;
         };
-        let wire =
-            AnthropicWire::with_transport("http://localhost", Box::new(ReplayTransport(text_turn)));
+        let wire = AnthropicWire::with_transport(
+            // Loopback: the replay transport never opens a socket.
+            "http://localhost",
+            Box::new(ReplayTransport(text_turn)),
+        );
         assert_eq!(wire.name(), "anthropic-wire");
         let request = Request {
             model: "m".into(),

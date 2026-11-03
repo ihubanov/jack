@@ -383,8 +383,8 @@ mod tests {
     #[tokio::test]
     async fn stream_json_matches_pinned_fixture_shape() {
         // Read the fixture at RUNTIME, not `include_str!`: the publish export prunes
-        // `conformance/` (its recordings carry the reference's wire tokens), so a compile-time
-        // embed made the exported tree's test binaries unbuildable (#242, #304). ABSENT means
+        // `conformance/` (the recordings carry the observed vendor wire tokens), so a
+        // compile-time embed made the exported tree's test binaries unbuildable (#242, #304).
         // SKIP — reported, never a vacuous pass.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

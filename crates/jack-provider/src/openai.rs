@@ -718,8 +718,8 @@ mod tests {
     use std::io::Cursor;
 
     /// Read a provider fixture at RUNTIME, not `include_str!`: the publish export prunes
-    /// `conformance/` (the captures are recordings of the reference and carry its wire tokens),
-    /// so a compile-time embed made the exported tree's test binaries unbuildable (#242, #304).
+    /// `conformance/` (the captures carry the recorded vendor wire tokens), so a compile-time
+    /// embed made the exported tree's test binaries unbuildable (#242, #304).
     /// `None` means ABSENT; the caller reports the SKIP and returns — never a vacuous pass.
     ///
     /// #398's SYNTHETIC streams live under `provider/` too: an OpenAI-shaped stream that spells
