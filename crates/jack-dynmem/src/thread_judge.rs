@@ -42,6 +42,8 @@
 //! for the operator to pin against the real `threadState.ts`.
 
 use std::collections::BTreeMap;
+#[cfg(any(feature = "live-transport", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -358,6 +360,94 @@ pub fn startup_smoke(
     JudgeHealth::Unavailable(reason)
 }
 
+/// Per-session judge counters (#454). Emitted as ONE debug line when the last handle drops — the
+/// session's end — so a silently dead judge reads as `calls=0 verdicts=0` rather than "nothing
+/// happened" (#455 needs that baseline). Cheap: two relaxed atomics per call, and ONE line per
+/// session, never per-call spam.
+///
+/// `calls` counts every call that reached the transport (an errored call still counts);
+/// `verdicts` counts only those that returned a calibrated, non-null verdict. That distinction is
+/// the signal: `calls>0 verdicts=0` means "called and always erred", while `calls=0` means "never
+/// called".
+#[cfg(any(feature = "live-transport", test))]
+pub(crate) struct JudgeStats {
+    calls: AtomicU64,
+    verdicts: AtomicU64,
+    sink: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(feature = "live-transport", test))]
+impl JudgeStats {
+    fn new(sink: Option<std::path::PathBuf>) -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            verdicts: AtomicU64::new(0),
+            sink,
+        }
+    }
+
+    /// One call reached the transport; `answered` says whether it produced a non-null verdict.
+    fn record(&self, answered: bool) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if answered {
+            self.verdicts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The current counts, for tests and diagnostics.
+    #[cfg(test)]
+    fn counts(&self) -> (u64, u64) {
+        (
+            self.calls.load(Ordering::Relaxed),
+            self.verdicts.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// The one line a session writes for its judge counters (#454). Field names are stable for the
+/// #455 A/B baseline: `calls` and `verdicts`.
+#[cfg(any(feature = "live-transport", test))]
+fn judge_counters_line(calls: u64, verdicts: u64) -> String {
+    format!("[hunch] judge counters: calls={calls} verdicts={verdicts}\n")
+}
+
+#[cfg(any(feature = "live-transport", test))]
+impl Drop for JudgeStats {
+    fn drop(&mut self) {
+        crate::debug::emit(
+            self.sink.as_deref(),
+            &judge_counters_line(
+                self.calls.load(Ordering::Relaxed),
+                self.verdicts.load(Ordering::Relaxed),
+            ),
+        );
+    }
+}
+
+/// Counts every judge call a session makes, then delegates to the real transport (#454). The
+/// startup smoke deliberately runs on the INNER transport **before** this wrapper exists, so a
+/// reachability probe never inflates the baseline.
+#[cfg(any(feature = "live-transport", test))]
+struct CountingTransport {
+    inner: Arc<dyn JudgeTransport>,
+    stats: Arc<JudgeStats>,
+}
+
+#[cfg(any(feature = "live-transport", test))]
+impl JudgeTransport for CountingTransport {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        let verdict = self.inner.judge(context, checks, effort, timeout_ms);
+        self.stats.record(verdict.is_some());
+        verdict
+    }
+}
+
 /// A transport that **never reaches a judge** — the floor when there is no HTTP client (no
 /// `live-transport` feature) and in tests that want a fail-open judge. Every call is `None`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -584,6 +674,9 @@ pub struct SessionJudge {
     /// The startup smoke's verdict (#454). The library arm probes once at resolution; the HTTP arm
     /// is [`JudgeHealth::NotProbed`].
     health: JudgeHealth,
+    /// Per-session judge counters (#454). Held here so the final [`JudgeStats::drop`] — the session
+    /// end — emits exactly one debug line.
+    stats: Arc<JudgeStats>,
 }
 
 #[cfg(feature = "live-transport")]
@@ -615,13 +708,21 @@ impl SessionJudge {
                 debug_sink.as_deref(),
                 STARTUP_SMOKE_TIMEOUT_MS,
             );
+            // #454: count the session's real judge calls AFTER the smoke, so the reachability
+            // probe never inflates the #455 baseline.
+            let stats = Arc::new(JudgeStats::new(debug_sink.clone()));
+            let transport: Arc<dyn JudgeTransport> = Arc::new(CountingTransport {
+                inner: shared,
+                stats: Arc::clone(&stats),
+            });
             let thread: Arc<dyn ThreadJudge + Send + Sync> =
-                Arc::new(HttpThreadJudge::over(Arc::clone(&shared)));
+                Arc::new(HttpThreadJudge::over(Arc::clone(&transport)));
             return Self {
-                transport: shared,
+                transport,
                 thread: Some(thread),
                 mode: Some(mode),
                 health,
+                stats,
             };
         }
         // The HTTP arm (or no live transport at all): one private runtime behind one transport,
@@ -633,13 +734,20 @@ impl SessionJudge {
             .build()
             .ok();
         let shared: Arc<dyn JudgeTransport> = Arc::new(LiveTransport { cfg, rt });
+        // #454: the HTTP arm is counted too, so a dead service reads as calls>0/verdicts=0.
+        let stats = Arc::new(JudgeStats::new(debug_sink));
+        let transport: Arc<dyn JudgeTransport> = Arc::new(CountingTransport {
+            inner: shared,
+            stats: Arc::clone(&stats),
+        });
         let thread: Arc<dyn ThreadJudge + Send + Sync> =
-            Arc::new(HttpThreadJudge::over(Arc::clone(&shared)));
+            Arc::new(HttpThreadJudge::over(Arc::clone(&transport)));
         Self {
-            transport: shared,
+            transport,
             thread: Some(thread),
             mode: Some(mode),
             health: JudgeHealth::NotProbed,
+            stats,
         }
     }
 
@@ -1022,6 +1130,80 @@ mod tests {
         assert!(
             log.contains("startup smoke: judge AVAILABLE"),
             "the success row is legible too: {log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454: every call increments `calls`; only a non-null verdict increments `verdicts`. That is
+    /// the distinction between "never called" and "called and always erred".
+    #[test]
+    fn the_judge_counters_separate_calls_from_verdicts() {
+        let stats = Arc::new(JudgeStats::new(None));
+        let answering = Fake::answering(&[("smoke", 0.9)]);
+        let dead = Fake::unreachable();
+        // `Arc<Fake>` is itself the `JudgeTransport` impl, so the inner is an Arc of that Arc.
+        let checked = CountingTransport {
+            inner: Arc::new(answering.clone()),
+            stats: Arc::clone(&stats),
+        };
+        let failed = CountingTransport {
+            inner: Arc::new(dead.clone()),
+            stats: Arc::clone(&stats),
+        };
+        let no_checks = BTreeMap::new();
+
+        for _ in 0..2 {
+            assert!(checked.judge(&json!({}), &no_checks, None, 100).is_some());
+        }
+        assert!(failed.judge(&json!({}), &no_checks, None, 100).is_none());
+
+        assert_eq!(stats.counts(), (3, 2), "two answered, one errored");
+    }
+
+    /// #454: the counters are ONE debug line, written at session end (the last handle's drop), with
+    /// stable field names `calls` and `verdicts` — a dead judge that was never called reads as
+    /// `calls=0 verdicts=0`, never as silence.
+    #[test]
+    fn the_session_counters_line_is_written_once_at_drop() {
+        let dir = std::env::temp_dir().join(format!("jack-counters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = dir.join("debug.log");
+
+        let stats = Arc::new(JudgeStats::new(Some(sink.clone())));
+        let answering = Fake::answering(&[("smoke", 0.9)]);
+        let counting = CountingTransport {
+            inner: Arc::new(answering),
+            stats: Arc::clone(&stats),
+        };
+        assert!(counting
+            .judge(&json!({}), &BTreeMap::new(), None, 100)
+            .is_some());
+        drop(counting);
+        drop(stats); // the last handle: emits the one session-end line
+
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("judge counters:"))
+                .count(),
+            1,
+            "exactly one line per session: {log}"
+        );
+        assert!(
+            log.contains("judge counters: calls=1 verdicts=1"),
+            "stable field names and the real counts: {log}"
+        );
+
+        // A session that never called the judge still reports zero, not silence.
+        let zero_sink = dir.join("zero.log");
+        let zero = Arc::new(JudgeStats::new(Some(zero_sink.clone())));
+        drop(zero);
+        let log = std::fs::read_to_string(&zero_sink).unwrap_or_default();
+        assert!(
+            log.contains("judge counters: calls=0 verdicts=0"),
+            "a never-called judge reports zero calls: {log}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
