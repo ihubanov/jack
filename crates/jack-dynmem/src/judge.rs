@@ -35,11 +35,13 @@ use serde_json::Value;
 /// per-machine service; a URL pointing at another host is somebody else's deployment.
 pub const DEFAULT_JUDGE_URL: &str = "http://127.0.0.1:8791";
 
-/// The env names selecting how the judge is reached (#224): Jack's own `JACK_JUDGE_MODE`, falling
-/// back to the harness name `HUNCH_MODE` the operator's `hunchMcp.ts` uses. A value other than
-/// `library` (case-insensitive) resolves to [`JudgeMode::Http`] — the mode is fail-safe to the path
-/// that is always available.
-pub const JUDGE_MODE_KEYS: &[&str] = &["JACK_JUDGE_MODE", "HUNCH_MODE"];
+/// The env names selecting how the judge is reached (#224): **Jack's own** `JACK_JUDGE_MODE`, and
+/// nothing else (#454). The harness name `HUNCH_MODE` is Hunch's own judging mode — a `jack-local`
+/// deployment exports it for *its* Hunch use — so reading it here let an unrelated export select
+/// (and, with `library`, silently disable) Jack's judge: the #443 trap that resurfaced. A value
+/// other than `library` (case-insensitive) resolves to [`JudgeMode::Http`] — the mode is fail-safe
+/// to the path that is always available.
+pub const JUDGE_MODE_KEYS: &[&str] = &["JACK_JUDGE_MODE"];
 
 /// How the judge is reached (#224).
 ///
@@ -369,6 +371,37 @@ mod tests {
                 "value {v:?} must fall back to http"
             );
         }
+    }
+
+    /// #454: a `jack-local` deployment exports `HUNCH_MODE=library` for its OWN Hunch use. Jack's
+    /// judge reads only [`JUDGE_MODE_KEYS`] — Jack's own name — so the foreign export must leave
+    /// the transport on the always-available HTTP path and must not count as an explicit choice.
+    /// This is the #443 trap that resurfaced: the export used to switch the judge to `library`,
+    /// where an unprovisioned child silently answers nothing.
+    #[test]
+    fn a_foreign_hunch_mode_never_selects_jacks_transport() {
+        // A modeled environment: only the foreign key is exported.
+        let env = |name: &str| (name == "HUNCH_MODE").then(|| "library".to_string());
+        let cfg = judge_config_with(|keys| keys.iter().find_map(|key| env(key)));
+        assert_eq!(
+            cfg.mode,
+            JudgeMode::Http,
+            "HUNCH_MODE is Hunch's key, not Jack's; it must not select the transport"
+        );
+        assert!(
+            !cfg.mode_explicit,
+            "a foreign export is not an explicit selection of Jack's mode"
+        );
+
+        // Jack's own key still governs, even beside a foreign value that says otherwise.
+        let env = |name: &str| match name {
+            "JACK_JUDGE_MODE" => Some("library".to_string()),
+            "HUNCH_MODE" => Some("http".to_string()),
+            _ => None,
+        };
+        let cfg = judge_config_with(|keys| keys.iter().find_map(|key| env(key)));
+        assert_eq!(cfg.mode, JudgeMode::Library);
+        assert!(cfg.mode_explicit);
     }
 
     #[test]

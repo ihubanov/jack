@@ -26,8 +26,8 @@
 # SIX NUMBERED SECTIONS, and only the last is a gate about the INSTALL. Sections 3-5 run the turn
 # under judge env (`JACK_JUDGE_MODE=library`, `JACK_JUDGE_CHILD=<prefix>/bin/jack-hunch`); that
 # proves the pieces COMPOSE, not that an installed jack reaches them on its own. Section 6 drops
-# EVERY judge PATH/MODE knob (`JACK_JUDGE_MODE`/`HUNCH_MODE`, `_CHILD`, `_MANAGED_CONFIG`,
-# `_MANIFEST`, `_URL`, `_MODEL`, `_API_KEY` — crates/jack-config/src/lib.rs:191-215, judge.rs:42)
+# EVERY judge PATH/MODE knob (`JACK_JUDGE_MODE`, `_CHILD`, `_MANAGED_CONFIG`,
+# `_MANIFEST`, `_URL`, `_MODEL`, `_API_KEY` — crates/jack-config/src/lib.rs:191-215, judge.rs:44)
 # and keeps only the user-config model wire, with the judge's backend endpoint in the managed config
 # FILE. The turn must still land a `JUDGED` line at the stub.
 #
@@ -656,7 +656,8 @@ pass_arm
 # --- 6. DEFAULTS: the INSTALL's own judge wiring, every judge knob unset (#272 gap) ------------
 start_arm 6
 # Sections 3-5 prove the pieces COMPOSE under env the product does not ship. This one is the gate
-# about the INSTALL: no `JACK_JUDGE_*` / `HUNCH_MODE` at all. The judge's backend endpoint is USER
+# about the INSTALL: no `JACK_JUDGE_*` at all (`env -i` also drops any foreign `HUNCH_MODE`). The
+# judge's backend endpoint is USER
 # config, so it lives in the managed config FILE the installer must provide — never in the env.
 # The 8791 guardrail is NOT here: it is host state, so it fires in the preflight before section 1.
 INSTALLED_MANAGED="$PREFIX/etc/jack/judge-managed.json"

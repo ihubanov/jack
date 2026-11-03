@@ -25,7 +25,6 @@ BUNDLE_SAGE_LOCK=sage-version.lock
 HUNCH_REPO=https://github.com/ihubanov/hunch
 HUNCH_TAG=v1.6.2
 HUNCH_SHA=5016deb108ad1511794cd75fc63fb83090cdaa14
-HUNCH_MODE=library
 HUNCH_LICENCE=MIT
 
 # The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned

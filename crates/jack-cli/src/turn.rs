@@ -1155,6 +1155,11 @@ async fn prepare(
         Some(model.as_str()),
         jack_dynmem::sink(),
     );
+    // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
+    // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
+    if let Some(reason) = judges.unavailable_reason() {
+        crate::sage_node::hunch_unavailable_notice(reason);
+    }
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it so
     // `--disallowed-tools find_tools` is not silently undone (#348).

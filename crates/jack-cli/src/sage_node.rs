@@ -317,6 +317,18 @@ fn rerank_line(line: String) {
     tier_line("rerank", &line);
 }
 
+/// One Hunch-judge lifecycle line — [`tier_line`] under the judge's own name (#454). The startup
+/// smoke already writes the detailed reason to the dynmem sink; this line makes the verdict visible
+/// on the pre-screen stderr as well, so an unavailable Hunch judge is never silent without
+/// `--debug`. After the TUI grab it goes to `--debug` only, per [`tier_line`]'s contract.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn hunch_unavailable_notice(reason: &str) {
+    tier_line(
+        "hunch",
+        &format!("jack: Hunch judge UNAVAILABLE — {reason}"),
+    );
+}
+
 /// #451: set once the first recall's RRF fallback has been announced. Every later fallback is
 /// still reported in its own recall result and in `--debug`; the loud lifecycle line does not
 /// repeat per recall.
