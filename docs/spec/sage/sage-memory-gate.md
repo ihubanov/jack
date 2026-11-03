@@ -133,7 +133,8 @@ The review surface (!1043, merged 2026-11-01) lists held rows with the judge's *
 **The turn's own receipt reads that surface (#448 follow-up).** At a verified turn end, after the
 staged writes are submitted, Jack asks the node's review queue which of **this turn's** submitted
 contents it is holding, and reports them as `held` (never `committed`), quoting the judge's own
-`reason` and `p_yes`. The queue is device-wide, so a row is attributed to the turn only by exact
+`reason` verbatim — it already reads `held for review: … (p=0.66)`, so no prefix or probability is
+added. The queue is device-wide, so a row is attributed to the turn only by exact
 content; the submit response's post-commit shape is unspecified (`sage-client.md` §3.2), so nothing
 is read from it. A write the queue does not list is not claimed held: the queue is what the node
 actually says. The read is a `GET /v1/dashboard/memory/review-queue` on the same node (the operator

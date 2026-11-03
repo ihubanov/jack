@@ -1574,17 +1574,20 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<usize, String> {
 }
 
 /// #448: one held row as the turn reports it — the node's own reason plus the probability its
-/// judge scored. Nothing is invented: an absent reason or a zero/unrecorded p is named as held
-/// without a verdict detail.
+/// judge scored. The node already phrases the reason (`held for review: lasting-memory uncertain
+/// (p=0.66)`), so it is quoted **verbatim**; only an empty reason is filled in from `p_yes`, and
+/// a zero/unrecorded p is named as held without a verdict detail.
 #[cfg(feature = "live-transport")]
 fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     let reason = item.reason.trim();
+    if !reason.is_empty() {
+        return reason.to_string();
+    }
     let scored = item.p_yes.is_finite() && item.p_yes > 0.0;
-    match (reason.is_empty(), scored) {
-        (false, true) => format!("held for review: {reason} (p={:.2})", item.p_yes),
-        (false, false) => format!("held for review: {reason}"),
-        (true, true) => format!("held for review (p={:.2})", item.p_yes),
-        (true, false) => "held for review".to_string(),
+    if scored {
+        format!("held for review (p={:.2})", item.p_yes)
+    } else {
+        "held for review".to_string()
     }
 }
 
@@ -2386,7 +2389,9 @@ mod tests {
                     "domain_tag": "d",
                     "memory_type": "observation",
                     "content": fact,
-                    "reason": "lasting-memory uncertain",
+                    // The node stores its reason already phrased (internal/voter/gate.go); the
+                    // sink must quote it, not prefix and re-append the probability.
+                    "reason": "held for review: lasting-memory uncertain (p=0.66)",
                     "p_yes": 0.657,
                     "held_at": "2026-11-03T03:06:00Z"
                 }],
@@ -2424,13 +2429,20 @@ mod tests {
             .held_verdicts
             .first()
             .expect("the node's verdict must be carried");
-        assert!(
-            verdict.contains("p=0.66"),
-            "the judge's probability is quoted: {verdict}"
+        assert_eq!(
+            verdict.as_str(),
+            "held for review: lasting-memory uncertain (p=0.66)",
+            "the node's verdict is quoted verbatim, not prefixed/re-scored: {verdict}"
         );
-        assert!(
-            verdict.contains("lasting-memory uncertain"),
-            "the judge's reason is quoted: {verdict}"
+        assert_eq!(
+            verdict.matches("held for review").count(),
+            1,
+            "the verdict phrase is not duplicated: {verdict}"
+        );
+        assert_eq!(
+            verdict.matches("p=0.66").count(),
+            1,
+            "the judge's probability is not duplicated: {verdict}"
         );
 
         let seen = seen.lock().unwrap().clone();
