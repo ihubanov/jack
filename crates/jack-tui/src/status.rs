@@ -283,8 +283,8 @@ pub fn spinner_verb(turn: u64) -> &'static str {
 /// The scanline spinner (#319): four quadrant cells that read as a blink running around the
 /// block. Jack's own mark, not a braille wheel borrowed from another CLI. The frame comes from
 /// the turn's elapsed clock rather than a tick counter: the renderer owns no timer, so the blink
-/// steps on whichever redraw the runner delivers (a streamed delta, a key, a tool event) instead
-/// of pinning a thread to animate a row between events.
+/// steps on whichever redraw the runner delivers (a streamed delta, a key, a tool event, or the
+/// driver's in-turn tick — #437) instead of pinning a thread to animate a row between events.
 pub const SPINNER_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
 
 /// The spinner frame for a turn that has been running `elapsed_ms` — one step per 120 ms.
@@ -292,6 +292,15 @@ pub const SPINNER_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2
 pub fn spinner_frame(elapsed_ms: u64) -> &'static str {
     SPINNER_FRAMES[((elapsed_ms / 120) % SPINNER_FRAMES.len() as u64) as usize]
 }
+
+/// The verb the row uses while a **tool call is executing** (#437).
+///
+/// The per-turn verb ([`spinner_verb`]) describes what the *model* is doing, and a foreground
+/// command can run for minutes while the model does nothing at all — the row then said
+/// `Thinking…` over a live child process (#437: `Thinking… 50m36s`, frozen for 6 minutes). This
+/// verb is chosen by **state** (a call is in flight), not by the turn id, so it is still stable:
+/// one value for the whole call, so it never flickers between words (T-32's stability, kept).
+pub const TOOL_VERB: &str = "Running";
 
 // ---------------------------------------------------------------------------------------------
 // T-33 / T-32 — the status row model
@@ -327,10 +336,15 @@ pub enum Row {
     },
     /// T-09 / T-32 — a turn is in flight.
     Working {
-        /// The once-per-turn verb.
+        /// The once-per-turn verb, or [`TOOL_VERB`] while a tool call is executing (#437).
         verb: &'static str,
         /// Live metrics.
         metrics: TurnMetrics,
+        /// #437: a tool call is executing right now. The silence of a foreground command is
+        /// *explained*, so the stall cue stays quiet while one runs — the row says `Running…` in
+        /// the live colour for the whole call instead of turning red at the 3 s mark and reading
+        /// like a hang.
+        tool_running: bool,
         /// The interrupt key, **derived from the keymap** by the caller (#295 U4), e.g.
         /// `esc to interrupt`. `None` when no interrupt key is bound. This row draws no
         /// background-work count: the runtime has no in-flight source for one (see the MR for
@@ -372,9 +386,29 @@ impl Row {
         Row::Working {
             verb: spinner_verb(turn),
             metrics,
+            tool_running: false,
             interrupt: interrupt.map(str::to_string),
             waiting: None,
         }
+    }
+
+    /// #437: the working row while a tool call is **in flight**. The verb becomes [`TOOL_VERB`] —
+    /// `Thinking…` is a claim about the model, and the model is idle while a foreground command
+    /// runs — and the stall cue is suppressed for the duration (the executor is silent by nature,
+    /// so silence is not a stall). Set from `ToolCallStarted`, cleared by `ToolCallFinished`;
+    /// the value is stable for the whole call, so it never flickers (T-32).
+    #[must_use]
+    pub fn with_tool_running(mut self, running: bool) -> Self {
+        if let Row::Working {
+            verb, tool_running, ..
+        } = &mut self
+        {
+            if running {
+                *verb = TOOL_VERB;
+            }
+            *tool_running = running;
+        }
+        self
     }
 
     /// #373: name the sub-agent the lead is waiting on, if one is running. A no-op on the idle
@@ -395,13 +429,15 @@ impl Row {
             Row::Working {
                 verb,
                 metrics,
+                tool_running,
                 interrupt,
                 waiting,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
-                // cue) once the turn has gone silent for `STALL_AFTER_MS`.
-                let live = if metrics.is_stalled() {
+                // cue) once the turn has gone silent for `STALL_AFTER_MS` — but a running tool call
+                // is a reason for silence (#437), so the row stays live for its whole duration.
+                let live = if metrics.is_stalled() && !tool_running {
                     Token::Error
                 } else {
                     Token::Spinner
@@ -896,5 +932,80 @@ mod tests {
     #[test]
     fn matches_the_pinned_effort_token() {
         assert_eq!(effort_status_token("high"), "● high · /effort");
+    }
+
+    /// #437: while a tool call runs, the row names the COMMAND, not the model.
+    ///
+    /// The per-turn verb is stable by design (T-32), but it is a claim about what the model is
+    /// doing — and a foreground command leaves the model idle for its whole duration. With the
+    /// issue's own numbers (`Thinking` for a turn whose id selects it) the row must read
+    /// `Running…`. The same call told to `with_tool_running(true)` twice draws the identical row,
+    /// so the tool verb does not flicker; clearing it restores the turn's own verb.
+    #[test]
+    fn a_running_tool_call_renames_the_verb_and_keeps_it_stable() {
+        let metrics = TurnMetrics {
+            elapsed_ms: 3_036_000, // the issue's `50m36s`
+            last_token_at_ms: Some(0),
+            ..TurnMetrics::default()
+        };
+        // `spinner_verb(1)` is "Thinking" — the verb the issue saw frozen over a live child.
+        assert_eq!(spinner_verb(1), "Thinking");
+        let running = || {
+            Row::working(1, metrics, None)
+                .with_tool_running(true)
+                .segments()
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<String>()
+        };
+        let row = running();
+        assert!(
+            row.contains("Running\u{2026}"),
+            "a running command is named as such: {row}"
+        );
+        assert!(
+            !row.contains("Thinking\u{2026}"),
+            "the model is not thinking while its command runs: {row}"
+        );
+        // Stable: two redraws of the same in-flight call are byte-identical (no flicker, T-32).
+        assert_eq!(
+            row,
+            running(),
+            "the tool verb must not flicker between redraws"
+        );
+        // The clock keeps counting: at 50m36s the elapsed column is drawn and is not the 0 that a
+        // never-recomputed `elapsed_ms` would show.
+        assert!(
+            row.contains("50m36s"),
+            "the elapsed column is drawn from the live metrics: {row}"
+        );
+        // Cleared (the call finished) ⇒ the turn's own verb returns.
+        let after: String = Row::working(1, metrics, None)
+            .segments()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert!(after.contains("Thinking\u{2026}"), "verb restored: {after}");
+    }
+
+    /// #437: a tool's silence is explained, so it is not the stall cue. The same 10 s of no token
+    /// that turns the verb red turns nothing red while a command is running.
+    #[test]
+    fn a_running_tool_call_is_not_a_stall() {
+        let quiet = TurnMetrics {
+            elapsed_ms: 10_000,
+            last_token_at_ms: None,
+            ..TurnMetrics::default()
+        };
+        let live: Vec<Segment> = Row::working(1, quiet, None)
+            .with_tool_running(true)
+            .segments();
+        assert_eq!(live[1].token, Token::Spinner, "a running call is live");
+        // Without a running call the same metrics ARE stalled — the cue still works.
+        assert_eq!(
+            Row::working(1, quiet, None).segments()[1].token,
+            Token::Error,
+            "the stall cue is unchanged when no tool runs"
+        );
     }
 }

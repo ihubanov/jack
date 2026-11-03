@@ -693,6 +693,20 @@ pub struct TuiUi<B: Backend> {
     /// ends. Elapsed is a *measurement* the renderer owns (it is the clock holder); token counts
     /// are the runner's to push.
     turn_started: Mutex<Option<Instant>>,
+    /// A per-instance elapsed pin in milliseconds, **test builds only** (#437). The clock is the
+    /// renderer's own (`turn_started` + the wall clock), which makes "six minutes passed" cost six
+    /// minutes in a test — and [`ELAPSED_ENV`] cannot help there because it is PROCESS-global, so a
+    /// parallel test's frame would show this test's figure (#437's regression test needs both a
+    /// long turn and isolation from its neighbours). Setting this overrides the wall clock for this
+    /// renderer alone; it is compiled out of the shipped binary.
+    #[cfg(test)]
+    elapsed_pin: Mutex<Option<u64>>,
+    /// #437: tool calls executing right now, counted from `ToolCallStarted`/`ToolCallFinished`.
+    /// A foreground command produces **no** other event while it runs, so the row's verb said what
+    /// the idle model was doing (`Thinking… 50m36s`, frozen for six minutes) and the elapsed
+    /// column could not be recomputed — nothing redrew. `0` is every ordinary frame; a non-zero
+    /// count is what makes the row name the command and what lets the driver's tick keep it live.
+    tools_in_flight: Mutex<usize>,
     /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
     /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
     /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
@@ -880,6 +894,9 @@ impl<B: Backend> TuiUi<B> {
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
+            #[cfg(test)]
+            elapsed_pin: Mutex::new(None),
+            tools_in_flight: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
@@ -1133,6 +1150,27 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #437: repaint the live row from its own clock, with no state change.
+    ///
+    /// The renderer owns no timer by design — a frame is painted on the event that changed it — but
+    /// a **foreground command** emits nothing between `ToolCallStarted` and `ToolCallFinished`, so
+    /// during the one case the operator most wants a clock (a long build) nothing redrew and the
+    /// row read `Thinking… 50m36s` for six minutes. The runner's turn loop calls this on a tick
+    /// while a call is in flight, which is the only state that is silent by nature. Two frames are
+    /// byte-identical when the elapsed cell has not moved a whole step, so an idle tick costs a
+    /// diff and paints nothing.
+    pub fn tick(&self) {
+        self.draw();
+    }
+
+    /// #437: is a tool call executing right now? The runner's turn loop reads this to decide
+    /// whether the silent state it is in is the one that owes the clock a redraw — a foreground
+    /// command is silent by nature, while a streaming model keeps its own frames coming.
+    #[must_use]
+    pub fn tool_in_flight(&self) -> bool {
+        *self.tools_in_flight.lock().unwrap() > 0
+    }
+
     /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
     /// paint the payload's `context_window.used_percentage`. The runner sets it once at session
     /// start — only it knows the declared window (`JACK_CONTEXT_WINDOW` → `AgentConfig`). `None`
@@ -1166,10 +1204,21 @@ impl<B: Backend> TuiUi<B> {
     /// Milliseconds since the live turn started, on the same clock `draw` refreshes `elapsed_ms`
     /// from — `0` when no turn is in flight.
     fn turn_elapsed_ms(&self) -> u64 {
-        let pinned = pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref());
+        let pinned = self.elapsed_now();
         self.turn_started.lock().unwrap().map_or(0, |started| {
             pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
         })
+    }
+
+    /// The elapsed figure this renderer should draw (#437): the per-instance test pin when one is
+    /// set, else the harness's process-global [`ELAPSED_ENV`], else `None` (read the real clock).
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn elapsed_now(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(ms) = *self.elapsed_pin.lock().unwrap() {
+            return Some(ms);
+        }
+        pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref())
     }
 
     /// #295-U2 stall cue: record that a new token arrived for `turn` (a streamed delta), or that
@@ -3726,10 +3775,10 @@ impl<B: Backend> TuiUi<B> {
                         if let Some(started) = turn_started {
                             // A capture harness can pin the origin (#319): the spinner frame is
                             // `elapsed_ms / 120`, so the header pin alone would leave the frame
-                            // wall-clock dependent.
-                            metrics.elapsed_ms =
-                                pinned_elapsed(std::env::var(ELAPSED_ENV).ok().as_deref())
-                                    .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                            // wall-clock dependent. A test's per-instance pin wins over it (#437).
+                            metrics.elapsed_ms = self
+                                .elapsed_now()
+                                .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         }
                         // #295 U4: the interrupt key comes from the live keymap, like the idle
                         // hints. No background-work COUNT is drawn on the status row: the count is
@@ -3740,7 +3789,11 @@ impl<B: Backend> TuiUi<B> {
                         // #373: a sub-agent running for this turn IS observable — its spawn and
                         // every tool call arrive as `AgentStarted`/`AgentToolCall` — so the row
                         // names the child and its live count. A wait with no child has none.
+                        // #437: a call in flight renames the verb (`Running…`, stable for the
+                        // whole call) and explains the executor's silence to the stall cue.
+                        let tool_running = *self.tools_in_flight.lock().unwrap() > 0;
                         Row::working(turn, metrics, interrupt.as_deref())
+                            .with_tool_running(tool_running)
                             .with_waiting(self.waiting_on())
                     }
                     None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
@@ -4960,6 +5013,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.set_status(String::new());
                 *self.working.lock().unwrap() = Some((turn, TurnMetrics::default()));
                 *self.turn_started.lock().unwrap() = Some(Instant::now());
+                // #437: a new turn starts with no call in flight. A previous turn that ended
+                // without its finish events (a cancel) must not rename THIS turn's verb.
+                *self.tools_in_flight.lock().unwrap() = 0;
                 // #370: the tree is a liveness cue for THIS turn. A finished child's row would
                 // otherwise sit in the pane for the rest of the session, reappearing beside every
                 // later spawn — the row that showed an hours-old "elapsed".
@@ -5114,13 +5170,24 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.card_start(&call_id, &name, &input);
                 self.seal_assistant_block();
             }
-            UiEvent::ToolCallStarted { .. } => {}
+            // #437: a call is EXECUTING — the model is not. The row names the command for the
+            // call's whole duration; the count is what the draw reads, so a nested/multiple call
+            // keeps the verb until the last one finishes.
+            UiEvent::ToolCallStarted { .. } => {
+                *self.tools_in_flight.lock().unwrap() += 1;
+            }
             UiEvent::ToolOutputDelta { call_id, chunk } => {
                 self.card_delta(&call_id, &chunk);
             }
             UiEvent::ToolCallFinished {
                 call_id, outcome, ..
             } => {
+                // #437: the call returned, so the row goes back to the turn's own verb. Saturating:
+                // a finish for a call this renderer never saw start (a replayed transcript, a
+                // denied-before-start call) must not wrap the counter and pin `Running…` forever.
+                let mut in_flight = self.tools_in_flight.lock().unwrap();
+                *in_flight = in_flight.saturating_sub(1);
+                drop(in_flight);
                 self.seal_thinking_block();
                 self.card_finish(&call_id, &outcome);
                 self.seal_assistant_block();
@@ -5285,6 +5352,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // to the idle hints, then show the stop label as precedence when there is one.
                 *self.working.lock().unwrap() = None;
                 *self.turn_started.lock().unwrap() = None;
+                // #437: a turn's end closes its counters. A cancelled call may never deliver its
+                // `ToolCallFinished`, and a stale count would rename the NEXT turn's verb.
+                *self.tools_in_flight.lock().unwrap() = 0;
                 // #290: the specific cause wins over the generic label — a failed turn must say
                 // WHY, not just "failed". Both are plain English; the wire spelling (`end_turn`,
                 // …) is never drawn (#145), and a normal end renders an empty line.
@@ -5311,6 +5381,8 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 {
                     *working = None;
                     *self.turn_started.lock().unwrap() = None;
+                    // #437: the settle closes this turn's call counters too — see `TurnFinished`.
+                    *self.tools_in_flight.lock().unwrap() = 0;
                 }
             }
             UiEvent::RunResult { .. } => {}
@@ -5404,6 +5476,14 @@ mod tests {
     /// directly (the generic `Backend` trait exposes no `buffer()`; the concrete one does).
     fn frame(ui: &TuiUi<TestBackend>) -> String {
         ui.draw();
+        let term = ui.terminal.lock().unwrap();
+        buffer_text(term.backend().buffer())
+    }
+
+    /// What the renderer **last painted**, without painting again (#437). `frame` draws first, so
+    /// it can never distinguish "the last event repainted the row" from "this read did"; a redraw
+    /// that only happens because the assertion asked for it would prove nothing.
+    fn painted(ui: &TuiUi<TestBackend>) -> String {
         let term = ui.terminal.lock().unwrap();
         buffer_text(term.backend().buffer())
     }
@@ -7401,11 +7481,112 @@ mod tests {
         );
     }
 
+    /// #437 — a foreground command must keep the clock counting and the verb honest.
+    ///
+    /// The defect: a foreground Bash emits NOTHING between `ToolCallStarted` and
+    /// `ToolCallFinished`, and the renderer is event-driven (it owns no timer), so the row was
+    /// repainted only when the command returned. The field log is `Thinking… 50m36s` unchanged for
+    /// six minutes over a live child: the elapsed cell never recomputed, and the verb — chosen once
+    /// per turn from the turn id — described a model that was in fact idle.
+    ///
+    /// Deterministic, no sleeps, and isolated: the test drives the renderer's OWN clock pin
+    /// (`elapsed_pin`, compiled into test builds only) rather than the process-global
+    /// [`ELAPSED_ENV`], so a parallel test's frame cannot show this test's figure. The assertion
+    /// reads the frame the renderer ACTUALLY painted (`painted`, not `frame`), so a redraw caused
+    /// only by the assertion cannot mask a frozen row.
+    ///
+    /// Why it fails on the pre-fix code — the two halves fail for two independent reasons, so
+    /// reverting either alone still reds the test:
+    ///
+    /// * Verb: `UiEvent::ToolCallStarted` was the no-op arm `ToolCallStarted { .. } => {}`, so no
+    ///   state recorded that a call was executing. `Row::working` drew `spinner_verb(1)`, which is
+    ///   `Thinking`, for the whole turn. The first assertion fails: `Running…` is absent and the
+    ///   negated one fails too, because the painted row DOES contain `Thinking…`.
+    /// * Clock: `elapsed_ms` was refreshed only inside `draw()`, and a foreground command emits no
+    ///   event between start and finish — so the only draw between them was `ToolCallStarted`'s
+    ///   own. With `tick()` a no-op (or absent), the buffer `painted` reads still holds that
+    ///   frame, i.e. `50m36s`; the per-tick assertion `must read 50m37s` fails on the first tick
+    ///   because the cell never moved. That is the freeze the issue reports, reproduced.
+    #[tokio::test]
+    async fn a_foreground_command_keeps_the_clock_and_names_the_command() {
+        let ui = TuiUi::new(TestBackend::new(70, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // `spinner_verb(1)` is "Thinking" — the exact verb the issue saw over a live child. The
+        // pin starts at the issue's own `50m36s`.
+        *ui.elapsed_pin.lock().unwrap() = Some(3_036_000);
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "fg-1".into(),
+        })
+        .await;
+
+        // The command is running: the row names it, not the model.
+        let running = painted(&ui);
+        assert!(
+            running.contains("Running\u{2026}"),
+            "a foreground command must be named as running: \n{running}"
+        );
+        assert!(
+            !running.contains("Thinking\u{2026}"),
+            "the model is not thinking while its command runs: \n{running}"
+        );
+
+        // Several ticks later the elapsed column has ADVANCED. Each tick moves the pin and
+        // repaints exactly as the driver's turn loop does — with no `ToolCallFinished` in between,
+        // which is the whole point of the issue. Each expected label is one whole second later, so
+        // the assertion is that the CELL MOVED on every tick, not merely that some later frame
+        // differs from the frozen one.
+        let mut seen = Vec::new();
+        for (ms, label) in [
+            (3_037_500u64, "50m37s"),
+            (3_039_000, "50m39s"),
+            (3_120_000, "52m00s"),
+        ] {
+            *ui.elapsed_pin.lock().unwrap() = Some(ms);
+            ui.tick();
+            let painted = painted(&ui);
+            assert!(
+                painted.contains(label),
+                "at {ms} ms the elapsed cell must read {label}: \n{painted}"
+            );
+            seen.push(painted);
+        }
+        let last = seen.last().unwrap();
+        assert!(
+            !last.contains("50m36s"),
+            "the frozen 50m36s figure must have moved: \n{last}"
+        );
+        // The verb did NOT flicker back to the per-turn one during any tick (T-32 stability, kept).
+        for (i, f) in seen.iter().enumerate() {
+            assert!(
+                f.contains("Running\u{2026}") && !f.contains("Thinking\u{2026}"),
+                "tick {i} must stay on the tool verb: \n{f}"
+            );
+        }
+
+        // The command returns: the turn's own verb is restored.
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "fg-1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "done".into(),
+                data: None,
+            },
+        })
+        .await;
+        let done = painted(&ui);
+        assert!(
+            done.contains("Thinking\u{2026}"),
+            "the turn's own verb returns once the command finished: \n{done}"
+        );
+        assert!(
+            !ui.tool_in_flight(),
+            "no call is in flight after the finish"
+        );
+    }
+
     /// #12 grid 1/idle — the bottom row's three states, in precedence order. Idle draws the keymap
     /// hints (never the working row); a turn in flight draws `Row::working`; once a stop label is
     /// set (TurnFinished) it wins over the row. A pushed token count is drawn from the SAME clock as
-    /// the elapsed column, so the row can say `N tok` and `tok/s` without contradicting itself.
-    #[tokio::test]
+    /// the elapsed column, so the row can say `N tok` and `tok/s` without contradicting itself.    #[tokio::test]
     async fn status_row_is_idle_then_working_then_the_stop_label() {
         let ui = TuiUi::new(TestBackend::new(70, 8));
         // Idle: the key hints (from `composer_hints`), never a spinner verb.

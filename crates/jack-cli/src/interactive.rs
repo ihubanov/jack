@@ -1750,9 +1750,30 @@ pub async fn run_interactive(
                     tokio::sync::oneshot::Sender<jack_tui::QuestionOutcome>,
                 > = None;
                 turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                // #437: the in-turn clock. A foreground command emits NOTHING between
+                // `ToolCallStarted` and `ToolCallFinished` — the renderer is event-driven and owns
+                // no timer, so the live row's elapsed column froze (`Thinking… 50m36s` for six
+                // minutes over a live child) and the verb described the idle model. This interval
+                // is the one redraw the loop owes an otherwise-silent state. It is a fixed step
+                // because the thing it must show is TIME, not an event: the elapsed cell is
+                // whole seconds and the spinner steps every 120 ms, so a 100 ms tick repaints at
+                // most one visible step while never letting the clock lag the real second.
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+                // The first tick of a fresh interval is immediate; consume it so the loop's first
+                // pass does not paint an extra frame the turn's own `TurnStarted` already drew.
+                ticker.tick().await;
                 let outcome = loop {
                     tokio::select! {
                         finished = done_rx.recv() => break finished,
+                        // #437: repaint the live row from its own clock. The renderer draws a
+                        // byte-identical frame when nothing moved, so this is a diff, not a flood.
+                        // Asked only while a call is in flight: that is the silent state the tick
+                        // exists for, so a streaming model keeps exactly the frames it had.
+                        _ = ticker.tick() => {
+                            if ui.tool_in_flight() {
+                                ui.tick();
+                            }
+                        }
                         ev = ui_rx.recv() => {
                             if let Some(event) = ev {
                                 // T-19: batch the burst. Drain everything already queued and merge
