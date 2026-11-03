@@ -3873,9 +3873,11 @@ impl SharedWriter {
     fn commit(&self) -> std::io::Result<()> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.defer = false;
-        if !state.buf.is_empty() {
-            std::io::Write::write_all(&mut state.out, &state.buf)?;
-            state.buf.clear();
+        // `take` the buffer: the write needs `state.out` mutably, and borrowing another field of
+        // the same `MutexGuard` alongside it (through `Deref`) is not a disjoint-field borrow.
+        let buf = std::mem::take(&mut state.buf);
+        if !buf.is_empty() {
+            std::io::Write::write_all(&mut state.out, &buf)?;
         }
         std::io::Write::flush(&mut state.out)
     }
