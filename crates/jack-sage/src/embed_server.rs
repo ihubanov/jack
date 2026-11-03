@@ -75,10 +75,26 @@ pub const CPU_LAYERS: &str = "0";
 /// `-c` for every tier: the context the server allocates. `llama-server` defaults to 32768,
 /// which no 2 GB GPU can hold — the operator's MX130 run failed with
 /// `ErrorOutOfDeviceMemory` before the model answered. The 2026-10-28 hand run fit the model
-/// and the server at `-c 2048` in 1,948 MiB. An embedding request is one short text; nothing
-/// here needs a large window, and `-b`/`-ub` keep their defaults (2048/512), which are `<=`
-/// this value, so they need no matching flag.
-pub const CONTEXT_SIZE: &str = "2048";
+/// and the server at `-c 2048` in 1,948 MiB. An embedding request is one short text, so this
+/// window is a MEMORY bound, not a capability: 512 tokens (roughly 2,000 characters) covers
+/// the recall queries and memory statements this server embeds. A longer input is **truncated**
+/// to this many tokens by `llama-server` (it logs `truncated = N`); it is never silently widened.
+///
+/// Measured on the Jetson (2026-11-03, pinned `gte-Qwen2-1.5B-instruct-Q8_0`, CPU `-ngl 0`):
+/// 2048→512 with the batch pinned reclaimed ~47 MB of resident memory on a build without the
+/// ARM weight-repack copy. With `--repack` on (the ARM default) that 1.5 GB copy dominates and
+/// the delta is inside run-to-run noise — the ~2 GB floor is the Q8_0 weights themselves.
+pub const CONTEXT_SIZE: &str = "512";
+
+/// `-b` for every tier: the logical batch. `llama-server` forces `n_batch == n_ubatch` for an
+/// `--embedding` server (on the 2048 default it logged `setting n_batch = n_ubatch = 512`), so
+/// pin it to the context instead of relying on that override. One request is one text; a logical
+/// batch larger than the context is a budget nothing can use.
+pub const BATCH_SIZE: &str = "512";
+
+/// `-ub` for every tier: the physical batch. Equal to [`BATCH_SIZE`] so the launch states the
+/// budget it actually runs rather than depending on the server's silent clamp.
+pub const UBATCH_SIZE: &str = "512";
 
 /// Env override for the `llama-server` binary (wins over the install record).
 pub const BIN_ENV: &str = "JACK_LLAMA_SERVER_BIN";
@@ -629,6 +645,10 @@ fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
         layers.to_string(),
         "-c".to_string(),
         CONTEXT_SIZE.to_string(),
+        "-b".to_string(),
+        BATCH_SIZE.to_string(),
+        "-ub".to_string(),
+        UBATCH_SIZE.to_string(),
     ]
 }
 
@@ -764,7 +784,29 @@ mod tests {
         assert!(joined.contains("-ngl 99"), "{joined}");
         assert!(joined.contains("--model /models/gte.gguf"), "{joined}");
         // The server default is 32768, which OOMs the 2 GB GPU before the first token.
-        assert!(joined.contains("-c 2048"), "{joined}");
+        assert!(joined.contains("-c 512"), "{joined}");
+        // The batch budget is pinned, not left to the server's silent b = ub override (#448).
+        assert!(joined.contains("-b 512"), "{joined}");
+        assert!(joined.contains("-ub 512"), "{joined}");
+    }
+
+    /// The tier must stay a 1536-dim embedding space: a smaller context/batch budget may not
+    /// change the width, and the launch may not fall back to a different model.
+    #[test]
+    fn the_tier_is_a_1536_dim_space_with_a_pinned_budget() {
+        assert_eq!(EMBED_DIM, 1536, "the pinned gte-Qwen2 tier is 1536-dim");
+        assert_eq!(CONTEXT_SIZE, "512");
+        assert_eq!(BATCH_SIZE, "512");
+        assert_eq!(UBATCH_SIZE, "512");
+        let args = launch_args(Path::new("/models/gte.gguf"), EmbedTier::Gpu, 9503);
+        let pos = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag}"))
+        };
+        assert_eq!(args[pos("-c") + 1], CONTEXT_SIZE);
+        assert_eq!(args[pos("-b") + 1], BATCH_SIZE);
+        assert_eq!(args[pos("-ub") + 1], UBATCH_SIZE);
     }
 
     #[test]
@@ -779,8 +821,10 @@ mod tests {
             "{joined}"
         );
         assert!(joined.contains("--pooling last"), "{joined}");
-        // The context bound is a memory bound, not a GPU detail: the CPU arm needs it too.
-        assert!(joined.contains("-c 2048"), "{joined}");
+        // The context/batch bound is a memory bound, not a GPU detail: the CPU arm needs it too.
+        assert!(joined.contains("-c 512"), "{joined}");
+        assert!(joined.contains("-b 512"), "{joined}");
+        assert!(joined.contains("-ub 512"), "{joined}");
     }
 
     #[test]

@@ -181,6 +181,26 @@ skipped this run`), never silent. Pinned by
 `embed_tier_wiring::a_keyword_only_install_never_starts_the_reranker_downloads`; the tier-less
 `rerank_wiring` fixtures pin the other half (status read, adoption, loud report).
 
+### 3.3 The embedding budget (#448)
+
+The local `llama-server` is launched with `-c 512 -b 512 -ub 512` on **every** tier
+(`embed_server::CONTEXT_SIZE` / `BATCH_SIZE` / `UBATCH_SIZE`). The window is a memory bound,
+not a capability: an input longer than 512 tokens is **truncated** to that many by
+`llama-server` (it logs `truncated = N`) — never widened to a different embedding width. The
+pinned `-b`/`-ub` replaces the server's silent `n_batch = n_ubatch` clamp, so the launch states
+the budget it actually runs.
+
+The 1536-dim width is unchanged by this budget (`EMBED_DIM`), and a candidate that answers any
+other width is still rejected. **What the budget does not do:** it does not take the ~2 GB floor
+below ~2 GB — that floor is the pinned `gte-Qwen2-1.5B-instruct-Q8_0` weights. Measured on the
+Jetson (2026-11-03), `-c 2048` → `-c 512` reclaimed ~47 MB on a build without the ARM weight
+repack; with `--repack` on, that copy dominates. A real cut needs `--no-repack` (measured
+3.34→2.06 GB, but +60% embedding latency) or a smaller quantization (a different embedding
+space — a separate decision, not this contract).
+
+Pinned by `embed_server::tests::the_tier_is_a_1536_dim_space_with_a_pinned_budget` and the
+recorded argv in `embed_tier_wiring::the_binary_starts_the_local_server_and_stops_it_with_the_node`.
+
 ---
 
 ## 4. Contract — the TUI visibility
