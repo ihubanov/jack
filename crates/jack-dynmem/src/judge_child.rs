@@ -158,14 +158,45 @@ impl JudgeProvision {
     }
 }
 
-/// The managed config body: the model **only when set** (unset lets the child apply its own/session
-/// default) and the locked release ref when the manifest named one. No model name is ever invented.
+/// The child's Hunch judging mode Jack writes when the managed config names none — or names the
+/// invalid transport word `library` (#454).
 ///
-/// **The `mode` key is not this function's business.** It is the *child's* Hunch judging mode
-/// (`one_token`, `deliberate`), owned by provisioning, and the zipapp maps it straight onto
-/// `HUNCH_MODE`. Jack's own [`crate::JudgeMode`] is the *transport* selection (`http`/`library`) and
-/// shares the name but not the meaning — writing it here replaced `one_token` with `library`, and
-/// the child then answered nothing at all (#443).
+/// **Why an explicit mode, not just a model:** Hunch consults the inherited `HUNCH_MODE` when the
+/// config declares no model, and `library` is not a judging mode at all — every call errors, while
+/// the child's stderr is nulled, so the judge merely looks "unavailable" and fails open. The
+/// config's own `mode` is mapped onto `HUNCH_MODE` by the zipapp, so a config that names a model
+/// AND a valid mode never reaches the inherited value. `one_token` is the mode the bundled-child
+/// contract test and `hunch_e2e` already validate; `auto` merely resolves to it after one extra
+/// unconstrained probe, so it buys nothing here.
+pub const JUDGE_CHILD_MODE: &str = "one_token";
+
+/// Ensure the managed body carries an explicit, valid judging mode (#454). An absent, empty, or
+/// `library` value is replaced with [`JUDGE_CHILD_MODE`]; a valid provisioning choice
+/// (`one_token`, `deliberate`, `auto`, …) is preserved, because the #224 contract keeps behaviour
+/// in the file.
+fn ensure_judging_mode(body: &mut Map<String, Value>) {
+    let valid = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| {
+            let mode = mode.trim();
+            !mode.is_empty() && !mode.eq_ignore_ascii_case("library")
+        });
+    if !valid {
+        body.insert(
+            "mode".to_string(),
+            Value::String(JUDGE_CHILD_MODE.to_string()),
+        );
+    }
+}
+
+/// The managed config body: the model **only when set** (unset lets the child apply its own/session
+/// default), the locked release ref when the manifest named one, and an explicit **judging mode**
+/// (#454). No model name is ever invented.
+///
+/// **The `mode` key is the *child's* Hunch judging mode**, not Jack's transport selection
+/// (`http`/`library`). The zipapp maps it straight onto `HUNCH_MODE`; writing Jack's `library` here
+/// made the child answer nothing at all (#443).
 #[must_use]
 pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Value {
     let mut body = Map::new();
@@ -175,6 +206,7 @@ pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Val
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
     }
+    ensure_judging_mode(&mut body);
     Value::Object(body)
 }
 
@@ -184,9 +216,10 @@ pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Val
 /// own/session default applies. `child_ref` is written when present; when absent the file's
 /// existing value is left alone, so a missing manifest never erases provisioning's lock.
 ///
-/// Every other key is **left alone**, and `mode` in particular: it is the child's Hunch judging
-/// mode, written by provisioning and mapped onto `HUNCH_MODE` by the zipapp. Jack's transport mode
-/// carries the same name but a different meaning, so this writer must never touch it (#443).
+/// Every other key is left alone **except `mode`**: it must always be an explicit, valid *judging*
+/// mode (see [`JUDGE_CHILD_MODE`]), because Hunch otherwise reaches an inherited `HUNCH_MODE` and
+/// the invalid `library` makes every call fail silently (#454). A valid mode provisioning wrote is
+/// preserved; Jack's transport mode carries the same name but a different meaning (#443).
 fn write_managed_config(
     path: &Path,
     model: Option<&str>,
@@ -211,6 +244,7 @@ fn write_managed_config(
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
     }
+    ensure_judging_mode(&mut body);
     let bytes = serde_json::to_vec_pretty(&Value::Object(body)).map_err(std::io::Error::other)?;
     std::fs::write(path, bytes)
 }
@@ -958,10 +992,11 @@ done"#
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #443 (regression, job 152120): a spawn leaves the child's judging mode exactly as
-    /// provisioning wrote it. Jack's `JudgeMode` is the *transport* selection (`http`/`library`) and
-    /// merely shares a name with the managed file's `mode`; the zipapp turns that key into
-    /// `HUNCH_MODE`, so overwriting it with `library` makes the real bundled child answer nothing.
+    /// #443 (regression, job 152120): a spawn never overwrites the child's judging mode with Jack's
+    /// *transport* selection (`http`/`library`). The zipapp turns the managed file's `mode` into
+    /// `HUNCH_MODE`, so writing `library` there makes the real bundled child answer nothing. #454
+    /// makes the writer own a VALID judging mode: a valid provisioning choice is preserved, and the
+    /// invalid `library` is repaired.
     #[test]
     fn a_spawn_never_clobbers_the_child_judging_mode() {
         let dir = temp_dir("mode-file");
@@ -985,14 +1020,125 @@ done"#
             serde_json::from_str(&std::fs::read_to_string(dir.join("managed.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            managed["mode"], "one_token",
-            "the child's judging mode is provisioning's key and must survive a spawn: Jack's \
-             transport mode (`library`) shares the name but not the meaning, and writing it here \
-             makes the real child answer nothing"
+            managed["mode"], JUDGE_CHILD_MODE,
+            "a valid judging mode survives the spawn; Jack's transport mode (`library`) shares the \
+             name but not the meaning and never reaches this key"
         );
         assert_eq!(
             managed["base_url"], "http://127.0.0.1:1",
             "the endpoint provisioning wrote is likewise untouched"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454 primary fix: a managed config that names no mode still gets an EXPLICIT, VALID one, so
+    /// Hunch never falls back to an inherited `HUNCH_MODE`. Proven on the file the spawn rewrote.
+    #[test]
+    fn a_managed_config_without_a_mode_gets_an_explicit_one() {
+        let dir = temp_dir("mode-absent");
+        let child = answering_child(&dir, &dir.join("spawns"));
+        std::fs::write(
+            dir.join("managed.json"),
+            r#"{"base_url":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        assert!(transport
+            .judge(&json!({"turn": "x"}), &checks(), None, ANSWER_CEILING_MS)
+            .is_some());
+        let managed: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("managed.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            managed["mode"], JUDGE_CHILD_MODE,
+            "the config must name an explicit judging mode (#454)"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454 primary fix: the invalid transport word `library` in the managed file (the #443 trap)
+    /// is repaired to a valid judging mode before the child ever reads it.
+    #[test]
+    fn the_invalid_library_mode_is_repaired() {
+        let dir = temp_dir("mode-library");
+        let child = answering_child(&dir, &dir.join("spawns"));
+        std::fs::write(
+            dir.join("managed.json"),
+            r#"{"base_url":"http://127.0.0.1:1","mode":"library"}"#,
+        )
+        .unwrap();
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        assert!(transport
+            .judge(&json!({"turn": "x"}), &checks(), None, ANSWER_CEILING_MS)
+            .is_some());
+        let managed: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("managed.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            managed["mode"], JUDGE_CHILD_MODE,
+            "`library` is not a judging mode: it must be replaced, not carried (#454)"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454 startup smoke, success arm: one real round-trip through the child reports Available and
+    /// logs the verdict on Jack's sink.
+    #[test]
+    fn the_startup_smoke_reports_an_answering_child_as_available() {
+        let dir = temp_dir("smoke-ok");
+        let sink = dir.join("debug.log");
+        // The smoke asks check id `smoke`; answer that id (the shared helper answers pin/switch).
+        let child = child_script(
+            &dir,
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"smoke\":{\"p_yes\":0.9}}}}"
+done"#,
+        );
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let health = crate::thread_judge::startup_smoke(&transport, Some(&sink), ANSWER_CEILING_MS);
+        assert_eq!(
+            health,
+            crate::thread_judge::JudgeHealth::Available,
+            "the smoke asks one known yes/no and the child answers it"
+        );
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("startup smoke: judge AVAILABLE"),
+            "a successful smoke is legible on Jack's sink: {log}"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454 startup smoke, failure arm: a dead child must be reported UNAVAILABLE **loudly** on
+    /// Jack's own sink — never a silent fail-open. The child's own stderr is nulled, so the sink is
+    /// the only witness the smoke can leave.
+    #[test]
+    fn the_startup_smoke_reports_a_dead_child_as_unavailable_and_loud() {
+        let dir = temp_dir("smoke-dead");
+        let sink = dir.join("debug.log");
+        // It spawns, then exits without answering: the transport's read sees EOF.
+        let child = child_script(&dir, "exit 0");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let health = crate::thread_judge::startup_smoke(&transport, Some(&sink), ANSWER_CEILING_MS);
+        match &health {
+            crate::thread_judge::JudgeHealth::Unavailable(reason) => {
+                assert!(!reason.is_empty(), "the verdict carries its reason")
+            }
+            other => panic!("a dead child must report Unavailable, got {other:?}"),
+        }
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("STARTUP SMOKE FAILED"),
+            "the failure must be LOUD, not silent: {log}"
+        );
+        assert!(
+            log.contains("UNAVAILABLE"),
+            "the line must name the judge unavailable: {log}"
         );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
