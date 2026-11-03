@@ -352,7 +352,12 @@ impl LibraryTransport {
             self.emit(&format!("spawn: config-write failed: {err}"));
             return None;
         }
+        // #454: `HUNCH_MODE` is Hunch's OWN judging mode, not a Jack knob. A deployment such as
+        // `jack-local` may export it for its own Hunch use; that value must never leak into this
+        // child. Provisioning's managed-config `mode`, when present, still governs — the zipapp
+        // sets `HUNCH_MODE` from that file after this scrub.
         let mut child = match Command::new(child_path)
+            .env_remove("HUNCH_MODE")
             .arg("--config")
             .arg(config_path)
             .stdin(Stdio::piped())
@@ -990,6 +995,43 @@ done"#
             "the endpoint provisioning wrote is likewise untouched"
         );
         drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #454: a `jack-local` deployment exports `HUNCH_MODE=library` for its OWN Hunch use. The
+    /// parent's value must not leak into Jack's judge child: the spawn scrubs it, and the child
+    /// answers on its own (managed-config / default) mode. Asserted on what the CHILD observed,
+    /// not on a constant.
+    #[test]
+    fn a_parent_hunch_mode_never_reaches_the_judge_child() {
+        let dir = temp_dir("foreign-mode");
+        let seen = dir.join("child-mode");
+        let body = r#"printf '%s' "${HUNCH_MODE-unset}" > '__SEEN__'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+            .replace("__SEEN__", &seen.display().to_string());
+        let child = child_script(&dir, &body);
+
+        // Export the foreign value the trap names for the duration of the spawn, then restore.
+        // After #454 no Jack code reads `HUNCH_MODE`, so this write cannot steer a peer test.
+        let previous = std::env::var_os("HUNCH_MODE");
+        std::env::set_var("HUNCH_MODE", "library");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let verdict = transport.judge(&json!({"turn": "x"}), &checks(), None, ANSWER_CEILING_MS);
+        match previous {
+            Some(value) => std::env::set_var("HUNCH_MODE", value),
+            None => std::env::remove_var("HUNCH_MODE"),
+        }
+        let observed = std::fs::read_to_string(&seen).unwrap_or_default();
+        drop(transport);
+
+        assert!(verdict.is_some(), "the child must still answer");
+        assert_eq!(
+            observed, "unset",
+            "a parent-exported HUNCH_MODE must not leak into the judge child (#454)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

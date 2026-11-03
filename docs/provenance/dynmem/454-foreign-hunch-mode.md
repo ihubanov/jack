@@ -1,0 +1,14 @@
+# Provenance — dynmem — a foreign `HUNCH_MODE` never selects or reaches Jack's judge (#454)
+
+**Jack's own design, established by reading Jack's own tree and by unit tests.** Nothing here is
+ported or observed from the reference CLI. The defect is operator-reported at #454: `jack-local`
+deployments legitimately export `HUNCH_MODE=library` for their own Hunch use, and Jack's judge read
+that foreign key as its own transport selection, silently switching to (and, unprovisioned,
+disabling) the library transport — the #443 trap resurfacing. **Compiled in CI only — this host
+never compiles.**
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-02 | **Jack's judge reads only Jack's own transport key.** `JUDGE_MODE_KEYS` is `["JACK_JUDGE_MODE"]`; `HUNCH_MODE` is Hunch's own judging mode (`one_token`/`deliberate`) and is never consulted as a Jack transport choice, under any alias. With only the foreign key exported, `judge_config_with` resolves `JudgeMode::Http` and reports `mode_explicit = false`; Jack's own key still wins beside a contradictory foreign value. | Read at the branch point in `crates/jack-dynmem/src/judge.rs` (`JUDGE_MODE_KEYS`, `judge_config_with`) and graded by `judge::tests::a_foreign_hunch_mode_never_selects_jacks_transport`, which models an environment exporting only `HUNCH_MODE=library` through the real resolver. That test is red before the fix (the export selected `Library`) and green after. | — (unit fixture) | `crates/jack-dynmem/src/judge.rs` |
+| 2026-11-02 | **A parent-exported `HUNCH_MODE` never reaches the judge child.** The child spawn removes `HUNCH_MODE` from the inherited environment (`.env_remove`) before `exec`; provisioning's managed-config `mode`, when present, still governs because the zipapp writes `HUNCH_MODE` from that file after the scrub. **Why:** the child is Hunch, whose mode is provisioning's key in the managed file — not a value the session's parent chose. | Read in `crates/jack-dynmem/src/judge_child.rs` (`LibraryTransport::spawn`) and graded by `judge_child::tests::a_parent_hunch_mode_never_reaches_the_judge_child`, which exports `HUNCH_MODE=library` in the process environment, spawns the fake child, and asserts what the CHILD observed (`unset`) while the judge still answers. That test is red before the fix (the child observed `library`). | — (unit fixture) | `crates/jack-dynmem/src/judge_child.rs` |
+| 2026-11-02 | **The release lock no longer carries the foreign key.** `bundle.lock` drops the dangling `HUNCH_MODE=library` row; the lock pins the Hunch release (`HUNCH_TAG`/`HUNCH_SHA`/`HUNCH_REQUIRED`) and Hunch's mode stays where the #224 contract puts it — in the installed managed config file. Nothing reads `HUNCH_MODE` from the lock (read `ops/bundle-pin-check.sh`, `ops/sage-bundle-gate.sh`, `ops/release.sh`). | Read `bundle.lock` and its consumers in `ops/`; no consumer resolves `HUNCH_MODE`. | — (config artifact) | `bundle.lock` |
