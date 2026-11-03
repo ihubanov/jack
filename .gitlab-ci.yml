@@ -2145,6 +2145,10 @@ build:
 #     even when a newer main commit lands — the same artifact-chain reason as the build gates.
 #     An evidence run that really wants the measurement sets `JUDGE_QUALIFY=1`; nothing else gets
 #     a row it never wanted.
+# MEASURED against this definition (2026-11-03): the change's own MR pipeline p8334 created
+# `judge-qualify` and NO release job; api p8336 (no variable) created NO judge row at all; api
+# p8337 (`JUDGE_QUALIFY=1`) created `judge-qualify-release`. Both api rows were canceled before
+# they could claim the lock.
 # `rules` are composed from the per-rule anchors (`*release-inputs-rule-*`), never a copied
 # 45-path `changes:` list (#204/#2220); both jobs see exactly `build`'s own scope.
 .judge-qualify:
