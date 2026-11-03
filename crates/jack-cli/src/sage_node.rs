@@ -1648,7 +1648,7 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        let embed_record = start_embed();
+        let embed_record = start_embed(&home);
         embed_up = embed_tier_answered(embed_record.as_ref());
         if let Err(e) = start_locked(&home) {
             // The node never came up: do not leave its embedder running unattached.
@@ -1778,9 +1778,13 @@ const EMBED_KEY: &str = "embed";
 ///
 /// Both halves matter. The gate switch defaults ON everywhere, so the switch alone claimed a
 /// yield on the darwin bundle — which ships no judge, serves no embedding tier, and hung the turn
-/// to its 300 s kill (job 155484). [`judge_server::managed_runtime_present`] is the measurement
-/// that keeps the claim true. With no judge (or with the gate disabled) the shipped GPU → CPU
-/// order is unchanged, and on a device with no GPU the CPU tier wins as it always did.
+/// to its 300 s kill (job 155484). [`judge_server::managed_judge_installed`] is the measurement
+/// that keeps the claim true: SAGE's own on-disk record under this device's home, readable
+/// *before* the node starts. A loopback listener cannot be that signal — on a fresh start the
+/// embedder is chosen before Jack's node starts SAGE's Ollama, so a probe always saw nothing and
+/// the embedder kept the card even with the judge installed (the operator's 2026-11-03 retest of
+/// `c7ac5723`). With no judge (or with the gate disabled) the shipped GPU → CPU order is
+/// unchanged, and on a device with no GPU the CPU tier wins as it always did.
 fn embed_order(judge_configured: bool, judge_present: bool) -> LocalOrder {
     if judge_configured && judge_present {
         LocalOrder::CpuOnly
@@ -1821,7 +1825,7 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
-/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no *present* judge
+/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no installed judge
 /// shares the card, else **CPU only** so SAGE's managed memory judge owns the GPU (#448), then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
 /// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
@@ -1829,16 +1833,19 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// what lets later attachers join the same tier and the last attacher stop the same server, which
 /// is why the caller writes it once the node has written its own file.
 ///
+/// `home` is this device's SAGE data root: the judge measurement is its managed engine + pinned
+/// model, never a host-global listener (see [`embed_order`]).
+///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
-fn start_embed() -> Option<serde_json::Value> {
+fn start_embed(home: &Path) -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
     match start_tiered_with(
         embed_order(
             judge_server::gate_enabled(),
-            judge_server::managed_runtime_present(),
+            judge_server::managed_judge_installed(home),
         ),
         remote,
         &HttpProbe,
@@ -3656,8 +3663,12 @@ mod tests {
         assert!(rec["pid"].is_null());
     }
 
-    /// #448: the managed memory judge owns the card only when it is configured **and present**;
+    /// #448: the managed memory judge owns the card only when it is configured **and installed**;
     /// with no judge, or with the gate disabled, the shipped GPU → CPU order is unchanged.
+    ///
+    /// "Installed" is [`judge_server::managed_judge_installed`]: the engine + pinned model under
+    /// this device's SAGE home. It must be readable before the node starts (the embedder is chosen
+    /// first), which a loopback probe of SAGE's not-yet-started Ollama never was (#448 retest).
     ///
     /// The darwin bundle is the second row: the gate defaults ON there but no judge ships and no
     /// managed Ollama exists, so "configured" alone claimed a yield the device could not honour

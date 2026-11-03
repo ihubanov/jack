@@ -25,6 +25,7 @@
 //! still disable it per device with `JACK_SAGE_MEMORY_GATE=off`.
 
 use serde_json::Value;
+use std::path::Path;
 
 /// The switch that controls the memory gate. Default **on**: tasks never reach the judge (they
 /// live in Jack's local store) and lifecycle observations are filtered before write, so the only
@@ -61,37 +62,76 @@ pub const OLLAMA_START_PATH: &str = "/v1/dashboard/embeddings/start-ollama";
 /// The node's own health report; `memory_gate.enabled` is the witness [`gate_report`] reads.
 pub const HEALTH_PATH: &str = "/v1/dashboard/health";
 
-/// The loopback address SAGE's **managed Ollama** listens on. SAGE owns the runtime; Jack only
-/// asks whether anything is there.
-pub const OLLAMA_ADDR: &str = "127.0.0.1:11434";
+/// The directory, under the SAGE home, SAGE installs its managed Ollama runtime into.
+const MANAGED_ENGINE_DIR: &str = "ollama";
 
-/// How long [`managed_runtime_present_at`] waits for the accept. A loopback connect either lands
-/// immediately or the endpoint is not there; the bound only keeps a wedged host from stalling
-/// node start.
-const PRESENCE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// The model store SAGE serves the managed runtime from (`OLLAMA_MODELS`).
+const MANAGED_MODEL_DIR: &str = "ollama-models";
 
-/// Whether SAGE's managed judge runtime is **actually present** on this device (#448).
+/// The managed runtime's engine binary name inside [`MANAGED_ENGINE_DIR`]`/bin`.
+const MANAGED_ENGINE_BIN: &str = "ollama";
+
+/// How deep the model-manifest scan walks. SAGE/Ollama lay a manifest out as
+/// `manifests/<registry>/<namespace>/<name>/<tag>`; five levels covers that with headroom.
+const MANIFEST_SCAN_DEPTH: usize = 8;
+
+/// Whether SAGE's managed judge is **installed** under the SAGE home this device uses (#448).
 ///
 /// [`gate_enabled`] is a switch, not evidence: it defaults ON everywhere, including a bundled
 /// darwin node that ships no judge and a fresh device where SAGE has not installed Ollama yet.
-/// The judge lives in the one managed Ollama on loopback ([`OLLAMA_ADDR`]), so a listener there
-/// is the only thing this process can measure before the node starts. Absence is the honest
-/// answer for "no judge can run here", and the caller then leaves the shipped GPU order alone
-/// instead of claiming a yield (#448: the darwin bundle has no judge, yet the embedder logged
-/// "gpu: yielded to the managed memory judge" — job 155484).
+/// The honest measurement is the node's own on-disk record — the managed engine binary and the
+/// pinned judge model — both persisted under `<SAGE_HOME>` *before any node starts*. A live
+/// listener on `127.0.0.1:11434` cannot be that signal: on a fresh start the embedder is chosen
+/// before Jack's node starts SAGE's Ollama, so the probe always saw nothing and the embedder kept
+/// the card even with the judge installed (the operator's 2026-11-03 laptop retest of
+/// `c7ac5723`). Reading the home also keeps the answer per device: tests get their own scratch
+/// home instead of whatever the CI host happens to listen on.
+///
+/// Both halves are required: an engine with no judge model can never serve the gate, and a model
+/// with no engine cannot run.
 #[must_use]
-pub fn managed_runtime_present() -> bool {
-    managed_runtime_present_at(OLLAMA_ADDR)
+pub fn managed_judge_installed(home: &Path) -> bool {
+    managed_engine_installed(home) && judge_model_installed(home)
 }
 
-/// [`managed_runtime_present`] against an explicit address, so the probe is a test rather than an
-/// assumption about the host.
-#[must_use]
-pub fn managed_runtime_present_at(addr: &str) -> bool {
-    use std::net::{SocketAddr, TcpStream};
-    addr.parse::<SocketAddr>()
-        .ok()
-        .is_some_and(|sock| TcpStream::connect_timeout(&sock, PRESENCE_PROBE_TIMEOUT).is_ok())
+/// The managed runtime's engine binary is present under `home`.
+fn managed_engine_installed(home: &Path) -> bool {
+    let bin = home.join(MANAGED_ENGINE_DIR).join("bin");
+    bin.join(MANAGED_ENGINE_BIN).is_file()
+        || bin.join(format!("{MANAGED_ENGINE_BIN}.exe")).is_file()
+}
+
+/// SAGE's pinned judge model ([`JUDGE_MODEL`]) is present in the managed model store.
+fn judge_model_installed(home: &Path) -> bool {
+    let Some((name, tag)) = JUDGE_MODEL.split_once(':') else {
+        return false;
+    };
+    let manifests = home.join(MANAGED_MODEL_DIR).join("manifests");
+    manifest_named(&manifests, &Path::new(name).join(tag), 0)
+}
+
+/// A bounded walk for a manifest file whose path ends with `suffix` (`<name>/<tag>`).
+///
+/// The registry/namespace prefix is SAGE's and may change between builds, so only the pinned
+/// model's own tail is fixed.
+fn manifest_named(dir: &Path, suffix: &Path, depth: usize) -> bool {
+    if depth > MANIFEST_SCAN_DEPTH {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if manifest_named(&path, suffix, depth + 1) {
+                return true;
+            }
+        } else if path.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the memory gate is enabled for this process. Default **on**.
@@ -194,26 +234,64 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #448: presence is a MEASUREMENT, not the switch. A bound listener on the Ollama address is
-    /// "present"; a port with nothing behind it is "absent". The darwin bundle answered absent
-    /// while the gate defaulted on, which is exactly the case the old code misread as a yield.
+    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// A private SAGE home for one test — never the host's own home, never a shared path.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jack-judge-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch home");
+        dir
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create a scratch dir");
+        }
+        std::fs::write(path, b"stub").expect("write a scratch file");
+    }
+
+    /// #448: the judge is measured from the SAGE home, not from a host-global listener. A home
+    /// with the managed engine but no judge model cannot run the gate; a home with neither is the
+    /// darwin/fresh-device shape the gate's default-on switch must not turn into a yield claim.
     #[test]
-    fn the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
-        let addr = listener.local_addr().expect("listener address").to_string();
+    fn the_managed_judge_is_installed_only_when_the_engine_and_its_model_are_under_the_home() {
+        let home = scratch("judge-installed");
         assert!(
-            managed_runtime_present_at(&addr),
-            "a bound listener at {addr} is a present runtime"
+            !managed_judge_installed(&home),
+            "an empty home has no managed judge"
         );
-        drop(listener);
+
+        write_file(&home.join(MANAGED_ENGINE_DIR).join("bin").join("ollama"));
         assert!(
-            !managed_runtime_present_at(&addr),
-            "after the listener closes, {addr} must read as absent"
+            !managed_judge_installed(&home),
+            "an engine with no judge model can never serve the gate"
         );
+
+        let (name, tag) = JUDGE_MODEL
+            .split_once(':')
+            .expect("JUDGE_MODEL names a tag");
+        let manifest = home
+            .join(MANAGED_MODEL_DIR)
+            .join("manifests")
+            .join("test-registry")
+            .join("library")
+            .join(name)
+            .join(tag);
+        write_file(&manifest);
         assert!(
-            !managed_runtime_present_at("not-an-address"),
-            "an unparseable address is absent, never a panic"
+            managed_judge_installed(&home),
+            "the engine and the pinned judge model are both installed"
         );
+
+        let stale = manifest.with_file_name("v15");
+        std::fs::rename(&manifest, &stale).expect("rename the manifest to an older tag");
+        assert!(
+            !managed_judge_installed(&home),
+            "a different tag is a different model, not the pinned judge"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
