@@ -1415,9 +1415,21 @@ impl MemorySink for SageMemorySink {
         if verified {
             self.surface
                 .commit_staged()
-                .map(|committed| TurnCommit {
-                    committed,
-                    dropped: 0,
+                .map(|committed| {
+                    // #448: when the managed judge could not load, the node accepts the submit but
+                    // holds it for review (status `proposed`). Report those as HELD, never as
+                    // durable stored facts — the old receipt claimed a write was recallable when
+                    // the judge had silently held every one.
+                    let held = if crate::sage_node::judge_unavailable().is_some() {
+                        committed
+                    } else {
+                        0
+                    };
+                    TurnCommit {
+                        committed: committed - held,
+                        dropped: 0,
+                        held,
+                    }
                 })
                 // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
                 // the node's own reason and the live height; the core receipt then says "NOT
@@ -1430,6 +1442,7 @@ impl MemorySink for SageMemorySink {
             Ok(TurnCommit {
                 committed: 0,
                 dropped: self.surface.drop_staged(),
+                held: 0,
             })
         }
     }

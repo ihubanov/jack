@@ -4568,9 +4568,11 @@ fn log_memory_drop(commit: crate::memory::TurnCommit) {
 /// #322: the verified half of the same seam. A committed count > 0 proves the staged facts were
 /// written; an honest zero is still reported, so "nothing staged" is not mistaken for failure.
 fn log_memory_commit(commit: crate::memory::TurnCommit) {
+    // #448: `held` is the count the node accepted but its unavailable judge holds for review; it
+    // is not durable, so it is named apart from `committed`.
     jack_provider::debug::log(&format!(
-        "jack-memory: verified=true committed={} staged_dropped={}",
-        commit.committed, commit.dropped
+        "jack-memory: verified=true committed={} held={} staged_dropped={}",
+        commit.committed, commit.held, commit.dropped
     ));
 }
 

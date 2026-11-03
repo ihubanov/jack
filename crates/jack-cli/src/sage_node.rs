@@ -260,9 +260,14 @@ static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
 
 /// The one-line judge notice the session prints before the TUI takes the screen. `None` when the
-/// gate is off or the node reports it ON; a gate that could not be prepared or that the node does
-/// not report as on says so LOUDLY rather than letting facts commit unjudged in silence.
+/// gate is off, the node reports it ON **and its judge answered the health probe**; a gate that
+/// could not be prepared, that the node does not report as on, or whose judge cannot load says so
+/// LOUDLY rather than letting facts commit unjudged in silence (#448).
 static JUDGE_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why the managed judge could not answer at startup (#448), shared with the turn receipt. `None`
+/// when the judge answered (or the gate was not consulted), so a healthy turn gains no line.
+static JUDGE_UNAVAILABLE: Mutex<Option<String>> = Mutex::new(None);
 
 /// #386: the one-line embedding-tier notice the session prints before the TUI takes the screen,
 /// set while the tier is chosen (or while adopting a running node's record). The bug was silent:
@@ -1954,6 +1959,13 @@ const JUDGE_KEY: &str = "judge";
 /// listener is reported unverified rather than stalling the session on it.
 const JUDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the managed judge gets to load and answer the startup probe. This is a truth check,
+/// not a latency budget: a model that cannot answer within it is reported UNAVAILABLE (the safe
+/// direction — the gate holds writes rather than accepting them unjudged), never assumed healthy.
+/// 60 s is SAGE's own default per-memory judge budget (`SAGE_LOCAL_JUDGE_TIMEOUT`), so a judge
+/// that the gate would eventually accept is not called unhealthy merely for a slow first load.
+const JUDGE_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The pinned managed-Ollama runtime archive is ~129 MB; a first install may take minutes. This is
 /// a ceiling on the whole download stream, not an expected duration.
 const JUDGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
@@ -2114,9 +2126,12 @@ fn restart_node_for_judge(home: &Path) -> Result<(), String> {
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
 ///
 /// This is the verification the ruling asks for: `GET /v1/dashboard/health` →
-/// `memory_gate.enabled`. Jack never probes the judge model itself and never assumes the env it
-/// supplied took effect. A node that says OFF (or cannot say anything) while Jack asked for the
-/// gate gets a notice saying facts are unjudged.
+/// `memory_gate.enabled`. But `enabled` only says SAGE BUILT a gate; it does not say the judge
+/// model can load. On a device whose only GPU is full the first call is a runner allocation
+/// failure and every write is held (#448), so a report of ON is additionally verified by asking
+/// the managed judge itself for one token (`managed_judge_health`). A node that says OFF (or cannot
+/// say anything) while Jack asked for the gate gets a notice saying facts are unjudged; an
+/// ON whose judge cannot answer gets a notice saying writes are HELD, and **no gate-ON banner**.
 ///
 /// `prep` is what the first-run provisioning (`prepare_managed_judge`) did. It is carried into the
 /// sentinel even when the node's report is ON: "no judge line in --debug" was exactly how a real
@@ -2125,64 +2140,68 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>) {
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
-    let runtime_note = match &prep {
-        Ok(()) => None,
-        Err(reason) => {
-            // Loud: this is a SETUP failure, and it is why the gate may not be running.
-            judge_line(format!(
-                "jack: SAGE's managed Ollama could not be prepared — facts may be stored WITHOUT \
-                 judging: {reason}"
-            ));
-            Some(reason.clone())
-        }
+    // Only a running gate is worth probing. `Ready` is the unused placeholder for the other arms.
+    let health = match report {
+        Some(judge_server::GateReport::On) => managed_judge_health(),
+        _ => judge_server::JudgeHealth::Ready,
     };
-    let (active, line) = match report {
-        Some(judge_server::GateReport::On) => {
-            judge_debug(&format!(
-                "the SAGE node reports its memory gate ON (managed-ollama {})",
-                judge_server::JUDGE_MODEL
-            ));
-            (true, None)
-        }
-        Some(judge_server::GateReport::Off) if asked => (false, Some(
-            "Jack: the SAGE node reports its memory gate is OFF — facts are being stored WITHOUT \
-             judging. Stop the node (`jack sage stop`) and start it again so SAGE builds the gate \
-             from its managed Ollama."
-                .to_string(),
-        )),
-        Some(judge_server::GateReport::Off) => {
-            judge_debug("the SAGE node reports its memory gate OFF (Jack did not ask for it)");
-            (false, None)
-        }
-        Some(judge_server::GateReport::Absent) => (false, Some(
-            "Jack: the node's /v1/dashboard/health carries no memory_gate block (an older node \
-             build?) — the gate's state is unverified"
-                .to_string(),
-        )),
-        None => (false, Some(
-            "Jack: could not read the node's /v1/dashboard/health — the memory gate's state is \
-             unverified"
-                .to_string(),
-        )),
-    };
-    if let Some(notice) = &line {
+    let outcome = judge_server::judge_outcome(report, asked, prep.clone(), health);
+    if let Err(reason) = &prep {
+        // Loud: this is a SETUP failure, and it is why the judge may not run.
+        judge_line(format!(
+            "jack: SAGE's managed Ollama could not be prepared — the memory judge may not run: \
+             {reason}"
+        ));
+    }
+    if let Some(notice) = &outcome.notice {
         judge_line(notice.clone());
     }
-    if active {
+    if outcome.banner {
+        judge_debug(&format!(
+            "the SAGE node reports its memory gate ON (managed-ollama {})",
+            judge_server::JUDGE_MODEL
+        ));
+    } else if let Some(reason) = &outcome.unavailable {
+        judge_debug(&format!(
+            "the SAGE node reports its memory gate configured, but its judge is UNAVAILABLE \
+             ({reason}); memory writes are held for review"
+        ));
+    } else if !asked && report == Some(judge_server::GateReport::Off) {
+        judge_debug("the SAGE node reports its memory gate OFF (Jack did not ask for it)");
+    }
+    if outcome.active {
         // Recall asks the node for held (proposed) memories only when this marker is set.
         std::env::set_var(judge_server::GATE_ACTIVE_ENV, "1");
     } else {
         std::env::remove_var(judge_server::GATE_ACTIVE_ENV);
     }
-    set_judge_notice(line.clone());
-    write_judge_report(home, active, line.as_deref(), runtime_note.as_deref());
+    set_judge_unavailable(outcome.unavailable.clone());
+    set_judge_notice(outcome.notice.clone());
+    write_judge_report(
+        home,
+        outcome.active,
+        outcome.notice.as_deref(),
+        outcome.runtime.as_deref(),
+    );
+}
+
+/// Ask the managed judge to prove it can load. SAGE's managed Ollama is pinned to its one loopback
+/// port (`internal/ollamad`, `DefaultPort`), and the node scrubs any inherited `OLLAMA_HOST`, so
+/// this needs no status read — which also keeps the setup route counts exact (#447).
+fn managed_judge_health() -> judge_server::JudgeHealth {
+    judge_server::probe_judge(
+        judge_server::DEFAULT_OLLAMA_URL,
+        judge_server::JUDGE_MODEL,
+        JUDGE_HEALTH_TIMEOUT,
+    )
 }
 
 /// Merge the node's gate verdict into the sentinel so a later `--debug`/attacher reads the same
 /// witness (the NODE's report, not the env Jack supplied). Best effort: the node is up either way.
 ///
-/// `runtime` is the first-run provisioning's own outcome, kept even when the report is ON, so a
-/// silent 403 on install/start cannot disappear behind a later green read (#447).
+/// `runtime` is the full provisioning/health outcome, kept even when the report is ON, so a
+/// silent 403 on install/start (#447) or an unloadable judge (#448) cannot disappear behind a
+/// later green read. `None` is the healthy `prepare ok`.
 fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime: Option<&str>) {
     let Some(v) = read_sentinel_json(home) else {
         return;
@@ -2199,10 +2218,7 @@ fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime:
         }
         map.insert(
             "runtime".into(),
-            match runtime {
-                Some(reason) => serde_json::json!(format!("prepare failed: {reason}")),
-                None => serde_json::json!("prepare ok"),
-            },
+            serde_json::json!(runtime.unwrap_or("prepare ok")),
         );
     }
     object.insert(JUDGE_KEY.into(), record);
@@ -2376,6 +2392,22 @@ fn set_judge_notice(notice: Option<String>) {
     if let Ok(mut slot) = JUDGE_NOTICE.lock() {
         *slot = notice;
     }
+}
+
+/// Remember (or clear) why the managed judge could not answer. The turn receipt reads this so a
+/// held write is never reported as durable knowledge (#448).
+fn set_judge_unavailable(reason: Option<String>) {
+    if let Ok(mut slot) = JUDGE_UNAVAILABLE.lock() {
+        *slot = reason;
+    }
+}
+
+/// The managed judge's startup health verdict, for the turn receipt. `None` when it answered; the
+/// value is the node's/judge's own reason when it could not. Gated with its only caller, the
+/// `live-transport` memory sink.
+#[cfg(feature = "live-transport")]
+pub(crate) fn judge_unavailable() -> Option<String> {
+    JUDGE_UNAVAILABLE.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// A snapshot of the reranker's own log taken BEFORE a recall, so only the lines the node writes
@@ -2613,8 +2645,9 @@ fn set_rerank_notice(notice: Option<String>) {
     }
 }
 
-/// The memory-gate notice, if the enabled gate could not run its judge (#436 S3). `None` when the
-/// gate is off or the judge is healthy, so a healthy session prints nothing.
+/// The memory-gate notice, if the enabled gate could not run its judge (#436 S3, #448). `None`
+/// when the gate is off or the judge answered the health probe, so a healthy session prints
+/// nothing.
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub(crate) fn judge_notice() -> Option<String> {
     JUDGE_NOTICE.lock().ok().and_then(|slot| slot.clone())

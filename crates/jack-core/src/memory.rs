@@ -78,10 +78,14 @@ pub struct MemoryRecord {
 /// half (the default), so the observable never invents a count it did not measure.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TurnCommit {
-    /// Staged records that landed this turn.
+    /// Staged records that landed and are durable this turn.
     pub committed: usize,
     /// Staged records discarded because the turn did not verify.
     pub dropped: usize,
+    /// Staged records the node accepted but is holding for review because its judge is
+    /// unavailable (#448). They are NOT durable knowledge yet, so they are counted apart from
+    /// `committed` and reported as held rather than stored.
+    pub held: usize,
 }
 
 impl TurnCommit {
@@ -98,6 +102,15 @@ impl TurnCommit {
                 "memory: the facts staged this turn were NOT stored — the commit failed \
                  ({reason}). Nothing from this turn is in the node; re-state anything that must \
                  persist."
+            ));
+        }
+        if self.held > 0 {
+            return Some(format!(
+                "memory: {} fact(s) were accepted but are HELD FOR REVIEW — the memory judge is \
+                 unavailable, so they are not durable or recallable yet. They are kept for the \
+                 review surface and will be judged when the judge can load; nothing from this \
+                 turn is lost.",
+                self.held
             ));
         }
         if self.committed > 0 {
@@ -687,5 +700,35 @@ mod tests {
         record.content = "Turn ended (end-turn) after 3 model call(s)".into();
         record.tags = vec!["turn-end".into()];
         assert!(!is_low_value_observation(&record));
+    }
+
+    /// #448: a write the node accepted but its unavailable judge holds for review must NOT be
+    /// reported as durable knowledge. The held receipt is the turn's honest surface.
+    #[test]
+    fn a_held_commit_reports_held_never_stored() {
+        let commit = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 2,
+        };
+        let receipt = commit
+            .receipt(true, None)
+            .expect("a held write must leave a receipt");
+        assert!(
+            receipt.contains("HELD FOR REVIEW"),
+            "the receipt must say the facts are held: {receipt}"
+        );
+        assert!(
+            !receipt.contains("stored 2"),
+            "a held fact must not be reported as stored: {receipt}"
+        );
+        // The healthy path is unchanged: a durable commit still says so.
+        let stored = TurnCommit {
+            committed: 2,
+            dropped: 0,
+            held: 0,
+        };
+        let receipt = stored.receipt(true, None).expect("a stored commit reports");
+        assert!(receipt.contains("stored 2"));
     }
 }
