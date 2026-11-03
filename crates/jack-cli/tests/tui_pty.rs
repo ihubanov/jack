@@ -4780,6 +4780,53 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
     );
 }
 
+/// GATE 78 (#440) — a stray tty write from outside the render does not survive a redraw.
+///
+/// The screen is a surface OTHER processes can write to: a tool or shell command that opens
+/// `/dev/tty`, a background thread's raw `eprintln!`, a broken escape. Those bytes bypass the
+/// ratatui backend, whose `draw` is an incremental diff against its own previous buffer, so the
+/// cells they corrupt are never in "changed" and the next frame does not repaint them — a
+/// fragment can then sit on a static row (the composer, the constant rule) for the rest of the
+/// session. #440 observed exactly that: `r,<U+FFFD>loadr` left of the composer rule, through
+/// several turns. The issue's expectation is the assertion here — a redraw clears the stray.
+///
+/// The command builds its marker so the ECHOED command line never contains it literally
+/// (`jay440` + `MARK` joined by the shell) and writes it to `/dev/tty` — not to stdout, which
+/// `run_shell` captures — so the marker can only reach the grid as an out-of-band tty write.
+/// The `!` path runs no turn, so the redraw that follows the command is an IDLE one.
+#[test]
+fn gate78_a_stray_tty_write_does_not_survive_an_idle_redraw() {
+    let _serial = pty_lock();
+    // `!` shell mode never reaches the provider; a hanging server keeps any stray call from
+    // finishing while staying honest that we did not script a reply.
+    let base = serve_hang();
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"!m=jay440; printf \"%s\" \"${m}MARK\" > /dev/tty");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit — runs the command, which writes the marker to the tty
+                      // The command's captured stdout is empty (the marker went to /dev/tty), so the renderer
+                      // emits its settle notice only once the shell has finished AND the following frame is on
+                      // screen. That notice is the frame/event signal, not a sleep.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("(no output)")),
+        "the `!` command's settle notice never rendered (#440):\n{}",
+        sess.grid_text()
+    );
+    // The stray bytes reached the pty at the composer caret. A redraw after them must clear it.
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("jay440MARK"),
+        "a stray tty write survived an idle redraw (#440) — the diff never repainted the cells \
+         it corrupted; grid:\n{grid}"
+    );
+    sess.quit();
+}
+
 // -----------------------------------------------------------------------------------------------
 // #247 — MODAL KEY ROUTING. The live TUI rendered a permission prompt / `/rewind` picker but never
 // delivered a keystroke to it, so the dialogs were unreachable. These gates drive each modal by real
@@ -10745,6 +10792,71 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
     assert!(
         !locked.exists(),
         "the refused pre-approval Write must never appear, even later: {locked:?}"
+    );
+    sess.quit();
+}
+
+/// #440 — a stray write that reaches the screen from OUTSIDE the renderer must not survive a
+/// redraw.
+///
+/// ratatui's `Terminal::draw` is an incremental DIFF against its own previous buffer, so a byte
+/// sequence that lands on the tty from outside the backend — a raw `eprintln!` on any thread, a
+/// child writing `/dev/tty`, a split escape — paints cells the diff then believes already hold the
+/// right content. No later frame rewrites them, and the residue persists for the rest of the
+/// session (#325's provenance measured this exact class: "the following frames … never repainted
+/// those cells"). The operator's fragment sat to the left of the rule above the composer and
+/// "stayed through several turns, across a child agent's run" (#440).
+///
+/// The harness's grid IS the terminal, so feeding it the bytes a second writer would emit models
+/// that writer exactly: position the cursor on the rule row above the composer and print a token
+/// there. A redraw while IDLE must erase the surface and rewrite every cell, so the token cannot
+/// outlive the next frame. On the pre-fix tree the rule row is a constant of the frame — unchanged,
+/// so never in the diff — and the token survives (RED); with the fix the frame is repainted from a
+/// cleared surface (GREEN). Nothing here waits on a clock: the keystroke echo is the proof a frame
+/// landed.
+#[test]
+fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
+    let _serial = pty_lock();
+    let home = private_home("440-stray");
+    let sess = Session::start(&serve_sse("ok"), &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    let rule_row = sess
+        .composer_row_index()
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    // The foreign writer: move to the rule row (1-based CUP) and print a token there — exactly
+    // where the operator's fragment sat.
+    let stray = format!("\x1b[{};1HGARBLE440TOKEN", rule_row + 1);
+    sess.grid.lock().unwrap().feed(stray.as_bytes());
+    assert!(
+        sess.grid_text().contains("GARBLE440TOKEN"),
+        "the simulated stray write did not land on the rule row, so this gate cannot measure the \
+         repaint:\n{}",
+        sess.grid_text()
+    );
+
+    // A keystroke while idle repaints the frame. The echo is the event that proves one landed;
+    // no sleep and no retry.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the composer never echoed the keystroke, so no redraw landed:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    witness(&format!(
+        "440-stray: rule_row={rule_row} survived={}",
+        grid.contains("GARBLE440TOKEN")
+    ));
+    assert!(
+        !grid.contains("GARBLE440TOKEN"),
+        "a stray write outside the renderer survived a redraw (#440) — the fragment stays on the \
+         rule row above the composer for the rest of the session:\n{grid}"
     );
     sess.quit();
 }
