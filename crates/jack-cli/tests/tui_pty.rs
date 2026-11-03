@@ -10688,11 +10688,20 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
 
     // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
     // plan (there is no plan yet) and not the generic escaped-args dump.
+    //
+    // Wait on the dialog's QUESTION, never on the tool name. `● EnterPlanMode(read-only)` is the
+    // live tool CARD in the pinned activity pane (#319), and `card_start` paints it from
+    // `UiEvent::ToolCallRequested` — which the observer emits BEFORE the policy's ask reaches the
+    // driver and `render_permission` parks the modal. A predicate that `EnterPlanMode`/`read-only`
+    // can satisfy therefore matches that card, and the `Enter` below is sometimes sent while the
+    // composer still owns the keyboard — the empty submit is dropped, the dialog then opens and
+    // waits forever (gate81's flake: job 155990 keeps the dialog on screen for the full deadline).
+    // The question line belongs to this dialog alone, and `render_permission` stores
+    // `pending_dialog` BEFORE it draws, so seeing it means every later keystroke reaches the modal.
     await_or_block!(
-        sess.wait_until(|s| {
-            let g = s.grid_text();
-            g.contains("EnterPlanMode") && g.contains("read-only")
-        }),
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains("Do you want to plan first, in read-only mode?")),
         "the plan-entry dialog never rendered (#431):\n{}",
         sess.grid_text()
     );
@@ -10704,8 +10713,13 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
 
     // `Enter` confirms option 1 (Yes) → the session becomes read-only.
     sess.send(b"\r");
+    // The exit ask is the dialog that PREVIEWS the plan, so its own question line is the witness
+    // that the modal — not some transcript echo — is on screen before the next `Enter` is sent.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ENTERPLAN_PLAN_STEP_ONE")),
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("ENTERPLAN_PLAN_STEP_ONE") && g.contains("approve this plan")
+        }),
         "the turn did not reach the plan-exit ask (#431):\n{}",
         sess.grid_text()
     );
