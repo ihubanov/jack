@@ -1026,6 +1026,29 @@ impl HttpSageTransport {
         self.signer.agent_id()
     }
 
+    /// The node base URL this transport talks to. The memory-review route (#448) is an operator
+    /// route on the **same** node, so the caller addresses it with this rather than re-reading
+    /// the environment.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.config.endpoint
+    }
+
+    /// The content of every record staged this turn, in submit order (#448).
+    ///
+    /// The harness matches these against the node's held rows at a verified turn end. It must be
+    /// read **before** [`SageTransport::commit_staged`], which drains the buffer. A transport with
+    /// no staging half returns an empty list.
+    #[must_use]
+    pub fn staged_contents(&self) -> Vec<String> {
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|request| request.content.clone())
+            .collect()
+    }
+
     fn auth_headers(
         &self,
         method: &str,

@@ -89,6 +89,7 @@ impl MemorySink for StagingSink {
             committed: if verified { 2 } else { 0 },
             dropped: 0,
             held: 0,
+            held_verdicts: Vec::new(),
         })
     }
 }
@@ -490,7 +491,7 @@ impl MemorySink for CommitSink {
     }
 
     fn finish_turn(&self, _verified: bool) -> Result<TurnCommit, String> {
-        Ok(self.0)
+        Ok(self.0.clone())
     }
 }
 
@@ -518,6 +519,7 @@ async fn a_verified_commit_receipt_says_the_facts_are_stored() {
         committed: 2,
         dropped: 0,
         held: 0,
+        held_verdicts: Vec::new(),
     }));
     let agent = agent_with(MemoryCapture::new(sink, "project.test"), stub);
 
@@ -570,6 +572,7 @@ async fn an_unverified_turn_receipt_says_what_was_dropped() {
         committed: 0,
         dropped: 2,
         held: 0,
+        held_verdicts: Vec::new(),
     }));
     let agent = Agent::new(
         Box::new(stub),

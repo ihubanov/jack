@@ -356,6 +356,28 @@ impl CliTransport {
         &self.tasks
     }
 
+    /// The node base URL, when this transport is live (#448's review-queue read).
+    #[cfg(feature = "live-transport")]
+    fn node_endpoint(&self) -> Option<String> {
+        match &self.mode {
+            TransportMode::Live(t) => Some(t.endpoint().to_string()),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                None
+            }
+        }
+    }
+
+    /// The contents this turn staged, read **before** the commit drains them (#448).
+    #[cfg(feature = "live-transport")]
+    fn staged_contents(&self) -> Vec<String> {
+        match &self.mode {
+            TransportMode::Live(t) => t.staged_contents(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Vec::new()
+            }
+        }
+    }
+
     /// `sage_backlog` (#436): the board read, from the local store.
     fn local_backlog(&self, input: &Value) -> Result<Value, SageError> {
         let request: BacklogRequest =
@@ -923,6 +945,53 @@ impl SageSurface {
         self.sage.client().drop_staged()
     }
 
+    /// The contents staged this turn, read **before** the verified-end commit drains them (#448).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn staged_contents(&self) -> Vec<String> {
+        self.sage.client().transport().staged_contents()
+    }
+
+    /// #448: the node's own verdict for each of THIS turn's submitted records that its memory
+    /// gate is holding.
+    ///
+    /// The verdict is read from the node's operator review queue
+    /// (`GET /v1/dashboard/memory/review-queue`, [`jack_sage::ReviewClient`]), whose rows carry
+    /// the judge's `reason` and `p_yes` — the only captured surface that has them. The queue is
+    /// device-wide, so a row is attributed to this turn only by exact content; the submit
+    /// response's post-commit shape is unspecified (spec `sage-client.md` §3.2), so nothing is
+    /// read from it. A write the queue does not list is **not** reported held: the queue is what
+    /// the node actually says.
+    ///
+    /// Empty when the gate is not active, nothing was submitted, or the queue cannot be read (a
+    /// loud `--debug` line names that case — a held write must not vanish silently).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn held_verdicts(&self, submitted: &[String], gate_active: bool) -> Vec<String> {
+        if submitted.is_empty() || !gate_active {
+            return Vec::new();
+        }
+        let Some(endpoint) = self.sage.client().transport().node_endpoint() else {
+            return Vec::new();
+        };
+        let queue =
+            match jack_sage::ReviewClient::new(endpoint).queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
+                Ok(queue) => queue,
+                Err(err) => {
+                    jack_provider::debug::log(&format!(
+                    "jack-memory: the node's held-memory queue could not be read, so a write its \
+                     judge held may be counted as committed (#448): {err}"
+                ));
+                    return Vec::new();
+                }
+            };
+        let wanted: Vec<&str> = submitted.iter().map(|content| content.trim()).collect();
+        queue
+            .items
+            .iter()
+            .filter(|item| !item.content_unavailable && wanted.contains(&item.content.trim()))
+            .map(held_verdict_text)
+            .collect()
+    }
+
     /// `sage_backlog` (spec §5): Jack's task board, from the local store (#436).
     ///
     /// The read no longer depends on the node: an absent brain cannot hide the board, and the
@@ -1412,23 +1481,40 @@ impl MemorySink for SageMemorySink {
     }
 
     fn finish_turn(&self, verified: bool) -> Result<TurnCommit, String> {
+        self.finish_turn_with_gate(verified, jack_sage::judge_server::gate_active())
+    }
+}
+
+#[cfg(feature = "live-transport")]
+impl SageMemorySink {
+    /// [`MemorySink::finish_turn`], with the node's gate state passed in so a test needs no
+    /// process-wide env mutation (#448).
+    fn finish_turn_with_gate(
+        &self,
+        verified: bool,
+        gate_active: bool,
+    ) -> Result<TurnCommit, String> {
         if verified {
+            // #448: the review queue is device-wide, so THIS turn's held writes can only be
+            // attributed by exact content. Snapshot the contents before the commit drains them.
+            let submitted = self.surface.staged_contents();
             self.surface
                 .commit_staged()
                 .map(|committed| {
-                    // #448: when the managed judge could not load, the node accepts the submit but
-                    // holds it for review (status `proposed`). Report those as HELD, never as
-                    // durable stored facts — the old receipt claimed a write was recallable when
-                    // the judge had silently held every one.
-                    let held = if crate::sage_node::judge_unavailable().is_some() {
-                        committed
-                    } else {
-                        0
+                    // #448: a hold is the node's own per-write verdict, not the startup probe
+                    // alone. When the managed judge could not load at startup, every accepted
+                    // submit is held for review; otherwise ask the node which of these writes
+                    // its gate held, and why (the queue carries the judge's reason and p).
+                    let held_verdicts = match crate::sage_node::judge_unavailable() {
+                        Some(reason) => vec![format!("judge unavailable: {reason}"); committed],
+                        None => self.surface.held_verdicts(&submitted, gate_active),
                     };
+                    let held = held_verdicts.len().min(committed);
                     TurnCommit {
                         committed: committed - held,
                         dropped: 0,
                         held,
+                        held_verdicts,
                     }
                 })
                 // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
@@ -1443,6 +1529,7 @@ impl MemorySink for SageMemorySink {
                 committed: 0,
                 dropped: self.surface.drop_staged(),
                 held: 0,
+                held_verdicts: Vec::new(),
             })
         }
     }
@@ -1483,6 +1570,24 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<usize, String> {
              witness with `--features live-transport`"
                 .to_string(),
         )
+    }
+}
+
+/// #448: one held row as the turn reports it — the node's own reason plus the probability its
+/// judge scored. The node already phrases the reason (`held for review: lasting-memory uncertain
+/// (p=0.66)`), so it is quoted **verbatim**; only an empty reason is filled in from `p_yes`, and
+/// a zero/unrecorded p is named as held without a verdict detail.
+#[cfg(feature = "live-transport")]
+fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
+    let reason = item.reason.trim();
+    if !reason.is_empty() {
+        return reason.to_string();
+    }
+    let scored = item.p_yes.is_finite() && item.p_yes > 0.0;
+    if scored {
+        format!("held for review (p={:.2})", item.p_yes)
+    } else {
+        "held for review".to_string()
     }
 }
 
@@ -2262,6 +2367,131 @@ mod tests {
             ),
             other => panic!("the committed fact must be recallable: {other:?}"),
         }
+    }
+
+    /// #448 follow-up: a write the node's judge HELD must be counted `held` and carry the judge's
+    /// own reason and probability — not counted `committed`. Before this change the sink inferred
+    /// `held` only from the startup judge probe, so the operator saw `committed=1 held=0` for a
+    /// write SAGE recorded as `abstain 0.657 held for review: lasting-memory uncertain (p=0.66)`.
+    ///
+    /// The scripted node serves the two observed routes in the order the sink calls them: the
+    /// signed `POST /v1/memory/submit` commit, then the operator `review-queue` read.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn a_held_verdict_is_reported_as_held_with_its_probability() {
+        let fact = "a fact the judge scored below its acceptance bar";
+        let submit = http_json(r#"{"status":"proposed","memory_id":"mem-held"}"#);
+        let queue = http_json(
+            &json!({
+                "gate": { "enabled": true, "judges": 1 },
+                "items": [{
+                    "memory_id": "mem-held",
+                    "domain_tag": "d",
+                    "memory_type": "observation",
+                    "content": fact,
+                    // The node stores its reason already phrased (internal/voter/gate.go); the
+                    // sink must quote it, not prefix and re-append the probability.
+                    "reason": "held for review: lasting-memory uncertain (p=0.66)",
+                    "p_yes": 0.657,
+                    "held_at": "2026-11-03T03:06:00Z"
+                }],
+                "count": 1
+            })
+            .to_string(),
+        );
+        let (base, seen) = serve_scripted(vec![submit, queue]);
+
+        let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let sink = SageMemorySink {
+            surface: surface.clone(),
+        };
+        assert!(
+            matches!(
+                surface.remember(&json!({ "fact": fact })),
+                Outcome::Ok { .. }
+            ),
+            "the record must stage"
+        );
+
+        let commit = sink
+            .finish_turn_with_gate(true, true)
+            .expect("the submit must land");
+        assert_eq!(
+            commit.committed, 0,
+            "a held write is not committed: {commit:?}"
+        );
+        assert_eq!(
+            commit.held, 1,
+            "the queue's held row is this turn's write: {commit:?}"
+        );
+        let verdict = commit
+            .held_verdicts
+            .first()
+            .expect("the node's verdict must be carried");
+        assert_eq!(
+            verdict.as_str(),
+            "held for review: lasting-memory uncertain (p=0.66)",
+            "the node's verdict is quoted verbatim, not prefixed/re-scored: {verdict}"
+        );
+        assert_eq!(
+            verdict.matches("held for review").count(),
+            1,
+            "the verdict phrase is not duplicated: {verdict}"
+        );
+        assert_eq!(
+            verdict.matches("p=0.66").count(),
+            1,
+            "the judge's probability is not duplicated: {verdict}"
+        );
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the sink makes exactly two calls: {seen:?}");
+        assert!(
+            seen[0].starts_with("POST /v1/memory/submit "),
+            "the commit is the first call: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("GET /v1/dashboard/memory/review-queue"),
+            "the verdict read is the node's own operator route: {}",
+            seen[1]
+        );
+    }
+
+    /// The negative control: when the gate holds none of this turn's writes, they are still
+    /// reported as `committed` and no verdict is invented.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn a_committed_write_still_reports_committed() {
+        let fact = "a fact the judge accepted";
+        let submit = http_json(r#"{"status":"committed","memory_id":"mem-ok"}"#);
+        let queue =
+            http_json(&json!({ "gate": { "enabled": true }, "items": [], "count": 0 }).to_string());
+        let (base, _seen) = serve_scripted(vec![submit, queue]);
+
+        let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let sink = SageMemorySink {
+            surface: surface.clone(),
+        };
+        assert!(
+            matches!(
+                surface.remember(&json!({ "fact": fact })),
+                Outcome::Ok { .. }
+            ),
+            "the record must stage"
+        );
+
+        let commit = sink
+            .finish_turn_with_gate(true, true)
+            .expect("the submit must land");
+        assert_eq!(commit.committed, 1, "{commit:?}");
+        assert_eq!(commit.held, 0, "{commit:?}");
+        assert!(
+            commit.held_verdicts.is_empty(),
+            "a committed write has no held verdict: {commit:?}"
+        );
     }
 
     #[test]
