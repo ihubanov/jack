@@ -90,6 +90,14 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// #396: how long the drain waits for the buffered bytes AFTER the process group has been
 /// SIGKILLed. Only reached when a descendant held the pipe open.
 const PIPE_DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
+/// #446: how long the call waits, after SIGKILLing the group, for its members to FINISH exiting.
+/// `kill(2)` only queues the signal — the target runs its exit path the next time it is scheduled,
+/// so a call that returned at the kill could be observed while the descendant was still running.
+/// This is a poll on an observable state (no live group member), not a widened grace: a killed
+/// process is normally a zombie within an iteration. The bound only keeps a member stuck in
+/// uninterruptible sleep from pinning the call.
+#[cfg(unix)]
+const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
@@ -472,6 +480,68 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// #446: whether any member of `group` is still RUNNING. A descendant that has been killed but not
+/// yet reaped is a zombie: its exit path has already closed its pipe descriptors (so the drain's
+/// EOF arrived), but `/proc` still lists it. That state is "gone" for this call's purpose, which is
+/// why the Linux arm reads the process state instead of merely asking whether the group exists.
+#[cfg(target_os = "linux")]
+fn group_has_live_member(group: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue; // exited between the listing and the read
+        };
+        // `pid (comm) state ppid pgrp ...` — `comm` may itself contain spaces and parens, so the
+        // fields are read after the LAST `)`.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else { continue };
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pgrp == group && !matches!(state, "Z" | "X") {
+            return true;
+        }
+    }
+    false
+}
+
+/// #446: the same question without `/proc`. A killed, unreaped descendant still answers `kill(0)`;
+/// only a fully reaped group answers ESRCH, which is the "gone" the non-Linux test already uses.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_has_live_member(group: u32) -> bool {
+    // SAFETY: signal 0 only probes existence.
+    let rc = unsafe { libc::kill(-(group as libc::pid_t), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// #446: wait until a SIGKILLed group has no running member. `kill(2)` returns as soon as the
+/// signal is QUEUED — the target runs its exit path the next time it is scheduled — so a call that
+/// returned at the kill could still be observed with the descendant running. Bounded: a member
+/// stuck in uninterruptible sleep must not pin the tool call.
+#[cfg(unix)]
+fn wait_for_group_exit(group: u32) {
+    let deadline = Instant::now() + GROUP_EXIT_WAIT;
+    while group_has_live_member(group) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Whether this process confines its shell children (#428), resolved from the environment.
 ///
 /// `Bash` resolves [`Confinement`] when it is constructed; a tool that also starts a shell
@@ -815,6 +885,11 @@ fn run(
                     #[cfg(unix)]
                     kill_group(group);
                     let _ = child.wait();
+                    // #446: the direct child is reaped, but a descendant the group kill reached can
+                    // still be running for a moment. A timed-out call must not return before it
+                    // finishes exiting either.
+                    #[cfg(unix)]
+                    wait_for_group_exit(group);
                     interrupted = true;
                     break None;
                 }
@@ -846,6 +921,11 @@ fn run(
         // already carry (the shell's own output stays intact — only the orphan is killed).
         #[cfg(unix)]
         kill_group(group);
+        // #446: `kill` only QUEUES the signal. Wait for the group to finish exiting (a zombie is
+        // fine — its descriptors are already closed) so the call never returns while a descendant
+        // it killed is still running.
+        #[cfg(unix)]
+        wait_for_group_exit(group);
         if out_bytes.is_none() {
             out_bytes = out_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
         }
@@ -959,17 +1039,40 @@ mod tests {
         // #396: the operator's ^D hung because a shell line like `cmd &` leaves a descendant
         // holding stdout after the shell itself exits — the drain waited on that pipe forever.
         // The call must return promptly AND keep the shell's own output.
+        //
+        // #446: the premise used to be `sleep 30`, i.e. a descendant that would outlive the call
+        // only IF the machine were fast enough — a timing assumption. It is now a `cat` blocked on
+        // a FIFO that this test owns and never opens for writing, so the descendant CANNOT exit on
+        // its own: whether it is gone when the call returns is decided by the product's kill, not
+        // by a time window. The last assertion is also the race's witness: `kill(2)` only queues
+        // the signal, so a call that returned at the kill can still be observed with the
+        // descendant running.
         #[cfg(unix)]
         {
-            let pid_file = std::env::temp_dir()
-                .join(format!("jack-396-descendant-{}.pid", std::process::id()));
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let tag = std::process::id();
+            let fifo = std::env::temp_dir().join(format!("jack-446-descendant-{tag}.fifo"));
+            let pid_file = std::env::temp_dir().join(format!("jack-446-descendant-{tag}.pid"));
+            let _ = std::fs::remove_file(&fifo);
             let _ = std::fs::remove_file(&pid_file);
+            let fifo_c = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path has no NUL");
+            // SAFETY: `mkfifo` creates `fifo_c` with the given mode; the path is NUL-terminated.
+            assert_eq!(
+                unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) },
+                0,
+                "mkfifo {}",
+                fifo.display()
+            );
+
             let started = std::time::Instant::now();
             let out = Bash::new()
                 .call(
                     json!({
                         "command": format!(
-                            "sleep 30 & echo $! > {}; printf 'shell-said-this'",
+                            "cat '{}' & echo $! > '{}'; printf 'shell-said-this'",
+                            fifo.display(),
                             pid_file.display()
                         ),
                         "timeout": 20_000
@@ -980,7 +1083,7 @@ mod tests {
             let elapsed = started.elapsed();
             assert!(
                 elapsed < Duration::from_secs(5),
-                "the drain is bounded even though `sleep 30` inherited the pipe: {elapsed:?}"
+                "the drain is bounded even though the descendant `cat` inherited the pipe: {elapsed:?}"
             );
             match out {
                 Outcome::Ok { data, .. } => {
@@ -998,13 +1101,32 @@ mod tests {
                 .trim()
                 .parse()
                 .expect("numeric pid");
+            // Cleanup runs even when the assertion below panics, so a leaked descendant cannot
+            // follow this test into the rest of the suite.
+            struct Cleanup {
+                pid: i32,
+                fifo: PathBuf,
+                pid_file: PathBuf,
+            }
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    // SAFETY: signal-only best effort; an already-reaped pid answers ESRCH.
+                    unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                    let _ = std::fs::remove_file(&self.fifo);
+                    let _ = std::fs::remove_file(&self.pid_file);
+                }
+            }
+            let _cleanup = Cleanup {
+                pid,
+                fifo,
+                pid_file,
+            };
             // A SIGKILLed, not-yet-reaped descendant is a zombie: signal 0 still answers 0, but
             // it is not running. `process_is_gone` reads the state instead (#410).
             assert!(
                 process_is_gone(pid),
-                "the descendant `sleep 30` must not outlive the call (pid {pid})"
+                "the descendant `cat` must not outlive the call (pid {pid})"
             );
-            let _ = std::fs::remove_file(&pid_file);
         }
         // Non-unix: the bounded drain is the same code path, but the group kill that ends the
         // descendant is unix-only, so the assertion above is skipped rather than faked.
@@ -1060,6 +1182,40 @@ mod tests {
         );
 
         // Reap, so the zombie does not outlive the test.
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_group_liveness_predicate_ignores_a_zombie() {
+        // #446: the fix waits for a SIGKILLed group to leave the RUNNING state. That wait is only
+        // correct if a member that has exited — a zombie, whose descriptors are already closed —
+        // reads as gone; otherwise every descendant-held pipe would wait out the bound.
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn `sleep 30` in its own group");
+        let group = child.id();
+        assert!(
+            group_has_live_member(group),
+            "a running group member must read as live (group {group})"
+        );
+
+        child.kill().expect("SIGKILL the child");
+        // Deliberately do NOT reap: the zombie's `/proc` entry persists, which is the state the
+        // group wait must treat as gone.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group_has_live_member(group) {
+            assert!(
+                Instant::now() < deadline,
+                "the SIGKILLed group member never became a zombie (group {group})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         let _ = child.wait();
     }
 

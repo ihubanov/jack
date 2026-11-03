@@ -1696,11 +1696,19 @@ tui-parity:
 # a gate input: vendor-voice does not read provenance as a SUBJECT either (that earlier claim was
 # wrong), and TREE_VENDOR_EXCLUDE already names `conformance/fixtures` and `docs/provenance` as the
 # paths any future tree vendor-scan must prune.
+# Each RULE is anchored individually (as well as the whole list) so a job that must add a guard
+# rule in FRONT of the scope can compose `*release-inputs-rule-*` by reference instead of
+# transcribing the 45-path `changes:` list (#204/#2220). YAML cannot splice one sequence into
+# another, and `!reference` inserts a nested array in `rules:` (measured by /ci/lint dry-run,
+# 2026-11-03: it emitted `- - if:`), so element anchors are the safe composition.
 .release-inputs: &release-inputs
-  - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
+  - &release-inputs-rule-draft
+    if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
-  - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+  - &release-inputs-rule-tag
+    if: '$CI_COMMIT_TAG'
+  - &release-inputs-rule-changes
+    changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -2116,15 +2124,40 @@ build:
 # reads as a red though the same inputs had just qualified. Two levers, both here: `resource_group`
 # so two judge servers never share the runner, and a timeout with real headroom over the measured
 # contended run rather than 1.8x it.
-judge-qualify:
+#
+# SCHEDULING (#367, measured 2026-11-03 12:48Z). The resource group is a MACHINE-contention lock
+# and stays: its cost is ~14-36 min PER JOB, so at six live pipelines (p8326, p8328, p8330, p8331
+# waiting; p8324 running at 713 s; p8329 waiting) the sixth waits ~3 h before it even starts. It
+# was made worse by two pipeline classes that do not gate a merge and were serialized anyway:
+#   * p8324/p8329 are API-triggered #440 control/evidence runs on `jack-tui/440-garble*`. They
+#     want a build, not a judge-model qualification, but `*release-inputs` matches (their branch
+#     carries `crates/**`) and `changes:` on an api pipeline always evaluates true.
+#   * every MR push that superseded an open MR still left a WAITING row for the dead commit.
+# Hence TWO concrete jobs over ONE body (`.judge-qualify`), because `interruptible` is a static
+# keyword — GitLab accepts no CI variable there, and the two classes need OPPOSITE semantics:
+#   * `judge-qualify` — merge_request_event only, `interruptible: true`. When a newer commit lands
+#     on the SAME MR, workflow.auto_cancel.on_new_commit drops the superseded pipeline's row
+#     instead of it taking the lock ahead of a live MR. The newer MR pipeline recreates the job
+#     (an MR pipeline's `changes:` is evaluated against its target branch, so the same release
+#     inputs still match), so the qualification still happens for every MR that needs one.
+#   * `judge-qualify-release` — main/tag, plus api/web ONLY when `JUDGE_QUALIFY=1`, and never on
+#     `schedule`. NOT interruptible: the post-merge/model evidence must reach a terminal status
+#     even when a newer main commit lands — the same artifact-chain reason as the build gates.
+#     An evidence run that really wants the measurement sets `JUDGE_QUALIFY=1`; nothing else gets
+#     a row it never wanted.
+# MEASURED against this definition (2026-11-03): the change's own MR pipeline p8334 created
+# `judge-qualify` and NO release job; api p8336 (no variable) created NO judge row at all; api
+# p8337 (`JUDGE_QUALIFY=1`) created `judge-qualify-release`. Both api rows were canceled before
+# they could claim the lock.
+# `rules` are composed from the per-rule anchors (`*release-inputs-rule-*`), never a copied
+# 45-path `changes:` list (#204/#2220); both jobs see exactly `build`'s own scope.
+.judge-qualify:
   image: rust:1-bookworm
   stage: build
   needs: [build]
-  interruptible: false
   cache: { key: "judge-qualify", paths: [] }
   resource_group: judge-qualify
   timeout: 2h
-  rules: *release-inputs
   # KEEP the default before_script: it exports the authenticated egress proxy (the model and the
   # llama.cpp asset are fetched over it) and NO_PROXY for 127.0.0.1, which the health probes need.
   script:
@@ -2210,6 +2243,34 @@ judge-qualify:
     when: always
     paths: [judge-qualify.json, qualify.log, hunch.log, llama.log]
     expire_in: 1 week
+
+# MR class: cancellable, because a superseded MR's row is dead weight in a serial resource group.
+judge-qualify:
+  extends: .judge-qualify
+  interruptible: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
+      when: never
+    - *release-inputs-rule-draft
+    - *release-inputs-rule-tag
+    - *release-inputs-rule-changes
+
+# Release class: the post-merge/tag measurement, and the opt-in for api/web evidence runs.
+judge-qualify-release:
+  extends: .judge-qualify
+  interruptible: false
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "api" && $JUDGE_QUALIFY != "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "web" && $JUDGE_QUALIFY != "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - *release-inputs-rule-draft
+    - *release-inputs-rule-tag
+    - *release-inputs-rule-changes
 
 # --- the DARWIN SESSION acceptance (#357): one turn that starts Jack's OWN node and recalls -------
 # `ops/bundle-darwin-session-smoke.sh` unpacks the darwin tarball, installs it, boots the bundle's

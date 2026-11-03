@@ -852,6 +852,14 @@ pub struct TuiUi<B: Backend> {
     /// row's hints are derived from it, so a rebound key never advertises the old binding
     /// (the T-50 invariant). Set once at session start by the runner ([`TuiUi::set_keymap`]).
     keymap: Mutex<crate::keymap::Keymap>,
+    /// #442: the shared writer whose flush can be deferred, when the backend is the real terminal.
+    /// [`Terminal::clear`] emits `ESC[2J` through `execute!`, which FLUSHES on its own, so the pty
+    /// receives a blank screen and then — once the frame has been composed — the repaint. A reader
+    /// can observe the blank in between and read "nothing is drawn" as a settled state. `begin`
+    /// holds the writer's bytes back so `clear` + `draw` leave in ONE flush; `commit` releases them.
+    /// `None` for in-memory backends (they never receive a stray write), which keep `clear`'s own
+    /// flush — [`TuiUi::new`] defaults to it and [`TuiUi::crossterm`] installs the deferred writer.
+    idle_erase: Option<SharedWriter>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -924,6 +932,7 @@ impl<B: Backend> TuiUi<B> {
             perm_mode: Mutex::new(crate::keymap::PermMode::Default.label().to_string()),
             transcript_screen: Mutex::new(false),
             keymap: Mutex::new(crate::keymap::Keymap::defaults()),
+            idle_erase: None,
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -3245,6 +3254,26 @@ impl<B: Backend> TuiUi<B> {
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
+        // #440: ratatui's `draw` is an incremental DIFF against its own previous buffer, so bytes
+        // written to the tty from OUTSIDE the backend — a raw `eprintln!` on any thread, a child
+        // process writing `/dev/tty`, a broken escape — land on cells the diff believes already
+        // hold the right content (the constant composer rule, the blank padding under the
+        // transcript) and NO later frame rewrites them, so the stray fragment survives the rest of
+        // the session (the #325 provenance records the same class: "the following frames … never
+        // repainted those cells"). During a streaming turn the diff is kept — a full erase on
+        // every delta would flash the whole screen — but on an IDLE redraw the surface is erased
+        // and every cell rewritten, so a stray write never outlives the turn that produced it.
+        // The issue's own expectation: a redraw clears any stray text.
+        // #442: when the backend can defer its flush, hold the erase back so it leaves in the SAME
+        // write as the repaint below (one flush = no observable blank frame). The buffer reset in
+        // `clear` still gives the next `draw` a full-repaint diff, exactly as before.
+        let deferred_erase = working.is_none() && self.idle_erase.is_some();
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
+            writer.begin();
+        }
+        if working.is_none() {
+            let _ = term.clear();
+        }
         let _ = term.draw(|f| {
             // T-44: the full-screen transcript scrollback view. When on, the transcript fills the
             // whole frame — the prompt screen's header, composer and status rows are hidden — so a
@@ -3732,6 +3761,10 @@ impl<B: Backend> TuiUi<B> {
                 render_dialog_overlay(f, confirm, mode_confirm_selected);
             }
         });
+        // #442: send the erase and the frame above to the tty together, as one flush.
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
+            let _ = writer.commit();
+        }
     }
 }
 
@@ -3807,10 +3840,78 @@ fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog) {
     render_centered_overlay(f, &title, dialog.lines());
 }
 
-impl TuiUi<CrosstermBackend<Stdout>> {
+/// #442: the terminal writer, shareable so a whole erase-and-repaint leaves the process in ONE
+/// write. [`Terminal::clear`] emits `ESC[2J` through crossterm's `execute!`, which FLUSHES by
+/// itself; under `begin` those bytes accumulate here instead, and `commit` releases them together
+/// with the frame that follows. Outside a deferred window the writer is transparent, so every other
+/// draw behaves exactly as before.
+#[derive(Clone)]
+pub struct SharedWriter(std::sync::Arc<Mutex<WriterState>>);
+
+struct WriterState {
+    out: Stdout,
+    buf: Vec<u8>,
+    defer: bool,
+}
+
+impl SharedWriter {
+    fn new(out: Stdout) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(WriterState {
+            out,
+            buf: Vec::new(),
+            defer: false,
+        })))
+    }
+
+    /// Hold writes back (the idle erase is about to be emitted) until [`Self::commit`].
+    fn begin(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.defer = true;
+    }
+
+    /// Release the held-back bytes to the tty in one write, then flush.
+    fn commit(&self) -> std::io::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.defer = false;
+        // `take` the buffer: the write needs `state.out` mutably, and borrowing another field of
+        // the same `MutexGuard` alongside it (through `Deref`) is not a disjoint-field borrow.
+        let buf = std::mem::take(&mut state.buf);
+        if !buf.is_empty() {
+            std::io::Write::write_all(&mut state.out, &buf)?;
+        }
+        std::io::Write::flush(&mut state.out)
+    }
+}
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.defer {
+            state.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        } else {
+            std::io::Write::write(&mut state.out, bytes)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.defer {
+            Ok(())
+        } else {
+            std::io::Write::flush(&mut state.out)
+        }
+    }
+}
+
+impl TuiUi<CrosstermBackend<SharedWriter>> {
     /// Attach to the real terminal via the crossterm backend.
     pub fn crossterm() -> std::io::Result<Self> {
-        Ok(Self::new(CrosstermBackend::new(std::io::stdout())))
+        let writer = SharedWriter::new(std::io::stdout());
+        // The initial frame inside `new` paints before the deferral handle exists; attach it after.
+        let mut ui = Self::new(CrosstermBackend::new(writer.clone()));
+        ui.idle_erase = Some(writer);
+        Ok(ui)
     }
 }
 

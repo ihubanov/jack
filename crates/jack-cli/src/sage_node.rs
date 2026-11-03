@@ -85,7 +85,7 @@
 //! says so (`semantic_degraded` + `jack_sage::EMBED_DOWN_ENV`), instead of claiming a semantic
 //! tier nothing measured (#217 class).
 
-use jack_sage::embed_server::{start_tiered_with, LocalOrder, LocalServer, StartedTier};
+use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
 use jack_sage::rerank_server::{
@@ -315,6 +315,19 @@ fn tier_line(kind: &str, line: &str) {
 /// One reranker lifecycle line — [`tier_line`] under the reranker's name.
 fn rerank_line(line: String) {
     tier_line("rerank", &line);
+}
+
+/// #451: set once the first recall's RRF fallback has been announced. Every later fallback is
+/// still reported in its own recall result and in `--debug`; the loud lifecycle line does not
+/// repeat per recall.
+static RERANK_FALLBACK_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// Announce the FIRST observed rerank fallback loudly (pre-grab stderr / `--debug`) and stay
+/// quiet for later ones (#451).
+pub(crate) fn announce_rerank_fallback(note: &str) {
+    if !RERANK_FALLBACK_ANNOUNCED.swap(true, Ordering::AcqRel) {
+        rerank_line(format!("jack: {note}"));
+    }
 }
 
 /// One memory-gate lifecycle line — [`tier_line`] under the judge's name, so a failed setup is
@@ -1653,7 +1666,7 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        let embed_record = start_embed(&home);
+        let embed_record = start_embed();
         embed_up = embed_tier_answered(embed_record.as_ref());
         if let Err(e) = start_locked(&home) {
             // The node never came up: do not leave its embedder running unattached.
@@ -1772,32 +1785,6 @@ pub(crate) fn attached_existing() -> bool {
 /// The sentinel key recording the embedding tier this node serves (#227).
 const EMBED_KEY: &str = "embed";
 
-/// #448: the local tier order the embedder starts with.
-///
-/// When SAGE's managed memory judge is **configured and present**, the device's ONE VRAM budget
-/// belongs to the judge. On the operator's 2 GiB MX130 the full-offload embedder held 1934 of
-/// 2048 MiB, so Ollama's runner could not allocate its compute buffers and every write was held
-/// "judge unavailable". llama.cpp has no VRAM cap (`-ngl` selects layers, not bytes), so a
-/// partial offload would be a guessed layer count on a device Jack cannot measure; CPU-only is
-/// deterministic and leaves the whole card.
-///
-/// Both halves matter. The gate switch defaults ON everywhere, so the switch alone claimed a
-/// yield on the darwin bundle — which ships no judge, serves no embedding tier, and hung the turn
-/// to its 300 s kill (job 155484). [`judge_server::managed_judge_installed`] is the measurement
-/// that keeps the claim true: SAGE's own on-disk record under this device's home, readable
-/// *before* the node starts. A loopback listener cannot be that signal — on a fresh start the
-/// embedder is chosen before Jack's node starts SAGE's Ollama, so a probe always saw nothing and
-/// the embedder kept the card even with the judge installed (the operator's 2026-11-03 retest of
-/// `c7ac5723`). With no judge (or with the gate disabled) the shipped GPU → CPU order is
-/// unchanged, and on a device with no GPU the CPU tier wins as it always did.
-fn embed_order(judge_configured: bool, judge_present: bool) -> LocalOrder {
-    if judge_configured && judge_present {
-        LocalOrder::CpuOnly
-    } else {
-        LocalOrder::GpuFirst
-    }
-}
-
 /// #448: did the embed record say a tier answered?
 ///
 /// `start_embed` writes `{"tier": "none", …}` when every candidate lost, so the record itself is
@@ -1815,8 +1802,9 @@ fn embed_tier_answered(record: Option<&serde_json::Value>) -> Option<bool> {
 /// runtime download (`JUDGE_INSTALL_TIMEOUT`, 900 s) before the turn starts — so a *default-on*
 /// switch must not spend it on a device that never asked. Two ways to qualify:
 ///
-/// * a semantic tier answered ([`embed_up`] `Some(true)`): this is the #448 laptop shape, where
-///   the deterministic GPU→CPU embedder leaves the card to the judge;
+/// * a semantic tier answered ([`embed_up`] `Some(true)`): this is the operator's laptop shape,
+///   where a working embedder means the device is being used for semantic recall and may want the
+///   gate too (#452: the judge is on the CPU, so it needs no card);
 /// * the operator asked explicitly (`JACK_SAGE_MEMORY_GATE=on/1`): the ruling's opt-in, which the
 ///   one-judge integration test sets to model a device that wants the gate and nothing else.
 ///
@@ -1830,31 +1818,23 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
-/// The order is [`embed_order`]: the installed local server **GPU → CPU** when no installed judge
-/// shares the card, else **CPU only** so SAGE's managed memory judge owns the GPU (#448), then an explicitly
+/// The order is the shipped one: the installed local server **GPU → CPU**, then an explicitly
 /// configured **remote as the fallback** — never an override, so a configured remote is not even
-/// probed when a local tier answers. The winner's URL is exported as `JACK_EMBED_URL` for THIS
-/// process (the transport is built immediately after [`ensure`] returns); the sentinel copy is
-/// what lets later attachers join the same tier and the last attacher stop the same server, which
-/// is why the caller writes it once the node has written its own file.
-///
-/// `home` is this device's SAGE data root: the judge measurement is its managed engine + pinned
-/// model, never a host-global listener (see [`embed_order`]).
+/// probed when a local tier answers. #452: the embedder is the FREQUENT consumer, so it keeps the
+/// GPU even when SAGE's managed judge is installed; the judge (rare, once per judged write) is
+/// pinned to the CPU through the node environment instead ([`spawn_command`]). The winner's URL is
+/// exported as `JACK_EMBED_URL` for THIS process (the transport is built immediately after
+/// [`ensure`] returns); the sentinel copy is what lets later attachers join the same tier and the
+/// last attacher stop the same server, which is why the caller writes it once the node has
+/// written its own file.
 ///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
-fn start_embed(home: &Path) -> Option<serde_json::Value> {
+fn start_embed() -> Option<serde_json::Value> {
     let remote = jack_sage::configured_embed_target()
         .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
-    match start_tiered_with(
-        embed_order(
-            judge_server::gate_enabled(),
-            judge_server::managed_judge_installed(home),
-        ),
-        remote,
-        &HttpProbe,
-    ) {
+    match start_tiered(remote, &HttpProbe) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
             tier_line(
@@ -2168,6 +2148,17 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>) {
             "the SAGE node reports its memory gate ON (managed-ollama {})",
             judge_server::JUDGE_MODEL
         ));
+        // #452: the placement is a contract, so it is REPORTED, not inferred from a log. The
+        // embedder's own device is on the `embedding tier …` line printed at start; this is the
+        // judge half: pinned CPU, answering on the managed Ollama's chat route.
+        judge_line(format!(
+            "jack: SAGE's memory judge runs on the CPU ({}={}), verdicts via the managed Ollama \
+             {}{}",
+            judge_server::OLLAMA_LLM_LIBRARY_ENV,
+            judge_server::OLLAMA_CPU_LIBRARY,
+            judge_server::DEFAULT_OLLAMA_URL,
+            judge_server::JUDGE_CHAT_PATH
+        ));
     } else if let Some(reason) = &outcome.unavailable {
         judge_debug(&format!(
             "the SAGE node reports its memory gate configured, but its judge is UNAVAILABLE \
@@ -2220,6 +2211,22 @@ fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime:
         "enabled": enabled,
     });
     if let Some(map) = record.as_object_mut() {
+        // #452: which tier the judge is on, and the one knob that put it there. Only a running
+        // gate has a placement; with no judge the fields are absent rather than a stale claim.
+        if enabled {
+            map.insert(
+                "device".into(),
+                serde_json::json!(judge_server::OLLAMA_CPU_LIBRARY),
+            );
+            map.insert(
+                "placement".into(),
+                serde_json::json!(format!(
+                    "{}={} on the SAGE node; inherited by the managed Ollama",
+                    judge_server::OLLAMA_LLM_LIBRARY_ENV,
+                    judge_server::OLLAMA_CPU_LIBRARY
+                )),
+            );
+        }
         if let Some(note) = notice {
             map.insert("report".into(), serde_json::json!(note));
         }
@@ -2432,15 +2439,16 @@ impl RerankWatch {
     }
 }
 
-/// Take the pre-recall snapshot of SAGE's sidecar log (#436).
+/// Take the pre-recall snapshot of SAGE's sidecar log (#436/#451).
 ///
-/// `None` when there is nothing to check: not under `--debug`, no reranker recorded for this node
-/// (a remote endpoint has no local log), or `<SAGE_HOME>/rerankd.log` does not exist yet (the node
-/// has not started its managed sidecar).
+/// `None` when there is nothing to check: no reranker recorded for this node (a remote endpoint
+/// has no local log), or `<SAGE_HOME>/rerankd.log` does not exist yet (the node has not started
+/// its managed sidecar).
+///
+/// Since #451 this is taken on EVERY recall, not only under `--debug`: a cancelled rerank leaves
+/// the results RRF-ordered, and that has to be reportable in the turn itself. Reading a log
+/// costs one stat/open and never makes a rerank call.
 pub(crate) fn rerank_watch_start() -> Option<RerankWatch> {
-    if !jack_provider::debug::enabled() {
-        return None;
-    }
     let home = sage_home()?;
     let v = read_sentinel_json(&home)?;
     let rerank = v.get(RERANK_KEY)?;
@@ -3409,8 +3417,8 @@ fn start_locked(home: &Path) -> Result<(), String> {
 
 /// Apply SAGE's memory-gate contract to a node build (#436 S3 route (a)).
 ///
-/// The gate is Jack's **opt-in**, and SAGE builds its OWN local judge from exactly ONE env value,
-/// `SAGE_LOCAL_JUDGE_MODEL`, against SAGE's managed Ollama. `SAGE_HUNCH_URL` /
+/// The gate is Jack's **opt-in**, and SAGE builds its OWN local judge from
+/// `SAGE_LOCAL_JUDGE_MODEL` against SAGE's managed Ollama. `SAGE_HUNCH_URL` /
 /// `SAGE_HUNCH_INCLUDE_DOMAINS` name a judge SERVICE instead (SAGE's documented precedence), so
 /// they are removed: the gate Jack enables is the managed one, and [`reconcile_judge`] reads what
 /// the node actually built. With the switch OFF every one of the three is removed, so a launch
@@ -3418,14 +3426,28 @@ fn start_locked(home: &Path) -> Result<(), String> {
 ///
 /// `enabled` is a parameter rather than a process-env read so both arms are a unit test instead of
 /// a race under the parallel harness.
+///
+/// #452 — the GPU belongs to the FREQUENT path. #448 moved the embedder to CPU whenever the judge
+/// was installed, which put the every-recall embedder at 80-113% CPU and regressed recall to
+/// p50 11.9 s. The split is flipped: the embedder keeps the card and SAGE's managed judge runs on
+/// the CPU. `OLLAMA_LLM_LIBRARY=cpu` is the bundled Ollama's own documented knob for that
+/// ([`judge_server::OLLAMA_LLM_LIBRARY_ENV`]); it is carried by the node and inherited by the
+/// managed Ollama (`internal/ollamad.childEnv` preserves it). Nothing else on the node is pinned,
+/// so SAGE's managed reranker is untouched. With the gate off the variable is REMOVED, so a launch
+/// environment cannot pin a CPU judge behind Jack's back.
 fn apply_judge_env(cmd: &mut Command, enabled: bool) {
     if enabled {
         cmd.env(
             judge_server::LOCAL_JUDGE_MODEL_ENV,
             judge_server::JUDGE_MODEL,
+        )
+        .env(
+            judge_server::OLLAMA_LLM_LIBRARY_ENV,
+            judge_server::OLLAMA_CPU_LIBRARY,
         );
     } else {
-        cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV);
+        cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV)
+            .env_remove(judge_server::OLLAMA_LLM_LIBRARY_ENV);
     }
     cmd.env_remove("SAGE_HUNCH_URL")
         .env_remove("SAGE_HUNCH_INCLUDE_DOMAINS");
@@ -3696,22 +3718,29 @@ mod tests {
         assert!(rec["pid"].is_null());
     }
 
-    /// #448: the managed memory judge owns the card only when it is configured **and installed**;
-    /// with no judge, or with the gate disabled, the shipped GPU → CPU order is unchanged.
-    ///
-    /// "Installed" is [`judge_server::managed_judge_installed`]: the engine + pinned model under
-    /// this device's SAGE home. It must be readable before the node starts (the embedder is chosen
-    /// first), which a loopback probe of SAGE's not-yet-started Ollama never was (#448 retest).
-    ///
-    /// The darwin bundle is the second row: the gate defaults ON there but no judge ships and no
-    /// managed Ollama exists, so "configured" alone claimed a yield the device could not honour
-    /// (job 155484: the embedder logged the yield, had no CPU tier, and the turn hung to the kill).
+    /// #452: the judge is pinned to the CPU on the node environment, and the embedder keeps the
+    /// shipped GPU → CPU order (it no longer yields the card as it did for #448). `enabled` is a
+    /// parameter, so this is deterministic under the parallel harness rather than a race on the
+    /// process env.
     #[test]
-    fn the_embedder_yields_the_card_only_when_the_judge_is_configured_and_present() {
-        assert_eq!(embed_order(true, true), LocalOrder::CpuOnly);
-        assert_eq!(embed_order(true, false), LocalOrder::GpuFirst);
-        assert_eq!(embed_order(false, true), LocalOrder::GpuFirst);
-        assert_eq!(embed_order(false, false), LocalOrder::GpuFirst);
+    fn the_judge_is_pinned_to_the_cpu_and_the_embedder_keeps_the_gpu() {
+        let pin = std::ffi::OsStr::new(judge_server::OLLAMA_LLM_LIBRARY_ENV);
+        let mut on = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut on, true);
+        let pinned: Vec<_> = on.get_envs().filter(|(k, _)| *k == pin).collect();
+        assert_eq!(pinned.len(), 1, "the judge placement is named exactly once");
+        assert_eq!(
+            pinned[0].1,
+            Some(std::ffi::OsStr::new(judge_server::OLLAMA_CPU_LIBRARY)),
+            "the managed judge runs on the CPU"
+        );
+
+        let mut off = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut off, false);
+        assert!(
+            off.get_envs().all(|(k, value)| k != pin || value.is_none()),
+            "with the gate off the CPU pin is removed, not inherited"
+        );
     }
 
     /// #448: the embed record is the measurement of "is there a semantic tier", and an absent

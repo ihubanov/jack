@@ -10,10 +10,9 @@
 //! * with no judge configured, a working local engine wins the **gpu** tier with the operator's
 //!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
 //!   an override ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
-//! * the embedder is **CPU only** exactly when the managed memory judge is **configured and
-//!   installed** under this device's SAGE home — the gate defaults on, so the switch alone is not
-//!   enough (#448) ([`the_embedder_yields_the_card_when_the_managed_judge_is_installed`], and its
-//!   absence twin [`the_embedder_keeps_the_card_when_no_managed_judge_is_installed`]);
+//! * the embedder keeps the **gpu** while SAGE's managed judge is pinned to the CPU on the node
+//!   environment (`OLLAMA_LLM_LIBRARY=cpu`) (#452)
+//!   ([`the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu`]);
 //! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
 //!   on keyword recall: it never enters SAGE's judge provisioning and never starts the reranker's
 //!   first-time downloads — the repro of job 155484's 300 s kill
@@ -54,6 +53,13 @@ const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 ledger = os.environ.get("EMBED_TEST_NODE_LEDGER")
+# #452: the node environment Jack spawned is the ONE place the judge's placement is shaped, so
+# record the two vars that decide it. A CPU pin here is the whole "judge on CPU" mechanism.
+envfile = os.environ.get("EMBED_TEST_NODE_ENV")
+if envfile:
+    with open(envfile, "w", encoding="utf-8") as f:
+        f.write("OLLAMA_LLM_LIBRARY=%s\n" % os.environ.get("OLLAMA_LLM_LIBRARY", ""))
+        f.write("SAGE_LOCAL_JUDGE_MODEL=%s\n" % os.environ.get("SAGE_LOCAL_JUDGE_MODEL", ""))
 # `EMBED_TEST_RERANKER=down` answers the managed-reranker status as a build that HAS the
 # reranker but has neither installed its engine nor downloaded its model, with nothing running.
 # That is the shape whose guided setup would stream a 15-minute install plus a 636 MB model.
@@ -293,16 +299,18 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let gguf = dir.join("gte.gguf");
     std::fs::write(&gguf, b"stub").expect("gguf stub");
     let argv_file = dir.join("argv");
+    let env_file = dir.join("node.env");
     let (mut remote, remote_url) = start_remote(&dir);
 
     let mut jack = base_command(&dir, &node)
-        // #448: this is the control arm — with no judge configured the embedder keeps the card
-        // and the shipped GPU → CPU order. The gate-on arm is the sibling test below.
+        // #452 control arm: with the gate OFF neither SAGE's judge nor the CPU pin is configured;
+        // the embedder keeps the shipped GPU → CPU order like it does with the gate on.
         .env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("JACK_EMBED_URL", &remote_url)
         .env("EMBED_TEST_ARGV", &argv_file)
+        .env("EMBED_TEST_NODE_ENV", &env_file)
         .env("EMBED_TEST_REMOTE_HITS", dir.join("remote.hits"))
         .spawn()
         .expect("spawn jack");
@@ -356,6 +364,13 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     assert!(
         !dir.join("remote.hits").exists(),
         "a configured remote must never be probed while a local tier answers"
+    );
+    // #452 control: with the gate off there is no judge to place, so the CPU pin must be REMOVED
+    // from the node environment rather than inherited from the launch shell.
+    let node_env = std::fs::read_to_string(&env_file).expect("the node was spawned");
+    assert!(
+        node_env.contains("OLLAMA_LLM_LIBRARY=\n"),
+        "the gate-off node must not carry a judge CPU pin:\n{node_env}"
     );
 
     // The last attacher's teardown stops the server WITH the node.
@@ -434,73 +449,30 @@ fn the_configured_remote_is_the_third_tier_from_the_binary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #448: the embedder yields the card **only** when the managed memory judge is configured AND
-/// installed. The gate defaults ON, so the switch alone is not evidence — on the darwin bundle it
-/// claimed "gpu: yielded to the managed memory judge" on a machine that ships no judge (job
-/// 155484).
+/// #452: the embedder keeps the card and the judge is pinned to the CPU.
 ///
-/// The measurement is SAGE's own on-disk record under **this test's scratch home** — nothing the
-/// CI host happens to listen on. The old arm read `127.0.0.1:11434` host-globally, which on a
-/// fresh start the product could never see either (Jack starts the node, and SAGE's Ollama, AFTER
-/// the embedder) and which made this test's expectation depend on the runner (p8299 msrv-floor
-/// job 155937). Each arm writes (or refuses to write) the engine + pinned model into its own
-/// home, so the expectation is per-device and deterministic.
+/// #448 made an installed judge switch the embedder to CPU-only, which put the every-recall
+/// embedder at 80-113% CPU and regressed recall (p50 11.9 s). The judge is the RARE path, so it
+/// is pinned to the CPU on the node environment (`OLLAMA_LLM_LIBRARY=cpu`) instead; the embedder
+/// still wins `gpu` with `-ngl 99` and the report makes no yield claim. This is the binary-level
+/// witness: a real `jack` process builds the node environment and launches the embedder.
 #[test]
-fn the_embedder_keeps_the_card_when_no_managed_judge_is_installed() {
-    run_judge_arm(false);
-}
-
-#[test]
-fn the_embedder_yields_the_card_when_the_managed_judge_is_installed() {
-    run_judge_arm(true);
-}
-
-/// SAGE's installed-managed-judge record under this scratch home: the engine binary and the
-/// pinned model's manifest (`<home>/ollama/bin/ollama`, `<home>/ollama-models/manifests/…/<name>/<tag>`).
-/// This is the layout the operator's install has; the product's predicate is what must recognise
-/// it, so a drift here fails the test loudly.
-fn install_managed_judge(dir: &Path) {
-    let home = dir.join("sage");
-    let engine = home.join("ollama").join("bin").join("ollama");
-    std::fs::create_dir_all(engine.parent().expect("engine dir")).expect("create the engine dir");
-    std::fs::write(&engine, b"stub").expect("engine stub");
-
-    let (name, tag) = jack_sage::judge_server::JUDGE_MODEL
-        .split_once(':')
-        .expect("JUDGE_MODEL names a tag");
-    let manifest = home
-        .join("ollama-models")
-        .join("manifests")
-        .join("test-registry")
-        .join("library")
-        .join(name)
-        .join(tag);
-    std::fs::create_dir_all(manifest.parent().expect("manifest dir"))
-        .expect("create the manifest dir");
-    std::fs::write(manifest, b"stub").expect("manifest stub");
-}
-
-fn run_judge_arm(installed: bool) {
+fn the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu() {
     let _serial = serial();
-    let dir = scratch(if installed {
-        "judge-installed"
-    } else {
-        "judge-absent"
-    });
+    let dir = scratch("judge-cpu");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
     std::fs::write(&gguf, b"stub").expect("gguf stub");
     let argv_file = dir.join("argv");
-    if installed {
-        install_managed_judge(&dir);
-    }
+    let env_file = dir.join("node.env");
 
     let mut jack = base_command(&dir, &node)
         .env(GATE_ENV, "on")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("EMBED_TEST_ARGV", &argv_file)
+        .env("EMBED_TEST_NODE_ENV", &env_file)
         .spawn()
         .expect("spawn jack");
 
@@ -513,37 +485,33 @@ fn run_judge_arm(installed: bool) {
         .unwrap_or_default();
     let argv = std::fs::read_to_string(&argv_file).expect("the server was launched");
     let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
-    if installed {
-        assert_eq!(
-            tier,
-            Some("cpu"),
-            "an installed judge owns the card, so the embedder must be CPU-only; sentinel:\n\
-             {snap:#}\njack.err:\n{err}"
-        );
-        assert!(
-            report.contains("yielded to the managed memory judge"),
-            "the report must name the GPU yield: {report}"
-        );
-        assert!(
-            argv.contains("-ngl 0") && !argv.contains("-ngl 99"),
-            "the CPU tier keeps every layer on the CPU: {argv}"
-        );
-    } else {
-        assert_eq!(
-            tier,
-            Some("gpu"),
-            "no judge is installed, so the shipped GPU → CPU order must be unchanged; sentinel:\n\
-             {snap:#}\njack.err:\n{err}"
-        );
-        assert!(
-            !report.contains("yielded to the managed memory judge"),
-            "no judge is installed, so a yield claim is false: {report}"
-        );
-        assert!(
-            argv.contains("-ngl 99"),
-            "the shipped GPU tier offloads as it always did: {argv}"
-        );
-    }
+    let node_env = std::fs::read_to_string(&env_file).expect("the node was spawned");
+    assert_eq!(
+        tier,
+        Some("gpu"),
+        "the embedder is the frequent path and keeps the card; sentinel:\n{snap:#}\njack.err:\n{err}"
+    );
+    assert!(
+        !report.contains("yielded to the managed memory judge"),
+        "the embedder no longer yields the card: {report}"
+    );
+    assert!(
+        argv.contains("-ngl 99"),
+        "the GPU tier offloads as it always did: {argv}"
+    );
+    // #452: the judge is pinned to the CPU on the node environment; the managed Ollama inherits
+    // it and SAGE's reranker (`llama-server`) ignores it because it is an OLLAMA_* name.
+    assert!(
+        node_env.contains("OLLAMA_LLM_LIBRARY=cpu"),
+        "the managed judge must be pinned to the CPU:\n{node_env}"
+    );
+    assert!(
+        node_env.contains(&format!(
+            "SAGE_LOCAL_JUDGE_MODEL={}",
+            jack_sage::judge_server::JUDGE_MODEL
+        )),
+        "the gate is on, so SAGE must be told to build its judge:\n{node_env}"
+    );
     let server_pid = embed
         .get("pid")
         .and_then(serde_json::Value::as_u64)
@@ -568,9 +536,8 @@ fn run_judge_arm(installed: bool) {
 /// judge's routes stream a 900 s Ollama install (which a *default-on* switch does not license; an
 /// explicit opt-in does — see the sibling test) and the reranker's stream a 15-minute
 /// engine/model download a keyword-only install can never use. The ledger proves the routes were
-/// never called (the old code called them the moment the dashboard answered), and the
-/// sentinel/`jack.err` pair proves no yield claim is made for a scratch home that installs no
-/// judge.
+/// never called (the old code called them the moment the dashboard answered), and the sentinel
+/// records the measured no-tier shape rather than a stale tier claim.
 #[test]
 fn a_keyword_only_install_skips_memory_stack_provisioning() {
     let _serial = serial();
@@ -586,16 +553,6 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
         "no engine and no remote is the measured no-tier shape; sentinel:\n{snap:#}\njack.err:\n{}",
         std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
     );
-    let report = embed
-        .get("report")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    assert!(
-        !report.contains("yielded to the managed memory judge"),
-        "the gate defaults on but this scratch home installs no judge, so a yield claim is \
-         false: {report}"
-    );
-
     let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
     // #448: only the LONG streams are withheld. The reranker's status read (and the adoption of a
     // sidecar that is already running) is how the session tells the truth about the node, so it
@@ -727,7 +684,7 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
     );
     assert!(
         !err.contains("yielded to the managed memory judge"),
-        "the opt-in is not a presence measurement, so no yield may be claimed; jack.err:\n{err}"
+        "the embedder no longer yields the card (#452); jack.err:\n{err}"
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
