@@ -138,6 +138,7 @@ fn config(endpoint: String) -> HttpSageConfig {
         domain_tag: None,
         commit_on_remember: false,
         verify_write: false,
+        recall_timeout: std::time::Duration::from_secs(60),
     }
 }
 

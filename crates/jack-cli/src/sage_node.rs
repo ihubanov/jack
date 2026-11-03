@@ -317,6 +317,19 @@ fn rerank_line(line: String) {
     tier_line("rerank", &line);
 }
 
+/// #451: set once the first recall's RRF fallback has been announced. Every later fallback is
+/// still reported in its own recall result and in `--debug`; the loud lifecycle line does not
+/// repeat per recall.
+static RERANK_FALLBACK_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// Announce the FIRST observed rerank fallback loudly (pre-grab stderr / `--debug`) and stay
+/// quiet for later ones (#451).
+pub(crate) fn announce_rerank_fallback(note: &str) {
+    if !RERANK_FALLBACK_ANNOUNCED.swap(true, Ordering::AcqRel) {
+        rerank_line(format!("jack: {note}"));
+    }
+}
+
 /// One memory-gate lifecycle line — [`tier_line`] under the judge's name, so a failed setup is
 /// visible in `--debug` and on the pre-screen stderr stream, never only in a sentinel (#447).
 fn judge_line(line: String) {
@@ -2432,15 +2445,16 @@ impl RerankWatch {
     }
 }
 
-/// Take the pre-recall snapshot of SAGE's sidecar log (#436).
+/// Take the pre-recall snapshot of SAGE's sidecar log (#436/#451).
 ///
-/// `None` when there is nothing to check: not under `--debug`, no reranker recorded for this node
-/// (a remote endpoint has no local log), or `<SAGE_HOME>/rerankd.log` does not exist yet (the node
-/// has not started its managed sidecar).
+/// `None` when there is nothing to check: no reranker recorded for this node (a remote endpoint
+/// has no local log), or `<SAGE_HOME>/rerankd.log` does not exist yet (the node has not started
+/// its managed sidecar).
+///
+/// Since #451 this is taken on EVERY recall, not only under `--debug`: a cancelled rerank leaves
+/// the results RRF-ordered, and that has to be reportable in the turn itself. Reading a log
+/// costs one stat/open and never makes a rerank call.
 pub(crate) fn rerank_watch_start() -> Option<RerankWatch> {
-    if !jack_provider::debug::enabled() {
-        return None;
-    }
     let home = sage_home()?;
     let v = read_sentinel_json(&home)?;
     let rerank = v.get(RERANK_KEY)?;

@@ -156,6 +156,53 @@ pub const OBSERVED_EMBEDDING_PROVIDER: &str =
 pub const OBSERVED_MIN_CONFIDENCE: f64 = 0.7;
 /// The observed `top_k` in the fixture (the spec §7 example uses 25; the capture used 5).
 pub const OBSERVED_TOP_K: u32 = 5;
+/// The largest recall `top_k` Jack will ASK for (#451).
+///
+/// On a node with a reranker attached the cross-encoder rescores an oversampled candidate pool
+/// derived from this value (`top_k × SAGE_RERANK_OVERSAMPLE`), so an unbounded tool parameter
+/// could ask a CPU device to score a pool it can never finish inside `SAGE_RERANK_TIMEOUT_MS`.
+/// Clamping here is the client-side half of the cap; a post-v23 SAGE node ignores `top_k` for its
+/// disclosure scan (`api/rest/memory_handler.go` `appV23DisclosureRecallScanLimit = 100`) and
+/// sizes the rerank pool from that scan limit instead, which only SAGE can change (#451 handoff).
+///
+/// 20 matches the node's own dashboard recall clamp (`web/handler.go`
+/// `handleSaveRecallSettings`, 3..=20) so a value Jack accepts is one the node itself considers
+/// sane.
+pub const MAX_RECALL_TOP_K: u32 = 20;
+
+/// The recall `top_k` to send: the caller's (or the configured default), capped at
+/// [`MAX_RECALL_TOP_K`].
+#[must_use]
+fn recall_top_k(requested: Option<u32>, configured: u32) -> u32 {
+    requested.unwrap_or(configured).min(MAX_RECALL_TOP_K)
+}
+
+/// Headroom above SAGE's rerank budget for the rest of a recall (RRF fusion, disclosure
+/// filtering and serialization).
+const RECALL_HEADROOM: Duration = Duration::from_secs(10);
+
+/// The client deadline for one recall POST. Derived from the SAME budget the node applies to its
+/// rerank call, so Jack never waits 60 s on a node whose own budget is 2 s (or 30 s because an
+/// operator raised it). When this fires the socket is closed, which cancels the node's request
+/// context and therefore its in-flight rerank — the abort Jack can actually send (#451).
+fn recall_post_timeout() -> Duration {
+    let budget_ms = std::env::var("SAGE_RERANK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_RERANK_BUDGET_MS);
+    recall_post_timeout_for(Some(budget_ms))
+}
+
+/// The note SAGE applies when `SAGE_RERANK_TIMEOUT_MS` is unset (`internal/embedding/reranker.go`
+/// `defaultRerankerTimeoutMS`).
+const DEFAULT_RERANK_BUDGET_MS: u64 = 2000;
+
+/// [`recall_post_timeout`], as a pure function so the derivation is pinned without touching the
+/// process environment.
+fn recall_post_timeout_for(budget_ms: Option<u64>) -> Duration {
+    Duration::from_millis(budget_ms.unwrap_or(DEFAULT_RERANK_BUDGET_MS)) + RECALL_HEADROOM
+}
 /// The confidence jack sends when committing a staged, **ungrounded** `remember_fact`. The
 /// commit confidence itself is **not observed** (the tool has no confidence field), so this is a
 /// held choice: it sits above the node's default 0.70 floor so the observed staging promise
@@ -536,6 +583,8 @@ impl WireQueryResponse {
             filter_note: synthesise_filter_note(hidden, floor),
             recall_mode: lane.mode().to_string(),
             semantic_degraded: lane.semantic_degraded(),
+            // The rerank witness is client-side and lands after the round-trip (#451).
+            rerank_note: None,
         }
     }
 }
@@ -612,6 +661,11 @@ pub struct HttpSageConfig {
     /// a loud line when the content is not visible. Off by default: it doubles the write's
     /// round-trips and needs a working embedder.
     pub verify_write: bool,
+    /// Socket deadline for ONE recall POST (#451). Defaults to [`recall_post_timeout`] — the
+    /// node's rerank budget plus headroom. On expiry the connection is dropped, which cancels
+    /// the node's request context and stops its in-flight rerank; the test seam is this field so
+    /// a stub can prove the abort without waiting the production budget.
+    pub recall_timeout: Duration,
 }
 
 impl HttpSageConfig {
@@ -700,6 +754,7 @@ impl HttpSageConfig {
             verify_write: std::env::var(VERIFY_WRITE_ENV)
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
+            recall_timeout: recall_post_timeout(),
         }))
     }
 
@@ -1205,7 +1260,7 @@ impl HttpSageTransport {
             provider: self.config.provider.clone(),
             query: request.query.clone(),
             status_filter: status_filter.to_string(),
-            top_k: request.top_k.unwrap_or(self.config.top_k),
+            top_k: recall_top_k(request.top_k, self.config.top_k),
         };
         serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
@@ -1215,17 +1270,23 @@ impl HttpSageTransport {
 
     /// One signed recall round-trip on `path` (hybrid or legacy vector), parsed as the shared
     /// response shape. The error names the path so a fallback can say which lane failed.
+    ///
+    /// The socket deadline is [`recall_post_timeout`], not the generic 60 s: on expiry the
+    /// transport drops the connection, which is the only abort a plain HTTP recall can send, and
+    /// the node cancels the request context its rerank call runs under (#451).
     fn post_recall(&self, path: &str, body: &[u8]) -> Result<WireQueryResponse, SageError> {
         let url = format!("{}{path}", self.config.endpoint);
         // #344: sign the path the request will actually carry (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response =
+            crate::http::request_timeout(&url, "POST", &headers, body, self.config.recall_timeout)
+                .map_err(|e| {
+                    SageError::Transport(format!(
+                        "SAGE node unreachable at {}: {e}",
+                        self.config.endpoint
+                    ))
+                })?;
         if response.status != 200 {
             return Err(SageError::Rejected {
                 tool: "sage_recall".into(),
@@ -1395,7 +1456,7 @@ impl HttpSageTransport {
             "provider": self.config.provider.clone(),
             "query": request.query.clone(),
             "status_filter": status_filter.to_string(),
-            "top_k": request.top_k.unwrap_or(self.config.top_k),
+            "top_k": recall_top_k(request.top_k, self.config.top_k),
         }))
         .map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
@@ -1774,6 +1835,7 @@ impl SageTransport for HttpSageTransport {
                             )),
                             recall_mode: RECALL_MODE_KEYWORD.to_string(),
                             semantic_degraded: true,
+                            rerank_note: None,
                         };
                         return serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
                             tool: tool.to_string(),
@@ -2257,6 +2319,7 @@ mod egress_tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()
     }
@@ -2276,8 +2339,101 @@ mod egress_tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()
+    }
+
+    /// #451: a recall request is capped, so no tool parameter can ask a reranker for an
+    /// unbounded candidate pool. The cap is visible on the wire body itself, not just in a
+    /// helper.
+    #[test]
+    fn the_recall_body_caps_top_k() {
+        let t = transport("http://127.0.0.1:9");
+        let mut request = RecallRequest::new("q");
+        request.top_k = Some(10_000);
+        let body = t
+            .recall_body(&request, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("serialise");
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["top_k"], u64::from(MAX_RECALL_TOP_K), "{sent}");
+        assert_eq!(recall_top_k(Some(5), 5), 5);
+        assert_eq!(recall_top_k(None, 5), 5);
+        assert_eq!(recall_top_k(None, 1000), MAX_RECALL_TOP_K);
+    }
+
+    /// #451: the recall POST deadline follows SAGE's rerank budget instead of the generic 60 s.
+    #[test]
+    fn the_recall_deadline_follows_the_rerank_budget() {
+        assert_eq!(
+            recall_post_timeout_for(None),
+            Duration::from_millis(2000) + RECALL_HEADROOM
+        );
+        assert_eq!(
+            recall_post_timeout_for(Some(30_000)),
+            Duration::from_secs(30) + RECALL_HEADROOM
+        );
+    }
+
+    /// #451: when a recall misses its deadline, the client CLOSES the socket — the abort a plain
+    /// HTTP recall can send, and what cancels the node's request context (and the rerank running
+    /// under it). A regression to the generic 60 s budget fails the elapsed bound; a leaked
+    /// connection fails the EOF the stub must observe.
+    #[test]
+    fn a_recall_that_misses_its_deadline_closes_the_socket() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            // The node holds the answer; only the client's deadline ends this. Drain whatever
+            // request bytes remain, then `Ok(0)` is the peer's FIN — the recall really aborted
+            // the request rather than leaking it. A read timeout (no FIN) reports false.
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut closed = false;
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(closed);
+        });
+
+        let mut t = transport(&format!("http://127.0.0.1:{}", addr.port()));
+        t.config.recall_timeout = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let err = t.post_recall(HYBRID_PATH, b"{}").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "the recall must honour its deadline, not fail early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the recall must use the configured deadline, not the generic 60 s: {elapsed:?} \
+             ({err})"
+        );
+        assert!(matches!(err, SageError::Transport(_)), "got {err:?}");
+        let closed = rx
+            .recv_timeout(Duration::from_secs(6))
+            .expect("the stub must observe the connection close");
+        assert!(
+            closed,
+            "the deadline must close the socket (the node cancels its request context, and the \
+             rerank under it, only when the peer disconnects)"
+        );
     }
 
     #[test]

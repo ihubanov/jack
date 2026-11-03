@@ -79,6 +79,12 @@ pub struct RecallEnvelope {
     /// True if embedding recall degraded (e.g. keyword fallback).
     #[serde(default)]
     pub semantic_degraded: bool,
+    /// Why these results are **RRF-ordered rather than reranker-ordered** (#451), when the
+    /// client could witness it. `None` means either the reranker finished or there was nothing
+    /// to witness; it is never set from a guess. The note is appended to
+    /// [`RecallOutcome::render`] so a fallback is visible in the turn, not only under `--debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_note: Option<String>,
 }
 
 /// Why a recall returned what it did — the explicit empty-vs-broken signal (see crate docs).
@@ -137,6 +143,16 @@ impl RecallOutcome {
     /// The full envelope, regardless of variant.
     #[must_use]
     pub fn envelope(&self) -> &RecallEnvelope {
+        match self {
+            Self::Records { envelope } | Self::Withheld { envelope } | Self::Empty { envelope } => {
+                envelope
+            }
+        }
+    }
+
+    /// The full envelope, mutable — the seam for facts derived **after** the round-trip that the
+    /// node cannot report, such as the client-side rerank witness (#451).
+    pub fn envelope_mut(&mut self) -> &mut RecallEnvelope {
         match self {
             Self::Records { envelope } | Self::Withheld { envelope } | Self::Empty { envelope } => {
                 envelope
@@ -211,6 +227,12 @@ impl RecallOutcome {
                     out.push_str(note);
                     out.push('\n');
                 }
+                // #451: an answer served after the reranker was cancelled/absent is RRF-ordered,
+                // not reranker-ordered. Say so here, where the turn actually reads the result.
+                if let Some(note) = &env.rerank_note {
+                    out.push_str(note);
+                    out.push('\n');
+                }
                 out
             }
             Self::Withheld { .. } => {
@@ -218,15 +240,27 @@ impl RecallOutcome {
                     .filter_note
                     .clone()
                     .unwrap_or_else(|| "records were withheld below the confidence floor".into());
-                format!(
+                let mut out = format!(
                     "{MEMORY_SENTINEL}\n{} memory record(s); {} withheld below floor {:.2}: {note}\n",
                     env.memories.len(),
                     env.hidden_by_confidence_floor,
                     env.confidence_floor
-                )
+                );
+                if let Some(note) = &env.rerank_note {
+                    out.push_str(note);
+                    out.push('\n');
+                }
+                out
             }
             Self::Empty { .. } => {
-                "SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n".to_string()
+                let mut out =
+                    "SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n"
+                        .to_string();
+                if let Some(note) = &env.rerank_note {
+                    out.push_str(note);
+                    out.push('\n');
+                }
+                out
             }
         }
     }
@@ -322,6 +356,7 @@ mod tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            rerank_note: None,
         }
     }
 
@@ -343,5 +378,17 @@ mod tests {
         assert!(text.contains("a fact the gate held"), "{text}");
         assert!(!text.contains("HELD FOR REVIEW"), "{text}");
         assert!(!text.contains("held for review"), "{text}");
+    }
+
+    /// #451: an RRF fallback must be READ in the rendered result, not only in `--debug`. The
+    /// note is appended to every non-empty variant (and Empty) so the turn cannot present
+    /// reranker-less ordering without saying so.
+    #[test]
+    fn a_rerank_fallback_note_is_rendered_in_the_turn_output() {
+        let mut outcome = RecallOutcome::from_envelope(envelope(record("committed")));
+        assert!(!outcome.render().contains("RERANK FALLBACK"));
+        outcome.envelope_mut().rerank_note = Some("RERANK FALLBACK: test note".into());
+        let text = outcome.render();
+        assert!(text.contains("RERANK FALLBACK: test note"), "{text}");
     }
 }
