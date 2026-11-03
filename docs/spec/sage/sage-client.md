@@ -58,6 +58,7 @@ request shapes. Observed tools and their request fields:
 | `filter_note` | string | human note when records were withheld |
 | `recall_mode` | enum (`semantic_only`\|`keyword_only`\|`hybrid`\|…) | the lane that served the call; `hybrid` is the reranker-ordered fused lane (#436 S1b) |
 | `semantic_degraded` | boolean | true if embedding recall degraded (e.g. keyword fallback) |
+| `rerank_note` | string (client-synthesised, absent when silent) | why the answer is RRF-ordered rather than reranker-ordered: the sidecar log showed the node cancelled its rerank at its budget, made no call, or could not be read (#451). A finished rerank adds nothing. |
 
 ### 2.3 Memory record
 
@@ -317,7 +318,7 @@ Both requests are **signed**: headers `X-Agent-Id` (64-hex), `X-Nonce`, `X-Times
 | `confidence_score` | `confidence` |
 | `filtered.confidence_floor` | `confidence_floor` (top level) |
 | `filtered.hidden_by_confidence_floor` | `hidden_by_confidence_floor` (top level) |
-| — (not sent) | `filter_note`, `recall_mode`, `semantic_degraded` (synthesised client-side) |
+| — (not sent) | `filter_note`, `recall_mode`, `semantic_degraded`, `rerank_note` (synthesised client-side; `rerank_note` is #451's sidecar-log witness) |
 
 Per-record wire keys observed: `memory_id`, `submitting_agent`, `content`, `content_hash`,
 `memory_type`, `domain_tag`, `confidence_score`, `initial_confidence`, `corroboration_count`,

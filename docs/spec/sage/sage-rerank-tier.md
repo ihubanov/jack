@@ -136,6 +136,31 @@ inside the **hybrid** search, so:
   the hybrid failure and the lane that served, and `--debug` logs
   `jack-sage-recall: <status> via <recall_mode>` plus the decisions-refresh line's `via` suffix.
 
+## 5d. The candidate pool and the RRF fallback (#451)
+
+The pool a rerank scores is **SAGE's** decision, not the recall request's. On a post-v23 node the
+recall handler replaces every caller's `top_k` with its disclosure scan limit
+(`api/rest/memory_handler.go` `appV23DisclosureRecallScanLimit = 100`, applied by
+`disclosureRecallTopK`), and the store sizes the rerank pool from that scan limit
+(`internal/store/sqlite.go` `SearchHybrid`: `requestedTopK × rerankerOversample`, clamped). That is
+why a `top_k=5` recall was measured sending **docs=100** per `/v1/rerank` call — not Jack's request
+and not the probe's ten-document constant. SAGE owns the cap; see the #451 handoff.
+
+Jack's side is:
+
+- **Cap the ask.** `MAX_RECALL_TOP_K = 20` (`crates/jack-sage/src/wire.rs`), matching the node's own
+  dashboard recall clamp. Jack's ordinary recall asks `top_k = 5` (a 10-document pool at SAGE's
+  oversample 2).
+- **Abort what it can.** The recall POST uses a socket deadline of `SAGE_RERANK_TIMEOUT_MS + 10 s`
+  rather than the generic 60 s. When it fires the connection is closed, which is the only abort a
+  plain HTTP recall can send; the node's request context — and the rerank call it runs under — is
+  cancelled by that disconnect. A test holds the node's answer and asserts the peer FIN.
+- **Report the fallback.** The sidecar-log witness is taken on every recall (not only under
+  `--debug`). A witnessed `Cancelled` (the node's own deadline fired), `NoCall`, `InFlight`,
+  `Mixed` or unreadable log sets the envelope's `rerank_note`, which the rendered recall result
+  carries into the turn (`RERANK FALLBACK: … these results are RRF-ordered …`). The first one in a
+  process is also announced on the ordinary screen. A completed rerank adds nothing.
+
 ## 6. Measured, and what is still open
 
 Measured on the pinned assets and the pinned node (2026-11-02):
@@ -149,12 +174,35 @@ Measured on the pinned assets and the pinned node (2026-11-02):
 | Live managed reranker (operator's node, 8082) | started through its own `setup/start`; `running=true`, `managed=true`, a test call scored **3.5** against **−11.0** |
 | Score scale (earlier MR) | `/v1/rerank` returns **raw logits**; the probe's `[0,1]` range check rejected every healthy answer, so a working reranker read as "did not start" |
 
+#451 pool measurement (Jetson AGX Orin, 12 cores, CPU tier, pinned `bge-reranker-v2-m3-Q8_0`,
+the Jetson's own llama.cpp `0.6.0-dev`, `-ngl 0`, one sidecar; loadavg 1.8/2.0/1.2 at start):
+
+| pool (docs) | p50 | p95 | n | records |
+|---|---|---|---|---|
+| 10 | **779 ms** | 783 ms | 5 | ~30 tokens |
+| 20 | **2335 ms** | 2950 ms | 5 | ~30 tokens |
+| 50 | **5946 ms** | 6469 ms | 5 | ~30 tokens |
+| 100 | **7718 ms** | 7718 ms | 3 | ~30 tokens |
+| 10 | **1443 ms** | 1446 ms | 5 | ~110 tokens (record-like) |
+| 20 | **2874 ms** | 2879 ms | 5 | ~110 tokens |
+| 50 | **7173 ms** | 7173 ms | 3 | ~110 tokens |
+| 100 | **14 314 ms** | 14 314 ms | 3 | ~110 tokens |
+
+Only a 10-document pool fits `SAGE_RERANK_TIMEOUT_MS=2000` on this CPU tier; 20 already exceeds it.
+The 100-document pool measured earlier through the node was 40.1 s p50 / 48.8 s p95 on the same
+class of device (an even longer document set; #436 note 24242).
+
 Still open:
 
-- **The ON arm of the Jetson A/B is UNMEASURED.** The pinned node sent **docs=100** per
-  `/v1/rerank` call (not top_k 10 × oversample 2 = 20); every request exceeded the node's 30 s
-  timeout and was cancelled by the client, so there is no paired OFF/ON latency or ranking value
-  on that build. No `SAGE_RERANK_TIMEOUT_MS` value is set from an unmeasured p95.
+- **The pool cap is SAGE's to make.** The post-v23 disclosure scan limit (100) sizes the rerank
+  pool regardless of the caller's `top_k`. Jack cannot change it from the request or from any
+  `SAGE_RERANK_*` value; the handoff proposes decoupling the scan from the rerank pool and capping
+  the latter at `top_k × oversample`, device-aware and ≤10 on a CPU tier.
+- **The ON arm of the Jetson A/B is UNMEASURED at product quality.** The pinned node sent
+  **docs=100** per `/v1/rerank` call (not top_k 10 × oversample 2 = 20); every request exceeded the
+  node's 30 s timeout and was cancelled by the client, so there is no paired OFF/ON quality or
+  recall-latency value on that build. No `SAGE_RERANK_TIMEOUT_MS` value is set from an unmeasured
+  p95.
 - **The on/off A/B on Jack's own queries** continues off this laptop; it does not block this slice.
 - **The Metal/GPU tier was not measured** on the earlier host: it answered a Metal OOM while a CI
   job held its memory. The managed sidecar's `-ngl` is SAGE's choice, not Jack's.

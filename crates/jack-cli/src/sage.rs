@@ -867,7 +867,7 @@ impl SageSurface {
         // this recall made the node do.
         let watch = crate::sage_node::rerank_watch_start();
         let recalled = self.sage.mid_turn_recall(query);
-        let outcome = recalled.map_err(|err| match Self::startup_grace_error(&err) {
+        let mut outcome = recalled.map_err(|err| match Self::startup_grace_error(&err) {
             Some(msg) => SageError::Rejected {
                 tool: "sage_recall".into(),
                 detail: msg,
@@ -882,18 +882,12 @@ impl SageSurface {
             status_word(outcome.status()),
             outcome.envelope().recall_mode
         ));
-        // #436: "via hybrid" says which LANE served the call, not whether its reranker did. The
-        // witness is the reranker's OWN log: the node's request to it is recorded there (a
+        // #436/#451: "via hybrid" says which LANE served the call, not whether its reranker did.
+        // The witness is the reranker's OWN log: the node's request to it is recorded there (a
         // finished task, or `stop: cancel task` when the node's deadline fired). Reading that log
         // costs no rerank call, so the check cannot time out and cannot contend with the recall it
         // is describing — which is exactly what the old re-score probe did under load.
-        if outcome.status() == RecallStatus::Records
-            && outcome.envelope().recall_mode == jack_sage::RECALL_MODE_HYBRID
-        {
-            if let Some(watch) = watch {
-                jack_provider::debug::log(&rerank_evidence(&watch));
-            }
-        }
+        attach_rerank_witness(&mut outcome, watch.as_ref());
         Ok(outcome)
     }
 
@@ -906,8 +900,12 @@ impl SageSurface {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_recall: invalid input: {err}")),
         };
+        // #451: the same sidecar-log snapshot the mid-turn recall takes, so a model-facing
+        // recall reports an RRF fallback in its own result rather than leaving it to `--debug`.
+        let watch = crate::sage_node::rerank_watch_start();
         match self.sage.recall_request(&request) {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                attach_rerank_witness(&mut outcome, watch.as_ref());
                 let content = outcome.render();
                 let data = recall_json(&Ok(outcome));
                 Outcome::ok_with_data(content, data)
@@ -2009,13 +2007,67 @@ pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
     }
 }
 
-/// #436: what the node's OWN rerank call did, as one `--debug` line — the reranker's log is the
-/// witness, read from the window this recall opened. No rerank call is made here, so the check
-/// cannot time out, contend with the recall, or report a same-query replay instead of the real
-/// thing.
-fn rerank_evidence(watch: &crate::sage_node::RerankWatch) -> String {
-    let outcome = crate::sage_node::rerank_witness(watch).map_err(|e| e.to_string());
-    rerank_evidence_line(outcome, watch.budget_ms())
+/// #451: attach the client-side rerank witness to a successful hybrid recall.
+///
+/// `recall_mode: hybrid` only names the LANE; the node's answer carries no "the reranker ran"
+/// flag. The witness is the reranker's OWN log, read from the window this recall opened (a
+/// finished task, `stop: cancel task`, or no call at all). A cancelled/absent rerank leaves the
+/// results RRF-ordered, so the note lands in [`RecallOutcome::render`] where the turn reads it —
+/// not only in `--debug` — and the first one in a process is also announced loudly.
+fn attach_rerank_witness(
+    outcome: &mut RecallOutcome,
+    watch: Option<&crate::sage_node::RerankWatch>,
+) {
+    if outcome.status() != RecallStatus::Records
+        || outcome.envelope().recall_mode != jack_sage::RECALL_MODE_HYBRID
+    {
+        return;
+    }
+    let Some(watch) = watch else {
+        return;
+    };
+    let witnessed = crate::sage_node::rerank_witness(watch).map_err(|e| e.to_string());
+    // The witness is consumed twice: the debug line and the result note. `Result<_, String>` is
+    // not `Copy`, so the earlier consumer takes a clone.
+    let note = rerank_fallback_note(witnessed.clone(), watch.budget_ms());
+    jack_provider::debug::log(&rerank_evidence_line(witnessed, watch.budget_ms()));
+    if let Some(note) = note {
+        crate::sage_node::announce_rerank_fallback(&note);
+        outcome.envelope_mut().rerank_note = Some(note);
+    }
+}
+
+/// The loud, result-facing words for a witnessed rerank outcome. `Completed` and "nothing to
+/// witness" are silent; everything else names what ordering the caller actually got.
+fn rerank_fallback_note(
+    outcome: Result<jack_sage::rerank_server::RerankCall, String>,
+    budget_ms: u64,
+) -> Option<String> {
+    use jack_sage::rerank_server::RerankCall;
+    match outcome {
+        Ok(RerankCall::Completed) => None,
+        Ok(RerankCall::Cancelled) => Some(format!(
+            "RERANK FALLBACK: the node CANCELLED its rerank call at the {budget_ms} ms budget — \
+             these results are RRF-ordered, not reranker-ordered."
+        )),
+        Ok(RerankCall::NoCall) => Some(
+            "RERANK FALLBACK: the reranker logged NO call during this recall — these results are \
+             RRF-ordered (the node did not rerank this recall)."
+                .to_string(),
+        ),
+        Ok(RerankCall::InFlight) => Some(format!(
+            "RERANK UNVERIFIED: a rerank call started but had not finished at the {budget_ms} ms \
+             budget — the ordering may be RRF."
+        )),
+        Ok(RerankCall::Mixed) => Some(
+            "RERANK UNVERIFIED: the reranker's log holds both a finished and a cancelled call in \
+             this recall's window (overlapping recalls)."
+                .to_string(),
+        ),
+        Err(reason) => Some(format!(
+            "RERANK UNVERIFIED: could not read the reranker's log ({reason})."
+        )),
+    }
 }
 
 /// The exact words of the evidence line, split out so every outcome is asserted without the IO.
@@ -2184,6 +2236,7 @@ mod tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            recall_timeout: std::time::Duration::from_secs(60),
         }
     }
 
@@ -2223,6 +2276,38 @@ mod tests {
             let l = line(outcome);
             assert!(l.contains(needle), "{needle}: {l}");
             assert!(!l.contains("WAS reranked"), "{l}");
+        }
+    }
+
+    /// #451: the RESULT-facing report (not just the `--debug` line). A forced cancelled rerank
+    /// must name the RRF fallback and the budget; a completed one must add nothing, so a healthy
+    /// rerank does not produce a spurious warning.
+    #[test]
+    fn a_cancelled_rerank_produces_an_rrf_fallback_report() {
+        use jack_sage::rerank_server::RerankCall;
+        let note = |o| rerank_fallback_note(o, 2000);
+        let cancelled = note(Ok(RerankCall::Cancelled)).expect("a cancelled rerank is reported");
+        assert!(cancelled.contains("RERANK FALLBACK"), "{cancelled}");
+        assert!(cancelled.contains("CANCELLED"), "{cancelled}");
+        assert!(cancelled.contains("RRF-ordered"), "{cancelled}");
+        assert!(cancelled.contains("2000 ms"), "{cancelled}");
+
+        let absent = note(Ok(RerankCall::NoCall)).expect("an absent rerank is reported");
+        assert!(absent.contains("RERANK FALLBACK"), "{absent}");
+        assert!(absent.contains("RRF-ordered"), "{absent}");
+
+        assert_eq!(
+            note(Ok(RerankCall::Completed)),
+            None,
+            "a finished rerank must not warn"
+        );
+        for outcome in [
+            Ok(RerankCall::Mixed),
+            Ok(RerankCall::InFlight),
+            Err("log unreadable".to_string()),
+        ] {
+            let l = note(outcome).expect("an unverifiable outcome is reported");
+            assert!(l.contains("RERANK UNVERIFIED"), "{l}");
         }
     }
 
@@ -2817,6 +2902,7 @@ mod tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            recall_timeout: std::time::Duration::from_secs(60),
         };
         let live = HttpSageTransport::new(config).unwrap();
         let transport = CliTransport::new(TransportMode::Live(live));
