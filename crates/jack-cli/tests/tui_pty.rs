@@ -4780,7 +4780,7 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
     );
 }
 
-/// GATE 78 (#440) — a stray tty write from outside the render does not survive a redraw.
+/// GATE 82 (#440) — a stray tty write from outside the render does not survive a redraw.
 ///
 /// The screen is a surface OTHER processes can write to: a tool or shell command that opens
 /// `/dev/tty`, a background thread's raw `eprintln!`, a broken escape. Those bytes bypass the
@@ -4795,7 +4795,7 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
 /// `run_shell` captures — so the marker can only reach the grid as an out-of-band tty write.
 /// The `!` path runs no turn, so the redraw that follows the command is an IDLE one.
 #[test]
-fn gate78_a_stray_tty_write_does_not_survive_an_idle_redraw() {
+fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     let _serial = pty_lock();
     // `!` shell mode never reaches the provider; a hanging server keeps any stray call from
     // finishing while staying honest that we did not script a reply.
