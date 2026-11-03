@@ -47,7 +47,8 @@ conformance/
 # they cannot COMPILE without an excluded path, and exclusion cannot rewrite a file. An integration
 # test (crates/*/tests/) is a separate cargo target, so dropping it breaks no build. The `#[cfg(test)]`
 # pins inside LIBRARY src modules (jack-provider/src/{wire,live,openai}.rs, jack-tui/src/headless.rs)
-# cannot be dropped this way and are a follow-up (feature-gate the pin); flagged in #242, not fixed here.
+# cannot be dropped this way: they read the fixture at test RUNTIME and print a named SKIP when the
+# path is absent (#304), so the exported test binaries embed no fixture and still compile (#242).
 crates/jack-sage/tests/wire.rs
 crates/jack-cli/tests/held_session.rs
 crates/jack-cli/tests/m1_gate.rs

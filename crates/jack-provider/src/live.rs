@@ -544,12 +544,31 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const TEXT_TURN: &str =
-        include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+    /// Read the provider fixture at RUNTIME, not `include_str!`: the publish export prunes
+    /// `conformance/` (the captures carry the recorded vendor wire tokens), so a compile-time
+    /// embed made the exported tree's test binaries unbuildable (#242, #304). `None` means
+    /// ABSENT; the caller reports the SKIP and returns — never a vacuous pass.
+    fn read_fixture(rel: &str) -> Option<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("conformance/fixtures")
+            .join(rel);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                eprintln!(
+                    "SKIP (#304): {} is absent (a publish-export tree prunes conformance/), so \
+                     this fixture-pinned test cannot run; it did NOT pass vacuously",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
 
     /// Serve one HTTP response with `body` as the SSE payload, on a background thread; return
     /// the bound address. A real TCP round-trip — no external egress.
-    fn serve_once(body: &'static str) -> String {
+    fn serve_once(body: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -569,7 +588,10 @@ mod tests {
 
     #[test]
     fn reqwest_transport_streams_a_live_turn_over_tcp() {
-        let base_url = serve_once(TEXT_TURN);
+        let Some(text_turn) = read_fixture("provider/sse-text-turn.sse") else {
+            return;
+        };
+        let base_url = serve_once(text_turn);
         let wire =
             AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));
         let request = Request {
@@ -607,7 +629,7 @@ mod tests {
     /// Each accepted socket is held open by the thread serving it: a closed socket forces the
     /// client to open a new connection, which would turn a pooling failure into a second accept
     /// and make the assertion below look like a pass for the wrong reason.
-    fn serve_keep_alive(body: &'static str, accepts: Arc<AtomicUsize>) -> String {
+    fn serve_keep_alive(body: String, accepts: Arc<AtomicUsize>) -> String {
         // Drain exactly one HTTP request — headers and the `Content-Length` body — so the next
         // read starts on the next request line instead of inside this request's JSON.
         fn drain_request(sock: &mut std::net::TcpStream) -> io::Result<()> {
@@ -641,6 +663,9 @@ mod tests {
                 return;
             };
             accepts.fetch_add(1, Ordering::SeqCst);
+            // One body copy per accepted socket: the serving thread owns it, so the accept loop
+            // can keep serving later connections.
+            let body = body.clone();
             // Serve EVERY request arriving on this socket. The serving thread holds the socket
             // open, which is the park: dropping it would close the connection and force a second
             // accept even when the client correctly reused this one.
@@ -672,8 +697,11 @@ mod tests {
     /// without keeping the client alive, and must not read as this cure.
     #[test]
     fn two_back_to_back_requests_share_one_live_connection() {
+        let Some(text_turn) = read_fixture("provider/sse-text-turn.sse") else {
+            return;
+        };
         let accepts = Arc::new(AtomicUsize::new(0));
-        let base_url = serve_keep_alive(TEXT_TURN, Arc::clone(&accepts));
+        let base_url = serve_keep_alive(text_turn, Arc::clone(&accepts));
         let wire =
             AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));
         // The caller-side runtime is unrelated to the transport's own.
