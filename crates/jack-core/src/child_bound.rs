@@ -207,16 +207,21 @@ impl Trip {
 
     /// The one meta instruction the child receives on its single write-up turn. The request it rides
     /// offers **no tool definitions**, so the only possible answer is the write-up.
+    ///
+    /// `<reason>` carries **both** halves of §3.1: the stable machine tag (which §3 names as the
+    /// reason) and the human sentence (which §3.1 lists as child-facing). One without the other
+    /// would satisfy one reading of the spec and violate the other, so both ride the same line.
     pub(crate) fn meta_instruction(&self) -> Message {
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: format!(
                     "<child-bound>\n\
-                     You are being stopped because {}. Write up what you actually established — \
+                     You are being stopped because {} — {}. Write up what you actually established — \
                      concrete findings with paths, lines, and values — then what is unknown. Do not \
                      plan further or claim anything you did not see.\n\
                      </child-bound>",
+                    self.tag(),
                     self.reason()
                 ),
             }],
@@ -530,6 +535,9 @@ mod tests {
         assert!(text.contains("<child-bound>"), "{text}");
         assert!(text.contains("</child-bound>"), "{text}");
         assert!(text.contains("You are being stopped because"), "{text}");
+        // Both halves of §3.1's reason ride the instruction: the tag (§3 calls it the reason) and
+        // the human sentence (§3.1 calls it child-facing).
+        assert!(text.contains(tripped.tag()), "{text}");
         assert!(text.contains(tripped.reason().as_str()), "{text}");
         assert!(text.contains("Do not plan further"), "{text}");
     }

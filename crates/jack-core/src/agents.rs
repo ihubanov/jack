@@ -2864,7 +2864,13 @@ mod tests {
                         "the write-up request must offer no tools; got {}",
                         request.tools.len()
                     );
+                    // §3's `<reason>`: the axis tag (asserted here) followed by its human sentence
+                    // (also asserted — §3.1 lists both, and the instruction carries both).
                     assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
                     let frames = text_turn(
                         "PARTIAL FINDINGS: agent.rs runs the loop; agents.rs assembles the \
                          report; did not reach the tests.",
@@ -2948,8 +2954,25 @@ mod tests {
             }
 
             fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-                // The one tool-free request is the bound's write-up turn (spec §3, item 2).
-                if request.tools.is_empty() && !request.messages.is_empty() {
+                // The one tool-free request is the bound's write-up turn (spec §3, item 2). Detected
+                // by the meta tag, not by "no tools": that is the property the bound establishes,
+                // and it must hold here too or this child never gets stopped.
+                if let Some(bound) = request.messages.iter().find_map(|message| {
+                    message
+                        .is_meta
+                        .then(|| text_of(message))
+                        .filter(|t| t.contains("<child-bound>"))
+                }) {
+                    assert!(
+                        request.tools.is_empty(),
+                        "the write-up request must offer no tools; got {}",
+                        request.tools.len()
+                    );
+                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
                     let frames = text_turn(
                         "PARTIAL FINDINGS FROM THE SHELL: child_bound.rs holds the caps; \
                          read_budget.rs counts tool uses; never got as far as the tests.",
