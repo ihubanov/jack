@@ -110,6 +110,67 @@ so a later attacher (and any diagnosis) had nothing to repeat. Pinned by
 
 The no-tier case writes `{"tier":"none","reason":<start_tiered's reason>}`.
 
+### 3.1 The managed judge owns the card, when it is actually there (#448)
+
+When SAGE's managed memory judge is **configured and present** — `JACK_SAGE_MEMORY_GATE` unset or
+on (the default) **and** a listener answers on SAGE's managed-Ollama address
+`127.0.0.1:11434` — the embedder starts **CPU only**: the GPU tier is not a candidate, and the
+report names the yield (`gpu: yielded to the managed memory judge`). The card then belongs to the
+judge.
+
+- **The switch is not evidence.** The gate defaults ON everywhere, including the darwin bundle,
+  which ships no judge and has no managed Ollama. On that shape the switch alone claimed the
+  yield, found no CPU tier either, and the turn hung to its 300 s kill (job 155484). Presence is
+  measured with a loopback connect (`judge_server::managed_runtime_present`), not inferred.
+- **Why not leave partial headroom?** llama.cpp has no VRAM-cap flag — `-ngl` selects layers, not
+  bytes — so a cap would be a guessed layer count on a device the runtime cannot measure. Pure CPU
+  is deterministic and leaves the whole card.
+- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy) or **no judge present** (nothing on
+  11434): the shipped GPU → CPU order is unchanged, so the embedder keeps the card.
+- **No GPU at all:** unchanged — the GPU tier fails and the CPU tier wins, as it always did.
+- **Cost:** the embedder is the hot path; on a large GPU this trades embedding speed for guaranteed
+  adjudication. An operator who prefers the GPU embedder can disable the gate per device.
+
+Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why`,
+`sage_node::tests::the_embedder_yields_the_card_only_when_the_judge_is_configured_and_present`,
+`judge_server::tests::the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port`
+and `embed_tier_wiring::the_embedder_yields_the_card_only_when_the_managed_judge_is_present`.
+
+### 3.2 A keyword-only install provisions only what was asked for (#448)
+
+The `"none"` record is not only a recall verdict; it also governs node-start provisioning. The
+judge is SAGE's and is **independent** of Jack's embedding tier — a keyword-only install may still
+want writes judged — but preparing it is not free: `install-ollama` streams the managed runtime
+download (`JUDGE_INSTALL_TIMEOUT`, 900 s) and the reranker's routes stream a 15-minute engine /
+one-hour model download, all *before* the turn begins. On the darwin bundle that download turned a
+one-second turn into a 300 s kill (job 155484).
+
+So, when the embed record says no tier answered (`tier: "none"`):
+
+| route family | a *default-on* gate | an explicit `JACK_SAGE_MEMORY_GATE=on/1` |
+|---|---|---|
+| judge (`embeddings/status`, `install-ollama`, `start-ollama`) | **not called** | **called** — the operator asked for a judge |
+| reranker `status` / `start` / health read-back | **called** | **called** — reading what the node serves, adopting a live sidecar and reporting it are not recall work and do not depend on the tier |
+| reranker first-time downloads (`install-engine`, `download`) | **not called** | **not called** — semantic recall has nothing to rerank |
+
+A *default* is policy, not an ask: the switch defaults on everywhere, so only an explicit, non-empty
+truthy value (`judge_server::gate_requested`) licenses the judge's download on a tierless install.
+With a semantic tier (`tier` is `gpu`/`cpu`/`remote`) the shipped first-run provisioning is
+unchanged (#436). The embedder record is the measurement — no second probe, and an **absent** record
+(an older sentinel) is *unknown*, never "down", so an attacher keeps the shipped behaviour.
+
+Every skip is named: on the judge line (`jack: no semantic embedding tier and no explicit gate
+opt-in — SAGE's judge provisioning is skipped this run; …`) and, for the reranker's downloads, on
+the reranker line (`… there is no semantic embedding tier to rerank — the first-time install is
+skipped this run`), never silent. Pinned by
+`judge_server::tests::only_an_explicit_switch_counts_as_asking_for_the_gate`,
+`sage_node::tests::a_keyword_only_install_provisions_the_judge_only_when_the_gate_was_asked_for`,
+`sage_node::tests::the_embed_record_says_whether_a_tier_answered`,
+`embed_tier_wiring::a_keyword_only_install_skips_memory_stack_provisioning`,
+`embed_tier_wiring::an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`, and
+`embed_tier_wiring::a_keyword_only_install_never_starts_the_reranker_downloads`; the tier-less
+`rerank_wiring` fixtures pin the other half (status read, adoption, loud report).
+
 ---
 
 ## 4. Contract — the TUI visibility

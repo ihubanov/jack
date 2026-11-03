@@ -5,11 +5,22 @@
 //! was missing: `sage_node::ensure` — reached by a real `jack` process, not a unit test — spawns
 //! the installed `llama-server`, records it in the node sentinel, and stops it with the node.
 //!
-//! Two contracts, each on its own test:
+//! Five contracts, each on its own test:
 //!
-//! * a working local engine wins the **gpu** tier with the operator's measured argv, while an
-//!   *explicitly configured remote* is never even probed — a fallback, not an override
-//!   ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
+//! * with no judge configured, a working local engine wins the **gpu** tier with the operator's
+//!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
+//!   an override ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
+//! * the embedder is **CPU only** exactly when the managed memory judge is **configured and
+//!   present** — the gate defaults on, so the switch alone is not enough (#448)
+//!   ([`the_embedder_yields_the_card_only_when_the_managed_judge_is_present`]);
+//! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
+//!   on keyword recall: it never enters SAGE's judge provisioning and never starts the reranker's
+//!   first-time downloads — the repro of job 155484's 300 s kill
+//!   ([`a_keyword_only_install_skips_memory_stack_provisioning`] and
+//!   [`a_keyword_only_install_never_starts_the_reranker_downloads`]);
+//! * but the judge is SAGE's and independent of the embed tier: an explicit gate opt-in on the
+//!   same keyword-only shape DOES ask the node for it, and only the download routes are withheld
+//!   ([`an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`]);
 //! * with no local install, the configured remote is the **third** tier
 //!   ([`the_configured_remote_is_the_third_tier_from_the_binary`]).
 //!
@@ -22,15 +33,30 @@
 mod common;
 
 use common::{pid_alive, write_executable};
+// The gate's env NAME comes from the product, not a second literal: the generated self-map scans
+// every `JACK_` string literal in `crates/**` (integration tests included), so a copied spelling
+// here would drift the conformance artifact (#448).
+use jack_sage::judge_server::GATE_ENV;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: bind the REST address jack chose and hold every connection open
-/// WITHOUT answering, so jack's SAGE call blocks and jack stays up.
+/// WITHOUT answering, so jack's SAGE call blocks and jack stays up. The dashboard setup reads
+/// (judge Ollama status, reranker status, health) are the exception: a direct 404 keeps the
+/// judge/rerank reconciliation off their socket timeouts, so a gate-on run stays inside the test's
+/// own deadline rather than spending ~20 s waiting out the fake (#448).
+///
+/// Every request line is appended to `EMBED_TEST_NODE_LEDGER` when that names a file, so a test
+/// can assert which routes Jack never called (the provisioning routes, #448).
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
-import os, socket
+import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
+ledger = os.environ.get("EMBED_TEST_NODE_LEDGER")
+# `EMBED_TEST_RERANKER=down` answers the managed-reranker status as a build that HAS the
+# reranker but has neither installed its engine nor downloaded its model, with nothing running.
+# That is the shape whose guided setup would stream a 15-minute install plus a 636 MB model.
+reranker_down = os.environ.get("EMBED_TEST_RERANKER") == "down"
 host, _, port = addr.rpartition(":")
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -39,7 +65,30 @@ s.listen(16)
 held = []
 while True:
     c, _ = s.accept()
-    held.append(c)
+    try:
+        head = c.recv(65536)
+    except OSError:
+        continue
+    line = head.split(b"\r\n", 1)[0]
+    if ledger:
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(line.decode("utf-8", "replace").split(" ", 1)[-1] + "\n")
+    if reranker_down and b"/v1/dashboard/reranker/setup/status" in line:
+        body = json.dumps({
+            "available": True, "os": "linux", "binary_found": False,
+            "engine_installed": False, "install_supported": True, "engine_bytes": 0,
+            "model_name": "bge-reranker-v2-m3 (Q8_0)", "model_bytes": 0,
+            "model_ready": False, "downloading": False, "installing": False,
+            "running": False, "managed": False, "url": "http://%s" % addr,
+        }).encode()
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        c.close()
+    elif b"/v1/dashboard/" in line:
+        c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        c.close()
+    else:
+        held.append(c)
 "#;
 
 /// A `llama-server` stand-in: record the argv the product launched, then serve the pinned model's
@@ -154,6 +203,7 @@ fn base_command(dir: &Path, node: &Path) -> Command {
         .env("HOME", dir)
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
+        .env("EMBED_TEST_NODE_LEDGER", dir.join("node.ledger"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -216,8 +266,8 @@ fn signal(pid: u64, sig: libc::c_int) {
     }
 }
 
-/// The local engine wins, with the measured argv; a configured remote is never probed; the server
-/// dies with the node.
+/// With the gate off (no judge), the local engine wins with the measured GPU argv; a configured
+/// remote is never probed; the server dies with the node.
 #[test]
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let dir = scratch("gpu");
@@ -229,6 +279,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let (mut remote, remote_url) = start_remote(&dir);
 
     let mut jack = base_command(&dir, &node)
+        // #448: this is the control arm — with no judge configured the embedder keeps the card
+        // and the shipped GPU → CPU order. The gate-on arm is the sibling test below.
+        .env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("JACK_EMBED_URL", &remote_url)
@@ -355,5 +408,266 @@ fn the_configured_remote_is_the_third_tier_from_the_binary() {
     );
     let _ = remote.kill();
     let _ = remote.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: the embedder yields the card **only** when the managed memory judge is configured AND
+/// present. The gate defaults ON, so the switch alone is not evidence — on the darwin bundle it
+/// claimed "gpu: yielded to the managed memory judge" on a machine that ships no judge (job
+/// 155484). This arm reads the same presence probe the product uses and asserts Jack agrees with
+/// it: a present judge ⇒ CPU-only with `-ngl 0`; an absent one ⇒ the shipped GPU tier with
+/// `-ngl 99`, and no yield claim.
+#[test]
+fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
+    let dir = scratch("judge-cpu");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
+    let gguf = dir.join("gte.gguf");
+    std::fs::write(&gguf, b"stub").expect("gguf stub");
+    let argv_file = dir.join("argv");
+    let judge_present = jack_sage::judge_server::managed_runtime_present();
+
+    let mut jack = base_command(&dir, &node)
+        .env(GATE_ENV, "on")
+        .env("JACK_LLAMA_SERVER_BIN", &llama)
+        .env("JACK_EMBED_GGUF", &gguf)
+        .env("EMBED_TEST_ARGV", &argv_file)
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
+    let tier = embed.get("tier").and_then(serde_json::Value::as_str);
+    let report = embed
+        .get("report")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let argv = std::fs::read_to_string(&argv_file).expect("the server was launched");
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    if judge_present {
+        assert_eq!(
+            tier,
+            Some("cpu"),
+            "a present judge owns the card, so the embedder must be CPU-only; sentinel:\n{snap:#}\n\
+             jack.err:\n{err}"
+        );
+        assert!(
+            report.contains("yielded to the managed memory judge"),
+            "the report must name the GPU yield: {report}"
+        );
+        assert!(
+            argv.contains("-ngl 0") && !argv.contains("-ngl 99"),
+            "the CPU tier keeps every layer on the CPU: {argv}"
+        );
+    } else {
+        assert_eq!(
+            tier,
+            Some("gpu"),
+            "no judge is present, so the shipped GPU → CPU order must be unchanged; sentinel:\n\
+             {snap:#}\njack.err:\n{err}"
+        );
+        assert!(
+            !report.contains("yielded to the managed memory judge"),
+            "no judge is present, so a yield claim is false: {report}"
+        );
+        assert!(
+            argv.contains("-ngl 99"),
+            "the shipped GPU tier offloads as it always did: {argv}"
+        );
+    }
+    let server_pid = embed
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .expect("a local tier records the child's pid");
+    assert!(pid_alive(server_pid), "the embedding server must be live");
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    assert!(
+        wait_gone(server_pid, 5),
+        "the CPU embedding server (pid {server_pid}) outlived the node"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448, the darwin shape: no local engine, no remote, and the gate at its default (ON) — exactly
+/// the bundle that hung job 155484 to its 300 s kill. With no semantic tier the node-start path
+/// must reach the turn on keyword recall. SAGE's provisioning is deliberately not attempted: the
+/// judge's routes stream a 900 s Ollama install (which a *default-on* switch does not license; an
+/// explicit opt-in does — see the sibling test) and the reranker's stream a 15-minute
+/// engine/model download a keyword-only install can never use. The ledger proves the routes were
+/// never called (the old code called them the moment the dashboard answered), and the
+/// sentinel/`jack.err` pair proves the GPU-yield claim is made only when a judge is actually there.
+#[test]
+fn a_keyword_only_install_skips_memory_stack_provisioning() {
+    let dir = scratch("keyword-only");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let judge_present = jack_sage::judge_server::managed_runtime_present();
+
+    let mut jack = base_command(&dir, &node).spawn().expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
+    assert_eq!(
+        embed.get("tier").and_then(serde_json::Value::as_str),
+        Some("none"),
+        "no engine and no remote is the measured no-tier shape; sentinel:\n{snap:#}\njack.err:\n{}",
+        std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+    );
+    let report = embed
+        .get("report")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if judge_present {
+        assert!(
+            report.contains("yielded to the managed memory judge"),
+            "a judge is present, so the yield claim is true here: {report}"
+        );
+    } else {
+        assert!(
+            !report.contains("yielded to the managed memory judge"),
+            "the gate defaults on but no judge is present, so a yield claim is false: {report}"
+        );
+    }
+
+    let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
+    // #448: only the LONG streams are withheld. The reranker's status read (and the adoption of a
+    // sidecar that is already running) is how the session tells the truth about the node, so it
+    // is not tier-gated; its first-time engine/model downloads are.
+    for forbidden in [
+        "/v1/dashboard/embeddings/",
+        "/v1/dashboard/reranker/setup/install-engine",
+        "/v1/dashboard/reranker/setup/download",
+    ] {
+        assert!(
+            !ledger.contains(forbidden),
+            "a keyword-only install must not enter SAGE provisioning ({forbidden}); ledger:\n{ledger}"
+        );
+    }
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        err.contains("skipped this run"),
+        "the skip must be named, not silent; jack.err:\n{err}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: a keyword-only install must not START the reranker's first-time downloads. The status
+/// read is allowed — it is how Jack reports what the node serves — but with `tier: "none"` the
+/// `install-engine` (up to 15 minutes) and `download` (a 636 MB model) streams can never be used
+/// by anything, and on the darwin bundle that is the hold the 300 s kill was made of. The node
+/// here HAS the reranker and reports it down with nothing installed, so the refusal can only come
+/// from the tier gate; the ledger proves no stream was entered and the line names the skip.
+#[test]
+fn a_keyword_only_install_never_starts_the_reranker_downloads() {
+    let dir = scratch("keyword-rerank");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+
+    let mut jack = base_command(&dir, &node)
+        .env("EMBED_TEST_RERANKER", "down")
+        .spawn()
+        .expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert_eq!(
+        snap.get("embed")
+            .and_then(|e| e.get("tier"))
+            .and_then(serde_json::Value::as_str),
+        Some("none"),
+        "the fixture has no engine and no remote; sentinel:\n{snap:#}\njack.err:\n{err}"
+    );
+
+    let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
+    assert!(
+        ledger.contains("/v1/dashboard/reranker/setup/status"),
+        "the status read is how the session reports what the node serves; ledger:\n{ledger}"
+    );
+    for forbidden in [
+        "/v1/dashboard/reranker/setup/install-engine",
+        "/v1/dashboard/reranker/setup/download",
+        "/v1/dashboard/reranker/setup/start",
+    ] {
+        assert!(
+            !ledger.contains(forbidden),
+            "a keyword-only install must not enter the reranker's setup stream ({forbidden}); \
+             ledger:\n{ledger}"
+        );
+    }
+    assert!(
+        err.contains("there is no semantic embedding tier to rerank") && err.contains("skipped"),
+        "the skip must be loud and name the reason; jack.err:\n{err}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #448: the judge belongs to SAGE and is INDEPENDENT of Jack's embedding tier. The skip above is
+/// not "a keyword-only install may never have a judge"; it is "a *default-on* switch must not spend
+/// a 900 s runtime download on a device that never asked". The same keyword-only shape with the
+/// switch set explicitly must still ask the node — this is the shape `judge_single_instance` runs,
+/// and the seam it asserts. The fake node 404s the dashboard routes, so the ask is visible in the
+/// ledger and the refusal is loud, without any download or hold.
+#[test]
+fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
+    let dir = scratch("keyword-opt-in");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+
+    let mut jack = base_command(&dir, &node)
+        .env(GATE_ENV, "on")
+        .spawn()
+        .expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let embed = snap.get("embed").expect("embed record");
+    assert_eq!(
+        embed.get("tier").and_then(serde_json::Value::as_str),
+        Some("none"),
+        "the tier is measured, not implied by the opt-in; sentinel:\n{snap:#}\njack.err:\n{}",
+        std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+    );
+
+    let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
+    assert!(
+        ledger.contains(jack_sage::judge_server::EMBEDDINGS_STATUS_PATH),
+        "an explicit opt-in must ask the node for its managed runtime even with no embed \
+         tier; ledger:\n{ledger}"
+    );
+    assert!(
+        !ledger.contains(jack_sage::judge_server::OLLAMA_INSTALL_PATH),
+        "the 404 status must stop the provisioning before any install stream; ledger:\n{ledger}"
+    );
+    assert!(
+        !ledger.contains("/v1/dashboard/reranker/setup/install-engine")
+            && !ledger.contains("/v1/dashboard/reranker/setup/download"),
+        "the reranker's first-time downloads need a semantic tier; ledger:\n{ledger}"
+    );
+
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        err.contains("could not be prepared"),
+        "a refused setup must be loud, never silent (#447); jack.err:\n{err}"
+    );
+    assert!(
+        !err.contains("yielded to the managed memory judge"),
+        "the opt-in is not a presence measurement, so no yield may be claimed; jack.err:\n{err}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not exit on SIGTERM"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

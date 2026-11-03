@@ -88,6 +88,10 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// The tier spelling when **no** candidate answered. The sentinel carries it as `tier: "none"`,
+/// so any consumer reading the record shares this one spelling (#448).
+pub const NO_TIER: &str = "none";
+
 /// The outcome of a selection pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierChoice {
@@ -101,7 +105,7 @@ impl TierChoice {
     /// The chosen tier's spelling, or `"none"` when no candidate won.
     #[must_use]
     pub fn tier(&self) -> &'static str {
-        self.chosen.as_ref().map_or("none", |c| c.tier.as_str())
+        self.chosen.as_ref().map_or(NO_TIER, |c| c.tier.as_str())
     }
 
     /// A one-line explanation naming the tier in use and why every other candidate lost.

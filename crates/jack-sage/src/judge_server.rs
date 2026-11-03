@@ -61,10 +61,63 @@ pub const OLLAMA_START_PATH: &str = "/v1/dashboard/embeddings/start-ollama";
 /// The node's own health report; `memory_gate.enabled` is the witness [`gate_report`] reads.
 pub const HEALTH_PATH: &str = "/v1/dashboard/health";
 
+/// The loopback address SAGE's **managed Ollama** listens on. SAGE owns the runtime; Jack only
+/// asks whether anything is there.
+pub const OLLAMA_ADDR: &str = "127.0.0.1:11434";
+
+/// How long [`managed_runtime_present_at`] waits for the accept. A loopback connect either lands
+/// immediately or the endpoint is not there; the bound only keeps a wedged host from stalling
+/// node start.
+const PRESENCE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether SAGE's managed judge runtime is **actually present** on this device (#448).
+///
+/// [`gate_enabled`] is a switch, not evidence: it defaults ON everywhere, including a bundled
+/// darwin node that ships no judge and a fresh device where SAGE has not installed Ollama yet.
+/// The judge lives in the one managed Ollama on loopback ([`OLLAMA_ADDR`]), so a listener there
+/// is the only thing this process can measure before the node starts. Absence is the honest
+/// answer for "no judge can run here", and the caller then leaves the shipped GPU order alone
+/// instead of claiming a yield (#448: the darwin bundle has no judge, yet the embedder logged
+/// "gpu: yielded to the managed memory judge" — job 155484).
+#[must_use]
+pub fn managed_runtime_present() -> bool {
+    managed_runtime_present_at(OLLAMA_ADDR)
+}
+
+/// [`managed_runtime_present`] against an explicit address, so the probe is a test rather than an
+/// assumption about the host.
+#[must_use]
+pub fn managed_runtime_present_at(addr: &str) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    addr.parse::<SocketAddr>()
+        .ok()
+        .is_some_and(|sock| TcpStream::connect_timeout(&sock, PRESENCE_PROBE_TIMEOUT).is_ok())
+}
+
 /// Whether the memory gate is enabled for this process. Default **on**.
 #[must_use]
 pub fn gate_enabled() -> bool {
     std::env::var(GATE_ENV).map_or(true, |value| switch_on(&value))
+}
+
+/// Whether the memory gate was **asked for explicitly** on this device (#448).
+///
+/// [`gate_enabled`] answers "is the gate the policy"; this answers "did the operator ask for it
+/// HERE". The distinction keeps #448's darwin guarantee without dropping #436's first-run
+/// install: the switch defaults on, but a *default* must not turn a keyword-only install into a
+/// hidden runtime download at turn start. The first-run routes can stream a 900 s Ollama install,
+/// which on the darwin bundle (no local embedder, no remote) turned a one-second turn into a 300 s
+/// kill (job 155484). An explicit switch is the ask; unset or empty is not.
+#[must_use]
+pub fn gate_requested() -> bool {
+    gate_requested_from(std::env::var(GATE_ENV).ok().as_deref())
+}
+
+/// The pure half of [`gate_requested`], so the rule is a test rather than an assumption about the
+/// host's environment.
+#[must_use]
+fn gate_requested_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty() && switch_on(v))
 }
 
 /// Read one switch value. Unset or empty keeps the default (on); only an explicit falsy word
@@ -141,6 +194,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #448: presence is a MEASUREMENT, not the switch. A bound listener on the Ollama address is
+    /// "present"; a port with nothing behind it is "absent". The darwin bundle answered absent
+    /// while the gate defaulted on, which is exactly the case the old code misread as a yield.
+    #[test]
+    fn the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+        let addr = listener.local_addr().expect("listener address").to_string();
+        assert!(
+            managed_runtime_present_at(&addr),
+            "a bound listener at {addr} is a present runtime"
+        );
+        drop(listener);
+        assert!(
+            !managed_runtime_present_at(&addr),
+            "after the listener closes, {addr} must read as absent"
+        );
+        assert!(
+            !managed_runtime_present_at("not-an-address"),
+            "an unparseable address is absent, never a panic"
+        );
+    }
+
     #[test]
     fn the_gate_defaults_on_and_only_an_explicit_off_disables_it() {
         // No env set in the unit-test process is the shipped default; gate_enabled must be true.
@@ -153,6 +228,22 @@ mod tests {
         }
         for on in ["", "1", "on", "true", "yes", "maybe"] {
             assert!(switch_on(on), "{on:?} must keep the gate on");
+        }
+    }
+
+    /// #448: a default-on switch is not an operator asking for a runtime download. Only an
+    /// explicit, non-empty truthy value counts as the ask; unset and empty keep the default but
+    /// are NOT explicit, and a falsy value is neither enabled nor requested.
+    #[test]
+    fn only_an_explicit_switch_counts_as_asking_for_the_gate() {
+        assert!(!gate_requested_from(None));
+        assert!(!gate_requested_from(Some("")));
+        assert!(!gate_requested_from(Some("   ")));
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert!(gate_requested_from(Some(on)), "{on:?} is an explicit ask");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!gate_requested_from(Some(off)), "{off:?} is not an ask");
         }
     }
 
