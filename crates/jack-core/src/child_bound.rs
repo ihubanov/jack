@@ -31,8 +31,8 @@
 //! [`Trip::note`] so the lead reads the report as **PARTIAL** rather than as completion.
 //!
 //! The design source is `docs/AGENTIC_HARNESS_SPEC.md` §12.1 (register item H-15, gap `B13`),
-//! pinned by `docs/spec/agents/child-progress-bound.md`. The reference CLI's sub-agent execution was
-//! never captured, so this is Jack's own bound: nothing here is attributed to the reference.
+//! pinned by `docs/spec/agents/child-progress-bound.md`. The sub-agent execution of the external
+//! oracle was never captured, so this is Jack's own bound: nothing here is attributed to it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -424,7 +424,10 @@ mod tests {
             120,
             "surrounding space is trimmed"
         );
-        assert_eq!(caps_from(None, Some("12")).max_wall, Duration::from_secs(12));
+        assert_eq!(
+            caps_from(None, Some("12")).max_wall,
+            Duration::from_secs(12)
+        );
         assert_eq!(
             caps_from(Some("1"), Some("1")),
             Caps {
@@ -439,7 +442,11 @@ mod tests {
     fn garbage_zero_and_unparseable_keep_the_default() {
         // A bad override must never disarm the bound, and zero would stop the child's first round.
         for raw in ["", "  ", "zero", "600x", "-5", "0", "0.5"] {
-            assert_eq!(caps_from(Some(raw), Some(raw)), Caps::DEFAULT, "`{raw}` keeps both defaults");
+            assert_eq!(
+                caps_from(Some(raw), Some(raw)),
+                Caps::DEFAULT,
+                "`{raw}` keeps both defaults"
+            );
         }
         // One axis bad must not disturb the other.
         let caps = caps_from(Some("7"), Some("nope"));
@@ -467,8 +474,8 @@ mod tests {
             max_tool_calls: 10,
             max_wall: Duration::from_secs(60),
         };
-        let tripped =
-            trip_with(caps, &calls(10), now - Duration::from_secs(1), now).expect("ten calls is the cap");
+        let tripped = trip_with(caps, &calls(10), now - Duration::from_secs(1), now)
+            .expect("ten calls is the cap");
         assert_eq!(tripped.axis, Axis::ToolCalls);
         assert_eq!(tripped.calls, 10);
         assert_eq!(tripped.tag(), "child-bound:tool-calls");
@@ -514,7 +521,8 @@ mod tests {
     #[test]
     fn the_write_up_instruction_carries_the_tag_and_forbids_more_calls() {
         let now = Instant::now();
-        let tripped = trip_with(Caps::DEFAULT, &calls(MAX_TOOL_CALLS), now, now).expect("at the cap");
+        let tripped =
+            trip_with(Caps::DEFAULT, &calls(MAX_TOOL_CALLS), now, now).expect("at the cap");
         let message = tripped.meta_instruction();
         assert!(message.is_meta, "harness feedback is never a cue");
         assert_eq!(message.role, Role::User, "the wire has no system block");
@@ -551,10 +559,15 @@ mod tests {
         assert!(note.contains("The partial text is this result."), "{note}");
         assert!(note.ends_with(']'), "{note}");
 
-        let named = tripped.bound().note(&Partial::File(PathBuf::from("/tmp/child.log")));
+        let named = tripped
+            .bound()
+            .note(&Partial::File(PathBuf::from("/tmp/child.log")));
         assert!(named.contains("/tmp/child.log"), "{named}");
         assert!(
-            tripped.bound().note(&Partial::Report).contains("in this report"),
+            tripped
+                .bound()
+                .note(&Partial::Report)
+                .contains("in this report"),
             "a background spawn's partial text rides its report"
         );
     }
@@ -563,8 +576,13 @@ mod tests {
     fn a_call_emitted_in_the_write_up_turn_is_answered_unexecuted() {
         let tripped = trip_with(Caps::DEFAULT, &[], Instant::now(), Instant::now());
         assert!(tripped.is_none(), "no transcript traffic cannot trip");
-        let tripped = trip_with(Caps::DEFAULT, &calls(MAX_TOOL_CALLS), Instant::now(), Instant::now())
-            .expect("at the cap");
+        let tripped = trip_with(
+            Caps::DEFAULT,
+            &calls(MAX_TOOL_CALLS),
+            Instant::now(),
+            Instant::now(),
+        )
+        .expect("at the cap");
         let text = tripped.not_run_text("Bash");
         assert!(text.contains("was NOT run"), "{text}");
         assert!(text.contains(tripped.reason().as_str()), "{text}");
