@@ -6997,8 +6997,7 @@ fn accept_387_cycles_agent_views_and_returns_to_main() {
     );
     let served = log.lock().unwrap().child_served("child-a");
     assert_eq!(
-        served,
-        1,
+        served, 1,
         "agent A's held final reply was already served (served={served}); the header could not be \
          read while the agent was running"
     );
