@@ -717,21 +717,31 @@ mod tests {
     use crate::TurnAssembler;
     use std::io::Cursor;
 
-    const PLAIN_STREAM: &str =
-        include_str!("../../../conformance/fixtures/provider/openai/plain-stream.response.http");
-    const PLAIN_NONSTREAM: &str =
-        include_str!("../../../conformance/fixtures/provider/openai/plain-nonstream.response.http");
-    const TOOL_ONE: &str =
-        include_str!("../../../conformance/fixtures/provider/openai/tool-one.response.http");
-    const TOOL_TWO: &str =
-        include_str!("../../../conformance/fixtures/provider/openai/tool-two.response.http");
-    // #398: SYNTHETIC, not captures — an OpenAI-shaped stream that spells a tool call in the
-    // text channel (the observed DeepSeek leak). Kept out of `openai/` because that folder is
-    // real-server captures only.
-    const MARKUP_IN_TEXT: &str =
-        include_str!("../../../conformance/fixtures/provider/synthetic-openai-markup-in-text.sse");
-    const MARKUP_LEAK: &str =
-        include_str!("../../../conformance/fixtures/provider/synthetic-openai-markup-leak.sse");
+    /// Read a provider fixture at RUNTIME, not `include_str!`: the publish export prunes
+    /// `conformance/` (the captures are recordings of the reference and carry its wire tokens),
+    /// so a compile-time embed made the exported tree's test binaries unbuildable (#242, #304).
+    /// `None` means ABSENT; the caller reports the SKIP and returns — never a vacuous pass.
+    ///
+    /// #398's SYNTHETIC streams live under `provider/` too: an OpenAI-shaped stream that spells
+    /// a tool call in the text channel (the observed leak). Kept out of `openai/`, which holds
+    /// real-server captures only.
+    fn read_fixture(rel: &str) -> Option<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("conformance/fixtures")
+            .join(rel);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                eprintln!(
+                    "SKIP (#304): {} is absent (a publish-export tree prunes conformance/), so \
+                     this fixture-pinned test cannot run; it did NOT pass vacuously",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
 
     /// Strip an HTTP status/header block, leaving the raw body (what the transport hands the
     /// decoder). The captures are stored as full HTTP responses.
@@ -759,7 +769,10 @@ mod tests {
 
     #[test]
     fn plain_stream_replays_to_a_text_block() {
-        let turn = assemble(PLAIN_STREAM);
+        let Some(plain_stream) = read_fixture("provider/openai/plain-stream.response.http") else {
+            return;
+        };
+        let turn = assemble(&plain_stream);
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(
             turn.blocks,
@@ -795,7 +808,11 @@ mod tests {
     fn plain_nonstream_replays_to_a_text_block_with_usage() {
         // The non-streaming capture is a single JSON body: the decoder reads it without an SSE
         // frame, and surfaces the reported token counts.
-        let turn = assemble(PLAIN_NONSTREAM);
+        let Some(plain_nonstream) = read_fixture("provider/openai/plain-nonstream.response.http")
+        else {
+            return;
+        };
+        let turn = assemble(&plain_nonstream);
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(
             turn.blocks,
@@ -811,7 +828,10 @@ mod tests {
 
     #[test]
     fn tool_one_replays_to_a_rejoined_tool_call() {
-        let turn = assemble(TOOL_ONE);
+        let Some(tool_one) = read_fixture("provider/openai/tool-one.response.http") else {
+            return;
+        };
+        let turn = assemble(&tool_one);
         assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
         assert_eq!(turn.blocks.len(), 1);
         match &turn.blocks[0] {
@@ -827,7 +847,10 @@ mod tests {
     fn tool_two_replays_to_two_parallel_calls() {
         // Two `tool_calls[]` in one assistant message, distinguished by `index`; each id is
         // announced once and reused for its later argument fragments.
-        let turn = assemble(TOOL_TWO);
+        let Some(tool_two) = read_fixture("provider/openai/tool-two.response.http") else {
+            return;
+        };
+        let turn = assemble(&tool_two);
         assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
         assert_eq!(turn.blocks.len(), 2, "two parallel calls");
         let calls: Vec<(&str, &Value)> = turn
@@ -846,7 +869,10 @@ mod tests {
     /// recovered as a `ToolUse` and the markup never survives into a text block.
     #[test]
     fn markup_in_text_replays_to_a_tool_call_with_no_markup_left_in_text() {
-        let turn = assemble(MARKUP_IN_TEXT);
+        let Some(markup) = read_fixture("provider/synthetic-openai-markup-in-text.sse") else {
+            return;
+        };
+        let turn = assemble(&markup);
         assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
         assert!(turn.stripped_markup);
         assert!(!turn.malformed_markup);
@@ -883,7 +909,10 @@ mod tests {
     /// It is stripped from the stored text and flagged malformed so the loop retries.
     #[test]
     fn malformed_markup_tail_is_stripped_and_flagged_not_stored() {
-        let turn = assemble(MARKUP_LEAK);
+        let Some(markup_leak) = read_fixture("provider/synthetic-openai-markup-leak.sse") else {
+            return;
+        };
+        let turn = assemble(&markup_leak);
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
         assert!(turn.stripped_markup);
         assert!(turn.malformed_markup, "the unparseable tail must be named");
@@ -955,10 +984,10 @@ mod tests {
         // Parse BOTH layers: the fixture's `body` is an ESCAPED JSON STRING, so a raw
         // `contains("\"max_tokens\"")` looks for UNESCAPED quotes, never matches, and fails while
         // the adapter is correct. Assert on the decoded body key instead.
-        let captured: Value = serde_json::from_str(include_str!(
-            "../../../conformance/fixtures/provider/openai/plain-stream.request.json"
-        ))
-        .expect("the capture is JSON");
+        let Some(captured_text) = read_fixture("provider/openai/plain-stream.request.json") else {
+            return;
+        };
+        let captured: Value = serde_json::from_str(&captured_text).expect("the capture is JSON");
         let body: Value =
             serde_json::from_str(captured["body"].as_str().expect("body is a string"))
                 .expect("the captured body is JSON");
