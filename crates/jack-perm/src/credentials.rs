@@ -24,7 +24,7 @@
 //!   `credential`, `passw`, `apikey`/`api-key`, or `keyring` — and the `~/.config` tree itself,
 //!   because a search rooted there would read whatever token-like file it holds.
 //!
-//! Matching is case-insensitive and path-suffix based, so an absolute path (`/home/me/.netrc`)
+//! Matching is case-insensitive and path-suffix based, so an absolute path (`/home/u/.netrc`)
 //! and the `~`-spelled form are both recognised. The guard never expands or opens the path; it
 //! matches the **string** the model supplied.
 //!
@@ -351,7 +351,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_of_git_credentials_is_denied() {
-        assert_denied(verdict("Read", read("/home/me/.git-credentials")).await);
+        assert_denied(verdict("Read", read("/home/u/.git-credentials")).await);
     }
 
     #[tokio::test]
@@ -362,47 +362,47 @@ mod tests {
 
     #[tokio::test]
     async fn read_of_glab_config_is_denied() {
-        assert_denied(verdict("Read", read("/home/me/.config/glab-cli/config.yml")).await);
+        assert_denied(verdict("Read", read("/home/u/.config/glab-cli/config.yml")).await);
         assert_denied(verdict("Read", read("~/.config/glab-cli/config.yml")).await);
     }
 
     #[tokio::test]
     async fn read_of_gh_hosts_is_denied() {
-        assert_denied(verdict("Read", read("/home/me/.config/gh/hosts.yml")).await);
+        assert_denied(verdict("Read", read("/home/u/.config/gh/hosts.yml")).await);
         // The whole gh directory is a credential store.
-        assert_denied(verdict("Read", read("/home/me/.config/gh/config.yml")).await);
+        assert_denied(verdict("Read", read("/home/u/.config/gh/config.yml")).await);
     }
 
     #[tokio::test]
     async fn read_of_docker_config_is_denied() {
-        assert_denied(verdict("Read", read("/home/me/.docker/config.json")).await);
+        assert_denied(verdict("Read", read("/home/u/.docker/config.json")).await);
         assert_denied(verdict("Read", read("~/.docker/config.json")).await);
     }
 
     #[tokio::test]
     async fn read_of_token_like_file_under_config_is_denied() {
-        assert_denied(verdict("Read", read("/home/me/.config/myapp/token.json")).await);
-        assert_denied(verdict("Read", read("/home/me/.config/tool/API-KEY")).await);
+        assert_denied(verdict("Read", read("/home/u/.config/myapp/token.json")).await);
+        assert_denied(verdict("Read", read("/home/u/.config/tool/API-KEY")).await);
     }
 
     #[tokio::test]
     async fn notebook_read_of_credential_is_denied() {
-        assert_denied(verdict("NotebookRead", read("/home/me/.git-credentials")).await);
+        assert_denied(verdict("NotebookRead", read("/home/u/.git-credentials")).await);
     }
 
     #[tokio::test]
     async fn grep_over_credential_path_is_denied() {
-        assert_denied(verdict("Grep", grep("/home/me/.git-credentials")).await);
-        assert_denied(verdict("Grep", grep("/home/me/.config/glab-cli")).await);
+        assert_denied(verdict("Grep", grep("/home/u/.git-credentials")).await);
+        assert_denied(verdict("Grep", grep("/home/u/.config/glab-cli")).await);
         // The whole `~/.config` tree: a recursive search would read a token-like file inside it.
-        assert_denied(verdict("Grep", grep("/home/me/.config")).await);
+        assert_denied(verdict("Grep", grep("/home/u/.config")).await);
         assert_denied(verdict("Bash", bash("grep -r token ~/.config")).await);
     }
 
     #[tokio::test]
     async fn bash_reader_of_credential_is_denied() {
         assert_denied(verdict("Bash", bash("cat ~/.git-credentials")).await);
-        assert_denied(verdict("Bash", bash("sudo head -5 /home/x/.netrc")).await);
+        assert_denied(verdict("Bash", bash("sudo head -5 /home/u/.netrc")).await);
         assert_denied(verdict("Bash", bash("grep -c token ~/.config/glab-cli/config.yml")).await);
         assert_denied(verdict("Bash", bash("git show HEAD:.netrc")).await);
         // A nested shell `-c` string is rescanned.
@@ -412,17 +412,17 @@ mod tests {
     #[tokio::test]
     async fn ordinary_read_is_allowed() {
         assert_eq!(
-            verdict("Read", read("/home/me/project/README.md")).await,
+            verdict("Read", read("/home/u/project/README.md")).await,
             Decision::Allow
         );
         // Git config is not the credential store.
         assert_eq!(
-            verdict("Read", read("/home/me/.gitconfig")).await,
+            verdict("Read", read("/home/u/.gitconfig")).await,
             Decision::Allow
         );
         // A token-named file OUTSIDE ~/.config is not swept up by the name-based rule.
         assert_eq!(
-            verdict("Read", read("/home/me/project/tokens.md")).await,
+            verdict("Read", read("/home/u/project/tokens.md")).await,
             Decision::Allow
         );
     }
@@ -430,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn ordinary_searches_and_commands_are_allowed() {
         assert_eq!(
-            verdict("Grep", grep("/home/me/project/docs")).await,
+            verdict("Grep", grep("/home/u/project/docs")).await,
             Decision::Allow
         );
         assert_eq!(
@@ -468,7 +468,7 @@ mod tests {
         );
         assert_eq!(
             engine
-                .evaluate(&request("Read", read("/home/me/project/README.md")), &ctx())
+                .evaluate(&request("Read", read("/home/u/project/README.md")), &ctx())
                 .await,
             Decision::Allow
         );
@@ -476,18 +476,18 @@ mod tests {
 
     #[test]
     fn path_recognition_handles_absolute_and_home_forms() {
-        assert!(is_credential_store_path("/home/me/.git-credentials"));
+        assert!(is_credential_store_path("/home/u/.git-credentials"));
         assert!(is_credential_store_path("~/.git-credentials"));
         assert!(is_credential_store_path(".git-credentials"));
         assert!(!is_credential_store_path(
-            "/home/me/project/.git-credentials.bak"
+            "/home/u/project/.git-credentials.bak"
         ));
         assert!(!is_credential_store_path(
-            "/home/me/.config/app/settings.toml"
+            "/home/u/.config/app/settings.toml"
         ));
         // The tree itself is a store (a recursive search reaches its token-like files); a plain
         // file inside it that names no token is not.
-        assert!(is_credential_store_path("/home/me/.config"));
+        assert!(is_credential_store_path("/home/u/.config"));
         assert!(is_credential_store_path("~/.config"));
         assert!(!is_credential_store_path("docs/config/tokens.md"));
     }

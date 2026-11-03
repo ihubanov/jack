@@ -53,10 +53,10 @@ why (a credential store), and echoes no file content.
 
 | Input | Result |
 |---|---|
-| `Read /home/me/project/README.md` | allow — an ordinary source file |
-| `Read /home/me/.gitconfig` | allow — Git config, not the credential store |
-| `Read /home/me/project/tokens.md` | allow — token-named but OUTSIDE `~/.config` |
-| `Grep` with `path: /home/me/project/docs` | allow |
+| `Read /home/u/project/README.md` | allow — an ordinary source file |
+| `Read /home/u/.gitconfig` | allow — Git config, not the credential store |
+| `Read /home/u/project/tokens.md` | allow — token-named but OUTSIDE `~/.config` |
+| `Grep` with `path: /home/u/project/docs` | allow |
 | `cat README.md`, `glab mr list` | allow |
 | `grep -c netrc docs/notes.md` | allow — the WORD, not the path |
 
