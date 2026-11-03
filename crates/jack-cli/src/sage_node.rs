@@ -1691,7 +1691,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             && may_provision_judge(embed_up, judge_server::gate_requested())
         {
             match sentinel_addr(&home) {
-                Some(addr) => match prepare_managed_judge(&addr) {
+                Some(addr) => match prepare_managed_judge(&addr, &home) {
                     Ok(true) => {
                         if let Err(e) = restart_node_for_judge(&home) {
                             if let Some(server) = take_embed_local() {
@@ -2000,11 +2000,16 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
 /// function. That, plus [`JudgePrep::Nothing`], is what makes the judge one instance per device:
 /// no later Jack can install or start a second one.
 ///
-/// `Ok(true)` means the runtime had to be installed or started NOW, so the node's boot predates
-/// the runtime and must be repeated for SAGE's `EnsureJudgeModel` to run. `Ok(false)` means the
-/// managed runtime was already in place. `Err` is a named reason the gate cannot be prepared;
-/// the caller reports it and keeps the node running.
-fn prepare_managed_judge(addr: &str) -> Result<bool, String> {
+/// `Ok(true)` means the runtime had to be installed, started, or **restarted with the planned
+/// backend** NOW, so the node's boot predates that change and must be repeated for SAGE's
+/// `EnsureJudgeModel` to run. `Ok(false)` means the managed runtime was already in place. `Err` is
+/// a named reason the gate cannot be prepared; the caller reports it and keeps the node running.
+///
+/// #452: "in place" is not the same as "the engine Jack planned". SAGE's `Start` adopts any
+/// healthy loopback API, so an orphaned engine keeps its old environment; a `Nothing` prep is
+/// only trusted after the adopted process's own environment names the CPU library. A mismatch is
+/// restarted through the node's own `start-ollama` route (see [`restart_adopted_ollama`]).
+fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
     let (code, body) = http_request_operator(
         addr,
         "GET",
@@ -2028,8 +2033,45 @@ fn prepare_managed_judge(addr: &str) -> Result<bool, String> {
     ));
     match judge_prep(status) {
         JudgePrep::Nothing => {
-            judge_debug("managed Ollama is already installed and running; no install/start");
-            return Ok(false);
+            // #452: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy loopback
+            // API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned by an earlier
+            // node survives this boot with the environment it was launched under. Jack plans a CPU
+            // judge (`OLLAMA_LLM_LIBRARY=cpu`); an unpinned engine takes the card the embedder
+            // needs, the judge's first load fails with `cudaMalloc failed: out of memory`, and
+            // SAGE reports "judge UNAVAILABLE" while every write is held. Verify the ADOPTED
+            // process, not the plan.
+            match adopted_ollama_backend(home) {
+                (judge_server::AdoptedBackend::MatchesPlan, _) => {
+                    judge_debug(
+                        "managed Ollama is already installed and running with the planned CPU \
+                         backend; no install/start",
+                    );
+                    return Ok(false);
+                }
+                (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
+                    judge_debug(&format!(
+                        "the running managed Ollama (pid {pid}) was not launched with {}={}; \
+                         restarting it through {}",
+                        judge_server::OLLAMA_LLM_LIBRARY_ENV,
+                        judge_server::OLLAMA_CPU_LIBRARY,
+                        judge_server::OLLAMA_START_PATH
+                    ));
+                    restart_adopted_ollama(addr, pid, starttime)?;
+                    judge_debug(
+                        "managed Ollama restarted with the planned CPU backend; the node will be \
+                         restarted once so SAGE builds its judge",
+                    );
+                    return Ok(true);
+                }
+                (judge_server::AdoptedBackend::Unknown, _)
+                | (judge_server::AdoptedBackend::Mismatch, None) => {
+                    judge_debug(
+                        "could not verify the adopted managed Ollama's backend (no live pid \
+                         record or an unreadable environment); leaving it running",
+                    );
+                    return Ok(false);
+                }
+            }
         }
         JudgePrep::Unsupported => {
             return Err("this node build does not support a managed Ollama runtime".to_string())
@@ -2074,6 +2116,17 @@ fn prepare_managed_judge(addr: &str) -> Result<bool, String> {
         "starting SAGE's managed Ollama through {}",
         judge_server::OLLAMA_START_PATH
     ));
+    start_managed_ollama(addr)?;
+    judge_debug("managed Ollama started; the node will be restarted once so SAGE builds its judge");
+    Ok(true)
+}
+
+/// Ask the node to spawn its managed Ollama (the route first-run provisioning already uses).
+///
+/// `start-ollama` inherits the node's environment (`internal/ollamad.childEnv` preserves every
+/// `OLLAMA_*` except HOST/MODELS/NO_CLOUD), and the node carries `OLLAMA_LLM_LIBRARY=cpu` from
+/// [`apply_judge_env`], so a spawned engine is the CPU engine Jack plans.
+fn start_managed_ollama(addr: &str) -> Result<(), String> {
     let (code, _) =
         http_post_operator_stream(addr, judge_server::OLLAMA_START_PATH, JUDGE_START_TIMEOUT)
             .ok_or_else(|| {
@@ -2085,8 +2138,124 @@ fn prepare_managed_judge(addr: &str) -> Result<bool, String> {
     if code != 200 {
         return Err(operator_refusal(code, judge_server::OLLAMA_START_PATH));
     }
-    judge_debug("managed Ollama started; the node will be restarted once so SAGE builds its judge");
-    Ok(true)
+    Ok(())
+}
+
+/// #452: the backend the ADOPTED managed Ollama is actually running, read from its own
+/// environment, with the `(pid, starttime)` that witnessed it.
+///
+/// The pid is SAGE's own record under the node home ([`judge_server::OLLAMA_PID_FILE`]); the
+/// start time makes a recycled pid visible before anything is signalled. An unreadable record or
+/// environment is [`judge_server::AdoptedBackend::Unknown`], never a guess.
+fn adopted_ollama_backend(home: &Path) -> (judge_server::AdoptedBackend, Option<(u64, u64)>) {
+    let Some(pid) = managed_ollama_pid(home) else {
+        return (judge_server::AdoptedBackend::Unknown, None);
+    };
+    let Some(starttime) = proc_starttime(pid) else {
+        return (judge_server::AdoptedBackend::Unknown, None);
+    };
+    let Some(environ) = process_environ(pid) else {
+        return (judge_server::AdoptedBackend::Unknown, None);
+    };
+    (
+        judge_server::adopted_backend_from_environ(&environ),
+        Some((pid, starttime)),
+    )
+}
+
+/// The pid SAGE recorded for its managed Ollama, if that process is alive right now.
+fn managed_ollama_pid(home: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(home.join(judge_server::OLLAMA_PID_FILE)).ok()?;
+    let pid = raw.trim().parse::<u64>().ok()?;
+    is_alive(pid).then_some(pid)
+}
+
+/// One process's environment. procfs is authoritative where it exists; BSD `ps -E` is the same
+/// data on macOS; anything else has no portable equivalent, so the backend reads as unverified.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_environ(pid: u64) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_environ(pid: u64) -> Option<Vec<u8>> {
+    let out = Command::new("ps")
+        .args(["-Eww", "-p"])
+        .arg(pid.to_string())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn process_environ(_pid: u64) -> Option<Vec<u8>> {
+    None
+}
+
+/// Restart an ADOPTED engine that was not launched with the planned backend (#452).
+///
+/// SAGE's `Start` adopts a healthy loopback API, so the route alone cannot replace the adopted
+/// process. Jack stops the one engine SAGE recorded (pid + start time, so a recycled pid is never
+/// signalled) and then asks the node's own `start-ollama` route to spawn it again; the replacement
+/// inherits the node's CPU pin. Jack spawns nothing itself and never patches SAGE. SIGTERM goes to
+/// the process GROUP SAGE created (`Setpgid`), like SAGE's own `Stop`, so a GPU runner it started
+/// cannot keep holding the card.
+fn restart_adopted_ollama(addr: &str, pid: u64, starttime: u64) -> Result<(), String> {
+    if proc_starttime(pid) != Some(starttime) {
+        return Err(format!(
+            "managed Ollama pid {pid} changed identity before it could be restarted"
+        ));
+    }
+    terminate_managed(pid);
+    for _ in 0..20 {
+        if !is_alive(pid) {
+            return start_managed_ollama(addr);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    kill_managed(pid);
+    for _ in 0..20 {
+        if !is_alive(pid) {
+            return start_managed_ollama(addr);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err(format!(
+        "managed Ollama pid {pid} did not stop; its backend could not be corrected"
+    ))
+}
+
+/// Ask the managed engine to stop. Unix signals the process GROUP SAGE launched (`Setpgid`),
+/// falling back to the pid; Windows has no adopted-engine path to reach here.
+#[cfg(unix)]
+fn terminate_managed(pid: u64) {
+    if pid <= i32::MAX as u64 {
+        // SAFETY: a negative pid names the process group SAGE created; failure (already gone) is
+        // ignored, and the pid itself is signalled below.
+        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+    }
+    terminate_gracefully(pid);
+}
+
+#[cfg(windows)]
+fn terminate_managed(pid: u64) {
+    terminate_gracefully(pid);
+}
+
+/// Stop the managed engine without asking. Unix signals its process group, then the pid.
+#[cfg(unix)]
+fn kill_managed(pid: u64) {
+    if pid <= i32::MAX as u64 {
+        // SAFETY: a negative pid names the process group; failure is ignored and the pid itself is
+        // signalled below.
+        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    }
+    terminate_forcefully(pid);
+}
+
+#[cfg(windows)]
+fn kill_managed(pid: u64) {
+    terminate_forcefully(pid);
 }
 
 /// Restart the node this process owns, so a boot with `SAGE_LOCAL_JUDGE_MODEL` set runs SAGE's

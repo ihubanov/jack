@@ -49,7 +49,15 @@ disables it per device. When it is on, Jack:
    `EnsureJudgeModel` runs against a runtime that did not exist at the first boot. The node is
    stopped by pid + start-time (the same identity rule as every teardown) and started again; the
    embedding and rerank tiers are independent servers and stay up. A later run whose status
-   already reports installed + running does **not** restart;
+   already reports installed + running does **not** restart. An already-running runtime is also
+   **verified** before it is trusted: SAGE's `start-ollama` *adopts* a healthy loopback API, so an
+   engine orphaned by an earlier boot keeps the environment it was launched with. Jack reads the
+   pid SAGE recorded (`<SAGE_HOME>/ollamad.pid`) and that process's own environment; only
+   `OLLAMA_LLM_LIBRARY=cpu` matches the plan (#452). On a mismatch Jack stops that process
+   (SIGTERM to its group, then the pid, with the recorded start time guarding a recycled pid) and
+   calls `start-ollama` again, whose replacement inherits the node's CPU pin; the node is then
+   restarted once as above. A missing pid record or an unreadable environment is reported
+   unverified and left alone;
 5. reads the gate's state back from the node's **own** report, `GET /v1/dashboard/health` →
    `memory_gate.enabled` (the dashboard health route is unsigned, but carries the same-origin
    headers too, so it passes whichever way the node's router treats it). `On` sets

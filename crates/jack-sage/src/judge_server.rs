@@ -73,6 +73,60 @@ pub const OLLAMA_LLM_LIBRARY_ENV: &str = "OLLAMA_LLM_LIBRARY";
 /// `library=cpu`, `runner.vram="0 B"`, `/api/ps size_vram: 0`, and ~2 s per real verdict.
 pub const OLLAMA_CPU_LIBRARY: &str = "cpu";
 
+/// The pid record SAGE keeps for the managed Ollama it spawned, under the node's home (#452).
+///
+/// The pinned node's `internal/ollamad.Manager` writes `<SAGE_HOME>/ollamad.pid` (mode 0600) each
+/// time `Start` spawns an engine, so the file names the process SAGE itself would stop. It is
+/// SAGE's own declaration, not a Jack-side shim: Jack reads it to verify what it is about to
+/// adopt and never patches the node.
+pub const OLLAMA_PID_FILE: &str = "ollamad.pid";
+
+/// What the environment of an ADOPTED managed Ollama says about its backend (#452).
+///
+/// The node's prep decision reports `Nothing` when an engine answers, but SAGE's
+/// `Manager.Start` **adopts** any healthy loopback API (`if m.Probe(ctx) { return m.URL(), nil }`).
+/// An engine orphaned by an earlier node therefore survives a new boot with the environment it was
+/// launched under — and an unpinned GPU engine takes the card the embedder needs, so the judge's
+/// first load fails (`cudaMalloc failed: out of memory`) and every write is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptedBackend {
+    /// `OLLAMA_LLM_LIBRARY=cpu`: the engine SAGE runs is the one Jack's plan describes.
+    MatchesPlan,
+    /// An Ollama engine whose runner library is not pinned to the CPU (absent or another value).
+    Mismatch,
+    /// No identifiable managed engine: a missing/recycled pid record or an unreadable environment.
+    /// Nothing is restarted on a guess.
+    Unknown,
+}
+
+/// Decide an adopted engine's backend from its own environment blob.
+///
+/// `/proc/<pid>/environ` is NUL-separated; BSD `ps -E` prints the same variables separated by
+/// whitespace, so both separators are accepted. The two names read here never carry spaces, so
+/// splitting on whitespace cannot cut a value this policy reads.
+#[must_use]
+pub fn adopted_backend_from_environ(environ: &[u8]) -> AdoptedBackend {
+    let mut managed = false;
+    let mut library = None;
+    for entry in environ.split(|b| *b == 0 || b.is_ascii_whitespace()) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if entry.starts_with("OLLAMA_HOST=") {
+            managed = true;
+        } else if let Some(value) = entry.strip_prefix("OLLAMA_LLM_LIBRARY=") {
+            library = Some(value);
+        }
+    }
+    if !managed {
+        return AdoptedBackend::Unknown;
+    }
+    match library {
+        Some(value) if value == OLLAMA_CPU_LIBRARY => AdoptedBackend::MatchesPlan,
+        _ => AdoptedBackend::Mismatch,
+    }
+}
+
 /// SAGE's reported state of its managed Ollama (`GET` on the status route).
 pub const EMBEDDINGS_STATUS_PATH: &str = "/v1/dashboard/embeddings/status";
 
@@ -548,6 +602,38 @@ mod tests {
                 JudgeHealth::Unavailable(_)
             ),
             "a 2xx with no choice is not an answer"
+        );
+    }
+
+    /// #452: an ADOPTED engine's own environment is the cheapest authoritative backend witness.
+    /// The orphan from the defect was a managed engine (`OLLAMA_HOST` set by SAGE's `childEnv`)
+    /// that predated the CPU pin, so it must read as a MISMATCH and not as the plan.
+    #[test]
+    fn an_adopted_engines_environment_names_its_runner_library() {
+        let cpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0";
+        assert_eq!(
+            adopted_backend_from_environ(cpu),
+            AdoptedBackend::MatchesPlan
+        );
+        // THE DEFECT: an engine orphaned from a boot without the pin.
+        let gpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0";
+        assert_eq!(adopted_backend_from_environ(gpu), AdoptedBackend::Mismatch);
+        let other = b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cuda_v12\0";
+        assert_eq!(
+            adopted_backend_from_environ(other),
+            AdoptedBackend::Mismatch
+        );
+        // Not an engine SAGE launched (a recycled pid): never signal on a guess.
+        let foreign = b"PATH=/bin\0OLLAMA_LLM_LIBRARY=cpu\0";
+        assert_eq!(
+            adopted_backend_from_environ(foreign),
+            AdoptedBackend::Unknown
+        );
+        // BSD `ps -E` separates the same variables with whitespace, not NULs.
+        let bsd = b"ollama serve OLLAMA_HOST=127.0.0.1:11434 OLLAMA_LLM_LIBRARY=cpu\n";
+        assert_eq!(
+            adopted_backend_from_environ(bsd),
+            AdoptedBackend::MatchesPlan
         );
     }
 
