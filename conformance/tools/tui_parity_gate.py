@@ -476,6 +476,23 @@ def child_env(parent: dict, overrides: dict) -> dict:
     return merged
 
 
+def _composer_visible(grid_text: str) -> bool:
+    """The composer is on screen. It is in the CONSTRUCTION frame (`TuiUi::crossterm` draws once
+    before `run_interactive` does any setup), so it is the earliest possible "rendered" signal."""
+    return "❯" in grid_text or "? for shortcuts" in grid_text
+
+
+def _banner_visible(grid_text: str) -> bool:
+    """The startup BANNER is on screen — Jack's identity header (`jack · …`) or the reference's
+    framed welcome box, both of which `normalise` collapses to `<BANNER>`.
+
+    This is a LATER signal than the composer: the runner fills the header AFTER the construction
+    frame, once tool registration and the MCP/dynmem setup finish (`interactive.rs:808-845`), and
+    the reference fills its greeting the same way. Snapshotting on the composer alone therefore
+    captures a headerless screen whenever that fill outlasts `settle` (job 155476)."""
+    return "<BANNER>" in normalise(grid_text)
+
+
 def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
@@ -547,7 +564,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     painted = False
     for cmd_name, arg in steps:
         if cmd_name == "paint":
-            painted = wait_for(lambda g: "❯" in g or "? for shortcuts" in g, ready)
+            painted = wait_for(_composer_visible, ready)
+            # The paint snapshot must show the startup BANNER, not just the composer. The composer
+            # is drawn in the construction frame, but Jack's identity header (`jack · …` ->
+            # `<BANNER>`) lands only after the runner's tool/MCP setup fills it, and a `quiet`
+            # window sees the setup's SILENCE as "settled" and snapshots a headerless screen. That
+            # is why job 155476 recorded one u6 capture WITH the header and its re-record WITHOUT
+            # it, reading DIFFERENT where the images were identical. Wait for the banner itself on
+            # the same `ready` bound — the right signal, not a longer sleep and not a retry.
+            wait_for(_banner_visible, ready)
             quiet(settle)
         elif cmd_name == "type":
             os.write(fd, arg.encode())
@@ -1703,6 +1728,27 @@ def self_test():
         else:
             bad("a settled frame missing the [note] row must still be a detectable difference")
 
+    # --- #421-paint (job 155476): the paint snapshot must wait for the BANNER, not the composer.
+    # The composer is in the construction frame; Jack's identity header (`jack · …`) is filled by
+    # the runner AFTER the tool/MCP setup, so a paint predicate satisfied by the composer alone
+    # snapshots a headerless screen. Two records of ONE binary then differ by exactly the
+    # `<BANNER>` row (job 155476: capture had the header, its re-record did not, DIFFERENT on an
+    # otherwise identical image). Pin the two signals APART so a future edit cannot merge them.
+    composer_only = " ██╗  █████╗\n\n❯\n? for shortcuts"
+    with_header = " ██╗  █████╗\njack · m · /x · main\n❯\n? for shortcuts"
+    ref_box = ("╭─── claude-local ───╮\n│ Welcome back!      │\n"
+               "╰────────────────────╯\n❯\n↑↓ scroll")
+    if _composer_visible(composer_only) and not _banner_visible(composer_only):
+        ok("#421: a composer frame with no header is NOT banner-ready (the paint race)")
+    else:
+        bad("the composer must not read as the banner — the paint snapshot would be headerless: "
+            f"composer={_composer_visible(composer_only)} banner={_banner_visible(composer_only)}")
+    if _banner_visible(with_header) and _banner_visible(ref_box):
+        ok("#421: a Jack identity header AND the reference welcome box are both banner-ready")
+    else:
+        bad(f"a frame carrying a banner must be banner-ready: "
+            f"jack={_banner_visible(with_header)} ref={_banner_visible(ref_box)}")
+
     # --- #422: the committed chain's NEWEST entry is the operand the CI slice-diff arm scores
     # every TUI MR against (`ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort |
     # tail -1`), so assert the two properties that make its verdict a measurement instead of a
@@ -1762,9 +1808,10 @@ def self_test():
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
           "that keeps the call row normalisation erases, --diff ignores the sidecar, the "
           "render pin set carries both the header clock and the elapsed spinner frame, and the "
-          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the committed "
-          "chain's newest capture loads as a 160x40 operand and the arm's entry point prints both "
-          "verdicts on it (#422).")
+          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the paint step "
+          "waits for the BANNER, not the composer, so a re-record is never headerless (job 155476); "
+          "the committed chain's newest capture loads as a 160x40 operand and the arm's entry point "
+          "prints both verdicts on it (#422).")
     return 0
 
 
