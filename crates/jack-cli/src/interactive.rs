@@ -44,7 +44,9 @@ use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
     Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
 };
-use jack_perm::{CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
+use jack_perm::{
+    CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, WorkspaceTrust,
+};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{

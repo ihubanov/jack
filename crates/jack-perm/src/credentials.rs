@@ -177,7 +177,9 @@ const READERS: &[&str] = &[
 ];
 
 /// `git` plumbing subcommands that read a file's contents.
-const GIT_READERS: &[&str] = &["show", "cat-file", "blame", "grep", "diff", "archive", "ls-files"];
+const GIT_READERS: &[&str] = &[
+    "show", "cat-file", "blame", "grep", "diff", "archive", "ls-files",
+];
 
 /// Command wrappers whose own name is followed by the real command (and flags).
 const WRAPPERS: &[&str] = &[
@@ -198,7 +200,10 @@ fn segment_reads_credential_store(segment: &str) -> bool {
         return names_credential_store(args);
     }
     if word == "git" {
-        let sub = args.iter().map(|a| strip_quotes(a)).find(|a| !a.starts_with('-'));
+        let sub = args
+            .iter()
+            .map(|a| strip_quotes(a))
+            .find(|a| !a.starts_with('-'));
         return sub.is_some_and(|s| GIT_READERS.contains(&s)) && names_credential_store(args);
     }
     if SHELLS.contains(&word) {
@@ -402,7 +407,10 @@ mod tests {
             Decision::Allow
         );
         // Git config is not the credential store.
-        assert_eq!(verdict("Read", read("/home/me/.gitconfig")).await, Decision::Allow);
+        assert_eq!(
+            verdict("Read", read("/home/me/.gitconfig")).await,
+            Decision::Allow
+        );
         // A token-named file OUTSIDE ~/.config is not swept up by the name-based rule.
         assert_eq!(
             verdict("Read", read("/home/me/project/tokens.md")).await,
@@ -416,7 +424,10 @@ mod tests {
             verdict("Grep", grep("/home/me/project/docs")).await,
             Decision::Allow
         );
-        assert_eq!(verdict("Bash", bash("cat README.md")).await, Decision::Allow);
+        assert_eq!(
+            verdict("Bash", bash("cat README.md")).await,
+            Decision::Allow
+        );
         assert_eq!(verdict("Bash", bash("glab mr list")).await, Decision::Allow);
         // The WORD netrc is not the path.
         assert_eq!(
@@ -439,9 +450,7 @@ mod tests {
         let engine = CredentialStoreEngine::new(Arc::new(inner));
         // A non-credential request is judged by the inner engine, not this decorator.
         assert_eq!(
-            engine
-                .evaluate(&request("Write", json!({})), &ctx())
-                .await,
+            engine.evaluate(&request("Write", json!({})), &ctx()).await,
             Decision::Deny {
                 reason: "write denied by inner".into()
             }
@@ -459,7 +468,11 @@ mod tests {
         assert!(is_credential_store_path("/home/me/.git-credentials"));
         assert!(is_credential_store_path("~/.git-credentials"));
         assert!(is_credential_store_path(".git-credentials"));
-        assert!(!is_credential_store_path("/home/me/project/.git-credentials.bak"));
-        assert!(!is_credential_store_path("/home/me/.config/app/settings.toml"));
+        assert!(!is_credential_store_path(
+            "/home/me/project/.git-credentials.bak"
+        ));
+        assert!(!is_credential_store_path(
+            "/home/me/.config/app/settings.toml"
+        ));
     }
 }

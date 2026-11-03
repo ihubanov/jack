@@ -2567,7 +2567,10 @@ mod engine_tests {
             tool: "Read".into(),
             input: json!({ "file_path": path }),
         };
-        match engine.evaluate(&read("/home/me/.git-credentials"), &ctx()).await {
+        match engine
+            .evaluate(&read("/home/me/.git-credentials"), &ctx())
+            .await
+        {
             Decision::Deny { reason } => assert!(
                 reason.contains("credential-store-guard"),
                 "policy reason names the rule: {reason:?}"
