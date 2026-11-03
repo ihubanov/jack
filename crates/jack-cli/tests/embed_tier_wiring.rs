@@ -330,7 +330,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     );
 
     // The launch flags are the operator's measurement — a selector that dropped one would fill
-    // the store with vectors incomparable with the remote tier.
+    // the store with vectors incomparable with the remote tier. The context/batch budget is
+    // pinned too (#448): the tier above is `gpu` only because the stand-in answered a 1536-dim
+    // probe, and the server must not be handed a larger window/batch than this budget.
     let argv = std::fs::read_to_string(&argv_file).expect("the server was launched");
     for flag in [
         "--embedding",
@@ -338,6 +340,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
         "--override-kv qwen2.attention.causal=bool:false",
         "--host 127.0.0.1",
         "-ngl 99",
+        "-c 512",
+        "-b 512",
+        "-ub 512",
     ] {
         assert!(argv.contains(flag), "missing `{flag}` in argv: {argv}");
     }
