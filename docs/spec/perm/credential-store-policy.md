@@ -42,7 +42,8 @@ A **credential store** is, case-insensitively:
 - `~/.config/glab-cli` (the `glab` config and the whole directory);
 - `~/.docker` (the `docker` config and the whole directory);
 - a **token-like file under `~/.config/**`** — basename carrying `token`, `secret`, `credential`,
-  `passw`, `apikey` / `api-key`, or `keyring`.
+  `passw`, `apikey` / `api-key`, or `keyring` — and the `~/.config` tree itself, because a search
+  rooted there would read whatever token-like file it holds.
 
 Matching is on the **string** the model supplied, so an absolute path and the `~`-spelled form are
 both recognised. The guard never expands or opens the path; the refusal says which rule fired and

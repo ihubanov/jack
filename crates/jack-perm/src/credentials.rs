@@ -21,7 +21,8 @@
 //! - the `glab` config and the `~/.config/glab-cli` directory;
 //! - the `docker` config (`~/.docker/config.json` and the `~/.docker` directory);
 //! - a **token-like file under `~/.config/**`** — a basename carrying `token`, `secret`,
-//!   `credential`, `passw`, `apikey`/`api-key`, or `keyring`.
+//!   `credential`, `passw`, `apikey`/`api-key`, or `keyring` — and the `~/.config` tree itself,
+//!   because a search rooted there would read whatever token-like file it holds.
 //!
 //! Matching is case-insensitive and path-suffix based, so an absolute path (`/home/me/.netrc`)
 //! and the `~`-spelled form are both recognised. The guard never expands or opens the path; it
@@ -139,6 +140,11 @@ fn is_credential_store_path(raw: &str) -> bool {
     if q.contains("/.docker/") || q.ends_with("/.docker") || q.ends_with(".docker") {
         return true;
     }
+    // A `.config` tree itself: a search rooted there would read any token-like file it holds,
+    // so the directory is a store even though its name is ordinary.
+    if base == ".config" {
+        return true;
+    }
     // A token-like file under `~/.config/**`. Kept name-based so an ordinary config file
     // (`~/.config/app/settings.toml`) is not swept up.
     if q.contains("/.config/") || q.starts_with(".config/") {
@@ -163,7 +169,7 @@ fn is_credential_store_path(raw: &str) -> bool {
 /// `bash -lc 'grep x ~/.config/glab-cli/config.yml'`).
 fn bash_reads_credential_store(command: &str) -> bool {
     command
-        .split(|c| matches!(c, ';' | '&' | '|' | '\n'))
+        .split([';', '&', '|', '\n'])
         .any(segment_reads_credential_store)
 }
 
@@ -388,6 +394,9 @@ mod tests {
     async fn grep_over_credential_path_is_denied() {
         assert_denied(verdict("Grep", grep("/home/me/.git-credentials")).await);
         assert_denied(verdict("Grep", grep("/home/me/.config/glab-cli")).await);
+        // The whole `~/.config` tree: a recursive search would read a token-like file inside it.
+        assert_denied(verdict("Grep", grep("/home/me/.config")).await);
+        assert_denied(verdict("Bash", bash("grep -r token ~/.config")).await);
     }
 
     #[tokio::test]
@@ -434,6 +443,8 @@ mod tests {
             verdict("Bash", bash("grep -c netrc docs/notes.md")).await,
             Decision::Allow
         );
+        // `ls` is not a reader, so listing the config tree is not a credential read.
+        assert_eq!(verdict("Bash", bash("ls ~/.config")).await, Decision::Allow);
     }
 
     #[tokio::test]
@@ -474,5 +485,10 @@ mod tests {
         assert!(!is_credential_store_path(
             "/home/me/.config/app/settings.toml"
         ));
+        // The tree itself is a store (a recursive search reaches its token-like files); a plain
+        // file inside it that names no token is not.
+        assert!(is_credential_store_path("/home/me/.config"));
+        assert!(is_credential_store_path("~/.config"));
+        assert!(!is_credential_store_path("docs/config/tokens.md"));
     }
 }
