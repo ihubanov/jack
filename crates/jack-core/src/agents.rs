@@ -2695,6 +2695,112 @@ mod tests {
         }
     }
 
+    /// #441: a child that only surveys is stopped by the hard child bound, and the lead sees it.
+    ///
+    /// The incident's shape: a **read-only** child (no write tool, so the #373/#378 read budget
+    /// deliberately exempts it) issues read-only calls and never edits. On the measured run this
+    /// was 9408 s / 1094 calls and nothing produced. The bound in
+    /// `docs/spec/agents/child-progress-bound.md` §2 is the outer wall for that shape: it fires on
+    /// wall-clock or total tool calls, gives one write-up turn, and returns a lead-facing report
+    /// tagged PARTIAL. This gate is `#[ignore]`d until the bound lands so CI stays green; run it
+    /// with `--ignored` on a build host. It compiles today and fails on the missing note — RED for
+    /// the missing behaviour, not a compile error.
+    #[tokio::test]
+    #[ignore = "child bound not implemented — tracker #441 (H-15)"]
+    async fn a_read_only_child_that_never_edits_is_stopped_by_the_child_bound() {
+        struct ReadForever;
+
+        impl Provider for ReadForever {
+            fn name(&self) -> &str {
+                "read-forever-child"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                // Safety valve: with no bound, end after 8 calls so the test goes RED, not hung.
+                // The bound must trip before this, and its note must be what the lead receives.
+                let frames = if calls >= 8 {
+                    vec![
+                        Event::TextDelta {
+                            text: "SAFETY VALVE: still surveying, nothing produced".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{calls}"),
+                            name: Some("Read".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // A controllable hard cap, like JACK_READ_BUDGET: the gate trips in milliseconds.
+        let prior = std::env::var("JACK_CHILD_MAX_TOOL_CALLS").ok();
+        std::env::set_var("JACK_CHILD_MAX_TOOL_CALLS", "5");
+
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(ReadForever),
+                crate::AgentConfig {
+                    model: "stub-model".into(),
+                    agent_id: Some("sub-441".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
+
+        let out = runner
+            .run(
+                "call-441",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "survey the codebase",
+                    "prompt": "survey the codebase and report",
+                }),
+            )
+            .await;
+
+        match prior {
+            Some(v) => std::env::set_var("JACK_CHILD_MAX_TOOL_CALLS", v),
+            None => std::env::remove_var("JACK_CHILD_MAX_TOOL_CALLS"),
+        }
+
+        assert!(
+            !out.is_error,
+            "a bound stop is not a harness error; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("[child bound reached — child-bound:tool-calls"),
+            "the lead must see which bound tripped; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("Treat the text above as PARTIAL findings"),
+            "the report must be marked PARTIAL; got: {}",
+            out.content
+        );
+    }
+
     /// #420: the two halves the captured `Agent` description promises, and the line between them.
     ///
     /// A second `Agent` call with the same `name` must start a NEW child — so a fresh child's
