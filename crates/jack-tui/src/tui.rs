@@ -3268,10 +3268,8 @@ impl<B: Backend> TuiUi<B> {
         // write as the repaint below (one flush = no observable blank frame). The buffer reset in
         // `clear` still gives the next `draw` a full-repaint diff, exactly as before.
         let deferred_erase = working.is_none() && self.idle_erase.is_some();
-        if deferred_erase {
-            if let Some(writer) = &self.idle_erase {
-                writer.begin();
-            }
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
+            writer.begin();
         }
         if working.is_none() {
             let _ = term.clear();
@@ -3764,10 +3762,8 @@ impl<B: Backend> TuiUi<B> {
             }
         });
         // #442: send the erase and the frame above to the tty together, as one flush.
-        if deferred_erase {
-            if let Some(writer) = &self.idle_erase {
-                let _ = writer.commit();
-            }
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
+            let _ = writer.commit();
         }
     }
 }
@@ -3869,7 +3865,8 @@ impl SharedWriter {
 
     /// Hold writes back (the idle erase is about to be emitted) until [`Self::commit`].
     fn begin(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).defer = true;
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.defer = true;
     }
 
     /// Release the held-back bytes to the tty in one write, then flush.
