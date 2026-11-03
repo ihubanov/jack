@@ -474,12 +474,27 @@ readout: elapsed time, output tokens, and tokens/sec. The verb is chosen once pe
 flicker between words); the frame animates on a timer. The spinner's *label* reflects `streamMode`
 (`responding`, `tool-input`, etc.), which the stream handler sets.
 
+A turn's verb is a claim about what the **model** is doing, and that claim is false while a tool call
+executes: a foreground command leaves the model idle for its whole duration. The verb is therefore
+**state-first**: while a call is in flight the row says **`Running`** (an executor is running, not a
+model thinking), and reverts to the turn's own verb when the last call returns. It is set from the
+tool-call start/finish events, so it is still stable for the whole call and never flickers between
+words — the per-turn stability above is preserved, not replaced.
+
+The same silence has a second consequence, and it is the reason this row needs a tick: the renderer
+owns no clock of its own beyond the turn's start, so it repaints only when something arrives. A
+foreground command is silent by nature (`ToolCallStarted` … `ToolCallFinished`, nothing between), so
+without a tick the elapsed cell is never recomputed and the row freezes on a stale figure. The driver
+therefore repaints the live row on a short tick **while a call is in flight** — the one state whose
+silence is expected. A streaming model keeps its event-driven frames.
+
 ```tsx
 // Illustrative
-function SpinnerWithVerb({ mode, startedAt, metrics }) {
-  const verb = useMemo(() => pickVerb(), [])          // stable for this turn
+function SpinnerWithVerb({ mode, startedAt, metrics, toolRunning }) {
+  const turnVerb = useMemo(() => pickVerb(), [])      // stable for this turn
+  const verb = toolRunning ? 'Running' : turnVerb     // state-first, still stable per call
   const frame = useSpinnerFrame()
-  const elapsed = useElapsed(startedAt)
+  const elapsed = useElapsed(startedAt)               // ticked while toolRunning
   return (
     <Text>
       <Text color="accent">{frame}</Text> {verb}…{'  '}
