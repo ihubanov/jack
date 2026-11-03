@@ -39,18 +39,48 @@ use std::time::{Duration, Instant};
 /// dashboard health report (`memory_gate.enabled` follows the route log, so the gate only reports
 /// ON after `start-ollama`), and holds everything else. It appends one line per dashboard route to
 /// `JUDGE_TEST_ROUTES`, per launch of an armed judge binary to its own record, and its
-/// gate-related environment to `JUDGE_TEST_NODE_ENV` once per boot.
+/// gate-related environment to `JUDGE_TEST_NODE_ENV` once per boot. When `adopt-mode` exists in
+/// the scratch dir it models an engine that was ALREADY running before this boot: `status` says
+/// so, and `start-ollama` spawns the replacement with the node's own environment (as SAGE's
+/// `childEnv` does). It never touches the host's 11434 — the stand-in engine's address is passed
+/// in, so the test is hermetic.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
-import json, os, socket, threading, time
+import json, os, socket, subprocess, threading, time
 
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 host, _, port = addr.rpartition(":")
 routes = os.environ["JUDGE_TEST_ROUTES"]
+adopt = os.path.exists(os.path.join(os.path.dirname(routes), "adopt-mode"))
+ollama_addr = os.environ.get("JUDGE_TEST_OLLAMA_ADDR", "")
+ollama_pidfile = os.environ.get("JUDGE_TEST_OLLAMA_PIDFILE", "")
 
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
-    for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS"):
+    for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
+              "OLLAMA_LLM_LIBRARY"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
     f.write("boot\n")
+
+def spawn_managed_ollama():
+    # SAGE's `Start` runs the engine with `childEnv()`: the node's environment (which carries the
+    # CPU pin) plus OLLAMA_HOST. The replacement publishes its pid where SAGE would.
+    env = dict(os.environ)
+    env["OLLAMA_HOST"] = ollama_addr
+    env["JUDGE_TEST_OLLAMA_ADDR"] = ollama_addr
+    env["JUDGE_TEST_OLLAMA_PIDFILE"] = ollama_pidfile
+    env["JUDGE_TEST_OLLAMA_RECORD"] = os.environ["JUDGE_TEST_OLLAMA_RECORD"]
+    env["JUDGE_TEST_OLLAMA_SLOT"] = "replacement"
+    proc = subprocess.Popen(
+        [os.environ["JUDGE_TEST_OLLAMA_BIN"]], env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            with open(ollama_pidfile) as f:
+                if int(f.read().strip()) == proc.pid:
+                    return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.02)
 
 def record(line):
     with open(routes, "a") as f:
@@ -141,8 +171,8 @@ def handle(c):
     if path == "/v1/dashboard/embeddings/status":
         record("status")
         body = json.dumps({
-            "ollama_engine_installed": asked("install"),
-            "ollama_running": asked("start"),
+            "ollama_engine_installed": asked("install") or adopt,
+            "ollama_running": adopt or asked("start"),
             "ollama_install_supported": True,
         }).encode()
         respond(c, body)
@@ -151,6 +181,8 @@ def handle(c):
         respond(c, b"progress: 1 1\ndone: 0\n", "text/plain; charset=utf-8")
     elif path == "/v1/dashboard/embeddings/start-ollama":
         record("start")
+        if adopt:
+            spawn_managed_ollama()
         respond(c, b'{"ok":true,"url":"http://127.0.0.1:11434"}')
     elif path == "/v1/dashboard/health":
         record("health")
@@ -215,6 +247,41 @@ with open(os.environ["JUDGE_TEST_EMBED_PORT"], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
 "#;
+
+/// A `127.0.0.1` Ollama stand-in for the #452 adopt check. It records the runner library it was
+/// launched with (its `OLLAMA_LLM_LIBRARY`, or `<unset>`), listens on the scratch address, and
+/// publishes its pid where SAGE keeps the managed engine's record. The INITIAL instance is
+/// spawned by the test WITHOUT the CPU pin — the defect. The replacement is spawned by the node
+/// stand-in with the node's environment, exactly as SAGE's `childEnv` would.
+const FAKE_OLLAMA: &str = r#"#!/usr/bin/env python3
+import os, socket
+
+addr = os.environ["JUDGE_TEST_OLLAMA_ADDR"]
+slot = os.environ.get("JUDGE_TEST_OLLAMA_SLOT", "initial")
+with open(os.environ["JUDGE_TEST_OLLAMA_RECORD"], "a") as f:
+    f.write("%s library=%s\n" % (slot, os.environ.get("OLLAMA_LLM_LIBRARY", "<unset>")))
+
+host, _, port = addr.rpartition(":")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+with open(os.environ["JUDGE_TEST_OLLAMA_PIDFILE"], "w") as f:
+    f.write(str(os.getpid()))
+while True:
+    c, _ = s.accept()
+    c.close()
+"#;
+
+/// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
+/// port selection uses).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind a loopback port")
+        .local_addr()
+        .expect("loopback address")
+        .port()
+}
 
 /// Start [`FAKE_EMBED`] and return `(child, full /v1/embeddings URL)` once it publishes its port.
 fn start_remote_embedder(dir: &Path) -> (Child, String) {
@@ -625,6 +692,184 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
         "teardown must not start a judge process either (SAGE owns the managed runtime)"
     );
 
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #452: an engine SAGE already had running is ADOPTED only when it carries the CPU pin.
+///
+/// The defect: SAGE's managed Ollama was an orphan from an earlier boot without
+/// `OLLAMA_LLM_LIBRARY=cpu`. SAGE's `status` says installed+running, so `judge_prep` is `Nothing`
+/// and the engine is adopted; the judge then loads on CUDA, `cudaMalloc` fails, and SAGE reports
+/// "judge UNAVAILABLE". The fix verifies the ADOPTED process's own environment and, on a
+/// mismatch, restarts it through the node's `start-ollama` route, whose replacement inherits the
+/// node's CPU pin.
+///
+/// Hermetic: the engine listens on a scratch port and its pid record is under the scratch SAGE
+/// home, so nothing here depends on (or touches) whatever answers on the host's 11434.
+#[test]
+fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
+    let dir = scratch("adopt-ollama");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let ollama_bin = write_executable(&dir.join("fake-ollama"), FAKE_OLLAMA);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let pidfile = dir.join("sage").join("ollamad.pid");
+    let record = dir.join("ollama-env.txt");
+    // ADOPT mode: `status` reports the engine as already running, and `start-ollama` spawns the
+    // replacement with the node's environment (SAGE's `childEnv`).
+    std::fs::write(dir.join("adopt-mode"), b"").expect("adopt mode");
+    // #448: a measured semantic tier; the judge's provisioning is independent of it, but the
+    // explicit gate opt-in below is kept company by a tier so the skip path cannot mask this.
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    // THE ORPHAN: a managed engine (SAGE's `childEnv` sets OLLAMA_HOST) launched WITHOUT the CPU
+    // pin. It is the process the defect adopted.
+    let ollama_addr = format!("127.0.0.1:{}", free_port());
+    let mut orphan = Command::new(&ollama_bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+        .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+        .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+        .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
+        .env("OLLAMA_HOST", &ollama_addr)
+        .env_remove("OLLAMA_LLM_LIBRARY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the GPU-mode Ollama stand-in");
+    let orphan_pid = u64::from(orphan.id());
+    // A killed process stays visible as a zombie until its PARENT reaps it, and the product's
+    // liveness probe is `/proc/<pid>` on Linux. In production the orphan's parent is dead (init
+    // reaps it), so this test must not be its parent while Jack waits for it to disappear: a
+    // thread owns the `wait`, reaping the instant Jack stops the engine.
+    let orphan_reaper = std::thread::spawn(move || {
+        let _ = orphan.wait();
+    });
+    // Wait until the orphan has written SAGE's pid record and is listening.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let recorded = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        if recorded == Some(orphan_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut jack = {
+        let mut cmd = base_command(&dir, "jack-adopt.err", &routes, &env_record, &embed_url);
+        cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
+            .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+            .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record);
+        cmd.spawn().expect("spawn jack")
+    };
+
+    // The restart is the observable: the replacement records the library it inherited. Wait for
+    // it explicitly so a missing detection fails on the route log, not in a 60 s attach timeout.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline
+        && !lines(&record)
+            .iter()
+            .any(|line| line.starts_with("replacement "))
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !lines(&record)
+        .iter()
+        .any(|line| line.starts_with("replacement "))
+    {
+        let jack_err = std::fs::read_to_string(dir.join("jack-adopt.err")).unwrap_or_default();
+        reap(&mut jack);
+        signal(orphan_pid, libc::SIGKILL);
+        let _ = orphan_reaper.join();
+        reap(&mut embedder);
+        panic!(
+            "jack never restarted the adopted GPU-mode engine; routes:\n{}\nengine env:\n{}\n\
+             jack stderr:\n{jack_err}",
+            lines(&routes).join("\n"),
+            lines(&record).join("\n")
+        );
+    }
+
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-adopt.err"]);
+    assert_eq!(
+        snap.get("judge")
+            .and_then(|judge| judge.get("enabled"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the node's report is still the witness; got:\n{snap:#}"
+    );
+
+    // THE ASSERTIONS THIS TEST EXISTS FOR.
+    let engine_env = lines(&record);
+    assert!(
+        engine_env
+            .iter()
+            .any(|line| line == "orphan library=<unset>"),
+        "the stand-in must model the defect (no CPU pin); got:\n{}",
+        engine_env.join("\n")
+    );
+    assert!(
+        engine_env
+            .iter()
+            .any(|line| line == "replacement library=cpu"),
+        "the restarted engine must inherit the node's CPU pin; got:\n{}",
+        engine_env.join("\n")
+    );
+    assert!(
+        !pid_alive(orphan_pid),
+        "the GPU-mode engine (pid {orphan_pid}) must be stopped, not adopted"
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        1,
+        "the restart must go through SAGE's own start route exactly once; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    assert_eq!(
+        count(&routes, "install"),
+        0,
+        "the engine was installed already; the restart must not download it again; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
+    assert!(
+        node_env
+            .lines()
+            .any(|line| line == "OLLAMA_LLM_LIBRARY=cpu"),
+        "the plan the replacement inherits is the node's CPU pin; node env:\n{node_env}"
+    );
+
+    // Teardown. The node's engine is SAGE's and Jack deliberately leaves it running, so the test
+    // owns the stand-in: kill both the node (through jack) and the replacement.
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-adopt.err")).unwrap_or_default()
+        );
+    }
+    signal(orphan_pid, libc::SIGKILL);
+    let _ = orphan_reaper.join();
+    if let Some(replacement) = std::fs::read_to_string(&pidfile)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        signal(replacement, libc::SIGKILL);
+        for _ in 0..20 {
+            if !pid_alive(replacement) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
