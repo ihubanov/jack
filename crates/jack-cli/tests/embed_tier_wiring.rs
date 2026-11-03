@@ -11,8 +11,9 @@
 //!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
 //!   an override ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
 //! * the embedder is **CPU only** exactly when the managed memory judge is **configured and
-//!   present** — the gate defaults on, so the switch alone is not enough (#448)
-//!   ([`the_embedder_yields_the_card_only_when_the_managed_judge_is_present`]);
+//!   installed** under this device's SAGE home — the gate defaults on, so the switch alone is not
+//!   enough (#448) ([`the_embedder_yields_the_card_when_the_managed_judge_is_installed`], and its
+//!   absence twin [`the_embedder_keeps_the_card_when_no_managed_judge_is_installed`]);
 //! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
 //!   on keyword recall: it never enters SAGE's judge provisioning and never starts the reranker's
 //!   first-time downloads — the repro of job 155484's 300 s kill
@@ -156,6 +157,21 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// Serialise the tests in this binary.
+///
+/// The product picks every server port by binding `0`, dropping the listener, then handing the
+/// number to the child — a measurement it documents as a readiness failure, not a silent wrong
+/// endpoint. Two of these tests running at once can therefore race for the same just-freed port:
+/// one child binds it and the other exits before answering, so an arm that pins a tier would fall
+/// back to CPU by luck (p8299 msrv-floor job 155937: `gpu: the server exited before answering the
+/// probe (exit status: 1)` with nothing on the judge probe). The tests are the only process group
+/// in this container, so making them take turns removes the race without a retry or a sleep.
+static SUITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SUITE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 fn sentinel(dir: &Path) -> PathBuf {
     dir.join("sage").join("jack-node.json")
 }
@@ -270,6 +286,7 @@ fn signal(pid: u64, sig: libc::c_int) {
 /// remote is never probed; the server dies with the node.
 #[test]
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
+    let _serial = serial();
     let dir = scratch("gpu");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
@@ -364,6 +381,7 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
 /// local child is spawned.
 #[test]
 fn the_configured_remote_is_the_third_tier_from_the_binary() {
+    let _serial = serial();
     let dir = scratch("remote");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let (mut remote, remote_url) = start_remote(&dir);
@@ -412,20 +430,66 @@ fn the_configured_remote_is_the_third_tier_from_the_binary() {
 }
 
 /// #448: the embedder yields the card **only** when the managed memory judge is configured AND
-/// present. The gate defaults ON, so the switch alone is not evidence — on the darwin bundle it
+/// installed. The gate defaults ON, so the switch alone is not evidence — on the darwin bundle it
 /// claimed "gpu: yielded to the managed memory judge" on a machine that ships no judge (job
-/// 155484). This arm reads the same presence probe the product uses and asserts Jack agrees with
-/// it: a present judge ⇒ CPU-only with `-ngl 0`; an absent one ⇒ the shipped GPU tier with
-/// `-ngl 99`, and no yield claim.
+/// 155484).
+///
+/// The measurement is SAGE's own on-disk record under **this test's scratch home** — nothing the
+/// CI host happens to listen on. The old arm read `127.0.0.1:11434` host-globally, which on a
+/// fresh start the product could never see either (Jack starts the node, and SAGE's Ollama, AFTER
+/// the embedder) and which made this test's expectation depend on the runner (p8299 msrv-floor
+/// job 155937). Each arm writes (or refuses to write) the engine + pinned model into its own
+/// home, so the expectation is per-device and deterministic.
 #[test]
-fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
-    let dir = scratch("judge-cpu");
+fn the_embedder_keeps_the_card_when_no_managed_judge_is_installed() {
+    run_judge_arm(false);
+}
+
+#[test]
+fn the_embedder_yields_the_card_when_the_managed_judge_is_installed() {
+    run_judge_arm(true);
+}
+
+/// SAGE's installed-managed-judge record under this scratch home: the engine binary and the
+/// pinned model's manifest (`<home>/ollama/bin/ollama`, `<home>/ollama-models/manifests/…/<name>/<tag>`).
+/// This is the layout the operator's install has; the product's predicate is what must recognise
+/// it, so a drift here fails the test loudly.
+fn install_managed_judge(dir: &Path) {
+    let home = dir.join("sage");
+    let engine = home.join("ollama").join("bin").join("ollama");
+    std::fs::create_dir_all(engine.parent().expect("engine dir")).expect("create the engine dir");
+    std::fs::write(&engine, b"stub").expect("engine stub");
+
+    let (name, tag) = jack_sage::judge_server::JUDGE_MODEL
+        .split_once(':')
+        .expect("JUDGE_MODEL names a tag");
+    let manifest = home
+        .join("ollama-models")
+        .join("manifests")
+        .join("test-registry")
+        .join("library")
+        .join(name)
+        .join(tag);
+    std::fs::create_dir_all(manifest.parent().expect("manifest dir"))
+        .expect("create the manifest dir");
+    std::fs::write(manifest, b"stub").expect("manifest stub");
+}
+
+fn run_judge_arm(installed: bool) {
+    let _serial = serial();
+    let dir = scratch(if installed {
+        "judge-installed"
+    } else {
+        "judge-absent"
+    });
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
     std::fs::write(&gguf, b"stub").expect("gguf stub");
     let argv_file = dir.join("argv");
-    let judge_present = jack_sage::judge_server::managed_runtime_present();
+    if installed {
+        install_managed_judge(&dir);
+    }
 
     let mut jack = base_command(&dir, &node)
         .env(GATE_ENV, "on")
@@ -444,12 +508,12 @@ fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
         .unwrap_or_default();
     let argv = std::fs::read_to_string(&argv_file).expect("the server was launched");
     let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
-    if judge_present {
+    if installed {
         assert_eq!(
             tier,
             Some("cpu"),
-            "a present judge owns the card, so the embedder must be CPU-only; sentinel:\n{snap:#}\n\
-             jack.err:\n{err}"
+            "an installed judge owns the card, so the embedder must be CPU-only; sentinel:\n\
+             {snap:#}\njack.err:\n{err}"
         );
         assert!(
             report.contains("yielded to the managed memory judge"),
@@ -463,12 +527,12 @@ fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
         assert_eq!(
             tier,
             Some("gpu"),
-            "no judge is present, so the shipped GPU → CPU order must be unchanged; sentinel:\n\
+            "no judge is installed, so the shipped GPU → CPU order must be unchanged; sentinel:\n\
              {snap:#}\njack.err:\n{err}"
         );
         assert!(
             !report.contains("yielded to the managed memory judge"),
-            "no judge is present, so a yield claim is false: {report}"
+            "no judge is installed, so a yield claim is false: {report}"
         );
         assert!(
             argv.contains("-ngl 99"),
@@ -488,7 +552,7 @@ fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
     );
     assert!(
         wait_gone(server_pid, 5),
-        "the CPU embedding server (pid {server_pid}) outlived the node"
+        "the local embedding server (pid {server_pid}) outlived the node"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -500,12 +564,13 @@ fn the_embedder_yields_the_card_only_when_the_managed_judge_is_present() {
 /// explicit opt-in does — see the sibling test) and the reranker's stream a 15-minute
 /// engine/model download a keyword-only install can never use. The ledger proves the routes were
 /// never called (the old code called them the moment the dashboard answered), and the
-/// sentinel/`jack.err` pair proves the GPU-yield claim is made only when a judge is actually there.
+/// sentinel/`jack.err` pair proves no yield claim is made for a scratch home that installs no
+/// judge.
 #[test]
 fn a_keyword_only_install_skips_memory_stack_provisioning() {
+    let _serial = serial();
     let dir = scratch("keyword-only");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let judge_present = jack_sage::judge_server::managed_runtime_present();
 
     let mut jack = base_command(&dir, &node).spawn().expect("spawn jack");
     let snap = wait_attached_with_embed(&dir, &mut jack);
@@ -520,17 +585,11 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
         .get("report")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    if judge_present {
-        assert!(
-            report.contains("yielded to the managed memory judge"),
-            "a judge is present, so the yield claim is true here: {report}"
-        );
-    } else {
-        assert!(
-            !report.contains("yielded to the managed memory judge"),
-            "the gate defaults on but no judge is present, so a yield claim is false: {report}"
-        );
-    }
+    assert!(
+        !report.contains("yielded to the managed memory judge"),
+        "the gate defaults on but this scratch home installs no judge, so a yield claim is \
+         false: {report}"
+    );
 
     let ledger = std::fs::read_to_string(dir.join("node.ledger")).unwrap_or_default();
     // #448: only the LONG streams are withheld. The reranker's status read (and the adoption of a
@@ -568,6 +627,7 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
 /// from the tier gate; the ledger proves no stream was entered and the line names the skip.
 #[test]
 fn a_keyword_only_install_never_starts_the_reranker_downloads() {
+    let _serial = serial();
     let dir = scratch("keyword-rerank");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
@@ -622,6 +682,7 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
 /// ledger and the refusal is loud, without any download or hold.
 #[test]
 fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
+    let _serial = serial();
     let dir = scratch("keyword-opt-in");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 

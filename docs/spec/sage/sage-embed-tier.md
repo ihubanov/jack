@@ -112,29 +112,39 @@ The no-tier case writes `{"tier":"none","reason":<start_tiered's reason>}`.
 
 ### 3.1 The managed judge owns the card, when it is actually there (#448)
 
-When SAGE's managed memory judge is **configured and present** — `JACK_SAGE_MEMORY_GATE` unset or
-on (the default) **and** a listener answers on SAGE's managed-Ollama address
-`127.0.0.1:11434` — the embedder starts **CPU only**: the GPU tier is not a candidate, and the
-report names the yield (`gpu: yielded to the managed memory judge`). The card then belongs to the
-judge.
+When SAGE's managed memory judge is **configured and installed** — `JACK_SAGE_MEMORY_GATE` unset
+or on (the default) **and** this device's SAGE home carries the managed runtime's engine binary
+plus the pinned judge model's manifest (`<SAGE_HOME>/ollama/bin/ollama` and
+`<SAGE_HOME>/ollama-models/manifests/…/sage-memory-judge/v16`) — the embedder starts **CPU only**:
+the GPU tier is not a candidate, and the report names the yield (`gpu: yielded to the managed
+memory judge`). The card then belongs to the judge.
 
 - **The switch is not evidence.** The gate defaults ON everywhere, including the darwin bundle,
   which ships no judge and has no managed Ollama. On that shape the switch alone claimed the
-  yield, found no CPU tier either, and the turn hung to its 300 s kill (job 155484). Presence is
-  measured with a loopback connect (`judge_server::managed_runtime_present`), not inferred.
+  yield, found no CPU tier either, and the turn hung to its 300 s kill (job 155484). Installation
+  is read from the home (`judge_server::managed_judge_installed`), not inferred.
+- **Why the home record, not a probe of 11434?** The embedder is chosen *before* Jack starts the
+  node, and SAGE starts its managed Ollama after that. A loopback probe therefore answered "no
+  judge" on every fresh start even with the judge installed, so the embedder kept the card (the
+  operator's 2026-11-03 laptop retest of `c7ac5723`: `embedding tier gpu`, 1934 MiB, no yield
+  line). The on-disk record is true before the node starts; it is also per device, so a test's
+  scratch home isolates it instead of inheriting the CI host's loopback state.
 - **Why not leave partial headroom?** llama.cpp has no VRAM-cap flag — `-ngl` selects layers, not
   bytes — so a cap would be a guessed layer count on a device the runtime cannot measure. Pure CPU
   is deterministic and leaves the whole card.
-- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy) or **no judge present** (nothing on
-  11434): the shipped GPU → CPU order is unchanged, so the embedder keeps the card.
+- **No judge configured** (`JACK_SAGE_MEMORY_GATE` falsy) or **no judge installed** (no such
+  record under the home): the shipped GPU → CPU order is unchanged, so the embedder keeps the card.
+- **A runtime installed during this run** is a first-run ordering caveat: the embedder was already
+  chosen, so that run keeps the GPU; the next start reads the record and yields.
 - **No GPU at all:** unchanged — the GPU tier fails and the CPU tier wins, as it always did.
 - **Cost:** the embedder is the hot path; on a large GPU this trades embedding speed for guaranteed
   adjudication. An operator who prefers the GPU embedder can disable the gate per device.
 
 Pinned by `embed_server::tests::cpu_only_yields_the_gpu_tier_and_names_why`,
 `sage_node::tests::the_embedder_yields_the_card_only_when_the_judge_is_configured_and_present`,
-`judge_server::tests::the_managed_runtime_is_present_only_when_something_answers_on_the_ollama_port`
-and `embed_tier_wiring::the_embedder_yields_the_card_only_when_the_managed_judge_is_present`.
+`judge_server::tests::the_managed_judge_is_installed_only_when_the_engine_and_its_model_are_under_the_home`
+and the two binary arms `embed_tier_wiring::the_embedder_yields_the_card_when_the_managed_judge_is_installed`
+and `embed_tier_wiring::the_embedder_keeps_the_card_when_no_managed_judge_is_installed`.
 
 ### 3.2 A keyword-only install provisions only what was asked for (#448)
 
