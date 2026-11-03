@@ -1911,12 +1911,12 @@ impl Agent {
                     // #303 M2: the drop is observable even when nothing was staged (an honest
                     // zero, never an omitted field) — the commit predicate itself is unchanged.
                     if !verified {
-                        log_memory_drop(commit);
+                        log_memory_drop(&commit);
                     } else {
                         // #322: a verified turn must say whether the staged facts landed. Before
                         // this, only the DROP path was observable, so "stored" and "nothing was
                         // staged" looked identical from the session.
-                        log_memory_commit(commit);
+                        log_memory_commit(&commit);
                         if commit.committed > 0 {
                             if let Some(observer) = observer {
                                 observer.notice(&format!(
@@ -1963,7 +1963,7 @@ impl Agent {
                 Err(_) => {
                     // The provider error is already reported by the caller; the turn did not
                     // verify, so anything staged is dropped and nothing is recorded.
-                    log_memory_drop(capture.finish_turn(false, observer));
+                    log_memory_drop(&capture.finish_turn(false, observer));
                 }
             }
         }
@@ -4558,7 +4558,7 @@ impl Agent {
 /// #303 M2: make an unverified turn's memory drop visible on the `--debug` trace. The shape is
 /// fixed so the acceptance can assert it: `committed` and `staged_dropped` are the sink's own
 /// counts (0 when it staged nothing) — this line never invents a number.
-fn log_memory_drop(commit: crate::memory::TurnCommit) {
+fn log_memory_drop(commit: &crate::memory::TurnCommit) {
     jack_provider::debug::log(&format!(
         "jack-memory: blocked verified=false committed={} staged_dropped={}",
         commit.committed, commit.dropped
@@ -4567,13 +4567,21 @@ fn log_memory_drop(commit: crate::memory::TurnCommit) {
 
 /// #322: the verified half of the same seam. A committed count > 0 proves the staged facts were
 /// written; an honest zero is still reported, so "nothing staged" is not mistaken for failure.
-fn log_memory_commit(commit: crate::memory::TurnCommit) {
-    // #448: `held` is the count the node accepted but its unavailable judge holds for review; it
-    // is not durable, so it is named apart from `committed`.
-    jack_provider::debug::log(&format!(
+fn log_memory_commit(commit: &crate::memory::TurnCommit) {
+    // #448: `held` is the count the node accepted but its memory judge holds for review; it is
+    // not durable, so it is named apart from `committed`. The node's own verdict is appended when
+    // the sink could read it, so a held write is not just a number.
+    let mut line = format!(
         "jack-memory: verified=true committed={} held={} staged_dropped={}",
         commit.committed, commit.held, commit.dropped
-    ));
+    );
+    if !commit.held_verdicts.is_empty() {
+        line.push_str(&format!(
+            " held_verdicts=[{}]",
+            commit.held_verdicts.join("; ")
+        ));
+    }
+    jack_provider::debug::log(&line);
 }
 
 /// A background teammate a resumed session had spawned whose attributed report never folded back:

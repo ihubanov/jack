@@ -130,6 +130,18 @@ recall says so; it is never a silent zero.
 The review surface (!1043, merged 2026-11-01) lists held rows with the judge's **raw** `p_yes`
 (never clamped or hidden) and accepts/rejects them. It is the only recovery for a held memory.
 
+**The turn's own receipt reads that surface (#448 follow-up).** At a verified turn end, after the
+staged writes are submitted, Jack asks the node's review queue which of **this turn's** submitted
+contents it is holding, and reports them as `held` (never `committed`), quoting the judge's own
+`reason` and `p_yes`. The queue is device-wide, so a row is attributed to the turn only by exact
+content; the submit response's post-commit shape is unspecified (`sage-client.md` §3.2), so nothing
+is read from it. A write the queue does not list is not claimed held: the queue is what the node
+actually says. The read is a `GET /v1/dashboard/memory/review-queue` on the same node (the operator
+route above); its failure is logged and the count falls back to `committed`, which is a declared
+gap, not a silent claim. Attribution is by exact content because the queue carries no per-turn key,
+so an older held row whose text is identical would also match — and a verdict the node has not
+stored yet when the turn ends is indistinguishable from committed.
+
 ## 5. Junk must never be accepted
 
 The gate holds in `[0.5, 0.9)`, rejects below `0.5` (irreversibly) and accepts at `>= 0.9`.

@@ -76,16 +76,20 @@ pub struct MemoryRecord {
 /// The end-of-turn commit outcome (§13.8 `:530`): how many staged records landed, and — on an
 /// unverified turn — how many the sink discarded. `dropped` stays **0** for a sink with no staging
 /// half (the default), so the observable never invents a count it did not measure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnCommit {
     /// Staged records that landed and are durable this turn.
     pub committed: usize,
     /// Staged records discarded because the turn did not verify.
     pub dropped: usize,
-    /// Staged records the node accepted but is holding for review because its judge is
-    /// unavailable (#448). They are NOT durable knowledge yet, so they are counted apart from
-    /// `committed` and reported as held rather than stored.
+    /// Staged records the node accepted but is holding for review (#448). They are NOT durable
+    /// knowledge yet, so they are counted apart from `committed` and reported as held rather than
+    /// stored.
     pub held: usize,
+    /// The node's own verdict for each held record, when the sink could read it — the judge's
+    /// reason and the probability it scored (#448). Empty when nothing was held, or when the
+    /// node's review queue could not be read; it is never invented.
+    pub held_verdicts: Vec<String>,
 }
 
 impl TurnCommit {
@@ -105,11 +109,18 @@ impl TurnCommit {
             ));
         }
         if self.held > 0 {
+            // #448: the node's verdict (its reason and probability), when the sink could read
+            // it. The receipt must not guess `judge unavailable` any more: a hold also happens
+            // when the judge DID answer and scored the write below its acceptance bar.
+            let verdicts = if self.held_verdicts.is_empty() {
+                String::new()
+            } else {
+                format!(" The node's verdict: {}.", self.held_verdicts.join("; "))
+            };
             return Some(format!(
-                "memory: {} fact(s) were accepted but are HELD FOR REVIEW — the memory judge is \
-                 unavailable, so they are not durable or recallable yet. They are kept for the \
-                 review surface and will be judged when the judge can load; nothing from this \
-                 turn is lost.",
+                "memory: {} fact(s) were accepted but are HELD FOR REVIEW — SAGE's memory judge \
+                 did not accept them, so they are not durable or recallable yet. They are kept \
+                 for the review surface; nothing from this turn is lost.{verdicts}",
                 self.held
             ));
         }
@@ -702,14 +713,16 @@ mod tests {
         assert!(!is_low_value_observation(&record));
     }
 
-    /// #448: a write the node accepted but its unavailable judge holds for review must NOT be
-    /// reported as durable knowledge. The held receipt is the turn's honest surface.
+    /// #448: a write the node accepted but its judge holds for review must NOT be reported as
+    /// durable knowledge. The held receipt is the turn's honest surface, and it quotes the node's
+    /// own verdict rather than assuming the judge was unavailable.
     #[test]
     fn a_held_commit_reports_held_never_stored() {
         let commit = TurnCommit {
             committed: 0,
             dropped: 0,
             held: 2,
+            held_verdicts: vec!["lasting-memory uncertain (p=0.66)".into()],
         };
         let receipt = commit
             .receipt(true, None)
@@ -717,6 +730,14 @@ mod tests {
         assert!(
             receipt.contains("HELD FOR REVIEW"),
             "the receipt must say the facts are held: {receipt}"
+        );
+        assert!(
+            !receipt.contains("judge is unavailable"),
+            "a hold is not always an unavailable judge: {receipt}"
+        );
+        assert!(
+            receipt.contains("p=0.66"),
+            "the node's own verdict must be quoted: {receipt}"
         );
         assert!(
             !receipt.contains("stored 2"),
@@ -727,6 +748,7 @@ mod tests {
             committed: 2,
             dropped: 0,
             held: 0,
+            held_verdicts: Vec::new(),
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));

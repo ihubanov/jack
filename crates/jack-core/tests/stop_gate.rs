@@ -616,6 +616,7 @@ impl MemorySink for TurnSink {
             committed,
             dropped: 0,
             held: 0,
+            held_verdicts: Vec::new(),
         })
     }
 }
