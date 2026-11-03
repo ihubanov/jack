@@ -35,6 +35,13 @@ pub enum TurnOutcome {
     /// than allowed to keep running checks or to end on a text reply that could read as "all
     /// clear": whatever the verifier did not check is unverified, never a pass.
     BudgetExhausted,
+    /// #441: a child hit the **child progress bound** (wall clock or total tool calls) and was given
+    /// its one no-tools write-up turn. The run still produced a usable PARTIAL report — the harness
+    /// note is appended to it for the lead — so this is a bound stop, **not** a harness error. It is
+    /// deliberately distinct from [`Self::EndTurn`]: a child that was stopped must never read as one
+    /// that finished its work. The carried [`crate::child_bound::Bound`] is the counters at the
+    /// boundary that tripped, so the lead-facing note can name them without re-deriving them.
+    ChildBound(crate::child_bound::Bound),
 }
 
 impl TurnOutcome {
@@ -60,6 +67,13 @@ impl TurnOutcome {
                  unverified"
                     .to_string(),
             ),
+            // #441: the bound note on the child's report is the lead-facing reason; this sentence
+            // says the same thing in the UI/transcript vocabulary. It must NOT read as a harness
+            // failure: the child produced findings, it was stopped before it could finish.
+            TurnOutcome::ChildBound(bound) => Some(format!(
+                "the child hit the progress bound ({}) and was stopped; its report is partial",
+                bound.reason
+            )),
         }
     }
 }

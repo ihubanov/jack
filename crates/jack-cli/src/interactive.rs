@@ -2194,10 +2194,15 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     match outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
+        // #441: a bound stop is not a clean end — the child's report is PARTIAL — so it must not
+        // render as a finish. The status token stays `Error` like the other non-clean outcomes;
+        // the plain-English cause travels in `failure_detail`, and the report itself carries the
+        // bound note, so the lead is never left reading "stopped" as "errored".
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted => StopReason::Error,
+        | TurnOutcome::BudgetExhausted
+        | TurnOutcome::ChildBound(_) => StopReason::Error,
     }
 }
 

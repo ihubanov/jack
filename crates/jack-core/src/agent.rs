@@ -1980,6 +1980,17 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #441: the child progress bound's run state. `bound_caps` is `None` for the lead — every
+        // CHILD (`agent_id.is_some()`) is bounded, whatever its tool set, and the lead never is.
+        // `bound_started` is the spawn instant the wall-clock axis measures from; a continuation
+        // (#420 `SendMessage`) is its own run, so its bound starts here too rather than inheriting
+        // the child's whole lifetime.
+        let bound_caps = self
+            .config
+            .agent_id
+            .is_some()
+            .then(crate::child_bound::caps);
+        let bound_started = Instant::now();
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -2089,6 +2100,10 @@ impl Agent {
         // another promise — a model cannot be left looping on a hint that never comes true.
         // Reset per run, so the next user turn gets its own retry.
         let mut hinted: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        // #441: the first boundary at which a cap held, and whether the one write-up turn has been
+        // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
+        let mut child_bound: Option<crate::child_bound::Trip> = None;
+        let mut bound_write_up_asked = false;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -2113,7 +2128,6 @@ impl Agent {
                     nudge_error: None,
                 });
             }
-
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
@@ -2135,13 +2149,18 @@ impl Agent {
             // the promised retry could never succeed. `loaded_now` answers `None` for a selector
             // that cannot report live state, and the snapshot is then kept unchanged.
             if let Some(selector) = self.selector.as_ref() {
-                if let Some(loaded) = selector.loaded_now() {
-                    advertised = self
-                        .tools
-                        .iter()
-                        .filter(|def| loaded.contains(&def.name))
-                        .cloned()
-                        .collect();
+                // #441: NOT during the bound write-up turn — that request must carry no tool
+                // definitions, and rebuilding the set from the live loaded state would hand them
+                // back.
+                if child_bound.is_none() {
+                    if let Some(loaded) = selector.loaded_now() {
+                        advertised = self
+                            .tools
+                            .iter()
+                            .filter(|def| loaded.contains(&def.name))
+                            .cloned()
+                            .collect();
+                    }
                 }
             }
 
@@ -2339,6 +2358,13 @@ impl Agent {
                     last_turn.empty_cause(),
                 ));
                 let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+                // #441: a write-up turn that failed to produce text still ends on the bound, not on
+                // `EndTurn` — the salvage path in `final_report` supplies the partial text, and the
+                // lead must still read the stop as a stop.
+                let outcome = match (&child_bound, outcome) {
+                    (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
+                    (_, outcome) => outcome,
+                };
                 return Ok(RunResult {
                     messages,
                     outcome,
@@ -2421,24 +2447,38 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
-                    // #378: a child past its read budget may not keep exploring — a further
-                    // read-only call is refused here, without executing, so the next action can
-                    // only be an edit or a report. `None` is every other call, unchanged.
-                    let out = match self.read_budget_refusal(&name, &input, &messages, observer) {
-                        Some(refused) => refused,
+                    // #441: a child past its progress bound must not keep working. A call emitted
+                    // in the write-up round (the request offered no tools, so this should not
+                    // happen) is answered here WITHOUT running, so every `tool_use` keeps its
+                    // `tool_result` and the transcript stays valid — the only owed answer is text.
+                    let out = match child_bound.as_ref() {
+                        Some(trip) => ToolOutput {
+                            content: trip.not_run_text(&name),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                        },
+                        // #378: a child past its read budget may not keep exploring — a further
+                        // read-only call is refused here, without executing, so the next action can
+                        // only be an edit or a report. `None` is every other call, unchanged.
                         None => {
-                            // §11.5 (#303 S1): while the directive is armed, the gate refuses
-                            // tools that do the work here (reads included). A hand-off stands it
-                            // down.
-                            self.run_tool_guarded(
-                                &id,
-                                &name,
-                                &input,
-                                selection.as_ref(),
-                                observer,
-                                &mut hinted,
-                            )
-                            .await
+                            match self.read_budget_refusal(&name, &input, &messages, observer) {
+                                Some(refused) => refused,
+                                None => {
+                                    // §11.5 (#303 S1): while the directive is armed, the gate refuses
+                                    // tools that do the work here (reads included). A hand-off stands it
+                                    // down.
+                                    self.run_tool_guarded(
+                                        &id,
+                                        &name,
+                                        &input,
+                                        selection.as_ref(),
+                                        observer,
+                                        &mut hinted,
+                                    )
+                                    .await
+                                }
+                            }
                         }
                     };
                     // #430(3): scrub credential SHAPES from the result before it can reach the
@@ -2501,6 +2541,57 @@ impl Agent {
                         last_turn,
                         nudge_error: None,
                     });
+                }
+                // #441: the child progress bound, checked at every tool-round boundary — after the
+                // round's results are in the transcript and before the next model request. The
+                // first boundary at which either cap holds wins, and its counters are recorded
+                // once (a later boundary must not move the numbers the lead is shown).
+                if let Some(caps) = bound_caps {
+                    if child_bound.is_none() {
+                        if let Some(trip) = crate::child_bound::trip_with(
+                            caps,
+                            &messages,
+                            bound_started,
+                            Instant::now(),
+                        ) {
+                            if let Some(obs) = observer {
+                                obs.notice(&format!(
+                                    "child bound reached — {}; asked for the write-up",
+                                    trip.reason()
+                                ));
+                            }
+                            jack_provider::debug::log(&format!(
+                                "jack-child-bound: tripped agent={} tag={} calls={} elapsed={}s",
+                                self.config.agent_id.as_deref().unwrap_or_default(),
+                                trip.tag(),
+                                trip.calls,
+                                trip.elapsed.as_secs(),
+                            ));
+                            child_bound = Some(trip);
+                        }
+                    }
+                    if let Some(trip) = child_bound.as_ref() {
+                        // ONCE: the write-up turn. Its request carries no tool definitions, so the
+                        // only answer it can produce is the write-up text; the next boundary ends
+                        // the run. A cap that kept being re-checked would only reset the latch.
+                        if !bound_write_up_asked {
+                            bound_write_up_asked = true;
+                            messages.push(trip.meta_instruction());
+                            advertised.clear();
+                            continue;
+                        }
+                        // The write-up turn already ran (or tried to). Any call it emitted was
+                        // answered in the round above, so the transcript is valid. End on the bound
+                        // outcome, never `EndTurn` — the report is PARTIAL, not completion.
+                        return Ok(RunResult {
+                            messages,
+                            outcome: TurnOutcome::ChildBound(trip.bound()),
+                            turns,
+                            verified: false,
+                            last_turn,
+                            nudge_error: None,
+                        });
+                    }
                 }
                 // #390: a verification child that has spent its tool budget gets ONE turn to
                 // report what it checked, then the run ends `BudgetExhausted` — it cannot keep
@@ -2583,6 +2674,14 @@ impl Agent {
             }
 
             let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+            // #441: the write-up turn's normal answer IS an `EndTurn` — text, no call. That must not
+            // be reported as the child finishing: the read is PARTIAL and the outcome says why. Every
+            // other terminal outcome stands as it is (a provider failure during the write-up still
+            // fails; the salvage path in `final_report` covers a write-up that returns no text).
+            let outcome = match (&child_bound, outcome) {
+                (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
+                (_, outcome) => outcome,
+            };
             if !matches!(outcome, TurnOutcome::EndTurn) {
                 return Ok(RunResult {
                     messages,

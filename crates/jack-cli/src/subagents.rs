@@ -158,6 +158,25 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     } else {
                         text
                     };
+                    // #441 / spec §4: a background child stopped by the progress bound delivers its
+                    // PARTIAL report with the bound note appended. `is_error` stays `false` — the
+                    // spawn succeeded, the findings are real, and only the tag says it was stopped.
+                    // The note names where the text lives: this report, or the task's file when one
+                    // is recorded (a subagent normally has none — `TaskRegistry::output_path`).
+                    let report = match &result.outcome {
+                        jack_core::TurnOutcome::ChildBound(bound) => {
+                            let partial = job
+                                .tasks
+                                .as_ref()
+                                .and_then(|tasks| tasks.output_path(&job.handle.id))
+                                .map_or(
+                                    jack_core::ChildPartial::Report,
+                                    jack_core::ChildPartial::File,
+                                );
+                            format!("{report}\n\n{}", bound.note(&partial))
+                        }
+                        _ => report,
+                    };
                     (report, false, cancelled)
                 }
                 Err(err) => (format!("background subagent failed: {err}"), true, false),

@@ -30,6 +30,14 @@
 mod agent;
 // The prompt ASSEMBLER (P-01/P-02/P-13): ordered named sections + the static/dynamic cache boundary.
 pub mod agents;
+// #441: the child progress bound — two judge-free hard caps (wall clock, total tool calls) checked
+// at every tool-round boundary of a sub-agent run, with one no-tools write-up turn on trip. The
+// outer wall ABOVE the #373 read budget: it bounds every child, including a read-only one.
+//
+// Public because [`TurnOutcome::ChildBound`] carries a [`child_bound::Bound`]: whoever assembles the
+// child's report calls [`child_bound::Bound::note`] to append the PARTIAL note, and names where the
+// text went with a [`child_bound::Partial`]. The cap arithmetic itself stays `pub(crate)`.
+pub mod child_bound;
 // §7 (#305) progressive tool disclosure: the per-turn advertised-set seam. The catalogue
 // mechanics live in `jack-tools`; core only decides what one turn sends.
 pub mod deferred;
@@ -109,6 +117,10 @@ pub use memory::{
 pub use mutex::MutexExt;
 pub use redact::{redact_secrets, redact_tool_output};
 pub use stop::{StopCondition, TurnOutcome};
+// #441: the lead-facing half of the child progress bound. [`TurnOutcome::ChildBound`] carries a
+// [`child_bound::Bound`]; whoever assembles the child's report calls [`child_bound::Bound::note`]
+// to append the PARTIAL note, and names where the text went with a [`child_bound::Partial`].
+pub use child_bound::{Bound as ChildBoundNote, Partial as ChildPartial};
 pub use tasks::{
     stop_worker_tool_definition, task_output_tool_definition, task_stop_tool_definition,
     CancelToken, StopWorkerRunner, TaskEntry, TaskOutputRunner, TaskProgress, TaskRegistry,

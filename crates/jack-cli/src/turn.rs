@@ -1653,10 +1653,13 @@ fn emit_turn(
     let stop_reason = match result.outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
+        // #441: a bound stop is not `EndTurn` (the report is PARTIAL) and not a clean finish; the
+        // plain-English cause, with its `child-bound:` tag, rides `failure_detail`.
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted => StopReason::Error,
+        | TurnOutcome::BudgetExhausted
+        | TurnOutcome::ChildBound(_) => StopReason::Error,
     };
     let terminal = ResultEvent::from_run(
         prep.session_id.clone(),

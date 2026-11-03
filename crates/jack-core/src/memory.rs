@@ -413,7 +413,10 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted => outcome
+        | TurnOutcome::BudgetExhausted
+        // #441: a bound stop was given one write-up turn, so it produced findings; it is not an
+        // `end-turn` either — the child was stopped, not finished.
+        | TurnOutcome::ChildBound(_) => outcome
             .failure_detail(turns)
             .unwrap_or_else(|| format!("{outcome:?}")),
     }
