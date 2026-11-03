@@ -382,8 +382,22 @@ mod tests {
     /// line-by-line — modulo the documented M1 cost gap (`modelUsage` omitted, §4.3).
     #[tokio::test]
     async fn stream_json_matches_pinned_fixture_shape() {
-        const FIXTURE: &str = include_str!("../../../conformance/fixtures/tui/stream-json.jsonl");
-        let want: Vec<serde_json::Value> = FIXTURE
+        // Read the fixture at RUNTIME, not `include_str!`: the publish export prunes
+        // `conformance/` (the recordings carry the observed vendor wire tokens), so a
+        // compile-time embed made the exported tree's test binaries unbuildable (#242, #304).
+        // SKIP — reported, never a vacuous pass.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("conformance/fixtures/tui/stream-json.jsonl");
+        let Ok(fixture) = std::fs::read_to_string(&path) else {
+            eprintln!(
+                "SKIP (#304): {} is absent (a publish-export tree prunes conformance/), so this \
+                 fixture-pinned test cannot run; it did NOT pass vacuously",
+                path.display()
+            );
+            return;
+        };
+        let want: Vec<serde_json::Value> = fixture
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).expect("fixture line is JSON"))

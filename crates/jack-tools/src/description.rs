@@ -391,38 +391,49 @@ mod tests {
     /// drift check into a licence. The observed side names the vendor, so it lives in `ops/`
     /// (pruned from the publish export) rather than in this shipped source — a vendor literal here
     /// reds `ops/publish-voice-gate.sh` and the trace gate, cfg(test) or not.
-    fn voice_substitutions() -> Vec<(String, String)> {
-        // `include_str!`, not `fs::read`: the declaration is a build input, so a missing or moved
-        // file is a compile error, never an empty table that would make this comparison vacuous.
-        let raw = include_str!(concat!(
+    ///
+    /// It is read at RUNTIME, not `include_str!`: the publish export prunes `ops/`, so a
+    /// compile-time embed made the exported tree's test binaries unbuildable (#304). `None` means
+    /// the declaration is ABSENT and the caller reports it and skips — never a vacuous pass.
+    fn voice_substitutions() -> Option<Vec<(String, String)>> {
+        let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../ops/tool-voice-substitutions.json"
-        ));
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#304): {path} is absent (a publish-export tree prunes ops/), so the \
+                 declared-substitution drift check cannot run; it did NOT pass vacuously"
+            );
+            return None;
+        };
         let parsed: serde_json::Value =
-            serde_json::from_str(raw).expect("the voice-substitution declaration parses");
-        parsed["substitutions"]
-            .as_array()
-            .expect("the declaration carries a substitutions array")
-            .iter()
-            .map(|row| {
-                (
-                    row["observed"]
-                        .as_str()
-                        .expect("observed is a string")
-                        .to_string(),
-                    row["shipped"]
-                        .as_str()
-                        .expect("shipped is a string")
-                        .to_string(),
-                )
-            })
-            .collect()
+            serde_json::from_str(&raw).expect("the voice-substitution declaration parses");
+        Some(
+            parsed["substitutions"]
+                .as_array()
+                .expect("the declaration carries a substitutions array")
+                .iter()
+                .map(|row| {
+                    (
+                        row["observed"]
+                            .as_str()
+                            .expect("observed is a string")
+                            .to_string(),
+                        row["shipped"]
+                            .as_str()
+                            .expect("shipped is a string")
+                            .to_string(),
+                    )
+                })
+                .collect(),
+        )
     }
 
-    fn apply_voice_substitutions(text: &str) -> String {
+    fn apply_voice_substitutions(rows: &[(String, String)], text: &str) -> String {
         let mut out = text.to_string();
-        for (observed, shipped) in voice_substitutions() {
-            out = out.replace(&observed, &shipped);
+        for (observed, shipped) in rows {
+            out = out.replace(observed, shipped);
         }
         out
     }
@@ -436,6 +447,11 @@ mod tests {
     /// `description()` must equal that entry after the declared voice substitutions.
     #[test]
     fn every_advertised_tool_description_matches_the_capture() {
+        // The table is the export/prune marker (#304); skip before touching the capture, which is
+        // pruned by the same list. In GitLab both are present and the assertions below run.
+        let Some(rows) = voice_substitutions() else {
+            return;
+        };
         let raw = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/tools/tools.json"
@@ -487,7 +503,7 @@ mod tests {
             let tool = set.get(name).expect("a name from this set resolves");
             assert_eq!(
                 tool.description(),
-                apply_voice_substitutions(capture),
+                apply_voice_substitutions(&rows, capture),
                 "`{name}` drifted from the captured description"
             );
         }

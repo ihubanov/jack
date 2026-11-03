@@ -1062,6 +1062,50 @@ windows-msvc-check:
       fi
       cargo check $sel_flags --target x86_64-pc-windows-msvc
 
+# Export test-compile gate (#304). The publish export is NOT this tree: `ops/publish-export.sh`
+# archives HEAD and prunes `ops/publish-exclude.txt`. A test that `include_str!`s a pruned path
+# compiles here and fails only on the mirror — which is how the Windows CI stayed red from
+# 2026-11-02: `crates/jack-cli/src/worktree_tools.rs` embedded `ops/tool-voice-substitutions.json`
+# (pruned with `ops/`, because it names the vendor) and the jack-cli test binaries could not build.
+# This job builds the exported tree with the SAME tool the sync uses and compiles ITS tests, so the
+# class is caught pre-merge. It is deliberately NOT a `--self-test`-only gate: the export is built
+# and compiled here, in a throwaway dir, and the mirror is never touched.
+export-test-compile:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes:
+        - "crates/**/*"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "ops/publish-exclude.txt"
+        - "ops/publish-export.sh"
+        - ".gitlab-ci.yml"
+  script:
+    # Printed FIRST and bare, so the trace names the toolchain that graded the export.
+    - cargo --version
+    - exp="$(mktemp -d)"
+    - bash ops/publish-export.sh "$exp"
+    # Non-vacuity: the only meaningful thing to compile is the PUBLISHED tree. The voice
+    # declaration names the vendor and lives under the pruned `ops/`; if the export still carries
+    # either, this job is grading the wrong tree and must refuse rather than report a green.
+    - |
+      if [ -e "$exp/ops/tool-voice-substitutions.json" ]; then
+        echo "the export carries ops/tool-voice-substitutions.json — this job is not grading the published tree (#304)"
+        exit 1
+      fi
+      if [ -d "$exp/ops" ]; then
+        echo "the export carries ops/ — this job is not grading the published tree (#304)"
+        exit 1
+      fi
+      echo "export graded from source HEAD $(git rev-parse HEAD)"
+      echo "export files: $(find "$exp" -type f | wc -l)"
+    # `cd` into the export so BOTH the manifest and the relative test paths resolve against the
+    # published tree. The feature set mirrors the required `test` job, so the same cfg surface is
+    # compiled. `--no-run` compiles every test target (unit tests included) without executing.
+    - cd "$exp"
+    - cargo test --no-run --workspace --features jack-tui/tui
+
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
 # #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
