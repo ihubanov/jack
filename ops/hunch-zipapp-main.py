@@ -1,9 +1,9 @@
-"""Hunch v1.6.2 zipapp entry point (bundle slice #271, decided contract #269/A2).
+"""Hunch v2.1.0 zipapp entry point (bundle slice #271, decided contract #269/A2).
 
 Shipped modes (all offline; every dependency is vendored under ``_vendor/``):
 
   python3 hunch.pyz --version
-      One line, exit 0: ``hunch v1.6.2+<40-hex sha>``.
+      One line, exit 0: ``hunch v2.1.0+<40-hex sha>``.
 
   python3 hunch.pyz --selftest [--stub-fault=<http status>]
       SELF-CONTAINED health check. Starts an in-process stub OpenAI-compatible endpoint on an
@@ -19,10 +19,15 @@ Shipped modes (all offline; every dependency is vendored under ``_vendor/``):
   python3 hunch.pyz --config <managed.json>
       The warm library judge child of #224: newline-delimited JSON-RPC over stdin/stdout, no
       daemon and no port. The managed config file carries the behavioural settings (at least
-      ``model``; optional ``ref``, ``base_url``/``url``, ``api_key``), so behaviour is never
-      env-only. Methods: ``judge`` with params ``{context, checks, effort?, model?, images?}``,
-      answered by ``{"jsonrpc":"2.0","id":N,"result":{"results":{id:{"p_yes":p}}}}``. Also
-      answers ``ping`` and ``initialize``; unknown methods get JSON-RPC -32601.
+      ``model``; optional ``ref``, ``base_url``/``url``, ``api_key``, ``mode``, ``effort``,
+      ``reasoning``), so behaviour is never env-only. Methods: ``judge`` with params
+      ``{context, checks, effort?, model?, images?}``, answered by
+      ``{"jsonrpc":"2.0","id":N,"result":{"results":{id:{"p_yes":p,"answer":"yes|no",
+      "probability":p,"reasoned":bool}}}}`` (v2.1.0 keeps ``p_yes`` and adds the uniform
+      ``answer``/``probability``/``reasoned`` triple). ``reasoning`` defaults to ``off`` here:
+      a built-in judge on a CPU-only device must not start thinking unless the managed file
+      names ``reasoning`` (``on``/``auto``). Also answers ``ping`` and ``initialize``; unknown
+      methods get JSON-RPC -32601.
 
   python3 hunch.pyz mcp | judge ... | selftest | qualify
       The upstream Hunch subcommands, unchanged (MCP stdio server, one-shot judge, the upstream
@@ -262,8 +267,30 @@ def _error(message_id, code, text: str) -> None:
     _reply({"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": text}})
 
 
+# Hunch v2 discovers its backend from the caller's own agent environment when a call names no
+# endpoint, key, or model. Jack's contract is "behaviour in the managed config FILE" (#224/#272),
+# so these are removed before the library reads them: a managed file that names no endpoint then
+# fails open instead of silently judging through the session's provider (#455). `HUNCH_BACKEND_*`
+# is Hunch's own explicit naming and is left to the deployment.
+_LLM_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "OPENAI_API_KEY",
+    "OPENAI_MODEL",
+    "LLM_BASE_URL",
+    "LLM_API_KEY",
+    "LLM_MODEL",
+)
+
+
 def run_child(config_path: str) -> int:
     """The #224 warm stdio child. Behaviour comes from the managed config FILE, never env-only."""
+    for name in _LLM_ENV:
+        os.environ.pop(name, None)
     from hunch.client import judge
     from hunch.engine import HunchError
 
@@ -303,6 +330,10 @@ def run_child(config_path: str) -> int:
         os.environ["HUNCH_MODE"] = str(config["mode"])
     if config.get("effort"):
         os.environ["HUNCH_EFFORT"] = str(config["effort"])
+    # #455: v2 defaults to mode "auto" and may think before answering on a thinking model. A
+    # bundled judge on a CPU-only device must answer in one token unless the managed file opts in
+    # (`reasoning: on|auto`); an explicit value always wins.
+    reasoning = config.get("reasoning") or "off"
 
     # Any library chatter must go to stderr: stdout is the JSON-RPC wire.
     real_stdout, sys.stdout = sys.stdout, sys.stderr
@@ -347,6 +378,7 @@ def run_child(config_path: str) -> int:
                     images=params.get("images"),
                     model=params.get("model") or model,
                     effort=params.get("effort"),
+                    reasoning=params.get("reasoning") or reasoning,
                     base_url=base_url,
                     api_key=api_key,
                 )

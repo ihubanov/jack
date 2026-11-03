@@ -20,11 +20,13 @@ BUNDLE_SAGE_LOCK=sage-version.lock
 
 # Hunch — the dynmem judge (#224, #271). Shipped as a prebuilt zipapp:
 # `<prefix>/lib/jack/hunch.pyz`, invoked as `python3 <path>` (no shebang, no exec bit).
-# v1.6.2 is the release-tag commit (2026-10-01), deliberately NOT main head 18a5821e
-# (2026-10-14): #224's rule is "latest release + an offline fallback ref".
+# v2.1.0 is the release-tag commit (2026-11-03), the release that adds the uniform
+# `answer`/`probability`/`reasoned` result keys and the opt-in reasoning modes. #224's rule is
+# "latest release + an offline fallback ref", and the pin is by TAG **and** full sha, so
+# ops/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at another commit.
 HUNCH_REPO=https://github.com/ihubanov/hunch
-HUNCH_TAG=v1.6.2
-HUNCH_SHA=5016deb108ad1511794cd75fc63fb83090cdaa14
+HUNCH_TAG=v2.1.0
+HUNCH_SHA=ebf197407efbc2a1b405366d36ae00b3f98d1f56
 HUNCH_LICENCE=MIT
 
 # The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned

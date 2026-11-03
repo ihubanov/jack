@@ -9,9 +9,12 @@
 //! # The wire contract
 //!
 //! One `POST <url>/v1/judge` carrying a shared `context` and a map of [`YesNoCheck`]s, answered by
-//! `{ "results": { "<id>": { "p_yes": <0..1> } } }`. Checks over a shared context run in parallel
-//! on a cached prefix, so asking several about one turn costs barely more than asking one — ask
-//! everything you might want in a single call.
+//! `{ "results": { "<id>": { "p_yes": <0..1> } } }`. Hunch v2.1.0 keeps `p_yes` and adds the
+//! uniform `answer` / `probability` / `reasoned` triple; the parser ([`parse_yes_no_results`])
+//! reads either shape, remembering that `probability` is the confidence of the *answer*, not
+//! P(yes). Checks over a shared context run in parallel on a cached prefix, so asking several
+//! about one turn costs barely more than asking one — ask everything you might want in a single
+//! call.
 //!
 //! # Fail-open, and why the shape is what it is
 //!
@@ -232,18 +235,38 @@ pub fn judge_request_body(
     Value::Object(body)
 }
 
+/// One check's P(yes), accepted across Hunch's two result shapes.
+///
+/// v1.6.2 answers a yesno check with `p_yes`. v2.1.0 keeps `p_yes` **and** adds the uniform
+/// `answer` / `probability` / `reasoned` triple. `probability` is the confidence of the *answer*,
+/// not P(yes): a check with `p_yes = 0.1` answers `"no"` at `probability = 0.9`. So `p_yes` is
+/// read first, and the pair is only a fallback for a payload that omits it — `answer: null` (below
+/// the caller's `min_probability`) is not a verdict, and a plain `probability` without an `answer`
+/// is ambiguous and deliberately not guessed at. `reasoned` is informational and ignored here.
+fn read_p_yes(result: &Value) -> Option<f64> {
+    let in_unit = |p: f64| (p.is_finite() && (0.0..=1.0).contains(&p)).then_some(p);
+    if let Some(p) = result.get("p_yes").and_then(Value::as_f64) {
+        return in_unit(p);
+    }
+    let answer = result.get("answer")?.as_str()?;
+    let probability = result.get("probability").and_then(Value::as_f64)?;
+    match answer {
+        "yes" => in_unit(probability),
+        "no" => in_unit(1.0 - probability),
+        _ => None,
+    }
+}
+
 /// Pull `{ id → p_yes }` out of a `/v1/judge` response. `None` when `results` is missing or not an
-/// object, when no entry carries a finite `p_yes` in `0..=1`, or when the map comes back empty —
+/// object, when no entry yields a finite P(yes) in `0..=1`, or when the map comes back empty —
 /// every "we could not read a verdict" case is the same fail-open `None`.
 #[must_use]
 pub fn parse_yes_no_results(body: &Value) -> Option<BTreeMap<String, f64>> {
     let results = body.get("results")?.as_object()?;
     let mut out = BTreeMap::new();
     for (id, r) in results {
-        if let Some(p) = r.get("p_yes").and_then(Value::as_f64) {
-            if p.is_finite() && (0.0..=1.0).contains(&p) {
-                out.insert(id.clone(), p);
-            }
+        if let Some(p) = read_p_yes(r) {
+            out.insert(id.clone(), p);
         }
     }
     if out.is_empty() {
@@ -449,6 +472,44 @@ mod tests {
         // one good entry survives beside a bad one
         let mixed = json!({"results": {"q": {"p_yes": 0.4}, "r": {"p_yes": 9}}});
         assert_eq!(parse_yes_no_results(&mixed).unwrap().len(), 1);
+    }
+
+    /// #455: the v2.1.0 payload adds `answer`/`probability`/`reasoned` beside `p_yes`. Reading
+    /// `p_yes` alone would still work for yesno, but the pair must parse too, and `probability` is
+    /// the confidence of the ANSWER — so an `"answer":"no"` at `probability:0.9` is P(yes)=0.1,
+    /// not 0.9. `answer:null` (under the caller's floor) is not a verdict.
+    #[test]
+    fn parse_accepts_the_v2_answer_probability_and_reasoned_payload() {
+        // v2.1.0's real yesno shape: p_yes is still present and wins over the derived pair.
+        let v2 = json!({"results": {"pin": {
+            "kind": "yesno", "p_yes": 0.93, "answer": "yes", "probability": 0.93, "reasoned": true
+        }}});
+        assert_eq!(parse_yes_no_results(&v2).unwrap()["pin"], 0.93);
+
+        // A payload that omits p_yes still parses: probability is the ANSWER's confidence.
+        let yes =
+            json!({"results": {"pin": {"answer": "yes", "probability": 0.8, "reasoned": false}}});
+        assert_eq!(parse_yes_no_results(&yes).unwrap()["pin"], 0.8);
+        let no =
+            json!({"results": {"pin": {"answer": "no", "probability": 0.9, "reasoned": true}}});
+        let p_yes = parse_yes_no_results(&no).unwrap()["pin"];
+        assert!(
+            (p_yes - 0.1).abs() < 1e-9,
+            "answer=no, probability=0.9 is P(yes)=0.1, got {p_yes}"
+        );
+
+        // `answer: null` (below min_probability) is a shrug, not a yes and not a no.
+        assert!(parse_yes_no_results(
+            &json!({"results": {"pin": {"answer": null, "probability": 0.9}}})
+        )
+        .is_none());
+        // `probability` without an `answer` is ambiguous: never guessed at.
+        assert!(parse_yes_no_results(&json!({"results": {"pin": {"probability": 0.9}}})).is_none());
+        // An unknown answer spelling is not a verdict either.
+        assert!(parse_yes_no_results(
+            &json!({"results": {"pin": {"answer": "maybe", "probability": 0.9}}})
+        )
+        .is_none());
     }
 
     #[test]
