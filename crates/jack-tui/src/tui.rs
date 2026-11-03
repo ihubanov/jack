@@ -3245,6 +3245,19 @@ impl<B: Backend> TuiUi<B> {
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
+        // #440: ratatui's `draw` is an incremental DIFF against its own previous buffer, so bytes
+        // written to the tty from OUTSIDE the backend — a raw `eprintln!` on any thread, a child
+        // process writing `/dev/tty`, a broken escape — land on cells the diff believes already
+        // hold the right content (the constant composer rule, the blank padding under the
+        // transcript) and NO later frame rewrites them, so the stray fragment survives the rest of
+        // the session (the #325 provenance records the same class: "the following frames … never
+        // repainted those cells"). During a streaming turn the diff is kept — a full erase on
+        // every delta would flash the whole screen — but on an IDLE redraw the surface is erased
+        // and every cell rewritten, so a stray write never outlives the turn that produced it.
+        // The issue's own expectation: a redraw clears any stray text.
+        if working.is_none() {
+            let _ = term.clear();
+        }
         let _ = term.draw(|f| {
             // T-44: the full-screen transcript scrollback view. When on, the transcript fills the
             // whole frame — the prompt screen's header, composer and status rows are hidden — so a
