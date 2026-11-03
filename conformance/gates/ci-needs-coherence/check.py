@@ -112,6 +112,7 @@ class CiFile:
     def __init__(self, text):
         self.lines = text.splitlines()
         self.anchors = {}        # &name -> list of rule items (a sequence anchor)
+        self.rule_items = {}     # &name -> ONE rule item (&name on a `- ...` sequence entry)
         self.templates = {}      # &name -> block lines (a mapping anchor: a job template)
         self.template_by_key = {}  # top-level key -> block lines (for `extends: .key`)
         self.rules = {}          # job -> list of rule items, or None when the key is absent
@@ -185,7 +186,16 @@ class CiFile:
                 continue
             first = next((l for l in block if l.strip() and not l.lstrip().startswith("#")), "")
             if first.lstrip().startswith("- "):
-                self.anchors[am.group(1)] = self._seq_items(block, 0)
+                items = self._seq_items(block, 0)
+                self.anchors[am.group(1)] = items
+                # A job that must PREPEND a guard rule composes the shared rules by referencing
+                # the individual items (`- *tag-rule`), so record the *name -> item text map.
+                # Without this, such a job reads as "created by a rule build does not have" even
+                # though every creating arm is the very same shared item.
+                for it in items:
+                    im = re.match(r"^&([A-Za-z0-9_.\-]+)\s+(.+)$", it)
+                    if im:
+                        self.rule_items[im.group(1)] = _bare(it)
             else:
                 self.templates[am.group(1)] = block
                 self.templates["." + am.group(1)] = block      # also reachable by `extends:`
@@ -251,7 +261,7 @@ class CiFile:
                 if name not in self.anchors:
                     self.errors.append(f"{job}: rules alias *{name} resolves to nothing")
                     return []
-                return list(self.anchors[name])
+                return self._expand_rule_items(job, list(self.anchors[name]))
             if tail:                                      # an inline flow list we do not read
                 self.errors.append(f"{job}: inline `rules: {tail}` — this gate cannot read it")
                 return []
@@ -261,10 +271,25 @@ class CiFile:
                     continue
                 if _indent(nxt) <= 2:
                     break
-                return self._seq_items(block, j)
+                return self._expand_rule_items(job, self._seq_items(block, j))
             self.errors.append(f"{job}: `rules:` with no items")
             return []
         return None                                        # no rules key: created on every pipeline
+
+    def _expand_rule_items(self, job, items):
+        """Replace an item-level alias (`- *tag-rule`) with the shared rule item it names."""
+        out = []
+        for it in items:
+            m = re.match(r"^\*([A-Za-z0-9_.\-]+)$", it)
+            if not m:
+                out.append(it)
+                continue
+            ref = self.rule_items.get(m.group(1))
+            if ref is None:
+                self.errors.append(f"{job}: rule alias *{m.group(1)} resolves to nothing")
+                continue
+            out.append(ref)
+        return out
 
     def _job_needs(self, job, block):
         out = []
@@ -415,6 +440,11 @@ def _split_flow_list(inner):
     return [p for p in parts if p]
 
 
+def _bare(rule):
+    """An item's text without a leading `&name` anchor token, so shared and literal arms compare."""
+    return re.sub(r"^&[A-Za-z0-9_.\-]+\s+", "", rule)
+
+
 def _creates(rule):
     """A rule creates the job unless it says `when: never` (which deletes it)."""
     return re.search(r"\bwhen:\s*never\b", rule) is None
@@ -534,7 +564,10 @@ def judge(text, label="ci", root=None):
                 )
                 bad += 1
                 continue
-            needed = ci.rules[name]
+            # Compare WITHOUT the `&anchor` tokens: a shared arm and a literal copy of the same
+            # rule are the same creation scope, and the anchor name is not part of the rule.
+            mine = [_bare(r) for r in mine]
+            needed = [_bare(r) for r in ci.rules[name]]
             if _creates_everywhere(needed, root):
                 bad += safe_ok(
                     job, name,
@@ -903,6 +936,38 @@ build:
   script: [x]
 e2e:
   rules: *inputs
+  needs: [build]
+  script: [y]
+"""),
+    # --- per-item anchors: a job PREPENDS its own guard, creating arms stay shared ----------
+    ("ad: rules composed from per-item anchors — creating arms are the same shared items", True, """
+.inputs: &inputs
+  - &tag-rule
+    if: '$CI_COMMIT_TAG'
+  - &chg-rule
+    changes: ["crates/**/*"]
+build:
+  interruptible: false
+  rules: *inputs
+  script: [x]
+e2e:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - *tag-rule
+    - *chg-rule
+  needs: [build]
+  script: [y]
+"""),
+    ("ae: a rule-item alias that resolves to nothing", False, """
+build:
+  interruptible: false
+  rules:
+    - changes: ["crates/**/*"]
+  script: [x]
+e2e:
+  rules:
+    - *nosuch-rule
   needs: [build]
   script: [y]
 """),
