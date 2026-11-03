@@ -2568,7 +2568,7 @@ mod engine_tests {
             input: json!({ "file_path": path }),
         };
         match engine
-            .evaluate(&read("/home/u/.git-credentials"), &ctx())
+            .evaluate(&read("/tmp/u/.git-credentials"), &ctx())
             .await
         {
             Decision::Deny { reason } => assert!(
@@ -2578,7 +2578,7 @@ mod engine_tests {
             other => panic!("a credential-store read must be denied, got {other:?}"),
         }
         match engine
-            .evaluate(&read("/home/u/.config/glab-cli/config.yml"), &ctx())
+            .evaluate(&read("/tmp/u/.config/glab-cli/config.yml"), &ctx())
             .await
         {
             Decision::Deny { reason } => assert!(
@@ -2589,7 +2589,7 @@ mod engine_tests {
         }
         assert_eq!(
             engine
-                .evaluate(&read("/home/u/project/README.md"), &ctx())
+                .evaluate(&read("/tmp/u/project/README.md"), &ctx())
                 .await,
             Decision::Allow,
             "an ordinary file read still succeeds"
