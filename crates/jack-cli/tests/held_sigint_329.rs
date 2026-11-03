@@ -107,34 +107,49 @@ fn sigint_once() {
     // weaken this into a sleep.
     //
     // Anti-vacuity: the gate only means something once the inbox is actually bound. Poll the child
-    // as well as the path — a session that exited without a bind is a different defect from one
+    // as well as the paths — a session that exited without a bind is a different defect from one
     // that hung before binding, and a bare path timeout cannot tell them apart. The exit arm is
-    // labelled "without an observed bind", not "before binding": these two polls cannot rule out a
+    // labelled "without an observed bind", not "before binding": these polls cannot rule out a
     // bind that happened and was unlinked between 20 ms samples.
+    //
+    // #329: the socket is bound BEFORE the discovery entry is written — `bind` opens the inbox
+    // (`PeerInbox::bind`), then publishes `sessions/<pid>.json` (`write_entry`). Waiting on the
+    // socket alone leaves a window: a SIGINT in it runs cleanup's `remove_file(<pid>.json)`
+    // against a path nobody has written yet (ENOENT, swallowed), `bind` then publishes the entry,
+    // and the child exits 130 with the socket gone and the entry orphaned — every assertion below
+    // but the last passes on a clean tree. That is p8366 `msrv-floor` job 158916 on a tree the
+    // gate itself calls correct.
+    // Wait for the ENTRY TOO: `write_entry` truncates then writes, so a body that parses with THIS
+    // child's pid is past the last byte `bind` ever writes, and from there only `cleanup` can
+    // remove it — and `cleanup` runs on the signal below, after this loop.
+    let pid = child.id();
+    let registry = home.join("sessions").join(format!("{pid}.json"));
     let bind_deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if sock.exists() {
+        if sock.exists() && entry_published(&registry, pid) {
             break;
         }
         if let Some(status) = child.try_wait().expect("try_wait") {
             panic!(
-                "the held session exited ({status:?}) without an observed bind of {}; child stderr:\n{}",
+                "the held session exited ({status:?}) without an observed bind of {} and entry \
+                 {}; child stderr:\n{}",
                 sock.display(),
+                registry.display(),
                 stderr_tail(&err_path)
             );
         }
         if Instant::now() >= bind_deadline {
             let _ = child.kill();
             panic!(
-                "the held session never bound {} within 20s; child stderr:\n{}",
+                "the held session never bound {} and published {} within 20s; child stderr:\n{}",
                 sock.display(),
+                registry.display(),
                 stderr_tail(&err_path)
             );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let pid = child.id();
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
     assert_eq!(rc, 0, "kill(SIGINT) failed");
 
@@ -156,10 +171,21 @@ fn sigint_once() {
         "SIGINT must exit 130 after teardown, got {status:?}"
     );
     assert!(!sock.exists(), "the peer socket must be unlinked on SIGINT");
-    let registry = home.join("sessions").join(format!("{pid}.json"));
     assert!(
         !registry.exists(),
         "the discovery entry {} must be removed on SIGINT",
         registry.display()
     );
+}
+
+/// Whether the child has finished publishing its discovery entry (#329, msrv-floor 158916).
+///
+/// Existence is not completeness — `write_entry` truncates then writes — so the body must parse
+/// AND carry this child's pid: only then is the write that created it complete, and no later
+/// write can recreate the path after cleanup removes it.
+fn entry_published(path: &Path, pid: u32) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .is_some_and(|entry| entry["pid"].as_u64() == Some(u64::from(pid)))
 }
