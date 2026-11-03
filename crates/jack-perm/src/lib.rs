@@ -33,9 +33,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod credentials;
 mod readonly;
 mod rules;
 mod verification;
+pub use credentials::{
+    CredentialStoreEngine, CREDENTIAL_STORE_DENIAL_PREFIX, CREDENTIAL_STORE_DENIAL_REASON,
+};
 pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,

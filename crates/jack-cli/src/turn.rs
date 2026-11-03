@@ -27,8 +27,8 @@ use jack_mcp::{
     TransportConfig,
 };
 use jack_perm::{
-    DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest,
-    PermissionRule, RulesEngine, Ruleset, WorkspaceTrust,
+    CredentialStoreEngine, DangerousPattern, Decision, PermissionContext, PermissionEngine,
+    PermissionRequest, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
@@ -1171,7 +1171,14 @@ async fn prepare(
 
     // #255: the launch's permission mode is the behavioural control — resolved above, once,
     // because the deny gate's bypass rule must agree with the engine's.
-    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(mode, allowed_tools));
+    //
+    // #438: the credential-store floor is OUTERMOST and deny-only (it never asks), so a read of a
+    // stored token is refused by policy in every mode — including `bypassPermissions`, matching
+    // the unconditional `credential-file-guard.sh` PreToolUse hook it backs up. A leaked secret in
+    // the transcript is a security event, not a permission preference.
+    let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(Arc::new(
+        engine_from_env(mode, allowed_tools),
+    )));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
@@ -2539,6 +2546,51 @@ mod engine_tests {
             workspace_root: PathBuf::from("/w"),
             trust: WorkspaceTrust::Trusted,
         }
+    }
+
+    /// #438: the production `-p` rail wraps `engine_from_env` in the credential-store floor. A
+    /// Read of `~/.git-credentials` or the glab config is refused with the policy reason, while an
+    /// ordinary file read still passes through to the inner engine.
+    #[tokio::test]
+    async fn credential_store_floor_is_wired_over_the_production_engine() {
+        let engine: Arc<dyn PermissionEngine> = {
+            let _guard = env_guard();
+            std::env::remove_var("JACK_PERM_DENY");
+            std::env::remove_var("JACK_PERM_ASK");
+            Arc::new(CredentialStoreEngine::new(Arc::new(engine_from_env(
+                PermissionMode::Default,
+                &[],
+            ))))
+        };
+        let read = |path: &str| PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": path }),
+        };
+        match engine.evaluate(&read("/home/me/.git-credentials"), &ctx()).await {
+            Decision::Deny { reason } => assert!(
+                reason.contains("credential-store-guard"),
+                "policy reason names the rule: {reason:?}"
+            ),
+            other => panic!("a credential-store read must be denied, got {other:?}"),
+        }
+        match engine
+            .evaluate(&read("/home/me/.config/glab-cli/config.yml"), &ctx())
+            .await
+        {
+            Decision::Deny { reason } => assert!(
+                reason.contains("credential-store-guard"),
+                "glab config read is refused by the same rule: {reason:?}"
+            ),
+            other => panic!("a glab-config read must be denied, got {other:?}"),
+        }
+        assert_eq!(
+            engine
+                .evaluate(&read("/home/me/project/README.md"), &ctx())
+                .await,
+            Decision::Allow,
+            "an ordinary file read still succeeds"
+        );
     }
 
     /// Serializes the tests that touch process-global env (`JACK_PERM_DENY` / `JACK_PERM_ASK`).

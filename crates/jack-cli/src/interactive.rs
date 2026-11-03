@@ -44,7 +44,7 @@ use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
     Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
 };
-use jack_perm::{Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
+use jack_perm::{CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{
@@ -717,10 +717,14 @@ pub async fn run_interactive(
         inner: policy,
         asks: ask_tx,
     });
-    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
+    let gated: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
         Arc::clone(&bypass),
         ui_engine,
     ));
+    // #438: a credential store is never read, in any mode — the floor is OUTERMOST and deny-only
+    // (it never asks), so it cannot turn `bypassPermissions` into a prompt; it only refuses a read
+    // of a stored token, matching the unconditional `credential-file-guard.sh` hook it backs up.
+    let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(gated));
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.

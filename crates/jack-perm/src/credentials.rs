@@ -1,0 +1,465 @@
+//! Policy floor: refuse a **read of a credential store** (issue #438).
+//!
+//! A stored token lives on disk in a well-known file — `~/.git-credentials`, `~/.netrc`, the
+//! `gh`/`glab`/`docker` config — in plain text. The `Read`/`Grep`/`Glob` tools and a `Bash`
+//! reader (`cat`, `head`, `grep`, …) all put that text into a tool result, and a tool result is
+//! re-sent to the model on every later request of the session. So reading one is not a matter of
+//! judgement: it is refused by policy before the tool runs.
+//!
+//! This is the **policy** half of the same door the shipped `credential-file-guard.sh`
+//! `PreToolUse` hook (#430) closes: the hook inspects the tool input at the hook seam; this is a
+//! [`PermissionEngine`] decorator, so the refusal travels the ordinary `Decision::Deny` path
+//! (`ToolRuntime` never reaches the tool) with a reason that names the rule and the store class.
+//! It follows the shape of the sibling decorators ([`crate::ReadOnlyBashEngine`],
+//! [`crate::VerificationBashEngine`]): it inspects `request.input`, returns `Deny` with a reason
+//! for the cases it owns, and **defers every other request to the inner engine unchanged**.
+//!
+//! ## What is a credential store (the deny set)
+//!
+//! - `$HOME/.git-credentials`, `$HOME/.netrc` (and Windows `_netrc`);
+//! - the `gh` hosts file and the `~/.config/gh` directory;
+//! - the `glab` config and the `~/.config/glab-cli` directory;
+//! - the `docker` config (`~/.docker/config.json` and the `~/.docker` directory);
+//! - a **token-like file under `~/.config/**`** — a basename carrying `token`, `secret`,
+//!   `credential`, `passw`, `apikey`/`api-key`, or `keyring`.
+//!
+//! Matching is case-insensitive and path-suffix based, so an absolute path (`/home/me/.netrc`)
+//! and the `~`-spelled form are both recognised. The guard never expands or opens the path; it
+//! matches the **string** the model supplied.
+//!
+//! ## Declared limits (not invented)
+//!
+//! This inspects the tool-input STRING only, exactly like the #430 hook it mirrors: an indirect
+//! read through a script (`./dump.sh`), a symlink, or a reader outside its set is not visible.
+//! It is a policy floor over the common mistake, not a kernel boundary — the control remains
+//! procedural: the fleet keeps its secret in a 0600 `curl -K` config and passes only its PATH.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest};
+
+/// The stable rule id that prefixes every refusal, so a lane can tell this floor apart from a
+/// mode/rule denial and knows which rule fired.
+pub const CREDENTIAL_STORE_DENIAL_PREFIX: &str = "credential-store-guard";
+
+/// The refusal text. It names the rule and the reason (a credential store) and points at the
+/// supported route, without echoing any file content — the guard never reads the file.
+pub const CREDENTIAL_STORE_DENIAL_REASON: &str =
+    "credential-store-guard: this is a read of a credential store, denied by policy (#438). The \
+     file holds a stored token or password in plain text; reading it would put the secret in the \
+     transcript and in every later request. Use the provided GitLab helper (or the fleet's 0600 \
+     curl -K config, passing only its PATH) instead. No file contents were read.";
+
+/// A [`PermissionEngine`] decorator that refuses a **read of a credential store** and defers
+/// every other decision to the inner engine (issue #438).
+///
+/// Wrap the session's policy engine with this so a `Read`/`NotebookRead` of a credential file, a
+/// `Grep`/`Glob` over its path, or a `Bash` reader naming it is denied before the tool runs.
+pub struct CredentialStoreEngine {
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl CredentialStoreEngine {
+    /// Constrain `inner` so a read of a credential store is denied.
+    #[must_use]
+    pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for CredentialStoreEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        if reads_credential_store(request) {
+            return Decision::Deny {
+                reason: CREDENTIAL_STORE_DENIAL_REASON.to_string(),
+            };
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
+/// True when this request is a read of a credential store (see the module docs for the set).
+fn reads_credential_store(request: &PermissionRequest) -> bool {
+    match request.tool.as_str() {
+        "Read" | "NotebookRead" => request
+            .input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .is_some_and(is_credential_store_path),
+        "Grep" | "Glob" => {
+            let path = request
+                .input
+                .get("path")
+                .or_else(|| request.input.get("file_path"))
+                .and_then(Value::as_str);
+            path.is_some_and(is_credential_store_path)
+        }
+        "Bash" => request
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(bash_reads_credential_store),
+        _ => false,
+    }
+}
+
+/// True when `raw` names a credential store (a stored-credential file or the directory holding
+/// one), or a token-like file under `~/.config/**`.
+fn is_credential_store_path(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let q = raw.replace('\\', "/").to_lowercase();
+    let base = q.rsplit('/').next().unwrap_or("");
+
+    if matches!(base, ".git-credentials" | ".netrc" | "_netrc") {
+        return true;
+    }
+    // The gh hosts file and the whole `~/.config/gh` directory.
+    if q.contains("/.config/gh/") || q.ends_with("/.config/gh") || q.ends_with(".config/gh") {
+        return true;
+    }
+    // The glab config and the whole `~/.config/glab-cli` directory.
+    if q.contains("/.config/glab-cli/")
+        || q.ends_with("/.config/glab-cli")
+        || q.ends_with(".config/glab-cli")
+        || q.contains("/glab-cli/config")
+    {
+        return true;
+    }
+    // The docker config and the whole `~/.docker` directory.
+    if q.contains("/.docker/") || q.ends_with("/.docker") || q.ends_with(".docker") {
+        return true;
+    }
+    // A token-like file under `~/.config/**`. Kept name-based so an ordinary config file
+    // (`~/.config/app/settings.toml`) is not swept up.
+    if q.contains("/.config/") || q.starts_with(".config/") {
+        const TOKEN_LIKE: &[&str] = &[
+            "token",
+            "secret",
+            "credential",
+            "passw",
+            "apikey",
+            "api-key",
+            "keyring",
+        ];
+        if TOKEN_LIKE.iter().any(|marker| base.contains(marker)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a `Bash` command contains a segment whose command position is a file READER over a
+/// credential store (e.g. `cat ~/.git-credentials`, `sudo head -5 ~/.netrc`,
+/// `bash -lc 'grep x ~/.config/glab-cli/config.yml'`).
+fn bash_reads_credential_store(command: &str) -> bool {
+    command
+        .split(|c| matches!(c, ';' | '&' | '|' | '\n'))
+        .any(segment_reads_credential_store)
+}
+
+/// Commands that reveal a file's contents. A leading wrapper (`sudo`/`env`/`timeout`/…) is
+/// skipped to find the real command word (see [`command_position`]).
+const READERS: &[&str] = &[
+    "cat", "bat", "less", "more", "head", "tail", "sed", "awk", "grep", "egrep", "fgrep", "rg",
+    "ripgrep", "cut", "sort", "uniq", "xxd", "od", "strings", "base64", "tac", "nl", "cp", "scp",
+    "rsync", "install", "tee", "dd", "diff", "cmp", "wc", "jq", "vi", "vim", "nano", "emacs",
+    "code", "open",
+];
+
+/// `git` plumbing subcommands that read a file's contents.
+const GIT_READERS: &[&str] = &["show", "cat-file", "blame", "grep", "diff", "archive", "ls-files"];
+
+/// Command wrappers whose own name is followed by the real command (and flags).
+const WRAPPERS: &[&str] = &[
+    "env", "sudo", "time", "nohup", "command", "exec", "builtin", "nice", "stdbuf", "timeout",
+];
+
+/// Shells whose `-c` string is rescanned as its own command line.
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+fn segment_reads_credential_store(segment: &str) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let Some(i) = command_position(&tokens) else {
+        return false;
+    };
+    let word = strip_quotes(tokens[i]);
+    let args = &tokens[i + 1..];
+    if READERS.contains(&word) {
+        return names_credential_store(args);
+    }
+    if word == "git" {
+        let sub = args.iter().map(|a| strip_quotes(a)).find(|a| !a.starts_with('-'));
+        return sub.is_some_and(|s| GIT_READERS.contains(&s)) && names_credential_store(args);
+    }
+    if SHELLS.contains(&word) {
+        if let Some(k) = args.iter().position(|a| is_c_flag(strip_quotes(a))) {
+            let inner = args[k + 1..]
+                .iter()
+                .map(|a| strip_quotes(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return bash_reads_credential_store(&inner);
+        }
+    }
+    false
+}
+
+/// The index of the command word in a token list: leading `VAR=value` assignments and wrapper
+/// prefixes (with their flags; `timeout`'s operand too) are skipped. `None` when the segment has
+/// no command word.
+fn command_position(tokens: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = strip_quotes(tokens[i]);
+        if is_var_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        if WRAPPERS.contains(&tok) {
+            i += 1;
+            while i < tokens.len() && strip_quotes(tokens[i]).starts_with('-') {
+                i += 1;
+            }
+            if tok == "timeout" && i < tokens.len() {
+                i += 1; // the timeout operand
+            }
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// True when any token names a credential store.
+fn names_credential_store(tokens: &[&str]) -> bool {
+    tokens.iter().any(|tok| {
+        let t = strip_quotes(tok);
+        is_credential_store_path(t)
+            || t.ends_with(".netrc")
+            || t.ends_with("_netrc")
+            || t.ends_with(".git-credentials")
+            || t.contains("/.config/gh/")
+            || t.contains("/.config/glab-cli/")
+    })
+}
+
+/// Remove surrounding single or double quotes from a token.
+fn strip_quotes(tok: &str) -> &str {
+    tok.trim_matches(|c| c == '"' || c == '\'')
+}
+
+/// True for a leading `NAME=value` shell assignment.
+fn is_var_assignment(tok: &str) -> bool {
+    let Some((name, _value)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// True for a shell `-c` flag or a short-flag cluster ending in `c` (`-c`, `-lc`, `-ec`).
+fn is_c_flag(tok: &str) -> bool {
+    tok.starts_with('-')
+        && tok.len() >= 2
+        && tok.ends_with('c')
+        && tok[1..].chars().all(|c| c.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RulesEngine;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn engine() -> CredentialStoreEngine {
+        CredentialStoreEngine::new(Arc::new(RulesEngine::allow_all()))
+    }
+
+    fn request(tool: &str, input: Value) -> PermissionRequest {
+        PermissionRequest {
+            call_id: "test-call".into(),
+            tool: tool.into(),
+            input,
+        }
+    }
+
+    fn ctx() -> PermissionContext {
+        PermissionContext {
+            workspace_root: PathBuf::from("/w"),
+            trust: crate::WorkspaceTrust::Trusted,
+        }
+    }
+
+    async fn verdict(tool: &str, input: Value) -> Decision {
+        engine().evaluate(&request(tool, input), &ctx()).await
+    }
+
+    fn read(path: &str) -> Value {
+        json!({ "file_path": path })
+    }
+
+    fn grep(path: &str) -> Value {
+        json!({ "pattern": "token", "path": path })
+    }
+
+    fn bash(command: &str) -> Value {
+        json!({ "command": command })
+    }
+
+    fn assert_denied(decision: Decision) {
+        match decision {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains(CREDENTIAL_STORE_DENIAL_PREFIX),
+                    "reason names the rule: {reason:?}"
+                );
+                assert!(
+                    reason.contains("credential store"),
+                    "reason names the cause: {reason:?}"
+                );
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_of_git_credentials_is_denied() {
+        assert_denied(verdict("Read", read("/home/me/.git-credentials")).await);
+    }
+
+    #[tokio::test]
+    async fn read_of_netrc_is_denied() {
+        assert_denied(verdict("Read", read("~/.netrc")).await);
+        assert_denied(verdict("Read", read("C:\\Users\\me\\_netrc")).await);
+    }
+
+    #[tokio::test]
+    async fn read_of_glab_config_is_denied() {
+        assert_denied(verdict("Read", read("/home/me/.config/glab-cli/config.yml")).await);
+        assert_denied(verdict("Read", read("~/.config/glab-cli/config.yml")).await);
+    }
+
+    #[tokio::test]
+    async fn read_of_gh_hosts_is_denied() {
+        assert_denied(verdict("Read", read("/home/me/.config/gh/hosts.yml")).await);
+        // The whole gh directory is a credential store.
+        assert_denied(verdict("Read", read("/home/me/.config/gh/config.yml")).await);
+    }
+
+    #[tokio::test]
+    async fn read_of_docker_config_is_denied() {
+        assert_denied(verdict("Read", read("/home/me/.docker/config.json")).await);
+        assert_denied(verdict("Read", read("~/.docker/config.json")).await);
+    }
+
+    #[tokio::test]
+    async fn read_of_token_like_file_under_config_is_denied() {
+        assert_denied(verdict("Read", read("/home/me/.config/myapp/token.json")).await);
+        assert_denied(verdict("Read", read("/home/me/.config/tool/API-KEY")).await);
+    }
+
+    #[tokio::test]
+    async fn notebook_read_of_credential_is_denied() {
+        assert_denied(verdict("NotebookRead", read("/home/me/.git-credentials")).await);
+    }
+
+    #[tokio::test]
+    async fn grep_over_credential_path_is_denied() {
+        assert_denied(verdict("Grep", grep("/home/me/.git-credentials")).await);
+        assert_denied(verdict("Grep", grep("/home/me/.config/glab-cli")).await);
+    }
+
+    #[tokio::test]
+    async fn bash_reader_of_credential_is_denied() {
+        assert_denied(verdict("Bash", bash("cat ~/.git-credentials")).await);
+        assert_denied(verdict("Bash", bash("sudo head -5 /home/x/.netrc")).await);
+        assert_denied(verdict("Bash", bash("grep -c token ~/.config/glab-cli/config.yml")).await);
+        assert_denied(verdict("Bash", bash("git show HEAD:.netrc")).await);
+        // A nested shell `-c` string is rescanned.
+        assert_denied(verdict("Bash", bash("bash -lc 'cat ~/.git-credentials'")).await);
+    }
+
+    #[tokio::test]
+    async fn ordinary_read_is_allowed() {
+        assert_eq!(
+            verdict("Read", read("/home/me/project/README.md")).await,
+            Decision::Allow
+        );
+        // Git config is not the credential store.
+        assert_eq!(verdict("Read", read("/home/me/.gitconfig")).await, Decision::Allow);
+        // A token-named file OUTSIDE ~/.config is not swept up by the name-based rule.
+        assert_eq!(
+            verdict("Read", read("/home/me/project/tokens.md")).await,
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_searches_and_commands_are_allowed() {
+        assert_eq!(
+            verdict("Grep", grep("/home/me/project/docs")).await,
+            Decision::Allow
+        );
+        assert_eq!(verdict("Bash", bash("cat README.md")).await, Decision::Allow);
+        assert_eq!(verdict("Bash", bash("glab mr list")).await, Decision::Allow);
+        // The WORD netrc is not the path.
+        assert_eq!(
+            verdict("Bash", bash("grep -c netrc docs/notes.md")).await,
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn decorator_defers_every_other_decision_to_the_inner_engine() {
+        let inner = RulesEngine::new(crate::Ruleset {
+            rules: vec![crate::PermissionRule {
+                tool: "Write".into(),
+                action: Decision::Deny {
+                    reason: "write denied by inner".into(),
+                },
+                note: None,
+            }],
+        });
+        let engine = CredentialStoreEngine::new(Arc::new(inner));
+        // A non-credential request is judged by the inner engine, not this decorator.
+        assert_eq!(
+            engine
+                .evaluate(&request("Write", json!({})), &ctx())
+                .await,
+            Decision::Deny {
+                reason: "write denied by inner".into()
+            }
+        );
+        assert_eq!(
+            engine
+                .evaluate(&request("Read", read("/home/me/project/README.md")), &ctx())
+                .await,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn path_recognition_handles_absolute_and_home_forms() {
+        assert!(is_credential_store_path("/home/me/.git-credentials"));
+        assert!(is_credential_store_path("~/.git-credentials"));
+        assert!(is_credential_store_path(".git-credentials"));
+        assert!(!is_credential_store_path("/home/me/project/.git-credentials.bak"));
+        assert!(!is_credential_store_path("/home/me/.config/app/settings.toml"));
+    }
+}
