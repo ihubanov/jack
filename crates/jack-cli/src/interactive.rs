@@ -1897,8 +1897,18 @@ pub async fn run_interactive(
                                 // stopped with SIGTERM. Signal only FOREGROUND groups: a
                                 // `run_in_background` job (#371) and a `Monitor` script (#431)
                                 // are detached deliberately and must survive the keystroke.
-                                #[cfg(unix)]
-                                jack_tools::kill_foreground_children();
+                                //
+                                // Only on `Interrupt`. This arm also serves `Quit` (^D/Ctrl-C
+                                // twice) and end-of-input, and on those the EXIT PATH in `main`
+                                // is what takes the shell groups down via `kill_live_children` —
+                                // it needs to find them still alive to count them and print
+                                // "stopped N background shell process group(s) on exit" (#396).
+                                // Killing here first left that count at zero, so the line was
+                                // silently skipped and #396's acceptance gate went red.
+                                if matches!(&ev, Some(InputEvent::Interrupt)) {
+                                    #[cfg(unix)]
+                                    jack_tools::kill_foreground_children();
+                                }
                                 break None
                             }
                             // #371: Ctrl-K stops every live child of this session — foreground
