@@ -13,11 +13,12 @@ WHAT IT PROVES (re-based by #436)
   1. **A real shipped binary, a scratch config home.** `jack --invoke-tool sage_backlog` runs the
      installed bundle under its own `JACK_CONFIG_DIR`, so the local store path is the real one.
   2. **The old board can still be imported.** A seed task is created through the NODE'S OWN API
-     (`pending-import.json`; `cmd/sage-gui` `autoImport`, `memory_type=task`), and the first live
-     session's one-time migration imports it into the local store.
+     by the node's OWN client (`sage-gui seed`, `memory_type=task`) signed as the enrolled
+     Companion — the identity the shipped binary boots with (#335) — and the first live session's
+     one-time migration imports it into the local store.
   3. **Which write path created the SEED.** The step-4 READ assertion is kept independent of the
      write path: the seed enters through the migration, not through the write tool under test at
-     step 6.
+     step 6. The writer is the node's own CLI, never Jack's `sage_task` route.
   4. **The DELIVERED board is real, not `[]`.** After the import, the model-received `sage_backlog`
      content must be the rendered STRING carrying the task — NOT the raw task array and NOT `[]`
      (the #191 delivery lie). The migration read itself uses Jack's OWN live node (the ownership
@@ -93,14 +94,31 @@ _WIRE_CONST_RE = re.compile(
 SENTINEL_REL = os.path.join("sage", "jack-node.json")
 
 # The node's genesis-only first-party Companion bootstrap (#335). `sage_node::spawn_command` hands
-# these to a genuinely fresh node, enrolling Jack's companion key as an ACTIVE ORDINARY AGENT with
-# one owned home domain. Since #335 the gate starts the node itself (#218), so it must mirror them:
-# a node started without them is a Root-only chain, and post-app-v23 embedding and ordinary REST
-# task submission FAIL CLOSED for Root — the node's own auto-import can then never land the seed
-# (observed: a bare `Imported 0/1` on 3/3 attempts). The companion's home domain is the seed's
-# domain, so the seed payload stays byte-identical.
+# these to a genuinely FRESH node (`first_init`), enrolling Jack's companion key as an ACTIVE
+# ORDINARY AGENT owning one home domain. Since #335 the gate starts the node itself (#218), so it
+# must mirror them — including the genesis-only gate. A node without it is a Root-only chain no
+# shipped binary creates.
+#
+# The bootstrap makes the chain app-v23 FROM GENESIS (`BootstrapAppV23Genesis{ActivateAtGenesis:
+# true}`, `cmd/sage-gui/node.go`), and the Root principal is NOT an agent. The node's own
+# `autoImport` signs its submissions with `cfg.AgentKey` = the genesis Root, so on a bootstrapped
+# chain every submission is refused (403 "Active local agent required" on `/v1/embed`, "Root is not
+# an agent" on `/v1/memory/submit`) and it writes a bare `Imported 0/1`. That is true on v11.23.23
+# as well as v11.25.1 — the bootstrap itself activates app-v23, so the pin is not the variable.
+# The seed is therefore submitted by the node's OWN CLI (`sage-gui seed`) signed with THIS companion
+# key, the identity the shipped product actually writes with. The companion's home domain is the
+# seed's domain, so the seed payload stays byte-identical.
 COMPANION_KEY_REL = os.path.join("agents", "jack", "agent.key")
 SEED_DOMAIN = "jack-e2e"
+
+# `sage-gui seed` prints this even when every submission failed (it exits 0 either way), so the
+# summary is the verdict — the same trap the old `import-done.txt` marker carried.
+_SEED_DONE_RE = re.compile(r"Seeded (\d+)/(\d+) memories successfully\.")
+
+# A lock the previous attempt's node still held must be waited for, not raced (job 164472: attempt 2
+# died `rc=73` ~0 ms after a "incomplete reap" reported a group member that was in fact a ZOMBIE —
+# no lock — while the launch still raced the dying holder). Bounded, and only the RETRY pays it.
+_LOCK_RELEASE_BUDGET_S = 20.0
 
 
 def _repo_root():
@@ -693,7 +711,49 @@ def _lock_verdict(path, captured=None):
     return "free", "no /proc/locks row for the captured inode"
 
 
-def _reap_before_retry(proc, lock_path, captured=None):
+def _lock_state_now(path, absent_is_free=False):
+    """`(state, detail)` for the lock path as it stands NOW, without a capture.
+
+    `free` is only claimed when the path EXISTS and has NO `/proc/locks` row: a vanished path is
+    `unknown` (a holder may have unlinked the inode while still owning it), never free. This is the
+    state the retry acts on — unlike `_lock_verdict`, which compares against the node-up capture to
+    diagnose an inode swap. `absent_is_free` is for the PRE-LAUNCH check only: a missing lock file
+    cannot make the next `serve` exit `rc=73`, so refusing to launch on it would stall every first
+    attempt for the whole budget.
+    """
+    ident = _lock_ident(path)
+    if ident is None:
+        if absent_is_free:
+            return "free", "no lock file (nothing to hold it)"
+        return "unknown", f"{path} is absent (a holder may have unlinked it)"
+    rows, why = _proc_locks_holders(ident)
+    if rows is None:
+        return "unknown", why or "/proc/locks unreadable"
+    if rows:
+        return "held", _describe_holder(rows[0])
+    return "free", "no /proc/locks row"
+
+
+def _await_lock_free(path, timeout=_LOCK_RELEASE_BUDGET_S, absent_is_free=False):
+    """Wait (bounded) until no process holds the node instance lock. Returns `(state, detail, waited)`.
+
+    `held` at the deadline is a LOUD failure, never a licence to launch: a second `sage-gui serve`
+    on the same SAGE_HOME exits `rc=73` on this flock, so launching early spends a retry on a race
+    instead of on the load case the retry exists for. `unknown` is reported as such and also refuses
+    to claim the lock was freed (the kernel table is the only ground truth the gate trusts).
+    """
+    started = time.time()
+    while True:
+        state, detail = _lock_state_now(path, absent_is_free)
+        # Only `held` is worth waiting on. `unknown` cannot improve with time (an absent/unlinked
+        # path or an unreadable table), so returning at once keeps the retry honest instead of
+        # spending the budget on a verdict that will not change.
+        if state != "held" or time.time() - started >= timeout:
+            return state, detail, time.time() - started
+        time.sleep(0.1)
+
+
+def _reap_before_retry(proc, lock_path, captured=None, lock_wait=_LOCK_RELEASE_BUDGET_S):
     """Stop an attempt's process group before the next attempt and say what was actually reaped.
 
     The lines are deliberately DIFFERENT drift classes, because they need different fixes:
@@ -701,6 +761,11 @@ def _reap_before_retry(proc, lock_path, captured=None):
     `/proc/locks` row still exists is an ESCAPE — a member that called `setsid` left the group and
     a group kill cannot reach it, which is not a reap that ran late. `no pid reaped before retry`
     is the negative: nothing was left, so the positive line stays falsifiable.
+
+    BOTH facts are always reported. A group member that keeps `killpg(pid, 0)` answering can be a
+    ZOMBIE (its fds are gone, so it holds no lock), so returning early on "group not extinct" hid
+    the only fact the retry cares about. And the retry WAITS for the lock (job 164472: a dying
+    holder raced attempt 2 into `rc=73`).
 
     `captured` is the control's row while the node was UP. Without it the verdict is `unknown`,
     and the line says so rather than claiming a lock was freed.
@@ -712,14 +777,25 @@ def _reap_before_retry(proc, lock_path, captured=None):
         return "no pid reaped before retry"
     _stop_proc_group(proc)
     base = f"killed pid {proc.pid} (group {pgid}) before retry"
-    if not _group_extinct(pgid):
-        return base + ", but the GROUP still has members (incomplete reap)"
-    state, detail = _lock_verdict(lock_path, captured)
-    if state == "held":
-        return base + f", but {lock_path} is STILL HELD: an ESCAPED holder ({detail})"
-    if state == "free":
-        return base + ", lock free (no /proc/locks row; inode matches the capture)"
-    return base + f", lock state UNKNOWN: {detail} (not 'held' or 'free')"
+    parts = [base]
+    group_gone = _group_extinct(pgid)
+    if not group_gone:
+        parts.append("the GROUP still has members (incomplete reap)")
+    # Wait for the flock, not the group: a zombie member cannot hold it, and a live one must be
+    # given the bounded chance to exit before the next launch.
+    state, detail, waited = _await_lock_free(lock_path, lock_wait)
+    verdict, vdetail = _lock_verdict(lock_path, captured)
+    if state == "held" or verdict == "held":
+        who = ("an ESCAPED holder (the group is extinct)" if group_gone
+               else "a GROUP survivor (incomplete reap)")
+        parts.append(f"{lock_path} is STILL HELD after {waited:.1f}s: "
+                     f"{who} ({detail if state == 'held' else vdetail})")
+    elif state == "free" and verdict == "free":
+        parts.append(f"lock free after {waited:.1f}s (no /proc/locks row; inode matches the capture)")
+    else:
+        parts.append(f"lock state UNKNOWN after {waited:.1f}s: "
+                     f"{detail if state != 'free' else vdetail} (not 'held' or 'free')")
+    return ", ".join(parts)
 
 
 # The stand-up budget is a FIXED constant, deliberately not env-tunable. A knob CI can widen to
@@ -832,41 +908,53 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     child was launched); the caller prints its tail on failure.
 
     WHY THE GATE STARTS THE NODE (#218). A `jack` run now STOPS its node on exit (last attacher
-    out), and the node's own auto-import (`pending-import.json`) submits only AFTER a **~5s** startup
-    delay (`cmd/sage-gui/node.go`, `autoImport`: `time.After(5 * time.Second)`) and then removes the
-    file. A begin-and-immediately-read run therefore tears the node down long before the seed lands
-    — the pre-#218 gate only saw the seed because the node PERSISTED across its retry loop (retry 2
-    attached to the still-running node the first retry started). With teardown, every retry is a
-    fresh node that dies in <5s, so the seed never lands (observed: 90s of an empty board).
+    out), and the seed submit must happen while the node is up. A begin-and-immediately-read run
+    would tear the node down before the seed landed — the pre-#218 gate only saw the seed because
+    the node PERSISTED across its retry loop (retry 2 attached to the still-running node the first
+    retry started). With teardown, every retry is a fresh node that dies too early, so the seed
+    never lands (observed: 90s of an empty board).
 
-    The gate therefore starts the node once, waits for the import to land, and lets `jack` ATTACH
-    (the sentinel records a LIVE pid on an ANSWERING address, so `sage_node::ensure()` attaches
-    rather than starts) and read the delivered bytes — the path under test (#191). Jack's own START
-    path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
+    The gate therefore starts the node once, lets the node's own client seed the board, and lets
+    `jack` ATTACH (the sentinel records a LIVE pid on an ANSWERING address, so `sage_node::ensure()`
+    attaches rather than starts) and read the delivered bytes — the path under test (#191). Jack's
+    own START path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
+
+    BEFORE LAUNCH, wait for a free instance lock: on a retry the previous node may still be dying,
+    and a second `serve` on the same SAGE_HOME would exit `rc=73` instead of starting (job 164472).
     """
     started = time.time()
     if not sage_bin or not os.path.isfile(sage_bin):
         return None, None, _standup_failure(sage_bin, None, None, started, timeout), None
+    # Never launch into a lock the previous attempt's node still owns: `sage-gui serve` acquires the
+    # flock NON-BLOCKING and exits `rc=73` when it is held. Waiting here is the retry's wait.
+    lock_state, lock_detail, lock_waited = _await_lock_free(
+        os.path.join(sage_home, LOCK_REL), _LOCK_RELEASE_BUDGET_S, absent_is_free=True
+    )
+    if lock_state == "held":
+        return (None, None,
+                f"the instance lock is STILL HELD after {lock_waited:.1f}s: {lock_detail} — "
+                "another node owns the SAGE home; not launching", None)
     ports = {name: _free_port("127.0.0.1") for name in ("rest", "tls", "cmt_rpc", "cmt_p2p")}
     rest = f"127.0.0.1:{ports['rest']}"
-    # Exactly the env `sage_node::spawn_and_wait` hands the node (#147): the four isolation vars
-    # and the first-party Companion bootstrap (#335), which enrols Jack's companion key as an
-    # active ordinary agent owning one home domain. The bootstrap is sent on EVERY (re-)prime, not
-    # only a fresh home: the gate re-seeds `pending-import.json` per attempt, so the node's own
-    # auto-import must sign as the companion every time (the genesis Root is not an agent, and
-    # post-app-v23 embed/submit fail closed for it). The node validates the configured key and
-    # domain against the immutable genesis, so a re-prime can only match — a mismatch is a loud
-    # startup failure, never a silently different identity. The home domain is the seed's domain,
-    # so the seed payload itself is unchanged.
+    # Exactly the env `sage_node::spawn_command` hands the node (#147): the four isolation vars and,
+    # on a genuinely FRESH home only, the first-party Companion bootstrap (#335), which enrols
+    # Jack's companion key as an active ordinary agent owning one home domain. `first_init` is the
+    # shipped predicate (`!config.yaml exists`), so a re-prime mirrors the binary: the persisted
+    # genesis keeps the enrolment, and the node validates any re-sent manifest against it.
     env = dict(os.environ)
     env["SAGE_HOME"] = sage_home
     env["REST_ADDR"] = rest
     env["SAGE_TLS_ADDR"] = f"127.0.0.1:{ports['tls']}"
     env["SAGE_CMT_RPC_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_rpc']}"
     env["SAGE_CMT_P2P_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_p2p']}"
-    env["SAGE_VENDORED_AGENT_KEY_FILE"] = os.path.join(sage_home, COMPANION_KEY_REL)
-    env["SAGE_VENDORED_AGENT_HOME_DOMAIN"] = SEED_DOMAIN
-    env["SAGE_VENDORED_AGENT_CLEARANCE"] = "1"
+    env["SAGE_NO_BROWSER"] = "1"
+    for name in ("SAGE_VENDORED_AGENT_KEY_FILE", "SAGE_VENDORED_AGENT_HOME_DOMAIN",
+                 "SAGE_VENDORED_AGENT_CLEARANCE"):
+        env.pop(name, None)
+    if not os.path.exists(os.path.join(sage_home, "config.yaml")):
+        env["SAGE_VENDORED_AGENT_KEY_FILE"] = os.path.join(sage_home, COMPANION_KEY_REL)
+        env["SAGE_VENDORED_AGENT_HOME_DOMAIN"] = SEED_DOMAIN
+        env["SAGE_VENDORED_AGENT_CLEARANCE"] = "1"
     # One UNIQUE capture per attempt: a fixed name would be truncated by the next attempt, so the
     # witness for attempt N could vanish before a human reads the red.
     fd, log_path = tempfile.mkstemp(prefix="sage-gui-", suffix=".log", dir=sage_home)
@@ -907,39 +995,64 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     return None, None, reason, log_path
 
 
-# The node's own completion marker, written after the auto-import loop finishes:
-# `Imported <success>/<total> memories on <ts>` (`cmd/sage-gui/node.go`, autoImport).
-_IMPORT_DONE_RE = re.compile(r"Imported (\d+)/(\d+) memories")
+def _seed_verdict(text):
+    """`(landed, detail)` from `sage-gui seed`'s own summary line.
 
-
-def _await_import(sage_home, timeout=25):
-    """Wait for the node's auto-import to LAND **and SUCCEED**. Returns `(landed, detail)`.
-
-    The marker alone is NOT proof the seed landed. `autoImport` writes it even when every
-    submission failed ("Imported 0/1" — a startup submit race is swallowed at debug level), and it
-    is never rotated (only `pending-import.json` is removed), so a LEFTOVER marker from an earlier
-    attempt satisfies a naive existence check INSTANTLY: the retry then reads a board its fresh
-    node has not imported yet, and a seed that never landed is reported as "not in the delivered
-    board" — the empty-vs-broken confusion this gate exists to prevent (#191/#193). The caller
-    rotates the marker with each seed.
+    `runSeed` exits 0 even when every submission failed (it prints `[n/N] FAIL:` and continues), so
+    the summary line is the only verdict. A bare exit-status check would report a refused seed as
+    landed — the same trap the old `Imported <ok>/<total>` marker carried (#191/#193).
     """
-    done = os.path.join(sage_home, "import-done.txt")
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with open(done, encoding="utf-8") as handle:
-                text = handle.read().strip()
-        except OSError:
-            text = ""
-        match = _IMPORT_DONE_RE.search(text) if text else None
-        if match:
-            landed, total = int(match.group(1)), int(match.group(2))
-            if total > 0 and landed == total:
-                return True, text
-            return False, f"the node rejected the seed ({text})"
-        # No marker yet (or one caught mid-write): keep polling.
-        time.sleep(0.25)
-    return False, "import-done.txt never appeared"
+    match = _SEED_DONE_RE.search(text or "")
+    if not match:
+        return False, "the seed command printed no 'Seeded N/M memories successfully.' summary"
+    landed, total = int(match.group(1)), int(match.group(2))
+    if total > 0 and landed == total:
+        return True, match.group(0)
+    return False, f"the node rejected the seed ({match.group(0)})"
+
+
+def _seed_via_node(sage_bin, root, sage_home, rest, marker, index):
+    """Seed the board through the node's OWN client, signed as the enrolled Companion.
+
+    The node's `autoImport` signs submissions with the genesis Root, which app-v23 refuses (see the
+    COMPANION_KEY_REL note), so it can only ever write `Imported 0/1` on a bootstrapped chain.
+    `sage-gui seed` is a separate client invocation — NOT Jack's `sage_task` route — given its own
+    scratch `SAGE_HOME` whose config names the companion key the node enrolled at genesis. Returns
+    `(landed, detail, output)`; the node's home is never mutated.
+    """
+    seed_path = os.path.join(root, f"seed-{index}.json")
+    with open(seed_path, "w", encoding="utf-8") as handle:
+        json.dump(
+            [{"content": f"[TASK] {marker}", "domain": SEED_DOMAIN,
+              "type": "task", "confidence": 0.9}],
+            handle,
+        )
+    client_home = os.path.join(root, f"seed-client-{index}")
+    os.makedirs(client_home, exist_ok=True)
+    with open(os.path.join(client_home, "config.yaml"), "w", encoding="utf-8") as handle:
+        handle.write(
+            f"agent_key_file: {os.path.join(sage_home, COMPANION_KEY_REL)}\n"
+            f"data_dir: {os.path.join(client_home, 'data')}\n"
+            f"rest_addr: {rest}\n"
+        )
+    # A MINIMAL env: the seed client must not inherit the node's SAGE_HOME/REST_ADDR or the
+    # genesis-only bootstrap vars (those would make `validate()` demand a node config it is not).
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", tempfile.gettempdir()),
+        "SAGE_HOME": client_home,
+        "SAGE_API_URL": f"http://{rest}",
+    }
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv; the binary is the caller's artifact
+            [sage_bin, "seed", seed_path, "--domain", SEED_DOMAIN],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return False, f"could not run the seed command: {err}", ""
+    output = (done.stdout or "") + (done.stderr or "")
+    landed, verdict = _seed_verdict(output)
+    return landed, verdict, output
 
 
 def e2e(jack_bin, sage_bin, timeout_s):
@@ -962,33 +1075,23 @@ def e2e(jack_bin, sage_bin, timeout_s):
         marker = "jack-e2e-probe-" + os.urandom(4).hex()
 
         # ---- STEPS 2+3 — seed a task through the NODE'S OWN API ----------------------------------
-        # The node's own auto-import signs and submits each entry with its OWN key at startup
-        # (cmd/sage-gui autoImport). `type:"task"` + the node's REST projection assign the task to
-        # the submitting agent, which is the same key Jack reads with. This is the node's API.
-        def seed_task():
-            with open(os.path.join(sage_home, "pending-import.json"), "w",
-                      encoding="utf-8") as handle:
-                json.dump(
-                    [{"content": f"[TASK] {marker}", "domain": SEED_DOMAIN,
-                      "type": "task", "confidence": 0.9}],
-                    handle,
-                )
-
+        # The node's own client (`sage-gui seed`) signs and submits each entry as the enrolled
+        # Companion — the identity the shipped binary boots with (#335) and the only one app-v23
+        # admits. `type:"task"` + the node's REST projection assign the task to the submitting
+        # agent, which is the same identity Jack reads with. This is the node's API, never Jack's
+        # `sage_task` route.
         report.append(
-            "[step2/3] task seeded via the node's OWN auto-import "
-            "(pending-import.json; this gate does not exercise Jack's sage_task write route)"
+            "[step2/3] task seeded via the node's OWN client (`sage-gui seed`, signed as the "
+            "enrolled Companion; this gate does not exercise Jack's sage_task write route)"
         )
 
         # ---- STEP 1 — a board read THROUGH Jack's own node --------------------------------------
-        # #218: `jack` STOPS its node on last detach, and the node's own autoImport submits only
-        # after a ~5s startup delay — so a jack-started node lives too briefly for its OWN seed to
-        # land (see `_start_primed_node`). The gate stands the SHIPPED node up, waits for the seed
-        # to land, then lets `jack` ATTACH to that live node and read it — the delivered-bytes path
-        # under test (#191). Up to three attempts, each a FRESH child; re-primed per attempt
-        # because a completed import removes `pending-import.json`, so a retry must re-seed before
-        # it re-primes.
+        # #218: `jack` STOPS its node on last detach, so a jack-started node lives too briefly for
+        # the seed submit to land (see `_start_primed_node`). The gate stands the SHIPPED node up,
+        # seeds its board through the node's own client, then lets `jack` ATTACH to that live node
+        # and read it — the delivered-bytes path under test (#191). Up to three attempts, each a
+        # FRESH child on the SAME persisted SAGE home.
         env = env_for(cfg)
-        import_marker = os.path.join(sage_home, "import-done.txt")
         # What the previous attempt's stop actually reaped. Printed at the TOP of the next attempt
         # (`before retry` only means something where a retry follows), and it separates a reap that
         # worked from a group that was already empty (68801: attempt 2 died `rc=73` on a lock the
@@ -996,28 +1099,19 @@ def e2e(jack_bin, sage_bin, timeout_s):
         reap_line = ["no pid reaped before retry"]
 
         def attempt(index):
-            """One attempt: re-seed, then stand up a FRESH child and read the board.
+            """One attempt: stand up a FRESH child, seed its board, then read it back.
 
-            RE-PRIME means a fresh install/launch, not another poll: the marker is rotated, the
-            seed rewritten, and `_start_primed_node` chooses new free ports, writes a new sentinel,
-            launches a NEW process (new pid) and opens a NEW capture file. The previous attempt's
-            process group is stopped (below, or in the failure branch) before the next call.
+            RE-PRIME means a fresh install/launch, not another poll: `_start_primed_node` chooses
+            new free ports, writes a new sentinel, launches a NEW process (new pid) and opens a NEW
+            capture file. The previous attempt's process group is stopped (below, or in the
+            failure branch) before the next call, and the launch waits for the lock it held.
             """
             if index:
                 report.append(f"[step1] {reap_line[0]}")
-            # Rotate the completion marker WITH the seed. `autoImport` removes only
-            # `pending-import.json`, so a marker left by an earlier attempt would otherwise
-            # satisfy the wait below instantly and this retry would read a board its fresh node
-            # has not imported yet — a stale marker makes the whole retry loop theater.
-            try:
-                os.remove(import_marker)
-            except FileNotFoundError:
-                pass
-            # #436: the migration marker and local store are per-attempt state. Rotate them with
-            # the seed so a retry re-runs the one-time migration against the FRESH node board; a
+            # #436: the one-time migration marker and local store are per-attempt state. Rotate
+            # them before the read so a retry re-runs the migration against the node board; a
             # marker from a failed attempt would otherwise make the next read stale.
             shutil.rmtree(os.path.join(cfg, "tasks"), ignore_errors=True)
-            seed_task()
             prime, _primed, standup_why, capture = _start_primed_node(sage_bin, sage_home)
             if prime is None:
                 # RETRY the stand-up exactly like the seed step: an intermittent slow start
@@ -1044,12 +1138,15 @@ def e2e(jack_bin, sage_bin, timeout_s):
             captured, control_line = _lock_control(lock_path)
             report.append(f"[step1] {control_line}")
             try:
-                landed, why = _await_import(sage_home)
+                landed, why, seed_out = _seed_via_node(
+                    sage_bin, root, sage_home, _primed["addr"], marker, index)
                 if not landed:
                     report.append(
                         f"[step1] the seed did not land (attempt {index + 1}/3): {why} — the "
                         "E2E cannot run; refusing to pass"
                     )
+                    tail = seed_out.strip().splitlines()[-3:]
+                    report.extend(f"[step1]   seed output: {line}" for line in tail)
                     return False, None, f"the seed did not land: {why}"
                 try:
                     result, sentinel = _run_jack_observing(
@@ -1148,8 +1245,8 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # The acceptance is a real Jack session creating AND advancing a board task on the installed
         # bundle. Each call is its own process, so the read-back below is a PERSISTENCE witness: a
         # later process still lists what the writer stored in `<config-home>/tasks/local-tasks.json`.
-        # The step-4 seed enters through the ONE-TIME SAGE migration (the node's own auto-import
-        # board), which is why the read still exercises the legacy import too.
+        # The step-4 seed enters through the ONE-TIME SAGE migration (a board the node's own
+        # client seeded), which is why the read still exercises the legacy import too.
         write_marker = "jack-e2e-write-" + os.urandom(4).hex()
         created = advanced = board = None
         try:
@@ -1308,9 +1405,9 @@ def _self_test():
          delivery_violations({"tool": "sage_backlog", "is_error": False,
                               "model_content": []}), True)
 
-    # ---- the seed's own landing signal (a marker is not a success) ---------------------------
-    # `autoImport` writes `Imported <ok>/<total>` even when every submission failed, and the
-    # marker is not rotated. A bare existence check therefore reports a seed that never landed as
+    # ---- the seed's own landing signal (exit 0 is not a success) ----------------------------
+    # `sage-gui seed` exits 0 even when every submission failed (`[n/N] FAIL:` then a
+    # `Seeded <ok>/<total>` summary). A bare exit-status check therefore reports a refused seed as
     # landed — the empty-vs-broken confusion (#191/#193). Watched here in both directions.
     def holds(label, ok, why=""):
         """A self-test must fail LEGIBLY. On job 66259 (2026-10-21) an unreadable fixture file
@@ -1323,23 +1420,14 @@ def _self_test():
         detail = f" ({why})" if (why and not ok) else ""
         print(f"[self-test] {label:54s} -> {'ok' if ok else 'MISMATCH'}{detail}")
 
-    with tempfile.TemporaryDirectory(prefix="kanban-e2e-selftest-") as home:
-        marker_path = os.path.join(home, "import-done.txt")
-
-        def import_case(label, text, want_landed):
-            with open(marker_path, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            landed, _why = _await_import(home, timeout=0.75)
-            holds(label, landed == want_landed)
-
-        import_case("seed: a failed import ('Imported 0/1') is NOT landed",
-                    "Imported 0/1 memories on 2026-10-20T00:00:00Z", False)
-        import_case("seed: a complete import ('Imported 1/1') IS landed",
-                    "Imported 1/1 memories on 2026-10-20T00:00:00Z", True)
-        os.remove(marker_path)
-        landed, why = _await_import(home, timeout=0.5)
-        holds("seed: an absent marker times out (not 'landed')",
-              not landed and "never appeared" in why)
+    held, _why = _seed_verdict(
+        "[1/1] FAIL: HTTP 403: Active local agent required\n\nSeeded 0/1 memories successfully.")
+    holds("seed: a refused seed ('Seeded 0/1') is NOT landed", not held)
+    held, _why = _seed_verdict("\nSeeded 1/1 memories successfully.")
+    holds("seed: a complete seed ('Seeded 1/1') IS landed", held)
+    held, why = _seed_verdict("sage-gui seed: usage error")
+    holds("seed: no summary line is NOT landed",
+          not held and "no 'Seeded N/M" in why)
 
     # ---- the stand-up reason must be DISTINCT per failure mode -------------------------------
     # Job 64589 red with one sentence that could have meant "absent", "exited" or "too slow",
@@ -1540,7 +1628,7 @@ def _self_test():
                     escaped_pid = int(handle.read() or 0) or None
             except (OSError, ValueError):
                 pass
-            escape_line = _reap_before_retry(escape_proc, escape_path, escape_cap)
+            escape_line = _reap_before_retry(escape_proc, escape_path, escape_cap, lock_wait=0.5)
             holds("escape: group extinct + the row survives -> named ESCAPE, not 'incomplete'",
                   "ESCAPE" in escape_line and _group_extinct(escape_proc.pid), escape_line)
             holds("escape: the line names the holder (pid + primitive), not just 'held'",
@@ -1728,8 +1816,8 @@ def _self_test():
         return 1
     print("[self-test] PASS: step4 (delivery/store/ownership), step5 (local board, no node) and step6 "
           "(create/advance stored) all go RED on a lie; the #191 mirror matches the shipped "
-          "source; no port is hardcoded; the stand-up reasons DIFFER and attempt 3 of a failing "
-          "child is a FRESH launch")
+          "source; no port is hardcoded; a refused seed (exit 0, 'Seeded 0/1') is NOT landed; "
+          "the stand-up reasons DIFFER and attempt 3 of a failing child is a FRESH launch")
     return 0
 
 
