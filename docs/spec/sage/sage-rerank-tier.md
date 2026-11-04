@@ -216,11 +216,18 @@ Still open:
   node log carries SAGE's fallback sentence — honest, but not a completion proof. SAGE exposing the
   sidecar log path on `setup/status` (or a `rerank_completed` field on the recall response) would
   close this; file it with sage-repo-dev if it matters.
-- **The ON arm of the Jetson A/B is UNMEASURED at product quality.** The pinned node sent
-  **docs=100** per `/v1/rerank` call (not top_k 10 × oversample 2 = 20); every request exceeded the
-  node's 30 s timeout and was cancelled by the client, so there is no paired OFF/ON quality or
-  recall-latency value on that build. No `SAGE_RERANK_TIMEOUT_MS` value is set from an unmeasured
-  p95.
+- **A real recall through SAGE v11.25.1 on the Jetson is UNMEASURED.** The pinned `sage-gui` WAS
+  built natively on the Jetson and reports `v11.25.1 (commit 62723cc…)`, and the pinned reranker
+  GGUF was fetched there with its sha256 verified. But a fresh node refused the Root identity for
+  recall ("the node refuses agent enrollment for Root"), and a companion-identity seed wrote
+  **0/12** (a fresh node has no owned/writable domain: `agents`/`domain_registry`/`access_grants`
+  are empty), so recall returned 0 records and SAGE never invoked the reranker for a recall. The
+  supporting number is Jack's own steady **10-document** probe — the shape a `top_k=5` recall
+  sends — through the node's adopted sidecar: **320–367 ms** vs `SAGE_RERANK_TIMEOUT_MS=2000`,
+  pool **10**, completed. That is NOT the recall proof. `SAGE_RERANK_TIMEOUT_MS` is unchanged
+  (no value is set from an unmeasured recall p95).
+- **The v11.23.x ON arm** measured `docs=100` per `/v1/rerank` and was cancelled at the node's
+  timeout; that is the earlier evidence the v11.25.1 pin's PR #528 closes, and it stays as history.
 - **The on/off A/B on Jack's own queries** continues off this laptop; it does not block this slice.
 - **The Metal/GPU tier was not measured** on the earlier host: it answered a Metal OOM while a CI
   job held its memory. The managed sidecar's `-ngl` is SAGE's choice, not Jack's.
