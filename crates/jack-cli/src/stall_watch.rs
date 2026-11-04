@@ -20,11 +20,25 @@ use std::time::{Duration, Instant};
 
 use jack_core::tasks::{stall_limit_from_env, ttfb_budget_from_env, StallCause, TaskRegistry};
 
-/// How often the watcher asks the predicate. Silence must be sampled, and this is fast enough to
-/// report a 300s stall within a fraction of a window while costing one small registry lock per
-/// tick. It is not derived from the thresholds: a user who sets both budgets to an hour still
-/// wants the flag the moment one expires.
+/// The longest the watcher waits between asks when the caller names no cadence.
+///
+/// Silence must be sampled, so the poll is not derived from the thresholds (a user who sets both
+/// budgets to an hour still wants the flag the moment one expires) — but it also must not be
+/// *slower* than the budget it is watching. A hard 15s floor meant `JACK_STALL_SECS=2` was only
+/// ever noticed 15s later, which is why #331's stalled-child row could never see its notice inside
+/// the window it observes. [`poll_for`] clamps the real cadence down to the smaller budget.
 pub(crate) const STALL_POLL: Duration = Duration::from_secs(15);
+
+/// The cadence for a given pair of budgets: never slower than the smaller one, so a short budget is
+/// noticed while it is still news, and never faster than `STALL_POLL` when the budgets are long (the
+/// tick costs one small registry lock, and there is nothing to see sooner than a budget expiring).
+#[must_use]
+pub(crate) fn poll_for(limit: Duration, ttfb: Duration) -> Duration {
+    let smallest = limit.min(ttfb);
+    // A budget of zero would poll in a tight loop; one second is the floor a human can use anyway.
+    let floor = Duration::from_secs(1);
+    smallest.max(floor).min(STALL_POLL)
+}
 
 /// One stall transition, ready to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,12 +75,13 @@ where
 {
     let limit = stall_limit_from_env();
     let ttfb = ttfb_budget_from_env();
+    let cadence = poll_for(limit, ttfb);
     let emit = Arc::new(emit);
     // Detached by design: the session owns no shutdown handshake for it, and it holds only the
     // registry and the emitter.
     let _handle = tokio::spawn(async move {
         loop {
-            tokio::time::sleep(STALL_POLL).await;
+            tokio::time::sleep(cadence).await;
             for (id, idle_secs, cause) in registry.mark_stalled(limit, ttfb, Instant::now()) {
                 emit(StallNotice {
                     id,
@@ -110,5 +125,34 @@ mod tests {
         );
         assert!(never_started.contains("idle 310s"));
         assert!(wedged.contains("idle 310s"));
+    }
+
+    /// #331: the cadence must be able to SEE the budget it watches. A fixed 15s poll turned a
+    /// configured `JACK_STALL_SECS=2` into a 15s detection floor, so a child silent for 2s was
+    /// reported (at best) 13s after the budget said so — outside any window a test or a user would
+    /// consider "noticeable". The smaller of the two budgets is the one that expires first, so it
+    /// is the one the cadence has to keep up with.
+    #[test]
+    fn the_poll_keeps_up_with_the_smaller_budget() {
+        assert_eq!(
+            poll_for(Duration::from_secs(2), Duration::from_secs(30)),
+            Duration::from_secs(2),
+            "a 2s stall budget must be polled at least every 2s"
+        );
+        assert_eq!(
+            poll_for(Duration::from_secs(300), Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "the TTFB budget can expire first too, and must not be outrun"
+        );
+        assert_eq!(
+            poll_for(Duration::from_secs(300), Duration::from_secs(300)),
+            STALL_POLL,
+            "two long budgets need no faster tick than the default"
+        );
+        assert_eq!(
+            poll_for(Duration::ZERO, Duration::ZERO),
+            Duration::from_secs(1),
+            "a zero budget must not turn the watcher into a busy loop"
+        );
     }
 }

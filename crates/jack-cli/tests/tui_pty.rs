@@ -7513,8 +7513,14 @@ fn accept_306_status_question_is_answered_mid_run() {
 
 /// #306 S2 (note 15455) — a child that stops making progress is FLAGGED as stalled and is never
 /// auto-cancelled. `JACK_STALL_SECS=2`; the child's final reply is held well past that.
+///
+/// #331: this row was `#[ignore]`d for two reasons, and both were in the row itself rather than in
+/// the product. (1) It waited for `"no activity for"` — a phrase no source file emits, so the wait
+/// could never match however well the watcher worked; the notice's real text is
+/// `teammate <id> stalled [cause=…]`. (2) It set a 2s budget against a watcher that polled on a
+/// fixed 15s cadence, so the flag could not be produced inside the test's window even with the
+/// right needle. [`crate::stall_watch::poll_for`] now clamps the cadence to the smaller budget.
 #[test]
-#[ignore = "no stalled notice after >2 s of child inactivity — tracker #331 (#306 S2)"]
 fn accept_306_stalled_child_is_flagged_not_cancelled() {
     let _serial = pty_lock();
     let held = Duration::from_secs(10);
@@ -7550,12 +7556,24 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
     let sess = boot_accept(
         &url,
         &home,
-        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_STALL_SECS", "2")],
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_STALL_SECS", "2"),
+            // #331: `mark_stalled` skips a child that has produced NO first chunk while it is still
+            // inside the TTFB budget (`waiting_for_first_byte`), and that budget defaults to 600s.
+            // The row only set the stall budget, so a slow first chunk on a loaded runner would
+            // suppress the flag for ten minutes and the row could not pass however right the
+            // watcher was. Both clocks are short here so the row measures the flag, not the queue.
+            ("JACK_TTFB_SECS", "2"),
+        ],
         &["--debug-file", debug_s.as_str()],
     );
     submit(&sess, "survey the parser and watch CI");
 
-    let flagged = sess.wait_until(|s| s.grid_text().contains("no activity for"));
+    // #331: the watcher's real notice text, and the TUI renders a `UiEvent::Notice` as
+    // `[note] <message>` (crates/jack-tui/src/tui.rs:5333). Grep for the part the watcher always
+    // emits — the word plus the cause label — not for a phrase that never existed.
+    let flagged = sess.wait_until(|s| s.grid_text().contains("stalled [cause="));
     let (served_a, served_b) = {
         let log = log.lock().unwrap();
         (log.child_served("child-a"), log.child_served("child-b"))
@@ -7570,9 +7588,13 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
         (1, 1),
         "a stalled child was auto-cancelled — stall flags, it never cancels (#306 S2)"
     );
+    // #331: the emitter (`interactive.rs`, the `stall_watch::spawn` closure) logs `notice.line()`
+    // verbatim, and that line reads `teammate <id> stalled [cause=...]: ...; idle Ns` — lowercase,
+    // no `[teammate]` prefix and no `Stalled` capital. Asserting those spellings tested nothing but
+    // the emitter's absence.
     let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
     assert!(
-        log_text.contains("[teammate]") && log_text.contains("Stalled"),
+        log_text.contains("stalled [cause=") && log_text.contains("teammate "),
         "the stall transition is absent from the --debug log; the flag has no measured cause"
     );
 }
