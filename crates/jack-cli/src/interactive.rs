@@ -1748,6 +1748,13 @@ pub async fn run_interactive(
                 let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<
                     Result<jack_core::RunResult, ProviderError>,
                 >();
+                // #435: one cancellation signal for this turn, shared by the driver and the turn
+                // thread — the same `CancelToken` the children poll. Cancelling it stops the lead's
+                // turn *inside* an in-flight model call, not only at the next loop boundary: the
+                // turn future is raced below, so a turn cycling model and tool calls (the live
+                // 12:07Z repro) ends promptly instead of being merely abandoned on screen.
+                let turn_cancel = jack_core::CancelToken::new();
+                let turn_cancel_thread = turn_cancel.clone();
                 // #229: live output. A PER-TURN channel carries the streamed `UiEvent`s; the
                 // observer the turn thread calls pushes onto it, and the loop drains it below so
                 // the reply renders as it arrives instead of all at once at the turn's end. The
@@ -1787,7 +1794,16 @@ pub async fn run_interactive(
                         .enable_all()
                         .build()
                     {
-                        Ok(rt) => rt.block_on(turn_agent.run_with(turn_history, Some(&observer))),
+                        // #435: hand THIS turn's token to the loop, which checks it synchronously
+                        // at the top of every round (and after each model call). A driver-side
+                        // `select!` race is not enough: the live transport's send/read blocks the
+                        // loop thread, so the select arm can be starved for the whole run — the
+                        // measured shape was a turn that kept issuing requests after Esc.
+                        Ok(rt) => rt.block_on(turn_agent.run_with_cancel(
+                            turn_history,
+                            Some(&observer),
+                            Some(turn_cancel_thread),
+                        )),
                         Err(err) => Err(ProviderError::Transport(format!("turn runtime: {err}"))),
                     };
                     // The receiver is dropped on cancel; a failed send is the expected, silent path.
@@ -1896,6 +1912,20 @@ pub async fn run_interactive(
                         }
                         ev = rx.recv() => match ev {
                             Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => {
+                                // #435: stop the lead's OWN turn on an interrupt. This is the
+                                // signal the turn thread is raced against, so a model call already
+                                // in flight is dropped now rather than running to completion in an
+                                // orphaned thread (which is what kept the 12:07Z turn cycling after
+                                // Esc). The children's tokens are cancelled below, through the same
+                                // registry primitive.
+                                //
+                                // Interrupt only: this arm also serves `Quit`/end-of-input, and on
+                                // those the EXIT PATH kills the live shell groups and counts them
+                                // (#396) — dropping the turn future first could retire a child the
+                                // exit path still has to find.
+                                if matches!(&ev, Some(InputEvent::Interrupt)) {
+                                    turn_cancel.cancel();
+                                }
                                 // Fail CLOSED if the session ends with a prompt unanswered, so the
                                 // blocked turn thread is released instead of leaked.
                                 if let Some(reply) = pending_ask.take() {

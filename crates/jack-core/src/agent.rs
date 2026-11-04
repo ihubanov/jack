@@ -1574,11 +1574,6 @@ impl Agent {
         self
     }
 
-    /// Whether a cancellation was requested for this child (#306 S2 / #371).
-    fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
-    }
-
     /// Arm the **dynmem fold** (#220, slice 2) with a recall source.
     ///
     /// Once armed, [`Self::stream_turn`] shapes the *request* history through the fold: when the
@@ -1929,6 +1924,29 @@ impl Agent {
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
+        self.run_with_impl(messages, observer, self.cancel.clone())
+            .await
+    }
+
+    /// #435: run with a caller-supplied **per-turn** cancellation token, checked synchronously in
+    /// the loop. A lead agent has no per-spawn token of its own, and a token on the shared agent
+    /// cannot be reset safely between turns — a later reset could revive a turn that is still
+    /// winding down. The interactive driver owns one token per turn and passes it here.
+    pub async fn run_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        observer: Option<&dyn TurnObserver>,
+        cancel: Option<CancelToken>,
+    ) -> Result<RunResult, ProviderError> {
+        self.run_with_impl(messages, observer, cancel).await
+    }
+
+    async fn run_with_impl(
+        &self,
+        messages: Vec<Message>,
+        observer: Option<&dyn TurnObserver>,
+        cancel: Option<CancelToken>,
+    ) -> Result<RunResult, ProviderError> {
         // The worker count the record reports is **this turn's** dispatches, not the session
         // total: snapshot before the run so an earlier turn's spawn cannot make every later turn
         // read as multi-step. `history_len` plays the same role for the transcript the capture
@@ -1940,7 +1958,9 @@ impl Agent {
         if let Some(phase) = &self.shadow_phase {
             phase.open();
         }
-        let mut result = self.run_with_inner(messages, observer).await;
+        let mut result = self
+            .run_with_inner(messages, observer, cancel.as_ref())
+            .await;
         // #433: say "the loop has stopped" HERE, before anything below it. Everything left in
         // this function is turn-end bookkeeping — and the §13 memory capture is a SYNCHRONOUS
         // call into the SAGE bridge. A live renderer must not keep claiming a running turn while
@@ -2046,6 +2066,7 @@ impl Agent {
         &self,
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
+        cancel: Option<&CancelToken>,
     ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
@@ -2179,7 +2200,7 @@ impl Agent {
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
-            if self.cancelled() {
+            if token_is_cancelled(cancel) {
                 return Ok(RunResult {
                     messages,
                     outcome: TurnOutcome::Aborted,
@@ -2252,36 +2273,58 @@ impl Agent {
             // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
-            let mut turn = match self
-                .stream_turn_with_retry(
-                    &messages,
-                    &advertised,
-                    selection.as_ref(),
-                    streamed,
-                    observer,
-                    &self.config.model,
+            let Some(primary) = self
+                .model_call_or_cancel(
+                    cancel,
+                    self.stream_turn_with_retry(
+                        &messages,
+                        &advertised,
+                        selection.as_ref(),
+                        streamed,
+                        observer,
+                        &self.config.model,
+                    ),
                 )
                 .await
-            {
+            else {
+                return Ok(aborted_result(messages, turns, last_turn));
+            };
+            let mut turn = match primary {
                 Ok(turn) => turn,
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
-                            self.stream_turn_with_retry(
-                                &messages,
-                                &advertised,
-                                selection.as_ref(),
-                                streamed,
-                                observer,
-                                fallback,
-                            )
-                            .await?
+                            let Some(fallback_call) = self
+                                .model_call_or_cancel(
+                                    cancel,
+                                    self.stream_turn_with_retry(
+                                        &messages,
+                                        &advertised,
+                                        selection.as_ref(),
+                                        streamed,
+                                        observer,
+                                        fallback,
+                                    ),
+                                )
+                                .await
+                            else {
+                                return Ok(aborted_result(messages, turns, last_turn));
+                            };
+                            fallback_call?
                         }
                         None => return Err(err),
                     }
                 }
                 Err(err) => return Err(err),
             };
+            // #480 / #435: a cancel that arrived while the request was in flight is honoured
+            // BEFORE the response is acted on. The live transport's send/read can block the loop
+            // thread, so the race above may never be polled; this synchronous check is the point
+            // that always runs once the call returns. Without it a cancelled child consumed a
+            // final-text reply and ended `EndTurn`, silently ignoring the stop.
+            if token_is_cancelled(cancel) {
+                return Ok(aborted_result(messages, turns, last_turn));
+            }
             turns += 1;
 
             // The streaming path can drop a tool call that the non-streaming path returns
@@ -2293,16 +2336,28 @@ impl Agent {
                 && tool_calls(&turn.blocks).is_empty()
             {
                 lost_streamed_call = true;
-                turn = self
-                    .stream_turn_with_retry(
-                        &messages,
-                        &advertised,
-                        selection.as_ref(),
-                        false,
-                        observer,
-                        &self.config.model,
+                let Some(recovered) = self
+                    .model_call_or_cancel(
+                        cancel,
+                        self.stream_turn_with_retry(
+                            &messages,
+                            &advertised,
+                            selection.as_ref(),
+                            false,
+                            observer,
+                            &self.config.model,
+                        ),
                     )
-                    .await?;
+                    .await
+                else {
+                    return Ok(aborted_result(messages, turns, last_turn));
+                };
+                turn = recovered?;
+                // Same post-call check as the primary arm: a cancel during the recovery request is
+                // honoured before the recovered turn ends the run.
+                if token_is_cancelled(cancel) {
+                    return Ok(aborted_result(messages, turns, last_turn));
+                }
                 turns += 1;
             }
 
@@ -2504,7 +2559,7 @@ impl Agent {
                 for (id, name, input) in calls {
                     // #306 S2: a cancel requested between calls stops the rest of this round. The
                     // skipped call still gets a `tool_result`, so every `tool_use` stays paired.
-                    if self.cancelled() {
+                    if token_is_cancelled(cancel) {
                         results.push(ContentBlock::ToolResult {
                             tool_use_id: id,
                             content: Value::String("cancelled".to_string()),
@@ -2545,6 +2600,7 @@ impl Agent {
                                         &input,
                                         selection.as_ref(),
                                         observer,
+                                        cancel,
                                         &mut hinted,
                                     )
                                     .await
@@ -2603,7 +2659,7 @@ impl Agent {
                 // next model call — the tool batch is part of the transcript it reads.
                 // #306 S2: the round is complete, so the transcript is valid — end `Aborted` now
                 // rather than asking the model again.
-                if self.cancelled() {
+                if token_is_cancelled(cancel) {
                     return Ok(RunResult {
                         messages,
                         outcome: TurnOutcome::Aborted,
@@ -2873,6 +2929,10 @@ impl Agent {
     /// [`dispatch::MAX_REFUSALS`] the gate **fails open**: the next call executes, the directive
     /// is cleared, and the observer gets a plain-language notice. A successful hand-off stands the
     /// directive down permanently for this turn.
+    // The eighth parameter is the run's cancellation token (#480 / #435): it is per-run, not a
+    // field, so the lead can supply its own turn token. Several adjacent gates already take the
+    // same shape; bundling them into a struct would obscure more than it hides.
+    #[allow(clippy::too_many_arguments)]
     async fn run_tool_guarded(
         &self,
         id: &str,
@@ -2880,6 +2940,7 @@ impl Agent {
         input: &Value,
         selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
+        cancel: Option<&CancelToken>,
         hinted: &mut std::collections::HashMap<String, u32>,
     ) -> ToolOutput {
         // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
@@ -2974,8 +3035,8 @@ impl Agent {
         // the child stops before the tool's next step instead of running it to completion and only
         // then noticing the flag. A cancel seen before the call is refused here, so the two arms
         // (before, during) both produce the same paired `cancelled` result.
-        let out = self.run_tool_cancellable(id, name, input).await;
-        if out.is_error && self.cancelled() {
+        let out = self.run_tool_cancellable(id, name, input, cancel).await;
+        if out.is_error && token_is_cancelled(cancel) {
             // A cancelled call is not a hand-off and must not teach the selector anything.
             return out;
         }
@@ -2995,8 +3056,14 @@ impl Agent {
     /// race first: the tool's future is dropped, so a call that would have written after this point
     /// never reaches its next step. The synthesized result keeps every `tool_use` paired, which is
     /// what lets the round end `Aborted` with a valid transcript.
-    async fn run_tool_cancellable(&self, id: &str, name: &str, input: &Value) -> ToolOutput {
-        let Some(token) = &self.cancel else {
+    async fn run_tool_cancellable(
+        &self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        cancel: Option<&CancelToken>,
+    ) -> ToolOutput {
+        let Some(token) = cancel else {
             return self.runner.run(id, name, input).await;
         };
         if token.is_cancelled() {
@@ -3109,6 +3176,35 @@ impl Agent {
                 tool_started: false,
             })?;
         drive(stream, observer).await
+    }
+
+    /// #480 / #435: race one logical model call against this child's cancellation token, so a
+    /// cancel reaches a request **already in flight** and not only the next loop boundary.
+    ///
+    /// #371 raced the *tool* call against the token, but a model request had no such race: a
+    /// child wedged in a silent model call could only be stopped when that call returned, which a
+    /// wedged request never does. That is the rescue-#2 shape (#480): the lead waited on helpers
+    /// whose tool counts had frozen, and Ctrl-K set the flag while the request kept running.
+    ///
+    /// `None` means the token fired first: the caller must end the turn [`TurnOutcome::Aborted`]
+    /// (the transcript is a complete round, so nothing is left unpaired) rather than wait.
+    async fn model_call_or_cancel<F>(
+        &self,
+        cancel: Option<&CancelToken>,
+        call: F,
+    ) -> Option<Result<jack_provider::AssistantTurn, ProviderError>>
+    where
+        F: std::future::Future<Output = Result<jack_provider::AssistantTurn, ProviderError>>,
+    {
+        let Some(token) = cancel else {
+            return Some(call.await);
+        };
+        let cancelled = token.cancelled();
+        futures_util::pin_mut!(call, cancelled);
+        match futures_util::future::select(call, cancelled).await {
+            futures_util::future::Either::Left((result, _)) => Some(result),
+            futures_util::future::Either::Right(((), _)) => None,
+        }
     }
 
     /// One model call with **bounded same-model retry** on transient gateway failures (#290,
@@ -5757,6 +5853,27 @@ fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     }
     let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
     Some((text, machine_delivered))
+}
+
+/// Whether a cancellation was requested for this run (#306 S2 / #371 / #435). The token is a
+/// per-run parameter rather than a field read, so the interactive lead can supply its own per-turn
+/// token without sharing one across turns.
+fn token_is_cancelled(cancel: Option<&CancelToken>) -> bool {
+    cancel.is_some_and(CancelToken::is_cancelled)
+}
+
+/// The run result a cancel produces (#480 / #435): the loop stops [`TurnOutcome::Aborted`] with
+/// the transcript it already holds. The same shape the between-calls check returns, so a cancel
+/// that lands mid-model-call and one that lands at the loop top are indistinguishable downstream.
+fn aborted_result(messages: Vec<Message>, turns: u32, last_turn: LastTurnFacts) -> RunResult {
+    RunResult {
+        messages,
+        outcome: TurnOutcome::Aborted,
+        turns,
+        verified: false,
+        last_turn,
+        nudge_error: None,
+    }
 }
 
 /// The `tool_result` a cancelled call returns (#371): paired with its `tool_use` like any skipped

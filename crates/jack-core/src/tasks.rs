@@ -917,7 +917,9 @@ impl TaskRegistry {
         now: Instant,
     ) -> Vec<(String, u64, StallCause)> {
         // Snapshot the clocks before taking the entries lock: `register` takes clocks before
-        // entries, so the reverse order here would be a lock-order inversion.
+        // entries, so the reverse order here would be a lock-order inversion. The cancel tokens
+        // are snapshotted the same way: a cancel is a reason for silence, never a stall.
+        let cancels: HashMap<String, CancelToken> = self.cancels.lock_ok().clone();
         let clocks: HashMap<String, Arc<ProgressClock>> = self.clocks.lock_ok().clone();
         let mut transitions = Vec::new();
         let mut entries = self.entries.lock_ok();
@@ -926,6 +928,16 @@ impl TaskRegistry {
             // settled one has already stopped its model loop (#462) — its silence is the §13
             // memory capture winding up, not a wedge, so neither may be flagged.
             if entry.status != TaskStatus::Running {
+                continue;
+            }
+            // #480: a child whose cancellation was requested is winding DOWN, not stalled. Its
+            // silence is the cancel taking effect, and reporting it as "no progress" would name
+            // the user's own keystroke as a defect. Finish suppresses by terminal status; this
+            // covers the window before the loop observes its token.
+            if cancels
+                .get(&entry.id)
+                .is_some_and(CancelToken::is_cancelled)
+            {
                 continue;
             }
             let clock = clocks.get(&entry.id);
@@ -1707,6 +1719,44 @@ mod tests {
         registry.note_activity("slow", "Bash cargo test");
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Running);
         assert_eq!(registry.snapshot()[0].activity, "Bash cargo test");
+    }
+
+    /// #480: a cancel is a reason for silence, not a stall. A child whose token has fired is
+    /// winding DOWN, so the predicate must not name the user's own stop as "no progress". Finish
+    /// suppresses by terminal status; this covers the window before the loop observes its token.
+    #[test]
+    fn a_cancelled_child_is_not_reported_as_stalled() {
+        let registry = TaskRegistry::new();
+        let started = Instant::now();
+        let mut task = entry("stopping", "watch CI", true);
+        task.started_at = Some(started);
+        task.last_activity_at = Some(started);
+        let id = registry.register(task);
+        assert!(registry.cancel(&id));
+        assert!(
+            registry
+                .mark_stalled(
+                    Duration::from_secs(300),
+                    Duration::from_secs(600),
+                    started + Duration::from_secs(301),
+                )
+                .is_empty(),
+            "a cancelled child is winding down, not stalled"
+        );
+
+        // Control: the same clocks on a child that was NOT cancelled is still flagged, so the
+        // cancel check cannot have made the predicate vacuous.
+        let live = registry.register(entry("working", "watch CI", true));
+        registry.entries.lock_ok()[1].last_activity_at = Some(started);
+        assert_eq!(
+            registry.mark_stalled(
+                Duration::from_secs(300),
+                Duration::from_secs(600),
+                started + Duration::from_secs(301),
+            ),
+            vec![(live, 301, StallCause::NoFirstChunk)],
+            "the live child must still be flagged"
+        );
     }
 
     /// An instant `secs` after the process epoch the progress clocks count from.
