@@ -251,7 +251,8 @@ impl EmbedProbe for HttpProbe {
                 format!("Bearer {}", key.expose()),
             ));
         }
-        let response = http::request_timeout(&candidate.url, "POST", &headers, &body, self.timeout)?;
+        let response =
+            http::request_timeout(&candidate.url, "POST", &headers, &body, self.timeout)?;
         if response.status != 200 {
             return Err(format!("HTTP {}", response.status));
         }

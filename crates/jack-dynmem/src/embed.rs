@@ -271,10 +271,17 @@ mod tests {
             "gte-Qwen2-1.5B-instruct-Q8_0",
             " gte-Qwen2-1.5B-instruct ",
         ] {
-            assert_eq!(canonical_namespace(spelling), CANONICAL_GTE_NAMESPACE, "{spelling}");
+            assert_eq!(
+                canonical_namespace(spelling),
+                CANONICAL_GTE_NAMESPACE,
+                "{spelling}"
+            );
         }
         // A genuinely different embedding space is NOT merged, and no org is silently dropped.
-        assert_eq!(canonical_namespace("bge-small-en-v1.5"), "bge-small-en-v1.5");
+        assert_eq!(
+            canonical_namespace("bge-small-en-v1.5"),
+            "bge-small-en-v1.5"
+        );
         assert_eq!(
             canonical_namespace("Alibaba-NLP/gte-Qwen2-7B-instruct"),
             "gte-Qwen2-7B-instruct"

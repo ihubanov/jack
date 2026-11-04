@@ -1853,8 +1853,9 @@ fn start_embed() -> Option<serde_json::Value> {
     // function emits is redacted by construction — the report and sentinel carry the tier, URL and
     // skip reasons only.
     let remote = jack_sage::configured_embed_target().map(|(url, model)| {
-        Candidate::new(EmbedTier::Remote, url, model)
-            .with_api_key(jack_config::Secret::from_env(jack_config::EMBED_API_KEY_KEYS))
+        Candidate::new(EmbedTier::Remote, url, model).with_api_key(jack_config::Secret::from_env(
+            jack_config::EMBED_API_KEY_KEYS,
+        ))
     });
     match start_tiered(remote, &HttpProbe::default()) {
         Ok(tier) => {
@@ -1918,7 +1919,9 @@ fn start_embed() -> Option<serde_json::Value> {
 /// here (`embed_record`/`start_embed` hold it as a [`jack_config::Secret`]).
 fn embed_notice_for(tier: &str, url: &str, report: &str) -> Option<String> {
     (tier == "remote").then(|| {
-        format!("Jack: embedding tier {tier} at {url} — the local embedder is the fallback ({report})")
+        format!(
+            "Jack: embedding tier {tier} at {url} — the local embedder is the fallback ({report})"
+        )
     })
 }
 
