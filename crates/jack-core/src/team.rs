@@ -280,7 +280,9 @@ impl TeamFileLock {
                 &LOCK
             }
             Ok(Self {
-                _guard: fallback().lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                _guard: fallback()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
             })
         }
     }
@@ -797,7 +799,9 @@ mod tests {
             handle.join().expect("appender thread");
         }
 
-        let entries = inbox.read(DEFAULT_TEAM, "lead").expect("the file still parses");
+        let entries = inbox
+            .read(DEFAULT_TEAM, "lead")
+            .expect("the file still parses");
         assert_eq!(
             entries.len(),
             THREADS * PER_THREAD,
@@ -806,7 +810,11 @@ mod tests {
         let mut texts: Vec<String> = entries.iter().map(|entry| entry.text.clone()).collect();
         texts.sort();
         texts.dedup();
-        assert_eq!(texts.len(), THREADS * PER_THREAD, "no entry may be duplicated");
+        assert_eq!(
+            texts.len(),
+            THREADS * PER_THREAD,
+            "no entry may be duplicated"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -861,7 +869,9 @@ mod tests {
             thread.join().expect("appender thread");
         }
 
-        let entries = inbox.read(DEFAULT_TEAM, "lead").expect("the file still parses");
+        let entries = inbox
+            .read(DEFAULT_TEAM, "lead")
+            .expect("the file still parses");
         assert_eq!(
             entries.len(),
             CHILDREN * PER_CHILD + THREADS * PER_THREAD,
