@@ -1047,10 +1047,7 @@ mod tests {
         );
 
         // Re-running moves nothing: the noisy rows are already `dropped`.
-        assert!(
-            store.retire_lifecycle_noise().unwrap().is_empty(),
-            "the cleanup is idempotent"
-        );
+        assert!(store.retire_lifecycle_noise().unwrap().is_empty(), "the cleanup is idempotent");
     }
 
     /// The noise predicate matches the two auto-generated shapes on their prefix only.
