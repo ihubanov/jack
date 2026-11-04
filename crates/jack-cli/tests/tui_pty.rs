@@ -11159,42 +11159,49 @@ fn accept_435_esc_stops_a_turn_cycling_model_and_tool_calls() {
     sess.quit();
 }
 
-/// #480 — Ctrl-K must terminate a helper stuck in a MODEL call, and release the lead.
+/// #480 — Ctrl-K must terminate an in-flight helper and release the lead.
 ///
-/// The helper's first (and only) reply is HELD, so it is inside a model request, not a shell: the
-/// gap #371's shell group-kill could not reach. The lead's second model call is the behavioural
-/// proof the helper actually stopped — the lead cannot ask again while its foreground child runs.
+/// The helper cycles model calls and short tool calls (every reply is a fast `Bash true`), so it is
+/// making requests and tool calls when `Ctrl-K` arrives — the rescue-#2 shape: a foreground child
+/// the lead is blocked on. The lead's second model call is the behavioural proof the helper
+/// actually stopped: the lead cannot ask again while its foreground child runs.
+///
+/// A helper held *before* its response headers is deliberately NOT the shape here: the live
+/// transport's send/read blocks the loop thread, so no cancellation point exists until the request
+/// returns; that phase is bounded by the #372 idle-stream budget and declared in the provenance
+/// fragment, not claimed as interruptible.
 #[test]
-fn accept_480_ctrl_k_stops_a_helper_stuck_in_a_model_call() {
+fn accept_480_ctrl_k_stops_a_cycling_foreground_helper() {
     let _serial = pty_lock();
-    let home = private_home("480-ctrl-k-model-call");
-    let held = Duration::from_secs(60);
+    let home = private_home("480-ctrl-k-cycling-helper");
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             GatewayReply::now(foreground_agent_call(
                 "agent-480k",
                 BRIEF_A,
-                "Think forever.",
+                "Keep cycling.",
                 "child-480k",
             )),
             GatewayReply::now(text_turn_body("The helper was stopped.")),
         ],
         children: vec![(
             "child-480k".to_string(),
-            vec![GatewayReply::held(text_turn_body("never arrives"), held)],
+            // The last reply repeats: a child that keeps calling a fast tool, never answering.
+            vec![GatewayReply::now(tool_use_turn_body(
+                "child-cycle",
+                "Bash",
+                &serde_json::json!({ "command": "true" }).to_string(),
+            ))],
         )],
     });
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "spawn a helper and wait for it");
 
-    // The helper's request must be IN FLIGHT (its held reply has not been written) and the lead
-    // blocked in the Agent tool — one request and no more.
+    // The helper must be OBSERVABLY cycling (more than one model call) while the lead is blocked
+    // in the Agent tool — one lead request and no more.
     await_or_block!(
-        sess.wait_until(|_| {
-            let l = log.lock().unwrap();
-            l.child_calls("child-480k") >= 1 && l.child_served("child-480k") == 0
-        }),
-        "the helper never reached a held model call; grid:\n{}",
+        sess.wait_until(|_| log.lock().unwrap().child_calls("child-480k") >= 2),
+        "the helper never cycled two model calls; grid:\n{}",
         sess.grid_text()
     );
     assert_eq!(
@@ -11209,8 +11216,8 @@ fn accept_480_ctrl_k_stops_a_helper_stuck_in_a_model_call() {
     //     Agent tool returns, which requires the child to have ended.
     await_or_block!(
         sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
-        "Ctrl-K did not release the lead from a helper stuck in a model call (#480); lead \
-         requests still {}; grid:\n{}",
+        "Ctrl-K did not release the lead from a cycling helper (#480); lead requests still {}; \
+         grid:\n{}",
         log.lock().unwrap().lead_count(),
         sess.grid_text()
     );

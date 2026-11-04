@@ -1794,25 +1794,22 @@ pub async fn run_interactive(
                         .enable_all()
                         .build()
                     {
-                        Ok(rt) => rt.block_on(async {
-                            // #435: race the whole turn against this turn's token. A cancel drops
-                            // the turn future at its current await point — an in-flight model
-                            // call included — instead of waiting for it to return. `None` means
-                            // the driver cancelled; it has already committed the cancelled-turn
-                            // marker, so this thread sends nothing and simply ends.
-                            tokio::select! {
-                                r = turn_agent.run_with(turn_history, Some(&observer)) => Some(r),
-                                _ = turn_cancel_thread.cancelled() => None,
-                            }
-                        }),
-                        Err(err) => Some(Err(ProviderError::Transport(format!(
+                        // #435: hand THIS turn's token to the loop, which checks it synchronously
+                        // at the top of every round (and after each model call). A driver-side
+                        // `select!` race is not enough: the live transport's send/read blocks the
+                        // loop thread, so the select arm can be starved for the whole run — the
+                        // measured shape was a turn that kept issuing requests after Esc.
+                        Ok(rt) => Ok(rt.block_on(turn_agent.run_with_cancel(
+                            turn_history,
+                            Some(&observer),
+                            Some(turn_cancel_thread),
+                        ))),
+                        Err(err) => Err(ProviderError::Transport(format!(
                             "turn runtime: {err}"
-                        )))),
+                        ))),
                     };
                     // The receiver is dropped on cancel; a failed send is the expected, silent path.
-                    if let Some(result) = result {
-                        let _ = done_tx.send(result);
-                    }
+                    let _ = done_tx.send(result);
                 });
 
                 // Whether this turn streamed anything live. If it did, the live path already
