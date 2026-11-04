@@ -353,6 +353,10 @@
           "path": "crates/jack-sandbox/src/egress.rs"
         },
         {
+          "name": "JACK_EMBED_API_KEY",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_EMBED_DOWN",
           "path": "crates/jack-sage/src/wire.rs"
         },
