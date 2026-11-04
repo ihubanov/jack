@@ -262,6 +262,17 @@ mod tests {
             canonical_namespace("Alibaba-NLP/gte-Qwen2-7B-instruct"),
             "gte-Qwen2-7B-instruct"
         );
+        // A different fine-tune whose name merely BEGINS with the canonical one is its own space:
+        // only a dash-separated tag (a quantization) is the same space. Merging it would score
+        // incomparable vectors — the silent corruption #227 exists to refuse.
+        assert_eq!(
+            canonical_namespace("gte-Qwen2-1.5B-instruct-v2-chat"),
+            "gte-Qwen2-1.5B-instruct-v2-chat"
+        );
+        assert_eq!(
+            canonical_namespace("org/gte-Qwen2-1.5B-instructual"),
+            "gte-Qwen2-1.5B-instructual"
+        );
         assert_eq!(canonical_namespace(""), "");
     }
 

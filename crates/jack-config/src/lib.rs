@@ -184,11 +184,19 @@ pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
 ///
 /// Every other model is its own namespace, verbatim: this table is the measured-interchangeability
 /// list, not a guess, and an unlisted model must never be silently merged with another space.
+///
+/// The tag must be separated by a **dash** (`gte-Qwen2-1.5B-instruct-Q8_0`), never a bare prefix:
+/// a different fine-tune whose name merely begins with this one is a DIFFERENT space, and merging
+/// it would score incomparable vectors instead of splitting them — the silent corruption #227
+/// refuses to persist. A split is loud; a wrong merge is not.
 #[must_use]
 pub fn canonical_namespace(model: &str) -> String {
     let model = model.trim();
     let stem = model.rsplit('/').next().unwrap_or(model);
-    if stem.starts_with(CANONICAL_GTE_NAMESPACE) {
+    let is_quantized_variant = stem
+        .strip_prefix(CANONICAL_GTE_NAMESPACE)
+        .is_some_and(|tag| tag.starts_with('-') && tag.len() > 1);
+    if stem == CANONICAL_GTE_NAMESPACE || is_quantized_variant {
         return CANONICAL_GTE_NAMESPACE.to_string();
     }
     stem.to_string()
