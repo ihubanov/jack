@@ -42,9 +42,9 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
