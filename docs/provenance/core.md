@@ -1598,6 +1598,17 @@ quiet window; a user prompt is instead delivered at the *next turn* (drain-at-tu
 no latency to a normal single submit. A mid-turn arrival is coalesced either by the running turn's
 fold (`peek_queued_prompts`) or, if the turn ended first, by the next turn's drain.
 
+# Provenance — core — #473: a `--debug` sink that stops writing must say so
+
+The observation is of **Jack's own** `--debug` sink, not reference behaviour: the reference is
+pinned only for the startup failure (`docs/spec/core/observation-sweep-noninteractive.md` §3,
+#165), which is unchanged. This row records the mid-session failure mode the 2026-11-04 dogfood
+silence exposed, and the fix that makes the silence self-explaining.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-04 | **A mid-session sink write failure was silent.** `FileSink::log` swallowed the `io::Error` by contract ("never fatal"), so ENOSPC/EACCES/ENOENT dropped every later line while the process lived and turns kept completing — the log simply stopped. Reproduced in-crate with a **directory at the log path** (`EISDIR` on append): before the change, `log("dropped")` returned with nothing written and no signal; after it, the first failure is latched and one breadcrumb is written beside the log (`<log>.error`), and the interactive driver shows one `--debug log is NOT being written (<path>: <err>)` notice at the turn boundary. Later failures neither replace the latched cause nor repeat the breadcrumb. | In-crate test `crates/jack-cli/src/debug.rs::a_write_failure_leaves_a_breadcrumb_beside_the_log` (EISDIR path, reads the breadcrumb back) plus `crates/jack-provider/src/debug.rs::a_write_failure_is_latched_once_and_only_the_first_is_kept` (pure latch). The live incidents were read, not re-run: `~/.jack/debug/jack-3277016.txt` (last line `11:35:46Z`) and `jack-4110347.txt` (`15:11:51Z`) both end on the verified turn-end memory line, the matching session `.jsonl` has no turn-end record after it, and the second process's `.reports.ndjson` was still being appended 12 min later — a live process whose writes had stopped, which the sink could not name. | — (Jack's own `--debug` contract; the observed startup case is §3 #165) | `crates/jack-cli/src/debug.rs`, `crates/jack-provider/src/debug.rs` unit tests |
+
 # Provenance — core — #479 tasks are real work, and lifecycle noise stops
 
 **Provenance class: `own design` (no reference source).** #479 is the operator's follow-up to
