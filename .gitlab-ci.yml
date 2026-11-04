@@ -723,6 +723,42 @@ clean-room-guard-selftest:
       fi
       echo "ok: every jack-dev hook script is mode 100755 in git"
 
+# no-local-build self-test (#481). The hook DENIES local compiles/tests/formats on the operator's
+# power-capped laptop. On 2026-11-04 (#431 acceptance, #460) it denied a COMMIT whose message
+# merely contained the words: `rust_runner` split the command line on every newline with a blind
+# `tr`, so a newline inside a quoted `-m` message or a `-F -` heredoc body read as a new command
+# boundary, and a message line starting with `cargo`/`rustfmt` landed in command position. Lanes
+# then reworded good messages to get past their own guard — a deny that fires on prose is not a
+# guard, it teaches agents to dodge it.
+#
+# Nothing ran this self-test before, so the hook could rot silently in BOTH directions: too lax
+# (a real build allowed) or too strict (prose denied). The rows pin both. The `allow` rows are the
+# #481 fix; the `deny` rows are the negative control proving it was not a blanket allow — a real
+# newline, a separator after a closing quote, and a nested `bash -c` string must all still catch.
+no-local-build-selftest:
+  cache: { key: "no-local-build-selftest", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes:
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
+  script:
+    - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh --self-test
+    # The self-test PARSES the deny payload, so a syntactically broken hook would not merely fail a
+    # row — it would emit something Claude Code ignores and the command would RUN. Assert the hook
+    # still returns a parseable verdict for a real deny, driven through the same stdin path the
+    # hook event uses, not by calling `check` directly.
+    - out=$(printf '{"tool_input":{"command":"cargo test"}}' | bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh)
+    - verdict=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["permissionDecision"])' 2>/dev/null || echo unparseable)
+    - |
+      if [ "$verdict" != "deny" ]; then
+        echo "FAIL: a real 'cargo test' payload got verdict '$verdict' via the stdin path — Claude Code ignores an unparseable payload and the build would RUN." >&2
+        exit 1
+      fi
+      echo "ok: the stdin payload path still returns a parseable deny for cargo test"
+
 # bundle-install-gate (#269/#271) self-test, incl. the #82 fail-clean arm. The LIVE gate consumes
 # a built artifact and is hand-run against one; CI EXECUTES `--self-test`, which drives every
 # class on fixtures AND the #82 fail-clean arms against the SHIPPED install.sh: an

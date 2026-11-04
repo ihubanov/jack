@@ -164,7 +164,7 @@ segment_hit() {
       k=1
       while [ "$k" -lt "$n" ]; do
         case "${ws[k]}" in
-          -c|-[a-z]*c) rust_runner "${ws[*]:$((k + 1))}"; return $? ;;
+          -c|-[a-z]*c) rust_runner "$(unquote_nested "${ws[@]:$((k + 1))}")"; return $? ;;
           -*) k=$((k + 1)) ;;
           # `bash ops/release.sh` names the build script as the interpreter's own argument.
           # The `return` is load-bearing: without it this arm neither advances k nor breaks, so
@@ -182,6 +182,136 @@ segment_hit() {
   esac
 }
 
+# Split the command line into SEGMENTS, one per REAL separator: `;`, `&&`, `||`, `|`, and an
+# unquoted newline. Quoting and heredoc bodies are honoured, because a newline inside "…"/'…' or
+# between `<<'EOF'` and its terminator is DATA, not a new command.
+#
+# 2026-11-04 (#481): the split was a blind `tr ';&|\n' '\n\n\n\n'`, so EVERY newline was a
+# boundary — including the ones inside a quoted `-m` message and a `-F -` heredoc body. A
+# multi-line commit message whose line began with `cargo`/`rustfmt` therefore reached
+# `segment_hit` in command position and was DENIED, and lanes reworded good messages to get past
+# it. A deny that fires on prose is not a guard, it is noise that teaches agents to dodge it.
+#
+# Newlines INSIDE a surviving segment become spaces, so the one-segment-per-line reader below can
+# never re-split at the very newline this function just proved was quoted.
+#
+# If python3 is unavailable the OLD blind split is the fallback: over-splitting only ever makes
+# this deny hook stricter, which is the safe direction to fail.
+split_segments() {
+  local out rc
+  # A QUOTED heredoc: the shell passes the body through verbatim, so the scanner can use any
+  # character it likes without fighting the hook's own quoting.
+  out="$(python3 - "$1" 2>/dev/null <<'PYEOF'
+import sys
+s = sys.argv[1]
+DQ = chr(34); SQ = chr(39); BS = chr(92); NL = chr(10)
+out = []
+cur = []
+pending = []
+i = 0
+n = len(s)
+q = None
+while i < n:
+    c = s[i]
+    if q is not None:
+        cur.append(c)
+        if c == BS and q == DQ and i + 1 < n:
+            cur.append(s[i+1]); i += 2; continue
+        if c == q:
+            q = None
+        i += 1
+        continue
+    if c == BS and i + 1 < n:
+        cur.append(c); cur.append(s[i+1]); i += 2; continue
+    if c == DQ or c == SQ:
+        q = c; cur.append(c); i += 1; continue
+    if s[i:i+3] == chr(60)*3:
+        cur.append(s[i:i+3]); i += 3; continue
+    if s[i:i+2] == chr(60)*2:
+        j = i + 2
+        strip_tabs = False
+        if j < n and s[j] == chr(45):
+            strip_tabs = True; j += 1
+        while j < n and s[j] in " " + chr(9):
+            j += 1
+        if j < n and (s[j] == DQ or s[j] == SQ):
+            d = s[j]; k = j + 1; buf = []
+            while k < n and s[k] != d:
+                buf.append(s[k]); k += 1
+            delim = "".join(buf); j = k + 1 if k < n else n
+        else:
+            k = j
+            while k < n and (not s[k].isspace()) and s[k] not in chr(59) + chr(38) + chr(124) + chr(60) + chr(62) + chr(40) + chr(41):
+                k += 1
+            delim = s[j:k]; j = k
+        cur.append(s[i:j])
+        if delim != "":
+            pending.append((delim, strip_tabs))
+        i = j
+        continue
+    if c == chr(59) or c == chr(38) or c == chr(124):
+        out.append("".join(cur)); cur = []
+        if s[i:i+2] == chr(38)*2 or s[i:i+2] == chr(124)*2:
+            i += 2
+        else:
+            i += 1
+        continue
+    if c == NL:
+        out.append("".join(cur)); cur = []
+        i += 1
+        for delim, strip_tabs in pending:
+            while i < n:
+                nl = s.find(NL, i)
+                if nl == -1:
+                    line = s[i:]; i = n
+                else:
+                    line = s[i:nl]; i = nl + 1
+                cand = line.lstrip(chr(9)) if strip_tabs else line
+                if cand == delim:
+                    break
+        pending = []
+        continue
+    cur.append(c); i += 1
+out.append("".join(cur))
+if q is not None:
+    # An unbalanced quote means this scan cannot be trusted: everything after it would be read as
+    # one quoted blob, which is exactly how a real `cargo test` could HIDE. Fail closed by exiting
+    # non-zero so the caller uses the conservative blind split instead.
+    raise SystemExit(1)
+res = [x.replace(NL, " ") for x in out if x.strip() != ""]
+if res:
+    sys.stdout.write(NL.join(res) + NL)
+PYEOF
+)"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    # The trailing NL is load-bearing: `$(...)` strips it, and `while IFS= read -r seg` DROPS a
+    # final line that has no terminator. Without this newline the LAST segment is never scanned —
+    # which is exactly how `echo "x"⏎rustfmt src/main.rs` slipped through as an allow.
+    printf '%s\n' "$out"
+  else
+    # Fail CLOSED: the blind split below never splits inside a string, so it can only over-split,
+    # which makes this deny hook stricter. A scanner that cannot be trusted must not be permissive.
+    printf '%s\n' "$1" | tr ';&|\n' '\n\n\n\n'
+  fi
+}
+
+# The nested code a `sh -c` string carried, with the OUTER level of quoting removed.
+#
+# `bash -c 'cd build && make'` arrives as ONE word — `'cd build && make'` — because the splitter
+# now honours the quotes (#481). The quotes are the OUTER shell's wrappers, not part of the code,
+# so re-splitting the wrapped text would see a quoted `&&` and never reach the `make` inside it.
+# Strip exactly one matching outer pair, then let rust_runner re-parse the code itself.
+unquote_nested() {
+  local s="$*"
+  if [ "${#s}" -ge 2 ]; then
+    case "$s" in
+      \'*\'|\"*\") s="${s:1:${#s}-2}" ;;
+    esac
+  fi
+  printf '%s' "$s"
+}
+
 # Print the offending runner for any segment of the command line, else nothing.
 rust_runner() {
   local cmd="$1" seg hit
@@ -190,7 +320,7 @@ rust_runner() {
     [ -n "${seg//[[:space:]]/}" ] || continue
     IFS=$' \t' read -r -a ws <<< "$seg" || continue
     if hit="$(segment_hit "${ws[@]}")"; then printf '%s' "$hit"; return 0; fi
-  done < <(printf '%s\n' "$cmd" | tr ';&|\n' '\n\n\n\n')
+  done < <(split_segments "$cmd")
   return 1
 }
 
@@ -283,6 +413,21 @@ print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "de
   t "bare cargo prints help"         allow "cargo"
   t "reading the word cargo"         allow "grep -rn 'cargo test' docs/"
   t "a commit message about cargo"   allow "git commit -m 'never run cargo test locally'"
+  # --- the #481 rows: a newline inside a quote or a heredoc body is DATA, not a boundary -------
+  # These are the two shapes that were DENIED in the #431 acceptance run (#460), where the whole
+  # point of the command was to avoid running anything: the message merely described the fix.
+  t "a quoted -m body with a newline before rustfmt" allow "$(printf 'git commit -m "Relates to #460: style fix\n\nrustfmt patch applied from job 167390"')"
+  t "a quoted -m body whose line starts with cargo"  allow "$(printf 'git commit -m "chore: notes\ncargo test was never run here"')"
+  t "a heredoc body naming rustfmt"  allow "$(printf "git commit -F - <<'EOF'\nRelates to #460: style fix\n\nrustfmt reordered the test module.\nEOF")"
+  t "a heredoc body naming cargo"    allow "$(printf "git commit -F - <<'EOF'\nchore: explain the rule\ncargo build never runs on this laptop\nEOF")"
+  t "a double-quoted heredoc body naming rustfmt" allow "$(printf 'git commit -F - <<EOF\nnote: rustfmt\nEOF')"
+  # ...and the split must still happen for a REAL separator, or the fix would be a blanket allow.
+  t "a real newline still splits"    allow "$(printf 'echo "x"\n')"
+  t "rustfmt on a real newline"      deny  "$(printf 'echo "x"\nrustfmt src/main.rs')"
+  t "cargo test on a real newline"   deny  "$(printf 'git status\ncargo test')"
+  t "rustfmt after a quoted string"  deny  "$(printf 'echo "a\nb"\nrustfmt --check src/lib.rs')"
+  t "rustfmt after a heredoc closes" deny  "$(printf "cat <<'EOF'\nhello\nEOF\nrustfmt src/main.rs")"
+  t "cargo test after a heredoc closes" deny "$(printf "cat <<'EOF'\ncargo test\nEOF\ncargo test")"
   t "an ordinary command"            allow "git status"
   t "the word release in a message"  allow "git commit -m 'prep release notes'"
   t "release.sh as an argument"      allow "git log -- ops/release.sh"
