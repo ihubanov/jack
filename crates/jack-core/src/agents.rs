@@ -3642,6 +3642,7 @@ mod tests {
             handle: handle.clone(),
             report: "the bug is on line 7".into(),
             is_error: false,
+            terminal: true,
         });
 
         // The lead's NEXT turn folds the report in with NO user prompt naming the teammate.
@@ -3721,6 +3722,7 @@ mod tests {
                     handle: job.handle,
                     report: report.clone(),
                     is_error,
+                    terminal: true,
                 });
                 let _ = done.send(report);
             });

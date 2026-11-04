@@ -630,9 +630,11 @@ const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 /// them), and no wall-clock timeout applies (`timeout` is a wait bound, and the point of the flag
 /// is not to wait).
 ///
-/// The job ends when its direct shell exits: its process group is taken down with it, the same
-/// policy a foreground call applies to a descendant that inherited its pipes (#396), so a `cmd &`
-/// inside a background job cannot outlive the report that says the job finished.
+/// The job ends when its whole **process group** has exited, not when the direct shell does
+/// (#463): a command may fork the real work (`( loop ) &`, `nohup ... &`) and the launcher shell
+/// can exit first. Reporting at that exit announced completion while the live child still held its
+/// output, and the group kill that followed destroyed it. The supervisor now waits for the group
+/// to drain and reads the output then; `TaskStop` (which signals the group) still ends it early.
 #[cfg(unix)]
 fn spawn_background(
     command: &str,
@@ -715,8 +717,17 @@ fn spawn_background(
     let job_command = command.to_string();
     let job_path = output_path.clone();
     std::thread::spawn(move || {
+        // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
+        // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
+        // on that direct-shell exit reported a running job as done with an empty log, because the
+        // live child still held its output in userspace — and the SIGKILL of the group that
+        // followed destroyed that output. Wait for every member of the group to leave the RUNNING
+        // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
+        // signals the group, and this poll then sees it empty.
         let exit_code = child.wait().ok().and_then(|status| status.code());
-        kill_group(group);
+        while group_has_live_member(group) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         live_groups()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1595,6 +1606,91 @@ mod tests {
         );
         assert!(!done[0].is_error());
         let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #463: the job is the whole process tree, not the launcher shell.
+    ///
+    /// `$SHELL -c "( loop ) &"` forks the real work and exits at once. Completion used to fire on
+    /// that direct-shell exit: it killed the group, so the loop's output — still buffered in the
+    /// live child — was lost and the lead was told a job it had started had "finished" with an
+    /// empty log while the loop was only just beginning. The completion must wait for every
+    /// process in the group to leave the running state, then read what they wrote.
+    ///
+    /// The loop CANNOT reach its exit on its own: it waits for `GATE`, which only this test
+    /// creates. So "no completion yet" is a property of the control flow, not of a sleep long
+    /// enough to usually hold under load.
+    #[tokio::test]
+    async fn a_background_job_waits_for_its_process_tree_before_reporting() {
+        let (sinks, ctx) = recording_shells("tree");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        // The launcher writes its line itself (so it is in the log before the shell exits), then
+        // forks the loop and exits. The loop inherits the same output file and process group.
+        let command = format!(
+            "echo LAUNCHER-DONE; ( while [ ! -e '{gate}' ]; do echo TICK; sleep 0.1; done; \
+             echo TREE-DONE ) &",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "forked loop",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_ok(), "dispatch: {out:?}");
+        let job = sinks.started.lock().unwrap()[0].clone();
+
+        // The launcher shell always writes this before it exits; waiting on it proves the shell
+        // has run, without assuming anything about how fast the fork lands.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(&job.output_path).unwrap_or_default();
+            if log.contains("LAUNCHER-DONE") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launcher shell never wrote its line: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // NEGATIVE: while the gate is absent the loop cannot exit, so a reported completion here
+        // is the #463 defect (the launcher's exit announced for the whole tree). The buggy
+        // completion fires within milliseconds of the launcher exit, so this window catches it;
+        // the fix cannot fire at all until the gate makes the loop end.
+        let watch = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < watch {
+            assert!(
+                sinks.finished.lock().unwrap().is_empty(),
+                "a completion was announced while the forked loop was still running (#463)"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Release the loop; only now may the job end — and its output must be in the tail.
+        std::fs::write(&gate, b"go").expect("release the loop");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the background job never reported after its whole tree exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert_eq!(done.len(), 1, "one completion per job");
+        assert!(
+            done[0].output_tail.contains("TREE-DONE"),
+            "the completion must carry the output the live child wrote: {:?}",
+            done[0].output_tail
+        );
+        let _ = std::fs::remove_dir_all(&sinks.dir);
     }
 
     /// `read_tail` bounds the evidence: many lines cannot blow the fold's budget.

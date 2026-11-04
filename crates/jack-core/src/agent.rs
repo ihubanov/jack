@@ -522,6 +522,14 @@ pub struct CompletionNotification {
     pub report: String,
     /// Whether the child ended in failure.
     pub is_error: bool,
+    /// Whether this report **closes** the spawn (#463).
+    ///
+    /// A subagent and a `run_in_background` shell each report once, on exit, so the field is
+    /// `true` for them. A `Monitor` is the one producer that reports while its script is still
+    /// running (`exit: None`): those windows are progress, not an ending. The fold shows the
+    /// status word from this flag — folding a window as `completed` told the lead the watch was
+    /// over on its first sample while the script kept printing.
+    pub terminal: bool,
 }
 
 /// The visible marker that prefixes the lead's tool result when a background child is dispatched
@@ -561,7 +569,15 @@ impl CompletionNotification {
     /// **summarised** report — never the child's output at its original length.
     #[must_use]
     pub fn folded(&self, fold: ReportFold) -> String {
-        let status = if self.is_error { "failed" } else { "completed" };
+        // #463: only a terminal report is a completion. A monitor window is an `update` — the
+        // status word is what tells the lead whether it still owes the watch more of its turn.
+        let status = if !self.terminal {
+            "update"
+        } else if self.is_error {
+            "failed"
+        } else {
+            "completed"
+        };
         let marker = match self.handle.kind {
             SpawnKind::Subagent => REPORT_MARKER,
             SpawnKind::Shell => SHELL_REPORT_MARKER,
@@ -650,6 +666,12 @@ impl ReportLog {
     /// written is still delivered in memory, so an unwritable config home degrades to the
     /// memory-only behaviour instead of failing the turn.
     fn append_unique(&self, notification: &CompletionNotification) {
+        // #463: the log is a record of **endings**. A monitor's mid-stream windows are transient —
+        // the process that owns them is the one reading them — so they are not persisted; only a
+        // terminal report is durable, and it is the one a resumed session can still owe.
+        if !notification.terminal {
+            return;
+        }
         if self
             .records()
             .iter()
@@ -681,6 +703,9 @@ impl ReportLog {
             },
             "report": notification.report,
             "is_error": notification.is_error,
+            // #463: every persisted record is terminal (non-terminal windows are skipped above),
+            // so a record written before this field existed also decodes as terminal.
+            "terminal": notification.terminal,
         });
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -717,6 +742,12 @@ fn decode_report(line: &str) -> Option<CompletionNotification> {
         handle,
         report: value.get("report")?.as_str()?.to_owned(),
         is_error: value.get("is_error")?.as_bool()?,
+        // #463: a record with no `terminal` predates the progress/ending split, and only endings
+        // were ever written, so it is terminal.
+        terminal: value
+            .get("terminal")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
     })
 }
 
@@ -9294,6 +9325,7 @@ mod tests {
             handle: SpawnHandle::new("spawn-7", "find the bug"),
             report: "the bug is on line 7".into(),
             is_error: false,
+            terminal: true,
         });
 
         // The lead opens a fresh turn — NO user prompt about the teammate.
@@ -9382,6 +9414,7 @@ mod tests {
             handle: SpawnHandle::new("spawn-w", "watch"),
             report: "done".into(),
             is_error: false,
+            terminal: true,
         });
         assert_eq!(
             wakes.load(Ordering::SeqCst),
@@ -9794,6 +9827,7 @@ mod tests {
                 handle: SpawnHandle::new("spawn-7", "find the bug"),
                 report: "the bug is on line 7".into(),
                 is_error: false,
+                terminal: true,
             });
         let channel = NotificationChannel::new().with_log(&path);
 
@@ -9865,6 +9899,7 @@ mod tests {
                 handle: SpawnHandle::new("spawn-7", "find the bug"),
                 report: "the bug is on line 7".into(),
                 is_error: false,
+                terminal: true,
             });
         // The restart's fresh queue; the log still holds spawn-7's record.
         let channel = NotificationChannel::new().with_log(&path);
@@ -9903,12 +9938,14 @@ mod tests {
                 handle: SpawnHandle::new("spawn-1", "a"),
                 report: report.into(),
                 is_error: false,
+                terminal: true,
             });
         }
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-2", "b"),
             report: "other".into(),
             is_error: true,
+            terminal: true,
         });
 
         let records = ReportLog::open(&path).records();
@@ -9929,6 +9966,7 @@ mod tests {
                 handle: SpawnHandle::new("spawn-99", "another session's child"),
                 report: "not yours".into(),
                 is_error: false,
+                terminal: true,
             });
 
         let log = ReportLog::open(&path);
@@ -10076,6 +10114,7 @@ mod tests {
             handle: SpawnHandle::new("spawn-9", "big job"),
             report: long.clone(),
             is_error: false,
+            terminal: true,
         });
 
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
@@ -10180,6 +10219,7 @@ mod tests {
             handle: SpawnHandle::new("spawn-7", "find the bug"),
             report: "the bug is on line 7".into(),
             is_error: false,
+            terminal: true,
         });
         channel
     }

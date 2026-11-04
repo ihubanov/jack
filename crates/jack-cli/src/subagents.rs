@@ -194,6 +194,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 handle: job.handle.clone(),
                 report,
                 is_error,
+                terminal: true,
             });
             // #319: the tree row closes at the same join that fires `SubagentStop`.
             if let Some(tree) = tree {
