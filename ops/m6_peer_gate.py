@@ -11,9 +11,25 @@ Design: docs/gates/m6-peer-gate.md.
 
 Usage:
     python3 ops/m6_peer_gate.py [--keep] [--no-build] [--self-test]
+    python3 ops/m6_peer_gate.py --two-jack [--transport-only] [--repeats N] [--keep] [--no-build]
+    python3 ops/m6_peer_gate.py --negative-control
 
 --self-test is CI-safe: it exercises the codec, registry parser and assertion engine against
 positive AND negative samples and needs neither the reference, the gateway, nor jack.
+
+--two-jack is the CI/Jetson gate (#431): TWO REAL jack held sessions, isolated config homes and
+distinct socket dirs, over one loopback model stub. A sends a fresh nonce to B over B's real
+unix socket; B's live session must journal the `<peer-message>` record; B sends a fresh nonce
+back to A over A's real socket and A's live session must journal it. The model stub is a stand-in
+for the MODEL only -- both peer endpoints and both sockets are real processes.
+
+--transport-only skips the known RED arm that requires the receiver's live MODEL CONTEXT to carry
+the inbound peer text (see the `DIAG` line and `docs/gates/m6-peer-gate.md`; the held session
+journals inbound messages as a chain root that does not enter the turn chain, so a full run REDs
+on that arm today). The CI row runs --transport-only and names the gap.
+
+--negative-control proves the gate can go RED: the same exchange with the receiver absent must
+fail the sender's `success:true` arm; this mode PASSES only when that red is observed.
 """
 
 from __future__ import annotations
@@ -32,6 +48,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 # --------------------------------------------------------------------------------------
@@ -368,6 +385,23 @@ def run_self_test() -> int:
     except GateFail:
         check(True, "drifted reference version is rejected")
 
+    # 5. two-Jack directive + per-model request attribution (#431).
+    m = SEND_DIRECTIVE_RE.search("M6SEND to=uds:/tmp/x.sock nonce=M6A-abc123")
+    check(m is not None and m.group(1) == "uds:/tmp/x.sock" and m.group(2) == "M6A-abc123",
+          "send directive extracts to/nonce")
+    check(SEND_DIRECTIVE_RE.search("no directive here") is None,
+          "a prompt without the directive is not a send")
+    with tempfile.TemporaryDirectory() as td:
+        log = Path(td) / "requests.jsonl"
+        log.write_text(
+            json.dumps({"model": MODEL_A, "body": "nonce-A-123"}) + "\n"
+            + json.dumps({"model": MODEL_B, "body": "reply-B-456"}) + "\n"
+        )
+        check(stub_requests_containing(log, MODEL_B, "reply-B-456"),
+              "stub log attributes a request to its own model")
+        check(not stub_requests_containing(log, MODEL_B, "nonce-A-123"),
+              "stub log does not attribute A's request to B (negative)")
+
     print("SELF-TEST " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -525,15 +559,409 @@ def run_live(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------------------
+# Two-Jack gate (#431 Tier 1 gap 4) -- both peers are real jack held sessions.
+# --------------------------------------------------------------------------------------
+
+SEND_DIRECTIVE_RE = re.compile(r"M6SEND to=(\S+) nonce=(\S+)")
+
+# The loopback model stand-in. It is the MODEL only: the two peer endpoints, their sockets and
+# every message frame between them are real. The stub asks for `SendMessage` when the newest
+# user turn carries `M6SEND to=… nonce=…`; after the tool result it answers text. It logs every
+# request with its model name so the two sessions' model contexts can be told apart.
+MODEL_STUB_SRC = r'''
+import json, re, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file, log_file = sys.argv[1], sys.argv[2]
+lock = threading.Lock()
+DIRECTIVE = re.compile(r"M6SEND to=(\S+) nonce=(\S+)")
+
+def sse(events):
+    return "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
+
+def tool_turn(to, nonce):
+    return sse([
+        ("message_start", {"type": "message_start", "message": {"id": "msg-m6", "type": "message",
+            "role": "assistant", "content": [], "model": "m6-peer", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_m6", "name": "SendMessage", "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta",
+                      "partial_json": json.dumps({"to": to, "message": nonce})}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+def text_turn(text):
+    return sse([
+        ("message_start", {"type": "message_start", "message": {"id": "msg-m6t", "type": "message",
+            "role": "assistant", "content": [], "model": "m6-peer", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+
+def last_user_text(messages):
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [b.get("text", "") for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"]
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+def last_is_tool_result(messages):
+    if not messages:
+        return False
+    content = messages[-1].get("content")
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_a):
+        pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            req = json.loads(body or b"{}")
+        except ValueError:
+            req = {}
+        with lock:
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"path": self.path, "model": req.get("model"),
+                                     "body": body.decode("utf-8", "replace")}) + "\n")
+        messages = req.get("messages") or []
+        payload = None
+        if not last_is_tool_result(messages):
+            match = DIRECTIVE.search(last_user_text(messages))
+            if match:
+                payload = tool_turn(match.group(1), match.group(2))
+        if payload is None:
+            payload = text_turn("m6 peer gate turn complete")
+        raw = payload.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.wfile.flush()
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+'''
+
+MODEL_A = "m6-peer-a"
+MODEL_B = "m6-peer-b"
+
+
+def start_model_stub(scratch: Path) -> tuple[str, Path, subprocess.Popen]:
+    """Start the loopback model stand-in and return (base_url, request_log, process)."""
+    stub = scratch / "model_stub.py"
+    stub.write_text(MODEL_STUB_SRC)
+    port_file = scratch / "model.port"
+    log_file = scratch / "model-requests.jsonl"
+    log_file.write_text("")
+    proc = subprocess.Popen(
+        [sys.executable, str(stub), str(port_file), str(log_file)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if port_file.is_file() and port_file.read_text().strip():
+            return f"http://127.0.0.1:{port_file.read_text().strip()}", log_file, proc
+        if proc.poll() is not None:
+            raise GateFail("model stub exited before publishing its port")
+        time.sleep(0.05)
+    proc.kill()
+    raise GateFail("model stub did not publish a port within 20s")
+
+
+def session_env(home: Path, tmpdir: Path, model: str, stub_url: str) -> dict:
+    return {
+        "HOME": str(home),
+        "JACK_CONFIG_DIR": str(home),
+        "TMPDIR": str(tmpdir),
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "JACK_BASE_URL": stub_url,
+        "JACK_MODEL": model,
+        "JACK_API_KEY": "m6-peer-gate",
+        # The turn-end judge gate needs a judge this loopback sandbox does not stand up; the
+        # peer transport under test is not the judge (#445's explicit off switch).
+        "JACK_VERIFY_GATE": "0",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+    }
+
+
+def record_trust(jack: Path, work: Path, env: dict) -> None:
+    """Record workspace trust for this session's own config home (#188)."""
+    proc = subprocess.run([str(jack), "--trust-workspace"], cwd=str(work), env=env,
+                          capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise GateFail(f"could not record workspace trust for {work}: {proc.stderr.strip()}")
+
+
+def launch_held(name: str, jack: Path, home: Path, work: Path, sock: Path,
+                env: dict, log: Path) -> tuple[HeldSession, str]:
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid.uuid4())
+    argv = [
+        str(jack), "--print", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose", "--session-id", session_id, "--permission-mode", "bypassPermissions",
+        "--messaging-socket-path", str(sock),
+    ]
+    return HeldSession(name, argv, env, work, log), session_id
+
+
+def wait_peer_socket(home: Path, pid: int, expected: Path, timeout: float) -> Path:
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        path = registry_socket(home, pid)
+        if path == expected and expected.exists() and ping_socket(expected):
+            mode = expected.stat().st_mode & 0o777
+            if mode != 0o600:
+                raise GateFail(f"inbox {expected} is mode {oct(mode)}, not 0600")
+            return path
+        last = f"registry={path} exists={expected.exists()}"
+        time.sleep(0.2)
+    raise GateFail(f"inbox for pid {pid} did not bind+answer ping at {expected} "
+                   f"(home={home}; last: {last})")
+
+
+def read_session(home: Path, session_id: str) -> str:
+    files = transcript_files(home, session_id)
+    return "\n".join(p.read_text(errors="replace") for p in files)
+
+
+def wait_peer_record(home: Path, session_id: str, needle: str, timeout: float) -> str:
+    deadline = time.time() + timeout
+    raw = ""
+    while time.time() < deadline:
+        raw = read_session(home, session_id)
+        if "<peer-message" in raw and needle in raw:
+            return raw
+        time.sleep(0.1)
+    return raw
+
+
+def stub_requests_containing(log: Path, model: str, needle: str) -> bool:
+    try:
+        lines = log.read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if record.get("model") == model and needle in record.get("body", ""):
+            return True
+    return False
+
+
+def resolve_two_jack_binary(args: argparse.Namespace) -> Path:
+    jack = Path(os.environ.get("JACK_BIN", str(repo_root() / "target" / "debug" / "jack")))
+    if args.no_build and not jack.is_file():
+        raise GateFail(f"JACK_BIN {jack} missing and --no-build given")
+    if not jack.is_file():
+        jack = build_jack(os.environ.get("CARGO", "cargo +1.96.1"))
+    help_out = subprocess.run([str(jack), "--help"], capture_output=True, text=True).stdout
+    if "--input-format" not in help_out or "--print" not in help_out:
+        raise GateFail(
+            "jack binary lacks the held-session surface (--print / --input-format); the two-Jack "
+            "peer gate needs the held-session path (jack-cli `live-transport`)"
+        )
+    return jack
+
+
+def one_two_jack_run(jack: Path, args: argparse.Namespace) -> None:
+    scratch = Path(tempfile.mkdtemp(prefix="m6-peer-gate-twojack-"))
+    work_a, work_b = scratch / "work-a", scratch / "work-b"
+    home_a, home_b = scratch / "home-a", scratch / "home-b"
+    sock_a, sock_b = scratch / "sock-a" / "messaging.sock", scratch / "sock-b" / "messaging.sock"
+    tmp_a, tmp_b = scratch / "tmp-a", scratch / "tmp-b"
+    for d in (work_a, work_b, home_a, home_b, tmp_a, tmp_b):
+        d.mkdir(parents=True, exist_ok=True)
+    print(f"scratch: {scratch}")
+    timeout = float(os.environ.get("M6_PEER_TIMEOUT", "60"))
+
+    stub_url, stub_log, stub_proc = start_model_stub(scratch)
+    print(f"model stub: {stub_url}")
+    env_a = session_env(home_a, tmp_a, MODEL_A, stub_url)
+    env_b = session_env(home_b, tmp_b, MODEL_B, stub_url)
+    record_trust(jack, work_a, env_a)
+    record_trust(jack, work_b, env_b)
+
+    a, sid_a = launch_held("A", jack, home_a, work_a, sock_a, env_a, scratch / "a.stderr.log")
+    b, sid_b = launch_held("B", jack, home_b, work_b, sock_b, env_b, scratch / "b.stderr.log")
+    try:
+        path_a = wait_peer_socket(home_a, a.pid, sock_a, 40)
+        path_b = wait_peer_socket(home_b, b.pid, sock_b, 40)
+        print(f"inboxes: A(pid {a.pid})={path_a}  B(pid {b.pid})={path_b}")
+
+        # Step A -- real session A sends a fresh nonce to real session B over B's real socket.
+        nonce_a = "M6A-" + secrets.token_hex(6)
+        print(f"step A: jack A -> jack B ({nonce_a})")
+        base = a.result_count()
+        a.send_user(f"M6SEND to=uds:{path_b} nonce={nonce_a}")
+        a.wait_turn(base, timeout)
+        raw_a = read_session(home_a, sid_a)
+        assert_sendmessage(raw_a, f"uds:{path_b}", nonce_a, "A1(A transcript: send)")
+        raw_b = wait_peer_record(home_b, sid_b, nonce_a, 10)
+        assert_peer_message(raw_b, nonce_a, "A2(B transcript: inbound record)")
+        if f"uds:{path_a}" not in raw_b:
+            raise GateFail("A2(B transcript): inbound record does not name A's replyTo socket")
+        print("step A: PASS (send acked; B's live session journaled the peer record)")
+
+        # Step B -- real session B replies to real session A over A's real socket.
+        nonce_b = "M6B-" + secrets.token_hex(6)
+        print(f"step B: jack B -> jack A ({nonce_b})")
+        base = b.result_count()
+        b.send_user(f"M6SEND to=uds:{path_a} nonce={nonce_b}")
+        b.wait_turn(base, timeout)
+        raw_b_send = read_session(home_b, sid_b)
+        assert_sendmessage(raw_b_send, f"uds:{path_a}", nonce_b, "B1(B transcript: reply send)")
+        raw_a2 = wait_peer_record(home_a, sid_a, nonce_b, 10)
+        assert_peer_message(raw_a2, nonce_b, "B2(A transcript: reply received)")
+        print("step B: PASS (reply acked; A's live session journaled the reply)")
+
+        # Diagnostic: does the RECEIVER's live MODEL CONTEXT carry the inbound peer text?
+        # The held session journals an inbound message as a chain root; that record is not in the
+        # in-memory turn chain (crates/jack-core/src/session.rs, `peer_writer`), so today it is
+        # absent. Named as a gap; `--transport-only` records it without failing the transport gate.
+        if stub_requests_containing(stub_log, MODEL_B, nonce_a):
+            print("DIAG: receiver turn context carried the inbound peer text: PRESENT")
+        elif args.transport_only:
+            print("DIAG: receiver turn context carried the inbound peer text: ABSENT "
+                  "(known gap: inbound peer records are journaled as chain roots and do not "
+                  "enter the live turn chain)")
+        else:
+            raise GateFail(
+                "turn-context: B's live model request never carried the inbound nonce; the held "
+                "session journals inbound peer messages as a chain root that does not enter the "
+                "turn chain (use --transport-only to gate the transport without this arm)")
+
+        print("M6 PEER GATE (two jack): PASS")
+    finally:
+        a.stop()
+        b.stop()
+        stub_proc.terminate()
+        try:
+            stub_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            stub_proc.kill()
+        deadline = time.time() + 10
+        while time.time() < deadline and (sock_a.exists() or sock_b.exists()):
+            time.sleep(0.1)
+        leftover = [str(p) for p in (sock_a, sock_b) if p.exists()]
+        leftover += [str(p) for p, h, pid in ((sock_a, home_a, a.pid), (sock_b, home_b, b.pid))
+                     if (registry_socket(h, pid) is not None)]
+        if leftover:
+            raise GateFail(f"teardown: socket/registry leftovers after exit: {leftover}")
+        if args.keep:
+            print(f"kept: {scratch}")
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def run_two_jack(args: argparse.Namespace) -> int:
+    jack = resolve_two_jack_binary(args)
+    print(f"preflight: jack {jack}")
+    try:
+        for i in range(1, max(1, args.repeats) + 1):
+            print(f"repeat {i}/{max(1, args.repeats)}")
+            one_two_jack_run(jack, args)
+    except GateFail as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    print(f"M6 PEER GATE (two jack): PASS ({max(1, args.repeats)} repeat(s))")
+    return 0
+
+
+def run_negative_control(args: argparse.Namespace) -> int:
+    """The same sender against an ABSENT receiver must RED the `success:true` arm."""
+    jack = resolve_two_jack_binary(args)
+    scratch = Path(tempfile.mkdtemp(prefix="m6-peer-gate-negative-"))
+    work, home, tmp = scratch / "work", scratch / "home", scratch / "tmp"
+    absent = scratch / "absent" / "messaging.sock"
+    for d in (work, home, tmp):
+        d.mkdir(parents=True, exist_ok=True)
+    stub_url, _stub_log, stub_proc = start_model_stub(scratch)
+    env = session_env(home, tmp, MODEL_A, stub_url)
+    record_trust(jack, work, env)
+    a, sid_a = launch_held("neg", jack, home, work, scratch / "live" / "messaging.sock",
+                           env, scratch / "neg.stderr.log")
+    try:
+        wait_peer_socket(home, a.pid, scratch / "live" / "messaging.sock", 40)
+        nonce = "M6NEG-" + secrets.token_hex(6)
+        base = a.result_count()
+        a.send_user(f"M6SEND to=uds:{absent} nonce={nonce}")
+        a.wait_turn(base, float(os.environ.get("M6_PEER_TIMEOUT", "60")))
+        raw = read_session(home, sid_a)
+        try:
+            assert_sendmessage(raw, f"uds:{absent}", nonce, "NEG")
+        except GateFail as exc:
+            print(f"NEGATIVE CONTROL: the gate went RED as required -> {exc}")
+            print("NEGATIVE CONTROL: PASS")
+            return 0
+        print("NEGATIVE CONTROL: FAIL — the sender reported success to an absent socket",
+              file=sys.stderr)
+        return 1
+    finally:
+        a.stop()
+        stub_proc.terminate()
+        try:
+            stub_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            stub_proc.kill()
+        if args.keep:
+            print(f"kept: {scratch}")
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="M6 peer-parity gate (#82)")
     ap.add_argument("--self-test", action="store_true", help="CI-safe codec/assertion self-check")
     ap.add_argument("--no-build", action="store_true", help="do not build jack if JACK_BIN is absent")
     ap.add_argument("--keep", action="store_true", help="keep the scratch tree for inspection")
+    ap.add_argument("--two-jack", action="store_true",
+                    help="the #431 gate: two real jack held sessions exchanging peer messages")
+    ap.add_argument("--transport-only", action="store_true",
+                    help="two-jack: do not fail on the known-absent turn-context arm")
+    ap.add_argument("--repeats", type=int, default=1, help="two-jack: run the exchange N times")
+    ap.add_argument("--negative-control", action="store_true",
+                    help="prove the gate goes RED when the receiver is absent")
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+    if args.negative_control:
+        return run_negative_control(args)
+    if args.two_jack:
+        return run_two_jack(args)
     try:
         return run_live(args)
     except GateFail as exc:

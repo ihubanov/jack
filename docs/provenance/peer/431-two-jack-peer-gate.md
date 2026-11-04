@@ -1,0 +1,12 @@
+# Provenance — peer — two-Jack gate (#431 Tier 1 gap 4)
+
+**Established by running, on the Jetson (2026-11-04), two REAL jack held sessions built from
+this tree.** Neither row reads Jack internals: row 1 is decided by the two processes' own
+transcripts and socket files; row 2 is decided by the two sessions' model-wire request log at a
+loopback model stub. The model is a stand-in; **both peer endpoints, both sockets and every peer
+frame are real**.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-04 | **Two real jack sessions exchange peer messages over their own unix sockets** (#431). `jack A` (held, isolated `JACK_CONFIG_DIR`, own `--messaging-socket-path`) sends a fresh nonce to `jack B` with `SendMessage to:"uds:<B.sock>"`; A's transcript records `{"success":true,…}`, and B's live session acks `delivered` and journals the `<peer-message from="…" identity="unverified">` chain-root user record carrying the nonce and A's `replyTo`. B then sends a second fresh nonce to A's socket; B's transcript records `success:true`, and A's live session journals the reply. Both registry entries name their own `messagingSocketPath`, both sockets are mode `0600` and answer `ping`→`pong`, and both are unlinked with their registry entries on `SIGTERM`. | `bash ops/m6-peer-gate.sh --two-jack --transport-only` on the Jetson, 4 consecutive greens (1 + 3 repeats); `--negative-control` (receiver absent) REDs the `success:true` arm, proving the assertion is fail-capable | `docs/spec/peer/peer-message-frame.md` §1–§4; `docs/gates/m6-peer-gate.md` §9 | — |
+| 2026-11-04 | **Known gap: the receiver's live turn does NOT carry an inbound peer message.** `Session::record_peer_message` journals the inbound `<peer-message>` as a transcript **chain root** (`parentUuid:null`, `docs/provenance/peer/104-peer-exchange.md`) and `run_held`'s `messages` vector is not updated, so the model request for the receiver's next turn does not contain the peer text. Measured: the B-side model request log carries no inbound nonce in every run. Consequently the full gate (without `--transport-only`) REDs deterministically, and the CI row gates the transport only. | `bash ops/m6-peer-gate.sh --two-jack` on the Jetson, 3/3 RED at the turn-context arm; the model-stub request log is the observation | `docs/spec/peer/peer-message-frame.md` §5 (reply flow not reproduced); `docs/gates/m6-peer-gate.md` §9 | — |
