@@ -172,31 +172,36 @@ pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
 /// declaration, so the writer and the reader cannot drift.
 pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
 
+/// The model stems **measured** to be the same 1536-dim space as
+/// [`CANONICAL_GTE_NAMESPACE`] (#475).
+///
+/// An explicit list, not a pattern. A quantization tag is a *shape* that a different fine-tune can
+/// share — `gte-Qwen2-1.5B-instruct-v2-chat` is dash-separated too, and it is a different space.
+/// Merging it would score incomparable vectors, and that corruption is SILENT, where a split is
+/// loud and fixable. So a stem joins this table only by being measured and named here, and
+/// anything absent stays its own namespace. Extending it means measuring, not guessing.
+pub const GTE_SAME_SPACE_MODELS: &[&str] = &[
+    CANONICAL_GTE_NAMESPACE,
+    // The Q8_0 GGUF this laptop's `llama-server` serves; measured at cosine 0.999+ vs the Jetson.
+    "gte-Qwen2-1.5B-instruct-Q8_0",
+];
+
 /// Map a producing model name onto the **canonical namespace** of the embedding space it belongs
 /// to (#475).
 ///
 /// Two normalisations, both narrow and named:
 /// - a leading org/user segment is dropped (`org/model` → `model`): the Jetson's vLLM serves the
 ///   HuggingFace id, the laptop's `llama-server` the bare name;
-/// - a model whose stem is [`CANONICAL_GTE_NAMESPACE`] maps to it, so a quantization tag
-///   (`…-Q8_0`) stays in the same space — only the weights' precision changed, which is the same
-///   1536-dim space and the interchangeability this issue measured.
+/// - a stem listed in [`GTE_SAME_SPACE_MODELS`] maps to it — the measured same-space list, so the
+///   Q8_0 GGUF stays in the same space as the canonical name.
 ///
 /// Every other model is its own namespace, verbatim: this table is the measured-interchangeability
 /// list, not a guess, and an unlisted model must never be silently merged with another space.
-///
-/// The tag must be separated by a **dash** (`gte-Qwen2-1.5B-instruct-Q8_0`), never a bare prefix:
-/// a different fine-tune whose name merely begins with this one is a DIFFERENT space, and merging
-/// it would score incomparable vectors instead of splitting them — the silent corruption #227
-/// refuses to persist. A split is loud; a wrong merge is not.
 #[must_use]
 pub fn canonical_namespace(model: &str) -> String {
     let model = model.trim();
     let stem = model.rsplit('/').next().unwrap_or(model);
-    let is_quantized_variant = stem
-        .strip_prefix(CANONICAL_GTE_NAMESPACE)
-        .is_some_and(|tag| tag.starts_with('-') && tag.len() > 1);
-    if stem == CANONICAL_GTE_NAMESPACE || is_quantized_variant {
+    if GTE_SAME_SPACE_MODELS.contains(&stem) {
         return CANONICAL_GTE_NAMESPACE.to_string();
     }
     stem.to_string()
