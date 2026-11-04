@@ -9,9 +9,10 @@ migration that imports an old node board.
 ## What it does, step by step
 
 1. **Jack's own node.** The gate stands the **shipped** node (`sage-gui serve`, the same four
-   `SAGE_*` isolation envs `sage_node::spawn_and_wait` hands it) up on freshly-chosen free ports and
-   records Jack's ownership sentinel, then `jack --invoke-tool sage_backlog` under a scratch
-   `JACK_CONFIG_DIR` makes `sage_node::ensure()` **attach** to that live node and read the board
+   isolation envs plus the fresh-home Companion bootstrap `sage_node::spawn_and_wait` hands it) up
+   on freshly-chosen free ports and records Jack's ownership sentinel, then
+   `jack --invoke-tool sage_backlog` under a scratch `JACK_CONFIG_DIR` makes
+   `sage_node::ensure()` **attach** to that live node and read the board
    (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
    only the node's *start* is performed by the gate here — see the #218 note below. (The port comes
    from the sentinel at runtime, never invented here.)

@@ -92,6 +92,16 @@ _WIRE_CONST_RE = re.compile(
 # runtime — never a mirrored constant (#195).
 SENTINEL_REL = os.path.join("sage", "jack-node.json")
 
+# The node's genesis-only first-party Companion bootstrap (#335). `sage_node::spawn_command` hands
+# these to a genuinely fresh node, enrolling Jack's companion key as an ACTIVE ORDINARY AGENT with
+# one owned home domain. Since #335 the gate starts the node itself (#218), so it must mirror them:
+# a node started without them is a Root-only chain, and post-app-v23 embedding and ordinary REST
+# task submission FAIL CLOSED for Root — the node's own auto-import can then never land the seed
+# (observed: a bare `Imported 0/1` on 3/3 attempts). The companion's home domain is the seed's
+# domain, so the seed payload stays byte-identical.
+COMPANION_KEY_REL = os.path.join("agents", "jack", "agent.key")
+SEED_DOMAIN = "jack-e2e"
+
 
 def _repo_root():
     """The repo root, located relative to THIS file (never the caller's cwd)."""
@@ -839,13 +849,24 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
         return None, None, _standup_failure(sage_bin, None, None, started, timeout), None
     ports = {name: _free_port("127.0.0.1") for name in ("rest", "tls", "cmt_rpc", "cmt_p2p")}
     rest = f"127.0.0.1:{ports['rest']}"
-    # Exactly the isolation env `sage_node::spawn_and_wait` hands the node (#147) — nothing else.
+    # Exactly the env `sage_node::spawn_and_wait` hands the node (#147): the four isolation vars
+    # and the first-party Companion bootstrap (#335), which enrols Jack's companion key as an
+    # active ordinary agent owning one home domain. The bootstrap is sent on EVERY (re-)prime, not
+    # only a fresh home: the gate re-seeds `pending-import.json` per attempt, so the node's own
+    # auto-import must sign as the companion every time (the genesis Root is not an agent, and
+    # post-app-v23 embed/submit fail closed for it). The node validates the configured key and
+    # domain against the immutable genesis, so a re-prime can only match — a mismatch is a loud
+    # startup failure, never a silently different identity. The home domain is the seed's domain,
+    # so the seed payload itself is unchanged.
     env = dict(os.environ)
     env["SAGE_HOME"] = sage_home
     env["REST_ADDR"] = rest
     env["SAGE_TLS_ADDR"] = f"127.0.0.1:{ports['tls']}"
     env["SAGE_CMT_RPC_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_rpc']}"
     env["SAGE_CMT_P2P_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_p2p']}"
+    env["SAGE_VENDORED_AGENT_KEY_FILE"] = os.path.join(sage_home, COMPANION_KEY_REL)
+    env["SAGE_VENDORED_AGENT_HOME_DOMAIN"] = SEED_DOMAIN
+    env["SAGE_VENDORED_AGENT_CLEARANCE"] = "1"
     # One UNIQUE capture per attempt: a fixed name would be truncated by the next attempt, so the
     # witness for attempt N could vanish before a human reads the red.
     fd, log_path = tempfile.mkstemp(prefix="sage-gui-", suffix=".log", dir=sage_home)
@@ -948,7 +969,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
             with open(os.path.join(sage_home, "pending-import.json"), "w",
                       encoding="utf-8") as handle:
                 json.dump(
-                    [{"content": f"[TASK] {marker}", "domain": "jack-e2e",
+                    [{"content": f"[TASK] {marker}", "domain": SEED_DOMAIN,
                       "type": "task", "confidence": 0.9}],
                     handle,
                 )
