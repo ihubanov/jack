@@ -11134,7 +11134,8 @@ fn accept_435_esc_stops_a_turn_cycling_model_and_tool_calls() {
     std::thread::sleep(Duration::from_millis(1200));
     let later = log.lock().unwrap().lead_count();
     assert_eq!(
-        settled, later,
+        settled,
+        later,
         "the cancelled turn kept issuing model calls ({settled} -> {later}) — Esc abandoned the \
          turn on screen but did not stop it (#435)\ngrid:\n{}",
         sess.grid_text()
