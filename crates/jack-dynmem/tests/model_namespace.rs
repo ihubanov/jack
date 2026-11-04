@@ -61,6 +61,7 @@ fn vector_chunk(id: &str, text: &str, model: &str, vec: Vec<f32>) -> Chunk {
         text: text.into(),
         vec,
         model: Some(model.into()),
+        producer: None,
         meta: None,
     }
 }
@@ -71,6 +72,7 @@ fn text_chunk(id: &str, text: &str) -> Chunk {
         text: text.into(),
         vec: Vec::new(),
         model: None,
+        producer: None,
         meta: None,
     }
 }

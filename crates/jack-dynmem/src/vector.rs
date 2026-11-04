@@ -48,8 +48,22 @@ pub struct Chunk {
     /// carries no vector (the sparse-only production path) or the line predates this field; such a
     /// chunk is never dense-scored, it only ever ranks on its text. Absent on old lines, so the
     /// store still opens fail-open.
+    ///
+    /// #475: this is the **canonical** space id, not the name the endpoint happened to serve. The
+    /// Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
+    /// are one measured-interchangeable space, so they must share one namespace or recall splits.
+    /// Which endpoint actually wrote the row is [`Chunk::producer`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The **producing endpoint's own name** for the model, as the embedder reported it (#475).
+    ///
+    /// Provenance, deliberately separate from [`Chunk::model`]: the namespace is shared so both
+    /// embedders serve one recall, but an operator still needs to know which one wrote a given
+    /// vector (the Jetson vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
+    /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
+    /// sparse-only rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
     /// Optional caller metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
@@ -127,6 +141,12 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 /// Propagates any I/O error from appending to the JSONL file, and returns
 /// [`std::io::ErrorKind::InvalidInput`] for a non-empty [`Chunk::vec`] with no [`Chunk::model`].
 pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<()> {
+    // #475: record WHICH endpoint wrote this vector before the name is canonicalised — the
+    // namespace is shared so both embedders serve one recall, but the provenance stays separable.
+    // A caller that already set it (a reload, a test) is not overwritten.
+    if chunk.producer.is_none() {
+        chunk.producer = chunk.model.clone();
+    }
     // #475: the recorded namespace is the CANONICAL one, so the two interchangeable spellings of
     // the same gte space (the Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
     // `gte-Qwen2-1.5B-instruct`) never write into two namespaces. `in_namespace` canonicalises the
@@ -346,6 +366,7 @@ mod tests {
             text: text.into(),
             vec,
             model,
+            producer: None,
             meta: None,
         }
     }
@@ -458,6 +479,7 @@ mod tests {
             text: text.into(),
             vec: Vec::new(),
             model: None,
+            producer: None,
             meta: Some(json!({ "sessionId": session })),
         }
     }
