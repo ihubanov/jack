@@ -11048,9 +11048,7 @@ mod tests {
         let brief = coalesce_user_prompts(&texts);
 
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
-            Event::TextDelta {
-                text: "ok".into(),
-            },
+            Event::TextDelta { text: "ok".into() },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
             },
@@ -11067,7 +11065,9 @@ mod tests {
             .run_with(
                 vec![Message {
                     role: Role::User,
-                    content: vec![ContentBlock::Text { text: brief.clone() }],
+                    content: vec![ContentBlock::Text {
+                        text: brief.clone(),
+                    }],
                     is_meta: false,
                 }],
                 None,

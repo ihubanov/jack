@@ -100,7 +100,10 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
 fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
     let pending = queued.peek();
     let is_plain = |prompt: &jack_core::QueuedPrompt| {
-        !matches!(prompt.text.trim_start().chars().next(), Some('!') | Some('/'))
+        !matches!(
+            prompt.text.trim_start().chars().next(),
+            Some('!') | Some('/')
+        )
     };
     if pending.len() > 1 && pending.iter().all(is_plain) {
         let texts: Vec<String> = queued.take_all().into_iter().map(|p| p.text).collect();
@@ -3672,7 +3675,11 @@ mod tests {
         queue.enqueue(jack_core::QueuedPrompt::new("part three"));
 
         assert_eq!(take_queued_turn(&queue).as_deref(), Some("!echo hi"));
-        assert_eq!(queue.len(), 2, "the plain tail stays queued for later turns");
+        assert_eq!(
+            queue.len(),
+            2,
+            "the plain tail stays queued for later turns"
+        );
 
         let next = take_queued_turn(&queue).expect("the plain pair coalesces");
         assert!(next.contains("part two") && next.contains("part three"));
