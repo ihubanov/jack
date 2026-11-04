@@ -434,6 +434,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             if let Some(reason) = verdict.empty_reason() {
                 eprintln!("error: {reason}");
             }
+            // #381: the turn is ending. If its final text told the user Jack will pick the work up
+            // again once something outside lands, nothing in this process will wake it — the next
+            // turn starts when the user types. The overlay forbids the phrasing; this is the half
+            // that NAMES it at the seam where the turn actually ends, so the promise cannot pass as
+            // an ordinary answer. Reported, never rewritten: the answer is still the answer.
+            note_promised_resume(&final_text(&result.messages), "the turn is ending", true);
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             prep.hooks.session_end("other");
@@ -757,6 +763,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     }
                 }
                 let final_text = final_text(&result.messages);
+                // #381: the held session's own ending seam — one turn just ended, and the next
+                // starts only on the next stdin frame. A reply promising to continue once something
+                // lands strands the driver exactly as it does in `-p`.
+                note_promised_resume(&final_text, "this held turn is ending", true);
                 emit_turn(
                     &prep,
                     &result,
@@ -1601,6 +1611,46 @@ pub(crate) fn final_text(messages: &[Message]) -> String {
             (!joined.is_empty()).then_some(joined)
         })
         .unwrap_or_default()
+}
+
+/// #381: report a final text that promises a resume this process cannot perform.
+///
+/// The operating-discipline overlay forbids the phrasing ("Never end the turn promising to continue
+/// later: nothing will wake you"), but an instruction is not enforcement — a model that ignores it
+/// leaves the operator waiting for a follow-up that never comes. Every driver that can end a turn
+/// calls this at its own ending seam, so the same phrasing is named the same way in `-p`, the held
+/// session and the TUI.
+///
+/// A promise that NAMES its handoff is honest — either it names who must resume, or it names an
+/// armed mechanism (a `Monitor`, a watch, a background child that genuinely holds the run open).
+/// Those are left alone: the overlay asks for exactly that form. What is reported is the bare
+/// promise, which is the shape that strands the user.
+///
+/// `to_stderr` is the only difference between the drivers, and it is not cosmetic: `-p` and the held
+/// session print to a normal stderr, while the TUI owns the alternate screen and an `eprintln!`
+/// there would corrupt the display (#325). The debug log is written in every case, so `--debug`
+/// carries the notice whichever driver ran.
+pub(crate) fn note_promised_resume(text: &str, seam: &str, to_stderr: bool) {
+    for hit in jack_core::promised_resume::promised_resume(text) {
+        if hit.named_handoff {
+            continue;
+        }
+        let wait = if hit.waits_for_event {
+            "waits for an outside event"
+        } else {
+            "names no event"
+        };
+        let line = format!(
+            "notice: this turn ends promising to continue later — nothing will wake it (#381). \
+             {seam}, and the promise {wait}: \"{}\". Keep watching the event inside the turn, arm a \
+             watch that wakes it, or say who must resume it.",
+            hit.sentence
+        );
+        jack_provider::debug::log(&line);
+        if to_stderr {
+            eprintln!("{line}");
+        }
+    }
 }
 
 /// Check a run's final text against a `--json-schema` (#166, surface parity S4).
