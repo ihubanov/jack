@@ -11168,7 +11168,9 @@ mod tests {
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: brief.clone() }],
+                content: vec![ContentBlock::Text {
+                    text: brief.clone(),
+                }],
                 is_meta: false,
             },
         ];
@@ -11268,7 +11270,10 @@ mod tests {
                     m.is_user_turn() && !m.is_meta && m.user_text().trim() == brief_trim.as_str()
                 })
                 .count();
-            assert_eq!(copies, 1, "round {i}: exactly one copy of the coalesced brief");
+            assert_eq!(
+                copies, 1,
+                "round {i}: exactly one copy of the coalesced brief"
+            );
             assert_eq!(
                 count_markers(&out),
                 3,
