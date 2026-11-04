@@ -35,7 +35,8 @@
 //!
 //! [`judge`] is the **judge client** (#221/#224) the thread tier's two checks call: a
 //! `POST <url>/v1/judge` carrying a shared context and a map of yes/no checks, answered by
-//! `{ results: { id: { p_yes } } }`. It reads Jack's own knobs (`JACK_JUDGE_URL` / `_MODEL` /
+//! `{ results: { id: { p_yes } } }` (v2.1.0 keeps `p_yes` and adds `answer`/`probability`/
+//! `reasoned`; the parser accepts both). It reads Jack's own knobs (`JACK_JUDGE_URL` / `_MODEL` /
 //! `_API_KEY`) and defaults the URL to the judge service's loopback address. **Fail-open** on every
 //! path — unreachable, non-2xx, timeout, or an unreadable shape all return `None` (don't act), so
 //! the tier degrades to a quiet no-op rather than an error on the turn path.

@@ -5,7 +5,8 @@ Drives the archive exactly the way `crates/jack-dynmem/src/judge_child.rs` does:
 
     <child> --config <managed.json>
     {"jsonrpc":"2.0","id":N,"method":"judge","params":{context,checks,effort}}
-    {"jsonrpc":"2.0","id":N,"result":{"results":{id:{"p_yes":p}}}}
+    {"jsonrpc":"2.0","id":N,"result":{"results":{id:{"p_yes":p,"answer":"yes",
+                                                  "probability":p,"reasoned":bool}}}}
 
 It starts an in-process stub OpenAI-compatible endpoint, checks that the model named in the
 MANAGED CONFIG FILE wins over a conflicting `HUNCH_BACKEND_MODEL` environment value (#224's
@@ -98,6 +99,42 @@ def stub() -> tuple[ThreadingHTTPServer, str]:
     return server, f"http://{host}:{port}"
 
 
+_agent_calls: list[dict] = []  # a second endpoint the judge must NEVER reach (#455)
+
+
+class AgentHandler(BaseHTTPRequestHandler):
+    """The agent's own LLM endpoint: record any call, then refuse it. Reaching this is the bug."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        pass
+
+    def _send(self, code: int, body: dict) -> None:
+        payload = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):  # noqa: N802
+        self._send(200, {"data": [{"id": "agent-model"}]})
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        _agent_calls.append(body)
+        self._send(500, {"error": "the agent endpoint must not be used by Jack's judge"})
+
+
+def agent_stub() -> tuple[ThreadingHTTPServer, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}"
+
+
 def request(message_id: int, method: str = "judge", **params) -> str:
     return json.dumps(
         {"jsonrpc": "2.0", "id": message_id, "method": method, "params": params},
@@ -124,7 +161,7 @@ def main(argv: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="hunch-contract-") as tmp:
         managed = os.path.join(tmp, "managed.json")
         with open(managed, "w", encoding="utf-8") as handle:
-            json.dump({"model": MODEL, "ref": "v1.6.2"}, handle)
+            json.dump({"model": MODEL, "ref": "v2.1.0"}, handle)
 
         env = dict(os.environ)
         env.update(
@@ -176,9 +213,18 @@ def main(argv: list[str]) -> int:
 
         if first.get("jsonrpc") != "2.0" or first.get("id") != 1:
             failures.append(f"first response envelope was {first!r}")
-        p_yes = ((first.get("result") or {}).get("results") or {}).get("pin", {}).get("p_yes")
+        pin_result = ((first.get("result") or {}).get("results") or {}).get("pin", {})
+        p_yes = pin_result.get("p_yes")
         if not (isinstance(p_yes, float) and abs(p_yes - STUB_YES) < 1e-6):
             failures.append(f"first p_yes was {p_yes!r}, expected {STUB_YES}")
+        # #455: v2.1.0's result carries the uniform answer/probability/reasoned triple. The
+        # Rust parser accepts it, so the shipped archive must actually emit it.
+        if pin_result.get("answer") not in ("yes", "no"):
+            failures.append(f"v2 result carried no answer: {pin_result!r}")
+        if not isinstance(pin_result.get("probability"), float):
+            failures.append(f"v2 result carried no probability: {pin_result!r}")
+        if "reasoned" not in pin_result:
+            failures.append(f"v2 result carried no reasoned flag: {pin_result!r}")
         if second.get("id") != 2 or not (second.get("result") or {}).get("results"):
             failures.append(f"the warm second call did not answer: {second!r}")
         if (unknown.get("error") or {}).get("code") != -32601:
@@ -223,6 +269,69 @@ def main(argv: list[str]) -> int:
                 f"stub saw {len(_judged)} constrained calls, expected 3 "
                 f"(two warm exchanges + one managed-mode child); {len(_calls)} calls in total"
             )
+
+        # #455: Hunch v2 discovers a backend from the caller's agent environment. Jack's own
+        # endpoint must win, and with NO Jack endpoint the judge must fail open — never call
+        # ANTHROPIC_BASE_URL. `ops/hunch-zipapp-main.py::run_child` scrubs those names.
+        agent, agent_url = agent_stub()
+        anthropic_managed = os.path.join(tmp, "managed-anthropic.json")
+        with open(anthropic_managed, "w", encoding="utf-8") as handle:
+            json.dump({"model": MODEL, "mode": "one_token"}, handle)
+        jack_env = dict(env, HUNCH_BACKEND_URL=base_url)
+        jack_env.update(
+            {
+                "ANTHROPIC_BASE_URL": agent_url,
+                "ANTHROPIC_API_KEY": "agent-key",
+                "ANTHROPIC_MODEL": "agent-model",
+            }
+        )
+
+        def one_call(child_env: dict, turn: str) -> dict:
+            child = subprocess.Popen(
+                [sys.executable, bundle, "--config", anthropic_managed],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=tmp,
+                env=child_env,
+            )
+            assert child.stdin and child.stdout
+            child.stdin.write(request(1, context={"turn": turn}, checks={"pin": check}))
+            child.stdin.flush()
+            reply = json.loads(child.stdout.readline())
+            child.stdin.close()
+            child.wait(timeout=10)
+            return reply
+
+        before, agent_before = len(_calls), len(_agent_calls)
+        reply = one_call(jack_env, "jack's endpoint wins")
+        pin = ((reply.get("result") or {}).get("results") or {}).get("pin", {})
+        if not pin:
+            failures.append(
+                f"with ANTHROPIC_* exported the judge did not answer via Jack's endpoint: {reply!r}"
+            )
+        if len(_calls) - before != 1:
+            failures.append(f"expected 1 call to Jack's endpoint, saw {len(_calls) - before}")
+        if len(_agent_calls) - agent_before != 0:
+            failures.append(
+                f"the judge called ANTHROPIC_BASE_URL {len(_agent_calls) - agent_before} time(s) (#455)"
+            )
+
+        # No Jack endpoint named: discovery must fail open, not adopt ANTHROPIC_BASE_URL.
+        no_jack_env = {key: value for key, value in jack_env.items() if key != "HUNCH_BACKEND_URL"}
+        no_jack_env.pop("HUNCH_CONFIG", None)
+        agent_before = len(_agent_calls)
+        reply = one_call(no_jack_env, "no Jack endpoint")
+        if "error" not in reply:
+            failures.append(f"with no Jack endpoint the judge still answered: {reply!r}")
+        if len(_agent_calls) - agent_before != 0:
+            failures.append(
+                "with no Jack endpoint the judge called ANTHROPIC_BASE_URL "
+                f"{len(_agent_calls) - agent_before} time(s) (#455)"
+            )
+        agent.shutdown()
+        agent.server_close()
 
         # Fail-open, as `judge_child.rs` implements it: an absent or half-provisioned child is
         # None, never an error on the turn path. This is a replica of the transport's spawn rule,
