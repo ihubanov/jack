@@ -431,6 +431,8 @@ impl DynmemStore {
             vec: Vec::new(),
             // Sparse-only write: no embedder produced a vector for this chunk (#227).
             model: None,
+            // …and so nothing to attribute (#475).
+            producer: None,
             meta: Some(meta),
         };
         let _ = add_chunk(&mut store, chunk);
@@ -766,6 +768,7 @@ mod tests {
             text: "text long enough to be a chunk".into(),
             vec: Vec::new(),
             model: None,
+            producer: None,
             meta: session.map(|s| json!({ "sessionId": s })),
         }
     }
@@ -1040,6 +1043,7 @@ mod tests {
             text: text.into(),
             vec: Vec::new(),
             model: None,
+            producer: None,
             meta: Some(json!({ "sessionId": "sess-sup", "edges": edges })),
         };
         add_chunk(

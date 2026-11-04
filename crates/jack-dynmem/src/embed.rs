@@ -17,8 +17,15 @@
 #[cfg(feature = "live-transport")]
 use std::time::Duration;
 
-use jack_config::{env_first_set, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
+use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
 use serde_json::Value;
+
+/// The canonical gte namespace and its mapping, re-exported from `jack-config` (#475).
+///
+/// They are NOT declared here: `jack-sage` stamps the recall space and cannot depend on this
+/// crate, so a second copy would let the writer and the reader drift apart — the exact split the
+/// canonical mapping exists to prevent. One declaration, in the crate both sides depend on.
+pub use jack_config::{canonical_namespace, CANONICAL_GTE_NAMESPACE};
 
 /// The embedding endpoint + model, resolved from Jack's knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +34,12 @@ pub struct EmbedConfig {
     pub url: String,
     /// The model name (`JACK_EMBED_MODEL`).
     pub model: String,
+    /// The endpoint's API key (`JACK_EMBED_API_KEY`, #475), sent as `Authorization: Bearer …`.
+    ///
+    /// A [`Secret`], so this `Debug`-derived struct prints `<redacted>` — the key cannot leave by
+    /// way of a log line, an error, or a test failure. `None` (the loopback `llama-server`) sends
+    /// no `authorization` header at all.
+    pub api_key: Option<Secret>,
 }
 
 /// Resolve the embedding config from the process environment, or `None` if either knob is unset
@@ -41,7 +54,15 @@ pub fn embed_config() -> Option<EmbedConfig> {
 pub fn embed_config_with(get: impl Fn(&[&str]) -> Option<String>) -> Option<EmbedConfig> {
     let url = get(EMBED_URL_KEYS)?;
     let model = get(EMBED_MODEL_KEYS)?;
-    Some(EmbedConfig { url, model })
+    let api_key = get(EMBED_API_KEY_KEYS)
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .map(Secret::new);
+    Some(EmbedConfig {
+        url,
+        model,
+        api_key,
+    })
 }
 
 /// Cosine similarity of two vectors, `0.0` on a length-0, zero-norm, or **dimension-mismatch** case
@@ -97,12 +118,15 @@ pub async fn embed_texts(texts: &[String], cfg: &EmbedConfig) -> Option<Vec<Vec<
         .timeout(Duration::from_secs(20))
         .build()
         .ok()?;
-    let resp = client
+    let mut request = client
         .post(&cfg.url)
-        .json(&serde_json::json!({ "model": cfg.model, "input": texts }))
-        .send()
-        .await
-        .ok()?;
+        .json(&serde_json::json!({ "model": cfg.model, "input": texts }));
+    // #475: the key is used ONLY on the wire. Nothing below puts it in a returned value, and this
+    // function's failures are all `None`, so there is no error string to leak it into.
+    if let Some(key) = cfg.api_key.as_ref().filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key.expose());
+    }
+    let resp = request.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -159,7 +183,8 @@ mod tests {
             cfg,
             Some(EmbedConfig {
                 url: "http://e/v1/embeddings".into(),
-                model: "gte-Qwen2-1.5B-instruct".into()
+                model: "gte-Qwen2-1.5B-instruct".into(),
+                api_key: None
             })
         );
         // Missing the model ⇒ absent (fail-open "no embedding tier").
@@ -174,6 +199,81 @@ mod tests {
         // The knobs are Jack's own names — never a vendor/tool-shared one.
         assert_eq!(EMBED_URL_KEYS, &["JACK_EMBED_URL"]);
         assert_eq!(EMBED_MODEL_KEYS, &["JACK_EMBED_MODEL"]);
+    }
+
+    /// #475: the key knob is read, and the resolved struct's `Debug` never prints it. A redaction
+    /// test, not a comment: the literal value is searched for in the rendered form.
+    #[test]
+    fn the_api_key_is_read_and_never_debug_printed() {
+        const KEY: &str = "sk-embed-canary-9f3a";
+        let cfg = embed_config_with(|keys| match keys {
+            k if k == EMBED_URL_KEYS => Some("http://e/v1/embeddings".into()),
+            k if k == EMBED_MODEL_KEYS => Some("gte-Qwen2-1.5B-instruct".into()),
+            k if k == EMBED_API_KEY_KEYS => Some(KEY.into()),
+            _ => None,
+        })
+        .expect("all three knobs present");
+        assert_eq!(
+            cfg.api_key.as_ref().map(Secret::expose),
+            Some(KEY),
+            "the key is held for the wire"
+        );
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains(KEY),
+            "the key must never be printable: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        // An empty key is NO key: never an empty `Bearer ` header.
+        let empty = embed_config_with(|keys| match keys {
+            k if k == EMBED_URL_KEYS => Some("http://e".into()),
+            k if k == EMBED_MODEL_KEYS => Some("m".into()),
+            k if k == EMBED_API_KEY_KEYS => Some("   ".into()),
+            _ => None,
+        })
+        .expect("url and model present");
+        assert_eq!(empty.api_key, None);
+        // The knob is Jack's own name (#153 class 2).
+        assert_eq!(EMBED_API_KEY_KEYS, &["JACK_EMBED_API_KEY"]);
+    }
+
+    /// #475: the two model SPELLINGS of one space collapse to one namespace, so a remote-written
+    /// vector and a locally embedded query land in the same namespace; a different model does not.
+    #[test]
+    fn both_gte_spellings_share_one_canonical_namespace() {
+        for spelling in [
+            "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+            "gte-Qwen2-1.5B-instruct",
+            "gte-Qwen2-1.5B-instruct-Q8_0",
+            " gte-Qwen2-1.5B-instruct ",
+        ] {
+            assert_eq!(
+                canonical_namespace(spelling),
+                CANONICAL_GTE_NAMESPACE,
+                "{spelling}"
+            );
+        }
+        // A genuinely different embedding space is NOT merged, and no org is silently dropped.
+        assert_eq!(
+            canonical_namespace("bge-small-en-v1.5"),
+            "bge-small-en-v1.5"
+        );
+        assert_eq!(
+            canonical_namespace("Alibaba-NLP/gte-Qwen2-7B-instruct"),
+            "gte-Qwen2-7B-instruct"
+        );
+        // A different fine-tune whose name merely BEGINS with the canonical one is its own space:
+        // only a dash-separated tag (a quantization) is the same space. Merging it would score
+        // incomparable vectors — the silent corruption #227 exists to refuse.
+        assert_eq!(
+            canonical_namespace("gte-Qwen2-1.5B-instruct-v2-chat"),
+            "gte-Qwen2-1.5B-instruct-v2-chat"
+        );
+        assert_eq!(
+            canonical_namespace("org/gte-Qwen2-1.5B-instructual"),
+            "gte-Qwen2-1.5B-instructual"
+        );
+        assert_eq!(canonical_namespace(""), "");
     }
 
     #[test]
@@ -194,6 +294,7 @@ mod tests {
         let cfg = EmbedConfig {
             url: "http://unused".into(),
             model: "m".into(),
+            api_key: None,
         };
         assert_eq!(embed_texts(&[], &cfg).await, Some(Vec::new()));
     }
@@ -204,6 +305,7 @@ mod tests {
         let cfg = EmbedConfig {
             url: "http://unused".into(),
             model: "m".into(),
+            api_key: None,
         };
         assert_eq!(embed_texts(&["hi".into()], &cfg).await, None);
     }

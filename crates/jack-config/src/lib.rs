@@ -149,6 +149,113 @@ pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
 pub const EMBED_URL_KEYS: &[&str] = &["JACK_EMBED_URL"];
 /// The env name for the **embedding model**: `JACK_EMBED_MODEL` (Jack's own name, #153 class 2).
 pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
+/// The env name for the **embedding endpoint's API key** (#475): `JACK_EMBED_API_KEY`. Jack's own
+/// name (#153 class 2), the sibling of [`JUDGE_API_KEY_KEYS`] — a key for ONE service, never a
+/// shared vendor name. When set it is sent to a remote embedder as
+/// `Authorization: Bearer <key>`; the loopback `llama-server` the install ships never needs it.
+///
+/// This value is a SECRET and is held as a [`Secret`] everywhere it travels, so it cannot be
+/// printed by accident: the tier/report lines, the node sentinel record, every error string and
+/// any `Debug` output render a fixed placeholder instead of the key (#475).
+pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
+
+/// The ONE canonical namespace for the gte-Qwen2 1.5B embedding space (#475).
+///
+/// Measured, not assumed: the Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
+/// `llama-server` serves the Q8_0 GGUF as `gte-Qwen2-1.5B-instruct`, and the two agree at cosine
+/// 0.999+ on plain text (#475 notes 24991/25004). They are the SAME space, so they must share ONE
+/// namespace — otherwise a vector written by the remote would never match a locally embedded query
+/// and recall would silently split in two.
+///
+/// It lives in `jack-config` because that is the only crate **both** sides depend on: `jack-sage`
+/// stamps the recall space with it, and `jack-dynmem` namespaces stored chunks with it. One
+/// declaration, so the writer and the reader cannot drift.
+pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
+
+/// The model stems **measured** to be the same 1536-dim space as
+/// [`CANONICAL_GTE_NAMESPACE`] (#475).
+///
+/// An explicit list, not a pattern. A quantization tag is a *shape* that a different fine-tune can
+/// share — `gte-Qwen2-1.5B-instruct-v2-chat` is dash-separated too, and it is a different space.
+/// Merging it would score incomparable vectors, and that corruption is SILENT, where a split is
+/// loud and fixable. So a stem joins this table only by being measured and named here, and
+/// anything absent stays its own namespace. Extending it means measuring, not guessing.
+pub const GTE_SAME_SPACE_MODELS: &[&str] = &[
+    CANONICAL_GTE_NAMESPACE,
+    // The Q8_0 GGUF this laptop's `llama-server` serves; measured at cosine 0.999+ vs the Jetson.
+    "gte-Qwen2-1.5B-instruct-Q8_0",
+];
+
+/// Map a producing model name onto the **canonical namespace** of the embedding space it belongs
+/// to (#475).
+///
+/// Two normalisations, both narrow and named:
+/// - a leading org/user segment is dropped (`org/model` → `model`): the Jetson's vLLM serves the
+///   HuggingFace id, the laptop's `llama-server` the bare name;
+/// - a stem listed in [`GTE_SAME_SPACE_MODELS`] maps to it — the measured same-space list, so the
+///   Q8_0 GGUF stays in the same space as the canonical name.
+///
+/// Every other model is its own namespace, verbatim: this table is the measured-interchangeability
+/// list, not a guess, and an unlisted model must never be silently merged with another space.
+#[must_use]
+pub fn canonical_namespace(model: &str) -> String {
+    let model = model.trim();
+    let stem = model.rsplit('/').next().unwrap_or(model);
+    if GTE_SAME_SPACE_MODELS.contains(&stem) {
+        return CANONICAL_GTE_NAMESPACE.to_string();
+    }
+    stem.to_string()
+}
+
+/// A secret read from the environment (an API key) that **cannot be printed**.
+///
+/// `Debug` renders a fixed placeholder, and there is deliberately no `Display` impl, so the value
+/// can only leave this type through [`Secret::expose`] — the one place a caller states that it is
+/// about to put the secret on the wire. A struct that holds one can therefore keep deriving
+/// `Debug` (a config, a probe candidate) without leaking it (#475).
+///
+/// `PartialEq`/`Eq` compare the bytes so two secrets with the same value are equal; that is a
+/// value comparison and renders nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wrap a value as a secret.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Read a secret from the environment through `keys`, treating absent and empty alike: an
+    /// empty key is **no key**, never an empty `Authorization` header.
+    #[must_use]
+    pub fn from_env(keys: &[&str]) -> Option<Self> {
+        env_first_set(keys)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(Self)
+    }
+
+    /// The secret itself. Call this only where the value is about to be SENT (a request header),
+    /// never to build a log line, an error, or a record.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the secret is empty — an empty key is "no key".
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A fixed placeholder — never a length or a prefix: either would narrow a guess.
+        f.write_str("<redacted>")
+    }
+}
 /// The env name for the **dynmem debug-sink master switch** (#225): `JACK_DYN_MEM_DEBUG`. Jack's
 /// own name (#153 class 2). Any explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive)
 /// turns the sink on; absent, falsy, or unrecognized is off. The switch is inert **without** a
@@ -382,6 +489,9 @@ mod tests {
             JUDGE_URL_KEYS,
             JUDGE_MODEL_KEYS,
             JUDGE_API_KEY_KEYS,
+            EMBED_API_KEY_KEYS,
+            EMBED_URL_KEYS,
+            EMBED_MODEL_KEYS,
             JUDGE_CHILD_KEYS,
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,

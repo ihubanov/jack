@@ -48,8 +48,22 @@ pub struct Chunk {
     /// carries no vector (the sparse-only production path) or the line predates this field; such a
     /// chunk is never dense-scored, it only ever ranks on its text. Absent on old lines, so the
     /// store still opens fail-open.
+    ///
+    /// #475: this is the **canonical** space id, not the name the endpoint happened to serve. The
+    /// Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
+    /// are one measured-interchangeable space, so they must share one namespace or recall splits.
+    /// Which endpoint actually wrote the row is [`Chunk::producer`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The **producing endpoint's own name** for the model, as the embedder reported it (#475).
+    ///
+    /// Provenance, deliberately separate from [`Chunk::model`]: the namespace is shared so both
+    /// embedders serve one recall, but an operator still needs to know which one wrote a given
+    /// vector (the Jetson vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
+    /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
+    /// sparse-only rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
     /// Optional caller metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
@@ -127,6 +141,19 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 /// Propagates any I/O error from appending to the JSONL file, and returns
 /// [`std::io::ErrorKind::InvalidInput`] for a non-empty [`Chunk::vec`] with no [`Chunk::model`].
 pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<()> {
+    // #475: record WHICH endpoint wrote this vector before the name is canonicalised — the
+    // namespace is shared so both embedders serve one recall, but the provenance stays separable.
+    // A caller that already set it (a reload, a test) is not overwritten.
+    if chunk.producer.is_none() {
+        chunk.producer = chunk.model.clone();
+    }
+    // #475: the recorded namespace is the CANONICAL one, so the two interchangeable spellings of
+    // the same gte space (the Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
+    // `gte-Qwen2-1.5B-instruct`) never write into two namespaces. `in_namespace` canonicalises the
+    // QUERY side too, so rows written before this change still match.
+    if let Some(model) = chunk.model.take() {
+        chunk.model = Some(crate::embed::canonical_namespace(&model));
+    }
     // A blank model is "no namespace", not a model named "": one on-disk representation, so a
     // blank row and a pre-#227 row are the same wildcard on read.
     if chunk.model.as_deref() == Some("") {
@@ -263,6 +290,18 @@ pub fn unnamespaced_rows(store: &VectorStore) -> usize {
         .count()
 }
 
+/// Whether a chunk's recorded namespace and a query's model name name the **same embedding
+/// space** (#475).
+///
+/// Compared through [`crate::embed::canonical_namespace`] on BOTH sides, never as raw strings: the
+/// Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop `gte-Qwen2-1.5B-instruct`,
+/// and they are one measured-interchangeable space (cosine 0.999+). A raw comparison split recall
+/// in two, so a remote-written vector was invisible to a locally embedded query. Canonicalising
+/// both sides also keeps rows written BEFORE this change matching.
+fn same_space(chunk_model: &str, query_model: &str) -> bool {
+    crate::embed::canonical_namespace(chunk_model) == crate::embed::canonical_namespace(query_model)
+}
+
 /// Whether `chunk` may enter a candidate pool for `query` (#227).
 ///
 /// A dense query is namespaced to the model that produced its vector: a chunk produced by a
@@ -275,8 +314,8 @@ fn in_namespace(chunk: &Chunk, query: Option<QueryVector<'_>>) -> bool {
         // No dense comparison is performed, so every eligible chunk may rank on its text.
         None => true,
         Some(q) => match namespace_of(chunk) {
-            // A named namespace must be the query's own model.
-            Some(model) => model == q.model,
+            // A named namespace must name the query's own space (#475: canonical comparison).
+            Some(model) => same_space(model, q.model),
             // A NULL namespace is a wildcard, never a gap.
             None => true,
         },
@@ -293,7 +332,10 @@ fn dense_comparable(chunk: &Chunk, query: QueryVector<'_>) -> bool {
     // different length is from a different embedding space even under the same model name (a
     // backend or GGUF swapped behind an unchanged `JACK_EMBED_MODEL`), so it is excluded rather
     // than prefix-scored.
-    namespace_of(chunk) == Some(query.model)
+    //
+    // #475: the namespace comparison is canonical, like `in_namespace`. Two spellings of one
+    // measured-interchangeable space (the Jetson's HF id, the laptop's bare name) must score.
+    namespace_of(chunk).is_some_and(|model| same_space(model, query.model))
         && !chunk.vec.is_empty()
         && chunk.vec.len() == query.vec.len()
 }
@@ -324,6 +366,7 @@ mod tests {
             text: text.into(),
             vec,
             model,
+            producer: None,
             meta: None,
         }
     }
@@ -436,6 +479,7 @@ mod tests {
             text: text.into(),
             vec: Vec::new(),
             model: None,
+            producer: None,
             meta: Some(json!({ "sessionId": session })),
         }
     }
@@ -501,6 +545,117 @@ mod tests {
         assert!(
             !dense_comparable(&other_dim, q),
             "a 3-dim vector under the same model must not be prefix-scored"
+        );
+    }
+
+    /// #475: the two spellings of ONE measured-interchangeable gte space must not split recall.
+    ///
+    /// The Jetson writes through `Alibaba-NLP/gte-Qwen2-1.5B-instruct`; this laptop embeds the query
+    /// through `gte-Qwen2-1.5B-instruct`. Raw string comparison put those in two namespaces, so a
+    /// remote-written vector was invisible to a local query — the store returned nothing and read
+    /// as "no memory" rather than "wrong space". Canonicalising both sides fixes it, and the
+    /// negative control pins that a genuinely different embedder is still excluded.
+    #[test]
+    fn a_remote_written_vector_is_found_by_a_locally_embedded_query() {
+        let d = tmpdir("canonical-ns");
+        let mut s = open_vector_store(&d);
+
+        // Written on the Jetson (the HuggingFace id the vLLM endpoint serves).
+        let mut remote = mk("remote", "the convention is tabs", vec![1.0, 0.0]);
+        remote.model = Some("Alibaba-NLP/gte-Qwen2-1.5B-instruct".into());
+        add_chunk(&mut s, remote).unwrap();
+        // Written on this laptop, spelled the other way and with a quantisation tag.
+        let mut local = mk("local", "also about tabs", vec![1.0, 0.0]);
+        local.model = Some("gte-Qwen2-1.5B-instruct-Q8_0".into());
+        add_chunk(&mut s, local).unwrap();
+        // A genuinely different embedding space: it must stay a foreign namespace.
+        let mut other = mk("other", "the convention is tabs", vec![1.0, 0.0]);
+        other.model = Some("bge-small-en-v1.5".into());
+        add_chunk(&mut s, other).unwrap();
+
+        // The store records ONE canonical namespace for both gte spellings (#475 provenance).
+        assert_eq!(
+            s.chunks[0].model.as_deref(),
+            Some("gte-Qwen2-1.5B-instruct"),
+            "the remote row is stored under the canonical namespace"
+        );
+        assert_eq!(
+            s.chunks[1].model.as_deref(),
+            Some("gte-Qwen2-1.5B-instruct"),
+            "so is the local quantised row"
+        );
+        assert_eq!(
+            s.chunks[2].model.as_deref(),
+            Some("bge-small-en-v1.5"),
+            "an unlisted model keeps its own namespace"
+        );
+
+        // The query is embedded locally (bare name): it must find the remote-written vector.
+        let qv = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        assert!(
+            ids.contains(&"remote"),
+            "a remote-written vector must be found by a local query: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"local"),
+            "the local row is in the same space: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"other"),
+            "a genuinely different embedder must stay excluded: {ids:?}"
+        );
+
+        // And the reverse direction: a query embedded through the HF-id spelling.
+        let reverse = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        let reverse_ids: Vec<&str> = reverse.iter().map(|c| c.id.as_str()).collect();
+        assert!(
+            reverse_ids.contains(&"local"),
+            "a remote-spelled query must find the local vector: {reverse_ids:?}"
+        );
+        assert!(!reverse_ids.contains(&"other"), "{reverse_ids:?}");
+    }
+
+    /// #475: canonicalisation must not merge namespaces that only LOOK alike — the mapping is the
+    /// measured-interchangeability list, not a prefix match on the gte family.
+    #[test]
+    fn a_different_gte_size_is_not_merged_with_the_canonical_space() {
+        let d = tmpdir("canonical-negative");
+        let mut s = open_vector_store(&d);
+        let mut big = mk("big", "the convention is tabs", vec![1.0, 0.0]);
+        big.model = Some("Alibaba-NLP/gte-Qwen2-7B-instruct".into());
+        add_chunk(&mut s, big).unwrap();
+
+        let qv = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        assert!(
+            hits.is_empty(),
+            "a 7B vector is a different space and must not be scored: {hits:?}"
         );
     }
 

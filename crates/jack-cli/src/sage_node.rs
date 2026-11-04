@@ -1830,31 +1830,49 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
-/// The order is the shipped one: the installed local server **GPU → CPU**, then an explicitly
-/// configured **remote as the fallback** — never an override, so a configured remote is not even
-/// probed when a local tier answers. #452: the embedder is the FREQUENT consumer, so it keeps the
-/// GPU even when SAGE's managed judge is installed; the judge (rare, once per judged write) is
-/// pinned to the CPU through the node environment instead ([`spawn_command`]). The winner's URL is
-/// exported as `JACK_EMBED_URL` for THIS process (the transport is built immediately after
-/// [`ensure`] returns); the sentinel copy is what lets later attachers join the same tier and the
-/// last attacher stop the same server, which is why the caller writes it once the node has
-/// written its own file.
+/// The order is **remote first** (#475): an explicitly configured remote is probed first and wins
+/// when it answers a 1536-dim vector within the bounded probe deadline; the installed local
+/// server **GPU → CPU** is the **automatic fallback** when it does not (unreachable, wrong width,
+/// or too slow). #452: the embedder's local tier keeps the GPU even when SAGE's managed judge is
+/// installed; the judge (rare, once per judged write) is pinned to the CPU through the node
+/// environment instead ([`spawn_command`]). The winner's URL is exported as `JACK_EMBED_URL` for
+/// THIS process (the transport is built immediately after [`ensure`] returns); the sentinel copy
+/// is what lets later attachers join the same tier and the last attacher stop the same server,
+/// which is why the caller writes it once the node has written its own file.
+///
+/// #475: a remote winner's API key is read from `JACK_EMBED_API_KEY` into a [`Secret`], so it is
+/// sent on the wire and can never be printed — the notice, the tier line and the sentinel record
+/// say only whether a key is in use. [`jack_config::Secret`]
 ///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
 fn start_embed() -> Option<serde_json::Value> {
-    let remote = jack_sage::configured_embed_target()
-        .map(|(url, model)| Candidate::new(EmbedTier::Remote, url, model));
-    match start_tiered(remote, &HttpProbe) {
+    // #475: the configured remote is the FIRST candidate and it carries the operator's
+    // `JACK_EMBED_API_KEY`. The key is wrapped in a `Secret`, so every line, record and error this
+    // function emits is redacted by construction — the report and sentinel carry the tier, URL and
+    // skip reasons only.
+    let remote = jack_sage::configured_embed_target().map(|(url, model)| {
+        Candidate::new(EmbedTier::Remote, url, model).with_api_key(jack_config::Secret::from_env(
+            jack_config::EMBED_API_KEY_KEYS,
+        ))
+    });
+    match start_tiered(remote, &HttpProbe::default()) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
             tier_line(
                 "embed",
                 &format!(
-                    "jack: embedding tier {} at {} ({})",
+                    "jack: embedding tier {} at {}{} ({})",
                     tier.tier(),
                     tier.url(),
+                    // #475: a boolean, never the key: an operator needs to know a key is being
+                    // sent, and nothing more is safe to print.
+                    if tier.uses_api_key() {
+                        " (api key set)"
+                    } else {
+                        ""
+                    },
                     tier.report()
                 ),
             );
@@ -1893,9 +1911,17 @@ fn start_embed() -> Option<serde_json::Value> {
 /// answered. Pure so the wording is a test rather than a function of a live server (#386).
 /// `report` is [`StartedTier::report`]: the chosen tier followed by why every loser lost, so the
 /// pushed-out local reason is IN the line rather than reconstructed here.
+///
+/// #475: with the remote FIRST the pre-screen notice is no longer "the local tier was skipped"
+/// for a healthy configuration — a configured remote winning is the intended order. It still
+/// prints when the remote WON, because the operator should be told recall now depends on another
+/// host; the report says what was tried. `url` is the endpoint only: the API key is never passed
+/// here (`embed_record`/`start_embed` hold it as a [`jack_config::Secret`]).
 fn embed_notice_for(tier: &str, url: &str, report: &str) -> Option<String> {
     (tier == "remote").then(|| {
-        format!("Jack: embedding tier {tier} at {url} — a local embedder was skipped ({report})")
+        format!(
+            "Jack: embedding tier {tier} at {url} — the local embedder is the fallback ({report})"
+        )
     })
 }
 

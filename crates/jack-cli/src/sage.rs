@@ -2366,6 +2366,8 @@ mod tests {
             verify_write: false,
             replaces: false,
             write_audit_path: None,
+            // #475: no embedder key in the fixture.
+            embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
         }
     }
@@ -3087,6 +3089,8 @@ mod tests {
             verify_write: false,
             replaces: false,
             write_audit_path: None,
+            // #475: the mock endpoint needs no key.
+            embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
         };
         let live = HttpSageTransport::new(config).unwrap();
