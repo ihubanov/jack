@@ -474,7 +474,7 @@ mod tests {
     fn real_stub_server_with_1536_dims_is_chosen() {
         let url = serve_once(embedding_json(EMBED_DIM));
         let candidate = Candidate::new(EmbedTier::Gpu, url, "stub-model");
-        let choice = select(&[candidate], &HttpProbe);
+        let choice = select(&[candidate], &HttpProbe::default());
         assert_eq!(choice.tier(), "gpu", "{}", choice.reason());
     }
 
@@ -482,7 +482,7 @@ mod tests {
     fn real_stub_server_with_wrong_width_is_skipped_not_truncated() {
         let url = serve_once(embedding_json(3));
         let candidate = Candidate::new(EmbedTier::Gpu, url, "stub-model");
-        let choice = select(&[candidate], &HttpProbe);
+        let choice = select(&[candidate], &HttpProbe::default());
         assert!(choice.chosen.is_none());
         assert_eq!(choice.skipped.len(), 1);
         assert!(
