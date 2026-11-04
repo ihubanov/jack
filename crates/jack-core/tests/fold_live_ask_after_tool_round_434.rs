@@ -203,8 +203,7 @@ fn read_file_tool() -> ToolDefinition {
 }
 
 #[tokio::test]
-// PROVISIONAL (red witness commit): un-ignored so the CI `test` job runs it and records the
-// failure. The next commit restores the `#[ignore]` known-red marker.
+#[ignore = "known red: the live brief is not the request's final user block after the turn's first tool round — tracker #434"]
 async fn a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round() {
     // Task A's previous turn, then a long tool tail, then the unrelated brief B — the shape of
     // the 05:31Z session. The filler is sized so the transcript is genuinely past the issue's
@@ -324,7 +323,7 @@ async fn a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round() {
         .expect("the turn produced an assistant reply");
     assert_eq!(
         reply, B_ANSWER,
-        "the lane answered the previous task instead of the new brief (it read no live \\
-         instruction off the wire)"
+        "the lane answered the previous task instead of the new brief: it read no live \
+         instruction off the wire"
     );
 }

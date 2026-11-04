@@ -141,6 +141,14 @@ newest row is the user's own text. After a tool round the newest row is a tool r
 request ends on it. On a folded turn the ledgers are present, so the lift runs and the last user
 text is empty.
 
+**Measured red (CI, never this host):** pipeline **8402** (`source=api`, sha `c1ddddeb`), job
+**160548** `test`, status `failed`, 245.6038 s. The trace reads
+`test a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round ... FAILED`, then
+`panicked at crates/jack-core/tests/fold_live_ask_after_tool_round_434.rs:303:5: RED today:
+\`request final_user chars=0\` — the request's final user block is the tool result …`, and
+`test result: FAILED. 0 passed; 1 failed; 0 ignored`. The committed tree restores the `#[ignore]`
+marker after that witness commit.
+
 ## 7. What the gate can and cannot see
 
 * **Can see:** the assembled wire request on every request of the turn, including whether the
