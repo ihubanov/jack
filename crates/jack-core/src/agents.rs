@@ -3722,8 +3722,8 @@ mod tests {
                     handle: job.handle,
                     report: report.clone(),
                     is_error,
-            terminal: true,
-        });
+                    terminal: true,
+                });
                 let _ = done.send(report);
             });
         }
