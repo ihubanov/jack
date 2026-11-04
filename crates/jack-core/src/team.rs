@@ -445,10 +445,17 @@ impl TeamInbox {
     /// absent — or entirely-read — inbox returns an empty vector and is not rewritten.
     pub fn take_unread(&self, team: &str, name: &str) -> io::Result<Vec<TeamMessage>> {
         let path = self.inbox_path(team, name);
-        // Fast path: no file means nothing to drain and nothing to create. A sender that appends
-        // between this check and the helper is caught on the caller's next poll.
-        if !path.exists() {
-            return Ok(Vec::new());
+        // Fast path: no file, or nothing unread, means no lock and no rewrite — an idle lead's
+        // steady-state poll must not fsync twice a second. A sender that appends between this
+        // probe and the locked read below is caught on the caller's next poll.
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                if parse_inbox(&raw, &path)?.iter().all(|entry| entry.read) {
+                    return Ok(Vec::new());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         }
         let lock = team_lock_path(&self.config_home, team);
         update_team_file_atomically(&path, &lock, |previous| {
