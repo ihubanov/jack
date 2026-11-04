@@ -3243,11 +3243,14 @@ impl Agent {
         // ask is still in the request. The 23:11Z J3 request ended on `<mid-turn-recall>` after a
         // tool result and the lane answered the PREVIOUS task's question.
         self.lift_synthetic_blocks(messages, thread.session_id(), shaped, &mut out);
-        // #416: after every block is in place, the turn's opening request must END on the live
-        // ask. The fold pins it to the head (#337) and everything synthesized above is appended
-        // after the shaped request, so before this the model's newest user text was a block headed
-        // "treat any quoted prompt below as history".
-        self.reseat_live_ask_on_turn_open(messages, thread.session_id(), &mut out);
+        // #416 / #434: after every block is in place, the request must END on the live ask — on the
+        // turn's opening request (#416) and on **every later request of the turn** (#434). The fold
+        // pins the ask to the head (#337) and everything synthesized is appended after the shaped
+        // request; without this the opening request ends on a block headed "treat any quoted
+        // prompt below as history", and every request after a tool round ends on the bare tool
+        // result — `request final_user chars=0`, no live instruction, the lane answers the previous
+        // task (the 05:31Z J1 measurement).
+        self.reseat_live_ask(messages, thread.session_id(), folded, &mut out);
         out
     }
 
@@ -3269,11 +3272,16 @@ impl Agent {
     /// from the transcript is never moved: only blocks this function's caller synthesized are.
     ///
     /// Only a **mid-turn** request reaches the lift. When the transcript's newest row is the
-    /// user's own text, the turn is opening and [`Self::reseat_live_ask_on_turn_open`] owns that
-    /// shape instead: it moves the ask to the end, below the appended run. Lifting there as well
-    /// would insert the run under the fold-pinned head ask and reseat would then move that ask
-    /// down, leaving the whole run at the head of the request — still ending on the ask, but with
-    /// every positional #201/#416 arm seeing the blocks first.
+    /// user's own text, the turn is opening and [`Self::reseat_live_ask`] owns that shape instead:
+    /// it moves the ask to the end, below the appended run. Lifting there as well would insert the
+    /// run under the fold-pinned head ask and the reseat would then move that ask down, leaving the
+    /// whole run at the head of the request — still ending on the ask, but with every positional
+    /// #201/#416 arm seeing the blocks first.
+    ///
+    /// On a mid-turn request the lift puts the ask above the synthesized run and
+    /// [`Self::reseat_live_ask`] then moves it below them, so the run ends up between the ask's
+    /// old seat and the request end while the ask is last — the #434 shape. The lift is not
+    /// redundant: it is what keeps the run off the newest tool round when the ask is absent.
     fn lift_synthetic_blocks(
         &self,
         transcript: &[Message],
@@ -3340,68 +3348,131 @@ impl Agent {
         ));
     }
 
-    /// #416: on a turn's **first** request the live ask is the request's final user block.
+    /// #416 / #434: the live ask is the request's **final** user-role text block — on the turn's
+    /// opening request (#416) **and on every later request of the turn** (#434).
     ///
-    /// The fold pins the ask ABOVE the recalled block (#337) and every synthesized block — the
-    /// `<memory>`/`<mid-turn-recall>` delta, the read ledger, the read nudge — is appended after
-    /// the shaped request. On an idle arrival that leaves the *newest* user text being a block
-    /// headed "treat any quoted prompt below as history"; the 09:27Z J1 brief was measured that
-    /// way (`request final_user chars=1082 preview="<memory> …"`) and the lane answered "No new
-    /// task in this turn — only recalled context". The turn's opening request is the one the
-    /// user's prompt must own, so the model cannot read the turn as instruction-less.
+    /// On the turn's opening request the fold pins the ask above the recalled block (#337) and
+    /// every synthesized block — the `<memory>`/`<mid-turn-recall>` delta, the two ledgers, the
+    /// read nudge — is appended after the shaped request. That leaves the *newest* user text being
+    /// a block headed "treat any quoted prompt below as history"; the 09:27Z J1 brief was measured
+    /// that way (`request final_user chars=1082 preview="<memory> …"`) and the lane answered "No
+    /// new task in this turn — only recalled context".
     ///
-    /// Keyed on the transcript, never on a flag: the turn is opening exactly when its newest
-    /// message is the user's own text — not a meta block (harness memory, reports, resume notes)
-    /// and not results-bearing (the queued-prompt seam appends a new prompt to the newest user
-    /// message, which in a tool loop carries `tool_result` blocks) — moving that message above
-    /// the blocks would lift its results above the `tool_use` that answers them (#417/!986 leave
-    /// it where the fold put it). Every later request of a turn ends on a tool result, so this is
-    /// inert there.
+    /// **Every later request of the turn has the same defect in a worse form.** After a tool round
+    /// the transcript's newest row is a tool result, so the shaped request ends on it: the final
+    /// user-role block is the result, its text is empty, and the model reads no live instruction.
+    /// On J1 05:31Z that was `request final_user chars=0` and the lane answered the *previous*
+    /// task ("Stopping here per instruction"), dropping the brief it had just been given. Keying
+    /// this on "the newest transcript row is the user's own text" made it inert for exactly the
+    /// requests the defect lives on, so the ask is taken from the transcript's own newest
+    /// **text-bearing** user turn (`live_ask_index`) instead — present on both shapes.
     ///
     /// Moving (not copying) keeps the request-wide "exactly one copy" guarantee, and the blocks
-    /// keep their relative order above the ask — nothing is dropped. An ask the fold evicted is
-    /// restored from the transcript's own copy and named; it is the live prompt, so re-seating it
-    /// is never invention.
-    fn reseat_live_ask_on_turn_open(
+    /// keep their relative order below the ask — nothing is dropped, and the turn's own tool
+    /// results stay verbatim above it. An ask the fold evicted is restored from the transcript's
+    /// own copy and named; it is the live prompt, so re-seating it is never invention.
+    ///
+    /// The move is made on the two shapes where it is safe and where the defect lives — the turn's
+    /// opening request and a **folded** request (see the arms in the body). A mid-turn request that
+    /// did **not** fold keeps transcript order: its request is the verbatim transcript, short
+    /// enough that the ask is a round or two from the end rather than a hundred, and reordering it
+    /// would move bytes #201 pins and split a `tool_use` from its result. That skip is logged,
+    /// never silent.
+    ///
+    /// #417: a **results-bearing** ask (the queued-prompt seam appends the new prompt to the newest
+    /// user message, which in a tool loop carries the last round's `tool_result` blocks) is never
+    /// moved — its results would be separated from the `tool_use` that answers them. The fold and
+    /// [`Self::lift_synthetic_blocks`] already leave that message last, so it satisfies the
+    /// contract where it stands; the skip is logged rather than silent.
+    fn reseat_live_ask(
         &self,
         transcript: &[Message],
         sess: &str,
+        folded: bool,
         out: &mut Vec<Message>,
     ) {
-        let Some(newest) = transcript.last() else {
+        let Some(idx) = jack_dynmem::live_ask_index(transcript) else {
             return;
         };
-        if !newest.is_user_turn() || newest.is_meta() || !newest.tool_result_ids().is_empty() {
-            return;
-        }
+        let newest = &transcript[idx];
         let ask = newest.user_text().trim().to_string();
         if ask.is_empty() {
             return;
         }
+        // The turn is *opening* exactly when the transcript's newest row is the user's own text.
+        // Only the log tag differs: both shapes end on the ask.
+        let opening = transcript.last().is_some_and(|newest| {
+            newest.is_user_turn()
+                && !newest.is_meta()
+                && newest.tool_result_ids().is_empty()
+                && !newest.user_text().trim().is_empty()
+        });
         if out
             .last()
             .is_some_and(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask)
         {
             return;
         }
-        let found = out
-            .iter()
-            .rposition(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask);
+        if !newest.tool_result_ids().is_empty() {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #434 ask-reseat-skipped sid={sess} reason=results-bearing"
+            ));
+            return;
+        }
+        // Where the move is safe, it is done. There are exactly two such shapes, and both are
+        // shapes the defect lives on:
+        //
+        // * **The turn's opening request** (`opening`). The ask is the transcript's newest row, so
+        //   the only rows after it are the blocks this request synthesized; moving it past them
+        //   reorders nothing the transcript owns, and the request still begins on the ask's
+        //   (user-role) neighbours. This is #416.
+        // * **A folded request** (`folded`). `assemble_folded` puts a user-role recalled prefix at
+        //   index 1 and `shape_request` pins the ask above it, so once the ask moves to the end the
+        //   request still BEGINS on that user-role prefix. This is #434: past the threshold the
+        //   fold leaves a hundred-odd tool rounds between the ask and the model's newest text, so
+        //   without this the request ends on a bare tool result (`final_user chars=0`).
+        //
+        // What is left — a MID-TURN request that did not fold — must not be moved. Its shaped
+        // request IS the verbatim transcript, ask at its own row and the newest `tool_use`/
+        // `tool_result` round after it: pulling the ask to the end would reorder rows #201 pins
+        // byte-for-byte and would leave a `tool_result` before the `tool_use` that answers it. It
+        // needs no move anyway — a below-budget transcript is short enough that the ask the model
+        // reads is in the request, a tool round or two above the end, not a hundred. Name the skip.
+        if !opening && !folded {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #434 ask-reseat-skipped sid={sess} reason=unfolded-midturn"
+            ));
+            return;
+        }
+        let found = out.iter().rposition(|m| {
+            m.is_user_turn()
+                && !m.is_meta()
+                && m.tool_result_ids().is_empty()
+                && m.user_text().trim() == ask
+        });
         match found {
             Some(pos) => {
                 let ask_message = out.remove(pos);
                 out.push(ask_message);
-                jack_provider::debug::log(&format!(
-                    "jack-fold: #416 ask-reseated sid={sess} blocks_above={}",
-                    out.len() - 1
-                ));
+                if opening {
+                    jack_provider::debug::log(&format!(
+                        "jack-fold: #416 ask-reseated sid={sess} blocks_above={}",
+                        out.len() - 1
+                    ));
+                } else {
+                    jack_provider::debug::log(&format!(
+                        "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
+                         blocks_above={}",
+                        out.len() - 1
+                    ));
+                }
             }
             None => {
                 // The fold evicted the ask (or rendering split it): restore the transcript's own
                 // message and say so, so a missing ask is never silent.
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
-                    "jack-fold: #416 ask-restored sid={sess} (the shaped request did not carry it)"
+                    "jack-fold: #434 ask-restored sid={sess} (the shaped request did not carry it)"
                 ));
             }
         }
@@ -6186,15 +6257,15 @@ mod tests {
     }
 
     /// #337 arm A at the request seam — what the model receives on the **last round**: the live ask
-    /// is the first message, verbatim as a user-role text block, above the recalled block, exactly
+    /// is the request's final user-role text block, verbatim, above the recalled block, exactly
     /// **once request-wide** (a copy surviving in the prefix would pass a tail-scoped check and
     /// still double-count the ask). The in-flight read and the recalled block are both asserted
     /// present, so this cannot green on a request where the fold never engaged.
     ///
-    /// **What makes this red:** drop the fold-seam re-insertion → `out[0]` is the recalled
-    /// attachment and the first assertion fails; re-insert without de-duplicating a copy the cut
-    /// kept → `copies` is 2; put the ask below the prefix → `recalled_at > 0` still holds but the
-    /// first assertion fails.
+    /// **What makes this red:** drop the fold-seam re-insertion → the recalled attachment is not
+    /// carried and the request has no ask at all; re-insert without de-duplicating a copy the cut
+    /// kept → `copies` is 2; put the ask below the prefix and leave it there → the final-block
+    /// assertion fails (#434).
     #[test]
     fn the_folded_request_carries_the_live_ask_once_above_the_recalled_block() {
         struct OneHitRecall;
@@ -6282,14 +6353,16 @@ mod tests {
 
         let out = agent.request_messages(&history);
 
-        // Arm A: the live ask leads the request, verbatim, as a user-role text block.
-        let first = out.first().expect("the request is never empty");
-        assert_eq!(first.role, Role::User, "the ask is a user-role message");
-        assert!(!first.is_meta, "the ask is not harness memory");
+        // Arm A: the live ask is the request's final user-role text block, verbatim. This is a
+        // MID-TURN request (the fixture ends in 12 tool rounds), so #434 makes it the LAST user
+        // block, not the first: a synthesized block may never be the newest user text.
+        let last = out.last().expect("the request is never empty");
+        assert_eq!(last.role, Role::User, "the ask is a user-role message");
+        assert!(!last.is_meta, "the ask is not harness memory");
         assert_eq!(
-            first.user_text().trim(),
+            last.user_text().trim(),
             live,
-            "the chain the model sees on the last round begins with the live ask, verbatim"
+            "the chain the model sees on the last round ends with the live ask, verbatim"
         );
         // Uniqueness is REQUEST-wide: the ask may not also survive in the prefix or the tail.
         let copies = out
@@ -6297,7 +6370,9 @@ mod tests {
             .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == live)
             .count();
         assert_eq!(copies, 1, "exactly one copy of the live ask in the request");
-        // The fold engaged, and the recalled block sits BELOW the pinned ask.
+        // The fold engaged, and the recalled block sits below the live ask the fold pinned to the
+        // head. #434: the ask is then re-seated to the request's END, so the recalled block now
+        // rides ABOVE it — still verbatim, still present, still exactly one copy of the ask.
         let recalled_at = out
             .iter()
             .position(|m| {
@@ -6307,8 +6382,8 @@ mod tests {
             })
             .expect("the fold must engage on this history (a run without it is not the shape)");
         assert!(
-            recalled_at > 0,
-            "the recalled block is below the pinned ask, never above it"
+            recalled_at < out.len() - 1,
+            "#337/#434: the recalled block rides above the final-block live ask, never instead of it"
         );
         // The round in flight is still there: this is not a request that dropped the tool traffic.
         assert!(
@@ -11504,9 +11579,7 @@ mod tests {
         // (1) is the containment, (2) is the fold witness — neither stands alone. (1) alone passes
         // on an UNFOLDED request too, so it can never fail and is not a fold proof; (2) alone
         // passes a request that lost the recall. Only together do they witness the fold engaging
-        // AND the #337 ask-above layout the model actually sees. The old guard checked
-        // `messages.first()` for the attachment; after #337 the pinned ask leads the request, so
-        // that layout check read false on a CORRECTLY folded request.
+        // AND the #337/#434 ask placement the model actually sees.
         let last = requests
             .last()
             .expect("the turn issued at least one request");
@@ -11515,18 +11588,21 @@ mod tests {
             .messages
             .iter()
             .any(|m| s4_text(m).is_some_and(|t| t.contains("<recalled-memory>")));
-        // (2) the fold witness: `first()` is the live ask, not the attachment — in the unfolded
-        // layout `first()` IS the attachment, so this reddens exactly when the fold fails to engage.
-        let ask_first = last.messages.first().is_some_and(|m| {
+        // (2) the fold witness: the request's FINAL user-role text block is the live ask — not the
+        // attachment. In the unfolded layout the transcript's own newest row owns the end and the
+        // ask is not there at all, so this reddens exactly when the fold fails to engage.
+        // #434: after the fix the ask is the final block, not the first; the fold still engaged,
+        // which (1) proves independently of where the ask sits.
+        let ask_last = last.messages.last().is_some_and(|m| {
             m.is_user_turn()
                 && !m.is_meta
                 && m.user_text().trim()
                     == "read eight report files two at a time and append findings after every two"
         });
         assert!(
-            has_recall && ask_first,
-            "the last request must be folded (recalled block present) AND lead with the pinned \
-             live ask (#337) — got recalled={has_recall} ask_first={ask_first}"
+            has_recall && ask_last,
+            "the last request must be folded (recalled block present) AND end on the live ask \
+             (#337/#434) — got recalled={has_recall} ask_last={ask_last}"
         );
         // ...and it stays BOUNDED: the window is five rounds, not the whole turn, so the first
         // pair is gone by the last write.
@@ -12693,9 +12769,10 @@ mod tests {
         }
     }
 
-    /// #337/#416: a folded request no longer STARTS with the recalled block — mid-turn the live
-    /// ask leads it and on the turn's opening request (#416) it ends it. A test that wants the
-    /// stable prefix finds the message that carries it, never by position.
+    /// #337/#416/#434: a folded request no longer STARTS with the recalled block — the ask owns the
+    /// final block on the turn's opening request (#416) and on every later one (#434), with the
+    /// recalled block and any synthesized run above it. A test that wants the stable prefix finds
+    /// the message that carries it, never by position.
     fn s4_find_attachment(messages: &[Message], marker: &str) -> Message {
         messages
             .iter()
@@ -12747,9 +12824,10 @@ mod tests {
         assert_eq!(cue_count, 1, "a tool batch fires exactly one recall");
 
         let out = agent.request_messages(&history);
-        // #434 (note 23337): the memo is context, never the ask. It rides directly under the live
-        // ask and above the newest transcript row; as the request's final user text it made the
-        // lane answer the previous task.
+        // #434: the memo is context, never the ask. It rides above the live ask, which is the
+        // request's final user text — as the final user text itself it made the lane answer the
+        // previous task. Both sit above the newest transcript row, so no synthesized block is the
+        // newest user text.
         let ask_text = history[history.len() - 2].user_text().trim().to_string();
         let memo_at = out
             .iter()
@@ -12760,11 +12838,14 @@ mod tests {
             out.len(),
             "a synthesized block must never be the request's final message"
         );
+        let last = out.last().expect("the request is never empty");
         assert!(
-            out[..memo_at]
-                .iter()
-                .any(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == ask_text),
-            "the memo must read BELOW the live ask: {out:#?}"
+            last.is_user_turn() && !last.is_meta && last.user_text().trim() == ask_text,
+            "the live ask must own the request's end: {out:#?}"
+        );
+        assert!(
+            memo_at < out.len() - 1,
+            "the memo must read ABOVE the live ask: {out:#?}"
         );
         let memo = s4_attachment_text(&out[memo_at]);
         assert!(memo.contains("<mid-turn-recall>"));
@@ -13080,11 +13161,14 @@ mod tests {
         );
         // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
         // a raw row, not an attachment. #434 (note 23337) fixes the positional requirement that
-        // matters: a mid-turn request rides the memo directly under the live ask — the ask is the
-        // newest user text the model reads — and the newest tool round stays below both, never
-        // between a call and the result that answers it. The live ask here is the transcript's
-        // own row (ALPHA); a request in this fixture never contains "move on to the next topic",
-        // which belongs to the turn-boundary witness below.
+        // matters here: a mid-turn request rides the memo directly under the live ask — the ask is
+        // the newest user text the model reads, a round or two above the end — and the newest tool
+        // round stays below both, never between a call and the result that answers it. This shape
+        // did NOT fold, so the reseat deliberately leaves it in transcript order (see
+        // `reseat_live_ask`'s `unfolded-midturn` arm): the request is short enough that the ask is
+        // in the model's view, and moving it would reorder rows #201 pins byte-for-byte. The live
+        // ask here is the transcript's own row (ALPHA); a request in this fixture never contains
+        // "move on to the next topic", which belongs to the turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
@@ -13117,7 +13201,7 @@ mod tests {
         assert_eq!(
             tool_result_at,
             second.len() - 1,
-            "the newest transcript row owns the request's end"
+            "the newest transcript row owns this unfolded request's end"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.

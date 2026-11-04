@@ -163,7 +163,10 @@ async fn the_debug_line_names_the_requests_final_user_block() {
         "the first line's preview names the ask, got: {}",
         lines[0]
     );
-    // And the last line proves the other direction of the same field — an ask-less final block
-    // reads `chars=0`, which is exactly the silent case this line exists to make visible.
+    // #416's line proves the direction it was built for: it reads the request's FINAL user block
+    // off the wire, so an ask-less final block shows as `chars=0` instead of passing silently.
+    // This fixture runs with no session id, so request assembly is the transcript unchanged and
+    // call 2's final user block is the tool result — the line reads `chars=0`, the honest reading
+    // of a text-shaped request. Keeping this arm is what would still catch a silent regression.
     assert_eq!(last_user_text(&requests[1].messages).trim(), "");
 }

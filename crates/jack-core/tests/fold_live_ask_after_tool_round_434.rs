@@ -26,9 +26,10 @@
 //! A otherwise. That makes "the answer is about B" a stable function of the assembled request:
 //! the exact seam the measured `request final_user chars=0` line reports.
 //!
-//! **RED today** — the second request's final user block is empty, so the oracle answers A.
-//! `#[ignore]` keeps the known red out of the required CI job; run it with `--ignored` on a
-//! build host. It compiles today and fails on behaviour, not on a compile error.
+//! **Was RED, now green** — the second request's final user block used to be empty, so the oracle
+//! answered A. The fix re-seats the live ask last on every request of the turn
+//! (`reseat_live_ask`, `crates/jack-core/src/agent.rs`), so the gate is no longer `#[ignore]`d and
+//! runs in the required CI job.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -203,7 +204,6 @@ fn read_file_tool() -> ToolDefinition {
 }
 
 #[tokio::test]
-#[ignore = "known red: the live brief is not the request's final user block after the turn's first tool round — tracker #434"]
 async fn a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round() {
     // Task A's previous turn, then a long tool tail, then the unrelated brief B — the shape of
     // the 05:31Z session. The filler is sized so the transcript is genuinely past the issue's
