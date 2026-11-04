@@ -759,3 +759,31 @@ requests it made. No reference source tree was read, no laptop node was touched,
 ran in a private `SAGE_HOME` on dynamically chosen REST/consensus ports. The operator's node
 (8080/26656/26657/8443/8444) was never started, stopped, or queried.
 
+# Provenance — sage — #474: the CPU judge keeps its model and runs on four threads
+
+The observation is a bench of SAGE's managed Ollama at SAGE's shipping pin. Jack's pin on `main` is
+SAGE **v11.23.23** (`96c29752…`), whose `internal/ollamad/install.go` pins `engineRelease v0.31.1`;
+v11.25.1 pins the same engine. The judge is the managed `sage-memory-judge:v16`, CPU-only
+(`OLLAMA_LLM_LIBRARY=cpu`, `CUDA_VISIBLE_DEVICES=""`). SAGE's judge request
+(`internal/hunch/local.go`, `/v1/chat/completions`) carries no `keep_alive`, the child environment
+(`internal/ollamad.childEnv`) passes every `OLLAMA_*` except `HOST/MODELS/NO_CLOUD`, and the runner
+is started with `cmd.Env = os.Environ()` (`llm/llama_server.go:438`). Nothing was patched, vendored,
+or forked: Jack only shapes the node environment SAGE's child inherits.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-04 | **At Ollama's 5m default, every judged write more than five minutes apart re-reads the ~1.3 GB model.** An hour of writes at a 6-minute cadence (11 writes) produced 11 `starting llama-server` lines (10 reloads/hour); `/api/ps` was empty 10 s before **all 11** writes; mean **13.5 CPU-s per judged write** (148.5 s total), wall **p50 5.38 s / p95 5.492 s**, peak **12.85 cores**, RSS max ~1.31 GiB. The server's own startup line echoes `OLLAMA_KEEP_ALIVE:5m0s`. | Bench on the Jetson AGX Orin (never the laptop): pinned engine v0.31.1 extracted under `~/Documents/jack-474/engine`, judge `sage-memory-judge:v16`, scratch REST ports 11900–11922 and a private `HOME`, SAGE's `lasting` yes/no prompt from `internal/hunch/prompts.go` + `checks.go` (`max_tokens 1`, `temperature 0`, logprobs, top 20, `reasoning_effort none`). Raw JSON per arm: `~/Documents/jack-474/runs/before2/before2.json`; report generator `~/Documents/jack-474/report.py`. | `docs/spec/sage/sage-memory-gate.md` §2, §2.1 | `crates/jack-cli/src/sage_node.rs` (`apply_judge_env`, unit test) |
+| 2026-11-04 | **`OLLAMA_KEEP_ALIVE=30m` flips the reload behaviour in the observed window.** The server config line echoes `OLLAMA_KEEP_ALIVE:30m0s`, and the model was resident at t=6 and t=12 min with warm calls at **1.62 / 1.63 CPU-s** (vs 13.5 cold) and 1.12 / 1.13 s wall. **Coverage is PARTIAL: the arm was stopped at 12 of 60 minutes (3 of 11 writes), so the full-hour reload count and p50/p95 for this arm were not measured.** The KEEP decision rests on the measured before arm, the echoed server value, and the observed warm calls; it does not claim an unmeasured hour. | Same bench, arm `after` (`~/Documents/jack-474/runs/after/console.log` at stop). Declared thresholds were posted on GitLab #474 **note 25231** before any after-arm run (keep-alive: reloads/hour −50% AND CPU-s/write −30% AND p95 < 60 s, where 60 s is `SAGE_LOCAL_JUDGE_TIMEOUT`'s default). | `docs/spec/sage/sage-memory-gate.md` §2.1 | `crates/jack-cli/tests/judge_single_instance.rs` (node env records `OLLAMA_KEEP_ALIVE=30m`) |
+| 2026-11-04 | **`LLAMA_ARG_THREADS=4` caps the runner without a latency cost.** On a 20-call warm burst: default threads 1.613 CPU-s/call, wall p50 1.034 / p95 1.092 s, peak cores p50 4.56 / max 6.71 (load-phase peak 15.08); 4 threads 1.378 CPU-s/call (−15%), p50 1.063 / p95 1.100 s (within noise), peak 1.96 / 2.32 (load peak 4.19); 2 threads 1.328 CPU-s/call, p50 1.065 / p95 1.124 s, peak 1.58 / 2.01 (load peak 2.06). All arms are far under the 60 s judge budget. The `writes` arms in this sweep held only 2 scheduled writes each, so their p95 is the single cold call — the 20-call burst is the latency sample. | Same bench, arms `thr2-def` / `thr2-t4` / `thr2-t2` (keep-alive fixed at 30m). `LLAMA_ARG_THREADS` is llama.cpp b9840's env form of `-t` (`common/arg.cpp:1282`), still present in the v0.34.4 runtime's `libllama-common`. | `docs/spec/sage/sage-memory-gate.md` §2.1 | `crates/jack-cli/tests/judge_single_instance.rs` (node env records `LLAMA_ARG_THREADS=4`) |
+| 2026-11-04 | **The cap is chosen against the managed reranker, not only the judge.** `LLAMA_ARG_THREADS` lives on the node environment, so a SAGE-managed reranker (`internal/rerankd`, another llama.cpp sidecar) that THIS node spawns inherits it; a reranker already running as the device's shared sidecar keeps its own launch environment. On the SAGE-pinned reranker GGUF with SAGE's 20-document `/v1/rerank` request and `SAGE_RERANK_TIMEOUT_MS=2000`: default p50 0.617 / p95 0.647 s; 4 threads p50 1.526 / p95 1.576 s (inside budget); 2 threads p50 2.848 / p95 2.854 s (**over budget** → RRF fallback). Hence 4, not 2. This is a side-effect check, not a rerank-quality measurement. | Same bench; reranker probe `~/Documents/jack-474/rerank.py` with the node's llama.cpp build and the SAGE-pinned `bge-reranker-v2-m3-Q8_0.gguf`. | `docs/spec/sage/sage-memory-gate.md` §2.1 | — |
+| 2026-11-04 | **`OLLAMA_NUM_THREADS` is not a knob, in either runtime** — dropped rather than shipped as an inert setting. The full `envconfig` key list and `strings` of both binaries (v0.31.1 and v0.34.4) contain no thread environment variable; the runner's cap comes from llama.cpp's `LLAMA_ARG_THREADS`. | Source and binary read at both engine versions; recorded on #474 note 25231 as the dropped candidate. | `docs/spec/sage/sage-memory-gate.md` §2.1 | — |
+
+**Adoption.** An engine that was already running before this change carries the CPU pin but neither
+cost value, so `adopted_backend_from_environ` reads it as a `Mismatch` and Jack restarts it once
+through SAGE's own `start-ollama` route, as #452 already does for the backend. The gate-off arm sets
+neither name, so an operator's own values are inherited untouched.
+
+**Clean-room.** Measured on the Jetson in a private `HOME` with scratch ports; the operator's node
+(127.0.0.1:8099) and `~/.sage-beast` were never started, stopped, or queried. No Linux-lane build or
+benchmark was run on the laptop; the compile check is `jetson-check` (clippy/check on the Jetson).
+
