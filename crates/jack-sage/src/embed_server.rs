@@ -839,22 +839,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A probe that lets the GPU tier win and PANICS by returning an error if the remote is
-    /// ever asked — the "a configured remote is not an override" control.
+    /// A probe that lets the GPU tier win and returns an error for the remote — the "#475 our
+    /// remote did not answer, so the local engine must" control.
     struct LocalWins;
 
     impl EmbedProbe for LocalWins {
         fn embedding(&self, candidate: &Candidate) -> Result<Vec<f32>, String> {
             match candidate.tier {
                 EmbedTier::Gpu => Ok(vec![0.0; EMBED_DIM]),
+                EmbedTier::Remote => Err("connect refused (scripted)".into()),
                 other => Err(format!("{} must not be probed", other.as_str())),
             }
         }
     }
 
+    /// #475: the configured remote is probed FIRST; when it does not answer, the installed local
+    /// engine still serves the tier — the fallback is automatic, not an error.
     #[cfg(unix)]
     #[test]
-    fn configured_remote_is_never_tried_when_a_local_tier_wins() {
+    fn an_unanswered_remote_falls_back_to_the_local_tier() {
         let dir = unique_scratch("local-wins");
         let server = fake_server(&dir);
         let loc = ServerLocation::new(server, dir.join("unused.gguf"));
@@ -884,11 +887,13 @@ mod tests {
         assert!(err.contains("remote: not configured"), "{err}");
     }
 
+    /// #475: an answering remote wins without any local child, and the report says so alone — no
+    /// local tier was consulted, so it must not name one.
     #[test]
-    fn remote_is_the_third_tier_when_both_local_tiers_fail() {
+    fn an_answering_remote_wins_before_either_local_tier_is_consulted() {
         let probe = Scripted {
-            gpu: Err("unused"),
-            cpu: Err("unused"),
+            gpu: Err("must not be probed"),
+            cpu: Err("must not be probed"),
             remote: Ok(EMBED_DIM),
         };
         let remote = Candidate::new(
@@ -900,11 +905,14 @@ mod tests {
             .expect("the remote tier was scripted to answer");
         assert_eq!(tier.tier(), "remote");
         assert_eq!(tier.pid(), None, "the remote tier owns no child");
-        assert!(tier.report().contains("gpu:"), "{}", tier.report());
-        assert!(tier.report().contains("cpu:"), "{}", tier.report());
         assert!(
             tier.report().contains("remote: answered"),
             "{}",
+            tier.report()
+        );
+        assert!(
+            !tier.report().contains("gpu:") && !tier.report().contains("cpu:"),
+            "a remote win consults no local tier: {}",
             tier.report()
         );
     }
