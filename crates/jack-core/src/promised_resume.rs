@@ -139,7 +139,11 @@ pub fn promised_resume(text: &str) -> Vec<PromisedResume> {
 fn sentences(text: &str) -> Vec<String> {
     text.split(['.', '!', '?', '\n'])
         .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map(|part| part.trim_matches(|c: char| c == '-' || c == '*' || c == '#').trim().to_string())
+        .map(|part| {
+            part.trim_matches(|c: char| c == '-' || c == '*' || c == '#')
+                .trim()
+                .to_string()
+        })
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -158,7 +162,11 @@ mod tests {
             "I've pushed the branch. CI is queued behind ten other jobs, so I will resume \
              when CI frees up and report the job rows then.",
         );
-        assert_eq!(hits.len(), 1, "the promise must be found exactly once: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            1,
+            "the promise must be found exactly once: {hits:?}"
+        );
         assert!(
             hits[0].waits_for_event,
             "the promise names CI as the event: {hits:?}"
@@ -190,7 +198,8 @@ mod tests {
     #[test]
     fn an_armed_watch_is_the_other_honest_form() {
         // #463's shape: a Monitor is armed, so the turn WILL be woken. That is real, not promised.
-        let hits = detected("A monitor is armed on the pipeline, so I will continue when it exits.");
+        let hits =
+            detected("A monitor is armed on the pipeline, so I will continue when it exits.");
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(
             hits[0].named_handoff,
