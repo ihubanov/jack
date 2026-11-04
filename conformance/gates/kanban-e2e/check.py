@@ -115,6 +115,10 @@ SEED_DOMAIN = "jack-e2e"
 # summary is the verdict — the same trap the old `import-done.txt` marker carried.
 _SEED_DONE_RE = re.compile(r"Seeded (\d+)/(\d+) memories successfully\.")
 
+# A failed seed's 4xx body can be long; print it bounded so the trace names the refusal without
+# letting a 1 MB error body flood the job log (the client caps its own read at 1 MB).
+_SEED_OUTPUT_MAX_LINES = 40
+
 # A lock the previous attempt's node still held must be waited for, not raced (job 164472: attempt 2
 # died `rc=73` ~0 ms after a "incomplete reap" reported a group member that was in fact a ZOMBIE —
 # no lock — while the launch still raced the dying holder). Bounded, and only the RETRY pays it.
@@ -1145,8 +1149,24 @@ def e2e(jack_bin, sage_bin, timeout_s):
                         f"[step1] the seed did not land (attempt {index + 1}/3): {why} — the "
                         "E2E cannot run; refusing to pass"
                     )
-                    tail = seed_out.strip().splitlines()[-3:]
-                    report.extend(f"[step1]   seed output: {line}" for line in tail)
+                    # Print the seed client's transcript IN FULL (bounded). The node's own
+                    # rejection reason is the 4xx body the client echoes, and that body is
+                    # often MULTI-LINE: a last-3 tail can print only blank lines and hide the
+                    # line that names the refusal (job 164865: two blank lines + the summary).
+                    lines = seed_out.strip().splitlines()
+                    for line in lines[:_SEED_OUTPUT_MAX_LINES]:
+                        report.append(f"[step1]   seed output: {line}")
+                    if len(lines) > _SEED_OUTPUT_MAX_LINES:
+                        report.append(
+                            f"[step1]   seed output: … {len(lines) - _SEED_OUTPUT_MAX_LINES} "
+                            "more line(s) truncated")
+                    # The node's own log is the OTHER witness: it records the refusal from the
+                    # server side (identity, signature, domain policy, judge) rather than through
+                    # the client's rendering, so the two together name the class.
+                    if capture:
+                        report.append(
+                            f"[step1] node capture {capture} (tail): "
+                            f"{_captured_tail(capture, lines=20)}")
                     return False, None, f"the seed did not land: {why}"
                 try:
                     result, sentinel = _run_jack_observing(
