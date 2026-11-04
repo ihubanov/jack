@@ -145,7 +145,8 @@ fn serve_gateway() -> (String, LeadLog) {
 }
 
 fn scratch_home(label: &str) -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-monitor-467-{}-{label}", std::process::id()));
+    let home =
+        std::env::temp_dir().join(format!("jack-monitor-467-{}-{label}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")

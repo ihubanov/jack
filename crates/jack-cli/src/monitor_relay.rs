@@ -45,7 +45,6 @@
 //! fires only after a successful spawn, and every sampler path ends in an event whose `exit` is
 //! `Some`, so the count returns to zero on its own.
 
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
