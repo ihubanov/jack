@@ -335,7 +335,7 @@ impl MemoryCapture {
             .count();
         let ended = outcome_label(outcome, turns);
         let session = session_id.unwrap_or("-");
-        let mut records = vec![MemoryRecord {
+        let records = vec![MemoryRecord {
             kind: MemoryKind::Observation,
             domain: self.domain.clone(),
             content: format!(
