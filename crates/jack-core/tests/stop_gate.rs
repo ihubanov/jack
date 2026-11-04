@@ -779,8 +779,8 @@ async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
     );
     assert_eq!(
         *control_sink.writes.lock().unwrap(),
-        2,
-        "the verified turn records its observation plus the multi-step task"
+        1,
+        "the verified turn records its observation, and no per-turn task (#479)"
     );
     assert!(
         !debug
