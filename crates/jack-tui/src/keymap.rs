@@ -148,6 +148,14 @@ impl Key {
     pub const CTRL_E: Self = Self::ctrl_char('e');
     /// Ctrl+K — stop the sub-agents left running in the background (#371).
     pub const CTRL_K: Self = Self::ctrl_char('k');
+    /// Ctrl+P — expand/collapse the running child agents' raw tool calls (#472).
+    ///
+    /// The child panel is COMPACT by default — name, elapsed, tool count — because a busy child
+    /// rewrites the pane several times a second and its raw command lines made the whole block
+    /// flap. The commands are still wanted when the operator asks for them, so they live behind
+    /// this key instead of being drawn unconditionally. `Ctrl-P` is free: the composer binds no
+    /// other `Ctrl-P`, and the raw fall-through in the key reader ignores unbound ctrl letters.
+    pub const CTRL_P: Self = Self::ctrl_char('p');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -323,6 +331,11 @@ pub enum ComposerKey {
     /// A background child is detached by design (cancelling the turn never kills it), so it needs
     /// its own stop. `Esc`/`Ctrl-C` remain the turn's interrupt; this is a separate intent.
     StopAgents,
+    /// `Ctrl-P` — expand/collapse the running child agents' raw tool calls (#472).
+    ///
+    /// The agent tree is compact by default so a busy child cannot make it flap; this key is how
+    /// the operator opts into the raw command lines.
+    ToggleAgentDetail,
     /// `Shift+Down` — cycle to the next active agent's view (#387), wrapping through main.
     NextAgent,
     /// `Shift+Up` — cycle to the previous active agent's view (#387), wrapping through main.
@@ -344,6 +357,7 @@ impl ComposerKey {
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
             "toggle-card-pager" | "toggle_card_pager" => Some(Self::ToggleCardPager),
             "stop-agents" | "stop_agents" => Some(Self::StopAgents),
+            "toggle-agent-detail" | "toggle_agent_detail" => Some(Self::ToggleAgentDetail),
             "next-agent" | "next_agent" => Some(Self::NextAgent),
             "prev-agent" | "prev_agent" => Some(Self::PrevAgent),
             _ => None,
@@ -443,6 +457,7 @@ impl Keymap {
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
                 (Key::CTRL_G, ComposerKey::ToggleCardPager),
                 (Key::CTRL_K, ComposerKey::StopAgents),
+                (Key::CTRL_P, ComposerKey::ToggleAgentDetail),
                 (Key::SHIFT_DOWN, ComposerKey::NextAgent),
                 (Key::SHIFT_UP, ComposerKey::PrevAgent),
                 // #387 live shape: the same two actions reachable on an alternate chord. These

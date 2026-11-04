@@ -6687,6 +6687,16 @@ fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
 /// #306 S2 (operator addition, note 15455) — the user surface shows a live line per running
 /// child, and the child was a REAL background child (the gateway saw its model calls and its
 /// tool round). Both children are still running: their final replies have not been served.
+///
+/// #472 changes the *shape* of that line, not its existence. The operator's expected behaviour is
+/// "one line per agent (name, elapsed, tool count) … with no live raw command text in the main
+/// view", because a busy child rewrites a full-width raw command line several times a second and
+/// that is what made the pane flap. So the per-child line this gate grades is the compact row, and
+/// the raw command it used to look for (`agent.rs`) must NOT be in the main view — it is behind
+/// the expand key, which the `jack-tui` render test pins separately. Every assertion below (both
+/// children really made their tool round, neither final reply served yet) is unchanged: the point
+/// of #306 S2 was that a REAL child shows up while RUNNING, and that is still exactly what is
+/// proven.
 #[test]
 fn accept_306_live_status_lines_show_running_children() {
     let _serial = pty_lock();
@@ -6723,17 +6733,21 @@ fn accept_306_live_status_lines_show_running_children() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI");
 
-    // Wait on BOTH surfaces at once. The child's tool-call event (which paints the `» read …`
-    // activity line) fires BEFORE its second model call, so a grid-only wait can return in the
-    // gap between them and race the `calls >= 2` assertion below. Folding the gateway evidence
-    // into the predicate means the read happens only once each child has provably made its tool
-    // round — and while its final reply is still held (served == 1).
+    // Wait on BOTH surfaces at once. The child's tool-call event (which raises the row's tool
+    // count and paints the `» read …` activity line) fires BEFORE its second model call, so a
+    // grid-only wait can return in the gap between them and race the `calls >= 2` assertion
+    // below. Folding the gateway evidence into the predicate means the read happens only once
+    // each child has provably made its tool round — and while its final reply is still held
+    // (served == 1).
+    //
+    // #472: the per-child line graded here is the COMPACT row (label + elapsed + tool count).
+    // The raw command (`agent.rs`) is deliberately NOT part of the predicate any more — it is
+    // behind the expand key, so requiring it in the main view would grade the shape #472 removes.
     let shown = sess.wait_until(|s| {
         let grid = s.grid_text();
         let log = log.lock().unwrap();
         grid.contains(BRIEF_A)
             && grid.contains(BRIEF_B)
-            && grid.contains("agent.rs")
             && log.child_calls("child-a") >= 2
             && log.child_calls("child-b") >= 2
     });
@@ -6748,8 +6762,21 @@ fn accept_306_live_status_lines_show_running_children() {
     };
     assert!(
         shown,
-        "no live status line (name/brief/activity) for the running children (#306 S2)\n\
+        "no live status line (name/brief/tools) for the running children (#306 S2)\n\
          child-a calls={calls_a} served={served_a}; child-b calls={calls_b} served={served_b}\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    // #472: the same grid must NOT carry the raw child command. This is the half of #472 that
+    // contradicts what this gate used to require, so it is asserted here rather than left to the
+    // `jack-tui` render test alone: the children are provably RUNNING at this instant (both made
+    // their tool round, neither final reply served), so the activity text exists and is simply
+    // not drawn. Without this, a regression that re-drew the raw command would still pass every
+    // other assertion in this file.
+    assert!(
+        !sess.grid_text().contains("agent.rs"),
+        "#472: the main view still draws a raw child command line while the child runs; the raw \
+         commands belong behind the expand key\nchild-a calls={calls_a}; child-b calls={calls_b}\n\
          grid:\n{}",
         sess.grid_text()
     );
