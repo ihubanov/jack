@@ -7556,7 +7556,16 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
     let sess = boot_accept(
         &url,
         &home,
-        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_STALL_SECS", "2")],
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_STALL_SECS", "2"),
+            // #331: `mark_stalled` skips a child that has produced NO first chunk while it is still
+            // inside the TTFB budget (`waiting_for_first_byte`), and that budget defaults to 600s.
+            // The row only set the stall budget, so a slow first chunk on a loaded runner would
+            // suppress the flag for ten minutes and the row could not pass however right the
+            // watcher was. Both clocks are short here so the row measures the flag, not the queue.
+            ("JACK_TTFB_SECS", "2"),
+        ],
         &["--debug-file", debug_s.as_str()],
     );
     submit(&sess, "survey the parser and watch CI");
@@ -7579,9 +7588,13 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
         (1, 1),
         "a stalled child was auto-cancelled — stall flags, it never cancels (#306 S2)"
     );
+    // #331: the emitter (`interactive.rs`, the `stall_watch::spawn` closure) logs `notice.line()`
+    // verbatim, and that line reads `teammate <id> stalled [cause=...]: ...; idle Ns` — lowercase,
+    // no `[teammate]` prefix and no `Stalled` capital. Asserting those spellings tested nothing but
+    // the emitter's absence.
     let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
     assert!(
-        log_text.contains("[teammate]") && log_text.contains("Stalled"),
+        log_text.contains("stalled [cause=") && log_text.contains("teammate "),
         "the stall transition is absent from the --debug log; the flag has no measured cause"
     );
 }
