@@ -58,6 +58,7 @@ The gate FAILS LOUDLY (a non-zero exit with a NAMED reason) on a missing prerequ
 silent skip reading as a pass would be a second #193 inside the gate meant to catch #193s.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -108,6 +109,13 @@ SENTINEL_REL = os.path.join("sage", "jack-node.json")
 # The seed is therefore submitted by the node's OWN CLI (`sage-gui seed`) signed with THIS companion
 # key, the identity the shipped product actually writes with. The companion's home domain is the
 # seed's domain, so the seed payload stays byte-identical.
+#
+# THAT IDENTITY IS ONLY WRITE-ADMITTED AFTER app-v24. On the genesis chain the node holds
+# first-party companion writes fail-closed until the governed app-v24 upgrade activates, and
+# rejects them in FinalizeBlock ("first-party companion memory writes require governed app-v24
+# activation", job 164865). The gate therefore waits for `/ready`'s `vendored_agent` to read
+# `ready` before seeding — see `_await_companion_admission`; it never mistakes "the REST port
+# answers" for "the Companion may write".
 COMPANION_KEY_REL = os.path.join("agents", "jack", "agent.key")
 SEED_DOMAIN = "jack-e2e"
 
@@ -814,6 +822,13 @@ _STANDUP_BUDGET_S = 40
 # into a MISMATCH (job 66259, 2026-10-21). Still bounded, and only the failure path pays it.
 _ANSWER_BUDGET_S = 30.0
 
+# How long a CONFIGURED first-party Companion may stay fail-closed waiting for governed app-v24
+# activation (job 164865). This is a startup STATE the shipped binary reports (`/ready` →
+# `vendored_agent.state == "waiting_for_app_v24"`), not a retryable slowness: the personal-node
+# ladder's FIRST proposal tick is 10 s, then app-v24 activates on the next block. 60 s is six
+# ladder ticks of margin and still a bounded red that names the last state it saw.
+_COMPANION_ADMISSION_BUDGET_S = 60.0
+
 
 def _last_log_line(path, limit=400):
     """The child's own last non-empty log line — the witness a failed stand-up reports.
@@ -925,6 +940,11 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
 
     BEFORE LAUNCH, wait for a free instance lock: on a retry the previous node may still be dying,
     and a second `serve` on the same SAGE_HOME would exit `rc=73` instead of starting (job 164472).
+
+    An ANSWERING REST port is deliberately the whole stand-up predicate here (the self-test's stub
+    arms depend on that); write readiness of the enrolled Companion is a SEPARATE wait the seed
+    step performs (`_seed_via_node` → `_await_companion_admission`), because "the port answers" is
+    not "the Companion may write" on a fresh app-v23 genesis (job 164865).
     """
     started = time.time()
     if not sage_bin or not os.path.isfile(sage_bin):
@@ -999,6 +1019,77 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     return None, None, reason, log_path
 
 
+def _ready_body(rest, timeout=2.0):
+    """`(http_status, body)` from the node's `GET /ready`, or `(None, None)` when it does not answer.
+
+    `/ready` lives on the REST listener (`api/rest/server.go`). While a configured first-party
+    Companion waits for governed app-v24 activation the handler answers **503 WITH the JSON body**,
+    so the status code is NOT the verdict — only `vendored_agent` inside the body is. A parse
+    failure returns the status with `body=None`; the caller treats that as "not yet".
+    """
+    host, _, port = (rest or "").rpartition(":")
+    try:
+        port = int(port)
+    except ValueError:
+        return None, None
+    try:
+        conn = http.client.HTTPConnection(host or "127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request("GET", "/ready")
+            response = conn.getresponse()
+            payload = response.read(1024 * 1024)
+            try:
+                body = json.loads(payload.decode("utf-8", "replace"))
+            except ValueError:
+                body = None
+            return response.status, body
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return None, None
+
+
+def _await_companion_admission(rest, proc, budget=_COMPANION_ADMISSION_BUDGET_S):
+    """Wait until a CONFIGURED first-party Companion is admitted by governed app-v24 activation.
+
+    WHY THIS WAIT EXISTS (job 164865). A genuinely fresh SAGE home boots the chain at app-v23 FROM
+    GENESIS with the Companion enrolled (`SAGE_VENDORED_AGENT_*`, #335). On that chain the node holds
+    first-party companion writes fail-closed until the governed app-v24 upgrade activates
+    (`requireAppV24ForDirectGenesisCompanion`, `internal/abci/appv24_memory_lifecycle.go`): until
+    then EVERY `/v1/memory/submit` signed as that companion is rejected in FinalizeBlock with
+    `memory submit rejected: first-party companion memory writes require governed app-v24
+    activation`, and `sage-gui seed` honestly reports `Seeded 0/1`. This is a documented STARTUP
+    STATE, not a refusal: the personal-node ladder's first proposal tick is 10 s and app-v24
+    activates on the next block; the node's own 1 s worker then flips
+    `vendored_agent.state` from `waiting_for_app_v24` to `ready` and `/ready` from 503 to 200.
+
+    The gate therefore must not read "the REST port answers" as "the Companion may write". It waits
+    on the state the BINARY publishes — never on a sleep, a port, or an inferred app version — so a
+    node that never activates still fails, with the last state it saw named in the red.
+
+    Returns `(admitted, reason)`. An unconfigured node (`vendored_agent.required` false — the retry
+    path, whose persisted chain already climbed past v24) returns True without waiting.
+    """
+    deadline = time.time() + budget
+    seen = "no /ready answer"
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False, (f"the node exited rc={proc.returncode} while the Companion was still not "
+                           f"admitted (last /ready state: {seen})")
+        status, body = _ready_body(rest)
+        vendored = body.get("vendored_agent") if isinstance(body, dict) else None
+        if isinstance(vendored, dict):
+            if not vendored.get("required") or vendored.get("ok"):
+                return True, ""
+            seen = f"{vendored.get('state') or 'unknown'} (HTTP {status})"
+        elif body is not None:
+            # A node with NO companion configured omits the block entirely; nothing to admit.
+            return True, ""
+        time.sleep(0.5)
+    return False, (f"the Companion was not admitted in {budget:g}s (last /ready state: {seen}) — "
+                   "the seed would be refused in FinalizeBlock")
+
+
 def _seed_verdict(text):
     """`(landed, detail)` from `sage-gui seed`'s own summary line.
 
@@ -1015,7 +1106,7 @@ def _seed_verdict(text):
     return False, f"the node rejected the seed ({match.group(0)})"
 
 
-def _seed_via_node(sage_bin, root, sage_home, rest, marker, index):
+def _seed_via_node(sage_bin, root, sage_home, rest, marker, index, proc=None):
     """Seed the board through the node's OWN client, signed as the enrolled Companion.
 
     The node's `autoImport` signs submissions with the genesis Root, which app-v23 refuses (see the
@@ -1023,7 +1114,15 @@ def _seed_via_node(sage_bin, root, sage_home, rest, marker, index):
     `sage-gui seed` is a separate client invocation — NOT Jack's `sage_task` route — given its own
     scratch `SAGE_HOME` whose config names the companion key the node enrolled at genesis. Returns
     `(landed, detail, output)`; the node's home is never mutated.
+
+    BEFORE SUBMITTING, wait for that identity to be ADMITTED by governed app-v24 activation
+    (`_await_companion_admission`, job 164865). On a fresh app-v23 genesis the node rejects every
+    first-party companion write until the upgrade activates, so seeding the instant the REST port
+    answers can only produce `Seeded 0/1` — a startup STATE, not a refusal.
     """
+    admitted, why = _await_companion_admission(rest, proc)
+    if not admitted:
+        return False, why, ""
     seed_path = os.path.join(root, f"seed-{index}.json")
     with open(seed_path, "w", encoding="utf-8") as handle:
         json.dump(
@@ -1143,7 +1242,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
             report.append(f"[step1] {control_line}")
             try:
                 landed, why, seed_out = _seed_via_node(
-                    sage_bin, root, sage_home, _primed["addr"], marker, index)
+                    sage_bin, root, sage_home, _primed["addr"], marker, index, proc=prime)
                 if not landed:
                     report.append(
                         f"[step1] the seed did not land (attempt {index + 1}/3): {why} — the "

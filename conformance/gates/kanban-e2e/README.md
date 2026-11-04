@@ -16,7 +16,10 @@ migration that imports an old node board.
    (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
    only the node's *start* is performed by the gate here — see the #218 note below. Before each
    launch the gate waits for a free `sage.instance.lock`, so a retry never races a previous node's
-   dying holder into `rc=73`. (The port comes from the sentinel at runtime, never invented here.)
+   dying holder into `rc=73`. Before seeding, it then waits for `/ready` to report the Companion
+   **admitted** (`vendored_agent.state == "ready"`) — an answering port is not write readiness on
+   a fresh app-v23 genesis (see point 3). (The port comes from the sentinel at runtime, never
+   invented here.)
 2. **A task really exists to import.** A seed task is created through the **node's own API** — the
    legacy source the #436 migration reads once.
 3. **Which write path seeds the READ leg.** The step-4 READ-delivery assertion is deliberately kept
@@ -26,8 +29,13 @@ migration that imports an old node board.
    `sage_task` route. The node's legacy `autoImport` cannot be used for this: it signs with the
    genesis **Root**, and the Companion bootstrap activates app-v23 *at genesis*, where Root is not an
    agent — `/v1/embed` answers 403 "Active local agent required" and the import writes a bare
-   `Imported 0/1` on **both** v11.23.23 and v11.25.1. The first live session's one-time migration
-   then imports the seeded row into the local store. The write tool gets its own leg at step 6.
+   `Imported 0/1` on **both** v11.23.23 and v11.25.1. The Companion is itself only **write-admitted
+   after governed app-v24 activation**: until the personal node's upgrade ladder activates it (first
+   tick at 10 s), FinalizeBlock rejects every companion submission ("first-party companion memory
+   writes require governed app-v24 activation") and the seed prints `Seeded 0/1` — which is why the
+   gate waits on `/ready` before seeding rather than treating the port as ready. The first live
+   session's one-time migration then imports the seeded row into the local store. The write tool
+   gets its own leg at step 6.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
