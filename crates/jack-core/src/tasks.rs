@@ -1899,4 +1899,78 @@ mod tests {
             "no live child means no block — an idle prompt carries no extra text"
         );
     }
+
+    /// #462: a teammate whose model loop has stopped is **winding up** (the §13 memory capture
+    /// runs after `turn_settled`), not making progress, and emits no further callbacks. Its
+    /// silence is expected, so the stall predicate must not flag it as wedged. Driven with pinned
+    /// clocks and a controlled settle — the timer fires after the settle, no sleep.
+    #[test]
+    fn a_settled_child_is_never_flagged_stalled() {
+        use crate::TurnObserver as _;
+
+        let registry = Arc::new(TaskRegistry::new());
+        let id = registry.register(entry("child-settled", "ship the fix", true));
+        let observer = TaskProgress::new(Arc::clone(&registry), id.clone());
+        // Text flowed, then the loop stopped: from here the silence is the winding-up window.
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(400));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(200)), Some(at(400)));
+        observer.turn_settled(true); // the child's loop stopped — before its §13 write
+
+        assert!(
+            stall(&registry, at(1_000)).is_empty(),
+            "a settled child is winding up, not wedged: the stall note must not fire"
+        );
+    }
+
+    /// #462: a stall flag raised while the child was running must not outlive its settle. The
+    /// lead's live view must stop saying STALLED about a worker that has already finished its
+    /// loop and cannot be rescued anyway.
+    #[test]
+    fn a_stall_flag_does_not_outlive_the_settle() {
+        use crate::TurnObserver as _;
+
+        let registry = Arc::new(TaskRegistry::new());
+        let id = registry.register(entry("child-a", "long generation", true));
+        let observer = TaskProgress::new(Arc::clone(&registry), id.clone());
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(400));
+        registry
+            .clock(&id)
+            .expect("minted at register")
+            .pin(Some(at(200)), Some(at(400)));
+        assert_eq!(
+            stall(&registry, at(1_000)),
+            vec![("child-a".to_string(), 600, StallCause::WedgedMidStream)]
+        );
+
+        // The worker's loop stops while the flag is up.
+        observer.turn_settled(true);
+        let block = registry
+            .teammates_block(at(1_000))
+            .expect("a winding-up child is still live");
+        assert!(
+            !block.contains("STALLED"),
+            "a stall flag must not outlive the settle: {block}"
+        );
+    }
+
+    /// #462: terminal state wins. A settle arriving after the child already finished must not
+    /// revive it — a done worker renders as done.
+    #[test]
+    fn a_late_settle_does_not_revive_a_finished_child() {
+        use crate::TurnObserver as _;
+
+        let registry = Arc::new(TaskRegistry::new());
+        let id = registry.register(entry("child-done", "ship it", true));
+        let observer = TaskProgress::new(Arc::clone(&registry), id.clone());
+        registry.finish(&id, TaskStatus::Completed);
+        observer.turn_settled(true);
+        assert_eq!(registry.snapshot()[0].status, TaskStatus::Completed);
+        assert!(
+            registry.teammates_block(at(10)).is_none(),
+            "a finished child is not live, whatever else arrives"
+        );
+    }
 }
