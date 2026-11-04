@@ -84,7 +84,8 @@ pub fn capture_path_from(
         return None;
     }
     let home = home?;
-    let config_home = jack_config::resolve_config_home(get(jack_config::CONFIG_DIR_KEYS).as_deref(), home);
+    let config_home =
+        jack_config::resolve_config_home(get(jack_config::CONFIG_DIR_KEYS).as_deref(), home);
     Some(config_home.join("debug").join(CAPTURE_FILE_NAME))
 }
 
@@ -127,7 +128,9 @@ pub(crate) fn append_capped(path: &Path, record: &Value, cap: u64) {
         return;
     };
     line.push('\n');
-    let _guard = APPEND_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = APPEND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let current = std::fs::metadata(path).map_or(0, |meta| meta.len());
     let next = current.saturating_add(line.len() as u64);
     if current >= cap || next > cap {
@@ -248,7 +251,11 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "one line per request, append mode: {text:?}");
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line per request, append mode: {text:?}"
+        );
         for (n, line) in lines.iter().enumerate() {
             let value: Value = serde_json::from_str(line).expect("each line parses");
             assert_eq!(value["id"], (n + 1) as u64);
@@ -267,7 +274,10 @@ mod tests {
             append_capped(&path, &request_record(Some(id), &body()), cap);
         }
         let first = std::fs::metadata(&path).unwrap().len();
-        assert!(first <= cap, "the file never exceeds the cap: {first} <= {cap}");
+        assert!(
+            first <= cap,
+            "the file never exceeds the cap: {first} <= {cap}"
+        );
 
         // Once the cap is reached further requests are refused: the file stays a fixed prefix.
         for id in 100..200 {
