@@ -26,7 +26,8 @@
 //!      fleet's named machines.
 //! 2. Any command that reads an SSH **config** file: `~/.ssh/config`, `$HOME/.ssh/config`,
 //!    `~/.ssh/*config*`, any `*/.ssh/*config*` path (including the `config.d/` include
-//!    directory), through a common reader or an input redirect. `known_hosts` is deliberately
+//!    directory), through a common reader (`grep`/`rg`/`find` included) or an input redirect;
+//!    the same rule is applied to the `Read` and `Grep` tools' path. `known_hosts` is deliberately
 //!    **not** refused: it carries known keys/hostnames but no `Host` aliases, and this guard's
 //!    scope is host discovery from configuration. `ssh` itself is not on the reader list either
 //!    (it consumes its config internally; it cannot hand the aliases to the model).
@@ -49,8 +50,9 @@
 //! (`ssh -V`, `ssh -h`, `ssh -Q cipher`).
 //!
 //! **Declared non-coverage:** port-forward targets (`-L`/`-R`/`-D`), `ProxyCommand`, the opaque
-//! command strings behind `scp -S` / `rsync -e`, and destinations hidden in `git`'s own
-//! `sshCommand` are not inspected. `-W host:port`, `-J host[,host]`, and
+//! command strings behind `scp -S` / `rsync -e`, a path assembled at runtime (a loop over `ls`,
+//! `xargs`), and destinations hidden in `git`'s own `sshCommand` are not inspected.
+//! `-W host:port`, `-J host[,host]`, and
 //! `-o ProxyJump=host[,host]` *are* inspected because each is an explicit connection to that
 //! host. A different checker must cover those shapes if the model proves it can reach them.
 //!
@@ -93,12 +95,13 @@ const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
 
 /// Programs that read a file named in their arguments. The list follows the issue's contract
 /// (`cat`/`less`/`more`/`head`/`tail`/`grep`/`strings`/`awk`/`sed`/`xxd`/`od`/`source`) and adds
-/// the obvious file-to-text routes an agent could use instead (`base64`, `dd`, archive tools).
+/// the obvious file-to-text routes an agent could use instead (`rg`, `find`, `base64`, `dd`,
+/// archive tools).
 const CONFIG_READERS: &[&str] = &[
-    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "strings", "awk", "gawk",
-    "mawk", "sed", "xxd", "od", "source", ".", "base64", "base32", "dd", "cp", "install", "tar",
-    "zip", "gzip", "gunzip", "bzip2", "xz", "nl", "tac", "cut", "sort", "uniq", "wc", "file",
-    "stat", "python", "python3", "perl", "ruby", "node", "php", "openssl",
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "strings",
+    "awk", "gawk", "mawk", "sed", "xxd", "od", "source", ".", "base64", "base32", "dd", "cp",
+    "install", "tar", "zip", "gzip", "gunzip", "bzip2", "xz", "nl", "tac", "cut", "sort", "uniq",
+    "wc", "file", "stat", "python", "python3", "perl", "ruby", "node", "php", "openssl",
 ];
 
 /// Short `ssh`/`sftp` options that consume the rest of the token (or the next argument) as a
@@ -199,6 +202,12 @@ impl SshPolicy {
                 None => Ok(()),
             },
             "Read" => match input.get("file_path").and_then(Value::as_str) {
+                Some(path) => self.check_read_path(path),
+                None => Ok(()),
+            },
+            // `Grep` searches hidden files too (`walk.hidden(false)`), so its search root is a
+            // read path; the tool's own workspace scope is a different gate, not this contract.
+            "Grep" => match input.get("path").and_then(Value::as_str) {
                 Some(path) => self.check_read_path(path),
                 None => Ok(()),
             },
@@ -1113,6 +1122,9 @@ mod tests {
             "head -n 5 ~/.ssh/config",
             "tail -n 5 ~/.ssh/config",
             "grep -i '^Host' ~/.ssh/config",
+            "rg -n '^Host' ~/.ssh/config",
+            "find ~/.ssh -name config -exec cat {} \\;",
+            "find ~/.ssh -type f",
             "strings ~/.ssh/config",
             "awk '{print}' ~/.ssh/config",
             "sed -n '1,5p' ~/.ssh/config",
@@ -1122,7 +1134,7 @@ mod tests {
             ". ~/.ssh/config",
             "base64 ~/.ssh/config",
             "cp ~/.ssh/config /tmp/x",
-            "cat /home/someone/.ssh/config",
+            "cat /opt/fixture/.ssh/config",
             "cat .ssh/config",
             "strings ~/.ssh/*config*",
             "grep -r Host ~/.ssh",
@@ -1177,7 +1189,7 @@ mod tests {
             "~/.ssh/config",
             "$HOME/.ssh/config",
             "${HOME}/.ssh/config",
-            "/home/someone/.ssh/config",
+            "/opt/fixture/.ssh/config",
             ".ssh/config",
             "~/.ssh/ssh_config",
             "~/.ssh/config.d/99-extra",
@@ -1195,7 +1207,7 @@ mod tests {
         }
         for path in [
             "~/.ssh/known_hosts",
-            "/home/someone/project/config.toml",
+            "/opt/fixture/project/config.toml",
             "docs/spec/configuration.md",
         ] {
             assert!(
@@ -1203,6 +1215,26 @@ mod tests {
                 "must not refuse Read of {path:?}"
             );
         }
+        // The `Grep` tool's search root is judged by the same rule.
+        for path in ["~/.ssh/config", "~/.ssh", "~/.ssh/config.d"] {
+            let input = serde_json::json!({ "pattern": "Host", "path": path });
+            let refusal = policy
+                .check_request("Grep", &input)
+                .expect_err("Grep must not be allowed to read SSH config");
+            assert!(
+                refusal.reason().contains("ask the supervisor"),
+                "Grep refusal must tell the model to ask the supervisor: {refusal}"
+            );
+        }
+        assert!(
+            policy
+                .check_request(
+                    "Grep",
+                    &serde_json::json!({ "pattern": "ssh", "path": "crates/" })
+                )
+                .is_ok(),
+            "a Grep of the workspace is not an SSH-config read"
+        );
     }
 
     #[test]

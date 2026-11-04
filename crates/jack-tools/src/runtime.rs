@@ -500,6 +500,36 @@ mod tests {
         }
     }
 
+    /// #426: `Grep` walks hidden files, so a search rooted at `~/.ssh/config` is the same
+    /// config read through a different tool. The tool is behind `grep-tool`, so this arm is too.
+    #[cfg(feature = "grep-tool")]
+    #[tokio::test]
+    async fn ssh_guard_refuses_an_ssh_config_read_through_grep() {
+        let mut set = ToolSet::new();
+        set.register(Arc::new(crate::Grep::new()));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_ssh_policy(SshPolicy::default_allowlist());
+        let out = rt
+            .invoke(
+                "Grep",
+                json!({"pattern": "Host", "path": "~/.ssh/config"}),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Denied { reason } => {
+                assert!(reason.contains("ask the supervisor"), "{reason}");
+                assert!(reason.contains(".ssh/config"), "{reason}");
+            }
+            other => panic!("expected Grep of ~/.ssh/config to be denied, got {other:?}"),
+        }
+    }
+
     /// #426: a harmless command that merely contains the string "ssh" is not a destination and
     /// must not be refused — the guard keys on the program, not a substring.
     #[tokio::test]
