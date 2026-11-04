@@ -15,7 +15,7 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A parsed response: status code and decoded body bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub(crate) fn request_timeout(
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write request: {e}"))?;
 
-    let raw = read_response(&mut stream)?;
+    let raw = read_response(&mut stream, Instant::now() + timeout)?;
     parse_response(&raw)
 }
 
@@ -143,7 +143,12 @@ pub(crate) fn request_timeout(
 /// socket open sat on the read timeout and threw the answer away (`read response: Resource
 /// temporarily unavailable`). A timed-out read after a COMPLETE frame is not an error; an
 /// incomplete head is.
-fn read_response(stream: &mut std::net::TcpStream) -> Result<Vec<u8>, String> {
+///
+/// `deadline` is an ABSOLUTE bound on the whole read (#433). `SO_RCVTIMEO` only bounds a single
+/// `read` call, so a node that dribbles a byte at a time resets it forever: the nominal 60 s budget
+/// never elapsed, and a turn-end capture could sit here while the session looked wedged — the
+/// operator's "unbounded" write. Checking a wall-clock instant makes the budget aggregate.
+fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
     /// How the body's end is known.
@@ -184,6 +189,27 @@ fn read_response(stream: &mut std::net::TcpStream) -> Result<Vec<u8>, String> {
             Frame::Sized(total) if raw.len() >= total => break,
             Frame::Chunked if raw.ends_with(b"0\r\n\r\n") => break,
             _ => {}
+        }
+        // #433: the budget is AGGREGATE, checked before each read. `SO_RCVTIMEO` is reset by every
+        // byte a peer delivers, so a dribbling node never tripped the per-read timeout and the
+        // nominal 60 s expired again and again instead of once. That is the "unbounded" capture the
+        // operator hit: the turn-end write held the thread long after the turn had finished.
+        //
+        // A timed-out read is only a valid ending for `Frame::Close`, where the peer's close is the
+        // terminator. For a sized or chunked frame, stopping now would return a TRUNCATED body that
+        // `parse_response` would accept as a complete answer — a silent lie about what the node
+        // said — so that case is an error, not a short read.
+        if Instant::now() >= deadline {
+            // A close-delimited body legitimately ends on the deadline; the caller's parser
+            // decides whether what arrived is a usable frame.
+            if !matches!(&frame, Frame::Close) {
+                return Err(format!(
+                    "read response: deadline elapsed before the frame completed ({} byte(s) \
+                     received)",
+                    raw.len()
+                ));
+            }
+            break;
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -314,6 +340,36 @@ mod tests {
         );
         let r = request(&url, "GET", &[], b"").unwrap();
         assert_eq!(r.body, b"hello");
+    }
+
+    /// #433: `SO_RCVTIMEO` bounds ONE `read`, so a peer that dribbles bytes resets it forever and
+    /// the nominal budget never elapses — the capture stays "unbounded" while still nominally
+    /// having a timeout. The read must be bounded by a single ABSOLUTE deadline.
+    ///
+    /// This server promises 100 body bytes, then dribbles one byte every 40 ms — always well inside
+    /// a 200 ms per-read timeout, but far past a 200 ms budget in aggregate. Before the fix the
+    /// loop only stopped when the peer closed, and `parse_response` then accepted the truncated
+    /// body as a complete answer (the test's `unwrap_err` panicked on that `Ok`).
+    #[test]
+    fn a_dribbling_peer_cannot_outlast_the_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if sock.write_all(b"x").is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/x", addr.port());
+        let err = request_timeout(&url, "GET", &[], b"", Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("deadline elapsed"), "{err}");
     }
 
     #[test]
