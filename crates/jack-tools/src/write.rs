@@ -75,7 +75,7 @@ impl Tool for Write {
         })
     }
 
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
             return Outcome::error("Write: missing required `file_path`");
         };
@@ -88,6 +88,11 @@ impl Tool for Write {
         // §1: an existing file must have been Read; a new file needs no prior read.
         if existed && !ledger::has(&self.ledger, &path) {
             return Outcome::error(NOT_READ);
+        }
+        // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
+        // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
+        if let Some(refusal) = crate::generated::refusal_for(&path, &ctx.workspace_root) {
+            return Outcome::error(refusal);
         }
 
         let original = if existed {
@@ -221,6 +226,39 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "overwrite");
+    }
+
+    #[tokio::test]
+    async fn a_generated_artifact_is_refused_with_its_regenerator_named() {
+        // #460: a repo tree whose self-map has a regenerator script. Hand-editing the artifact is
+        // refused, and the refusal names the script instead of inviting a byte-copied diff.
+        let root = path("guarded-root");
+        std::fs::create_dir_all(root.join("ops")).unwrap();
+        std::fs::create_dir_all(root.join("crates/jack-cli/src/generated")).unwrap();
+        std::fs::write(root.join("ops/self-map-regen.sh"), "#!/bin/sh\n").unwrap();
+        let artifact = root.join("crates/jack-cli/src/generated/self-map.json");
+        std::fs::write(&artifact, "{}\n").unwrap();
+
+        let ledger = new_ledger();
+        ledger::record(&ledger, &artifact);
+        let guarded_ctx = ToolContext {
+            workspace_root: root.clone(),
+            ..ctx()
+        };
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": artifact.to_str().unwrap(), "content": "{\"x\":1}\n" }),
+                &guarded_ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("ops/self-map-regen.sh"), "{message}");
+                assert!(message.contains("#460"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "{}\n"); // untouched
     }
 
     #[test]

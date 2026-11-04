@@ -88,7 +88,7 @@ impl Tool for Edit {
         })
     }
 
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
             return Outcome::error("Edit: missing required `file_path`");
         };
@@ -106,6 +106,11 @@ impl Tool for Edit {
         let path = PathBuf::from(file_path);
         if !ledger::has(&self.ledger, &path) {
             return Outcome::error(NOT_READ);
+        }
+        // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
+        // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
+        if let Some(refusal) = crate::generated::refusal_for(&path, &ctx.workspace_root) {
+            return Outcome::error(refusal);
         }
         let original = match std::fs::read_to_string(&path) {
             Ok(original) => original,

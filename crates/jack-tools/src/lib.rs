@@ -419,6 +419,8 @@ mod file_history;
 mod glob;
 #[cfg(feature = "grep-tool")]
 mod grep;
+// #460: `Edit`/`Write` refuse a file their own repository script generates, naming the script.
+mod generated;
 mod ledger;
 mod mcp_resources;
 // #431: `Monitor` — a script whose output wakes the lead while it is still running. Registered by
