@@ -755,6 +755,54 @@ impl std::fmt::Debug for TaskRegistry {
     }
 }
 
+/// A terminal-state witness for one child's **executor** (#462).
+///
+/// The dispatcher arms this on the thread or task that actually runs the child and drops it when
+/// that executor ends. If the entry is still live at that point, the child exited without ever
+/// recording an outcome — a panic, an abort, or a dropped future — and the silence that follows is
+/// a dead child, not a wedge. The guard records the terminal status at that **true exit**, so the
+/// stall predicate needs no second liveness source: a child that has exited is never `Running`.
+///
+/// A normal [`TaskRegistry::finish`] is never overwritten: it runs first, and the guard's write is
+/// then a no-op. A child whose cancellation token has fired exits `Cancelled` (it was stopped);
+/// any other abrupt exit exits `Failed` (it never reported).
+pub struct TaskExitGuard {
+    registry: Arc<TaskRegistry>,
+    id: String,
+}
+
+impl TaskExitGuard {
+    /// Arm the exit witness for `id` on the executor that is about to run the child.
+    #[must_use]
+    pub fn arm(registry: Arc<TaskRegistry>, id: impl Into<String>) -> Self {
+        Self {
+            registry,
+            id: id.into(),
+        }
+    }
+}
+
+impl Drop for TaskExitGuard {
+    fn drop(&mut self) {
+        // Take the cancel lock and release it BEFORE the entries lock: `register` takes cancels
+        // then entries, and a guard that reached back the other way would invert that order.
+        let cancelled = self
+            .registry
+            .cancels
+            .lock_ok()
+            .get(&self.id)
+            .is_some_and(CancelToken::is_cancelled);
+        self.registry.finish_if_live(
+            &self.id,
+            if cancelled {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Failed
+            },
+        );
+    }
+}
+
 impl TaskRegistry {
     /// An empty registry.
     #[must_use]
@@ -810,6 +858,29 @@ impl TaskRegistry {
         self.entries.lock_ok().push(entry);
         self.wake();
         id
+    }
+
+    /// Move a still-live child to a terminal state; an outcome already recorded is never
+    /// overwritten. This is the exit witness's write ([`TaskExitGuard`], #462): a child whose
+    /// executor ended without reporting — a panic, an abort, a dropped future — is closed at the
+    /// true exit, not left `Running` for the stall predicate to misread as a wedge.
+    fn finish_if_live(&self, id: &str, status: TaskStatus) {
+        let changed = {
+            let mut entries = self.entries.lock_ok();
+            entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .is_some_and(|entry| {
+                    let live = entry.status.is_live();
+                    if live {
+                        entry.status = status;
+                    }
+                    live
+                })
+        };
+        if changed {
+            self.wake();
+        }
     }
 
     /// Move a child to a terminal state. Unknown ids are ignored (fail-open).
@@ -2090,5 +2161,53 @@ mod tests {
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Settled);
         registry.note_activity(&id, "Bash cargo test");
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Running);
+    }
+
+    /// #462: the reported false positive. A child whose executor ends without recording an
+    /// outcome — a panic, an abort, a dropped future — used to leave its entry `Running`, so
+    /// `mark_stalled` read the dead child's silence as a wedge and emitted the notice. The
+    /// dispatcher arms a [`TaskExitGuard`] on that executor; dropping it closes the entry at the
+    /// true exit. The control entry beside it is still flagged, so genuine stall detection is
+    /// not weakened (a live-but-silent child still fires), and a cancelled exit is `Cancelled`.
+    #[test]
+    fn an_exited_child_is_closed_and_never_flagged_stalled() {
+        let registry = Arc::new(TaskRegistry::new());
+        let exited = registry.register(entry("child-exited", "ship the fix", true));
+        let wedged = registry.register(entry("child-wedged", "audit the gate", true));
+        for task in registry.entries.lock_ok().iter_mut() {
+            task.last_activity_at = Some(at(400));
+        }
+
+        // The child's executor ended abruptly and never reached its `finish`.
+        drop(TaskExitGuard::arm(Arc::clone(&registry), exited.clone()));
+
+        assert_eq!(
+            registry.snapshot()[0].status,
+            TaskStatus::Failed,
+            "an exited child is terminal at its true exit, not `Running`"
+        );
+        assert_eq!(
+            stall(&registry, at(1_000)),
+            vec![(wedged, 600, StallCause::NoFirstChunk)],
+            "only the still-running child is reported; the exited one is dead, not stalled"
+        );
+
+        // A stopped child's abrupt exit is a cancellation, not a failure.
+        let stopping = registry.register(entry("child-stopping", "watch CI", true));
+        registry.cancel(&stopping);
+        drop(TaskExitGuard::arm(Arc::clone(&registry), stopping));
+        assert_eq!(registry.snapshot()[2].status, TaskStatus::Cancelled);
+    }
+
+    /// #462: the exit witness never overwrites an outcome the child recorded before it ended —
+    /// a normal `finish` is the authoritative report, and the guard fires after it.
+    #[test]
+    fn an_exit_guard_does_not_overwrite_a_recorded_outcome() {
+        let registry = Arc::new(TaskRegistry::new());
+        let id = registry.register(entry("child-done", "ship it", true));
+        let guard = TaskExitGuard::arm(Arc::clone(&registry), id.clone());
+        registry.finish(&id, TaskStatus::Completed);
+        drop(guard);
+        assert_eq!(registry.snapshot()[0].status, TaskStatus::Completed);
     }
 }

@@ -99,6 +99,14 @@ impl BackgroundDispatcher for RuntimeDispatcher {
     fn dispatch(&self, job: BackgroundJob) {
         let tree = job.tree.clone();
         self.0.spawn(async move {
+            // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
+            // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
+            // runtime shutdown) never reaches it and used to leave the entry `Running` — a dead
+            // child the stall watcher then read as wedged. Armed first, dropped last: a normal
+            // finish wins and the guard is then a no-op.
+            let _exit = job.tasks.as_ref().map(|tasks| {
+                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+            });
             // The child's own context: a single user message carrying the task prompt, no parent
             // history (mirrors the foreground path in `SubagentRunner::spawn`).
             let messages = vec![Message {
