@@ -16,7 +16,7 @@
 //!    - the fleet's two named machines:
 //!      - `jetson-agx-orin` — the fleet's Jetson, e.g. `/tmp/jack-fleet/jetson-fmt.sh:9`
 //!        (`ssh ... jetson-agx-orin`) and `/tmp/jack-fleet/jetson-check.sh:12`;
-//!      - `fdef-mac-mini` — GitLab Runner 6, `.gitlab-ci.yml:1875`
+//!      - `fdef-mac-mini` — GitLab Runner 6, `.gitlab-ci.yml:1911`
 //!        (`` Runner 6 (`fdef-mac-mini`, ... SHELL executor, darwin/arm64) ``) and
 //!        `docs/spec/platform/darwin-liveness.md:239`.
 //!    - loopback (`localhost`, `127.0.0.1`, `::1`), which is not egress;
@@ -68,7 +68,7 @@ pub const SSH_ALLOW_HOSTS_ENV: &str = "JACK_SSH_ALLOW_HOSTS";
 /// Hosts the fleet's own scripts and CI name. Every entry is cited where it is declared.
 ///
 /// - `jetson-agx-orin` — the fleet Jetson (`/tmp/jack-fleet/jetson-fmt.sh:9`).
-/// - `fdef-mac-mini` — GitLab Runner 6, the macOS arm64 runner (`.gitlab-ci.yml:1875`).
+/// - `fdef-mac-mini` — GitLab Runner 6, the macOS arm64 runner (`.gitlab-ci.yml:1911`).
 pub const DEFAULT_ALLOW_HOSTS: &[&str] = &["jetson-agx-orin", "fdef-mac-mini"];
 
 /// Loopback names: reaching the local machine is not egress.
