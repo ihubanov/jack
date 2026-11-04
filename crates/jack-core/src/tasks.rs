@@ -2197,6 +2197,19 @@ mod tests {
         registry.cancel(&stopping);
         drop(TaskExitGuard::arm(Arc::clone(&registry), stopping));
         assert_eq!(registry.snapshot()[2].status, TaskStatus::Cancelled);
+
+        // The real executor shape: a panicking child unwinds THROUGH the guard (the drop a
+        // dispatcher relies on), so the entry is closed even though `finish` never ran.
+        let panicking = registry.register(entry("child-panicked", "ship it", true));
+        let tasks = Arc::clone(&registry);
+        let armed = panicking.clone();
+        let outcome = std::thread::spawn(move || {
+            let _exit = TaskExitGuard::arm(tasks, armed);
+            panic!("the child executor died without recording an outcome");
+        })
+        .join();
+        assert!(outcome.is_err(), "the child executor must have panicked");
+        assert_eq!(registry.snapshot()[3].status, TaskStatus::Failed);
     }
 
     /// #462: the exit witness never overwrites an outcome the child recorded before it ended —
