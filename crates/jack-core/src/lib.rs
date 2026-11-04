@@ -86,6 +86,7 @@ pub(crate) mod test_support;
 // verified bit the memory tier commits on.
 pub mod verify;
 
+pub use agent::coalesce_user_prompts;
 pub use agent::{
     provider_failure_detail, Agent, AgentConfig, CompletionNotification, EmptyTurn,
     NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunResult, SpawnHandle, SpawnKind,

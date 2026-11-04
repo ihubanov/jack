@@ -91,6 +91,28 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
     }
 }
 
+/// #469: pick the queued prompts the next turn consumes. Two or more **plain** operator prompts
+/// already waiting are delivered as ONE combined brief, in order and with each message marked — the
+/// operator typed them quickly and expects a single answer, not one turn per keystroke. A single
+/// prompt, or a batch that contains a `/slash` or `!shell` line, takes only the oldest: a command
+/// must reach the submit-site intercept on its own, exactly as before, so it is never welded into a
+/// model brief. `None` when nothing is queued.
+fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
+    let pending = queued.peek();
+    let is_plain = |prompt: &jack_core::QueuedPrompt| {
+        !matches!(
+            prompt.text.trim_start().chars().next(),
+            Some('!') | Some('/')
+        )
+    };
+    if pending.len() > 1 && pending.iter().all(is_plain) {
+        let texts: Vec<String> = queued.take_all().into_iter().map(|p| p.text).collect();
+        Some(jack_core::coalesce_user_prompts(&texts))
+    } else {
+        queued.take_one().map(|prompt| prompt.text)
+    }
+}
+
 /// Expand every `[pasted #<id>, <N> lines]` placeholder in `text` back to its stored blob, so the
 /// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
 /// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
@@ -1445,8 +1467,8 @@ pub async fn run_interactive(
         // user is idle); while the user is typing the report stays queued in `reports_inbox` and
         // is delivered after their turn ends. Nothing is ever lost, and a relay never overtakes
         // the user's own turn.
-        let (event, autonomous) = if let Some(queued) = queued_prompts.take_one() {
-            (InputEvent::Submit { text: queued.text }, false)
+        let (event, autonomous) = if let Some(text) = take_queued_turn(&queued_prompts) {
+            (InputEvent::Submit { text }, false)
         } else if !reports_inbox.is_empty() {
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
@@ -3608,6 +3630,61 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #469: a burst of plain prompts waiting when a turn is taken becomes ONE coalesced turn
+    /// string (order preserved, each message marked), and the queue is emptied so no prompt gets a
+    /// duplicate follow-up turn.
+    #[test]
+    fn a_queued_burst_becomes_one_turn_string() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(jack_core::QueuedPrompt::new("part one"));
+        queue.enqueue(jack_core::QueuedPrompt::new("part two"));
+        queue.enqueue(jack_core::QueuedPrompt::new("part three"));
+
+        let turn = take_queued_turn(&queue).expect("a plain burst yields a turn");
+        let a = turn.find("part one").expect("one");
+        let b = turn.find("part two").expect("two");
+        let c = turn.find("part three").expect("three");
+        assert!(a < b && b < c, "order preserved across the burst");
+        assert_eq!(
+            turn.matches("--- message").count(),
+            3,
+            "each boundary marked"
+        );
+        assert!(queue.is_empty(), "one turn consumed the whole burst");
+    }
+
+    /// #469: a lone prompt is delivered verbatim — the solo path is unchanged.
+    #[test]
+    fn a_single_queued_prompt_is_verbatim() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(jack_core::QueuedPrompt::new("solo"));
+        assert_eq!(take_queued_turn(&queue).as_deref(), Some("solo"));
+        assert!(queue.is_empty());
+        assert_eq!(take_queued_turn(&queue), None, "nothing left to take");
+    }
+
+    /// #469: a command outranks coalescing. A batch containing a `/slash` or `!shell` line is
+    /// delivered oldest-first, one per turn, so the submit-site intercept still sees the command on
+    /// its own; the plain tail coalesces on the following turn.
+    #[test]
+    fn a_command_batch_is_delivered_one_per_turn() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(jack_core::QueuedPrompt::new("!echo hi"));
+        queue.enqueue(jack_core::QueuedPrompt::new("part two"));
+        queue.enqueue(jack_core::QueuedPrompt::new("part three"));
+
+        assert_eq!(take_queued_turn(&queue).as_deref(), Some("!echo hi"));
+        assert_eq!(
+            queue.len(),
+            2,
+            "the plain tail stays queued for later turns"
+        );
+
+        let next = take_queued_turn(&queue).expect("the plain pair coalesces");
+        assert!(next.contains("part two") && next.contains("part three"));
+        assert!(queue.is_empty());
+    }
 
     /// A registered tool whose body is never reached while the policy asks.
     struct Noop;
