@@ -3379,6 +3379,21 @@ impl Agent {
     /// would move bytes #201 pins and split a `tool_use` from its result. That skip is logged,
     /// never silent.
     ///
+    /// #470: re-seating the ask to the end on **every** folded round made the model read one
+    /// instruction as many deliveries — the 2026-11-04 J1 lane looped for ~25 minutes re-checking a
+    /// supervisor note it had already carried out, because each re-seat looked like a brand-new
+    /// user message. The ask itself must stay byte-identical (it is the user's own words, #337), so
+    /// the re-show is marked by a harness frame pushed directly **above** it (see
+    /// [`reseat_already_delivered_frame`]) on every arm that is a *re-delivery*: the folded
+    /// after-a-tool-round move and the evicted-ask restore. The turn's opening request (#416) is the
+    /// *first* delivery and is left unmarked.
+    ///
+    /// We chose the marker over "reseat only when the fold dropped the ask": the fold re-inserts the
+    /// live ask into its tail by construction (#337), so a dropped ask is the rare restore arm, and
+    /// skipping the move when the ask survives would end the request on a bare tool result or a
+    /// synthesized block — the exact #434 defect this re-seat exists to remove. Marking removes the
+    /// ambiguity without giving up the salience.
+    ///
     /// #417: a **results-bearing** ask (the queued-prompt seam appends the new prompt to the newest
     /// user message, which in a tool loop carries the last round's `tool_result` blocks) is never
     /// moved — its results would be separated from the `tool_use` that answers them. The fold and
@@ -3453,26 +3468,40 @@ impl Agent {
         match found {
             Some(pos) => {
                 let ask_message = out.remove(pos);
-                out.push(ask_message);
                 if opening {
+                    // The turn's opening request: the ask's FIRST delivery this turn. No marker —
+                    // it is a fresh instruction, not a re-show (#416/#470).
+                    out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #416 ask-reseated sid={sess} blocks_above={}",
                         out.len() - 1
                     ));
                 } else {
+                    // A folded round after a tool call: this is a RE-SHOW of the instruction the
+                    // model already received. The frame rides directly above the verbatim ask so
+                    // the model never reads it as a new delivery (#470).
+                    out.push(reseat_already_delivered_frame());
+                    out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
-                         blocks_above={}",
+                         already_delivered=true blocks_above={}",
                         out.len() - 1
                     ));
                 }
             }
             None => {
                 // The fold evicted the ask (or rendering split it): restore the transcript's own
-                // message and say so, so a missing ask is never silent.
+                // message and say so, so a missing ask is never silent. It is still the same
+                // instruction the turn already carried (a re-show, never a new delivery) — mark it
+                // when this is not the opening request (#470).
+                if !opening {
+                    out.push(reseat_already_delivered_frame());
+                }
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
-                    "jack-fold: #434 ask-restored sid={sess} (the shaped request did not carry it)"
+                    "jack-fold: #434 ask-restored sid={sess} already_delivered={} \
+                     (the shaped request did not carry it)",
+                    !opening
                 ));
             }
         }
@@ -5574,6 +5603,32 @@ fn message_text(message: &Message) -> String {
         .join("\n")
 }
 
+/// #470: the harness frame pushed directly **above** a re-seated live ask.
+///
+/// #434 re-seats the ask to the end of every shown request so it stays visible after a fold. Read
+/// on its own at the end of the request, the verbatim ask looks like a brand-new user message on
+/// *every* tool round, and the model answers an instruction it already carried out again and again
+/// — the 2026-11-04 J1 lane looped for ~25 minutes re-checking one supervisor note it had already
+/// actioned. This frame is meta harness text, not the user's words, and it lets the model read the
+/// ask below as a re-show rather than as the Nth delivery of the same instruction. The ask message
+/// itself is untouched, so the "verbatim, exactly once" contract (#337) still holds.
+const RESEAT_ALREADY_DELIVERED_FRAME: &str = "[harness] The message directly below is the same \
+instruction you received earlier in this turn. It is already delivered and still in effect: keep \
+carrying it out, and do not re-acknowledge it as a new message.";
+
+/// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
+/// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
+/// encoding sends it to the model exactly like any other message, which is the point.
+fn reseat_already_delivered_frame() -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: RESEAT_ALREADY_DELIVERED_FRAME.to_string(),
+        }],
+        is_meta: true,
+    }
+}
+
 /// #416: the `--debug` witness for the request's final user block.
 ///
 /// A turn that answers as if no instruction arrived is undiagnosable after the fact: the request
@@ -6394,6 +6449,269 @@ mod tests {
             "the in-flight read survives in the request"
         );
         witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
+    }
+
+    /// A recall source that always returns one transcript hit, enough to make the fold engage.
+    struct OneHitRecall;
+    impl jack_dynmem::RecallDeps for OneHitRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:1".into(),
+                text: "an older recalled note".into(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    fn text_of(message: &Message) -> String {
+        message.user_text().trim().to_string()
+    }
+
+    /// #470 arm 1 — THE LOOP GATE. One instruction carried across a multi-round tool turn: on the
+    /// turn's opening request the ask is delivered **fresh** (verbatim, last, unmarked), and on
+    /// **every** folded mid-turn request it is re-seated *marked as already delivered* — the model
+    /// is never told the same instruction is a new delivery. This drives `request_messages` at each
+    /// round in flow (not by timing), so it reproduces the exact shape the 2026-11-04 J1 lane
+    /// looped on.
+    ///
+    /// **What makes this red before the fix:** after the opening request the reseat pushes the bare
+    /// ask at the end of every folded round with no frame, so the "marked on every round" assertion
+    /// fails on every round after the first — the model reads the same text as an Nth delivery.
+    #[test]
+    fn a_reseated_ask_is_marked_already_delivered_on_every_tool_round() {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-470-loop".into()),
+                // Small window so the fold engages within the first few tool rounds below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+
+        let live = "Session 3 findings only: read the reports and write one summary";
+        // ~14 KB per round: the transcript clears the 8k fold budget by round three.
+        let read = "filler line that stands in for a large file read\n".repeat(300);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+        ];
+
+        // The turn's opening request: the FIRST delivery. The ask is last and NOT marked.
+        let opening = agent.request_messages(&history);
+        let first = opening.last().expect("the opening request is never empty");
+        assert!(
+            first.is_user_turn() && !first.is_meta && text_of(first) == live,
+            "the opening request ends on the fresh, verbatim ask"
+        );
+        let opening_marked = opening.len() >= 2
+            && text_of(&opening[opening.len() - 2]) == RESEAT_ALREADY_DELIVERED_FRAME;
+        assert!(
+            !opening_marked,
+            "the opening request is the first delivery — it must NOT carry the \
+             already-delivered frame"
+        );
+
+        let mut folded_rounds = 0usize;
+        for i in 0..12u32 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+
+            let out = agent.request_messages(&history);
+            let folded = out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            });
+            if !folded {
+                continue;
+            }
+            folded_rounds += 1;
+
+            // #434 is KEPT: the ask is present, verbatim and last on the folded round.
+            let last = out.last().expect("the folded request is never empty");
+            assert!(
+                last.is_user_turn() && !last.is_meta && text_of(last) == live,
+                "round {i}: the folded request still ends on the live ask (#434)"
+            );
+            // #470 is the FIX: it is marked as already delivered — the frame rides directly above.
+            let marker = out
+                .get(out.len() - 2)
+                .expect("the frame must sit above the ask on a folded round");
+            assert!(
+                marker.is_meta && text_of(marker) == RESEAT_ALREADY_DELIVERED_FRAME,
+                "round {i}: a re-seated ask must be marked already-delivered, or the model reads \
+                 the same instruction as a new delivery every tool round (#470) — got {out:#?}"
+            );
+            // Still exactly one copy of the ask (the frame is meta, not a copy).
+            let copies = out
+                .iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == live)
+                .count();
+            assert_eq!(copies, 1, "round {i}: exactly one copy of the live ask");
+        }
+
+        assert!(
+            folded_rounds >= 3,
+            "the loop gate needs 3+ folded tool rounds to be non-vacuous (got {folded_rounds})"
+        );
+        witness(&format!(
+            "WITNESS #470 arm=loop folded_rounds={folded_rounds} ask=last_verbatim frame=above"
+        ));
+    }
+
+    /// #470 arm 2 — the #434 benefit is KEPT. When the fold actually dropped the ask from the
+    /// shaped request, the reseat restores the transcript's own copy so the instruction is still
+    /// visible — and, because the turn already received it, it is restored **marked as already
+    /// delivered**, never as a fresh message. Drive `reseat_live_ask` directly with a shaped
+    /// request that lacks the ask, so the assertion is on control flow, not on a fold that may or
+    /// may not have dropped it.
+    ///
+    /// **What makes this red before the fix:** the evicted-ask restore arm pushes the bare ask with
+    /// no frame, so the "restored and marked" assertion fails.
+    #[test]
+    fn a_fold_that_dropped_the_ask_restores_it_marked_already_delivered() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-470-restore".into()),
+                ..Default::default()
+            },
+        );
+
+        let live = "carry out the original ask from the turn's start";
+        // The turn in flight: the ask, then a tool round whose result is the newest transcript row
+        // (so this is a mid-turn request, not the opening one).
+        let transcript = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        // The shaped request the fold produced: the recalled prefix and the newest tool round, but
+        // the ask itself was dropped.
+        let mut out = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "<recalled-memory>older context</recalled-memory>".into(),
+                }],
+                is_meta: true,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        assert!(
+            !out.iter()
+                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "precondition: the shaped request dropped the ask"
+        );
+
+        agent.reseat_live_ask(&transcript, "sess-470-restore", true, &mut out);
+
+        let last = out.last().expect("the request is never empty");
+        assert!(
+            last.is_user_turn() && !last.is_meta && text_of(last) == live,
+            "the dropped ask is restored as the live ask, so #434's benefit is kept"
+        );
+        let marker = out
+            .get(out.len() - 2)
+            .expect("the restored ask must be marked");
+        assert!(
+            marker.is_meta && text_of(marker) == RESEAT_ALREADY_DELIVERED_FRAME,
+            "a restored ask is a re-show of an instruction the turn already received and must be \
+             marked already-delivered (#470) — got {out:#?}"
+        );
+        witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
     }
 
     /// #417: the queued-prompt seam appends the operator's prompt to the newest **user** message
