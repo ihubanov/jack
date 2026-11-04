@@ -232,3 +232,76 @@ Observation rows for this design live in `docs/provenance/peer/82-m6-peer-gate.m
 contract is inherited from `docs/provenance/peer/83-peer-message-frame.md`. The runner's own
 `--self-test` is the CI-executable evidence that the gate is non-vacuous; the live run is the
 architect's to perform.
+
+---
+
+## 9. The two-Jack gate (#431) — CI/Jetson, no reference, no gateway
+
+The reference ⇄ Jack gate above proves parity against the oracle but can only run where the
+pinned reference and the live gateway exist. `#431` Tier 1 gap 4 asks the narrower, independently
+re-runnable question: **do two real Jack sessions actually talk over the peer socket, does the
+receiver's live session observe the message, and does a reply come back?** That gate needs neither
+the reference nor a gateway.
+
+```
+bash ops/m6-peer-gate.sh --two-jack [--transport-only] [--repeats N]
+bash ops/m6-peer-gate.sh --negative-control     # proves the gate can go RED
+```
+
+### 9.1 Two REAL components
+
+Both ends are real `jack` held sessions (`--print --input-format stream-json`), built from this
+tree with `live-transport`, each with its own `JACK_CONFIG_DIR`/`HOME`, its own working directory
+(trust recorded first, #188) and its own explicit `--messaging-socket-path` under the scratch tree.
+They are distinct pids with distinct socket dirs; nothing is in-process or shared.
+
+The only stand-in is the **model**: a loopback Anthropic-wire stub (the same shape `ops/bundle-
+session-smoke.sh` uses) answers each turn. When the newest user turn writes
+`M6SEND to=uds:<path> nonce=<n>` the stub asks for one `SendMessage` with those values; after the
+tool result it answers text. The stub is an oracle for **whether a value reached a session's model
+context**, so it can tell A's context from B's by the distinct `JACK_MODEL` carried on each request.
+It is not the peer: every peer frame is written by one real jack process and read by the other over
+a real unix socket.
+
+### 9.2 Assertions
+
+Fresh nonces are minted per run and per direction; neither is ever given to the other process.
+
+- **A1** — A's transcript: `SendMessage` `tool_use` to `"uds:<B.sock>"` carrying `nonce_A`, with the
+  matching tool result `{"success":true,…}` (the peer accepted and receipted the frame).
+- **A2** — B's transcript: a `<peer-message …>` user record carrying `nonce_A` **and** A's
+  `replyTo` socket — written by B's live process while it runs. A value B could obtain only over
+  the socket.
+- **B1** — B's transcript: `SendMessage` to `"uds:<A.sock>"` carrying `nonce_B`, `success:true`.
+- **B2** — A's transcript: a `<peer-message …>` record carrying `nonce_B` (the reply landed on A's
+  real inbox).
+- **Bind/teardown** — each registry entry names its own `messagingSocketPath`, each socket is mode
+  `0600` and answers `ping`→`pong`, and after `SIGTERM` both the socket and its registry entry are
+  gone.
+- **Fail-capability** — `--negative-control` drives the same sender at an absent receiver and
+  PASSES only when the `success:true` arm goes RED. (`--self-test` separately proves the record
+  assertions reject a mutated nonce.)
+
+Every step is bounded (`M6_PEER_TIMEOUT`, default 60 s); the CI row bounds the whole invocation and
+runs `--repeats 3`.
+
+### 9.3 Known gap — the live turn does not consume an inbound peer message
+
+The held session journals an inbound `<peer-message>` as a transcript **chain root**
+(`parentUuid:null`; `crates/jack-core/src/session.rs`, `peer_writer`) and does **not** append it to
+the `messages` the live turn sends. The full gate therefore has a fifth arm: the receiver's model
+request for its next turn must carry `nonce_A`. It is **ABSENT today**, measured 3/3 on the Jetson,
+so the full `--two-jack` command REDs and the CI row runs `--transport-only`, which prints the
+result as `DIAG` and gates the transport instead. The gap is tracked in issue #464; fixing it is
+a product change (inject the inbound record into the live turn chain), not a harness change.
+
+### 9.4 Does NOT cover (the two-Jack gate)
+
+- **Model behaviour.** The model is a stub; PASS does not grade what a real model would do with an
+  inbound message, and the turn-context arm is the explicit stand-in for that question.
+- **Live-turn injection.** See §9.3 — the full acceptance REDs until the product injects inbound
+  records; `--transport-only` is not that assertion.
+- **Teams, named peers and broadcast.** Only the explicit `uds:<path>` address is exercised.
+- **herdr, `bridge:` peers, cross-host, discovery/liveness beyond registry+ping, ordering,
+  concurrency, retries, authentication.** Same boundary as §6.
+- **Platform.** Linux, unix sockets only.

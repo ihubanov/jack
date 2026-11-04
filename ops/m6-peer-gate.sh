@@ -6,7 +6,11 @@
 # back. PASS is decided by the two real processes' own on-disk transcripts; see
 # docs/gates/m6-peer-gate.md for the design, the assert set, and the explicit NOT-COVERED list.
 #
-#   bash ops/m6-peer-gate.sh              # the gate (needs the pinned reference + live gateway)
+#   bash ops/m6-peer-gate.sh --two-jack   # #431 gate: TWO real jack sessions, no reference/gateway
+#   bash ops/m6-peer-gate.sh --two-jack --transport-only   # the CI row (skips the known-red arm)
+#   bash ops/m6-peer-gate.sh --negative-control            # proves the gate can go RED
+#   bash ops/m6-peer-gate.sh              # the reference ⇄ jack parity gate (needs the pinned
+#                                         # reference + live gateway; architect-run)
 #   bash ops/m6-peer-gate.sh --self-test  # CI-safe: exercises the codec + assertions, no deps
 #
 # Env: JACK_BIN (default target/debug/jack; built with live-transport if absent),

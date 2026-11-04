@@ -675,6 +675,59 @@ m6-peer-gate-selftest:
   script:
     - bash ops/m6-peer-gate.sh --self-test
 
+# Two-Jack peer gate (#431 Tier 1 gap 4). TWO real jack held sessions, isolated homes and
+# distinct socket dirs, exchange fresh nonces over their own unix sockets: the sender's
+# `success:true`, the receiver's `<peer-message>` record, and the reply landing back are all
+# asserted. The model is a loopback stub (the bundle-session-smoke shape); both peer endpoints
+# are real processes. No reference tree and no gateway are needed.
+#
+# The TRANSPORT gate is required: 4 consecutive greens on the Jetson (1 + `--repeats 3`) and the
+# whole exchange is scripted against the stub, so it is deterministic. `--negative-control`
+# proves the `success:true` arm goes RED when the receiver is absent.
+#
+# The FULL acceptance (`--two-jack` without `--transport-only`) has one more arm: the receiver's
+# live model context must carry the inbound peer text. It is RED 3/3 today because the held
+# session journals inbound messages as chain roots that do not enter the turn chain (§9.3 of
+# docs/gates/m6-peer-gate.md). The row below runs that arm as an EXPECTED RED and fails if it
+# ever changes shape without the gate being promoted — the gap is tracked in issue #464.
+peer-gate-two-jack:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes:
+        - "ops/m6_peer_gate.py"
+        - "ops/m6-peer-gate.sh"
+        - "crates/jack-cli/src/peer.rs"
+        - "crates/jack-cli/src/turn.rs"
+        - "crates/jack-peer/**/*"
+        - "crates/jack-core/src/session.rs"
+        - "crates/jack-core/src/team.rs"
+        - "docs/gates/m6-peer-gate.md"
+        - ".gitlab-ci.yml"
+  script:
+    - bash ops/m6-peer-gate.sh --self-test
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "peer-gate-two-jack: no binary at target/debug/jack — refusing a harness-only PASS" >&2
+        exit 1
+      fi
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 180 bash ops/m6-peer-gate.sh --negative-control --no-build
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 300 bash ops/m6-peer-gate.sh --two-jack --transport-only --repeats 3 --no-build
+    - |
+      # The known-red arm, pinned: it must RED exactly at `turn-context:`. A pass here means the
+      # product began injecting inbound peer records — drop `--transport-only` from the row above.
+      set +e
+      JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 180 bash ops/m6-peer-gate.sh --two-jack --no-build >/tmp/peer-full.log 2>&1
+      rc=$?
+      set -e
+      if [ "$rc" -ne 1 ] || ! grep -q 'turn-context:' /tmp/peer-full.log; then
+        echo "peer-gate-two-jack: the full gate no longer REDs at turn-context: (rc=$rc); promote the arm" >&2
+        cat /tmp/peer-full.log >&2
+        exit 1
+      fi
+      echo "peer-gate-two-jack: expected RED observed at turn-context: ($(grep 'turn-context:' /tmp/peer-full.log | head -1))"
+
 # Clean-room guard self-test. The guard (`.claude-local/.../hooks/clean-room-guard.sh`) is what
 # makes plan §2 mechanically unbreakable: it DENIES reading the reference source tree while
 # ALLOWING the reference CLI to be run. On 2026-10-12 it was found INERT — the session exported
