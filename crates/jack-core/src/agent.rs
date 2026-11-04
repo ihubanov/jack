@@ -10630,6 +10630,101 @@ mod tests {
         );
     }
 
+    /// #468: the lead-side consumer path end to end, at the seam the CLI uses. Drain the file
+    /// inbox → render it → enqueue it → the model's FIRST request carries the worker's body and
+    /// the sender, and the drained entry is on disk as `read: true` (a second drain is empty).
+    #[tokio::test]
+    async fn a_drained_team_inbox_message_reaches_the_turn_input() {
+        let root = std::env::temp_dir().join(format!("jack-team-seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inbox = crate::team::TeamInbox::new(&root);
+        inbox
+            .append(
+                crate::team::DEFAULT_TEAM,
+                crate::team::DEFAULT_SENDER,
+                &crate::team::TeamMessage::new(
+                    "worker-7",
+                    "SHIP-IT-now",
+                    "status",
+                    "2026-10-04T08:39:43.633Z",
+                ),
+            )
+            .unwrap();
+
+        let queue = PromptQueue::new();
+        let drained = inbox
+            .take_unread(crate::team::DEFAULT_TEAM, crate::team::DEFAULT_SENDER)
+            .unwrap();
+        assert_eq!(drained.len(), 1);
+        let text = crate::team::render_inbox_for_turn(&drained);
+        queue.enqueue(QueuedPrompt::new(text));
+
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "noted".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "start".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("SHIP-IT-now"),
+            "the drained body must reach the turn input"
+        );
+        assert!(
+            first.contains("worker-7"),
+            "the frame names the sender for attribution"
+        );
+
+        // The settled turn drops what it delivered; the file itself was already flipped to read,
+        // so a second drain finds nothing new.
+        queue.discard_delivered();
+        assert!(queue.is_empty());
+        assert!(inbox
+            .take_unread(crate::team::DEFAULT_TEAM, crate::team::DEFAULT_SENDER)
+            .unwrap()
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn a_queued_prompt_stays_queued_when_the_turn_errors_after_the_injection() {
         // #332 arm (ii-b), the NON-VACUOUS unsafe arm: the peek runs at the top of the first

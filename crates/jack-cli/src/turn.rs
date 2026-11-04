@@ -340,13 +340,33 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // follows, so `-p` still ends with one answer — the final one, which names the outcome.
             let mut result = result;
             let mut messages = result.messages.clone();
-            while !prep.reports.is_empty() || prep.tasks.running() > 0 {
-                if prep.reports.is_empty() {
-                    // Nothing to fold yet. `notify_one` leaves a permit, so a report that landed
-                    // between the check above and this wait still wakes us immediately.
+            // #468: the lead's own file inbox. A worker's `SendMessage {to: "team-lead"}` appends
+            // here; draining it before the run is declared over is what stops a headless lead from
+            // exiting with unread messages.
+            let team_inbox = jack_core::TeamInbox::new(prep.config_home.clone());
+            loop {
+                // #468: fold any newly-arrived team message onto the queued-prompt channel, so the
+                // next turn injects it at the same seam a steered prompt uses. A read error is
+                // reported, not fatal — the message stays unread for the next poll.
+                match team_inbox.take_unread(DEFAULT_TEAM, DEFAULT_SENDER) {
+                    Ok(entries) if entries.is_empty() => {}
+                    Ok(entries) => {
+                        let text = jack_core::render_inbox_for_turn(&entries);
+                        prep.prompts.enqueue(jack_core::QueuedPrompt::new(text));
+                    }
+                    Err(err) => eprintln!("error: team inbox: {err}"),
+                }
+                if prep.reports.is_empty() && prep.tasks.running() == 0 && prep.prompts.is_empty() {
+                    break;
+                }
+                if prep.reports.is_empty() && prep.prompts.is_empty() {
+                    // A child still runs but has nothing to fold yet. `notify_one` leaves a
+                    // permit, so a report that landed between the check above and this wait
+                    // still wakes us immediately.
                     prep.relay_wake.notified().await;
                     continue;
                 }
+                let queued_before = prep.prompts.len();
                 let start = messages.len();
                 let relay = match prep
                     .agent
@@ -368,6 +388,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                             return ExitCode::from(1);
                         }
                     }
+                }
+                // The turn settled normally, so the queued prompts it delivered already reached
+                // the model. Drop them (#332's settled action) — otherwise the queue never
+                // empties and `-p` would never exit.
+                prep.prompts.discard_delivered();
+                if queued_before > 0 && prep.prompts.len() >= queued_before {
+                    // The turn ended before it reached the injection seam (an early MaxTurns or
+                    // cancel return), so these prompts were never delivered. Drop them, naming
+                    // the count: leaving them queued would spin this loop forever.
+                    let mut dropped = 0;
+                    while prep.prompts.take_one().is_some() {
+                        dropped += 1;
+                    }
+                    eprintln!("error: team inbox: {dropped} message(s) not delivered");
                 }
                 messages = relay.messages.clone();
                 result = relay;
@@ -960,6 +994,11 @@ struct Prepared {
     /// sleeping the instant the registry settles a child — after the dispatcher has deposited
     /// its report — instead of polling the queue.
     relay_wake: Arc<tokio::sync::Notify>,
+    /// #468: the queued-prompt channel the `-p` driver deposits drained team-inbox text on. The
+    /// agent holds a clone (`with_queued_prompts`), so the text is injected at the same turn seam
+    /// an interactive steer uses; the driver keeps this handle to tell "an autonomous turn is
+    /// owed" from "the run is over".
+    prompts: jack_core::PromptQueue,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -1394,6 +1433,10 @@ async fn prepare(
     .with_tasks(tasks.clone())
     .with_inner(Box::new(task_stop));
     let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(teams)));
+    // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
+    // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
+    // interactive prompt uses.
+    let prompts = jack_core::PromptQueue::new();
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1404,6 +1447,8 @@ async fn prepare(
     .with_tool_selector(selector)
     // #306 S1: the driver keeps a clone so it can tell a pending report from none after `run`.
     .with_background_reports(channel.clone())
+    // #468: same channel for a drained team-inbox message, so a headless lead's turn carries it.
+    .with_queued_prompts(prompts.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
@@ -1467,6 +1512,7 @@ async fn prepare(
         hooks,
         memory,
         reports: channel,
+        prompts,
         tasks,
         relay_wake,
     })
