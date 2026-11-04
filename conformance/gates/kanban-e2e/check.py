@@ -58,7 +58,6 @@ The gate FAILS LOUDLY (a non-zero exit with a NAMED reason) on a missing prerequ
 silent skip reading as a pass would be a second #193 inside the gate meant to catch #193s.
 """
 import argparse
-import http.client
 import json
 import os
 import re
@@ -113,9 +112,12 @@ SENTINEL_REL = os.path.join("sage", "jack-node.json")
 # THAT IDENTITY IS ONLY WRITE-ADMITTED AFTER app-v24. On the genesis chain the node holds
 # first-party companion writes fail-closed until the governed app-v24 upgrade activates, and
 # rejects them in FinalizeBlock ("first-party companion memory writes require governed app-v24
-# activation", job 164865). The gate therefore waits for `/ready`'s `vendored_agent` to read
-# `ready` before seeding — see `_await_companion_admission`; it never mistakes "the REST port
-# answers" for "the Companion may write".
+# activation", job 164865). The gate therefore waits for the CHAIN to report app-v24 applied before
+# seeding — see `_await_app_v24`; it never mistakes "the REST port answers" for "the Companion may
+# write". The wait is on `sage-gui upgrade status` (the node's own supported client), not on
+# `/ready`'s `vendored_agent`: that block exists only while the genesis-only bootstrap env is
+# loaded, so a re-booted attempt reports a healthy `/ready` with no vendored block while the chain
+# still refuses the write (job 165313, attempts 2-3).
 COMPANION_KEY_REL = os.path.join("agents", "jack", "agent.key")
 SEED_DOMAIN = "jack-e2e"
 
@@ -822,12 +824,23 @@ _STANDUP_BUDGET_S = 40
 # into a MISMATCH (job 66259, 2026-10-21). Still bounded, and only the failure path pays it.
 _ANSWER_BUDGET_S = 30.0
 
-# How long a CONFIGURED first-party Companion may stay fail-closed waiting for governed app-v24
-# activation (job 164865). This is a startup STATE the shipped binary reports (`/ready` →
-# `vendored_agent.state == "waiting_for_app_v24"`), not a retryable slowness: the personal-node
-# ladder's FIRST proposal tick is 10 s, then app-v24 activates on the next block. 60 s is six
-# ladder ticks of margin and still a bounded red that names the last state it saw.
-_COMPANION_ADMISSION_BUDGET_S = 60.0
+# How long the chain may take to apply app-v24 after the node starts (job 164865, re-measured on
+# job 165313). The runtime is fixed by SAGE's own design, not by runner speed:
+#   * the personal-node ladder ticks every 30 s and proposes the next rung (app-v24)
+#     (`personal-node upgrade ladder armed interval=30000`, `cmd/sage-gui/upgrade_watchdog.go`);
+#   * activation is `propose_height + defaultUpgradeDelayBlocks`, and that floor is 200 blocks and
+#     is NOT env/config overridable (`internal/abci/upgrade_delay_default.go`; only a
+#     `v119testfixture` build tag lowers it, and this gate runs the SHIPPED bundle);
+#   * an idle post-app-v12 chain mints no blocks, so the pump heartbeats one block per 5 s
+#     (`defaultPumpInterval`, `cmd/sage-gui/upgrade_pump.go:37`) — 30 s + 200 × 5 s = 1030 s.
+# 1200 s covers that worst case with ~3 minutes of margin. The budget is computed ONCE per run and
+# shared across attempts (the chain persists), so retries cannot multiply it.
+_APP_V24_BUDGET_S = 1200.0
+
+# `sage-gui upgrade status` prints the chain's applied app version on this line
+# (`runUpgradeStatus`, `cmd/sage-gui/upgrade.go`).
+_CHAIN_APP_VERSION_RE = re.compile(r"Chain app version\s*:\s*(\d+)")
+_PENDING_PLAN_RE = re.compile(r"Pending plan\s*:\s*(.+)")
 
 
 def _last_log_line(path, limit=400):
@@ -943,7 +956,7 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
 
     An ANSWERING REST port is deliberately the whole stand-up predicate here (the self-test's stub
     arms depend on that); write readiness of the enrolled Companion is a SEPARATE wait the seed
-    step performs (`_seed_via_node` → `_await_companion_admission`), because "the port answers" is
+    step performs (`_seed_via_node` → `_await_app_v24`), because "the port answers" is
     not "the Companion may write" on a fresh app-v23 genesis (job 164865).
     """
     started = time.time()
@@ -1019,75 +1032,74 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     return None, None, reason, log_path
 
 
-def _ready_body(rest, timeout=2.0):
-    """`(http_status, body)` from the node's `GET /ready`, or `(None, None)` when it does not answer.
+def _chain_app_version(sage_bin, rpc, client_home):
+    """`(version, detail)` from the node's own `sage-gui upgrade status --rpc <rpc>`.
 
-    `/ready` lives on the REST listener (`api/rest/server.go`). While a configured first-party
-    Companion waits for governed app-v24 activation the handler answers **503 WITH the JSON body**,
-    so the status code is NOT the verdict — only `vendored_agent` inside the body is. A parse
-    failure returns the status with `body=None`; the caller treats that as "not yet".
+    `upgrade status` is a read-only ABCI query (`/upgrade/governance-status`,
+    `cmd/sage-gui/upgrade.go:244`), i.e. the node's SUPPORTED client surface: it needs no instance
+    lock (only `serve` acquires it, `cmd/sage-gui/main.go`) and no config (`runUpgradeStatus` never
+    calls LoadConfig). `client_home` is scratch, so the node's own home is never touched. `rpc` must
+    be an `http://` URL: the client builds it with string concatenation and Go's http client has no
+    `tcp` scheme (`readABCIQueryValue`, `cmd/sage-gui/upgrade_lineage.go:541`).
     """
-    host, _, port = (rest or "").rpartition(":")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", tempfile.gettempdir()),
+        "SAGE_HOME": client_home,
+    }
     try:
-        port = int(port)
-    except ValueError:
-        return None, None
-    try:
-        conn = http.client.HTTPConnection(host or "127.0.0.1", port, timeout=timeout)
-        try:
-            conn.request("GET", "/ready")
-            response = conn.getresponse()
-            payload = response.read(1024 * 1024)
-            try:
-                body = json.loads(payload.decode("utf-8", "replace"))
-            except ValueError:
-                body = None
-            return response.status, body
-        finally:
-            conn.close()
-    except (OSError, http.client.HTTPException):
-        return None, None
+        done = subprocess.run(  # noqa: S603 - fixed argv; the binary is the caller's artifact
+            [sage_bin, "upgrade", "status", "--rpc", rpc],
+            env=env, capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return None, f"`upgrade status` could not run: {err}"
+    output = (done.stdout or "") + (done.stderr or "")
+    match = _CHAIN_APP_VERSION_RE.search(output)
+    if not match:
+        last = output.strip().splitlines()[-1] if output.strip() else "no output"
+        return None, f"`upgrade status` printed no chain app version ({last})"
+    plan = _PENDING_PLAN_RE.search(output)
+    return int(match.group(1)), (f" ({plan.group(1).strip()})" if plan else "")
 
 
-def _await_companion_admission(rest, proc, budget=_COMPANION_ADMISSION_BUDGET_S):
-    """Wait until a CONFIGURED first-party Companion is admitted by governed app-v24 activation.
+def _await_app_v24(sage_bin, rpc, client_home, proc=None, deadline=None):
+    """Wait until the CHAIN reports app-v24 applied — the condition FinalizeBlock enforces.
 
-    WHY THIS WAIT EXISTS (job 164865). A genuinely fresh SAGE home boots the chain at app-v23 FROM
-    GENESIS with the Companion enrolled (`SAGE_VENDORED_AGENT_*`, #335). On that chain the node holds
-    first-party companion writes fail-closed until the governed app-v24 upgrade activates
-    (`requireAppV24ForDirectGenesisCompanion`, `internal/abci/appv24_memory_lifecycle.go`): until
-    then EVERY `/v1/memory/submit` signed as that companion is rejected in FinalizeBlock with
-    `memory submit rejected: first-party companion memory writes require governed app-v24
-    activation`, and `sage-gui seed` honestly reports `Seeded 0/1`. This is a documented STARTUP
-    STATE, not a refusal: the personal-node ladder's first proposal tick is 10 s and app-v24
-    activates on the next block; the node's own 1 s worker then flips
-    `vendored_agent.state` from `waiting_for_app_v24` to `ready` and `/ready` from 503 to 200.
+    WHY THIS WAIT EXISTS (job 164865, re-measured job 165313). A genuinely fresh SAGE home boots the
+    chain at app-v23 FROM GENESIS with the Companion enrolled (`SAGE_VENDORED_AGENT_*`, #335).
+    `requireAppV24ForDirectGenesisCompanion` (`internal/abci/appv24_memory_lifecycle.go:135-152`)
+    rejects EVERY `/v1/memory/submit` signed as that companion until app-v24 is applied, and
+    `sage-gui seed` honestly reports `Seeded 0/1`. The predicate is `IsAppV24ActiveForNextTx()` =
+    `Height+1 > appliedHeight`, driven only by an APPLIED app-v24 UpgradePlan
+    (`refreshAppV24Fork`, same file) — so the chain's own app version is the authoritative witness.
 
-    The gate therefore must not read "the REST port answers" as "the Companion may write". It waits
-    on the state the BINARY publishes — never on a sleep, a port, or an inferred app version — so a
-    node that never activates still fails, with the last state it saw named in the red.
+    NOT `/ready`'s `vendored_agent` (job 165313): that block is populated only when
+    `cfg.VendoredAgentBootstrap != nil` (`cmd/sage-gui/node.go:917`), which on a re-boot is nil
+    because the bootstrap env is genesis-only (`first_init`). A retry therefore answered `/ready`
+    200 with NO vendored block while the chain still refused the write, and the old
+    `required == false ⇒ admitted` shortcut seeded straight into the refusal (attempts 2-3).
 
-    Returns `(admitted, reason)`. An unconfigured node (`vendored_agent.required` false — the retry
-    path, whose persisted chain already climbed past v24) returns True without waiting.
+    ONE deadline per run (the chain persists across attempts) so retries cannot multiply the
+    budget. A node that never activates still fails, naming the last version and pending plan it
+    saw. Returns `(active, reason)`.
     """
-    deadline = time.time() + budget
-    seen = "no /ready answer"
+    seen = "no `upgrade status` answer yet"
     while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
-            return False, (f"the node exited rc={proc.returncode} while the Companion was still not "
-                           f"admitted (last /ready state: {seen})")
-        status, body = _ready_body(rest)
-        vendored = body.get("vendored_agent") if isinstance(body, dict) else None
-        if isinstance(vendored, dict):
-            if not vendored.get("required") or vendored.get("ok"):
+            return False, (f"the node exited rc={proc.returncode} before app-v24 activated "
+                           f"(last: {seen})")
+        version, detail = _chain_app_version(sage_bin, rpc, client_home)
+        if version is not None:
+            if version >= 24:
                 return True, ""
-            seen = f"{vendored.get('state') or 'unknown'} (HTTP {status})"
-        elif body is not None:
-            # A node with NO companion configured omits the block entirely; nothing to admit.
-            return True, ""
-        time.sleep(0.5)
-    return False, (f"the Companion was not admitted in {budget:g}s (last /ready state: {seen}) — "
-                   "the seed would be refused in FinalizeBlock")
+            seen = f"chain at app-v{version}{detail}"
+        else:
+            seen = detail
+        time.sleep(5.0)
+    return False, (f"app-v24 did not activate within the {_APP_V24_BUDGET_S:g}s budget "
+                   f"(last: {seen}) — the personal-node ladder needs its 30 s propose tick plus "
+                   "200 blocks, and an idle chain mints one block per 5 s heartbeat")
 
 
 def _seed_verdict(text):
@@ -1106,7 +1118,7 @@ def _seed_verdict(text):
     return False, f"the node rejected the seed ({match.group(0)})"
 
 
-def _seed_via_node(sage_bin, root, sage_home, rest, marker, index, proc=None):
+def _seed_via_node(sage_bin, root, sage_home, rest, marker, index, rpc, deadline, proc=None):
     """Seed the board through the node's OWN client, signed as the enrolled Companion.
 
     The node's `autoImport` signs submissions with the genesis Root, which app-v23 refuses (see the
@@ -1115,13 +1127,16 @@ def _seed_via_node(sage_bin, root, sage_home, rest, marker, index, proc=None):
     scratch `SAGE_HOME` whose config names the companion key the node enrolled at genesis. Returns
     `(landed, detail, output)`; the node's home is never mutated.
 
-    BEFORE SUBMITTING, wait for that identity to be ADMITTED by governed app-v24 activation
-    (`_await_companion_admission`, job 164865). On a fresh app-v23 genesis the node rejects every
-    first-party companion write until the upgrade activates, so seeding the instant the REST port
-    answers can only produce `Seeded 0/1` — a startup STATE, not a refusal.
+    BEFORE SUBMITTING, wait for the CHAIN to report app-v24 applied (`_await_app_v24`, job 164865 /
+    165313). On a fresh app-v23 genesis the node rejects every first-party companion write until
+    the upgrade activates, so seeding the instant the REST port answers can only produce
+    `Seeded 0/1` — a startup STATE, not a refusal. The deadline is computed once per run and shared
+    across attempts: the chain persists, so a retry continues the same climb.
     """
-    admitted, why = _await_companion_admission(rest, proc)
-    if not admitted:
+    status_home = os.path.join(root, f"status-client-{index}")
+    os.makedirs(status_home, exist_ok=True)
+    active, why = _await_app_v24(sage_bin, rpc, status_home, proc=proc, deadline=deadline)
+    if not active:
         return False, why, ""
     seed_path = os.path.join(root, f"seed-{index}.json")
     with open(seed_path, "w", encoding="utf-8") as handle:
@@ -1242,7 +1257,9 @@ def e2e(jack_bin, sage_bin, timeout_s):
             report.append(f"[step1] {control_line}")
             try:
                 landed, why, seed_out = _seed_via_node(
-                    sage_bin, root, sage_home, _primed["addr"], marker, index, proc=prime)
+                    sage_bin, root, sage_home, _primed["addr"], marker, index,
+                    f"http://127.0.0.1:{_primed['ports']['cmt_rpc']}", app_v24_deadline,
+                    proc=prime)
                 if not landed:
                     report.append(
                         f"[step1] the seed did not land (attempt {index + 1}/3): {why} — the "
@@ -1288,6 +1305,9 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 reap_line[0] = _reap_before_retry(prime, lock_path, captured)
                 _stop_node(cfg)
 
+        # ONE app-v24 deadline for the whole run: every attempt re-uses the SAME persisted chain, so
+        # the climb continues across retries and the budget must not restart with each attempt.
+        app_v24_deadline = time.time() + _APP_V24_BUDGET_S
         ok, outcome, failures = _run_attempts(attempt, attempts=3)
         result, sentinel = outcome if outcome is not None else (None, None)
         if not ok and result is None:
@@ -1547,6 +1567,33 @@ def _self_test():
     held, why = _seed_verdict("sage-gui seed: usage error")
     holds("seed: no summary line is NOT landed",
           not held and "no 'Seeded N/M" in why)
+
+    # ---- the app-v24 wait reads the CHAIN, not /ready ----------------------------------------
+    # Job 165313: attempts 2-3 answered `/ready` 200 with NO vendored_agent block (that block is
+    # populated only while the genesis-only bootstrap env is loaded) while the chain still refused
+    # the Companion's write, so the old `required == false ⇒ admitted` shortcut seeded straight
+    # into `Seeded 0/1`. Both directions are watched here: a chain BELOW 24 must keep waiting (and
+    # name what it saw), a chain AT/PAST 24 must release the seed immediately.
+    with tempfile.TemporaryDirectory(prefix="kanban-e2e-appv24-") as home:
+        def status_stub(name, body):
+            path = os.path.join(home, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\ncat <<'EOF'\n" + body + "\nEOF\n")
+            os.chmod(path, 0o755)
+            return path
+
+        below = status_stub(
+            "sage-below",
+            "Chain app version : 23 (app-v23)\nPending plan      : app-v24 "
+            "(target app-v24, activation height 201)")
+        at24 = status_stub("sage-at24", "Chain app version : 24 (app-v24)")
+        active, _why = _await_app_v24(at24, "http://127.0.0.1:1", home,
+                                      proc=None, deadline=time.time() + 5)
+        holds("app-v24: a chain AT app-v24 releases the seed", active)
+        active, why = _await_app_v24(below, "http://127.0.0.1:1", home,
+                                     proc=None, deadline=time.time() + 0.1)
+        holds("app-v24: a chain BELOW it is NOT admitted",
+              not active and "app-v23" in why and "app-v24" in why)
 
     # ---- the stand-up reason must be DISTINCT per failure mode -------------------------------
     # Job 64589 red with one sentence that could have meant "absent", "exited" or "too slow",

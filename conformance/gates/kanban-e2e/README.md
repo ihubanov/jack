@@ -16,9 +16,12 @@ migration that imports an old node board.
    (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
    only the node's *start* is performed by the gate here — see the #218 note below. Before each
    launch the gate waits for a free `sage.instance.lock`, so a retry never races a previous node's
-   dying holder into `rc=73`. Before seeding, it then waits for `/ready` to report the Companion
-   **admitted** (`vendored_agent.state == "ready"`) — an answering port is not write readiness on
-   a fresh app-v23 genesis (see point 3). (The port comes from the sentinel at runtime, never
+   dying holder into `rc=73`. Before seeding, it then waits for the **chain** to report app-v24
+   applied (`sage-gui upgrade status` → `Chain app version: 24`) — an answering port is not write
+   readiness on a fresh app-v23 genesis (see point 3). `/ready` is NOT that witness: its
+   `vendored_agent` block exists only while the genesis-only bootstrap env is loaded, so a
+   re-booted attempt answers `/ready` 200 with no vendored block while the chain still refuses the
+   write (job 165313, attempts 2-3). (The address comes from the sentinel at runtime, never
    invented here.)
 2. **A task really exists to import.** A seed task is created through the **node's own API** — the
    legacy source the #436 migration reads once.
@@ -30,10 +33,14 @@ migration that imports an old node board.
    genesis **Root**, and the Companion bootstrap activates app-v23 *at genesis*, where Root is not an
    agent — `/v1/embed` answers 403 "Active local agent required" and the import writes a bare
    `Imported 0/1` on **both** v11.23.23 and v11.25.1. The Companion is itself only **write-admitted
-   after governed app-v24 activation**: until the personal node's upgrade ladder activates it (first
-   tick at 10 s), FinalizeBlock rejects every companion submission ("first-party companion memory
-   writes require governed app-v24 activation") and the seed prints `Seeded 0/1` — which is why the
-   gate waits on `/ready` before seeding rather than treating the port as ready. The first live
+   after governed app-v24 activation**: until the personal node's upgrade ladder activates it,
+   FinalizeBlock rejects every companion submission ("first-party companion memory writes require
+   governed app-v24 activation") and the seed prints `Seeded 0/1` — which is why the gate waits for
+   app-v24 before seeding rather than treating the port as ready. **That wait is minutes, not
+   seconds, by SAGE's design:** the ladder's propose tick is 30 s, activation is
+   `propose_height + 200` blocks (`defaultUpgradeDelayBlocks`, not env/config overridable), and an
+   idle chain mints one block per 5 s pump heartbeat — ~1030 s worst case. The gate's budget is
+   1200 s, computed once per run and shared by the retries. The first live
    session's one-time migration then imports the seeded row into the local store. The write tool
    gets its own leg at step 6.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
