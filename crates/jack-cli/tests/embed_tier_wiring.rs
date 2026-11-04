@@ -7,9 +7,9 @@
 //!
 //! Five contracts, each on its own test:
 //!
-//! * with no judge configured, a working local engine wins the **gpu** tier with the operator's
-//!   measured argv, while an *explicitly configured remote* is never even probed — a fallback, not
-//!   an override ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
+//! * #475: an explicitly configured remote is probed FIRST, and when it does not answer the
+//!   installed local engine wins the **gpu** tier with the operator's measured argv — the fallback
+//!   is automatic ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
 //! * the embedder keeps the **gpu** while SAGE's managed judge is pinned to the CPU on the node
 //!   environment (`OLLAMA_LLM_LIBRARY=cpu`) (#452)
 //!   ([`the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu`]);
@@ -21,8 +21,8 @@
 //! * but the judge is SAGE's and independent of the embed tier: an explicit gate opt-in on the
 //!   same keyword-only shape DOES ask the node for it, and only the download routes are withheld
 //!   ([`an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier`]);
-//! * with no local install, the configured remote is the **third** tier
-//!   ([`the_configured_remote_is_the_third_tier_from_the_binary`]).
+//! * with no local install, the configured remote is the **only** tier
+//!   ([`the_configured_remote_is_the_first_tier_from_the_binary`]).
 //!
 //! These are stand-ins: `sage-gui` is a python listener that binds Jack's REST port and holds
 //! connections (so `jack --dump-tasks` stays alive long enough to be signalled, the same fixture
@@ -288,8 +288,9 @@ fn signal(pid: u64, sig: libc::c_int) {
     }
 }
 
-/// With the gate off (no judge), the local engine wins with the measured GPU argv; a configured
-/// remote is never probed; the server dies with the node.
+/// #475: the configured remote is probed **first**; when it does not answer, the installed local
+/// engine wins the **gpu** tier automatically with the measured GPU argv, and the server dies with
+/// the node.
 #[test]
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let _serial = serial();
@@ -300,7 +301,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     std::fs::write(&gguf, b"stub").expect("gguf stub");
     let argv_file = dir.join("argv");
     let env_file = dir.join("node.env");
-    let (mut remote, remote_url) = start_remote(&dir);
+    // #475: a configured-but-unreachable remote. Port 1 is never served, so the probe is refused
+    // at once — the prompt, bounded "did not answer" case that must fall back to the local tier.
+    let remote_url = "http://127.0.0.1:1/v1/embeddings".to_string();
 
     let mut jack = base_command(&dir, &node)
         // #452 control arm: with the gate OFF neither SAGE's judge nor the CPU pin is configured;
@@ -311,7 +314,6 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
         .env("JACK_EMBED_URL", &remote_url)
         .env("EMBED_TEST_ARGV", &argv_file)
         .env("EMBED_TEST_NODE_ENV", &env_file)
-        .env("EMBED_TEST_REMOTE_HITS", dir.join("remote.hits"))
         .spawn()
         .expect("spawn jack");
 
@@ -361,10 +363,6 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     );
 
     assert!(pid_alive(server_pid), "the embedding server must be live");
-    assert!(
-        !dir.join("remote.hits").exists(),
-        "a configured remote must never be probed while a local tier answers"
-    );
     // #452 control: with the gate off there is no judge to place, so the CPU pin must be REMOVED
     // from the node environment rather than inherited from the launch shell.
     let node_env = std::fs::read_to_string(&env_file).expect("the node was spawned");
@@ -387,20 +385,14 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
         !sentinel(&dir).exists(),
         "the teardown must remove the node sentinel"
     );
-    assert!(
-        !dir.join("remote.hits").exists(),
-        "the remote tier was probed at some point while the local tier was running"
-    );
 
-    let _ = remote.kill();
-    let _ = remote.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// No local install: the explicitly configured remote is the THIRD tier, not an error, and no
-/// local child is spawned.
+/// No local install: the explicitly configured remote is the FIRST tier and serves the session,
+/// and no local child is spawned.
 #[test]
-fn the_configured_remote_is_the_third_tier_from_the_binary() {
+fn the_configured_remote_is_the_first_tier_from_the_binary() {
     let _serial = serial();
     let dir = scratch("remote");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
