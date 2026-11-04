@@ -122,14 +122,17 @@ fn read_file_tool() -> ToolDefinition {
     }
 }
 
-/// A recall source with nothing to recall.
+/// A recall source with exactly one item to recall.
 ///
 /// The fold only runs when the agent has one (`shape_request` returns the history untouched
-/// otherwise), so this is what lets the fold path be exercised at all. It contributes no items,
-/// which keeps the fixture about the SINK and not about recall quality.
-struct NoRecall;
+/// otherwise) **and** when recall returns something to replace `older` with. An empty recall
+/// makes `fold_history` hit INVARIANT 3 ("never drop `older` without a replacement") and return
+/// `Unchanged`, so a fixture with no recall items never folds at all — the gate would then be
+/// asserting a fold that cannot happen. One item is the minimum that engages the fold; the
+/// assertions read the sink, not this text.
+struct OneHitRecall;
 
-impl jack_dynmem::RecallDeps for NoRecall {
+impl jack_dynmem::RecallDeps for OneHitRecall {
     fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
         None
     }
@@ -140,7 +143,14 @@ impl jack_dynmem::RecallDeps for NoRecall {
         _query_text: &str,
         _k: usize,
     ) -> Vec<jack_dynmem::RecalledItem> {
-        Vec::new()
+        vec![jack_dynmem::RecalledItem {
+            id: "recall:473".into(),
+            text: "an older recalled note".into(),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: false,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }]
     }
 
     fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
@@ -189,7 +199,7 @@ fn agent_with(provider: StubProvider, session: &str) -> Agent {
             ..Default::default()
         },
     )
-    .with_dynmem(Box::new(NoRecall))
+    .with_dynmem(Box::new(OneHitRecall))
     .with_tools(
         vec![read_file_tool()],
         Box::new(StubToolRunner::returning("line 1")),
