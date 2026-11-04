@@ -2043,7 +2043,7 @@ sage-node:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
   cache: { key: "sage-node", paths: [] }
-  image: golang:1.26-bookworm
+  image: golang:1.26.10-bookworm
   stage: build
   rules: *release-inputs
   script:
@@ -2137,7 +2137,7 @@ sage-node-darwin:
   interruptible: false
   needs: []
   cache: { key: "sage-node-darwin", paths: [] }
-  image: golang:1.26-bookworm
+  image: golang:1.26.10-bookworm
   stage: build
   rules: *release-inputs
   script:
