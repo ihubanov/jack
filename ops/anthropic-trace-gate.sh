@@ -198,6 +198,20 @@ do_self_test() {
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
 
+  # Every copy run is captured to a FILE, never into a `$( )` substitution. A substitution only
+  # sees a child's fd 1 and fd 2 if both reach the substitution's pipe; on pipeline 8464 (job
+  # 162987) the rule-B case captured the bare `COPY-EXERCISED` marker and the gate's own
+  # `VIOLATION … You are not Claude` verdict arrived AFTERWARDS, outside `$out`, so the case was
+  # scored "failed for the WRONG reason" although the violation HAD been detected. A file cannot
+  # lose that: whatever the child writes to fd 1 or fd 2 lands in $OUT_FILE in order, and `bad`
+  # prints the whole file — so a future red is diagnosable instead of showing one bare marker.
+  OUT_FILE="$tmp/out.txt"
+  run_copy() { # run_copy <scan> [VAR=VAL ...] ; sets RC, leaves the output in OUT_FILE
+    local _scan="$1"; shift
+    RC=0
+    env "$@" "$tmp/gate-copy.sh" "$_scan" > "$OUT_FILE" 2>&1 || RC=$?
+  }
+
   # A COPY under a NEW name, with an OBSERVABLE marker injected right after the shebang. A run of
   # the copy prints COPY-EXERCISED; a run of the ORIGINAL does not. That is how we PROVE the copy
   # (not the original, re-invoked by some reconstructed "$HERE/<x>.sh" path — the publish-push.sh
@@ -218,37 +232,39 @@ do_self_test() {
   } > "$tmp/good/crates/p/ok.rs"
 
   # 0) the COPY is what executes (marker present) — the anti-trap control.
-  local out
-  if out="$("$tmp/gate-copy.sh" "$tmp/good" 2>&1)"; then
-    if printf '%s' "$out" | grep -q 'COPY-EXERCISED'; then
+  run_copy "$tmp/good"
+  if [ "$RC" -eq 0 ]; then
+    if grep -q 'COPY-EXERCISED' "$OUT_FILE"; then
       ok "copy exercises itself — marker present (the original, re-invoked by an absolute path, would not print it)"
     else
       bad "copy control: marker absent — the run did not execute the copy"
     fi
   else
-    bad "copy control: expected the copy to PASS the good fixture: $out"
+    bad "copy control: expected the copy to PASS the good fixture: $(cat "$OUT_FILE")"
   fi
 
   # 1) a seeded violation is caught (plan §6.4.1: the gate must be shown to FAIL).
-  if out="$("$tmp/gate-copy.sh" "$tmp/bad" 2>&1)"; then
+  run_copy "$tmp/bad"
+  if [ "$RC" -eq 0 ]; then
     bad "seeded violation: expected FAIL, got PASS"
-  elif printf '%s' "$out" | grep -q 'VIOLATION .*new\.rs'; then
-    ok "seeded violation RED — $(printf '%s' "$out" | grep -m1 'VIOLATION')"
+  elif grep -q 'VIOLATION .*new\.rs' "$OUT_FILE"; then
+    ok "seeded violation RED — $(grep -m1 'VIOLATION' "$OUT_FILE")"
   else
-    bad "seeded violation: failed for the WRONG reason: $out"
+    bad "seeded violation: failed for the WRONG reason: $(cat "$OUT_FILE")"
   fi
   # 1b) the read under tests/ must NOT be reported.
-  if printf '%s' "$out" | grep -q 'tests/it\.rs'; then
+  if grep -q 'tests/it\.rs' "$OUT_FILE"; then
     bad "test-code exclusion: reported a read under tests/"
   else
     ok "test-code exclusion — reads under tests/ are ignored"
   fi
 
   # 2) keep-listed protocol names + a first_set fallback array stay GREEN.
-  if out="$("$tmp/gate-copy.sh" "$tmp/good" 2>&1)"; then
-    ok "keep-listed names GREEN — $(printf '%s' "$out" | grep -m1 'anthropic-trace-gate')"
+  run_copy "$tmp/good"
+  if [ "$RC" -eq 0 ]; then
+    ok "keep-listed names GREEN — $(grep -m1 'anthropic-trace-gate' "$OUT_FILE")"
   else
-    bad "keep-listed names: expected PASS, got FAIL: $out"
+    bad "keep-listed names: expected PASS, got FAIL: $(cat "$OUT_FILE")"
   fi
 
   # 2b) RULE B — the EXACT old line that shipped in agent.rs (#146) must be caught. This is the
@@ -264,12 +280,13 @@ do_self_test() {
     printf 'Help the user \\\n'
     printf 'with software engineering tasks.";\n'
   } > "$tmp/emit/crates/jack-core/src/agent.rs"
-  if out="$("$tmp/gate-copy.sh" "$tmp/emit" 2>&1)"; then
+  run_copy "$tmp/emit"
+  if [ "$RC" -eq 0 ]; then
     bad "rule-B seed: expected FAIL on the shipped old prompt, got PASS"
-  elif printf '%s' "$out" | grep -q 'VIOLATION .*agent\.rs.*You are not Claude'; then
-    ok "rule-B seed RED on the SHIPPED line — $(printf '%s' "$out" | grep -m1 'VIOLATION' | cut -c1-96)"
+  elif grep -q 'VIOLATION .*agent\.rs.*You are not Claude' "$OUT_FILE"; then
+    ok "rule-B seed RED on the SHIPPED line — $(grep -m1 'VIOLATION' "$OUT_FILE" | cut -c1-96)"
   else
-    bad "rule-B seed: failed for the WRONG reason: $out"
+    bad "rule-B seed: failed for the WRONG reason: $(cat "$OUT_FILE")"
   fi
 
   # 2c) RULE B after the #153 scrub: the lowercase protocol and the `AnthropicWire` identifier stay
@@ -282,30 +299,35 @@ do_self_test() {
     printf 'let w = AnthropicWire::with_transport(base);\n'               # identifier: no word boundary
     printf '/// it introduced itself as "Claude, made by Anthropic".\n'   # comment: not emitted
   } > "$tmp/emitok/crates/p/ok.rs"
-  if out="$("$tmp/gate-copy.sh" "$tmp/emitok" 2>&1)"; then
+  run_copy "$tmp/emitok"
+  if [ "$RC" -eq 0 ]; then
     ok "rule-B non-strings GREEN — lowercase protocol, identifier and comment all pass"
   else
-    bad "rule-B non-strings: expected PASS, got FAIL: $out"
+    bad "rule-B non-strings: expected PASS, got FAIL: $(cat "$OUT_FILE")"
   fi
   printf 'let d = "This fork refuses to connect to Anthropic/Claude hosts.";\n' \
     > "$tmp/emitred/crates/jack-sandbox/src/egress.rs"                    # NO LONGER keep-listed (#153)
-  if out="$("$tmp/gate-copy.sh" "$tmp/emitred" 2>&1)"; then
+  run_copy "$tmp/emitred"
+  if [ "$RC" -eq 0 ]; then
     bad "rule-B scrub: expected the old 'this fork' string to be RED, got PASS"
-  elif printf '%s' "$out" | grep -q 'VIOLATION .*egress\.rs'; then
+  elif grep -q 'VIOLATION .*egress\.rs' "$OUT_FILE"; then
     ok "rule-B scrub RED — a vendor string in Jack's own voice is no longer exempt (#153)"
   else
-    bad "rule-B scrub: failed for the WRONG reason: $out"
+    bad "rule-B scrub: failed for the WRONG reason: $(cat "$OUT_FILE")"
   fi
 
   # 3) the ratchet: a keep entry that matches nothing FAILS. The real KEEP is now EMPTY (#127
   #    routed the six LEGACY reads), so the branch is exercised via the self-test seam with a
   #    synthetic entry that matches nothing on $tmp/good.
-  if out="$(ANTHROPIC_TRACE_STALE_CHECK=1 ANTHROPIC_TRACE_KEEP_EXTRA='crates/p/synthetic.rs|env::var\("ANTHROPIC_NOPE"\)|synthetic stale entry' "$tmp/gate-copy.sh" "$tmp/good" 2>&1)"; then
+  run_copy "$tmp/good" \
+    ANTHROPIC_TRACE_STALE_CHECK=1 \
+    'ANTHROPIC_TRACE_KEEP_EXTRA=crates/p/synthetic.rs|env::var\("ANTHROPIC_NOPE"\)|synthetic stale entry'
+  if [ "$RC" -eq 0 ]; then
     bad "stale-ratchet: expected FAIL, got PASS"
-  elif printf '%s' "$out" | grep -q 'STALE keep entry'; then
-    ok "stale-ratchet RED — $(printf '%s' "$out" | grep -m1 'STALE')"
+  elif grep -q 'STALE keep entry' "$OUT_FILE"; then
+    ok "stale-ratchet RED — $(grep -m1 'STALE' "$OUT_FILE")"
   else
-    bad "stale-ratchet: failed for the WRONG reason: $out"
+    bad "stale-ratchet: failed for the WRONG reason: $(cat "$OUT_FILE")"
   fi
 
   if [ "$fails" -ne 0 ]; then
