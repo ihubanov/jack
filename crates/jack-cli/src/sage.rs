@@ -113,6 +113,83 @@ const REMEMBER_FACT_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
+/// The `remember_fact` schema used **only** when the REPLACES arm (`JACK_SAGE_REPLACES`, #456) is
+/// on: the captured schema plus the two optional supersession fields. With the flag off the
+/// tool advertises `REMEMBER_FACT_SCHEMA` byte for byte, so the default model surface is
+/// unchanged.
+const REMEMBER_FACT_SCHEMA_REPLACES: &str = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "evidence": {
+      "description": "How you established it (the check that passed). Stored as provenance.",
+      "type": "string"
+    },
+    "fact": {
+      "description": "One durable, self-contained statement worth recalling in a LATER session — a decision, a config value with its meaning, an entity relation, a constraint you established. Write it so it still makes sense with no memory of this conversation.",
+      "type": "string"
+    },
+    "replaces_memory_id": {
+      "description": "Optional. The `memory_id` of an existing memory this fact corrects or replaces; when the write is accepted the named record is deprecated in favour of this one.",
+      "type": "string"
+    },
+    "replacement_reason": {
+      "description": "Optional. An audit note describing why the named memory is being replaced.",
+      "type": "string"
+    },
+    "source": {
+      "description": "Optional. A file path whose contents should back this fact. Usually unnecessary: the fact is checked automatically against what this turn actually read and ran.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "fact"
+  ],
+  "type": "object"
+}"#;
+
+/// The `remember_fact` schema for the effective arm. Off is the captured schema unchanged.
+pub(crate) fn remember_fact_schema(replaces: bool) -> Value {
+    let text = if replaces {
+        REMEMBER_FACT_SCHEMA_REPLACES
+    } else {
+        REMEMBER_FACT_SCHEMA
+    };
+    serde_json::from_str(text).expect("remember_fact schema is valid JSON")
+}
+
+/// Read the optional replacement fields from a `remember_fact` input (#456).
+///
+/// Returns `(replaces_memory_id, replacement_reason)`. With the arm off both are `None` whatever
+/// the input carries, so the default request is unchanged. With it on, an id must be non-empty
+/// (a blank id names nothing and is refused rather than serialised as a no-op); the reason is
+/// optional and a blank reason is omitted.
+pub(crate) fn replacement_fields(
+    input: &Value,
+    replaces: bool,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    if !replaces {
+        return Ok((None, None));
+    }
+    let old_id = match input.get("replaces_memory_id").and_then(Value::as_str) {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err("`replaces_memory_id` must be a non-empty memory id");
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    let reason = input
+        .get("replacement_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string);
+    Ok((old_id, reason))
+}
+
 /// The `sage_backlog` description (#415: an authored usage guide).
 ///
 /// This tool has no entry in `conformance/fixtures/tools/tools.json`, so the capture arm of
@@ -329,8 +406,9 @@ struct CliTransport {
 enum TransportMode {
     /// Offline: record stages locally; recall is broken unless a canned response was supplied.
     Staging(StagingTransport),
-    /// The live, signed SAGE wire (`sage-recall-wire.json`).
-    Live(HttpSageTransport),
+    /// The live, signed SAGE wire (`sage-recall-wire.json`). Boxed because the wire config is
+    /// large relative to the other variants; the transport is built once per process.
+    Live(Box<HttpSageTransport>),
     /// Configuration failed before any call could succeed; every call carries the reason.
     Broken(SageError),
     /// The node named by the explicit `JACK_SAGE_URL` opt-in is **not provably Jack's own**, so the
@@ -599,8 +677,15 @@ impl SageSurface {
                     Self::ensure_key();
                     match HttpSageTransport::from_env()? {
                         Some(live) => {
+                            // #456: emit the REPLACES arm assertion and, when enabled, the
+                            // write-audit JSONL. Default off for both.
+                            let live = live.enable_write_audit(jack_provider::debug::enabled());
+                            Self::announce_replaces_arm();
                             Self::enroll(&live);
-                            CliTransport::with_store(TransportMode::Live(live), Arc::clone(&tasks))
+                            CliTransport::with_store(
+                                TransportMode::Live(Box::new(live)),
+                                Arc::clone(&tasks),
+                            )
                         }
                         None => CliTransport::with_store(
                             TransportMode::Staging(StagingTransport::default()),
@@ -622,9 +707,13 @@ impl SageSurface {
                         Self::announce_join();
                         match HttpSageTransport::from_env()? {
                             Some(live) => {
+                                // #456: emit the REPLACES arm assertion and, when enabled, the
+                                // write-audit JSONL. Default off for both.
+                                let live = live.enable_write_audit(jack_provider::debug::enabled());
+                                Self::announce_replaces_arm();
                                 Self::enroll(&live);
                                 CliTransport::with_store(
-                                    TransportMode::Live(live),
+                                    TransportMode::Live(Box::new(live)),
                                     Arc::clone(&tasks),
                                 )
                             }
@@ -674,6 +763,20 @@ impl SageSurface {
     /// once, on one line, naming the agent id the board will record. The operator ruling is ONE key
     /// per user (#238), so "a later agent" is a later session of the same identity — there is no
     /// second key and nothing to copy. A starter stays silent; the first-run output is unchanged.
+    /// #456: one startup line naming the effective REPLACES arm, so a captured `--debug-file`
+    /// proves which arm the run was. The same assertion is written to the audit JSONL when that is
+    /// enabled (`{"event":"arm","replaces_arm":"on|off"}`).
+    fn announce_replaces_arm() {
+        jack_provider::debug::log(&format!(
+            "jack-sage: replaces_arm={}",
+            if jack_sage::replaces_enabled() {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+
     fn announce_join() {
         if !crate::sage_node::attached_existing() {
             return;
@@ -833,12 +936,23 @@ impl SageSurface {
                 "<tool_use_error>missing required parameter `fact`</tool_use_error>",
             );
         };
+        // #456: the replacement fields are read only when the REPLACES arm is on, so the default
+        // path is unchanged. A supplied id must name something (an empty id is a caller error).
+        let (replaces_memory_id, replacement_reason) =
+            match replacement_fields(input, jack_sage::replaces_enabled()) {
+                Ok(fields) => fields,
+                Err(message) => {
+                    return Outcome::error(format!("<tool_use_error>{message}</tool_use_error>"))
+                }
+            };
         // #436 S3: facts go to the ONE domain the memory gate judges. The gate scopes by domain
         // prefix, so a fact filed anywhere else would be stored without a verdict; a task or
         // observation filed HERE would be judged and could be rejected irreversibly.
         let mut request = RememberRequest::new(fact);
         request.memory_type = Some(jack_sage::MemoryType::Fact);
         request.domain = Some(jack_sage::facts_domain());
+        request.replaces_memory_id = replaces_memory_id;
+        request.replacement_reason = replacement_reason;
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
@@ -1307,7 +1421,7 @@ impl Tool for RememberFactTool {
     }
 
     fn schema(&self) -> Value {
-        serde_json::from_str(REMEMBER_FACT_SCHEMA).expect("remember_fact schema is valid JSON")
+        remember_fact_schema(jack_sage::replaces_enabled())
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
@@ -2250,6 +2364,8 @@ mod tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            replaces: false,
+            write_audit_path: None,
             recall_timeout: std::time::Duration::from_secs(60),
         }
     }
@@ -2366,7 +2482,7 @@ mod tests {
         });
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
         let mut set = ToolSet::new();
         register_with(&mut set, surface);
 
@@ -2432,7 +2548,7 @@ mod tests {
         });
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
 
         // Stage then commit through the observed submit route (the harness's verified turn end).
         assert!(
@@ -2501,7 +2617,7 @@ mod tests {
         let (base, seen) = serve_scripted(vec![submit, queue]);
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
         let sink = SageMemorySink {
             surface: surface.clone(),
         };
@@ -2570,7 +2686,7 @@ mod tests {
         let (base, _seen) = serve_scripted(vec![submit, queue]);
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(live)));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
         let sink = SageMemorySink {
             surface: surface.clone(),
         };
@@ -2604,6 +2720,59 @@ mod tests {
         assert!(tool
             .description()
             .starts_with("Stage a durable project fact"));
+    }
+
+    /// #456 flag OFF: the model-facing schema is the captured schema unchanged — no replacement
+    /// properties exist, so the default model surface cannot ask for supersession.
+    #[test]
+    fn the_replaces_flag_off_schema_has_no_replacement_properties() {
+        let off = remember_fact_schema(false);
+        let captured: Value = serde_json::from_str(REMEMBER_FACT_SCHEMA).unwrap();
+        assert_eq!(off, captured, "flag off is the captured schema, unchanged");
+        assert!(off["properties"].get("replaces_memory_id").is_none());
+        assert!(off["properties"].get("replacement_reason").is_none());
+    }
+
+    /// #456 flag ON: both optional fields are exposed and nothing previously visible is removed.
+    #[test]
+    fn the_replaces_flag_on_schema_exposes_the_replacement_properties() {
+        let on = remember_fact_schema(true);
+        assert_eq!(on["properties"]["replaces_memory_id"]["type"], "string");
+        assert_eq!(on["properties"]["replacement_reason"]["type"], "string");
+        assert_eq!(on["additionalProperties"], false);
+        assert_eq!(on["required"][0], "fact");
+        for kept in ["fact", "evidence", "source"] {
+            assert_eq!(on["properties"][kept]["type"], "string", "{kept}");
+        }
+    }
+
+    /// The input reader forwards the pair only when the arm is on; off it ignores both fields
+    /// whatever the caller supplied.
+    #[test]
+    fn replacement_fields_are_ignored_off_and_forwarded_on() {
+        let input = json!({
+            "fact": "a fact",
+            "replaces_memory_id": " old-1 ",
+            "replacement_reason": " stale ",
+        });
+        assert_eq!(replacement_fields(&input, false).unwrap(), (None, None));
+        assert_eq!(
+            replacement_fields(&input, true).unwrap(),
+            (Some("old-1".to_string()), Some("stale".to_string()))
+        );
+    }
+
+    /// A blank replacement id names nothing and is refused when the arm is on; a blank reason is
+    /// optional and simply omitted.
+    #[test]
+    fn replacement_fields_refuse_a_blank_id() {
+        let blank_id = json!({"fact": "a fact", "replaces_memory_id": "   "});
+        assert!(replacement_fields(&blank_id, true).is_err());
+        let blank_reason = json!({"fact": "a fact", "replacement_reason": " "});
+        assert_eq!(
+            replacement_fields(&blank_reason, true).unwrap(),
+            (None, None)
+        );
     }
 
     /// `/review`'s grammar is parsed without a node: the default page, the two decisions, a
@@ -2916,10 +3085,12 @@ mod tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            replaces: false,
+            write_audit_path: None,
             recall_timeout: std::time::Duration::from_secs(60),
         };
         let live = HttpSageTransport::new(config).unwrap();
-        let transport = CliTransport::new(TransportMode::Live(live));
+        let transport = CliTransport::new(TransportMode::Live(Box::new(live)));
         let tier = SageDecisionRecall::new(SageSurface::wrap(transport));
 
         // #434: the request thread never waits on the 1.8 s embed — a cold tier answers empty at
@@ -2956,7 +3127,10 @@ mod tests {
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
             "no-task-writes",
         )));
-        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::Live(live), store));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Live(Box::new(live)),
+            store,
+        ));
 
         let created = surface.task(&json!({ "content": "do the thing", "domain": "core" }));
         let id = match created {
@@ -3009,7 +3183,10 @@ mod tests {
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
             "lifecycle-filter",
         )));
-        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::Live(live), store));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Live(Box::new(live)),
+            store,
+        ));
         let sink = SageMemorySink { surface };
 
         let turn_end = MemoryRecord {

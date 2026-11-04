@@ -159,6 +159,10 @@ pub const OBSERVED_STATUS_FILTER: &str = "committed";
 /// The status a memory the gate HELD for review carries (#436 S3): still `proposed`, not
 /// committed, so a committed-only recall cannot see it.
 pub const HELD_STATUS_FILTER: &str = "proposed";
+/// The status a record REPLACED by a newer one carries (#456). The read-back that proves a
+/// replacement applied asks for exactly this status; a record the node never deprecated cannot
+/// appear under it.
+pub const DEPRECATED_STATUS_FILTER: &str = "deprecated";
 /// The observed `embedding_provider` triple: `provider:model:dimension`.
 pub const OBSERVED_EMBEDDING_PROVIDER: &str =
     "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536";
@@ -292,6 +296,24 @@ pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 /// memory is readable. `1`/`true` enables one signed embed+query round-trip after a successful
 /// submit and a loud line when the content is not visible.
 pub const VERIFY_WRITE_ENV: &str = "JACK_SAGE_VERIFY_WRITE";
+/// The REPLACES supersession arm (#456), **default OFF**. When off, the model-facing
+/// `remember_fact` schema is unchanged, no replacement field is forwarded, and the submit body is
+/// byte-identical to today's. When on, the schema exposes `replaces_memory_id` /
+/// `replacement_reason` and a non-empty replacement id is carried onto `POST /v1/memory/submit`.
+pub const REPLACES_ENV: &str = "JACK_SAGE_REPLACES";
+
+/// The REPLACES arm as a pure function of an env value, split out so it is testable without
+/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+#[must_use]
+pub fn replaces_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Whether the REPLACES supersession arm is enabled (`JACK_SAGE_REPLACES`), default OFF.
+#[must_use]
+pub fn replaces_enabled() -> bool {
+    replaces_enabled_from(std::env::var(REPLACES_ENV).ok().as_deref())
+}
 
 /// Build the exact bytes signed for one request (the **observed** canonicalisation).
 ///
@@ -671,6 +693,19 @@ pub struct HttpSageConfig {
     /// a loud line when the content is not visible. Off by default: it doubles the write's
     /// round-trips and needs a working embedder.
     pub verify_write: bool,
+    /// The REPLACES supersession arm (`JACK_SAGE_REPLACES`, #456), **default OFF**.
+    ///
+    /// Off: the submit body omits `replaces_memory_id`/`replacement_reason` entirely, so it is
+    /// byte-identical to the pre-#456 wire. On: a non-empty replacement id is forwarded and a
+    /// post-write read-back is taken for the audit. Turning this on does not change any other
+    /// default.
+    pub replaces: bool,
+    /// Where to append the REPLACES write-audit JSONL (#456), or `None` for no audit I/O.
+    ///
+    /// [`write_audit::audit_path`] resolves `JACK_SAGE_WRITE_AUDIT` first and falls back to the
+    /// `--debug` default; the transport fills this at construction and the startup arm line
+    /// ([`Self::replaces`]) is written when it is `Some`.
+    pub write_audit_path: Option<std::path::PathBuf>,
     /// Socket deadline for ONE recall POST (#451). Defaults to [`recall_post_timeout`] — the
     /// node's rerank budget plus headroom. On expiry the connection is dropped, which cancels
     /// the node's request context and stops its in-flight rerank; the test seam is this field so
@@ -764,6 +799,10 @@ impl HttpSageConfig {
             verify_write: std::env::var(VERIFY_WRITE_ENV)
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
+            replaces: replaces_enabled(),
+            // The env path only; the `--debug` default is filled by
+            // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
+            write_audit_path: crate::write_audit::audit_path(false),
             recall_timeout: recall_post_timeout(),
         }))
     }
@@ -1119,6 +1158,27 @@ impl HttpSageTransport {
         })
     }
 
+    /// Enable the REPLACES write audit (#456) for this transport.
+    ///
+    /// `debug` is whether the session's `--debug` sink exists. An explicit
+    /// `JACK_SAGE_WRITE_AUDIT` path (already resolved by [`HttpSageConfig::from_env`]) wins;
+    /// otherwise `--debug` selects `<config-home>/debug/sage-write-audit.jsonl`. When a path is
+    /// resolved the startup arm assertion (`replaces_arm=on|off`) is written immediately, so a run
+    /// can prove which arm it was. No path means no I/O.
+    #[must_use]
+    pub fn enable_write_audit(mut self, debug: bool) -> Self {
+        if self.config.write_audit_path.is_none() {
+            self.config.write_audit_path = crate::write_audit::audit_path(debug);
+        }
+        if let Some(path) = self.config.write_audit_path.clone() {
+            crate::write_audit::append(
+                Some(&path),
+                &crate::write_audit::arm_record(self.config.replaces),
+            );
+        }
+        self
+    }
+
     /// Build from the environment; `Ok(None)` when the node is not configured.
     ///
     /// # Errors
@@ -1434,9 +1494,19 @@ impl HttpSageTransport {
         &self,
         request: &RecallRequest,
     ) -> Result<(WireQueryResponse, RecallLane), SageError> {
+        self.recall_lane_with_filter(request, OBSERVED_STATUS_FILTER)
+    }
+
+    /// [`Self::recall_lane`] with an explicit `status_filter` (#456): the REPLACES read-back
+    /// asks once for `committed` and once for `deprecated` to prove both halves of a replacement.
+    fn recall_lane_with_filter(
+        &self,
+        request: &RecallRequest,
+        status_filter: &str,
+    ) -> Result<(WireQueryResponse, RecallLane), SageError> {
         let (embedding, space) = self.recall_embed(request)?;
         let (response, lane, _) =
-            self.recall_fetch(request, embedding, space.as_deref(), OBSERVED_STATUS_FILTER)?;
+            self.recall_fetch(request, embedding, space.as_deref(), status_filter)?;
         Ok((response, lane))
     }
 
@@ -1577,6 +1647,27 @@ impl HttpSageTransport {
         if let Some(tags) = &request.tags {
             body["tags"] = json!(tags);
         }
+        // #456: the REPLACES arm is DEFAULT OFF. When off, both fields are omitted whatever the
+        // request carries, so the body stays byte-identical to the pre-#456 wire.
+        if self.config.replaces {
+            if let Some(old_id) = request.replaces_memory_id.as_deref() {
+                let old_id = old_id.trim();
+                // Boundary validation only: an empty id names nothing to replace.
+                if old_id.is_empty() {
+                    return Err(SageError::Malformed {
+                        tool: "sage_remember".into(),
+                        detail: "`replaces_memory_id` must be a non-empty memory id".into(),
+                    });
+                }
+                body["replaces_memory_id"] = json!(old_id);
+            }
+            if let Some(reason) = request.replacement_reason.as_deref() {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    body["replacement_reason"] = json!(reason);
+                }
+            }
+        }
         serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
             tool: "sage_remember".into(),
             detail: format!("serialize submit request: {e}"),
@@ -1591,15 +1682,78 @@ impl HttpSageTransport {
     /// [`HELD_RETRY_JITTER_MS`]). An `Indeterminate` response is
     /// **never** retried — it is a 2xx whose tx may already have committed and these writes carry
     /// no idempotency key, so a resubmit would double-write (the node reconciles by `tx_hash`).
-    fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
+    fn submit(&self, request: &RememberRequest) -> Result<Value, SageError> {
         self.submit_with_schedule(request, &self.held_schedule())
     }
 
     /// §13.8: commit one record **now** — the harness path, at verified turn end. This is the
     /// same signed `POST /v1/memory/submit` the legacy call-time arm used; only *when* it runs
     /// changes (the verified-end gate, never a mid-turn tool call).
+    ///
+    /// #456: after a successful submit the REPLACES write-audit record is emitted (when the
+    /// audit is on). The node's `memory_id` is recorded as *accepted*, never as *applied*: only
+    /// the read-back can say the old record became `deprecated`.
     fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
-        self.submit(request)
+        let accepted = self.submit(request)?;
+        self.audit_write(request, &accepted);
+        Ok(())
+    }
+
+    /// Emit one REPLACES write-audit line (#456). No path means no I/O. A replacement forwarded
+    /// under the flag triggers a read-back; the record's `applied` is derived from that read-back
+    /// alone, never from the submit's 2xx.
+    fn audit_write(&self, request: &RememberRequest, accepted: &Value) {
+        let Some(path) = self.config.write_audit_path.as_deref() else {
+            return;
+        };
+        let old_id = if self.config.replaces {
+            request.replaces_memory_id.as_deref()
+        } else {
+            None
+        }
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+        let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
+        let readback = match old_id.as_deref() {
+            Some(old_id) => self.replacement_readback(request, accepted_id, old_id),
+            None => crate::write_audit::Readback::default(),
+        };
+        let record = crate::write_audit::write_record(accepted_id, old_id.as_deref(), &readback);
+        crate::write_audit::append(Some(path), &record);
+    }
+
+    /// Read the replacement back: is the new record committed, and does the node report the old
+    /// id `deprecated`? Every failure leaves the observation `None` (not measured), never a
+    /// guessed verdict. Both queries run only for a forwarded replacement with the audit on.
+    fn replacement_readback(
+        &self,
+        request: &RememberRequest,
+        accepted_id: Option<&str>,
+        old_id: &str,
+    ) -> crate::write_audit::Readback {
+        let query = RecallRequest::new(request.content.clone());
+        let mut readback = crate::write_audit::Readback {
+            ran: false,
+            old_deprecated: None,
+            new_present: None,
+        };
+        if let Ok((response, _lane)) = self.recall_lane_with_filter(&query, OBSERVED_STATUS_FILTER)
+        {
+            readback.new_present = Some(response.results.iter().any(|record| {
+                accepted_id.is_some_and(|id| record.memory_id == id)
+                    || record.content.trim() == request.content.trim()
+            }));
+        }
+        if let Ok((response, _lane)) =
+            self.recall_lane_with_filter(&query, DEPRECATED_STATUS_FILTER)
+        {
+            readback.old_deprecated = Some(response.results.iter().any(|record| {
+                record.memory_id == old_id && record.status == DEPRECATED_STATUS_FILTER
+            }));
+            readback.ran = true;
+        }
+        readback
     }
 
     /// `sage_reflect` (#461): record a per-task fitness reflection on the observed write wire.
@@ -1805,9 +1959,8 @@ impl HttpSageTransport {
         &self,
         request: &RememberRequest,
         schedule: &[Duration],
-    ) -> Result<(), SageError> {
+    ) -> Result<Value, SageError> {
         self.submit_capturing("sage_remember", request, schedule)
-            .map(|_| ())
     }
 
     /// The retry/classification loop shared by every submit, returning the node's final parsed
@@ -2153,7 +2306,7 @@ impl SageTransport for HttpSageTransport {
                     // It is NOT silent, though (#210): a discarded error made "the write landed"
                     // and "the write was refused" produce byte-identical results. The failure and
                     // the opt-in read-back both go to stderr, where the session log keeps them.
-                    match self.submit(&request) {
+                    match self.commit_now(&request) {
                         Ok(()) => {
                             if self.config.verify_write {
                                 match self.write_is_visible(&request) {
@@ -2568,6 +2721,8 @@ mod egress_tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            replaces: false,
+            write_audit_path: None,
             recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()
@@ -2588,6 +2743,8 @@ mod egress_tests {
             domain_tag: None,
             commit_on_remember: false,
             verify_write: false,
+            replaces: false,
+            write_audit_path: None,
             recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()
@@ -3579,6 +3736,147 @@ mod egress_tests {
             "no key for non-task memory: {body}"
         );
         assert_eq!(body["memory_type"], "fact");
+    }
+
+    fn replaces_config(with_replaces: bool) -> HttpSageConfig {
+        let mut config = transport("http://127.0.0.1:1").config.clone();
+        config.replaces = with_replaces;
+        config
+    }
+
+    /// #456 flag OFF: a caller may set replacement fields, but the serialized body is
+    /// **byte-identical** to the pre-flag wire — both fields are omitted.
+    #[test]
+    fn the_replaces_flag_off_leaves_the_submit_body_byte_identical() {
+        let t = HttpSageTransport::new(replaces_config(false)).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.memory_type = Some(MemoryType::Fact);
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+
+        let bytes = t.submit_body(&request).unwrap();
+        let expected = json!({
+            "confidence_score": DEFAULT_UNGROUNDED_CONFIDENCE,
+            "content": "a fact",
+            "domain_tag": "facts",
+            "embedding": Value::Null,
+            "memory_type": "fact",
+            "provider": "test",
+        });
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&expected).unwrap(),
+            "flag off must produce today's bytes exactly"
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("replaces_memory_id").is_none(), "{body}");
+        assert!(body.get("replacement_reason").is_none(), "{body}");
+    }
+
+    /// #456 flag ON: both replacement fields reach the wire body under SAGE's own names.
+    #[test]
+    fn the_replaces_flag_on_carries_both_replacement_fields() {
+        let t = HttpSageTransport::new(replaces_config(true)).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.memory_type = Some(MemoryType::Fact);
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+
+        let bytes = t.submit_body(&request).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["replaces_memory_id"], "old-1");
+        assert_eq!(body["replacement_reason"], "stale");
+        assert_eq!(body["content"], "a fact");
+    }
+
+    /// #456: a blank replacement id names nothing and is refused at the boundary.
+    #[test]
+    fn the_replaces_flag_on_refuses_a_blank_replacement_id() {
+        let t = HttpSageTransport::new(replaces_config(true)).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.replaces_memory_id = Some("   ".into());
+        let err = t.submit_body(&request).unwrap_err();
+        assert!(matches!(err, SageError::Malformed { .. }), "{err:?}");
+        assert!(err.to_string().contains("non-empty"), "{err}");
+    }
+
+    /// The flag parser accepts the same truthy spellings as the other Jack switches.
+    #[test]
+    fn the_replaces_flag_reads_the_truthy_spellings() {
+        for truthy in ["1", "true", "TRUE", "yes", " 1 "] {
+            assert!(replaces_enabled_from(Some(truthy)), "{truthy:?}");
+        }
+        for falsy in [None, Some("0"), Some("false"), Some("")] {
+            assert!(!replaces_enabled_from(falsy), "{falsy:?}");
+        }
+    }
+
+    /// #456: a forwarded replacement accepted with no read-back proof is audited as
+    /// `applied=false`; the accepted `memory_id` is recorded but never treated as proof.
+    #[test]
+    fn the_write_audit_records_a_forwarded_replacement_as_not_applied() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-sage-456-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let mut config = replaces_config(true);
+        config.write_audit_path = Some(path.clone());
+        let t = HttpSageTransport::new(config).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+        // The endpoint is unreachable, so the read-back cannot run: `ran=false`, no proof.
+        t.audit_write(&request, &json!({ "memory_id": "new-1" }));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(record["accepted_write_id"], "new-1");
+        assert_eq!(record["replacement_forwarded"], true);
+        assert_eq!(record["replaces_old_id"], "old-1");
+        assert_eq!(record["readback"]["ran"], false);
+        assert_eq!(
+            record["applied"], false,
+            "an accepted write id is never proof the replacement applied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #456: with the flag off the audit still records the accepted write (arm A needs it), but
+    /// names no replacement and leaves `applied` null.
+    #[test]
+    fn the_write_audit_with_the_flag_off_records_no_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-sage-456-audit-off-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let mut config = replaces_config(false);
+        config.write_audit_path = Some(path.clone());
+        let t = HttpSageTransport::new(config).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.replaces_memory_id = Some("old-1".into());
+        t.audit_write(&request, &json!({ "memory_id": "new-1" }));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(record["replacement_forwarded"], false);
+        assert_eq!(record["applied"], Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every clone of a transport shares **one** write lock, so the process allows at most one SAGE

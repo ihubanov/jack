@@ -92,6 +92,10 @@ mod response;
 mod submit_class;
 mod wire;
 
+// The REPLACES write audit (#456): a debug-only JSONL of accepted write ids, forwarded
+// replacements, and read-back observations. Data only — no verdicts or thresholds.
+pub mod write_audit;
+
 pub use client::{SageClient, SageError, SageTransport};
 pub use hooks::{HookedSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
 pub use request::{
@@ -111,12 +115,13 @@ pub use submit_class::{
 };
 pub use wire::{
     configured_embed_target, domain_for_memory_type, ensure_agent_key, facts_domain,
-    observations_domain, signed_message, split_base_domain, split_domain, tasks_domain,
-    EmbedRequest, EmbedResponse, Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest,
-    RecallLane, SageSigner, SignedHeaders, WireFiltered, WireMemoryRecord, WireQueryResponse,
-    DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV,
-    FACTS_LEAF, HELD_STATUS_FILTER, HYBRID_PATH, OBSERVATIONS_LEAF, OBSERVED_AGENT_DOMAIN,
-    OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER,
-    OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID, RECALL_MODE_KEYWORD,
-    RECALL_MODE_SEMANTIC, REGISTER_PATH, SUBMIT_PATH, TASKS_LEAF,
+    observations_domain, replaces_enabled, replaces_enabled_from, signed_message,
+    split_base_domain, split_domain, tasks_domain, EmbedRequest, EmbedResponse, Enrollment,
+    HttpSageConfig, HttpSageTransport, MemoryQueryRequest, RecallLane, SageSigner, SignedHeaders,
+    WireFiltered, WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE,
+    EMBEDDING_BASE_ENV, EMBED_DOWN_ENV, EMBED_PATH, EMBED_URL_ENV, FACTS_LEAF, HELD_STATUS_FILTER,
+    HYBRID_PATH, OBSERVATIONS_LEAF, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER,
+    OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH,
+    RECALL_MODE_HYBRID, RECALL_MODE_KEYWORD, RECALL_MODE_SEMANTIC, REGISTER_PATH, REPLACES_ENV,
+    SUBMIT_PATH, TASKS_LEAF,
 };

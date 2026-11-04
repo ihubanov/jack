@@ -706,6 +706,28 @@ judged turn. Measured on the Jetson AGX Orin with the bundled Ollama 0.34.4 and 
 | 2026-11-02 | **The placement is reported, not inferred.** When the gate is ON and the judge answered, startup prints one line naming the CPU placement and the verdict route (`… runs on the CPU (OLLAMA_LLM_LIBRARY=cpu), verdicts via the managed Ollama http://127.0.0.1:11434/v1/chat/completions`). The node sentinel's `judge` record now carries `device: "cpu"` and a `placement` string, so a later `--debug`/attacher reads which tier the judge is on; the turn's held verdict continues to quote the node's own reason verbatim (with its real `p=…`). | The product's own startup/record path; the strings are asserted by the unit test above and the binary arm. | `docs/spec/sage/sage-embed-tier.md` §3.1 | `crates/jack-cli/tests/embed_tier_wiring.rs` |
 | 2026-11-02 | **NOT measured on the Jetson: a GPU-accelerated embedder through Jack's SHIPPED engine.** The host `llama-server` build is CPU-only (`--list-devices` → `(none)`) and the bundled Ollama 0.34.4 discovers no GPU on this Tegra host (baseline `serve` also reports only `id=cpu`), so the Jetson cannot run the shipped stack with the embedder on the GPU. The GPU embedder figure above used the `llama_cpp:b7481-r36.4.tegra-aarch64-cu126-22.04` image. End-to-end recall p50 on the Jetson would therefore measure a CPU embedder and is not a witness for this fix; it must be measured on the MX130 device. | Declared gap. | `docs/spec/sage/sage-embed-tier.md` §3.1 | — |
 
+# Provenance — sage — #456 REPLACES supersession (mechanism + hooks)
+
+`RememberRequest` has carried `replaces_memory_id` / `replacement_reason` since the client shape was
+pinned, but nothing populated them and the submit body dropped them: the REPLACES id could never
+reach the node. This change is the **write-path mechanism and its measurement hooks**, behind the
+default-off operator flag `JACK_SAGE_REPLACES`. It deliberately does not decide that the node honours
+a replacement — that is the #455 (Hunch v2.1.0) dependency and is **UNMEASURED** here.
+
+The field names are the ones already pinned by the captured client contract, not guessed:
+`docs/spec/sage/sage-client.md` §3.1 (`sage_remember{…, replaces_memory_id, replacement_reason}`)
+and `docs/provenance/beast/91-sage-client.md` (the observed `sage_remember` request fields). The
+in-tree `RememberRequest` serializer already emits exactly those keys.
+
+**Clean-room.** No reference source tree was read. The names come from the in-repo spec/capture
+above; the A/B plan is GitLab issue #456 note `24405`. No node was started or queried for this
+change.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-04 | **The submit body carries both replacement fields only when `JACK_SAGE_REPLACES` is on.** Off, the body is byte-identical to the pre-flag wire even if a caller sets the fields. On, a non-empty `replaces_memory_id` and an optional `replacement_reason` are serialized under those exact names; a blank id is refused before anything is signed. | Code-read of the plan's ground truth plus the captured field names cited above; pinned by `crates/jack-sage/src/wire.rs::the_replaces_flag_off_leaves_the_submit_body_byte_identical`, `::the_replaces_flag_on_carries_both_replacement_fields`, `::the_replaces_flag_on_refuses_a_blank_replacement_id`. | `docs/spec/sage/sage-client.md` §3.1 | — (no fixture changed) |
+| 2026-11-04 | **Acceptance is not application.** The write audit records the accepted `memory_id` but derives `applied` only from a read-back that observed the old id `deprecated` and the new record present; a submit 2xx can never set it. This is guardrail class 3 of the plan. | Pinned by `crates/jack-sage/src/write_audit.rs::an_accepted_replacement_without_readback_is_not_applied` and `::only_a_complete_readback_marks_a_replacement_applied`. | `docs/spec/sage/sage-client.md` §2.3 | — |
+
 # Provenance — sage — #461 the reflect write route
 
 `sage_reflect` had refused on every call since #322: `needs the SAGE node's kanban write RPC, which
