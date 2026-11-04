@@ -36,6 +36,22 @@
 //! log/`/props`) can. That confirmation is a follow-up for the install that pins the
 //! Vulkan-and-CPU pair, and until it exists the tier name must not be read as a speed claim.
 //!
+//! ## The order is REMOTE first (#475)
+//!
+//! #227 shipped **local GPU → local CPU → configured remote**. #475 inverts the remote: when the
+//! operator configured one it is the **first** candidate, because the Jetson's gte embedder is
+//! faster than this laptop's GPU and the laptop card is wanted for SAGE's judge later. The local
+//! tier is the **automatic fallback**, taken when the remote is unreachable, answers the wrong
+//! width, or misses the bounded probe deadline ([`crate::embed_tier::PROBE_TIMEOUT`]) — a *slow*
+//! remote is a failed remote, so a wedged endpoint cannot hang the node start.
+//!
+//! Interchangeability is measured, not assumed: the Jetson serves
+//! `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and the laptop `gte-Qwen2-1.5B-instruct`, both answering
+//! 1536-dim vectors at cosine 0.999+ against each other (#475 notes 24991/25004), so both are
+//! mapped to ONE canonical namespace (`jack_dynmem::canonical_namespace`) and the producing
+//! endpoint is recorded separately as provenance. The probe text is sent verbatim — the remote
+//! appends its own `<|endoftext|>`; appending it here would double it.
+//!
 //! ## The card is the FREQUENT path's (#452)
 //!
 //! #448 moved the embedder to CPU whenever SAGE's managed judge was installed, so the
@@ -438,7 +454,19 @@ impl StartedTier {
         }
     }
 
+    /// Whether a non-empty API key will be sent to this tier — never the key itself.
+    #[must_use]
+    pub fn uses_api_key(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Remote { candidate, .. } => candidate.has_api_key(),
+        }
+    }
+
     /// The tier in use and why every other candidate lost — always names the losers.
+    ///
+    /// #475: the report is printed on startup and stored in the node sentinel, so it must never
+    /// carry the API key; nothing here reads it (a [`jack_config::Secret`] cannot be printed).
     #[must_use]
     pub fn report(&self) -> String {
         match self {
@@ -463,12 +491,14 @@ impl StartedTier {
     }
 }
 
-/// Start the embedding tier Jack should use: the installed local server **GPU → CPU**, then an
-/// explicitly configured **remote as the fallback** (#227).
+/// Start the embedding tier Jack should use: the explicitly configured **remote first**, then the
+/// installed local server **GPU → CPU** as the automatic fallback (#475).
 ///
 /// `remote` is `None` when the operator configured none — an unconfigured tier has nothing to
-/// probe, and inventing an endpoint would be worse than none. A configured remote is a *third*
-/// candidate, never an override: a local tier that answers wins even when a remote exists.
+/// probe, and inventing an endpoint would be worse than none. A configured remote that does not
+/// answer (unreachable, wrong width, or past [`crate::embed_tier::PROBE_TIMEOUT`]) is skipped with
+/// its reason and the local tiers are tried, so the fallback is automatic and reported, never
+/// silent.
 ///
 /// # Errors
 ///
@@ -488,20 +518,12 @@ fn start_tiered_at<P: EmbedProbe>(
     probe: &P,
 ) -> Result<StartedTier, String> {
     let mut skipped: Vec<String> = Vec::new();
-    match local {
-        Ok(loc) => match LocalServer::start(&loc, probe) {
-            Ok(server) => return Ok(StartedTier::Local(server)),
-            Err(reason) => skipped.push(reason),
-        },
-        Err(reason) => {
-            // No installed server: both local tiers are unavailable, for that same reason.
-            skipped.push(format!("gpu: {reason}"));
-            skipped.push(format!("cpu: {reason}"));
-        }
-    }
+    // #475: the configured remote is the FIRST candidate. The local GPU → CPU fallback below is
+    // automatic — an absent, unreachable, wrong-width or too-slow remote is one more named skip.
     if let Some(candidate) = remote {
         match probe.embedding(&candidate) {
             Ok(vector) if vector.len() == EMBED_DIM => {
+                // No local child is spawned: the fallback is not warmed in the background.
                 return Ok(StartedTier::Remote { candidate, skipped });
             }
             Ok(vector) => skipped.push(format!(
@@ -513,6 +535,17 @@ fn start_tiered_at<P: EmbedProbe>(
         }
     } else {
         skipped.push("remote: not configured".to_string());
+    }
+    match local {
+        Ok(loc) => match LocalServer::start(&loc, probe) {
+            Ok(server) => return Ok(StartedTier::Local(server)),
+            Err(reason) => skipped.push(reason),
+        },
+        Err(reason) => {
+            // No installed server: both local tiers are unavailable, for that same reason.
+            skipped.push(format!("gpu: {reason}"));
+            skipped.push(format!("cpu: {reason}"));
+        }
     }
     Err(format!(
         "no embedding tier answered a {EMBED_DIM}-dim probe ({})",

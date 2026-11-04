@@ -149,6 +149,65 @@ pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
 pub const EMBED_URL_KEYS: &[&str] = &["JACK_EMBED_URL"];
 /// The env name for the **embedding model**: `JACK_EMBED_MODEL` (Jack's own name, #153 class 2).
 pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
+/// The env name for the **embedding endpoint's API key** (#475): `JACK_EMBED_API_KEY`. Jack's own
+/// name (#153 class 2), the sibling of [`JUDGE_API_KEY_KEYS`] — a key for ONE service, never a
+/// shared vendor name. When set it is sent to a remote embedder as
+/// `Authorization: Bearer <key>`; the loopback `llama-server` the install ships never needs it.
+///
+/// This value is a SECRET and is held as a [`Secret`] everywhere it travels, so it cannot be
+/// printed by accident: the tier/report lines, the node sentinel record, every error string and
+/// any `Debug` output render a fixed placeholder instead of the key (#475).
+pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
+
+/// A secret read from the environment (an API key) that **cannot be printed**.
+///
+/// `Debug` renders a fixed placeholder, and there is deliberately no `Display` impl, so the value
+/// can only leave this type through [`Secret::expose`] — the one place a caller states that it is
+/// about to put the secret on the wire. A struct that holds one can therefore keep deriving
+/// `Debug` (a config, a probe candidate) without leaking it (#475).
+///
+/// `PartialEq`/`Eq` compare the bytes so two secrets with the same value are equal; that is a
+/// value comparison and renders nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wrap a value as a secret.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Read a secret from the environment through `keys`, treating absent and empty alike: an
+    /// empty key is **no key**, never an empty `Authorization` header.
+    #[must_use]
+    pub fn from_env(keys: &[&str]) -> Option<Self> {
+        env_first_set(keys)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(Self)
+    }
+
+    /// The secret itself. Call this only where the value is about to be SENT (a request header),
+    /// never to build a log line, an error, or a record.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the secret is empty — an empty key is "no key".
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A fixed placeholder — never a length or a prefix: either would narrow a guess.
+        f.write_str("<redacted>")
+    }
+}
 /// The env name for the **dynmem debug-sink master switch** (#225): `JACK_DYN_MEM_DEBUG`. Jack's
 /// own name (#153 class 2). Any explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive)
 /// turns the sink on; absent, falsy, or unrecognized is off. The switch is inert **without** a
@@ -382,6 +441,9 @@ mod tests {
             JUDGE_URL_KEYS,
             JUDGE_MODEL_KEYS,
             JUDGE_API_KEY_KEYS,
+            EMBED_API_KEY_KEYS,
+            EMBED_URL_KEYS,
+            EMBED_MODEL_KEYS,
             JUDGE_CHILD_KEYS,
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,

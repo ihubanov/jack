@@ -706,6 +706,12 @@ pub struct HttpSageConfig {
     /// `--debug` default; the transport fills this at construction and the startup arm line
     /// ([`Self::replaces`]) is written when it is `Some`.
     pub write_audit_path: Option<std::path::PathBuf>,
+    /// The remote embedder's API key (`JACK_EMBED_API_KEY`, #475), sent as
+    /// `Authorization: Bearer <key>` on the dedicated-embedder call.
+    ///
+    /// Held as a [`jack_config::Secret`] so this `Debug`-derived config cannot print it. `None`
+    /// (the loopback `llama-server` the install ships) sends no `authorization` header.
+    pub embed_api_key: Option<jack_config::Secret>,
     /// Socket deadline for ONE recall POST (#451). Defaults to [`recall_post_timeout`] — the
     /// node's rerank budget plus headroom. On expiry the connection is dropped, which cancels
     /// the node's request context and stops its in-flight rerank; the test seam is this field so
@@ -803,6 +809,7 @@ impl HttpSageConfig {
             // The env path only; the `--debug` default is filled by
             // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
             write_audit_path: crate::write_audit::audit_path(false),
+            embed_api_key: jack_config::Secret::from_env(jack_config::EMBED_API_KEY_KEYS),
             recall_timeout: recall_post_timeout(),
         }))
     }
@@ -1318,7 +1325,15 @@ impl HttpSageTransport {
         })?;
         let url = self.config.embed_endpoint.clone();
         self.ensure_egress(&url)?;
-        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        // #475: the key goes on the wire only. It is never added to the URL, an error `detail` or
+        // the `env` hint below — those name the knob, never its value.
+        if let Some(key) = self.config.embed_api_key.as_ref().filter(|k| !k.is_empty()) {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", key.expose()),
+            ));
+        }
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::EmbeddingUnavailable {
                 endpoint: url.clone(),
@@ -2723,6 +2738,7 @@ mod egress_tests {
             verify_write: false,
             replaces: false,
             write_audit_path: None,
+            embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()
@@ -2745,6 +2761,7 @@ mod egress_tests {
             verify_write: false,
             replaces: false,
             write_audit_path: None,
+            embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
         };
         HttpSageTransport::new(config).unwrap()

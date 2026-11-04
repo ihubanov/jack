@@ -17,7 +17,9 @@
 //! a follow-up so that this slice cannot churn the recall envelope or its fixtures.
 
 use crate::http;
+use jack_config::Secret;
 use serde_json::json;
+use std::time::Duration;
 
 /// The embedding width every tier must produce.
 ///
@@ -31,7 +33,21 @@ pub const EMBED_DIM: usize = 1536;
 ///
 /// Constant so the probe is the *same question* on every tier; a selector that asked each
 /// backend something different could not attribute a failure to the backend.
+///
+/// It is sent **verbatim**. #475: the remote Jetson embedder appends `<|endoftext|>` in its own
+/// tokenizer post-processor (issue note 25004); a client that appended it too would send a DOUBLE
+/// EOS and produce a vector from a different input than every other tier. `the_probe_text_is_sent_verbatim`
+/// pins that no caller adds a token.
 pub const PROBE_TEXT: &str = "jack embed tier probe";
+
+/// The deadline for ONE probe round-trip — connect **and** read.
+///
+/// #475 makes the remote tier the FIRST candidate, so an unreachable or wedged endpoint must cost
+/// a bounded wait before the local embedder takes over: a connect to a black-holed address, or a
+/// peer that accepts and never answers, has to give up here rather than hang the node start. Five
+/// seconds is generous for one short text (the Jetson answers in tens of milliseconds) while
+/// keeping the worst case a few missed local polls.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The hardware/network tier an embedding candidate represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,17 +81,38 @@ pub struct Candidate {
     pub url: String,
     /// The model name the endpoint expects in the request body.
     pub model: String,
+    /// The API key for a remote endpoint ([`jack_config::EMBED_API_KEY_KEYS`], #475), sent as
+    /// `Authorization: Bearer <key>`.
+    ///
+    /// `None` sends no `authorization` header, which is the loopback `llama-server`'s contract: the
+    /// installed local tier never needs a key. A [`Secret`] so this struct can keep deriving
+    /// `Debug` — a candidate rendered in a report or a test failure prints `<redacted>`.
+    pub api_key: Option<Secret>,
 }
 
 impl Candidate {
-    /// Build a candidate.
+    /// Build a candidate with no API key (every local tier, and a remote that needs none).
     #[must_use]
     pub fn new(tier: EmbedTier, url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             tier,
             url: url.into(),
             model: model.into(),
+            api_key: None,
         }
+    }
+
+    /// Attach the remote endpoint's API key, if one is configured.
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: Option<Secret>) -> Self {
+        self.api_key = api_key;
+        self
+    }
+
+    /// Whether a non-empty key will be sent — never the key itself.
+    #[must_use]
+    pub fn has_api_key(&self) -> bool {
+        self.api_key.as_ref().is_some_and(|key| !key.is_empty())
     }
 }
 
@@ -180,19 +217,41 @@ pub fn select<P: EmbedProbe>(candidates: &[Candidate], probe: &P) -> TierChoice 
     }
 }
 
-/// The real probe: one blocking `POST /v1/embeddings` per candidate.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HttpProbe;
+/// The real probe: one blocking `POST /v1/embeddings` per candidate, under [`PROBE_TIMEOUT`].
+#[derive(Debug, Clone, Copy)]
+pub struct HttpProbe {
+    /// Connect **and** read deadline for one probe ([`PROBE_TIMEOUT`] by default). A field so a
+    /// stub-backed test can prove the deadline is enforced without waiting the production budget.
+    pub timeout: Duration,
+}
+
+impl Default for HttpProbe {
+    fn default() -> Self {
+        Self {
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
 
 impl EmbedProbe for HttpProbe {
     fn embedding(&self, candidate: &Candidate) -> Result<Vec<f32>, String> {
+        // #475: the probe text goes out UNCHANGED. The remote tier appends its own EOS token; a
+        // client that appended one here would double it and produce a vector from other input.
         let body = serde_json::to_vec(&json!({
             "model": candidate.model,
             "input": [PROBE_TEXT],
         }))
         .map_err(|e| format!("encode probe request: {e}"))?;
-        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let response = http::request(&candidate.url, "POST", &headers, &body)?;
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        // #475: the key is used ONLY here, on the wire, and is never put in a reason string: the
+        // error paths below carry the URL and the status, never the headers.
+        if let Some(key) = candidate.api_key.as_ref().filter(|key| !key.is_empty()) {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", key.expose()),
+            ));
+        }
+        let response = http::request_timeout(&candidate.url, "POST", &headers, &body, self.timeout)?;
         if response.status != 200 {
             return Err(format!("HTTP {}", response.status));
         }
