@@ -182,16 +182,40 @@ mod tests {
     }
 
     #[test]
-    fn the_honest_stop_is_reported_but_marked_as_naming_a_handoff() {
-        // The overlay's own honest form: say you are stopping and name who resumes.
+    fn the_honest_stop_is_not_a_promise_at_all() {
+        // The overlay's own honest form: say plainly that you are stopping and name who resumes.
+        // That sentence carries NO first-person continuation verb — "you must resume" is an
+        // instruction to the user, which this module documents as deliberately unmatched — so
+        // there is nothing to report. The honest stop passes clean, and that is the point: if it
+        // were reported, every correct turn would raise a notice and the notice would mean nothing.
         let hits = detected(
             "The pipeline is still running and I am stopping here; you must resume this once \
              it lands and read the feature-tui row.",
         );
+        assert_eq!(
+            hits.len(),
+            0,
+            "an honest stop promises nothing this process must do: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn a_promise_that_names_its_handoff_is_marked_as_such() {
+        // The other honest form: a FIRST-person promise whose sentence also names the mechanism
+        // holding the turn open. It is still reported — the caller sees the phrasing — but
+        // `named_handoff` tells it this one is real, so it is not surfaced as a defect.
+        let hits = detected(
+            "I will continue once the pipeline lands, but a monitor is armed and will wake me.",
+        );
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(
+            hits[0].waits_for_event,
+            "the promise names the pipeline as the event: {hits:?}"
+        );
+        assert!(
             hits[0].named_handoff,
-            "naming who resumes makes the promise honest, and the caller must see that: {hits:?}"
+            "naming the armed monitor makes the promise honest, and the caller must see that: \
+             {hits:?}"
         );
     }
 
