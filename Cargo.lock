@@ -949,6 +949,7 @@ dependencies = [
  "jack-dynmem",
  "jack-hooks",
  "jack-provider",
+ "libc",
  "serde_json",
  "tokio",
  "uuid",

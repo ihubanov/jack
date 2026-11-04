@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 
 use crate::agent::{ToolOutput, ToolRunner};
 use crate::tasks::{TaskRegistry, TaskStatus};
+use crate::team::{team_lock_path, update_team_file_atomically};
 
 /// The model-facing name of the team-create tool.
 pub const TEAM_CREATE_TOOL_NAME: &str = "TeamCreate";
@@ -172,27 +173,34 @@ impl TeamStore {
             ));
         }
         let config = self.config_path(team);
-        if config.exists() || self.team_dir(team).exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "team {team:?} already exists at {}",
-                    self.team_dir(team).display()
-                ),
-            ));
-        }
-        std::fs::create_dir_all(self.team_dir(team))?;
-        // The task list directory is the observed second half of a team. Nothing is written into
-        // it: SAGE is the single task store (see the module note), so an empty directory is the
-        // honest representation of "the layout exists, the store is elsewhere".
-        std::fs::create_dir_all(self.task_dir(team))?;
-        let body = json!({
-            "name": team,
-            "description": description,
-            "members": [member.to_json()],
-        });
-        let rendered = serde_json::to_string_pretty(&body).map_err(io::Error::other)?;
-        std::fs::write(&config, rendered)?;
+        let lock = team_lock_path(&self.config_home, team);
+        // The existence check runs INSIDE the lock: two `TeamCreate` calls racing from separate
+        // processes would otherwise both pass the check and the second would overwrite the first
+        // member list. The team directories are made here too, still under the lock, so a rival
+        // inbox append (which takes the same team lock) cannot slip in between.
+        update_team_file_atomically(&config, &lock, |previous| {
+            if previous.is_some() || self.team_dir(team).exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "team {team:?} already exists at {}",
+                        self.team_dir(team).display()
+                    ),
+                ));
+            }
+            std::fs::create_dir_all(self.team_dir(team))?;
+            // The task list directory is the observed second half of a team. Nothing is written
+            // into it: SAGE is the single task store (see the module note), so an empty directory
+            // is the honest representation of "the layout exists, the store is elsewhere".
+            std::fs::create_dir_all(self.task_dir(team))?;
+            let body = json!({
+                "name": team,
+                "description": description,
+                "members": [member.to_json()],
+            });
+            let rendered = serde_json::to_string_pretty(&body).map_err(io::Error::other)?;
+            Ok((rendered, ()))
+        })?;
         Ok(config)
     }
 
@@ -227,27 +235,38 @@ impl TeamStore {
     /// When the team file does not exist, or it cannot be read/parsed/written.
     pub fn join(&self, team: &str, member: TeamMember) -> io::Result<()> {
         let path = self.config_path(team);
-        let raw = std::fs::read_to_string(&path)?;
-        let mut value: Value = serde_json::from_str(&raw).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("team file {}: {err}", path.display()),
-            )
-        })?;
-        let members = value
-            .get_mut("members")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| {
+        let lock = team_lock_path(&self.config_home, team);
+        // Concurrent joins from several processes each read-modify-write the members array; running
+        // it under the team lock is what stops one join from dropping another's member.
+        update_team_file_atomically(&path, &lock, |previous| {
+            let raw = previous.ok_or_else(|| {
                 io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("team file {} has no members array", path.display()),
+                    io::ErrorKind::NotFound,
+                    format!("team file {} does not exist", path.display()),
                 )
             })?;
-        let name = member.name.clone();
-        members.retain(|entry| entry.get("name").and_then(Value::as_str) != Some(name.as_str()));
-        members.push(member.to_json());
-        let rendered = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
-        std::fs::write(&path, rendered)
+            let mut value: Value = serde_json::from_str(&raw).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("team file {}: {err}", path.display()),
+                )
+            })?;
+            let members = value
+                .get_mut("members")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("team file {} has no members array", path.display()),
+                    )
+                })?;
+            let name = member.name.clone();
+            members
+                .retain(|entry| entry.get("name").and_then(Value::as_str) != Some(name.as_str()));
+            members.push(member.to_json());
+            let rendered = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
+            Ok((rendered, ()))
+        })
     }
 
     /// Remove the team directory and the task-list directory, refusing while `live` is non-empty.

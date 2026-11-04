@@ -29,6 +29,13 @@ serde_json.workspace = true
 # Version is pinned in the workspace root to the 1.87-safe upper bound (#80).
 uuid.workspace = true
 
+# #465: team files are shared across several Jack processes, so a read-modify-write must hold a
+# CROSS-PROCESS lock. `flock(2)` has no std wrapper at the declared 1.86 floor, and `libc` is
+# already in the workspace graph (jack-peer, jack-tools, jack-cli), so reusing it adds no new
+# tree. Target-scoped: the non-Unix build keeps its process-local fallback and needs no libc.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # The live HTTP transport for the active-thread tier's judge (#221): enables jack-dynmem's
 # `live-transport`, the real judge client. OFF by default so the fleet's rustc-1.87 default build
