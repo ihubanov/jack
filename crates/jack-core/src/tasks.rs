@@ -38,6 +38,13 @@ pub enum TaskStatus {
     Stalled,
     /// The child returned because it was cancelled (its turn ended `Aborted`).
     Cancelled,
+    /// The child's model loop has stopped ([`crate::TurnObserver::turn_settled`], #433) but its
+    /// terminal outcome has not been recorded yet: it is **winding up** (the §13 memory capture
+    /// and report bookkeeping), not making forward progress. Settled is still live — it holds its
+    /// slot, and the `-p` driver must keep waiting for its report — but its silence is expected,
+    /// so the stall predicate must never flag it (#462). Activity arriving afterwards revives it
+    /// to [`Self::Running`]; a terminal status is never downgraded to it.
+    Settled,
 }
 
 /// Which clock expired for a child reported by [`TaskRegistry::mark_stalled`] (#306 S2).
@@ -91,13 +98,17 @@ impl TaskStatus {
             Self::Failed => "failed",
             Self::Stalled => "stalled",
             Self::Cancelled => "cancelled",
+            Self::Settled => "settled",
         }
     }
 
-    /// Whether this state means "the child still exists and may make progress".
+    /// Whether this state means "the child still exists and holds its slot". A settled child is
+    /// included: its model loop has stopped, but the process (and the `-p` wait) must not end
+    /// before its report lands. It is *not* making forward progress — see [`Self::Settled`] — so
+    /// the stall predicate and the lead's "waiting on" view treat it as done, not as working.
     #[must_use]
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Running | Self::Stalled)
+        matches!(self, Self::Running | Self::Stalled | Self::Settled)
     }
 }
 
@@ -814,9 +825,31 @@ impl TaskRegistry {
         self.wake();
     }
 
+    /// Record that a child's model loop has **stopped** ([`crate::TurnObserver::turn_settled`],
+    /// #433) so the turn-end bookkeeping that follows — the synchronous §13 memory capture, the
+    /// report — is not mistaken for a stalled generation (#462).
+    ///
+    /// Only a live child settles: a terminal entry is already done and is never downgraded. A
+    /// `Stalled` entry moves to [`TaskStatus::Settled`], so a flag raised while the child was
+    /// still running does not outlive the settle. The settle is not final on its own: activity
+    /// arriving afterwards revives the child to [`TaskStatus::Running`] (a child that genuinely
+    /// resumed is no longer winding up), and [`Self::finish`] still records the terminal outcome.
+    pub fn settle(&self, id: &str) {
+        let mut entries = self.entries.lock_ok();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            entry.status = match entry.status {
+                TaskStatus::Running | TaskStatus::Stalled => TaskStatus::Settled,
+                other => other,
+            };
+        }
+        drop(entries);
+        self.wake();
+    }
+
     /// Record observable progress: the tool the child is running (or any callback). Stamps
     /// `last_activity_at`, so the stall window restarts, and un-stalls a [`TaskStatus::Stalled`]
-    /// child — a child that moved again is running again. Terminal entries are left alone.
+    /// child — a child that moved again is running again. A [`TaskStatus::Settled`] child revives
+    /// the same way (a second pass is work again). Terminal entries are left alone.
     pub fn note_activity(&self, id: &str, activity: impl Into<String>) {
         let mut entries = self.entries.lock_ok();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
@@ -889,6 +922,9 @@ impl TaskRegistry {
         let mut transitions = Vec::new();
         let mut entries = self.entries.lock_ok();
         for entry in entries.iter_mut() {
+            // Only a child that is still **working** can stall. A terminal entry is done, and a
+            // settled one has already stopped its model loop (#462) — its silence is the §13
+            // memory capture winding up, not a wedge, so neither may be flagged.
             if entry.status != TaskStatus::Running {
                 continue;
             }
@@ -1043,8 +1079,8 @@ impl TaskRegistry {
     }
 
     /// The live-teammate block for the lead's system prompt (#306 S2, note 15459): rendered while
-    /// any child is Running/Stalled, never persisted and never shown to the user as such. `None`
-    /// when no child is live, so an idle session carries no extra prompt text.
+    /// any child is live (Running, Stalled, or Settled), never persisted and never shown to the user
+    /// as such. `None` when no child is live, so an idle session carries no extra prompt text.
     #[must_use]
     pub fn teammates_block(&self, now: Instant) -> Option<String> {
         let entries = self.entries.lock_ok();
@@ -1069,6 +1105,11 @@ impl TaskRegistry {
             }
             if entry.status == TaskStatus::Stalled {
                 parts.push("STALLED".to_string());
+            }
+            if entry.status == TaskStatus::Settled {
+                // The model loop has stopped; only the turn-end bookkeeping remains. Say so
+                // instead of drawing it as working — and never as STALLED (#462).
+                parts.push("wrapping up".to_string());
             }
             if block.is_empty() {
                 block.push_str("<teammates>");
@@ -1299,6 +1340,15 @@ impl crate::TurnObserver for TaskProgress {
     fn usage(&self, input_tokens: u32, output_tokens: u32) {
         self.registry
             .add_usage(&self.id, u64::from(input_tokens), u64::from(output_tokens));
+    }
+
+    /// The child's model loop has stopped (#433): from here it emits no model or tool callbacks —
+    /// only the §13 memory capture and report bookkeeping remain. Record the settle so the stall
+    /// predicate stops reading that silence as a wedge (#462). Without this the registry kept the
+    /// entry `Running` and fired `wedged-mid-stream` inside a winding-up window that is silence by
+    /// nature (the reported `idle 304s`).
+    fn turn_settled(&self, _ok: bool) {
+        self.registry.settle(&self.id);
     }
 }
 
@@ -1923,6 +1973,12 @@ mod tests {
             stall(&registry, at(1_000)).is_empty(),
             "a settled child is winding up, not wedged: the stall note must not fire"
         );
+        assert_eq!(registry.snapshot()[0].status, TaskStatus::Settled);
+        assert_eq!(
+            registry.running(),
+            1,
+            "a settled child still holds its slot — the -p driver must keep waiting for its report"
+        );
     }
 
     /// #462: a stall flag raised while the child was running must not outlive its settle. The
@@ -1972,5 +2028,17 @@ mod tests {
             registry.teammates_block(at(10)).is_none(),
             "a finished child is not live, whatever else arrives"
         );
+    }
+
+    /// #462: a settle is not final. A child that emits activity afterwards — the report nudge's
+    /// second pass — is working again, so it goes back to Running and becomes stallable again.
+    #[test]
+    fn activity_after_a_settle_revives_the_child() {
+        let registry = TaskRegistry::new();
+        let id = registry.register(entry("child-a", "audit the gate", true));
+        registry.settle(&id);
+        assert_eq!(registry.snapshot()[0].status, TaskStatus::Settled);
+        registry.note_activity(&id, "Bash cargo test");
+        assert_eq!(registry.snapshot()[0].status, TaskStatus::Running);
     }
 }
