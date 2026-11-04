@@ -1650,6 +1650,44 @@ fn allowed_tools_is_a_preapproval_list_not_a_whitelist() {
     );
 }
 
+/// #330: `--disallowed-tools` must reach the LAUNCHER and lifecycle tools too.
+///
+/// They are not `jack-tools` built-ins — `SendMessage`, `Agent`, `StopWorker`, `TeamCreate`,
+/// `TeamDelete`, `TaskOutput` and `TaskStop` are pushed onto the advertised list by
+/// `surface::advertised_tool_definitions` AFTER `ToolSet`, so a removal decided through `disallow`
+/// alone would never reach them and `--disallowed-tools Agent` would leave the launcher both
+/// advertised and callable (the #348 shape). Every other toolsel row exercises `ToolSet` members;
+/// until this one, nothing asserted the out-of-`ToolSet` half through the binary, so a regression
+/// that dropped the `removed` filter would have stayed green — a test that cannot fail.
+#[test]
+fn disallowed_tools_reaches_the_launcher_and_lifecycle_tools() {
+    let launchers = [
+        "SendMessage",
+        "Agent",
+        "StopWorker",
+        "TeamCreate",
+        "TeamDelete",
+        "TaskOutput",
+        "TaskStop",
+    ];
+    let baseline = dump_tools_names(&[]);
+    for name in launchers {
+        // The removal is only meaningful for a tool that is actually advertised: assert the
+        // baseline first, so this row cannot pass by removing a name that was never there.
+        assert!(
+            baseline.contains(&name.to_string()),
+            "`{name}` is not on the advertised surface at all, so this row cannot prove its \
+             removal: {baseline:?}"
+        );
+        let flagged = dump_tools_names(&["--disallowed-tools", name]);
+        assert!(
+            !flagged.contains(&name.to_string()),
+            "`--disallowed-tools {name}` left it advertised — the removal never reached the \
+             launcher surface: {flagged:?}"
+        );
+    }
+}
+
 #[test]
 fn a_scoped_entry_does_not_remove_the_tool() {
     // A bare name removes the tool; a scoped `name(pattern)` entry is invocation-scoped and must

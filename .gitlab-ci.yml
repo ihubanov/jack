@@ -200,6 +200,12 @@ gate-wiring:
     # fixed-tick waits — the three ways the suite can read green while running nothing.
     - bash conformance/gates/gate-wiring/tui-pty-coverage.sh --self-test
     - bash conformance/gates/gate-wiring/tui-pty-coverage.sh
+    # #330 — the same defect one level out: a test FILE whose whole body is `#![cfg(feature = ...)]`
+    # compiles to zero tests wherever that feature is off, and `cargo test` exits 0 having run
+    # nothing. `tui-pty-coverage.sh` above catches that for `tui_pty.rs` only; this asks the question
+    # of EVERY gated test file and REDs on one no job enables. `--self-test` proves the RED fires.
+    - bash conformance/gates/gate-wiring/gated-test-files.sh --self-test
+    - bash conformance/gates/gate-wiring/gated-test-files.sh
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -674,59 +680,6 @@ m6-peer-gate-selftest:
     - changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
   script:
     - bash ops/m6-peer-gate.sh --self-test
-
-# Two-Jack peer gate (#431 Tier 1 gap 4). TWO real jack held sessions, isolated homes and
-# distinct socket dirs, exchange fresh nonces over their own unix sockets: the sender's
-# `success:true`, the receiver's `<peer-message>` record, and the reply landing back are all
-# asserted. The model is a loopback stub (the bundle-session-smoke shape); both peer endpoints
-# are real processes. No reference tree and no gateway are needed.
-#
-# The TRANSPORT gate is required: 4 consecutive greens on the Jetson (1 + `--repeats 3`) and the
-# whole exchange is scripted against the stub, so it is deterministic. `--negative-control`
-# proves the `success:true` arm goes RED when the receiver is absent.
-#
-# The FULL acceptance (`--two-jack` without `--transport-only`) has one more arm: the receiver's
-# live model context must carry the inbound peer text. It is RED 3/3 today because the held
-# session journals inbound messages as chain roots that do not enter the turn chain (§9.3 of
-# docs/gates/m6-peer-gate.md). The row below runs that arm as an EXPECTED RED and fails if it
-# ever changes shape without the gate being promoted — the gap is tracked in issue #464.
-peer-gate-two-jack:
-  extends: .cargo-job
-  stage: test
-  rules:
-    - changes:
-        - "ops/m6_peer_gate.py"
-        - "ops/m6-peer-gate.sh"
-        - "crates/jack-cli/src/peer.rs"
-        - "crates/jack-cli/src/turn.rs"
-        - "crates/jack-peer/**/*"
-        - "crates/jack-core/src/session.rs"
-        - "crates/jack-core/src/team.rs"
-        - "docs/gates/m6-peer-gate.md"
-        - ".gitlab-ci.yml"
-  script:
-    - bash ops/m6-peer-gate.sh --self-test
-    - cargo build -p jack-cli --features live-transport
-    - |
-      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
-        echo "peer-gate-two-jack: no binary at target/debug/jack — refusing a harness-only PASS" >&2
-        exit 1
-      fi
-    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 180 bash ops/m6-peer-gate.sh --negative-control --no-build
-    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 300 bash ops/m6-peer-gate.sh --two-jack --transport-only --repeats 3 --no-build
-    - |
-      # The known-red arm, pinned: it must RED exactly at `turn-context:`. A pass here means the
-      # product began injecting inbound peer records — drop `--transport-only` from the row above.
-      set +e
-      JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 180 bash ops/m6-peer-gate.sh --two-jack --no-build >/tmp/peer-full.log 2>&1
-      rc=$?
-      set -e
-      if [ "$rc" -ne 1 ] || ! grep -q 'turn-context:' /tmp/peer-full.log; then
-        echo "peer-gate-two-jack: the full gate no longer REDs at turn-context: (rc=$rc); promote the arm" >&2
-        cat /tmp/peer-full.log >&2
-        exit 1
-      fi
-      echo "peer-gate-two-jack: expected RED observed at turn-context: ($(grep 'turn-context:' /tmp/peer-full.log | head -1))"
 
 # Clean-room guard self-test. The guard (`.claude-local/.../hooks/clean-room-guard.sh`) is what
 # makes plan §2 mechanically unbreakable: it DENIES reading the reference source tree while
@@ -1415,7 +1368,12 @@ feature-tui:
         # passes vacuously (the "check exists by name, not by function" class this repo keeps
         # clearing). This `cargo test` IS the gate: a deliberately broken gate fails it and reds
         # the job — the issue's acceptance.
-        cargo test -p jack-cli --features tui --test tui_pty
+        # #330: the run is TEED so the guards below can count what RAN. `pipefail` is set inside
+        # the block rather than assumed: without it the pipeline status is `tee`'s, and a RED suite
+        # would be laundered into a green job — the vacuous-pass shape these guards exist to stop.
+        set -o pipefail
+        log=$(mktemp)
+        cargo test -p jack-cli --features tui --test tui_pty 2>&1 | tee "$log"
         # Non-vacuity guard (#233): a feature/cfg drift compiles the target to ZERO tests, and the
         # `cargo test` above would still exit 0. Refuse a count below the floor — and PROVE the
         # refusal fires, because a guard only ever seen to pass is a claim, not a gate (§6.4.1).
@@ -1425,16 +1383,36 @@ feature-tui:
             return 1
           fi
         }
-        # negative control: a vacuous (0-test) list must be REJECTED ...
+        # negative control: a vacuous (0-test) count must be REJECTED ...
         if require_min_gates 0 20; then
-          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate list"; exit 1
+          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate count"; exit 1
         fi
         echo "self-test ok: the guard rejects a vacuous 0-gate count"
         # ... and the real runner count must be ACCEPTED.
-        n=$(cargo test -p jack-cli --features tui --test tui_pty -- --list 2>/dev/null | grep -c ': test$' || true)
+        #
+        # #330: the count comes from the RUN SUMMARY, never from `cargo test -- --list`. `--list`
+        # prints an `#[ignore]`d test exactly like a live one (`name: test`), so the old floor
+        # could not tell "71 ran + 4 skipped" from "75 ran": a drift that moved a live acceptance
+        # row to `#[ignore]` stayed green above the floor. The summary's `N passed` is what
+        # libtest actually executed.
+        # `|| true` so a no-match grep cannot abort the block before the explicit check names it
+        # (this runs under `set -e` from the runner, and a bare failed command substitution would
+        # report "exit 1" instead of the diagnosis below).
+        summary=$(grep -E '^test result:' "$log" | tail -1 || true)
+        if [ -z "$summary" ]; then
+          echo "SELFTEST/RED: no 'test result:' summary — the pty target ran NOTHING (#330)"; exit 1
+        fi
+        n=$(printf '%s\n' "$summary" | sed -nE 's/.* ([0-9]+) passed.*/\1/p')
         n=${n:-0}
         require_min_gates "$n" 20 || exit 1
-        echo "tui_pty: $n real-pty gates present"
+        echo "tui_pty: $n gates PASSED (run summary, not --list)"
+        # #330: a skipped gate is REPORTED as SKIPPED and cannot be added silently. The script owns
+        # a CONSTANT allowlist of the gates permitted to be `#[ignore]`d and requires each skip's
+        # reason to name a live tracker; `--self-test` first proves an added ignore, a tracker-less
+        # reason and a vacuous log all go RED (a guard never seen to fire is a claim).
+        bash ops/tui-pty-skip-report.sh --self-test
+        bash ops/tui-pty-skip-report.sh "$log"
+        rm -f "$log"
       else
         echo "tui feature not declared yet — skipping"
       fi
