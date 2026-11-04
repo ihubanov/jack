@@ -289,7 +289,10 @@ mod tests {
             old_deprecated: Some(true),
             new_present: None,
         };
-        assert_eq!(write_record(Some("n"), Some("o"), &partial)["applied"], false);
+        assert_eq!(
+            write_record(Some("n"), Some("o"), &partial)["applied"],
+            false
+        );
 
         let full = Readback {
             ran: true,
@@ -332,13 +335,24 @@ mod tests {
         let cap = 200;
         for n in 0..100 {
             let id = format!("m{n}");
-            append_capped(&path, &write_record(Some(&id), None, &Readback::default()), cap);
+            append_capped(
+                &path,
+                &write_record(Some(&id), None, &Readback::default()),
+                cap,
+            );
         }
         let first = std::fs::metadata(&path).unwrap().len();
-        assert!(first <= cap, "the file never exceeds the cap: {first} <= {cap}");
+        assert!(
+            first <= cap,
+            "the file never exceeds the cap: {first} <= {cap}"
+        );
         for n in 100..200 {
             let id = format!("m{n}");
-            append_capped(&path, &write_record(Some(&id), None, &Readback::default()), cap);
+            append_capped(
+                &path,
+                &write_record(Some(&id), None, &Readback::default()),
+                cap,
+            );
         }
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
