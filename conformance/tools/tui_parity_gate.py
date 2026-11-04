@@ -176,6 +176,29 @@ def turn_in_flight(grid: str) -> bool:
     return any(_TURN_IN_FLIGHT.search(ln) for ln in grid.split("\n"))
 
 
+# #482: the outcome row this harness deterministically produces. The fixture closes the judge
+# (`JACK_JUDGE_URL` -> a dead port) and the §10.2 gate is on by default, so every Jack turn ends
+# `TurnOutcome::StopGatePrevented` with this exact status sentence (crates/jack-core/src/stop.rs).
+# It matters to the SETTLE, not to parity: `TurnSettled` clears the live row as soon as the core
+# loop stops, but the caller paints this label only with `TurnFinished`, which follows the
+# synchronous §13 memory write. That write is unbounded, the frame in between is silent, and it
+# renders as the IDLE HINTS — so a `quiet()` window could snapshot the gap. Two recordings of ONE
+# binary then differed at exactly this row (job 167351: `capture` had the label, `capture-b` the
+# hint bar). Wait for the SETTLED OUTCOME ROW before snapshotting `submit`.
+_STOP_GATE_PREVENTED = "the turn was ended by the verification gate (it blocked the turn twice)"
+
+
+def settled_outcome(grid: str, expected: str) -> bool:
+    """True once the frame carries the turn's settled outcome label (#482).
+
+    A bounded, STATE-based predicate — not a longer `quiet()` window. It is False in the silent
+    gap between `TurnSettled` (live row gone, idle hints back) and `TurnFinished` (label painted),
+    and True only after the label has actually landed. `expected` is the fixture's deterministic
+    outcome sentence; the caller omits the wait entirely on a side that has no such label.
+    """
+    return expected in grid and not turn_in_flight(grid)
+
+
 # The assistant's REPLY wording is MODEL OUTPUT, not UI. The gate's mock cannot intercept the
 # local reference (measured: 0 mock hits and a live-model greeting, because the reference's own
 # configured endpoint wins over ANTHROPIC_BASE_URL), so the words differ run to run and would make
@@ -507,7 +530,8 @@ def _utf8_stream_decoder():
     return codecs.getincrementaldecoder("utf-8")("replace")
 
 
-def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows):
+def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
+                settled_outcome_label=None):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -608,6 +632,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # and before the next keystroke; the bound is best-effort (a live reference turn may
             # never idle), so a timeout proceeds exactly as before.
             wait_for(lambda g: not turn_in_flight(g), turn_wait)
+            # #482: clearing the live row is not the end of the paint. The settled outcome label
+            # travels with the caller's `TurnFinished`, which follows the synchronous §13 write;
+            # the silent gap between them renders as the idle hints, so `quiet()` alone could
+            # photograph it and a re-record of ONE binary then differed at this row. When the
+            # driven side has a known non-normal outcome, wait for THAT label (bounded, state-based
+            # — not a longer sleep). The reference and a normal-end turn pass None and are
+            # unchanged: they settle on the idle composer as before.
+            if settled_outcome_label is not None:
+                wait_for(lambda g: settled_outcome(g, settled_outcome_label), turn_wait)
             quiet(settle)
         elif cmd_name == "wait":
             pump(float(arg))
@@ -645,14 +678,16 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     return snaps, exited, bytes(raw), painted
 
 
-def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows):
+def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows,
+          settled_outcome_label=None):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
     last = None
     for attempt in range(attempts):
         snaps, exited, raw, painted = _drive_once(
-            cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows)
+            cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
+            settled_outcome_label=settled_outcome_label)
         last = (snaps, exited, raw, painted)
         if painted or attempt == attempts - 1:
             return last
@@ -1759,6 +1794,21 @@ def self_test():
         else:
             bad("a settled frame missing the [note] row must still be a detectable difference")
 
+    # --- #482: `TurnSettled` clears the live row before the caller's `TurnFinished` paints the
+    # settled outcome, and the silent gap renders as the idle hints. The submit settle must not
+    # accept that gap as final: when the driven turn has a known outcome row, wait for the label
+    # itself (a bounded state check, not a longer quiet window). The fixture's Jack turn always
+    # ends StopGatePrevented, so that sentence is its terminal state.
+    settled_gate = f"jack · m · /x · main\n❯\n{_STOP_GATE_PREVENTED}"
+    if not settled_outcome(jack_idle, _STOP_GATE_PREVENTED):
+        ok("#482: the idle-hints gap between TurnSettled and TurnFinished is NOT a settle")
+    else:
+        bad("#482: the idle-hints gap must not satisfy the settled-outcome predicate")
+    if settled_outcome(settled_gate, _STOP_GATE_PREVENTED):
+        ok("#482: the painted StopGatePrevented row IS the settle")
+    else:
+        bad("#482: the painted outcome row must satisfy the settled-outcome predicate")
+
     # --- #421-paint (job 155476): the paint snapshot must wait for the BANNER, not the composer.
     # The composer is in the construction frame; Jack's identity header (`jack · …`) is filled by
     # the runner AFTER the tool/MCP setup, so a paint predicate satisfied by the composer alone
@@ -1839,7 +1889,9 @@ def self_test():
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
           "that keeps the call row normalisation erases, --diff ignores the sidecar, the "
           "render pin set carries both the header clock and the elapsed spinner frame, and the "
-          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the paint step "
+          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the submit "
+          "step also waits for the settled OUTCOME row, not the silent idle-hints gap between "
+          "TurnSettled and TurnFinished (#482); the paint step "
           "waits for the BANNER, not the composer, so a re-record is never headerless (job 155476); "
           "the committed chain's newest capture loads as a 160x40 operand and the arm's entry point "
           "prints both verdicts on it (#422); and a pty read that splits a multi-byte rune is HELD "
@@ -2022,9 +2074,12 @@ def main(argv):
                 print("tui_parity_gate: INVALID — the reference oracle never rendered "
                       "(no composer after retries); the run is not scoreable.", file=sys.stderr)
                 return 2
+        # #482: the UUT's judge is the closed port above, so its turn settles StopGatePrevented
+        # every run. Wait for that outcome row before the submit snapshot. The reference has no
+        # such gate and keeps the plain idle-composer settle.
         jack_snaps, jack_exited, jack_raw, jack_painted = drive(
             jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
-            cols, rows)
+            cols, rows, settled_outcome_label=_STOP_GATE_PREVENTED)
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
