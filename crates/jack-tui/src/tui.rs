@@ -3771,7 +3771,9 @@ impl<B: Backend> TuiUi<B> {
             let pad_below = if end == transcript.len() {
                 let used: usize = heights[start..end].iter().map(|h| *h as usize).sum();
                 let drawn = used.saturating_sub(inner_scroll as usize);
-                inner.height.saturating_sub(drawn.min(u16::MAX as usize) as u16)
+                inner
+                    .height
+                    .saturating_sub(drawn.min(u16::MAX as usize) as u16)
             } else {
                 0
             };
