@@ -144,12 +144,12 @@ mod tests {
     #[test]
     fn an_ordinary_file_is_never_guarded() {
         let root = root_with("ops/self-map-regen.sh");
-        assert_eq!(refusal_for(&root.join("crates/jack-tools/src/lib.rs"), &root), None);
-        // Outside the root entirely.
         assert_eq!(
-            refusal_for(Path::new("/etc/hostname"), &root),
+            refusal_for(&root.join("crates/jack-tools/src/lib.rs"), &root),
             None
         );
+        // Outside the root entirely.
+        assert_eq!(refusal_for(Path::new("/etc/hostname"), &root), None);
     }
 
     #[test]
