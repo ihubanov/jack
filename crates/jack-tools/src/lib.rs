@@ -433,6 +433,7 @@ mod websearch;
 mod write;
 
 pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};
+pub use bash::kill_foreground_children;
 #[cfg(unix)]
 pub use bash::kill_live_children;
 pub use bash::stop_shell_group;
