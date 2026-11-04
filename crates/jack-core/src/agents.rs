@@ -1459,7 +1459,14 @@ impl SpawnedAgents {
         });
         let output = match child.run_with(messages.clone(), None).await {
             Ok(result) => {
-                let reply = final_report(&result);
+                // #441: a continuation that hits the bound answers PARTIAL, in the same shape a
+                // fresh spawn does — its findings ride the same report, and losing the tag here
+                // would make a stopped continuation read as a finished one.
+                let reply = append_bound_note(
+                    final_report(&result),
+                    &result,
+                    &crate::ChildPartial::ThisResult,
+                );
                 self.restore(name, Arc::clone(&child), result.messages.clone());
                 ToolOutput {
                     content: reply,
@@ -1716,13 +1723,19 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     },
                 );
                 let text = final_report(&result);
+                // #441: the append is applied AFTER `ReportFold`, so a long partial report can be
+                // cut without ever cutting the one line that makes it readable as PARTIAL.
                 let content = if cancelled && text.trim().is_empty() {
                     "subagent cancelled before it finished".to_string()
                 } else {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
                     // report, never its output at original length (#180 lead-voice ruling,
                     // `ReportFold`).
-                    let report = self.report_fold.fold(&text);
+                    let report = append_bound_note(
+                        self.report_fold.fold(&text),
+                        &result,
+                        &crate::ChildPartial::ThisResult,
+                    );
                     // #420: a named spawn is visible as a NEW child. The same name is the one
                     // thing a lead is tempted to read as "the earlier worker carried on"; saying so
                     // at the point the report arrives is what stops a fresh child's "done" from
@@ -2040,8 +2053,13 @@ async fn run_child_for_report(
 ) -> Result<RunResult, ProviderError> {
     let first = child.run_with(messages, observer).await?;
     log_child_end(label, "first", &first);
+    // #441: a child stopped by the progress bound is finished. A second pass here would be a NEW
+    // run with its own bound and a fresh `spawned_at` — and a fresh chance to survey — so the nudge
+    // never applies to it. The write-up turn inside that run already asked for the text, and the
+    // bound note below names the report as PARTIAL.
     if !last_assistant_text(&first.messages).is_empty()
         || first.outcome == TurnOutcome::Aborted
+        || matches!(first.outcome, TurnOutcome::ChildBound(_))
         || !can_take_nudge(&first.messages)
     {
         return Ok(first);
@@ -2209,6 +2227,30 @@ fn final_report(result: &RunResult) -> String {
         Some(err) => format!("{report}\n\n{}", nudge_failure_note(err)),
         None => report,
     }
+}
+
+/// #441: append the **child progress bound** note to `text`, when the run was stopped by the bound
+/// — `docs/spec/agents/child-progress-bound.md` §4. The note is *appended*, never a replacement: the
+/// salvage path in [`final_report`] already produced the last substantive text (or named why there
+/// is none), and the lead needs the findings **and** the reason they stop there.
+///
+/// `partial` says where the text lives (this result for a foreground spawn, a file for a background
+/// one). A bound stop is **not** an error: the caller keeps `is_error: false`, so the lead cannot
+/// read real findings as a failed spawn.
+///
+/// It is applied to the **folded** report, not the raw one, on purpose: `ReportFold` may cut a long
+/// report and add its own marker, and the note is the one line that must never be cut — a PARTIAL
+/// report that lost its `child-bound:` tag would read as a finished one.
+fn append_bound_note(
+    mut text: String,
+    result: &RunResult,
+    partial: &crate::ChildPartial,
+) -> String {
+    if let TurnOutcome::ChildBound(bound) = &result.outcome {
+        text.push_str("\n\n");
+        text.push_str(&bound.note(partial));
+    }
+    text
 }
 
 /// #313: the sentence appended to a report whose follow-up pass failed, in the same plain shape
@@ -2695,6 +2737,95 @@ mod tests {
         }
     }
 
+    /// #441: drive `provider` as a bounded child with `cap` tool calls allowed, and return the
+    /// `Agent` tool's result for the spawn.
+    ///
+    /// The cap is set through `child_bound::test_env`, not by a bare `set_var`: the process
+    /// environment is global and the parallel test harness shares it, so a raw write would shorten
+    /// every other test's child for the duration of this one. `test_env` gives this thread its own
+    /// value and everybody else the shipped defaults.
+    ///
+    /// The window guard is deliberately held across the `.await`: the child's own cap reads happen
+    /// inside this run, and releasing early would let another test see this override. The lock is
+    /// a `()` marker only (it guards no data), and the test runtime is single-threaded, so no
+    /// deadlock is possible.
+    #[allow(clippy::await_holding_lock)]
+    async fn bounded_child(
+        provider: impl Provider + 'static,
+        cap: usize,
+        agent_id: &str,
+        call_id: &str,
+    ) -> crate::ToolOutput {
+        let _window = crate::child_bound::test_env::open();
+        std::env::set_var(crate::child_bound::MAX_TOOL_CALLS_ENV, cap.to_string());
+        let agent_id = agent_id.to_string();
+        // `ChildAgentFactory` is `Fn`: a factory may be called more than once, so it cannot MOVE a
+        // provider out of its capture. Each build gets its own `Box` over one shared provider — the
+        // stub's per-request state (`tool_uses` off the live transcript) is the only state it keeps.
+        let shared: Arc<dyn Provider> = Arc::new(provider);
+        let factory = move |_spec: &SubagentSpec| {
+            // A read-only tool set on purpose (that is the incident shape the #373 budget exempts),
+            // and a NON-EMPTY one: the write-up assertion is only load-bearing if the bound has to
+            // clear definitions the child really held.
+            let read = jack_provider::ToolDefinition {
+                name: "Read".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            };
+            let bash = jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            };
+            Agent::new(
+                Box::new(SharedProvider(Arc::clone(&shared))),
+                crate::AgentConfig {
+                    model: "stub-model".into(),
+                    agent_id: Some(agent_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read, bash],
+                Box::new(crate::testing::StubToolRunner::returning("line 1")),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
+        let out = runner
+            .run(
+                call_id,
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "survey the codebase",
+                    "prompt": "survey the codebase and report",
+                }),
+            )
+            .await;
+        std::env::remove_var(crate::child_bound::MAX_TOOL_CALLS_ENV);
+        crate::child_bound::test_env::close();
+        out
+    }
+
+    /// #441: the child's provider, shared through an `Arc` so the `Fn` factory above can build more
+    /// than one child from it. Same shape the CLI uses for the lead's one live wire
+    /// (`jack_cli::subagents::SharedProvider`): `Provider::stream` takes `&self` and returns an
+    /// owned stream, so sharing is sound.
+    struct SharedProvider(Arc<dyn Provider>);
+
+    impl Provider for SharedProvider {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn quirks(&self) -> Quirks {
+            self.0.quirks()
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            self.0.stream(request)
+        }
+    }
+
     /// #441: a child that only surveys is stopped by the hard child bound, and the lead sees it.
     ///
     /// The incident's shape: a **read-only** child (no write tool, so the #373/#378 read budget
@@ -2702,11 +2833,9 @@ mod tests {
     /// was 9408 s / 1094 calls and nothing produced. The bound in
     /// `docs/spec/agents/child-progress-bound.md` §2 is the outer wall for that shape: it fires on
     /// wall-clock or total tool calls, gives one write-up turn, and returns a lead-facing report
-    /// tagged PARTIAL. This gate is `#[ignore]`d until the bound lands so CI stays green; run it
-    /// with `--ignored` on a build host. It compiles today and fails on the missing note — RED for
-    /// the missing behaviour, not a compile error.
+    /// tagged PARTIAL. This is a LIVE required test — the `#[ignore]` the spec shipped it with is
+    /// gone, because the bound now exists.
     #[tokio::test]
-    #[ignore = "child bound not implemented — tracker #441 (H-15)"]
     async fn a_read_only_child_that_never_edits_is_stopped_by_the_child_bound() {
         struct ReadForever;
 
@@ -2720,10 +2849,40 @@ mod tests {
             }
 
             fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // #441 §3: the write-up turn is the request carrying the `<child-bound>` meta
+                // instruction. Both properties matter and both are asserted: it carries the tag,
+                // and it offers NO tools — which is what proves the bound cleared the advertised
+                // set rather than merely relaxing a counter.
+                if let Some(bound) = request.messages.iter().find_map(|message| {
+                    message
+                        .is_meta
+                        .then(|| text_of(message))
+                        .filter(|t| t.contains("<child-bound>"))
+                }) {
+                    assert!(
+                        request.tools.is_empty(),
+                        "the write-up request must offer no tools; got {}",
+                        request.tools.len()
+                    );
+                    // §3's `<reason>`: the axis tag (asserted here) followed by its human sentence
+                    // (also asserted — §3.1 lists both, and the instruction carries both).
+                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
+                    let frames = text_turn(
+                        "PARTIAL FINDINGS: agent.rs runs the loop; agents.rs assembles the \
+                         report; did not reach the tests.",
+                    );
+                    return Ok(Box::pin(futures_util::stream::iter(
+                        frames.into_iter().map(Ok::<_, ProviderError>),
+                    )));
+                }
                 let calls = crate::read_budget::tool_uses(&request.messages);
-                // Safety valve: with no bound, end after 8 calls so the test goes RED, not hung.
+                // Safety valve: with no bound, end after 12 calls so the test goes RED, not hung.
                 // The bound must trip before this, and its note must be what the lead receives.
-                let frames = if calls >= 8 {
+                let frames = if calls >= 12 {
                     vec![
                         Event::TextDelta {
                             text: "SAFETY VALVE: still surveying, nothing produced".into(),
@@ -2737,7 +2896,7 @@ mod tests {
                         Event::ToolCallDelta {
                             id: format!("read-{calls}"),
                             name: Some("Read".into()),
-                            arguments_json: "{}".into(),
+                            arguments_json: r#"{"file_path":"src/lib.rs"}"#.into(),
                         },
                         Event::MessageStop {
                             stop_reason: StopReason::ToolUse,
@@ -2751,36 +2910,7 @@ mod tests {
         }
 
         // A controllable hard cap, like JACK_READ_BUDGET: the gate trips in milliseconds.
-        let prior = std::env::var("JACK_CHILD_MAX_TOOL_CALLS").ok();
-        std::env::set_var("JACK_CHILD_MAX_TOOL_CALLS", "5");
-
-        let factory = move |_spec: &SubagentSpec| {
-            Agent::new(
-                Box::new(ReadForever),
-                crate::AgentConfig {
-                    model: "stub-model".into(),
-                    agent_id: Some("sub-441".into()),
-                    ..Default::default()
-                },
-            )
-        };
-        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
-
-        let out = runner
-            .run(
-                "call-441",
-                AGENT_TOOL_NAME,
-                &serde_json::json!({
-                    "description": "survey the codebase",
-                    "prompt": "survey the codebase and report",
-                }),
-            )
-            .await;
-
-        match prior {
-            Some(v) => std::env::set_var("JACK_CHILD_MAX_TOOL_CALLS", v),
-            None => std::env::remove_var("JACK_CHILD_MAX_TOOL_CALLS"),
-        }
+        let out = bounded_child(ReadForever, 5, "sub-441", "call-441").await;
 
         assert!(
             !out.is_error,
@@ -2797,6 +2927,119 @@ mod tests {
             out.content
                 .contains("Treat the text above as PARTIAL findings"),
             "the report must be marked PARTIAL; got: {}",
+            out.content
+        );
+    }
+
+    /// #459: the same bound, for a child that reads through the **shell** instead of `Read`.
+    ///
+    /// This is the live shape the bound must also close: a child refused by the #373 read budget
+    /// kept reading with `Bash` (`sed -n`, `grep -n`, `rg`) and `Read` with line ranges, reaching 105
+    /// calls with nothing written. A read-only child is never refused at all
+    /// (`read_budget_refusal` returns early when `has_write_tool` is false), so the inner budget
+    /// cannot see it — but Axis B counts **every** `ToolUse`, so a shell read advances it exactly
+    /// like a `Read`. If `Bash` calls were not counted, this child would run to its safety valve and
+    /// the lead would get no `child-bound:` note.
+    #[tokio::test]
+    async fn a_child_reading_through_the_shell_is_stopped_by_the_child_bound() {
+        struct ShellSurvey;
+
+        impl Provider for ShellSurvey {
+            fn name(&self) -> &str {
+                "shell-survey-child"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // The one tool-free request is the bound's write-up turn (spec §3, item 2). Detected
+                // by the meta tag, not by "no tools": that is the property the bound establishes,
+                // and it must hold here too or this child never gets stopped.
+                if let Some(bound) = request.messages.iter().find_map(|message| {
+                    message
+                        .is_meta
+                        .then(|| text_of(message))
+                        .filter(|t| t.contains("<child-bound>"))
+                }) {
+                    assert!(
+                        request.tools.is_empty(),
+                        "the write-up request must offer no tools; got {}",
+                        request.tools.len()
+                    );
+                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
+                    let frames = text_turn(
+                        "PARTIAL FINDINGS FROM THE SHELL: child_bound.rs holds the caps; \
+                         read_budget.rs counts tool uses; never got as far as the tests.",
+                    );
+                    return Ok(Box::pin(futures_util::stream::iter(
+                        frames.into_iter().map(Ok::<_, ProviderError>),
+                    )));
+                }
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                const COMMANDS: [&str; 4] = [
+                    "cat src/lib.rs",
+                    "sed -n '1,80p' src/agent.rs",
+                    "grep -n \"child_bound\" src/agents.rs",
+                    "rg -n \"tool_uses\" src/",
+                ];
+                let frames = if calls >= 12 {
+                    vec![
+                        Event::TextDelta {
+                            text: "SAFETY VALVE: still reading through the shell".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    // Rotate the four read-only commands #459 lists, so the test does not depend on
+                    // one command being classified specially. Every one is a `Bash` call.
+                    let command = COMMANDS[calls % COMMANDS.len()];
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("shell-{calls}"),
+                            name: Some("Bash".into()),
+                            arguments_json: serde_json::json!({ "command": command }).to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let out = bounded_child(ShellSurvey, 5, "sub-459", "call-459").await;
+
+        assert!(
+            !out.is_error,
+            "a bound stop is not a harness error; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("[child bound reached — child-bound:tool-calls"),
+            "shell reads must count toward the no-progress budget; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("Treat the text above as PARTIAL findings"),
+            "the report must be marked PARTIAL; got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("SAFETY VALVE"),
+            "the child must be stopped by the bound before its safety valve; got: {}",
             out.content
         );
     }

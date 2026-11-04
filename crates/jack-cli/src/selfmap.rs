@@ -27,7 +27,9 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
-use jack_core::{ModelChoice, PermissionMode, StopCondition, ToolAllowlist, TurnOutcome};
+use jack_core::{
+    ChildBoundNote, ModelChoice, PermissionMode, StopCondition, ToolAllowlist, TurnOutcome,
+};
 use jack_perm::{Decision, WorkspaceTrust};
 use jack_skills::SkillSource;
 
@@ -413,6 +415,9 @@ fn stop_section() -> Value {
             TurnOutcome::Aborted => "aborted",
             TurnOutcome::StopGatePrevented => "stop_gate_prevented",
             TurnOutcome::BudgetExhausted => "budget_exhausted",
+            // #441: the child progress bound. No payload in the map — the tag/counters are on the
+            // report note, not part of the outcome vocabulary.
+            TurnOutcome::ChildBound(_) => "child_bound",
         }
     }
     fn condition_name(c: &StopCondition) -> &'static str {
@@ -428,6 +433,13 @@ fn stop_section() -> Value {
         TurnOutcome::Aborted,
         TurnOutcome::StopGatePrevented,
         TurnOutcome::BudgetExhausted,
+        TurnOutcome::ChildBound(ChildBoundNote {
+            tag: "child-bound:tool-calls",
+            reason: String::new(),
+            calls: 0,
+            elapsed_secs: 0,
+            limit: String::new(),
+        }),
     ];
     let conditions = [
         StopCondition::StreamedToolCallLost,

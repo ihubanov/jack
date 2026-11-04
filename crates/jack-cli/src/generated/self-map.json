@@ -189,6 +189,14 @@
           "path": "crates/jack-core/tests/provider_wire_turn.rs"
         },
         {
+          "name": "JACK_CHILD_MAX_TOOL_CALLS",
+          "path": "crates/jack-core/src/child_bound.rs"
+        },
+        {
+          "name": "JACK_CHILD_MAX_WALL_SECS",
+          "path": "crates/jack-core/src/child_bound.rs"
+        },
+        {
           "name": "JACK_CMT_P2P_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
@@ -942,7 +950,8 @@
         "stop_condition",
         "aborted",
         "stop_gate_prevented",
-        "budget_exhausted"
+        "budget_exhausted",
+        "child_bound"
       ]
     },
     "tools": {
