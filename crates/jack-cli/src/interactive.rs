@@ -70,6 +70,27 @@ const PASTE_INLINE_MAX_CHARS: usize = 200;
 /// not be as wide as [`CTRL_C_EXIT_WINDOW`]. Used only in the key reader.
 const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// #468: how often an idle interactive lead polls its own team inbox file. A DIFFERENT Jack
+/// process (a worker's `SendMessage`) writes that file, so no in-process notify can be
+/// authoritative; the poll is the only cross-process wake. Kept short enough that a worker's
+/// message reaches the idle lead promptly, long enough that an idle REPL is not busy-looping.
+const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// #468: pull unread team inbox entries into the queued-prompt channel. A hit becomes ONE queued
+/// prompt — a single autonomous turn over the batch — framed by [`jack_core::render_inbox_for_turn`]
+/// (the bodies are untrusted peer data). A read error is reported but never fatal: the poll simply
+/// retries on the next tick.
+fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::PromptQueue) {
+    match inbox.take_unread(jack_core::DEFAULT_TEAM, jack_core::DEFAULT_SENDER) {
+        Ok(entries) if entries.is_empty() => {}
+        Ok(entries) => {
+            let text = jack_core::render_inbox_for_turn(&entries);
+            queue.enqueue(jack_core::QueuedPrompt::new(text));
+        }
+        Err(err) => eprintln!("error: team inbox: {err}"),
+    }
+}
+
 /// Expand every `[pasted #<id>, <N> lines]` placeholder in `text` back to its stored blob, so the
 /// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
 /// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
@@ -1411,6 +1432,12 @@ pub async fn run_interactive(
     // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
+    // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
+    // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
+    // addresses.
+    let team_inbox = jack_core::TeamInbox::new(config_home.clone());
+    let mut inbox_tick = tokio::time::interval(TEAM_INBOX_POLL);
+    inbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
@@ -1485,6 +1512,13 @@ pub async fn run_interactive(
                 // Render it and stay idle — this is the listing the stop key acts on.
                 Some(tree_event) = tree_rx.recv() => {
                     ui.emit(tree_event).await;
+                    continue;
+                }
+                // #468: a worker wrote this session's inbox from ANOTHER process. Drain it into
+                // the queued-prompt channel — a queued prompt is picked up at the top of this
+                // loop, so the idle lead wakes and runs an autonomous turn over the message.
+                _ = inbox_tick.tick() => {
+                    drain_team_inbox_into_queue(&team_inbox, &queued_prompts);
                     continue;
                 }
             }
