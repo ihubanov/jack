@@ -6691,7 +6691,8 @@ mod tests {
             },
         ];
         assert!(
-            !out.iter().any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            !out.iter()
+                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
             "precondition: the shaped request dropped the ask"
         );
 
