@@ -424,7 +424,9 @@ mod tests {
             "ssh -o BatchMode=yes -o ConnectTimeout=8 fdef-mac-mini true",
             "scp /tmp/x user@jetson-agx-orin:/tmp/x",
         ] {
-            let out = rt.invoke("Bash", json!({ "command": command }), &ctx()).await;
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
             assert_eq!(
                 out,
                 Outcome::ok("stub-shell-ran"),
@@ -440,7 +442,11 @@ mod tests {
     async fn ssh_guard_covers_monitor_and_is_not_bypassed_by_allow_all() {
         let (rt, runs) = stub_runtime("Monitor");
         let out = rt
-            .invoke("Monitor", json!({"command": "ssh evil.invalid true", "description": "x"}), &ctx())
+            .invoke(
+                "Monitor",
+                json!({"command": "ssh evil.invalid true", "description": "x"}),
+                &ctx(),
+            )
             .await;
         assert!(matches!(out, Outcome::Denied { .. }), "got {out:?}");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
@@ -458,7 +464,9 @@ mod tests {
             "bash -c 'cat ~/.ssh/config'",
             "echo $(cat ~/.ssh/config)",
         ] {
-            let out = rt.invoke("Bash", json!({ "command": command }), &ctx()).await;
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
             let reason = match out {
                 Outcome::Denied { reason } => reason,
                 other => panic!("expected a config refusal for {command:?}, got {other:?}"),
@@ -498,8 +506,14 @@ mod tests {
     async fn ssh_guard_does_not_refuse_an_innocuous_command() {
         let (rt, runs) = stub_runtime("Bash");
         for command in ["grep -rn ssh src", "git log -- ops/release.sh"] {
-            let out = rt.invoke("Bash", json!({ "command": command }), &ctx()).await;
-            assert_eq!(out, Outcome::ok("stub-shell-ran"), "must not refuse {command:?}");
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
+            assert_eq!(
+                out,
+                Outcome::ok("stub-shell-ran"),
+                "must not refuse {command:?}"
+            );
         }
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
@@ -523,7 +537,11 @@ mod tests {
         )
         .with_ssh_policy(extended);
         let out = rt
-            .invoke("Bash", json!({"command": "ssh new-runner.example true"}), &ctx())
+            .invoke(
+                "Bash",
+                json!({"command": "ssh new-runner.example true"}),
+                &ctx(),
+            )
             .await;
         assert_eq!(out, Outcome::ok("stub-shell-ran"));
         assert_eq!(runs.load(Ordering::SeqCst), 1);

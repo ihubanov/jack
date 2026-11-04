@@ -93,49 +93,10 @@ const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
 /// (`cat`/`less`/`more`/`head`/`tail`/`grep`/`strings`/`awk`/`sed`/`xxd`/`od`/`source`) and adds
 /// the obvious file-to-text routes an agent could use instead (`base64`, `dd`, archive tools).
 const CONFIG_READERS: &[&str] = &[
-    "cat",
-    "less",
-    "more",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "strings",
-    "awk",
-    "gawk",
-    "mawk",
-    "sed",
-    "xxd",
-    "od",
-    "source",
-    ".",
-    "base64",
-    "base32",
-    "dd",
-    "cp",
-    "install",
-    "tar",
-    "zip",
-    "gzip",
-    "gunzip",
-    "bzip2",
-    "xz",
-    "nl",
-    "tac",
-    "cut",
-    "sort",
-    "uniq",
-    "wc",
-    "file",
-    "stat",
-    "python",
-    "python3",
-    "perl",
-    "ruby",
-    "node",
-    "php",
-    "openssl",
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "strings", "awk", "gawk",
+    "mawk", "sed", "xxd", "od", "source", ".", "base64", "base32", "dd", "cp", "install", "tar",
+    "zip", "gzip", "gunzip", "bzip2", "xz", "nl", "tac", "cut", "sort", "uniq", "wc", "file",
+    "stat", "python", "python3", "perl", "ruby", "node", "php", "openssl",
 ];
 
 /// Short `ssh`/`sftp` options that consume the rest of the token (or the next argument) as a
@@ -325,12 +286,7 @@ impl SshPolicy {
         Ok(())
     }
 
-    fn check_ssh(
-        &self,
-        args: &[String],
-        program: &str,
-        command: &str,
-    ) -> Result<(), SshRefusal> {
+    fn check_ssh(&self, args: &[String], program: &str, command: &str) -> Result<(), SshRefusal> {
         // `-W host:port` is a direct connection independent of the login destination.
         if let Some(forwarded) = ssh_forward_host(args) {
             self.check_host(&forwarded, command)?;
@@ -676,9 +632,7 @@ fn is_assignment(token: &str) -> bool {
     match token.split_once('=') {
         Some((name, _)) => {
             !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !name.starts_with(|c: char| c.is_ascii_digit())
         }
         None => false,
@@ -864,7 +818,10 @@ fn extract_host(spec: &str) -> Option<String> {
 
 fn url_authority(spec: &str) -> Option<&str> {
     let (scheme, rest) = spec.split_once("://")?;
-    if matches!(scheme.to_ascii_lowercase().as_str(), "ssh" | "sftp" | "rsync") {
+    if matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "ssh" | "sftp" | "rsync"
+    ) {
         Some(rest.split('/').next().unwrap_or(rest))
     } else {
         None
@@ -906,9 +863,7 @@ fn remote_host_of_spec(spec: &str) -> Option<String> {
 
 /// Whether a copy program's option consumes the next argument.
 fn copy_option_takes_value(program: &str, option: &str) -> bool {
-    let scp: &[&str] = &[
-        "-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S",
-    ];
+    let scp: &[&str] = &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S"];
     let rsync: &[&str] = &[
         "-e",
         "-f",
@@ -1046,16 +1001,16 @@ mod tests {
         );
         assert_refused_with("ssh user@[2001:db8::1] true", &["2001:db8::1"]);
         assert_refused_with("ssh -- evil.example", &["evil.example"]);
-        assert_refused_with(
-            "ssh -W evil.example:22 jetson-agx-orin",
-            &["evil.example"],
-        );
+        assert_refused_with("ssh -W evil.example:22 jetson-agx-orin", &["evil.example"]);
         assert_refused_with("ssh-keyscan evil.example", &["evil.example"]);
         assert_refused_with("FOO=1 ssh evil.example", &["evil.example"]);
         assert_refused_with("bash -c 'ssh evil.example'", &["evil.example"]);
         assert_refused_with("sh -lc 'ssh evil.example'", &["evil.example"]);
         assert_refused_with("echo ok; ssh evil.example", &["evil.example"]);
-        assert_refused_with("ssh-keycan 2>/dev/null; ssh evil.example", &["evil.example"]);
+        assert_refused_with(
+            "ssh-keycan 2>/dev/null; ssh evil.example",
+            &["evil.example"],
+        );
     }
 
     #[test]
@@ -1114,9 +1069,7 @@ mod tests {
         // Deliberate scope: known_hosts carries keys/hostnames but no `Host` aliases, so it is
         // not a hostname-harvesting source and this guard leaves it alone.
         assert_allowed("cat ~/.ssh/known_hosts");
-        assert!(policy()
-            .check_read_path("~/.ssh/known_hosts")
-            .is_ok());
+        assert!(policy().check_read_path("~/.ssh/known_hosts").is_ok());
     }
 
     #[test]
