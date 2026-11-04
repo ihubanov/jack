@@ -636,6 +636,15 @@ struct Cli {
     #[arg(long = "dump-tasks", hide = true)]
     dump_tasks: bool,
 
+    // #479 one-off cleanup: move the auto-generated lifecycle rows ("Multi-step turn completed…",
+    // "Objective: …") to `dropped` in the local task store, reporting every id moved. A status
+    // move, never a delete — the record that a noise row existed is kept. Safe to re-run: an
+    // already-`done`/`dropped` row is never rewritten. Hidden — a maintenance action, not part of
+    // Jack's user-facing CLI.
+    /// Retire the auto-generated lifecycle rows to `dropped`, reporting what moved.
+    #[arg(long = "retire-lifecycle-noise", hide = true)]
+    retire_lifecycle_noise: bool,
+
     // Jack's own test surface (#175): a **self-contained** proof that **SAGE wins on disagreement**
     // — stage a local journal write that disagrees with a synthetic SAGE board and verify the
     // resolved view keeps SAGE's status. Exits non-zero if the local file won. Hidden.
@@ -1471,6 +1480,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_tasks {
         return dump::dump_tasks(cli.json);
+    }
+    if cli.retire_lifecycle_noise {
+        return dump::retire_lifecycle_noise(cli.json);
     }
     if cli.tasks_sage_wins {
         return dump::tasks_sage_wins(cli.json);

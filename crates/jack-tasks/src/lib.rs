@@ -578,6 +578,52 @@ impl LocalTaskStore {
         Ok(updated)
     }
 
+    /// Move every **lifecycle-noise** row to `dropped`, returning what was moved (#479).
+    ///
+    /// #479 removed the two writers that generated this noise, but a store written before the fix
+    /// still carries the rows. This is the one-off cleanup: it is a **status move**, never a
+    /// delete — the record that a noisy row existed is kept, and a finished task is never taken
+    /// away (the crate's standing no-delete rule, and `conformance/gates/task-board` scans for a
+    /// delete verb).
+    ///
+    /// A row counts as noise when its content is one of the two auto-generated shapes:
+    ///
+    /// - `Multi-step turn completed: …` (the per-turn record, #479)
+    /// - `Objective: "…"` (the #303 M4 pin ledger, mis-routed into the task store by #436)
+    ///
+    /// Only rows still `planned` or `in_progress` are moved: a row an operator already advanced to
+    /// `done` or `dropped` keeps its status, so re-running is a no-op and a deliberate `done` is
+    /// never rewritten. Returns the ids moved, in store order.
+    ///
+    /// # Errors
+    ///
+    /// An I/O/parse error from the store.
+    pub fn retire_lifecycle_noise(&self) -> io::Result<Vec<String>> {
+        let mut rows = self.rows()?;
+        let mut retired = Vec::new();
+        for row in &mut rows {
+            let status = row.get("task_status").and_then(Value::as_str);
+            if status != Some("planned") && status != Some("in_progress") {
+                continue;
+            }
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !is_lifecycle_noise(content) {
+                continue;
+            }
+            row["task_status"] = json!("dropped");
+            if let Some(id) = row.get("memory_id").and_then(Value::as_str) {
+                retired.push(id.to_string());
+            }
+        }
+        if !retired.is_empty() {
+            self.write_rows(&rows)?;
+        }
+        Ok(retired)
+    }
+
     /// Import legacy SAGE task rows, skipping any row the local store already knows by
     /// `memory_id` or `idempotency_key`. Returns how many rows were newly imported.
     ///
@@ -697,6 +743,24 @@ impl LocalTaskStore {
         fs::write(&temporary, bytes)?;
         fs::rename(&temporary, path)
     }
+}
+
+/// Whether `content` is one of the two **auto-generated lifecycle shapes** #479 removed as writers.
+///
+/// A task must be a unit of work (one per issue/MR), never a copy of a turn or of the user's
+/// message. Before #479 two writers minted the latter:
+///
+/// - the per-turn record, `Multi-step turn completed: <n> model call(s), …`
+/// - the #303 M4 pin ledger, `Objective: "<the user's message>" (topic …)` — which #436
+///   mis-routed into the task store, so every judged turn added one.
+///
+/// Both are matched on their fixed prefix only, so a real task that merely *mentions* an objective
+/// or a multi-step turn is untouched. Kept public so the cleanup and a caller's own reporting agree
+/// on one definition rather than two drifting ones.
+#[must_use]
+pub fn is_lifecycle_noise(content: &str) -> bool {
+    let content = content.trim_start();
+    content.starts_with("Multi-step turn completed:") || content.starts_with("Objective: \"")
 }
 
 /// The **agent-independent** idempotency key for a task create, derived from `domain` + `content`
@@ -898,6 +962,125 @@ mod tests {
     }
 
     /// The one-time migration writes its marker, imports the SAGE rows, and never re-imports.
+    /// #479: the cleanup moves both noise shapes to `dropped`, keeps every real task and any
+    /// status an operator already set, and is idempotent on a re-run.
+    ///
+    /// This is the reported one-off: it must never take a row away (a `dropped` row is still a
+    /// record), and it must not rewrite a real task that happens to mention an objective.
+    #[test]
+    fn retiring_lifecycle_noise_moves_noise_to_dropped_and_keeps_real_tasks() {
+        let home = scratch("retire-noise");
+        let store = LocalTaskStore::new(home.clone());
+        // The two noise shapes, exactly as the removed writers produced them.
+        let multi = store
+            .create(
+                "Multi-step turn completed: 3 model call(s), 1 tool call(s), 0 worker(s), \
+                 session s-1. Request not retained in shared memory (it stays in this session's \
+                 transcript).",
+                Some("core"),
+                Some("noise-multistep"),
+            )
+            .unwrap();
+        let objective = store
+            .create(
+                "Objective: \"ship the release gate now\" (topic release)",
+                Some("core"),
+                Some("noise-objective"),
+            )
+            .unwrap();
+        // A real task, and a real task that merely *mentions* the words — neither may be touched.
+        let real = store
+            .create("#479: make tasks real", Some("core"), Some("real-1"))
+            .unwrap();
+        let mentions = store
+            .create(
+                "Investigate whether Objective: copies are the only noise",
+                Some("core"),
+                Some("real-2"),
+            )
+            .unwrap();
+        // A noise row an operator already finished: its status must NOT be rewritten.
+        let already_done = store
+            .create(
+                "Multi-step turn completed: 1 model call(s), 0 tool call(s)",
+                Some("core"),
+                Some("noise-done"),
+            )
+            .unwrap();
+        store
+            .advance(already_done["memory_id"].as_str().unwrap(), "done")
+            .unwrap();
+
+        let retired = store.retire_lifecycle_noise().unwrap();
+        assert_eq!(
+            retired,
+            vec![
+                multi["memory_id"].as_str().unwrap().to_string(),
+                objective["memory_id"].as_str().unwrap().to_string(),
+            ],
+            "both noise rows were moved, in store order"
+        );
+
+        let status_of = |id: &str| {
+            let rows = store.list(None, None, None).unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["memory_id"].as_str() == Some(id))
+                .expect("the row is kept, never taken away");
+            row["task_status"].as_str().unwrap().to_string()
+        };
+        let id_of = |row: &Value| row["memory_id"].as_str().unwrap().to_string();
+        assert_eq!(status_of(&id_of(&multi)), "dropped");
+        assert_eq!(status_of(&id_of(&objective)), "dropped");
+        assert_eq!(
+            status_of(&id_of(&real)),
+            "planned",
+            "a real task keeps its status"
+        );
+        assert_eq!(
+            status_of(&id_of(&mentions)),
+            "planned",
+            "a real task that mentions an objective is not noise"
+        );
+        assert_eq!(
+            status_of(&id_of(&already_done)),
+            "done",
+            "an already-advanced row keeps the status the operator gave it"
+        );
+        assert_eq!(
+            store.list(None, None, None).unwrap().len(),
+            5,
+            "nothing was taken away: every row is still there"
+        );
+
+        // Re-running moves nothing: the noisy rows are already `dropped`.
+        assert!(
+            store.retire_lifecycle_noise().unwrap().is_empty(),
+            "the cleanup is idempotent"
+        );
+    }
+
+    /// The noise predicate matches the two auto-generated shapes on their prefix only.
+    #[test]
+    fn lifecycle_noise_is_recognised_by_its_generated_prefix() {
+        assert!(is_lifecycle_noise(
+            "Multi-step turn completed: 2 model call(s), 0 tool call(s), session s"
+        ));
+        assert!(is_lifecycle_noise(
+            "Objective: \"do the thing\" (topic release)"
+        ));
+        // Leading whitespace does not hide a noise row.
+        assert!(is_lifecycle_noise(
+            "  Multi-step turn completed: 1 model call(s)"
+        ));
+        // A real task is not noise, including one that names these words mid-sentence.
+        assert!(!is_lifecycle_noise("#479: make tasks real"));
+        assert!(!is_lifecycle_noise(
+            "Investigate whether Objective: copies are the only noise"
+        ));
+        assert!(!is_lifecycle_noise(""));
+    }
+
     #[test]
     fn migration_imports_once_and_skips_known_rows() {
         let home = scratch("migration");

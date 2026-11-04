@@ -94,10 +94,25 @@ local store (#436).
   (`<config-home>/tasks-journal/journal.json`) records *intent* only and is never read as truth.
 - **No delete.** No delete/cleanup verb exists in the production code (gate-scanned); a journal
   entry that is confirmed is *reconciled* — a status transition, kept.
+- **A task is a unit of work, never lifecycle noise (#479).** Nothing auto-creates a task per turn.
+  Two writers used to, both emitting `MemoryKind::Task` (which #436 routes here): the per-turn
+  `Multi-step turn completed: …` record, and #303 M4's `Objective: "…"` pin ledger. Both are gone
+  from the writers (`MemoryCapture::turn_records` writes only its turn-end observation;
+  `Agent::record_tier` writes the pin, not a task). A task reaches this store only when something
+  **asks** for one — a `sage_task` create, moving `planned` → `in_progress` → `done`. The two
+  retired shapes are matched by `jack_tasks::is_lifecycle_noise` (fixed prefix only, so a real task
+  that merely mentions either word is untouched).
+- **The one-off cleanup is a reported status move (#479).**
+  `LocalTaskStore::retire_lifecycle_noise` moves any still-open noise row to `dropped` and returns
+  the ids; `jack --retire-lifecycle-noise [--json]` prints them. It is never a delete: every row
+  stays, an already-`done`/`dropped` row keeps its status, and a re-run moves nothing.
 
 CLI surface: `jack --dump-tasks [--json]` reads the **local** board (`source: "local"`; an
 unreadable store exits 2, never a silent empty board), and `jack --tasks-sage-wins [--json]`
 remains a self-contained proof of the legacy journal direction for the CI artifact.
+`jack --retire-lifecycle-noise [--json]` is the #479 one-off: it retires the auto-generated
+lifecycle rows to `dropped` and reports each id (a broken store exits 2, never a silent
+"nothing to do").
 
 **Non-coverage:** SAGE's own task wire is upstream; the kanban tools are #140 (jack-tools). This
 spec covers the local store, the legacy view + journal, and their CLI accounting.

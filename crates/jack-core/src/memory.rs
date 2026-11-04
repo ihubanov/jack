@@ -15,7 +15,6 @@
 //! a session with a live bridge at its memory; the full §13.4 brain-map injection is a
 //! follow-on and deliberately absent here.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -198,9 +197,6 @@ pub struct MemoryCapture {
     sink: Arc<dyn MemorySink>,
     domain: String,
     warned: Arc<AtomicBool>,
-    /// Source ids already written to the task ledger (#303 M4). Shared across clones, so a capture
-    /// handle kept for session end and the one on the `Agent` agree on what has been written.
-    recorded_objectives: Arc<Mutex<HashSet<String>>>,
     /// Why the last commit could not reach the sink (#322). `Some` only until the next successful
     /// commit, so the receipt can say *"NOT stored, and here is why"* instead of a silent zero.
     last_failure: Arc<Mutex<Option<String>>>,
@@ -222,7 +218,6 @@ impl MemoryCapture {
             sink,
             domain: domain.into(),
             warned: Arc::new(AtomicBool::new(false)),
-            recorded_objectives: Arc::new(Mutex::new(HashSet::new())),
             last_failure: Arc::new(Mutex::new(None)),
         }
     }
@@ -329,9 +324,9 @@ impl MemoryCapture {
         // (the same SAGE memory a different session and a different folder recall from), and every
         // prompt used to land here verbatim — throwaway imperatives included. The 2026-10-30
         // witness was exactly that: "run sleep 3001 in the foreground via Bash", captured in one
-        // folder, recalled as guidance in another. A prompt reaches lasting memory only through the
-        // objective ledger (`record_objective`), which the pin judge gates; here the session id is
-        // named instead, so a reader knows where the transcript (and the prompt) lives.
+        // folder, recalled as guidance in another. Nothing in this method now carries the request
+        // into lasting memory; the session id is named instead, so a reader knows where the
+        // transcript (and the prompt) lives.
         let reply = one_line(&last_text(turn, Role::Assistant, false), 300);
         let tool_calls = turn
             .iter()
@@ -340,7 +335,7 @@ impl MemoryCapture {
             .count();
         let ended = outcome_label(outcome, turns);
         let session = session_id.unwrap_or("-");
-        let mut records = vec![MemoryRecord {
+        let records = vec![MemoryRecord {
             kind: MemoryKind::Observation,
             domain: self.domain.clone(),
             content: format!(
@@ -351,44 +346,11 @@ impl MemoryCapture {
             confidence: 0.80,
             tags: vec!["turn-end".to_string()],
         }];
-        if turns > 1 || tool_calls > 0 || spawned > 0 {
-            records.push(MemoryRecord {
-                kind: MemoryKind::Task,
-                domain: self.domain.clone(),
-                content: format!(
-                    "Multi-step turn completed: {turns} model call(s), {tool_calls} tool call(s), \
-                     {spawned} worker(s), session {session}. Request not retained in shared \
-                     memory (it stays in this session's transcript)."
-                ),
-                confidence: 0.90,
-                tags: vec!["turn-end".to_string(), "multi-step".to_string()],
-            });
-        }
+        // #479: a multi-step turn is **not** a unit of work, so it no longer writes a task. The
+        // record used to be `MemoryKind::Task`, which #436 routes into Jack's local task store —
+        // so every busy turn minted a "Multi-step turn completed" task that no one ever advanced.
+        // The turn itself is still recorded by the observation above; only the task is gone.
         records
-    }
-
-    /// Record one **objective** as a task-ledger entry (#303 M4), deduped per `source_id`.
-    ///
-    /// The active-thread tier names an objective with a stable turn id, so a re-judged turn replay
-    /// of the same id cannot write twice. This writes to the configured memory tier — the ledger the
-    /// harness reads — not to the SAGE kanban RPC. **Fail-soft**: a sink error is never a turn
-    /// failure (same contract as [`Self::write`]); returns whether this call stored a record.
-    pub fn record_objective(&self, objective: &str, topic: &str, source_id: &str) -> bool {
-        let first_write = {
-            let mut recorded = self.recorded_objectives.lock_ok();
-            recorded.insert(source_id.to_string())
-        };
-        if !first_write {
-            return false;
-        }
-        let record = MemoryRecord {
-            kind: MemoryKind::Task,
-            domain: self.domain.clone(),
-            content: format!("Objective: \"{objective}\" (topic {topic})"),
-            confidence: 0.90,
-            tags: vec!["objective".to_string(), "task-ledger".to_string()],
-        };
-        self.sink.write(&record).is_ok()
     }
 
     /// Record the **session end** lifecycle observation (§13.4). Same fail-soft contract.
@@ -537,8 +499,15 @@ mod tests {
         assert!(records[0].content.contains("session s1"));
     }
 
+    /// #479: a busy turn must leave **no task**, only its turn-end observation.
+    ///
+    /// This is the regression test for the store filling with lifecycle noise: the record was
+    /// `MemoryKind::Task`, and #436 routes every task record into Jack's local task store, where it
+    /// was created `planned` and never advanced. A lane that did real work therefore grew one junk
+    /// task per busy turn. The turn-end observation is still written — the turn is still recorded —
+    /// so this asserts "one record, and it is not a task" rather than "nothing at all".
     #[test]
-    fn a_multi_step_turn_adds_a_task_record() {
+    fn a_multi_step_turn_writes_no_task_record() {
         let sink = Arc::new(RecordingSink {
             records: std::sync::Mutex::new(Vec::new()),
             fail: false,
@@ -553,12 +522,21 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(stored, 2);
+        assert_eq!(stored, 1, "only the turn-end observation is stored");
         let records = sink.records.lock_ok();
         let kinds: Vec<_> = records.iter().map(|record| record.kind).collect();
-        assert_eq!(kinds, vec![MemoryKind::Observation, MemoryKind::Task]);
-        assert_eq!(records[1].domain, "project.deadbeef");
-        assert!(records[1].tags.contains(&"multi-step".to_string()));
+        assert_eq!(
+            kinds,
+            vec![MemoryKind::Observation],
+            "a multi-step turn must not mint a task: {records:?}"
+        );
+        assert!(
+            records.iter().all(|record| record.kind != MemoryKind::Task),
+            "no task record from a turn, ever (#479)"
+        );
+        // The turn itself is still recorded, so the turn is still auditable.
+        assert!(records[0].content.starts_with("Turn ended ("));
+        assert!(records[0].tags.contains(&"turn-end".to_string()));
     }
 
     #[test]
@@ -630,7 +608,10 @@ mod tests {
             None,
         );
         let records = sink.records.lock_ok();
-        assert_eq!(records.len(), 2, "one observation plus the multi-step task");
+        // #479: a multi-step turn writes the observation only. It used to also write a
+        // `Multi-step turn completed` task, which #436 routed into the local task store.
+        assert_eq!(records.len(), 1, "the observation, and no task");
+        assert_eq!(records[0].kind, MemoryKind::Observation);
         for record in records.iter() {
             assert!(
                 !record.content.contains("sleep 3001"),
