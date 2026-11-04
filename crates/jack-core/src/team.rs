@@ -1202,24 +1202,14 @@ mod tests {
             .append(
                 DEFAULT_TEAM,
                 DEFAULT_SENDER,
-                &TeamMessage::new(
-                    "alpha",
-                    "body-A",
-                    "sum-A",
-                    "2026-10-04T08:39:43.633Z",
-                ),
+                &TeamMessage::new("alpha", "body-A", "sum-A", "2026-10-04T08:39:43.633Z"),
             )
             .unwrap();
         inbox
             .append(
                 DEFAULT_TEAM,
                 DEFAULT_SENDER,
-                &TeamMessage::new(
-                    "beta",
-                    "body-B",
-                    "sum-B",
-                    "2026-10-04T08:39:44.000Z",
-                ),
+                &TeamMessage::new("beta", "body-B", "sum-B", "2026-10-04T08:39:44.000Z"),
             )
             .unwrap();
 
@@ -1301,7 +1291,11 @@ mod tests {
         );
         let stored = inbox.read(DEFAULT_TEAM, DEFAULT_SENDER).unwrap();
         assert_eq!(stored.len(), MAX, "the file is capped");
-        assert_eq!(stored.first().unwrap().text, "m50", "the oldest 50 are trimmed");
+        assert_eq!(
+            stored.first().unwrap().text,
+            "m50",
+            "the oldest 50 are trimmed"
+        );
         assert_eq!(stored.last().unwrap().text, format!("m{}", MAX + 49));
         assert!(stored.iter().all(|entry| entry.read));
 
