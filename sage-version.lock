@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.23.23
-SAGE_SHA=96c297521ea5790029f1d0dffca0087db402d6e6
+SAGE_TAG=v11.25.1
+SAGE_SHA=62723cc3823fcab6867d8dd49ef089054f0f2472
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-10-13
-SAGE_PIN_PREVIOUS=v11.23.16 (58812b01) — the value first quoted in #147, stale within a day
+SAGE_PINNED_AT=2026-11-04
+SAGE_PIN_PREVIOUS=v11.23.23 (96c297521ea5790029f1d0dffca0087db402d6e6) — bumped for #451's rerank-pool fix (upstream PR #528)
