@@ -60,6 +60,9 @@ workflow:
   # because a canceled job is not a gate (#156/#154). Main took a push every few minutes while that build
   # ran ~9 min, so on every release-inputs merge the gates were created and then canceled with the build
   # — never RUN. That chain exists only when a release input changes; a docs-only push still cancels.
+  # `judge-qualify-release` is the ONE evidence job that IS interruptible (since #367): its proof is
+  # the TIP's own run, not the superseded one, so cancelling a dead commit loses no evidence — and it
+  # is not in the build chain and does not gate `publish`. See its section for the reconciliation.
   # Lint-verified on this instance (CE 18.9.2) and
   # ci-needs-coherence-checked before push; `workflow:` runs before any job, so a mistake here creates
   # ZERO pipelines everywhere (#204) — a strictly worse failure than a red one.
@@ -2177,18 +2180,27 @@ build:
 #     want a build, not a judge-model qualification, but `*release-inputs` matches (their branch
 #     carries `crates/**`) and `changes:` on an api pipeline always evaluates true.
 #   * every MR push that superseded an open MR still left a WAITING row for the dead commit.
-# Hence TWO concrete jobs over ONE body (`.judge-qualify`), because `interruptible` is a static
-# keyword — GitLab accepts no CI variable there, and the two classes need OPPOSITE semantics:
-#   * `judge-qualify` — merge_request_event only, `interruptible: true`. When a newer commit lands
-#     on the SAME MR, workflow.auto_cancel.on_new_commit drops the superseded pipeline's row
-#     instead of it taking the lock ahead of a live MR. The newer MR pipeline recreates the job
-#     (an MR pipeline's `changes:` is evaluated against its target branch, so the same release
-#     inputs still match), so the qualification still happens for every MR that needs one.
+# Hence TWO concrete jobs over ONE body (`.judge-qualify`): the two classes need DIFFERENT rules
+# (MR-only vs main/tag/api-web). `interruptible` is now the SAME on both (#367 supersession,
+# 2026-10-30) — both TRUE, so a superseded run never sits in the serial `resource_group` ahead of
+# the live tip:
+#   * `judge-qualify` — merge_request_event only. When a newer commit lands on the SAME MR,
+#     workflow.auto_cancel.on_new_commit drops the superseded pipeline's row instead of it taking
+#     the lock ahead of a live MR. The newer MR pipeline recreates the job (an MR pipeline's
+#     `changes:` is evaluated against its target branch, so the same release inputs still match),
+#     so the qualification still happens for every MR that needs one.
 #   * `judge-qualify-release` — main/tag, plus api/web ONLY when `JUDGE_QUALIFY=1`, and never on
-#     `schedule`. NOT interruptible: the post-merge/model evidence must reach a terminal status
-#     even when a newer main commit lands — the same artifact-chain reason as the build gates.
-#     An evidence run that really wants the measurement sets `JUDGE_QUALIFY=1`; nothing else gets
-#     a row it never wanted.
+#     `schedule`. INTERRUPTIBLE since #367 (was false): superseded MAIN pipelines stacked on the
+#     `judge-qualify` resource group (p8378/8391/8392/8395, all replaced by p8397 at e88a6d78) and
+#     green MRs waited ~1 h for a slot while a dead commit was judged. Only main's TIP may hold the
+#     lock or reach the judge. This does NOT overturn #156 (a cancelled run is not evidence): it is
+#     acceptable ONLY because the tip's own pipeline runs the job to completion, so the proof stays
+#     on the tip; `auto_cancel` marks a superseded row `canceled`, never `success`, so it cannot be
+#     banked as a green verdict (the failure mode an early-exit pre-check would have). If the tip is
+#     not itself a release-inputs commit, no judge row is created for it by design, and a queued
+#     older row is then cancelled rather than judging a commit that is no longer tip. An evidence
+#     run that really wants a measurement out of band sets `JUDGE_QUALIFY=1`; nothing else gets a
+#     row it never wanted.
 # MEASURED against this definition (2026-11-03): the change's own MR pipeline p8334 created
 # `judge-qualify` and NO release job; api p8336 (no variable) created NO judge row at all; api
 # p8337 (`JUDGE_QUALIFY=1`) created `judge-qualify-release`. Both api rows were canceled before
@@ -2300,9 +2312,11 @@ judge-qualify:
     - *release-inputs-rule-changes
 
 # Release class: the post-merge/tag measurement, and the opt-in for api/web evidence runs.
+# INTERRUPTIBLE since #367: only main's tip may hold the serial resource group; a superseded run is
+# cancelled and the tip's own run is the proof (see the supersession block above).
 judge-qualify-release:
   extends: .judge-qualify
-  interruptible: false
+  interruptible: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: never
