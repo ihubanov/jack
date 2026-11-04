@@ -1243,6 +1243,8 @@ pub async fn run_interactive(
     let transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
     let card_pager_ui = Arc::clone(&ui);
+    // #472: the key reader expands/collapses the running children's raw tool calls.
+    let agent_detail_ui = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
@@ -1425,6 +1427,8 @@ pub async fn run_interactive(
         // #363: a held mouse drag owns `esc` — cancelling it copies nothing. `false` means no drag
         // was open, so the key keeps its usual meaning below.
         move || cancel_ui.cancel_selection(),
+        // #472: `ctrl+p` expands/collapses the running children's raw tool calls (renderer-owned).
+        move || agent_detail_ui.toggle_agent_detail(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -2973,7 +2977,7 @@ impl PermissionEngine for UiEngine {
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -2995,6 +2999,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
     agent_view_open: Z,
     on_block_key: W,
     on_cancel_selection: C,
+    on_agent_detail: A,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -3012,6 +3017,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
     X: Fn(isize) + Send + 'static,
     Y: Fn() + Send + 'static,
     Z: Fn() -> bool + Send + 'static,
+    A: Fn() + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -3193,6 +3199,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z>(
                         // #319: `ctrl+g` opens the last finished tool card's full output in a
                         // pager; the renderer owns the view, the reader only asks it to flip.
                         Some(ComposerKey::ToggleCardPager) => on_card_pager(),
+                        // #472: `ctrl+p` expands/collapses the running children's raw tool calls.
+                        // The tree is compact by default (a busy child redrew the pane on every
+                        // call); the raw commands are opt-in. Renderer-owned, like the pager.
+                        Some(ComposerKey::ToggleAgentDetail) => on_agent_detail(),
                         // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.

@@ -904,6 +904,30 @@ pub struct TuiUi<B: Backend> {
     /// `None` for in-memory backends (they never receive a stray write), which keep `clear`'s own
     /// flush — [`TuiUi::new`] defaults to it and [`TuiUi::crossterm`] installs the deferred writer.
     idle_erase: Option<SharedWriter>,
+    /// #472: whether running children draw their raw tool-call lines under the compact row.
+    ///
+    /// `false` by default, and that default is the fix: a busy child emits a tool call several
+    /// times a second, and drawing two full-width raw command lines per call made the whole pane
+    /// flap — the row's own clock and count moved too, but the long changing command text is what
+    /// the eye actually tracked. Collapsed, a child's row changes only in its spinner and its
+    /// second-resolution clock, so a redraw is not a distraction. Toggled by
+    /// [`ComposerKey::ToggleAgentDetail`] (`Ctrl-P` by default, read from the live keymap).
+    agents_expanded: Mutex<bool>,
+    /// #472: set when the next frame is a CHILD-UPDATE frame, so `draw` keeps the diff.
+    ///
+    /// The idle erase (#440) exists so a write from outside the renderer cannot outlive a frame,
+    /// but it costs a full-surface clear plus a full repaint. An idle lead receives child events
+    /// several times a second for as long as its children run — and it is idle the whole time, so
+    /// every one of those took the erase path. That is the issue's "one read came back completely
+    /// empty": a reader sampling the tty can catch the clear before the repaint lands. A frame
+    /// painted FOR a child update has nothing to erase that the previous frame did not already
+    /// erase, so it draws a plain diff; #440 keeps its guarantee through the ordinary idle redraw
+    /// (a keystroke, a turn event), which still erases.
+    child_frame: Mutex<bool>,
+    /// #472: idle erases this renderer has emitted, so the frame guard test can prove a child
+    /// update never fully clears the surface.
+    #[cfg(test)]
+    idle_erases: AtomicU64,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -994,6 +1018,10 @@ impl<B: Backend> TuiUi<B> {
             transcript_screen: Mutex::new(false),
             keymap: Mutex::new(crate::keymap::Keymap::defaults()),
             idle_erase: None,
+            agents_expanded: Mutex::new(false),
+            child_frame: Mutex::new(false),
+            #[cfg(test)]
+            idle_erases: AtomicU64::new(0),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -1280,6 +1308,15 @@ impl<B: Backend> TuiUi<B> {
         }
         *last = Some(Instant::now());
         false
+    }
+
+    /// #472: how many times this renderer has fully erased the surface, for the frame guard.
+    ///
+    /// The guard test drives a child update through `emit` and asserts the count did not move — a
+    /// child frame must keep the diff, never the full clear that a reader can catch as a blank.
+    #[cfg(test)]
+    fn idle_erases(&self) -> u64 {
+        self.idle_erases.load(Ordering::Relaxed)
     }
 
     /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
@@ -2941,6 +2978,25 @@ impl<B: Backend> TuiUi<B> {
         self.card_pager.lock().unwrap().is_some()
     }
 
+    /// Flip whether the running children's raw tool calls are drawn under their rows (#472).
+    ///
+    /// The agent tree is compact by default: one line per child, so a busy child cannot repaint
+    /// the pane into a flap. Expanding is an explicit opt-in to the raw command lines, which stay
+    /// bounded to the newest two per child (they are a liveness cue, not a log).
+    pub fn toggle_agent_detail(&self) {
+        let mut expanded = self.agents_expanded.lock().unwrap();
+        *expanded = !*expanded;
+        drop(expanded);
+        self.draw();
+    }
+
+    /// Whether the child tree is showing raw tool calls (#472) — the key reader reports the state
+    /// it flipped to, and the render test pins the collapsed default.
+    #[must_use]
+    pub fn agent_detail_expanded(&self) -> bool {
+        *self.agents_expanded.lock().unwrap()
+    }
+
     /// Whether an agent transcript is on screen (#387) — the key reader routes Esc to main
     /// **before** the turn interrupt when this is true, so Esc always returns from any view.
     #[must_use]
@@ -3127,6 +3183,9 @@ impl<B: Backend> TuiUi<B> {
         if cards.is_empty() && agents.is_empty() {
             return (Vec::new(), Vec::new());
         }
+        // #472: read once, so every row in this frame agrees on whether the raw child calls are
+        // shown (a per-row read could split the tree across a toggle mid-frame).
+        let expanded = *self.agents_expanded.lock().unwrap();
         let theme = self.theme.lock().unwrap().clone();
         let bg = (!theme.is_mono()).then(|| theme.resolve(Token::CardBg));
         let with_bg = |style: Style| match bg {
@@ -3233,7 +3292,14 @@ impl<B: Backend> TuiUi<B> {
                     Span::styled(agent.kind.clone(), plain),
                     Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
                 ]));
-                if agent.finished.is_none() && !agent.settled {
+                // #472: the raw child tool calls are drawn ONLY on an explicit expand. A busy
+                // child emits `AgentToolCall` several times a second, and each of these rows is a
+                // full-width command line, so drawing them unconditionally is what made the pane
+                // flap (the issue's screen shows two such lines per child). Collapsed, this child
+                // contributes exactly ONE stable row whose only moving parts are the spinner and
+                // the whole-second clock — the acceptance criterion is that the main view changes
+                // at most once per second outside the spinner glyph.
+                if expanded && agent.finished.is_none() && !agent.settled {
                     for (i, child) in agent.children.iter().enumerate() {
                         let branch = if i + 1 == agent.children.len() {
                             "\u{2514}\u{2500}"
@@ -3267,6 +3333,30 @@ impl<B: Backend> TuiUi<B> {
         if let Some(key) = stop_key {
             out.push(Line::from(Span::styled(
                 format!("{} stop background agents", key.label()),
+                dim,
+            )));
+        }
+        // #472: the child tree is collapsed by default, so the key that expands it must be
+        // advertised — otherwise the raw commands would be reachable only by knowing the chord.
+        // Read from the LIVE table (T-50) like the stop hint beside it, so a rebound key is
+        // advertised under its new name and an unbound action leaves no dead hint. Only offered
+        // when at least one child is actually running: with nothing collapsed there is nothing to
+        // expand, and the hint would name a no-op.
+        let any_live = agents
+            .iter()
+            .any(|agent| agent.finished.is_none() && !agent.settled);
+        let detail_key = any_live
+            .then(|| {
+                self.keymap
+                    .lock()
+                    .unwrap()
+                    .composer_binding(ComposerKey::ToggleAgentDetail)
+            })
+            .flatten();
+        if let Some(key) = detail_key {
+            let what = if expanded { "hide" } else { "show" };
+            out.push(Line::from(Span::styled(
+                format!("{} {what} agent commands", key.label()),
                 dim,
             )));
         }
@@ -3414,24 +3504,23 @@ impl<B: Backend> TuiUi<B> {
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
-        // #440: ratatui's `draw` is an incremental DIFF against its own previous buffer, so bytes
-        // written to the tty from OUTSIDE the backend — a raw `eprintln!` on any thread, a child
-        // process writing `/dev/tty`, a broken escape — land on cells the diff believes already
-        // hold the right content (the constant composer rule, the blank padding under the
-        // transcript) and NO later frame rewrites them, so the stray fragment survives the rest of
-        // the session (the #325 provenance records the same class: "the following frames … never
-        // repainted those cells"). During a streaming turn the diff is kept — a full erase on
-        // every delta would flash the whole screen — but on an IDLE redraw the surface is erased
-        // and every cell rewritten, so a stray write never outlives the turn that produced it.
-        // The issue's own expectation: a redraw clears any stray text.
-        // #442: when the backend can defer its flush, hold the erase back so it leaves in the SAME
-        // write as the repaint below (one flush = no observable blank frame). The buffer reset in
-        // `clear` still gives the next `draw` a full-repaint diff, exactly as before.
-        let deferred_erase = working.is_none() && self.idle_erase.is_some();
+        // #472: a frame painted FOR a child update keeps the diff and does NOT erase. An idle lead
+        // is idle for the whole life of its children, so the `working.is_none()` test below was
+        // true for every child event — a busy child erased and fully repainted the surface several
+        // times a second. Two things followed: the repaint is what read as flapping, and a reader
+        // sampling the tty could catch the clear before the repaint landed, which is the issue's
+        // "one read came back completely empty". Nothing a child update draws is a stray write, so
+        // there is nothing for this frame's erase to fix — #440's guarantee is carried by the
+        // ordinary idle redraw (a keystroke, a turn event), which still erases.
+        let child_frame = std::mem::take(&mut *self.child_frame.lock().unwrap());
+        let erase = working.is_none() && !child_frame;
+        let deferred_erase = erase && self.idle_erase.is_some();
         if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
             writer.begin();
         }
-        if working.is_none() {
+        if erase {
+            #[cfg(test)]
+            self.idle_erases.fetch_add(1, Ordering::Relaxed);
             let _ = term.clear();
         }
         let _ = term.draw(|f| {
@@ -3663,24 +3752,58 @@ impl<B: Backend> TuiUi<B> {
                     }
                 })
                 .collect();
-            paint_transcript_pane(f.buffer_mut(), chunks[2], window, inner_scroll);
+            // #472: bottom-anchor the transcript against the pinned activity pane.
+            //
+            // The pane is `Min(1)`, so a conversation shorter than the space it is given is drawn
+            // from the TOP of its chunk and leaves every unused row as a blank band directly above
+            // the child panel — the issue's "~13 empty rows between the transcript and the panel",
+            // which is what made the screen read as mostly empty space with a jittering block at
+            // the bottom. The window is already the TAIL of the conversation whenever the view
+            // follows the live end, so the rows it produces are the ones that should touch the
+            // panel; padding them down from the top is the same window at the wrong origin. Only a
+            // window that ENDS at the last line is shifted, so a pinned scrollback reads from the
+            // top of the viewport exactly as before.
+            //
+            // The first windowed line may be partly scrolled past (`inner_scroll` rows of it are
+            // above the viewport), so those rows are NOT part of what is drawn and must not count
+            // as used space — without the subtraction a scrolled window under-reports its gap by
+            // the scrolled rows and leaves a small band.
+            let pad_below = if end == transcript.len() {
+                let used: usize = heights[start..end].iter().map(|h| *h as usize).sum();
+                let drawn = used.saturating_sub(inner_scroll as usize);
+                inner.height.saturating_sub(drawn.min(u16::MAX as usize) as u16)
+            } else {
+                0
+            };
+            let pane_area = Rect {
+                y: chunks[2].y + pad_below,
+                height: chunks[2].height.saturating_sub(pad_below),
+                ..chunks[2]
+            };
+            paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
             // before the pill/chrome overlays, so those never leak into a copy.
+            // #472: the rows are read back out of the buffer, so the table must start at the row
+            // the pane was actually painted at — the shifted `pane_area`, not `inner` — and cover
+            // the rows it actually has. A click resolves through this table, so an origin that
+            // disagreed with the paint would copy text from one row above the cell the operator
+            // dragged over.
             {
                 let sel = *self.selection.lock().unwrap();
                 let buf = f.buffer_mut();
-                let mut rows: Vec<SelectionRow> = Vec::with_capacity(view);
+                let pane_rows = pane_area.height as usize;
+                let mut rows: Vec<SelectionRow> = Vec::with_capacity(pane_rows);
                 let mut cursor = start;
                 let mut skip = inner_scroll as usize;
-                while rows.len() < view && cursor < end {
+                while rows.len() < pane_rows && cursor < end {
                     let h = heights.get(cursor).copied().unwrap_or(1) as usize;
                     let visible = h.saturating_sub(skip);
                     for k in 0..visible {
-                        if rows.len() >= view {
+                        if rows.len() >= pane_rows {
                             break;
                         }
-                        let y = inner.y + rows.len() as u16;
+                        let y = pane_area.y + rows.len() as u16;
                         let mut cells = Vec::with_capacity(inner.width as usize);
                         for x in inner.x..inner.x + inner.width {
                             match buf[(x, y)].symbol().chars().next() {
@@ -3717,13 +3840,17 @@ impl<B: Backend> TuiUi<B> {
                             inner.width
                         };
                         for c in from..to {
-                            if let Some(cell) = buf.cell_mut((inner.x + c, inner.y + r as u16)) {
+                            if let Some(cell) = buf.cell_mut((inner.x + c, pane_area.y + r as u16))
+                            {
                                 cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
                             }
                         }
                     }
                 }
-                *self.selection_view.lock().unwrap() = Some(SelectionView { area: inner, rows });
+                *self.selection_view.lock().unwrap() = Some(SelectionView {
+                    area: pane_area,
+                    rows,
+                });
             }
             // #343: the jump-to-live pill, centred on the pane's last row — directly above the
             // composer rule. Present only while the view is pinned AND output has arrived since.
@@ -5125,6 +5252,22 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 | UiEvent::ThinkingDelta { .. }
                 | UiEvent::ToolOutputDelta { .. }
         );
+        // #472: a sub-agent lifecycle/tool event paints a CHILD-UPDATE frame. These are the events
+        // an idle lead receives several times a second while its children run, and it is idle for
+        // the whole time — so without this flag every one of them took the full-clear path in
+        // `draw`. See `child_frame` for why that was both the flapping and the intermittent blank.
+        if matches!(
+            &event,
+            UiEvent::AgentStarted { .. }
+                | UiEvent::AgentToolCall { .. }
+                | UiEvent::AgentToolFinished { .. }
+                | UiEvent::AgentToolOutput { .. }
+                | UiEvent::AgentRoundFinished { .. }
+                | UiEvent::AgentSettled { .. }
+                | UiEvent::AgentFinished { .. }
+        ) {
+            *self.child_frame.lock().unwrap() = true;
+        }
         match event {
             UiEvent::TurnStarted { turn } => {
                 // T-24: a turn that ended mid-reasoning still has a live block — commit it before
@@ -6470,9 +6613,33 @@ mod tests {
             running.contains("\u{21e2} agent:Explore \"map jack-core\""),
             "the tree names the agent and its task: \n{running}"
         );
+        // #472: the child tree is COMPACT by default — a busy child rewrote the pane on every tool
+        // call, so the raw command lines are opt-in. The row itself (name, elapsed, tools) is the
+        // stable summary the operator asked for.
         assert!(
-            running.contains("\u{2514}\u{2500} $ grep -n"),
-            "child tool calls hang under the agent: \n{running}"
+            !running.contains("\u{2514}\u{2500} $ grep -n"),
+            "child tool calls are hidden until expanded: \n{running}"
+        );
+        assert!(
+            running.contains("^P show agent commands"),
+            "the collapsed tree must advertise the expand key: \n{running}"
+        );
+        // Expanded, the raw calls come back — and the key is read from the LIVE keymap (T-50).
+        ui.toggle_agent_detail();
+        let expanded = frame(&ui);
+        assert!(
+            expanded.contains("\u{2514}\u{2500} $ grep -n"),
+            "child tool calls hang under the agent once expanded: \n{expanded}"
+        );
+        assert!(
+            expanded.contains("^P hide agent commands"),
+            "the expanded tree advertises the same key to collapse: \n{expanded}"
+        );
+        ui.toggle_agent_detail();
+        let recollapsed = frame(&ui);
+        assert!(
+            !recollapsed.contains("\u{2514}\u{2500} $ grep -n"),
+            "the same key collapses it again: \n{recollapsed}"
         );
         // #371: a live sub-agent's listing names the stop key, read from the LIVE keymap.
         assert!(
@@ -6531,6 +6698,177 @@ mod tests {
         assert!(
             !next.contains("\u{21e2} agent:"),
             "a finished agent row outlived its turn (#370): \n{next}"
+        );
+    }
+
+    /// #472 render test: a running child's row is COMPACT and STABLE, and the raw command lines
+    /// appear only on expand.
+    ///
+    /// The issue's acceptance is "with 2 busy children the main view changes at most once per
+    /// second outside the spinner glyph, and doesn't show raw child command lines unless the user
+    /// expands the panel". This pins the second half directly, and the first half by construction:
+    /// the row below contributes no field that a tool call can mutate except `tools` — so a child
+    /// emitting a call changes a two-digit number, not two full-width command lines.
+    #[tokio::test]
+    async fn a_running_child_is_one_compact_row_until_the_panel_is_expanded() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "grep -n \"fn run\""}),
+        })
+        .await;
+        let row = frame(&ui);
+        assert!(
+            row.contains("\u{21e2} agent:Explore \"map jack-core\""),
+            "the compact row names the agent and its brief: \n{row}"
+        );
+        // The elapsed figure is a whole-second clock, so the assertion names the COUNT and the
+        // separators rather than a literal `0s` — a loaded runner could cross a second boundary
+        // between the spawn and this read, and that is not a regression.
+        assert!(
+            row.contains("\u{2596} ") && row.contains("\u{b7} 1 tools"),
+            "the compact row carries the spinner, elapsed and the tool count: \n{row}"
+        );
+        // The whole point: no raw command text anywhere in the main view.
+        assert!(
+            !row.contains("grep -n") && !row.contains("src/agent.rs"),
+            "the main view must not draw a child's raw commands: \n{row}"
+        );
+        // A second call changes the count and nothing else in the row.
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child2".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "src/agent.rs"}),
+        })
+        .await;
+        let after = frame(&ui);
+        assert!(
+            after.contains("\u{b7} 2 tools"),
+            "the tool count is the row's only moving field: \n{after}"
+        );
+        assert!(
+            !after.contains("grep -n") && !after.contains("src/agent.rs"),
+            "a second tool call must not add raw text to the main view: \n{after}"
+        );
+        // Expanding is an explicit opt-in, and it brings the commands back.
+        assert!(!ui.agent_detail_expanded(), "the panel starts collapsed");
+        ui.toggle_agent_detail();
+        assert!(ui.agent_detail_expanded(), "the key expands the panel");
+        let expanded = frame(&ui);
+        assert!(
+            expanded.contains("$ grep -n") && expanded.contains("read src/agent.rs"),
+            "expanded, the raw calls are under their agent: \n{expanded}"
+        );
+    }
+
+    /// #472 frame guard: a child update must never fully CLEAR the surface.
+    ///
+    /// The idle erase (#440) repaints every cell so a write from outside the renderer cannot
+    /// outlive a frame. But an idle lead is idle for the whole life of its children, so every
+    /// child event satisfied that condition and erased — and a reader sampling the tty can catch
+    /// the clear before the repaint lands, which is the issue's "one read came back completely
+    /// empty". A child frame now keeps the diff, so the erase counter must not move for one.
+    #[tokio::test]
+    async fn a_child_update_never_fully_clears_the_frame() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        // The lead's turn settles, so the renderer is IDLE — the exact state in the issue's
+        // screenshot, where the children outlive the turn that spawned them.
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        let before = ui.idle_erases();
+        for n in 0..8 {
+            ui.emit(UiEvent::AgentToolCall {
+                agent_id: "spawn-1".into(),
+                call_id: format!("child{n}"),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": format!("step {n}")}),
+            })
+            .await;
+        }
+        assert_eq!(
+            ui.idle_erases(),
+            before,
+            "a child update erased the whole surface — that is the intermittent blank frame"
+        );
+        // #440 still holds: an ordinary idle redraw (not a child update) DOES erase.
+        ui.emit(UiEvent::Notice {
+            level: crate::NoticeLevel::Info,
+            message: "a stray write would be erased by this frame".into(),
+        })
+        .await;
+        assert!(
+            ui.idle_erases() > before,
+            "an idle, non-child redraw must still erase the surface (#440)"
+        );
+    }
+
+    /// #472: the transcript is bottom-anchored against the child panel — no blank band between
+    /// them.
+    ///
+    /// The pane used to draw from the TOP of a `Min(1)` chunk, so a conversation shorter than the
+    /// space left every unused row as a gap directly above the panel (the issue counts ~13). This
+    /// asserts the pane's own rectangle ends where the panel begins, and that its first drawn row
+    /// is the conversation's first line rather than the chunk's top edge.
+    #[tokio::test]
+    async fn the_transcript_is_anchored_to_the_child_panel_with_no_gap() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // One short line of conversation in a tall pane leaves most of the chunk unused.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "SHORT_CONVERSATION".into(),
+        })
+        .await;
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::EndTurn,
+            detail: None,
+        })
+        .await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let text = frame(&ui);
+        let rows: Vec<&str> = text.lines().collect();
+        let line_row = rows
+            .iter()
+            .position(|r| r.contains("SHORT_CONVERSATION"))
+            .expect("the conversation must be drawn");
+        let panel_row = rows
+            .iter()
+            .position(|r| r.contains("\u{21e2} agent:"))
+            .expect("the child panel must be drawn");
+        // Nothing but blank rows may sit between the last conversation line and the panel.
+        assert!(
+            rows[line_row + 1..panel_row]
+                .iter()
+                .all(|r| r.trim().is_empty()),
+            "a stray non-blank row sits above the panel: \n{text}"
+        );
+        assert_eq!(
+            panel_row - line_row,
+            1,
+            "the conversation must END on the row above the panel — a gap of {} rows: \n{text}",
+            panel_row - line_row - 1
         );
     }
 
