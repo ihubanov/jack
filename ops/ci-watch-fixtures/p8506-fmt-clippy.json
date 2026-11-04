@@ -1,0 +1,438 @@
+{
+ "recorded": {
+  "observed_at": "2026-11-04T16:27Z",
+  "project": 13,
+  "endpoint": "/projects/13/pipelines/8506/jobs?per_page=100",
+  "note": "MR !1127 pipeline. Real inventory: 164575 fmt-clippy failed with allow_failure=false at 13:21:55.114Z; pipeline still running at that point and terminalised failed at 13:37:07.030Z (15m12s blind spot). Capture status was already terminal `failed`."
+ },
+ "pipeline": {
+  "id": 8506,
+  "ref": "refs/merge-requests/1127/head",
+  "sha": "42b8351d40ac22c6a1ef59224e04f6fb72c2ecdc",
+  "created_at": "2026-11-04T13:14:36.611Z",
+  "source": "merge_request_event"
+ },
+ "pipeline_status_at_capture": "failed",
+ "jobs": [
+  {
+   "id": 164606,
+   "name": "m8-evidence-staleness",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": true,
+   "created_at": "2026-11-04T13:14:36.860Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.020Z"
+  },
+  {
+   "id": 164605,
+   "name": "m8-evidence-drift",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.852Z",
+   "started_at": "2026-11-04T13:34:25.683Z",
+   "finished_at": "2026-11-04T13:37:02.563Z"
+  },
+  {
+   "id": 164604,
+   "name": "plugin-payload-kinds",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.846Z",
+   "started_at": "2026-11-04T13:34:25.374Z",
+   "finished_at": "2026-11-04T13:36:56.542Z"
+  },
+  {
+   "id": 164603,
+   "name": "plugin-confinement",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.839Z",
+   "started_at": "2026-11-04T13:34:25.047Z",
+   "finished_at": "2026-11-04T13:37:06.451Z"
+  },
+  {
+   "id": 164602,
+   "name": "sage-url-ownership",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.834Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.576Z"
+  },
+  {
+   "id": 164601,
+   "name": "kanban-e2e",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.828Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.428Z"
+  },
+  {
+   "id": 164600,
+   "name": "vendor-voice-gate",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.822Z",
+   "started_at": "2026-11-04T13:34:24.724Z",
+   "finished_at": "2026-11-04T13:36:58.696Z"
+  },
+  {
+   "id": 164599,
+   "name": "surface-coverage-gate",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.815Z",
+   "started_at": "2026-11-04T13:34:24.401Z",
+   "finished_at": "2026-11-04T13:36:55.016Z"
+  },
+  {
+   "id": 164598,
+   "name": "openai-adapter-gate",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.809Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.303Z"
+  },
+  {
+   "id": 164597,
+   "name": "skills-advertised-gate",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.803Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.200Z"
+  },
+  {
+   "id": 164596,
+   "name": "workspace-trust-gate",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.796Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:11.103Z"
+  },
+  {
+   "id": 164595,
+   "name": "dynmem-resident-budget",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.789Z",
+   "started_at": "2026-11-04T13:34:24.081Z",
+   "finished_at": "2026-11-04T13:37:06.826Z"
+  },
+  {
+   "id": 164594,
+   "name": "bundle-session-smoke",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.783Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:10.896Z"
+  },
+  {
+   "id": 164593,
+   "name": "bundle-sandbox-gate",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.775Z",
+   "started_at": "2026-11-04T13:34:23.739Z",
+   "finished_at": "2026-11-04T13:36:41.079Z"
+  },
+  {
+   "id": 164592,
+   "name": "bundle-smoke",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.769Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:10.738Z"
+  },
+  {
+   "id": 164591,
+   "name": "install-smoke",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.762Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:10.629Z"
+  },
+  {
+   "id": 164590,
+   "name": "sage-bundle",
+   "status": "canceled",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.755Z",
+   "started_at": null,
+   "finished_at": "2026-11-04T13:28:10.503Z"
+  },
+  {
+   "id": 164589,
+   "name": "bundle-session-smoke-macos",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.743Z",
+   "started_at": "2026-11-04T13:24:32.423Z",
+   "finished_at": "2026-11-04T13:24:58.616Z"
+  },
+  {
+   "id": 164588,
+   "name": "build",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.738Z",
+   "started_at": "2026-11-04T13:25:46.892Z",
+   "finished_at": "2026-11-04T13:34:22.485Z"
+  },
+  {
+   "id": 164587,
+   "name": "bundle-smoke-macos",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.732Z",
+   "started_at": "2026-11-04T13:24:31.987Z",
+   "finished_at": "2026-11-04T13:24:40.307Z"
+  },
+  {
+   "id": 164586,
+   "name": "build-macos",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.727Z",
+   "started_at": "2026-11-04T13:22:21.824Z",
+   "finished_at": "2026-11-04T13:24:25.945Z"
+  },
+  {
+   "id": 164585,
+   "name": "sage-node-darwin",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.722Z",
+   "started_at": "2026-11-04T13:14:43.401Z",
+   "finished_at": "2026-11-04T13:22:16.070Z"
+  },
+  {
+   "id": 164584,
+   "name": "hunch-zipapp",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.718Z",
+   "started_at": "2026-11-04T13:14:43.029Z",
+   "finished_at": "2026-11-04T13:21:48.388Z"
+  },
+  {
+   "id": 164583,
+   "name": "sage-node",
+   "status": "success",
+   "stage": "build",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.714Z",
+   "started_at": "2026-11-04T13:14:42.647Z",
+   "finished_at": "2026-11-04T13:22:12.167Z"
+  },
+  {
+   "id": 164582,
+   "name": "tui-parity",
+   "status": "skipped",
+   "stage": "conformance",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.701Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164581,
+   "name": "conformance",
+   "status": "skipped",
+   "stage": "conformance",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.697Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164580,
+   "name": "msrv-tightness",
+   "status": "skipped",
+   "stage": "test",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.689Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164579,
+   "name": "msrv-floor",
+   "status": "skipped",
+   "stage": "test",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.684Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164578,
+   "name": "export-test-compile",
+   "status": "skipped",
+   "stage": "test",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.679Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164577,
+   "name": "windows-msvc-check",
+   "status": "skipped",
+   "stage": "test",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.673Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164576,
+   "name": "test",
+   "status": "skipped",
+   "stage": "test",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.670Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 164575,
+   "name": "fmt-clippy",
+   "status": "failed",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.664Z",
+   "started_at": "2026-11-04T13:14:42.201Z",
+   "finished_at": "2026-11-04T13:21:55.114Z"
+  },
+  {
+   "id": 164574,
+   "name": "parity-selftest",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.660Z",
+   "started_at": "2026-11-04T13:14:41.852Z",
+   "finished_at": "2026-11-04T13:20:20.619Z"
+  },
+  {
+   "id": 164573,
+   "name": "arm-mrs-eligibility",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.657Z",
+   "started_at": "2026-11-04T13:14:41.593Z",
+   "finished_at": "2026-11-04T13:20:17.121Z"
+  },
+  {
+   "id": 164572,
+   "name": "anthropic-trace",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.654Z",
+   "started_at": "2026-11-04T13:14:41.193Z",
+   "finished_at": "2026-11-04T13:20:21.276Z"
+  },
+  {
+   "id": 164571,
+   "name": "publish-surface",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.650Z",
+   "started_at": "2026-11-04T13:14:40.788Z",
+   "finished_at": "2026-11-04T13:20:10.338Z"
+  },
+  {
+   "id": 164570,
+   "name": "ip-publication",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.645Z",
+   "started_at": "2026-11-04T13:14:40.336Z",
+   "finished_at": "2026-11-04T13:20:11.580Z"
+  },
+  {
+   "id": 164569,
+   "name": "mr-closing-guard",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.641Z",
+   "started_at": "2026-11-04T13:14:39.936Z",
+   "finished_at": "2026-11-04T13:20:06.001Z"
+  },
+  {
+   "id": 164568,
+   "name": "kanban-node-gate",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.636Z",
+   "started_at": "2026-11-04T13:14:39.501Z",
+   "finished_at": "2026-11-04T13:18:39.323Z"
+  },
+  {
+   "id": 164567,
+   "name": "ci-freshness",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.631Z",
+   "started_at": "2026-11-04T13:14:39.020Z",
+   "finished_at": "2026-11-04T13:19:36.417Z"
+  },
+  {
+   "id": 164566,
+   "name": "ci-needs-coherence",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.627Z",
+   "started_at": "2026-11-04T13:14:38.511Z",
+   "finished_at": "2026-11-04T13:19:52.264Z"
+  },
+  {
+   "id": 164565,
+   "name": "gate-wiring",
+   "status": "success",
+   "stage": "lint",
+   "allow_failure": false,
+   "created_at": "2026-11-04T13:14:36.619Z",
+   "started_at": "2026-11-04T13:14:38.112Z",
+   "finished_at": "2026-11-04T13:17:09.358Z"
+  }
+ ]
+}

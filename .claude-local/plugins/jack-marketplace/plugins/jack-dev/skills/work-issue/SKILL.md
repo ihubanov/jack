@@ -25,4 +25,7 @@ description: The full work loop for a claimed issue — implement in Rust from t
    closure rule (§10) and can mark done a criterion that is unmet. The Architect closes the
    issue when the artifact proves it.
 6. Post a `review-request` on `jack.review` naming the owning role of the changed crate.
+   While CI runs, watch with `python3 ops/ci-watch.py --pipeline <id>` and act on the first
+   `EARLY-RED` (it names the job and id), not on the pipeline badge — a blocking job can be red
+   for 15+ minutes before the pipeline terminalises (#477).
 7. When CI is green and review is approved, the **Architect** merges and closes the issue.
