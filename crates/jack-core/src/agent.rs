@@ -2929,6 +2929,10 @@ impl Agent {
     /// [`dispatch::MAX_REFUSALS`] the gate **fails open**: the next call executes, the directive
     /// is cleared, and the observer gets a plain-language notice. A successful hand-off stands the
     /// directive down permanently for this turn.
+    // The eighth parameter is the run's cancellation token (#480 / #435): it is per-run, not a
+    // field, so the lead can supply its own turn token. Several adjacent gates already take the
+    // same shape; bundling them into a struct would obscure more than it hides.
+    #[allow(clippy::too_many_arguments)]
     async fn run_tool_guarded(
         &self,
         id: &str,
