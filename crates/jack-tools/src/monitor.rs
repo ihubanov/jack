@@ -712,6 +712,86 @@ mod tests {
         assert_eq!(seconds, 1, "SECOND exactly once: {recorded:?}");
     }
 
+    /// #463: the watch streams every line until the command exits, then closes — no sample ends
+    /// the watch early.
+    ///
+    /// The command cannot reach its second line until this test creates `GATE`, so "the first
+    /// line arrived while the script was still running, and no terminal event had fired" is a
+    /// control-flow fact, not a scheduling guess. Same sentinel discipline as the process-tree
+    /// test in `bash.rs`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_streams_every_line_until_the_command_exits() {
+        let dir = temp_dir("gated");
+        let (sink, events) = Recorder::new(dir.join("jobs"));
+        let gate = dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let tool = MonitorTool::new(Arc::new(sink))
+            .with_sample_interval(Duration::from_millis(20))
+            .with_confinement(false);
+        let outcome = tool
+            .call(
+                json!({
+                    "command": format!(
+                        "echo FIRST; while [ ! -e '{}' ]; do sleep 0.02; done; echo SECOND",
+                        gate.display()
+                    ),
+                    "description": "gated two lines",
+                }),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(outcome.is_ok(), "the call should be accepted: {outcome:?}");
+
+        // Wait for the first line to reach the sink while the script is blocked on the gate.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
+            if recorded
+                .iter()
+                .any(|event| !event.is_terminal() && event.output.contains("FIRST"))
+            {
+                // The command is still blocked (the gate does not exist), so the watch must not
+                // have closed: a terminal event here is a premature end.
+                assert!(
+                    !recorded.iter().any(MonitorEvent::is_terminal),
+                    "the watch ended before its command did: {recorded:?}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the first line never reached the sink: {recorded:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Let the command finish; the watch must observe the real exit and carry the last line.
+        std::fs::write(&gate, b"go").expect("release the script");
+        let recorder = Recorder::new(dir.clone()).0;
+        assert!(
+            recorder.wait_for_exit(&events, Duration::from_secs(10)),
+            "no terminal event after the command exited"
+        );
+        let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
+        assert_eq!(
+            recorded.iter().filter(|e| e.is_terminal()).count(),
+            1,
+            "exactly one terminal event: {recorded:?}"
+        );
+        assert_eq!(
+            recorded.last().and_then(|e| e.exit),
+            Some(MonitorExit::Exited(Some(0))),
+            "the watch ends on the command's real exit: {recorded:?}"
+        );
+        let mut delivered = String::new();
+        for event in &recorded {
+            delivered.push_str(&event.output);
+        }
+        assert_eq!(delivered.matches("FIRST").count(), 1, "{recorded:?}");
+        assert_eq!(delivered.matches("SECOND").count(), 1, "{recorded:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The script's whole output is written to the path the tool result names, so the lead can
     /// read what it was not told in full.
     #[tokio::test(flavor = "multi_thread")]

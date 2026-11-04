@@ -228,6 +228,53 @@ mod tests {
         assert!(deposited[0].is_error, "a failure reads as one");
     }
 
+    /// #463: a mid-stream window is NOT a completion.
+    ///
+    /// The fold renders every report on the report channel with a terminal status word
+    /// (`completed`/`failed`), because every other producer on it (a subagent, a background
+    /// shell) reports exactly once, on exit. A monitor is the one producer that reports while
+    /// the job is still running, so folding a window as "completed" told the lead the watch had
+    /// ended on its first sample — the lead stopped waiting for the terminal event while the
+    /// script kept printing (the observed #463 shape: six watches, none watched to the end).
+    /// The window's own body already says `output`; the folded status must agree.
+    #[test]
+    fn a_mid_stream_window_is_not_folded_as_a_completed_job() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None);
+        relay.event(event("watch the pipeline", "sample one\n", None));
+        let pending = reports.drain();
+        assert_eq!(pending.len(), 1, "the window was deposited");
+        let folded = pending[0].render();
+        assert!(
+            !folded.contains("completed"),
+            "a mid-stream window must not read as a completion (#463): {folded}"
+        );
+    }
+
+    /// The terminal event still says the job ended — the fix must not turn every report into a
+    /// progress note. A clean exit is `completed`; the status word is what closes the watch.
+    #[test]
+    fn the_terminal_event_is_still_folded_as_a_completed_job() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None);
+        relay.event(event(
+            "watch the pipeline",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        let pending = reports.drain();
+        assert_eq!(pending.len(), 1, "the terminal event was deposited");
+        let folded = pending[0].render();
+        assert!(
+            folded.contains("completed"),
+            "the terminal event closes the watch as completed: {folded}"
+        );
+        assert!(
+            folded.contains("finished: exit code 0"),
+            "the terminal event states how it ended: {folded}"
+        );
+    }
+
     /// The job log lives under this session's own directory, so two sessions never share a file.
     #[test]
     fn the_output_dir_is_the_sessions_own() {
