@@ -5252,10 +5252,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 | UiEvent::ThinkingDelta { .. }
                 | UiEvent::ToolOutputDelta { .. }
         );
-        // #472: a sub-agent lifecycle/tool event paints a CHILD-UPDATE frame. These are the events
-        // an idle lead receives several times a second while its children run, and it is idle for
-        // the whole time — so without this flag every one of them took the full-clear path in
-        // `draw`. See `child_frame` for why that was both the flapping and the intermittent blank.
+        // #472: a sub-agent lifecycle/tool/text event paints a CHILD-UPDATE frame. These are the
+        // events an idle lead receives several times a second while its children run, and it is
+        // idle for the whole time — so without this flag every one of them took the full-clear path
+        // in `draw`. See `child_frame` for why that was both the flapping and the intermittent
+        // blank. `AgentTextDelta` is included deliberately: a child's ANSWER streams in hundreds of
+        // deltas, and it reaches `paint(false)` (it is not one of the budgeted lead deltas above),
+        // so leaving it out would keep a full erase on the fastest child path of all.
         if matches!(
             &event,
             UiEvent::AgentStarted { .. }
@@ -5263,6 +5266,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 | UiEvent::AgentToolFinished { .. }
                 | UiEvent::AgentToolOutput { .. }
                 | UiEvent::AgentRoundFinished { .. }
+                | UiEvent::AgentTextDelta { .. }
                 | UiEvent::AgentSettled { .. }
                 | UiEvent::AgentFinished { .. }
         ) {
@@ -6857,18 +6861,24 @@ mod tests {
             .iter()
             .position(|r| r.contains("\u{21e2} agent:"))
             .expect("the child panel must be drawn");
-        // Nothing but blank rows may sit between the last conversation line and the panel.
+        // Nothing but blank rows may sit between the last conversation line and the panel — and at
+        // most ONE of them, because the committed transcript itself ends with a blank separator
+        // row. Before the fix the pane drew from the top of its chunk, so this distance was the
+        // whole unused chunk (the issue counts ~13); the assertion is about the band, not about
+        // which exact row the separator lands on.
+        let gap = rows[line_row + 1..panel_row]
+            .iter()
+            .filter(|r| r.trim().is_empty())
+            .count();
         assert!(
             rows[line_row + 1..panel_row]
                 .iter()
                 .all(|r| r.trim().is_empty()),
             "a stray non-blank row sits above the panel: \n{text}"
         );
-        assert_eq!(
-            panel_row - line_row,
-            1,
-            "the conversation must END on the row above the panel — a gap of {} rows: \n{text}",
-            panel_row - line_row - 1
+        assert!(
+            gap <= 1,
+            "the conversation must sit against the panel — {gap} blank rows above it: \n{text}"
         );
     }
 
