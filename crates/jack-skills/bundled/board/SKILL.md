@@ -28,7 +28,12 @@ Use the **`sage_task`** tool:
 ## Mid-session recall and feedback
 
 - **`sage_turn`** — record what happened this turn and recall what is relevant, while you work.
+  The observed node serves no turn write route, so the call reports the failure loudly instead of
+  silently dropping the observation; use `sage_recall` to read and `remember_fact` to record.
 - **`sage_reflect`** — after a task, record what went right (`dos`) and what went wrong (`donts`).
+  Each half must be one string. The node's validators run first and may refuse a half; the result
+  names any half it refused, and a half judged a duplicate of an existing memory is kept rather
+  than rewritten.
 
 ## When not to use it
 

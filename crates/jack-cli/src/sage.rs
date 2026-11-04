@@ -26,8 +26,10 @@
 //!   (`jack-tasks`), never SAGE memory: SAGE's managed judge judges every memory domain, so a task
 //!   submitted through `POST /v1/memory/submit` would be judged like any other memory. The
 //!   `CliTransport` intercepts both tools in **every** mode, so the board is readable with no node
-//!   at all and no task submit/task-status request can be emitted. `sage_reflect` and `sage_turn`
-//!   remain on no captured route and fail **loudly** rather than being invented. One-time
+//!   at all and no task submit/task-status request can be emitted. `sage_turn` remains on no
+//!   captured route and fails **loudly** rather than being invented; `sage_reflect` is **back on
+//!   the observed write wire** since #461 (three memories, each `POST /v1/memory/pre-validate`-gated
+//!   then `POST /v1/memory/submit`), so it no longer costs the model a turn. One-time
 //!   migration of the legacy SAGE task rows runs at the first live session
 //!   (`docs/spec/sage/sage-client.md` §5). Per the operator's ruling
 //!   (`docs/operator-decisions.md`, commit `758b236`) the SAGE layer is **CORE/original** — plan
@@ -172,21 +174,25 @@ const SAGE_TASK_SCHEMA: &str = r#"{
 /// `SAGE_BACKLOG_DESCRIPTION` for the recorded decision and the pin).
 pub(crate) const SAGE_REFLECT_DESCRIPTION: &str = concat!(
     "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong ",
-    "(`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use ",
-    "it right after you finish or abandon a task, so the next attempt on similar work starts ",
-    "from what worked and avoids what did not. Do not use it mid-task, as a substitute for a ",
-    "sage_task status update, or for one-off chatter — a reflection is the closing half of a ",
-    "task, not a progress log."
+    "(`donts`), under one `task_summary`. Each half must be ONE STRING — the node stores it as a ",
+    "separate memory and silently drops any other shape, and the node's validators may reject a ",
+    "part (the result then names the part and why; a duplicate is skipped benignly, a rejected ",
+    "part is never written). Use it right after you finish or abandon a task, so the next attempt ",
+    "on similar work starts from what worked and avoids what did not. Do not use it mid-task, as ",
+    "a substitute for a sage_task status update, or for one-off chatter — a reflection is the ",
+    "closing half of a task, not a progress log."
 );
 
-/// The `sage_reflect` input schema (spec §4; `dos`/`donts` type is OPEN — unconstrained).
+/// The `sage_reflect` input schema (spec §4). #461 pinned both halves to `string`: the observed
+/// node takes one string per half and drops any other shape in silence, so an unconstrained
+/// schema would invite a shape that is accepted here and discarded there.
 const SAGE_REFLECT_SCHEMA: &str = r#"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
     "task_summary": { "description": "Summary of the task just completed.", "type": "string" },
-    "dos": { "description": "What went right." },
-    "donts": { "description": "What went wrong." },
+    "dos": { "description": "What went right (one string; the node drops any other shape).", "type": "string" },
+    "donts": { "description": "What went wrong (one string; the node drops any other shape).", "type": "string" },
     "domain": { "description": "Domain tag.", "type": "string" }
   },
   "required": ["task_summary"],
@@ -1045,10 +1051,18 @@ impl SageSurface {
         // the observations the gate never judges.
         request.domain = Some(jack_sage::observations_domain());
         match self.sage.client().reflect(&request) {
-            Ok(value) => Outcome::ok_with_data(
-                format!("SAGE reflection recorded for: {}", request.task_summary),
-                value,
-            ),
+            // #461: the content is the node's own message, so a partial store (one half refused by
+            // a validator) reads differently from a complete one instead of claiming both landed.
+            Ok(value) => {
+                let content = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("SAGE reflection recorded for: {}", request.task_summary)
+                    });
+                Outcome::ok_with_data(content, value)
+            }
             Err(err) => match Self::startup_grace_error(&err) {
                 Some(msg) => Outcome::error(msg),
                 None => Outcome::error(format!("sage_reflect failed: {err}")),
@@ -3223,13 +3237,15 @@ mod tests {
             set.get("sage_reflect").expect("advertised").description(),
             concat!(
                 "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong ",
-                "(`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use ",
-                "it right after you finish or abandon a task, so the next attempt on similar work starts ",
-                "from what worked and avoids what did not. Do not use it mid-task, as a substitute for a ",
-                "sage_task status update, or for one-off chatter — a reflection is the closing half of a ",
-                "task, not a progress log."
+                "(`donts`), under one `task_summary`. Each half must be ONE STRING — the node stores it as a ",
+                "separate memory and silently drops any other shape, and the node's validators may reject a ",
+                "part (the result then names the part and why; a duplicate is skipped benignly, a rejected ",
+                "part is never written). Use it right after you finish or abandon a task, so the next attempt ",
+                "on similar work starts from what worked and avoids what did not. Do not use it mid-task, as ",
+                "a substitute for a sage_task status update, or for one-off chatter — a reflection is the ",
+                "closing half of a task, not a progress log."
             ),
-            "sage_reflect drifted from its authored usage guide (#415)"
+            "sage_reflect drifted from its authored usage guide (#415, #461)"
         );
     }
 
