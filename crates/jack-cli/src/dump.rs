@@ -955,14 +955,15 @@ pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
 /// "nothing to do".
 pub fn retire_lifecycle_noise(json_out: bool) -> ExitCode {
     let store = jack_tasks::LocalTaskStore::from_env();
-    let before = match store.list(None, None, None) {
-        Ok(rows) => rows,
+    // Read once up front so a **broken** store exits 2 rather than being reported as a clean
+    // "nothing to do" (the same empty-vs-broken rule the board read follows).
+    let total = match store.list(None, None, None) {
+        Ok(rows) => rows.len(),
         Err(err) => {
             eprintln!("error: local task store is broken, not empty: {err}");
             return ExitCode::from(2);
         }
     };
-    let total_before = before.len();
     let retired = match store.retire_lifecycle_noise() {
         Ok(ids) => ids,
         Err(err) => {
@@ -971,23 +972,26 @@ pub fn retire_lifecycle_noise(json_out: bool) -> ExitCode {
         }
     };
     if json_out {
+        // A status move never changes the row count, so this is the same store either side. It is
+        // reported once as `total` rather than as before/after, so nothing claims a count it did
+        // not measure.
+        let retired_count = retired.len();
         let document = json!({
             "retired": retired,
-            "retired_count": retired.len(),
-            "total_before": total_before,
-            "total_after": before.len(),
+            "retired_count": retired_count,
+            "total": total,
         });
         println!("{document}");
         return ExitCode::SUCCESS;
     }
     if retired.is_empty() {
         println!(
-            "No lifecycle noise to retire: {total_before} task(s) in the store, none auto-generated."
+            "No lifecycle noise to retire: {total} task(s) in the store, none auto-generated."
         );
         return ExitCode::SUCCESS;
     }
     println!(
-        "Retired {} auto-generated row(s) to `dropped` (kept, not deleted) out of {total_before} \
+        "Retired {} auto-generated row(s) to `dropped` (kept, not deleted) out of {total} \
          task(s):",
         retired.len()
     );
@@ -995,7 +999,7 @@ pub fn retire_lifecycle_noise(json_out: bool) -> ExitCode {
         println!("  {id}");
     }
     println!(
-        "The store still holds {total_before} task(s); the moved rows are `dropped`, so the board's \
+        "The store still holds {total} task(s); the moved rows are `dropped`, so the board's \
          open count no longer includes them."
     );
     ExitCode::SUCCESS
