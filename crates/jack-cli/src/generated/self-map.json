@@ -585,6 +585,10 @@
           "path": "crates/jack-sage/src/judge_server.rs"
         },
         {
+          "name": "JACK_SAGE_REPLACES",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/src/sage.rs"
         },
@@ -611,6 +615,10 @@
         {
           "name": "JACK_SAGE_VISION_OFF",
           "path": "crates/jack-bridge/src/lib.rs"
+        },
+        {
+          "name": "JACK_SAGE_WRITE_AUDIT",
+          "path": "crates/jack-sage/src/write_audit.rs"
         },
         {
           "name": "JACK_SANDBOX",
