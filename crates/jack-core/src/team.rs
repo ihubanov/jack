@@ -17,8 +17,9 @@
 //! The clock is a seam ([`Clock`]) so inbox writes are deterministic under test while the
 //! default [`SystemClock`] produces the observed RFC 3339 millisecond timestamps.
 
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -219,6 +220,152 @@ impl Clock for FixedClock {
     }
 }
 
+/// Where every write to a team's files serializes: one sidecar lock per team, under
+/// `teams/.locks/` so it exists before the team directory does.
+///
+/// Several Jack processes share one config home, so the lock must be **cross-process**; a
+/// process-local mutex alone would still lose appends between processes. The lock lives in
+/// `teams/.locks/<team>.lock`, outside the team directory, so `TeamCreate` can hold it while it
+/// decides whether the team may be created.
+pub(crate) fn team_lock_path(config_home: &Path, team: &str) -> PathBuf {
+    config_home
+        .join("teams")
+        .join(".locks")
+        .join(format!("{team}.lock"))
+}
+
+/// A unique suffix for the temp file. `flock` already serializes writers, but the name must also
+/// be unique across a crashed writer that left a temp behind.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// An exclusive cross-process lock on one team, held for the whole read-modify-write.
+///
+/// On Unix this is `flock(2)` (`LOCK_EX`) on the team's sidecar file; the kernel holds it until
+/// this value drops (the fd closes). On other platforms a process-local mutex serializes writers
+/// — enough to keep a single process's writes ordered, but not to coordinate separate processes.
+struct TeamFileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TeamFileLock {
+    /// Acquire the team's lock, blocking until it is free. The lock's parent directory is created
+    /// first (it lives outside the team directory on purpose — see [`team_lock_path`]).
+    fn acquire(lock_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            // SAFETY: `file` owns a valid fd for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            fn fallback() -> &'static std::sync::Mutex<()> {
+                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                &LOCK
+            }
+            Ok(Self {
+                _guard: fallback()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            })
+        }
+    }
+}
+
+/// Replace `path` with `bytes` atomically: temp file in the SAME directory → write → fsync →
+/// `rename` over the target. A reader therefore sees either the whole old file or the whole new
+/// one, never a torn one.
+fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("team file {path:?} has no parent directory"),
+        )
+    })?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("team");
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
+
+    let outcome = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        // Make the rename itself durable: fsync the directory so the entry survives a crash.
+        sync_dir(parent)
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    outcome
+}
+
+/// fsync a directory so a completed `rename` is durable. A no-op where directories cannot be
+/// opened as files (non-Unix).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The ONE read-modify-write helper every team-file write goes through.
+///
+/// Runs the whole read → update → replace under the team's cross-process lock (see
+/// [`TeamFileLock`]), so two senders cannot both read the same array and each overwrite the
+/// other's append. `update` receives the current contents (`None` when the file is absent) and
+/// returns the bytes to publish plus a caller value. Because the existence check runs while the
+/// lock is held, a caller may safely decide "create only if absent" inside `update`.
+pub(crate) fn update_team_file_atomically<T>(
+    path: &Path,
+    lock_path: &Path,
+    update: impl FnOnce(Option<String>) -> io::Result<(String, T)>,
+) -> io::Result<T> {
+    let _lock = TeamFileLock::acquire(lock_path)?;
+    let previous = match std::fs::read_to_string(path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let (rendered, value) = update(previous)?;
+    atomic_replace(path, rendered.as_bytes())?;
+    Ok(value)
+}
+
+/// Parse an inbox file's contents into entries.
+fn parse_inbox(raw: &str, path: &Path) -> io::Result<Vec<TeamMessage>> {
+    let value: Value = serde_json::from_str(raw).map_err(|err| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("inbox {path:?}: {err}"))
+    })?;
+    let entries = value
+        .as_array()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inbox is not an array"))?;
+    Ok(entries.iter().filter_map(TeamMessage::from_json).collect())
+}
+
 /// The file-based team inbox under a config home.
 #[derive(Debug, Clone)]
 pub struct TeamInbox {
@@ -257,28 +404,30 @@ impl TeamInbox {
             return Ok(Vec::new());
         }
         let raw = std::fs::read_to_string(&path)?;
-        let value: Value = serde_json::from_str(&raw).map_err(|err| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("inbox {path:?}: {err}"))
-        })?;
-        let entries = value
-            .as_array()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inbox is not an array"))?;
-        Ok(entries.iter().filter_map(TeamMessage::from_json).collect())
+        parse_inbox(&raw, &path)
     }
 
     /// Append `message` to a teammate's inbox, creating directories as needed.
     ///
-    /// Returns the path written.
+    /// The read-modify-write runs under the team's cross-process lock and publishes with a
+    /// temp-and-rename, so concurrent senders from several Jack processes neither lose an entry
+    /// nor tear the file. Returns the path written.
     pub fn append(&self, team: &str, name: &str, message: &TeamMessage) -> io::Result<PathBuf> {
         let path = self.inbox_path(team, name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut entries = self.read(team, name)?;
-        entries.push(message.clone());
-        let array = Value::Array(entries.iter().map(TeamMessage::to_json).collect());
-        let rendered = serde_json::to_string_pretty(&array).map_err(io::Error::other)?;
-        std::fs::write(&path, rendered)?;
+        let lock = team_lock_path(&self.config_home, team);
+        update_team_file_atomically(&path, &lock, |previous| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut entries = match previous {
+                Some(raw) => parse_inbox(&raw, &path)?,
+                None => Vec::new(),
+            };
+            entries.push(message.clone());
+            let array = Value::Array(entries.iter().map(TeamMessage::to_json).collect());
+            let rendered = serde_json::to_string_pretty(&array).map_err(io::Error::other)?;
+            Ok((rendered, ()))
+        })?;
         Ok(path)
     }
 }
@@ -613,6 +762,153 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #465: N threads, each appending M distinct entries to ONE inbox with no sleeps, must all
+    /// land. This is the lost-update defect: without the lock two appenders both read the same
+    /// array and the second overwrites the first's entry. Each thread opens its own lock fd, so
+    /// this exercises the same `flock` path a second process would take — not merely a shared
+    /// in-process mutex.
+    #[test]
+    fn concurrent_appenders_keep_every_entry() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 20;
+        let root =
+            std::env::temp_dir().join(format!("jack-team-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inbox = TeamInbox::new(&root);
+
+        let mut handles = Vec::new();
+        for thread in 0..THREADS {
+            let inbox = inbox.clone();
+            handles.push(std::thread::spawn(move || {
+                for index in 0..PER_THREAD {
+                    let entry = TeamMessage::new(
+                        format!("sender-{thread}"),
+                        format!("body-{thread}-{index}"),
+                        "burst",
+                        "2026-10-04T08:39:43.633Z",
+                    );
+                    inbox
+                        .append(DEFAULT_TEAM, "lead", &entry)
+                        .expect("append under the lock");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("appender thread");
+        }
+
+        let entries = inbox
+            .read(DEFAULT_TEAM, "lead")
+            .expect("the file still parses");
+        assert_eq!(
+            entries.len(),
+            THREADS * PER_THREAD,
+            "every append must survive: {THREADS} threads x {PER_THREAD} entries"
+        );
+        let mut texts: Vec<String> = entries.iter().map(|entry| entry.text.clone()).collect();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(
+            texts.len(),
+            THREADS * PER_THREAD,
+            "no entry may be duplicated"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #465: the cross-process arm. `current_exe` re-enters THIS test binary and runs only the
+    /// helper below, so a real second process appends to the same inbox; the parent's thread
+    /// appenders contend with it. The `flock` on the sidecar is what makes it safe.
+    #[cfg(unix)]
+    #[test]
+    fn cross_process_appenders_keep_every_entry() {
+        const CHILDREN: usize = 3;
+        const PER_CHILD: usize = 10;
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 10;
+        let root = std::env::temp_dir().join(format!("jack-team-xproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inbox = TeamInbox::new(&root);
+
+        let exe = std::env::current_exe().expect("the test binary path");
+        for child in 0..CHILDREN {
+            let status = std::process::Command::new(&exe)
+                .args(["--exact", "team::tests::cross_process_appender_helper"])
+                .env("JACK_TEAM_XPROC_ROOT", root.to_string_lossy().as_ref())
+                .env("JACK_TEAM_XPROC_TAG", format!("child-{child}"))
+                .env("JACK_TEAM_XPROC_COUNT", PER_CHILD.to_string())
+                .status()
+                .expect("spawn the helper process");
+            assert!(status.success(), "helper process {child} failed: {status}");
+        }
+
+        let mut threads = Vec::new();
+        for thread in 0..THREADS {
+            let inbox = inbox.clone();
+            threads.push(std::thread::spawn(move || {
+                for index in 0..PER_THREAD {
+                    inbox
+                        .append(
+                            DEFAULT_TEAM,
+                            "lead",
+                            &TeamMessage::new(
+                                format!("thread-{thread}"),
+                                format!("thread-body-{thread}-{index}"),
+                                "burst",
+                                "2026-10-04T08:39:43.633Z",
+                            ),
+                        )
+                        .expect("thread append");
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("appender thread");
+        }
+
+        let entries = inbox
+            .read(DEFAULT_TEAM, "lead")
+            .expect("the file still parses");
+        assert_eq!(
+            entries.len(),
+            CHILDREN * PER_CHILD + THREADS * PER_THREAD,
+            "{CHILDREN} processes x {PER_CHILD} + {THREADS} threads x {PER_THREAD} entries"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The body of [`cross_process_appenders_keep_every_entry`]'s child. Inert unless the parent
+    /// set the env vars; a normal suite run just passes.
+    #[cfg(unix)]
+    #[test]
+    fn cross_process_appender_helper() {
+        let Ok(root) = std::env::var("JACK_TEAM_XPROC_ROOT") else {
+            return;
+        };
+        let tag = std::env::var("JACK_TEAM_XPROC_TAG").unwrap_or_default();
+        let count: usize = std::env::var("JACK_TEAM_XPROC_COUNT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        let inbox = TeamInbox::new(root);
+        for index in 0..count {
+            inbox
+                .append(
+                    DEFAULT_TEAM,
+                    "lead",
+                    &TeamMessage::new(
+                        tag.clone(),
+                        format!("{tag}-body-{index}"),
+                        "burst",
+                        "2026-10-04T08:39:43.633Z",
+                    ),
+                )
+                .expect("child append");
+        }
     }
 
     /// #399: a lead messages ONE named worker; the other worker sees nothing.
