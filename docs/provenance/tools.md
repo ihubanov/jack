@@ -231,3 +231,24 @@ instant (`01:09:2xZ`) with no terminal event in the debug log. That is the pre-e
 separately-documented coarseness of `kill_live_children` (a foreground interrupt signals **every**
 live shell group, #371), not this fold defect; it is left unaddressed here rather than bundled.
 
+# Provenance — tools — #471 Monitor watch hygiene
+
+**Provenance class: `own design` (no reference source).** The `Monitor` tool's wire contract
+(name, description, schema) is the captured entry in `conformance/fixtures/tools/tools.json` and is
+**unchanged** by this work; everything here is Jack's own session-side behaviour, observed in the
+J1/J2 dogfood lanes on Jack's own sessions (five live pipeline pollers, two on the same dead
+pipeline; a `while :` scanner alive 40+ minutes after its work merged). Every cite is Jack's own
+code and its tests.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-05 | **The session has one live-watch set, and the model is told about it.** `MonitorSink::live()` returns every watch still running (`id`, `description`, `command`, `age_secs`); `MonitorRelay` keeps that set (inserted in `started`, removed only by the event carrying an `exit`), and every `Monitor` arm result names the whole set and carries `liveWatchCount`/`liveWatches`. Before this, nothing in the session could see a monitor — it is deliberately not a `TaskRegistry` row — so a lead could not tell what it already had running. | `the_arm_result_lists_every_live_watch` (`crates/jack-tools/src/monitor.rs`); `a_started_watch_is_live_until_its_terminal_event` (`crates/jack-cli/src/monitor_relay.rs`). **Measured in CI only** — this host never compiles. | `docs/spec/tools/monitor.md` §5.1 | — |
+| 2026-11-05 | **A watch on the same resource replaces the previous one instead of doubling it.** The duplicate check normalises whitespace and compares command text; when the sink can stop (it holds the watch's process group), the old watch is stopped and the result says `Replaced the previous watch on the same command`. A sink with no process group cannot stop, and then the tool REFUSES the duplicate by name rather than claiming a replacement it did not perform. | `an_identical_watch_replaces_the_live_one` and `a_duplicate_is_refused_when_the_session_cannot_stop_it` (`crates/jack-tools/src/monitor.rs`); `stopping_a_watch_signals_its_own_process_group` spawns a real `sleep 30` in its own group and asserts it is killed, so a stub that only deletes an entry fails (`crates/jack-cli/src/monitor_relay.rs`). | `docs/spec/tools/monitor.md` §5.1 | — |
+| 2026-11-05 | **A watch with no exit condition is told its cap at arm time.** The arm result states the 1200 s default when `timeoutSeconds` was omitted, and names the bound explicitly when the command looks unbounded (`while :`, `while true`, `for ((;;`, `until false`, `tail -f`). The cap itself is unchanged — this is a warning, and the incident's `while :` scanner now cannot look unbounded. | `an_endless_watch_is_told_its_cap` (arms `while :; do sleep 0.2; done` with a 1 s timeout and asserts the line) and `the_default_cap_is_stated_when_no_timeout_is_given` (`crates/jack-tools/src/monitor.rs`). | `docs/spec/tools/monitor.md` §5.1 | — |
+| 2026-11-05 | **The status row shows the live monitor count and Ctrl-K stops them.** `UiEvent::MonitorsChanged { count }` is pushed from the sink's registry on every start/stop/exit; `Row::with_monitors` appends `1 monitor` / `N monitors` to the idle or working row and draws nothing at `0`. `Ctrl-K` (`InputEvent::StopAgents`) calls `MonitorRelay::stop_all()` — signalling each watch's own process group — and the notice reports `N live monitor(s) stopped` alongside the agents and shell groups. | `the_monitor_count_is_drawn_only_when_one_is_live` (`crates/jack-tui/src/status.rs`); `the_live_count_is_pushed_on_every_change` and `stop_all_stops_every_live_watch` (spawns two real `sleep 30` groups and asserts both die) (`crates/jack-cli/src/monitor_relay.rs`). | `docs/spec/tools/monitor.md` §5.1 | — |
+
+**Scope, stated as a limit.** The model-facing `Monitor` description is left byte-identical to the
+captured 1,986-char text: the new knowledge rides the tool **result** and the status row, so the
+capture is not paraphrased. There is no per-watch stop picker in the TUI (Ctrl-K is session-wide);
+that is recorded in the spec page's "What is NOT established".
+

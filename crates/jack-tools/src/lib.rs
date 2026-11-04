@@ -464,7 +464,7 @@ pub use mcp_resources::{
     READ_MCP_RESOURCE_DESCRIPTION, READ_MCP_RESOURCE_TOOL_NAME,
 };
 pub use monitor::{
-    session_output_dir, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
+    session_output_dir, LiveWatch, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
     SAMPLE_INTERVAL,
 };
 pub use read::Read;

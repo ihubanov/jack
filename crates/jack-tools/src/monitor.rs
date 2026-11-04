@@ -128,6 +128,38 @@ impl MonitorEvent {
     }
 }
 
+/// One watch that is still live in this session (#471).
+///
+/// The tool reads this from its [`MonitorSink`] for two things the model needs at arm time: the
+/// **live set** it reports back (so a lead can see what it already has running) and the
+/// **duplicate check** (so the same resource is not watched twice). Ages are whole seconds because
+/// that is what a model or a row needs — the session keeps the instants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWatch {
+    /// The job id reused by every event of this watch.
+    pub id: String,
+    /// The model's `description` label.
+    pub description: String,
+    /// The script being watched — the resource, as the one line the model can recognise.
+    pub command: String,
+    /// Seconds since the watch was armed.
+    pub age_secs: u64,
+}
+
+impl LiveWatch {
+    /// The one line the tool result prints for this watch (#471): `id (age) "label": command`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "- {} ({}s) \"{}\": {}",
+            self.id,
+            self.age_secs,
+            self.description,
+            command_summary(&self.command)
+        )
+    }
+}
+
 /// A monitored job, as it is at spawn — handed to [`MonitorSink::started`].
 ///
 /// The first window can be a whole sampling interval away, so a job that is only announced by its
@@ -145,6 +177,9 @@ pub struct MonitorJob {
     pub output_path: PathBuf,
     /// The wall-clock limit this job was started with.
     pub timeout_secs: u64,
+    /// The script's process-group leader, so a session can stop exactly this watch (#471): the
+    /// same handle a background shell job carries (`ShellJob::process_group`).
+    pub process_group: Option<u32>,
 }
 
 /// Where a session's monitor output lives and who hears about it (#431).
@@ -165,6 +200,23 @@ pub trait MonitorSink: Send + Sync {
 
     /// One window of output, or the terminal event.
     fn event(&self, event: MonitorEvent);
+
+    /// The watches this session still has live (#471).
+    ///
+    /// Default: none. The tool reads it to report the live set at arm time and to find a watch on
+    /// the same command; a sink with no registry therefore behaves exactly as before.
+    fn live(&self) -> Vec<LiveWatch> {
+        Vec::new()
+    }
+
+    /// Stop one live watch by id (#471), returning whether a stop was issued.
+    ///
+    /// Default: `false` — a sink with no registry has nothing to stop, and the tool then refuses a
+    /// duplicate instead of claiming a replacement it did not perform. The product sink signals the
+    /// watch's process group, the same primitive `TaskStop` uses for a background shell.
+    fn stop(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 /// The `Monitor` tool: a script whose output wakes the lead while it is still running.
@@ -313,6 +365,7 @@ impl Tool for MonitorTool {
         // `exclusiveMinimum: 0` / `maximum: 86400`, and seconds — not milliseconds. The capture
         // calls the ms mistake out by name, so it is refused rather than clamped silently: a
         // clamped 600000 would look accepted and kill the script ~7 days early instead.
+        let timeout_given = input.get("timeoutSeconds").is_some();
         let timeout_secs = match input.get("timeoutSeconds") {
             None => DEFAULT_TIMEOUT_SECS,
             Some(value) => match value.as_u64() {
@@ -326,6 +379,27 @@ impl Tool for MonitorTool {
                 }
             },
         };
+        // #471: no silent duplicate pollers. A watch on the same command is REPLACED when the
+        // session can stop the old one (the product sink can: it owns the process group), and
+        // refused by name when it cannot. Either way the lead is told — never silently doubled.
+        // This runs AFTER the timeout check: replacing first would stop a live watch for a call
+        // that is then refused, leaving nothing watching.
+        let mut replaced: Option<LiveWatch> = None;
+        if let Some(existing) = sink
+            .live()
+            .into_iter()
+            .find(|watch| same_watch(&watch.command, &command))
+        {
+            if sink.stop(&existing.id) {
+                replaced = Some(existing);
+            } else {
+                return Outcome::error(format!(
+                    "Monitor: an identical watch is already live — {} ({}s, \"{}\"), and this \
+                     session cannot stop it. Refusing to arm a second poller on the same resource.",
+                    existing.id, existing.age_secs, existing.description
+                ));
+            }
+        }
 
         let id = next_job_id();
         let dir = sink.output_dir();
@@ -365,6 +439,10 @@ impl Tool for MonitorTool {
         };
         #[cfg(unix)]
         crate::bash::track_group(child.id());
+        #[cfg(unix)]
+        let process_group = Some(child.id());
+        #[cfg(not(unix))]
+        let process_group = None;
         // Announce the job NOW, not at its first window: the first sample can be a whole interval
         // away, and a session that shows running work must see this one while nothing has printed.
         sink.started(MonitorJob {
@@ -373,6 +451,7 @@ impl Tool for MonitorTool {
             command: command.clone(),
             output_path: output_path.clone(),
             timeout_secs,
+            process_group,
         });
 
         // Both pipes are drained on their own threads into ONE buffer, so the sampler sees a
@@ -509,23 +588,105 @@ impl Tool for MonitorTool {
             });
         });
 
+        // #471: the model-visible live set. `started` has already registered this watch, so the
+        // list includes it — the lead can see the whole set, not just the one it just armed.
+        let live = sink.live();
+        let mut content = format!(
+            "Monitoring \"{description}\" in the background ({id}). You will be woken with its \
+             output as it prints, and once more when it exits (timeout {timeout_secs}s).\n\
+             Full output: {}",
+            output_path.display()
+        );
+        if let Some(old) = &replaced {
+            content.push_str(&format!(
+                "\nReplaced the previous watch on the same command: {} ({}s, \"{}\").",
+                old.id, old.age_secs, old.description
+            ));
+        }
+        // #471: make the bound explicit at arm time — a command with no exit condition must not
+        // look unbounded just because the cap is a default rather than an argument.
+        if !timeout_given {
+            content.push_str(&format!(
+                "\nNo `timeoutSeconds` was given, so the default cap of {timeout_secs}s applies."
+            ));
+        }
+        if looks_unbounded(&command) {
+            content.push_str(&format!(
+                "\nThis command has no exit condition; it will be killed at {timeout_secs}s \
+                 (bounded, not unbounded)."
+            ));
+        }
+        if !live.is_empty() {
+            content.push_str(&format!("\nLive watches ({}):", live.len()));
+            for watch in &live {
+                content.push('\n');
+                content.push_str(&watch.line());
+            }
+        }
         Outcome::Ok {
-            content: format!(
-                "Monitoring \"{description}\" in the background ({id}). You will be woken with \
-                 its output as it prints, and once more when it exits (timeout {timeout_secs}s).\n\
-                 Full output: {}",
-                output_path.display()
-            ),
+            content,
             data: Some(json!({
                 "id": id,
                 "description": description,
                 "command": command,
                 "outputPath": output_path.display().to_string(),
                 "timeoutSeconds": timeout_secs,
+                "defaultTimeout": !timeout_given,
+                "replaced": replaced.as_ref().map(|w| w.id.clone()),
+                "liveWatchCount": live.len(),
+                "liveWatches": live.iter().map(|w| json!({
+                    "id": w.id,
+                    "description": w.description,
+                    "command": w.command,
+                    "ageSeconds": w.age_secs,
+                })).collect::<Vec<_>>(),
                 "background": true,
             })),
         }
     }
+}
+
+/// A one-line summary of a shell script for the model-facing live set (#471): its first non-empty
+/// line, collapsed and truncated, so a long watch does not flood the result.
+fn command_summary(command: &str) -> String {
+    const MAX: usize = 120;
+    let first = command
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let collapsed: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(MAX).collect();
+        format!("{head}…")
+    }
+}
+
+/// Whether two watch commands are the same resource (#471), ignoring only whitespace layout — a
+/// re-typed command with different spacing is the same poller, not a new one.
+fn same_watch(a: &str, b: &str) -> bool {
+    let norm = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    norm(a) == norm(b)
+}
+
+/// Whether a watch command looks like a loop with no exit condition (#471) — the incident's
+/// `while :` shape and its close cousins. Advisory only: it never changes what runs, it makes the
+/// cap explicit in the arm message so "unbounded loop" is never silently accepted.
+fn looks_unbounded(command: &str) -> bool {
+    const SHAPES: [&str; 8] = [
+        "while :",
+        "while true",
+        "while 1",
+        "for (( ; ;",
+        "for ((;;",
+        "until false",
+        "tail -f",
+        "tail -F",
+    ];
+    let compact: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    SHAPES.iter().any(|shape| compact.contains(shape))
 }
 
 /// Mint a job id. Unique per process without pulling in a uuid dependency: the clock plus a
@@ -950,5 +1111,324 @@ mod tests {
             json!(0)
         );
         assert_eq!(schema["properties"]["command"]["minLength"], json!(1));
+    }
+
+    /// A sink with the same live-set registry the product sink keeps, so the tool's live-set and
+    /// duplicate arms are exercised through the trait (#471) rather than against a stub that could
+    /// never answer `live()`.
+    struct LiveSink {
+        dir: PathBuf,
+        live: Arc<Mutex<Vec<LiveWatch>>>,
+        stopped: Arc<Mutex<Vec<String>>>,
+        can_stop: bool,
+    }
+
+    impl LiveSink {
+        fn new(dir: PathBuf, can_stop: bool) -> Arc<Self> {
+            Arc::new(Self {
+                dir,
+                live: Arc::new(Mutex::new(Vec::new())),
+                stopped: Arc::new(Mutex::new(Vec::new())),
+                can_stop,
+            })
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.live
+                .lock()
+                .map(|live| live.iter().map(|watch| watch.id.clone()).collect())
+                .unwrap_or_default()
+        }
+
+        fn stopped_ids(&self) -> Vec<String> {
+            self.stopped.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+    }
+
+    impl MonitorSink for LiveSink {
+        fn output_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn started(&self, job: MonitorJob) {
+            if let Ok(mut live) = self.live.lock() {
+                live.push(LiveWatch {
+                    id: job.id,
+                    description: job.description,
+                    command: job.command,
+                    age_secs: 0,
+                });
+            }
+        }
+
+        fn event(&self, event: MonitorEvent) {
+            if event.exit.is_some() {
+                if let Ok(mut live) = self.live.lock() {
+                    live.retain(|watch| watch.id != event.id);
+                }
+            }
+        }
+
+        fn live(&self) -> Vec<LiveWatch> {
+            self.live
+                .lock()
+                .map(|live| live.clone())
+                .unwrap_or_default()
+        }
+
+        fn stop(&self, id: &str) -> bool {
+            if !self.can_stop {
+                return false;
+            }
+            if let Ok(mut live) = self.live.lock() {
+                live.retain(|watch| watch.id != id);
+            }
+            if let Ok(mut stopped) = self.stopped.lock() {
+                stopped.push(id.to_string());
+            }
+            true
+        }
+    }
+
+    fn live_sink_tool(sink: Arc<LiveSink>) -> MonitorTool {
+        MonitorTool::new(sink)
+            .with_sample_interval(Duration::from_millis(50))
+            .with_confinement(false)
+    }
+
+    /// #471 point 1: the arm result carries the live set, so a lead can see what it already has
+    /// running instead of arming another poller blind. Two live watches are named with their ids
+    /// and labels, and the count travels in the data payload too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_arm_result_lists_every_live_watch() {
+        let dir = temp_dir("live-set");
+        let sink = LiveSink::new(dir.join("jobs"), true);
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let first = tool
+            .call(
+                json!({"command": "sleep 5", "description": "poll the deploy", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(first.is_ok(), "the first watch arms: {first:?}");
+        let first_id = match &first {
+            Outcome::Ok { data, .. } => data
+                .as_ref()
+                .and_then(|d| d["id"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            _ => String::new(),
+        };
+        assert!(
+            !first_id.is_empty(),
+            "the first arm reports its id: {first:?}"
+        );
+
+        let second = tool
+            .call(
+                json!({"command": "sleep 6", "description": "poll the tests", "timeoutSeconds": 7}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("the second watch arms: {second:?}");
+        };
+        let data = data.expect("the arm result carries a data payload");
+        assert_eq!(
+            data["liveWatchCount"],
+            json!(2),
+            "both watches are live: {data}"
+        );
+        assert!(
+            content.contains("Live watches (2):"),
+            "the result lists the live set: {content}"
+        );
+        assert!(
+            content.contains("poll the deploy") && content.contains("poll the tests"),
+            "both labels are named: {content}"
+        );
+        assert!(
+            content.contains(&first_id),
+            "the earlier watch is named by id: {content}"
+        );
+    }
+
+    /// #471 point 2: a second watch on the SAME resource must not become a second poller. When the
+    /// session can stop the old one, it is stopped and replaced, and the result says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identical_watch_replaces_the_live_one() {
+        let dir = temp_dir("replace");
+        let sink = LiveSink::new(dir.join("jobs"), true);
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let first = tool
+            .call(
+                json!({"command": "sleep 5", "description": "poll the pipeline", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        let first_id = match &first {
+            Outcome::Ok { data, .. } => data
+                .as_ref()
+                .and_then(|d| d["id"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            _ => String::new(),
+        };
+
+        // The same command, re-typed with different whitespace: the same poller, not a new one.
+        let second = tool
+            .call(
+                json!({"command": "sleep  5", "description": "poll again", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("the replacement arms: {second:?}");
+        };
+        assert!(
+            content.contains("Replaced the previous watch on the same command"),
+            "the replacement is stated: {content}"
+        );
+        assert_eq!(
+            data.expect("data payload")["replaced"],
+            json!(first_id),
+            "the replaced watch is named"
+        );
+        assert_eq!(
+            sink.stopped_ids(),
+            vec![first_id],
+            "exactly the old one was stopped"
+        );
+        assert_eq!(sink.ids().len(), 1, "one poller on the resource, not two");
+    }
+
+    /// The refusal arm: a session that cannot stop the old watch must refuse rather than claim a
+    /// replacement it did not perform, and it names the watch that is already there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_duplicate_is_refused_when_the_session_cannot_stop_it() {
+        let dir = temp_dir("refuse");
+        let sink = LiveSink::new(dir.join("jobs"), false);
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let first = tool
+            .call(
+                json!({"command": "sleep 5", "description": "the live poller", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(first.is_ok(), "{first:?}");
+        let id = sink.ids().first().cloned().expect("one live watch");
+
+        let second = tool
+            .call(
+                json!({"command": "sleep 5", "description": "a second poller", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Error { message } = second else {
+            panic!("a duplicate must be refused: {second:?}");
+        };
+        assert!(message.contains("already live"), "{message}");
+        assert!(message.contains(&id), "the live watch is named: {message}");
+        assert_eq!(
+            sink.ids(),
+            vec![id],
+            "the live watch was not silently doubled"
+        );
+    }
+
+    /// #471 point 3: a command with no exit condition gets an explicit cap in the arm message —
+    /// the incident's `while :` scanner must never look unbounded just because the cap is a
+    /// default. A bounded command carries no such line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_endless_watch_is_told_its_cap() {
+        let dir = temp_dir("cap");
+        let sink = LiveSink::new(dir.join("jobs"), true);
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let endless = tool
+            .call(
+                json!({
+                    "command": "while :; do sleep 0.2; done",
+                    "description": "scan for the merge",
+                    "timeoutSeconds": 1,
+                }),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = endless else {
+            panic!("the endless watch arms: {endless:?}");
+        };
+        assert!(
+            content.contains("no exit condition"),
+            "the unbounded shape is called out: {content}"
+        );
+        assert!(
+            content.contains("killed at 1s"),
+            "the cap is the command's own timeout: {content}"
+        );
+
+        let bounded = tool
+            .call(
+                json!({"command": "echo READY", "description": "one shot", "timeoutSeconds": 6}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = bounded else {
+            panic!("the bounded watch arms: {bounded:?}");
+        };
+        assert!(
+            !content.contains("no exit condition"),
+            "a bounded command is not warned: {content}"
+        );
+    }
+
+    /// The default cap is stated at arm time: an omitted `timeoutSeconds` is a 1200 s bound, not
+    /// an invitation to run forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_default_cap_is_stated_when_no_timeout_is_given() {
+        let dir = temp_dir("default-cap");
+        let sink = LiveSink::new(dir.join("jobs"), true);
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let implicit = tool
+            .call(
+                json!({"command": "sleep 5", "description": "no timeout"}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, data } = implicit else {
+            panic!("the watch arms: {implicit:?}");
+        };
+        assert!(
+            content.contains("default cap of 1200s applies"),
+            "the default bound is explicit: {content}"
+        );
+        assert_eq!(
+            data.expect("data payload")["defaultTimeout"],
+            json!(true),
+            "the payload marks the default"
+        );
+
+        let explicit = tool
+            .call(
+                json!({"command": "sleep 6", "description": "an explicit timeout", "timeoutSeconds": 7}),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, data } = explicit else {
+            panic!("the second watch arms: {explicit:?}");
+        };
+        assert!(
+            !content.contains("default cap"),
+            "an explicit timeout carries no default note: {content}"
+        );
+        assert_eq!(
+            data.expect("data payload")["defaultTimeout"],
+            json!(false),
+            "the payload marks the explicit timeout"
+        );
     }
 }

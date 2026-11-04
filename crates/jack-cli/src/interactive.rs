@@ -664,14 +664,29 @@ pub async fn run_interactive(
     //
     // The interactive idle loop is woken by the driver's own `Notify`, never by the channel, so the
     // sink is handed the same waker the registry fires below — one wake path, not two.
+    // #471: the session-long channel the sub-agent tree and the worktree moves already use. The
+    // monitor sink pushes its live watch count on it, because a monitor is deliberately not a
+    // `TaskRegistry` row and the renderer cannot derive the count from anything it can see. The
+    // channel is created here, before the sink, so the sink can hold a sender.
+    let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     let report_wake_for_monitor = Arc::clone(&report_wake);
-    let monitor_relay = Arc::new(crate::monitor_relay::MonitorRelay::new(
-        &config_home,
-        &plan.id,
-        reports_inbox.clone(),
-        Some(Arc::new(move || report_wake_for_monitor.notify_one())),
-    ));
-    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_relay)));
+    let monitor_count_tx = tree_tx.clone();
+    let monitor_relay = Arc::new(
+        crate::monitor_relay::MonitorRelay::new(
+            &config_home,
+            &plan.id,
+            reports_inbox.clone(),
+            Some(Arc::new(move || report_wake_for_monitor.notify_one())),
+        )
+        .with_on_change(Arc::new(move |count| {
+            let _ = monitor_count_tx.send(UiEvent::MonitorsChanged { count });
+        })),
+    );
+    // The relay is kept (not moved) so Ctrl-K can stop the watches it lists (#471). The `dyn`
+    // binding is the coercion site: `Arc::clone(&x)` would demand `&Arc<dyn MonitorSink>` as its
+    // argument, which `&Arc<MonitorRelay>` is not, so clone through the method instead.
+    let monitor_sink: Arc<dyn jack_tools::MonitorSink> = monitor_relay.clone();
+    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink)));
 
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
     // pool, and the dispatch gate. The launch's bypass value only silences `JACK_PERM_DENY`; the
@@ -693,8 +708,8 @@ pub async fn run_interactive(
     //
     // The one-line "where the session went" notice rides the session-long channel the sub-agent
     // tree uses (#371): the tool runs inside a turn the driver loop is awaiting, and the tool
-    // result itself must stay single-line (#186), so the announcement is its own event.
-    let (tree_tx, mut tree_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+    // result itself must stay single-line (#186), so the announcement is its own event. The
+    // channel itself is created above, beside the monitor sink that also sends on it (#471).
     let worktree_session = Arc::new(crate::worktree_tools::WorktreeSession::new());
     let announce: Option<crate::worktree_tools::Announce> = {
         let tx = tree_tx.clone();
@@ -1975,7 +1990,7 @@ pub async fn run_interactive(
                             // ones too, because that is what a user pressing it mid-turn means.
                             // The turn itself keeps running.
                             Some(InputEvent::StopAgents) => {
-                                stop_running_agents(&*ui, &tasks).await;
+                                stop_running_agents(&*ui, &tasks, &monitor_relay).await;
                             }
                             // #247: the permission dialog was answered — release the asking turn.
                             Some(InputEvent::PermissionResolved { decision }) => {
@@ -2256,7 +2271,7 @@ pub async fn run_interactive(
             // #371: Ctrl-K at the idle composer stops every live child — background children the
             // turn's interrupt keys never reach, and any foreground child left over.
             InputEvent::StopAgents => {
-                stop_running_agents(&*ui, &tasks).await;
+                stop_running_agents(&*ui, &tasks, &monitor_relay).await;
             }
             InputEvent::Quit => break,
             // #329: the input stream died. Record the cause and leave; the status is decided
@@ -2382,13 +2397,21 @@ fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
 /// killed that same child instantly. The stop chord now covers both kinds: it is the superset of
 /// Esc, and the harness spec is silent on which kind the chord is allowed to reach, so matching
 /// Esc's reach (which already stops foreground children) is the only defensible reading.
-async fn stop_running_agents(ui: &dyn Ui, tasks: &jack_core::TaskRegistry) {
+async fn stop_running_agents(
+    ui: &dyn Ui,
+    tasks: &jack_core::TaskRegistry,
+    monitors: &crate::monitor_relay::MonitorRelay,
+) {
     let mut stopped = 0usize;
     for entry in tasks.snapshot() {
         if entry.status.is_live() && tasks.cancel(&entry.id) {
             stopped += 1;
         }
     }
+    // #471: a live monitor is a live child too, and neither `tasks.cancel` nor the registry sees
+    // it (a monitor is deliberately not a row — see `monitor_relay`). Stopping it here is what
+    // lets the same key end a `while :` watcher, and the count is what the notice reports.
+    let monitors_stopped = monitors.stop_all();
     // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
     // blocked in. `tasks.cancel` alone therefore flipped a flag while a live `bash` child kept
     // running — the 09:02Z symptom was exactly that (`sleep 300` still alive after ^K twice).
@@ -2399,12 +2422,20 @@ async fn stop_running_agents(ui: &dyn Ui, tasks: &jack_core::TaskRegistry) {
     let killed = jack_tools::kill_live_children();
     #[cfg(not(unix))]
     let killed = 0usize;
-    let message = if stopped == 0 && killed == 0 {
+    let message = if stopped == 0 && killed == 0 && monitors_stopped == 0 {
         "no agents are running".to_string()
     } else if killed > 0 {
-        format!("stopped {stopped} agent(s), {killed} shell process group(s)")
+        let mut message = format!("stopped {stopped} agent(s), {killed} shell process group(s)");
+        if monitors_stopped > 0 {
+            message.push_str(&format!("; {monitors_stopped} live monitor(s) stopped"));
+        }
+        message
     } else {
-        format!("stopped {stopped} agent(s)")
+        let mut message = format!("stopped {stopped} agent(s)");
+        if monitors_stopped > 0 {
+            message.push_str(&format!("; {monitors_stopped} live monitor(s) stopped"));
+        }
+        message
     };
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,

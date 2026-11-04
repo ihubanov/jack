@@ -415,6 +415,15 @@ pub enum UiEvent {
         /// The turn that settled.
         turn: TurnId,
     },
+    /// #471: how many background monitors this session has live.
+    ///
+    /// Pushed by the runner from the monitor sink's own registry — a monitor is deliberately not a
+    /// `TaskRegistry` row (see `monitor_relay`), so the renderer has no other way to derive the
+    /// count. The status row appends it; `0` clears it, so an ordinary session's row is unchanged.
+    MonitorsChanged {
+        /// Live watches, session-wide.
+        count: usize,
+    },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
     /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
     /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits
