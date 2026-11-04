@@ -627,35 +627,55 @@ mod tests {
     /// The capture's whole point: output while the script is STILL RUNNING reaches the sink, and
     /// the terminal event follows it. A build that notified only on exit would show one event
     /// here, so this discriminates the two behaviours rather than asserting "events arrived".
+    ///
+    /// The script is held on a gate file the test creates, not on `sleep 1`. The sleep version
+    /// asserted the call returned within 500 ms and that FIRST landed within 900 ms — both
+    /// scheduler-timing claims, and !1103's test job reded this row (564.9 ms for the call) in
+    /// code the MR never touched. With the gate the script CANNOT exit until this test creates
+    /// the file, so "the call returned while the script was still running" and "FIRST arrived
+    /// before the exit" are control-flow facts. The remaining deadlines are liveness bounds on
+    /// a correct implementation, not a race against the script.
     #[tokio::test(flavor = "multi_thread")]
     async fn output_arrives_while_the_script_is_still_running() {
         let dir = temp_dir("stream");
         let (sink, events) = Recorder::new(dir.join("jobs"));
+        let gate = dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
         let tool = MonitorTool::new(Arc::new(sink))
             .with_sample_interval(Duration::from_millis(50))
             .with_confinement(false);
 
-        let started = Instant::now();
         let outcome = tool
             .call(
                 json!({
-                    "command": "echo FIRST; sleep 1; echo SECOND",
+                    "command": format!(
+                        "echo FIRST; while [ ! -e '{}' ]; do sleep 0.02; done; echo SECOND",
+                        gate.display()
+                    ),
                     "description": "stream two lines",
                 }),
                 &ctx(&dir),
             )
             .await;
-        // The tool call must return immediately: the script outlives it.
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the tool call blocked for {:?}",
-            started.elapsed()
-        );
         assert!(outcome.is_ok(), "the call should be accepted: {outcome:?}");
+        // The call returned with the gate still absent, so the script had not exited — it cannot,
+        // until this test creates the file below. A call that waited for the script could only
+        // have returned after the release, and nothing has released it.
+        assert!(
+            !gate.exists(),
+            "the tool call must return while the script is still gated"
+        );
+        let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
+        assert!(
+            !recorded.iter().any(MonitorEvent::is_terminal),
+            "the watch ended before its command did: {recorded:?}"
+        );
 
         // The first line must arrive BEFORE the script exits — that is the mid-stream window.
+        // The script is still gated, so a non-terminal FIRST is mid-stream by construction; the
+        // deadline only fails a sink that never receives it at all.
         let saw_first_early = {
-            let deadline = Instant::now() + Duration::from_millis(900);
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let found = events
                     .lock()
@@ -675,17 +695,20 @@ mod tests {
         };
         assert!(
             saw_first_early,
-            "no mid-stream notification reached the sink before the script exited: {:?}",
+            "no mid-stream notification reached the sink while the script was gated: {:?}",
             events.lock().map(|e| e.clone()).unwrap_or_default()
         );
+
+        // Release the script: it prints its last line and exits.
+        std::fs::write(&gate, b"go").expect("release the script");
 
         let recorder = Recorder::new(dir.clone()).0;
         let closed = recorder.wait_for_exit(&events, Duration::from_secs(10));
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
         assert!(closed, "no terminal event within 10s: {recorded:?}");
         // The contract is the sequence, not how many windows it took. The number of mid-stream
-        // windows is the sampler's phase — a 50 ms interval against a ~1 s gap can put FIRST in
-        // one window or in two — so the count is deliberately not asserted.
+        // windows is the sampler's phase — the two echoes can land in one window or in two — so
+        // the count is deliberately not asserted.
         let terminals = recorded.iter().filter(|event| event.is_terminal()).count();
         assert_eq!(terminals, 1, "one terminal event: {recorded:?}");
         // The sink appends in call order, so the LAST recorded event being the terminal one is

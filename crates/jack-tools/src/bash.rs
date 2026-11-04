@@ -1548,28 +1548,48 @@ mod tests {
 
     /// The flag is ACTED ON: the call returns before the command finishes, the session is told the
     /// job started and then that it finished, and the completion carries the output tail.
+    ///
+    /// "Returns early" is a control-flow fact, not a stopwatch reading: the script cannot exit
+    /// until this test creates `gate`, the same sentinel
+    /// `a_background_job_waits_for_its_process_tree_before_reporting` uses. A call that returned
+    /// while the gate is still absent did not wait for the command. The old `elapsed < 800ms`
+    /// bound measured only spawn latency, so a loaded runner could red it in code the MR never
+    /// touched while proving nothing the gate does not prove more strongly.
     #[tokio::test]
     async fn a_background_call_returns_early_and_reports_the_finished_job() {
         let (sinks, ctx) = recording_shells("early");
-        let started = Instant::now();
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let command = format!(
+            "until [ -e '{gate}' ]; do sleep 0.02; done; echo SHELL-TAIL-431",
+            gate = gate.display()
+        );
         let out = Bash::new()
             .call(
                 json!({
-                    "command": "sleep 1; echo SHELL-TAIL-431",
+                    "command": command,
                     "description": "slow job",
                     "run_in_background": true,
                 }),
                 &ctx,
             )
             .await;
-        let elapsed = started.elapsed();
         let content = match out {
             Outcome::Ok { content, .. } => content,
             other => panic!("expected the dispatch result, got {other:?}"),
         };
+        // The call returned with the gate still absent, so the script cannot have exited and
+        // nothing released it: the call did not wait for the background command.
         assert!(
-            elapsed < Duration::from_millis(800),
-            "the call waited {elapsed:?} for a background command; it must return at once"
+            !gate.exists(),
+            "the call released the gate itself; it waited for the background command"
+        );
+        // No completion may be reported while the script is gated. If one is, that is a product
+        // race (a completion announced before the command finished), not test timing.
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "a completion was reported while the background command was still gated"
         );
         // The job starts synchronously, so the started callback has fired by the time we look.
         let started_jobs = sinks.started.lock().unwrap().clone();
@@ -1578,7 +1598,7 @@ mod tests {
             content.contains(&started_jobs[0].id),
             "the dispatch result names the job id: {content}"
         );
-        assert_eq!(started_jobs[0].command, "sleep 1; echo SHELL-TAIL-431");
+        assert_eq!(started_jobs[0].command, command);
         assert!(
             started_jobs[0].output_path.exists(),
             "the job's output file exists at dispatch"
@@ -1588,7 +1608,10 @@ mod tests {
             "a background job records its process group so a targeted stop can signal it"
         );
 
-        // The monitor thread reports completion once the command exits.
+        // Release the script; only now can it exit. The monitor thread then reports the completion,
+        // and the tail it carries can only hold SHELL-TAIL-431 after the release — so a completion
+        // that arrived before the gate would fail the tail assertion below, not merely be slow.
+        std::fs::write(&gate, b"go").expect("release the background command");
         let deadline = Instant::now() + Duration::from_secs(15);
         while sinks.finished.lock().unwrap().is_empty() {
             assert!(
