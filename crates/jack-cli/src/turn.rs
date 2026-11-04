@@ -356,13 +356,23 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     }
                     Err(err) => eprintln!("error: team inbox: {err}"),
                 }
-                if prep.reports.is_empty() && prep.tasks.running() == 0 && prep.prompts.is_empty() {
+                // #467: a live monitor also holds this loop open. `tasks.running()` cannot see one
+                // — the sink deliberately registers nothing there — so without `monitors.count()`
+                // the run was declared over the instant its turn settled and the process exited,
+                // killing the script AND the "you will be woken when it exits" promise the tool
+                // result had just made. Bounded by the monitor's own `timeoutSeconds`.
+                if prep.reports.is_empty()
+                    && prep.tasks.running() == 0
+                    && prep.prompts.is_empty()
+                    && prep.monitors.count() == 0
+                {
                     break;
                 }
                 if prep.reports.is_empty() && prep.prompts.is_empty() {
-                    // A child still runs but has nothing to fold yet. `notify_one` leaves a
-                    // permit, so a report that landed between the check above and this wait
-                    // still wakes us immediately.
+                    // A child or a monitor still runs but has nothing to fold yet. `notify_one`
+                    // leaves a permit, so a report that landed between the check above and this
+                    // wait still wakes us immediately. A monitor deposit fires this same waker
+                    // (#467), so waiting here is never a wait on something that cannot wake us.
                     prep.relay_wake.notified().await;
                     continue;
                 }
@@ -999,6 +1009,11 @@ struct Prepared {
     /// an interactive steer uses; the driver keeps this handle to tell "an autonomous turn is
     /// owed" from "the run is over".
     prompts: jack_core::PromptQueue,
+    /// #467: monitors this session is still watching. `TaskRegistry::running()` is 0 for a live
+    /// monitor (it is deliberately not a registry entry — see `monitor_relay`'s module docs), so
+    /// without this the end-of-run predicate is false the instant the turn settles and `-p` exits,
+    /// killing the script and the wake the tool result just promised.
+    monitors: crate::monitor_relay::PendingMonitors,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -1115,12 +1130,33 @@ async fn prepare(
     // It sits AFTER the removal above, so `--disallowed-tools Monitor` still wins, and BEFORE
     // `ToolRuntime::new(set, …)` below, which takes `set` by value.
     //
+    // #467: `relay_wake` is created HERE, ahead of the monitor sink that needs it. The end-of-run
+    // wait reaches `relay_wake.notified()` whenever the report queue is empty — including the case
+    // where the ONLY reason it is still looping is a live monitor — so that wait must be woken by
+    // a monitor's deposit too, or holding for a watch would deadlock until `timeoutSeconds`.
+    // A child's completion still wakes it through `tasks.on_change` below; one wake, both producers.
+    let relay_wake = Arc::new(tokio::sync::Notify::new());
+
     // No registry on purpose: `-p`'s end-of-run wait loops while `TaskRegistry::running() > 0`
     // under an UNBOUNDED default deadline, so a registered monitor would hold the process open for
     // the script's whole life (up to `timeoutSeconds`). Windows still reach the lead because that
     // same loop drains the report channel, which is where this sink deposits them.
+    //
+    // #467: the sink DOES count what it is watching, and `-p` folds that count into its
+    // end-of-run predicate (`monitors:` on `Prepared`), so a live watch holds the process open for
+    // exactly as long as the monitor's own bounded lifetime — which is the promise the tool result
+    // makes. The waker is the same `relay_wake` the loop waits on, so a deposit interrupts that
+    // wait instead of being noticed only after it.
+    let monitors = crate::monitor_relay::PendingMonitors::new();
+    let monitor_wake = Arc::clone(&relay_wake);
     set.register(Arc::new(jack_tools::MonitorTool::new(Arc::new(
-        crate::monitor_relay::MonitorRelay::new(&config_home, &plan.id, channel.clone(), None),
+        crate::monitor_relay::MonitorRelay::new_counting(
+            &config_home,
+            &plan.id,
+            channel.clone(),
+            Some(Arc::new(move || monitor_wake.notify_one())),
+            monitors.clone(),
+        ),
     ))));
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
@@ -1336,7 +1372,9 @@ async fn prepare(
     // lives on the REGISTRY — the one decision point — not on the channel. The dispatcher deposits
     // the report and then finishes the entry, so this wake observes a non-empty queue. The permit
     // `notify_one` leaves behind closes the check-then-wait window in the driver loop.
-    let relay_wake = Arc::new(tokio::sync::Notify::new());
+    //
+    // #467: `relay_wake` is created earlier (next to the monitor sink) because that sink fires it
+    // too; this only ARMS the registry to fire the same one.
     // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
     // runner (which registers every child it starts).
     let tasks = jack_core::TaskRegistry::shared();
@@ -1515,6 +1553,7 @@ async fn prepare(
         prompts,
         tasks,
         relay_wake,
+        monitors,
     })
 }
 

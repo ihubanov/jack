@@ -29,12 +29,64 @@
 //! default deadline) hold the process open for the script's whole life, up to `timeoutSeconds`.
 //! A monitor is bounded by [`MonitorTool`]'s own `timeoutSeconds`, which is the control the
 //! capture documents.
+//!
+//! ## The pending count (#467)
+//!
+//! Because of that, `TaskRegistry::running()` is `0` for a live monitor, and `-p`'s end-of-run wait
+//! used to see "nothing to wait for" and exit the instant its turn settled — killing the script
+//! *and* the promise the tool result had just made ("You will be woken with its output as it
+//! prints, and once more when it exits"). A wake alone could not fix that: the loop never reaches
+//! its wait if the predicate is already false.
+//!
+//! So the sink also counts what it is watching: [`PendingMonitors`] goes up in
+//! [`MonitorSink::started`] and down on the event that carries an exit. `-p` folds that count into
+//! its end-of-run predicate. Unlike a registry entry it is not a stop handle — it is a *liveness*
+//! fact, and it is bounded by the same `timeoutSeconds` the capture already documents: `started`
+//! fires only after a successful spawn, and every sampler path ends in an event whose `exit` is
+//! `Some`, so the count returns to zero on its own.
+
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_tools::{MonitorEvent, MonitorJob, MonitorSink};
+
+/// How many monitors this session is still watching (#467).
+///
+/// Shared by the sink that increments it and the driver whose end-of-run predicate reads it, which
+/// is why it is a handle and not a field. See the module docs for why this is not a registry entry.
+#[derive(Clone, Debug, Default)]
+pub struct PendingMonitors(Arc<AtomicUsize>);
+
+impl PendingMonitors {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Monitors still running. `0` means nothing here is holding the driver open.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn started(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrement, saturating: a terminal event for a job whose `started` was never seen (a sink
+    /// constructed mid-flight, as every test below does) must not wrap to `usize::MAX` and hold the
+    /// driver open forever.
+    fn finished(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
 
 /// How one monitor event reads to the lead once it is folded into its context.
 ///
@@ -68,6 +120,9 @@ pub struct MonitorRelay {
     /// The driver's own waker, fired after each deposit. `None` means the driver polls (or relays
     /// only when its turn settles), so there is nothing to wake.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// #467: what this session is still watching, so a driver whose predicate is otherwise "nothing
+    /// is running" can see a live monitor. Counted here, not registered on `TaskRegistry`.
+    pending: PendingMonitors,
 }
 
 impl std::fmt::Debug for MonitorRelay {
@@ -75,6 +130,7 @@ impl std::fmt::Debug for MonitorRelay {
         f.debug_struct("MonitorRelay")
             .field("dir", &self.dir)
             .field("wakes", &self.wake.is_some())
+            .field("pending", &self.pending.count())
             .finish_non_exhaustive()
     }
 }
@@ -92,10 +148,33 @@ impl MonitorRelay {
         reports: NotificationChannel,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        Self::new_counting(
+            config_home,
+            session_id,
+            reports,
+            wake,
+            PendingMonitors::new(),
+        )
+    }
+
+    /// The same sink, sharing a [`PendingMonitors`] the caller also reads.
+    ///
+    /// `-p` uses this: it hands one handle to the sink and folds [`PendingMonitors::count`] into
+    /// its end-of-run predicate, so a live watch holds the process open (#467). The interactive
+    /// driver passes the waker instead and needs no count.
+    #[must_use]
+    pub fn new_counting(
+        config_home: &std::path::Path,
+        session_id: &str,
+        reports: NotificationChannel,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        pending: PendingMonitors,
+    ) -> Self {
         Self {
             dir: jack_tools::session_output_dir(config_home, session_id),
             reports,
             wake,
+            pending,
         }
     }
 }
@@ -107,7 +186,9 @@ impl MonitorSink for MonitorRelay {
 
     fn started(&self, _job: MonitorJob) {
         // Nothing to wake: nothing has printed yet, and the tool result already tells the lead the
-        // job started (with its id and log path).
+        // job started (with its id and log path). But this IS the moment a watch becomes live, and
+        // a driver that would otherwise exit now has something to hold for (#467).
+        self.pending.started();
     }
 
     fn event(&self, event: MonitorEvent) {
@@ -120,6 +201,11 @@ impl MonitorSink for MonitorRelay {
             // while the script was still printing.
             terminal: event.exit.is_some(),
         });
+        // #467: the watch stops holding the driver the moment its exit is known. Done BEFORE the
+        // wake so a driver woken here re-checks its predicate and correctly sees nothing left.
+        if event.exit.is_some() {
+            self.pending.finished();
+        }
         // Deposited FIRST, woken SECOND: the driver's wake must observe a non-empty queue, or the
         // relay turn it starts would find nothing to narrate.
         if let Some(wake) = &self.wake {
@@ -289,5 +375,97 @@ mod tests {
             None,
         );
         assert_eq!(relay.output_dir(), PathBuf::from("/cfg/monitor/sess-1"));
+    }
+
+    /// #467: a watch that has started HOLDS the driver, and the event carrying its exit RELEASES
+    /// it. This is the predicate `-p`'s end-of-run wait reads; if the count never rose, `-p` would
+    /// exit the instant its turn settled and kill the script it had just promised to watch (the
+    /// defect this issue was split out for). The release half matters just as much: a count that
+    /// never fell would hold `-p` open until `timeoutSeconds` on every monitor, which is the
+    /// unbounded hold the registry-avoidance exists to prevent.
+    #[test]
+    fn a_live_watch_holds_the_driver_and_its_exit_releases_it() {
+        let pending = PendingMonitors::new();
+        assert_eq!(pending.count(), 0, "nothing is watched before a start");
+        let relay = MonitorRelay::new_counting(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+            pending.clone(),
+        );
+        relay.started(MonitorJob {
+            id: "monitor-1".to_string(),
+            description: "watch the pipeline".to_string(),
+            command: "until false; do sleep 1; done".to_string(),
+            output_path: PathBuf::from("/tmp/jobs/monitor-1.log"),
+            timeout_secs: 60,
+        });
+        assert_eq!(pending.count(), 1, "a started watch holds the driver");
+
+        // A mid-stream window is progress, not an ending — it must NOT release the hold (#463).
+        relay.event(event("watch the pipeline", "sample one\n", None));
+        assert_eq!(
+            pending.count(),
+            1,
+            "a mid-stream window must not end the watch"
+        );
+
+        relay.event(event(
+            "watch the pipeline",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        assert_eq!(pending.count(), 0, "the exit releases the driver");
+    }
+
+    /// Two watches are counted independently: one ending does not release the other.
+    #[test]
+    fn one_watch_ending_does_not_release_another() {
+        let pending = PendingMonitors::new();
+        let relay = MonitorRelay::new_counting(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+            pending.clone(),
+        );
+        for id in ["monitor-1", "monitor-2"] {
+            relay.started(MonitorJob {
+                id: id.to_string(),
+                description: "watch".to_string(),
+                command: "sleep 1".to_string(),
+                output_path: PathBuf::from("/tmp/jobs/log"),
+                timeout_secs: 60,
+            });
+        }
+        assert_eq!(pending.count(), 2);
+        relay.event(event(
+            "watch",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        assert_eq!(pending.count(), 1, "the other watch still holds the driver");
+    }
+
+    /// A terminal event with no matching `started` saturates at zero instead of wrapping to
+    /// `usize::MAX` — that would hold `-p` open forever, the one unbounded failure this design
+    /// must not have.
+    #[test]
+    fn a_finish_without_a_start_cannot_wrap_the_count() {
+        let pending = PendingMonitors::new();
+        let relay = MonitorRelay::new_counting(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+            pending.clone(),
+        );
+        relay.event(event(
+            "watch",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        assert_eq!(pending.count(), 0, "the count saturates, it never wraps");
     }
 }

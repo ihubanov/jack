@@ -166,6 +166,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
         },
         {
@@ -243,6 +247,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/interactive_startup.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
