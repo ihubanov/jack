@@ -694,7 +694,7 @@ fn substitution_bodies(command: &str) -> Vec<String> {
                 }
                 j += 1;
             }
-            if depth == 0 && j >= start + 1 {
+            if depth == 0 && j > start {
                 bodies.push(chars[start..j - 1].iter().collect());
             }
             i = j;
