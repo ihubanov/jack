@@ -1889,6 +1889,16 @@ pub async fn run_interactive(
                                 // as `Cancelled`, never `Completed`, and the child's report prose
                                 // says `cancelled`.
                                 cancel_foreground_tasks(&tasks);
+                                // #435: the lead's OWN foreground command is not a registry entry,
+                                // so `cancel_foreground_tasks` above cannot reach it — and
+                                // `bash::run` blocks its thread in a `try_wait` poll, so dropping
+                                // the tool future cannot reach it either. Until this, a plain
+                                // turn's long command kept running and the turn could only be
+                                // stopped with SIGTERM. Signal only FOREGROUND groups: a
+                                // `run_in_background` job (#371) and a `Monitor` script (#431)
+                                // are detached deliberately and must survive the keystroke.
+                                #[cfg(unix)]
+                                jack_tools::kill_foreground_children();
                                 break None
                             }
                             // #371: Ctrl-K stops every live child of this session — foreground

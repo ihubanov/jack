@@ -602,6 +602,47 @@ pub fn kill_live_children() -> usize {
     pids.len()
 }
 
+/// The process groups of FOREGROUND `Bash` calls still running (#435).
+///
+/// Kept apart from [`live_groups`] because the two callers want different scopes. The exit path
+/// must take everything down; the keyboard's `Esc` must stop the command the operator is waiting
+/// on and nothing else — a `run_in_background` job is detached by design (#371) and a `Monitor`
+/// script is meant to outlive the turn that started it.
+///
+/// Before this, `Esc` reused the exit-path killer and reached it only when a *subagent* had been
+/// cancelled, so a plain turn's own long command was never signalled: `run` blocks its thread in a
+/// `try_wait` poll, so dropping the tool future could not reach it either, and the command
+/// outlived the interrupt (#435).
+#[cfg(unix)]
+fn foreground_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
+    static FORE: OnceLock<Mutex<std::collections::BTreeSet<u32>>> = OnceLock::new();
+    FORE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// #435: SIGKILL every FOREGROUND shell group, returning how many were signalled.
+///
+/// This is the keyboard's stop, not the exit path's: it is scoped to commands a caller is
+/// synchronously waiting on, so `Esc` can never silently cancel detached background work.
+#[cfg(unix)]
+pub fn kill_foreground_children() -> usize {
+    let pids: Vec<u32> = foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    for pid in &pids {
+        kill_group(*pid);
+    }
+    pids.len()
+}
+
+/// #435: a process group cannot be addressed on Windows, so there is nothing to signal.
+#[cfg(not(unix))]
+pub fn kill_foreground_children() -> usize {
+    0
+}
+
 /// #431: SIGKILL ONE background shell's whole process group, named by the group id its
 /// [`ShellJob`](crate::ShellJob) carried at start. This is the targeted stop behind `TaskStop`:
 /// every other job keeps running. Best-effort — an already-reaped group is not an error.
@@ -837,6 +878,14 @@ fn run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(group);
+    // #435: a foreground call is also tracked in its OWN table, which is what the keyboard's
+    // `Esc` signals. The call below blocks this thread inside the wait loop, so an interrupt
+    // cannot reach it by dropping the tool future — the group must be signalled from outside.
+    #[cfg(unix)]
+    foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
 
     // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
     let mut out = child.stdout.take().expect("stdout piped");
@@ -951,6 +1000,13 @@ fn run(
     drop((t_out, t_err));
     #[cfg(unix)]
     live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+    // #435: the call is no longer waiting on this group, so `Esc` must not signal it afterwards —
+    // an untracked-then-killed later would be a group id the OS may have reused.
+    #[cfg(unix)]
+    foreground_groups()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&group);

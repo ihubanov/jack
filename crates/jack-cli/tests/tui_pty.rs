@@ -10913,3 +10913,110 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
     );
     sess.quit();
 }
+
+/// GATE 83 (#435) — `Esc` must stop a turn that is blocked in a FOREGROUND tool call.
+///
+/// THE row: a `Bash` command that runs for minutes, and only SIGTERM stopped Jack. `bash::run`
+/// blocks its thread in a `try_wait` poll, so dropping the tool future can never reach it — and
+/// the interrupt arm signalled shell groups only when a *subagent* had been cancelled, so a plain
+/// turn's own command was never signalled at all.
+///
+/// The assertions are the operator-visible contract, in the order the operator meets them: the
+/// cancelled turn is COMMITTED (T-45), the command's process group is GONE — measured on the pid
+/// the shell wrote for itself, not inferred from the screen — and the composer takes the next
+/// submission.
+#[test]
+fn gate83_esc_stops_a_turn_blocked_in_a_foreground_command() {
+    let _serial = pty_lock();
+    let home = private_home("435-esc-tool-wait");
+    let shell_pid_file = home.join("fg-shell.pid");
+    // `$$` is the group leader by construction: `bash.rs` spawns every shell with
+    // `process_group(0)`, so the group the interrupt signals IS this pid's group. `sleep 300`
+    // cannot end on its own inside this gate, so a live pid means the interrupt never reached it.
+    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call-435",
+                "Bash",
+                &serde_json::json!({ "command": command }).to_string(),
+            )),
+            GatewayReply::now(text_turn_body("The long command finished.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "run the long command and wait for it");
+
+    // The command must be OBSERVABLY running before Esc, or the gate measures nothing. Waiting on
+    // the pid the shell wrote also proves the turn is past `turn_active` (the driver sets it
+    // before spawning the turn thread), so a single Esc is enough — no re-drive loop.
+    let read_pid = || -> Option<i32> {
+        std::fs::read_to_string(&shell_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|p| *p > 1)
+    };
+    await_or_block!(
+        sess.wait_until(|_| read_pid().is_some()),
+        "the foreground command never started, so there was nothing to interrupt; lead \
+         requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+    let child_pid = read_pid().expect("foreground shell pid");
+    // SAFETY: signal 0 probes liveness only.
+    assert!(
+        unsafe { libc::kill(child_pid, 0) } == 0,
+        "the foreground shell (pid {child_pid}) was already gone at Esc — nothing to bind"
+    );
+
+    sess.send(&[0x1b]); // Esc
+
+    // (1) The turn is COMMITTED as cancelled (T-45), not silently dropped.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "Esc did not cancel a turn blocked in a foreground command (#435):\n{}",
+        sess.grid_text()
+    );
+
+    // (2) The command is GONE. This is the assertion that reds without the fix: before it the
+    //     turn was abandoned on screen while the process kept running, which is exactly why the
+    //     operator had to SIGTERM Jack.
+    let gone = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if process_is_gone(child_pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    assert!(
+        gone,
+        "the foreground command (pid {child_pid}) SURVIVED the Esc (#435) — the turn was \
+         abandoned but its command kept running, which is what forced the operator to SIGTERM \
+         Jack.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // (3) The composer takes the next submission: the session is usable again.
+    std::thread::sleep(Duration::from_millis(150));
+    for b in b"AFTER435" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("AFTER435")),
+        "the session stopped accepting input after interrupting a tool wait; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "the session EXITED on Esc — cancelling a turn must not exit"
+    );
+    sess.quit();
+}
