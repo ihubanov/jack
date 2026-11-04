@@ -7513,8 +7513,14 @@ fn accept_306_status_question_is_answered_mid_run() {
 
 /// #306 S2 (note 15455) — a child that stops making progress is FLAGGED as stalled and is never
 /// auto-cancelled. `JACK_STALL_SECS=2`; the child's final reply is held well past that.
+///
+/// #331: this row was `#[ignore]`d for two reasons, and both were in the row itself rather than in
+/// the product. (1) It waited for `"no activity for"` — a phrase no source file emits, so the wait
+/// could never match however well the watcher worked; the notice's real text is
+/// `teammate <id> stalled [cause=…]`. (2) It set a 2s budget against a watcher that polled on a
+/// fixed 15s cadence, so the flag could not be produced inside the test's window even with the
+/// right needle. [`crate::stall_watch::poll_for`] now clamps the cadence to the smaller budget.
 #[test]
-#[ignore = "no stalled notice after >2 s of child inactivity — tracker #331 (#306 S2)"]
 fn accept_306_stalled_child_is_flagged_not_cancelled() {
     let _serial = pty_lock();
     let held = Duration::from_secs(10);
@@ -7555,7 +7561,10 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
     );
     submit(&sess, "survey the parser and watch CI");
 
-    let flagged = sess.wait_until(|s| s.grid_text().contains("no activity for"));
+    // #331: the watcher's real notice text, and the TUI renders a `UiEvent::Notice` as
+    // `[note] <message>` (crates/jack-tui/src/tui.rs:5333). Grep for the part the watcher always
+    // emits — the word plus the cause label — not for a phrase that never existed.
+    let flagged = sess.wait_until(|s| s.grid_text().contains("stalled [cause="));
     let (served_a, served_b) = {
         let log = log.lock().unwrap();
         (log.child_served("child-a"), log.child_served("child-b"))
