@@ -36,7 +36,7 @@
 //! [`crate::Provider`] and the agent configuration, so no adapter or caller has to thread it
 //! through. Installation is once, at startup, before any turn runs.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A sink for Jack's `[DEBUG]` lines ([`log`]).
 ///
@@ -52,6 +52,49 @@ pub trait DebugSink: Send + Sync {
 }
 
 static SINK: OnceLock<Arc<dyn DebugSink>> = OnceLock::new();
+
+/// The **first** write failure the installed sink reported (#473), held so a live renderer can
+/// say the debug log has stopped writing instead of leaving a silent file behind.
+///
+/// The sink still swallows its I/O error — a diagnostic must never fail a turn — but silence is
+/// not a diagnosis: with the sink's old contract an ENOSPC/EACCES/ENOENT made `--debug` go quiet
+/// for the rest of the session, indistinguishable from a hung turn. Only the first failure is
+/// kept (a full disk would otherwise repeat once per line) and taking it clears the latch, so a
+/// driver reports it once.
+static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Latch `error` unless a failure is already held. Returns whether this call latched it.
+fn latch_first(slot: &Mutex<Option<String>>, error: String) -> bool {
+    let mut held = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_none() {
+        *held = Some(error);
+        true
+    } else {
+        false
+    }
+}
+
+/// Record a sink write failure, keeping only the first one this process saw (#473).
+///
+/// Returns `true` when this call latched the failure (the first), so a sink can also write its
+/// one-time breadcrumb beside the log. Never fails or blocks the caller.
+pub fn note_write_failure(error: impl Into<String>) -> bool {
+    latch_first(&FAILURE, error.into())
+}
+
+/// Take the latched sink write failure, if the debug log has stopped writing (#473).
+///
+/// `None` when every write has succeeded (or when a previous call already took the first
+/// failure). A renderer calls this at a turn boundary and shows the reason once.
+#[must_use]
+pub fn take_write_failure() -> Option<String> {
+    FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
 
 /// Install the process-wide debug sink.
 ///
@@ -93,6 +136,22 @@ mod tests {
         fn log(&self, message: &str) {
             self.0.lock().unwrap().push(message.to_string());
         }
+    }
+
+    #[test]
+    fn a_write_failure_is_latched_once_and_only_the_first_is_kept() {
+        // #473: a sink that stops writing must be able to say WHY, once. The second failure does
+        // not replace the first — otherwise a full disk would overwrite the cause on every line.
+        let slot = Mutex::new(None);
+        assert!(latch_first(
+            &slot,
+            "first: No space left on device".to_string()
+        ));
+        assert!(!latch_first(&slot, "second: ignored".to_string()));
+        assert_eq!(
+            slot.lock().unwrap().as_deref(),
+            Some("first: No space left on device")
+        );
     }
 
     #[test]

@@ -80,6 +80,12 @@ pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
 /// first-wins), a write failure is dropped, and each record is line-flushed by [`line`] before
 /// `log` returns — a debug log must never red a turn, and an in-memory buffer must never hide the
 /// lines it exists to show.
+///
+/// **A dropped write is not a silent one (#473):** the first failure is latched in the registry
+/// ([`jack_provider::debug::note_write_failure`]) and a one-time breadcrumb is written beside the
+/// log ([`failure_path`]). Before this, an ENOSPC/EACCES/ENOENT made `--debug` go quiet for the
+/// rest of the session with no evidence at all — the 2026-11-04 dogfood silence looked exactly
+/// like a hung turn.
 pub struct FileSink(PathBuf);
 
 impl FileSink {
@@ -92,15 +98,56 @@ impl FileSink {
 
 impl jack_provider::debug::DebugSink for FileSink {
     fn log(&self, message: &str) {
-        let _ = line(&self.0, message);
+        if let Err(err) = line(&self.0, message) {
+            // The turn is never failed and the line is still dropped, but the reason is kept for
+            // the driver's one-time notice and written once beside the log.
+            let detail = format!("{}: {err}", self.0.display());
+            if jack_provider::debug::note_write_failure(detail.clone()) {
+                let _ = line(
+                    &failure_path(&self.0),
+                    &format!("debug log is NOT being written: {detail}"),
+                );
+            }
+        }
     }
+}
+
+/// Where a failed sink leaves its one-time breadcrumb: beside the log it could not write
+/// (`<log>.error`). Best-effort — if the directory or filesystem itself is unavailable the
+/// breadcrumb write fails too, and the registry latch is then the only signal.
+#[must_use]
+pub fn failure_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".error");
+    PathBuf::from(name)
+}
+
+/// The interactive driver's one plain-language notice for a sink that has stopped writing (#473).
+///
+/// `None` when every debug write has succeeded, or when a previous turn already reported the
+/// first failure. Taking it clears the latch, so a session shows the cause once.
+///
+/// Gated with its only caller (the interactive driver): a default build has no renderer to say
+/// it on, and CI's `-D warnings` rejects the unused helper there.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn write_failure_notice() -> Option<String> {
+    jack_provider::debug::take_write_failure().map(|err| {
+        format!("the --debug log is NOT being written ({err}) — diagnostic lines are being dropped")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use jack_provider::debug::DebugSink;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The failed-write latch is process-wide, so the two tests that drive a real sink failure
+    /// must not race each other for "the first failure" — which one wins would decide whether
+    /// the breadcrumb is written.
+    static FAILED_WRITE_TESTS: Mutex<()> = Mutex::new(());
 
     /// A unique scratch dir under the system temp dir (no `tempfile` dep).
     fn scratch(name: &str) -> PathBuf {
@@ -191,9 +238,45 @@ mod tests {
     fn file_sink_swallows_a_write_failure() {
         // NEVER FATAL (#292): an unwritable destination must not panic or fail the caller — the
         // sink's own `log` returns `()`, and the error is dropped.
+        let _serial = FAILED_WRITE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = scratch("fatal");
         let path = dir.join("no-such-subdir").join("x.log");
         FileSink::new(path).log("dropped, not fatal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_write_failure_leaves_a_breadcrumb_beside_the_log() {
+        // #473: never silent. A sink whose destination stops accepting writes must leave the
+        // reason on disk, beside the log — this is the difference between "the turn hung" and
+        // "the disk refused the line", which the 2026-11-04 dogfood silence could not tell apart.
+        //
+        // A DIRECTORY at the log path makes the append open fail (EISDIR) while its parent stays
+        // writable, so the breadcrumb has somewhere real to land.
+        let _serial = FAILED_WRITE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Start from "no failure seen": the latch is process-wide and an earlier test may have
+        // latched one, in which case this write would (correctly) not write a second breadcrumb.
+        let _ = jack_provider::debug::take_write_failure();
+        let dir = scratch("breadcrumb");
+        let path = dir.join("x.log");
+        std::fs::create_dir_all(&path).unwrap();
+        FileSink::new(path.clone()).log("dropped");
+
+        let crumb = failure_path(&path);
+        let body = std::fs::read_to_string(&crumb).unwrap_or_else(|e| {
+            panic!(
+                "a failed sink write must leave a breadcrumb at {}: {e}",
+                crumb.display()
+            )
+        });
+        assert!(
+            body.contains("x.log") && body.contains("NOT being written"),
+            "the breadcrumb must name the log and the failure: {body:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

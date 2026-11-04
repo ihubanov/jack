@@ -2023,6 +2023,18 @@ pub async fn run_interactive(
                     }
                 };
                 turn_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                // #473: a --debug sink that has stopped writing is said ONCE, here at the turn
+                // boundary. The sink swallows its own I/O error (a diagnostic must never fail a
+                // turn), so without this the log simply went silent mid-session — the 2026-11-04
+                // dogfood silence was indistinguishable from a hung turn. The latch is taken so
+                // the rest of the session stays quiet.
+                if let Some(notice) = crate::debug::write_failure_notice() {
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Warn,
+                        message: notice,
+                    })
+                    .await;
+                }
                 // #232: close the file-edit turn — scan the tracked files for changes the edit
                 // tools did not make (a shell `sed`, `git checkout`) and flag them untracked. The
                 // external working-tree scan is DEFERRED to after the session write (below): it
