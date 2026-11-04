@@ -2062,16 +2062,20 @@ fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
                 }
                 (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
                     judge_debug(&format!(
-                        "the running managed Ollama (pid {pid}) was not launched with {}={}; \
-                         restarting it through {}",
+                        "the running managed Ollama (pid {pid}) was not launched with the planned \
+                         CPU backend and cost knobs ({}={}, {}={}, {}={}); restarting it through {}",
                         judge_server::OLLAMA_LLM_LIBRARY_ENV,
                         judge_server::OLLAMA_CPU_LIBRARY,
+                        judge_server::OLLAMA_KEEP_ALIVE_ENV,
+                        judge_server::OLLAMA_KEEP_ALIVE,
+                        judge_server::LLAMA_ARG_THREADS_ENV,
+                        judge_server::JUDGE_THREADS,
                         judge_server::OLLAMA_START_PATH
                     ));
                     restart_adopted_ollama(addr, pid, starttime)?;
                     judge_debug(
-                        "managed Ollama restarted with the planned CPU backend; the node will be \
-                         restarted once so SAGE builds its judge",
+                        "managed Ollama restarted with the planned CPU backend and cost knobs; the \
+                         node will be restarted once so SAGE builds its judge",
                     );
                     return Ok(true);
                 }
@@ -3613,9 +3617,19 @@ fn start_locked(home: &Path) -> Result<(), String> {
 /// p50 11.9 s. The split is flipped: the embedder keeps the card and SAGE's managed judge runs on
 /// the CPU. `OLLAMA_LLM_LIBRARY=cpu` is the bundled Ollama's own documented knob for that
 /// ([`judge_server::OLLAMA_LLM_LIBRARY_ENV`]); it is carried by the node and inherited by the
-/// managed Ollama (`internal/ollamad.childEnv` preserves it). Nothing else on the node is pinned,
-/// so SAGE's managed reranker is untouched. With the gate off the variable is REMOVED, so a launch
-/// environment cannot pin a CPU judge behind Jack's back.
+/// managed Ollama (`internal/ollamad.childEnv` preserves it). With the gate off the variable is
+/// REMOVED, so a launch environment cannot pin a CPU judge behind Jack's back.
+///
+/// #474 — the CPU judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only
+/// what the node passes down to them. Two knobs, verified in the sources that read them:
+/// `OLLAMA_KEEP_ALIVE=30m` (Ollama's server default would unload the ~1 GB judge after 5m, and
+/// SAGE's judge request carries no keep_alive) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
+/// `-t`, inherited by Ollama's `llama-server`; Ollama has no thread env of its own). Both live in
+/// `apply_judge_env` because they belong to the judge, not the embedder, and neither is set with
+/// the gate off, so an operator's own values are inherited untouched. `LLAMA_ARG_THREADS` is a
+/// node-environment knob, so a SAGE-managed reranker that THIS node spawns (a llama.cpp sidecar,
+/// `internal/rerankd`) also inherits the cap; a reranker already running as the device's shared
+/// sidecar keeps the environment it was launched with.
 fn apply_judge_env(cmd: &mut Command, enabled: bool) {
     if enabled {
         cmd.env(
@@ -3625,6 +3639,14 @@ fn apply_judge_env(cmd: &mut Command, enabled: bool) {
         .env(
             judge_server::OLLAMA_LLM_LIBRARY_ENV,
             judge_server::OLLAMA_CPU_LIBRARY,
+        )
+        .env(
+            judge_server::OLLAMA_KEEP_ALIVE_ENV,
+            judge_server::OLLAMA_KEEP_ALIVE,
+        )
+        .env(
+            judge_server::LLAMA_ARG_THREADS_ENV,
+            judge_server::JUDGE_THREADS,
         );
     } else {
         cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV)
@@ -3921,6 +3943,36 @@ mod tests {
         assert!(
             off.get_envs().all(|(k, value)| k != pin || value.is_none()),
             "with the gate off the CPU pin is removed, not inherited"
+        );
+    }
+
+    /// #474: the managed judge's cost knobs ride the same node environment as the CPU pin. Their
+    /// names are the ones the runtime reads (Ollama's `envconfig`, llama.cpp's `arg.cpp`), and the
+    /// gate-off arm sets neither, so an operator's own values are inherited untouched.
+    #[test]
+    fn the_managed_judge_carries_its_keep_alive_and_thread_cap() {
+        let mut on = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut on, true);
+        assert_eq!(
+            env_of(&on, judge_server::OLLAMA_KEEP_ALIVE_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::OLLAMA_KEEP_ALIVE))
+        );
+        assert_eq!(
+            env_of(&on, judge_server::LLAMA_ARG_THREADS_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::JUDGE_THREADS))
+        );
+        assert_eq!(judge_server::OLLAMA_KEEP_ALIVE, "30m");
+        assert_eq!(judge_server::JUDGE_THREADS, "4");
+
+        let mut off = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut off, false);
+        assert!(
+            env_of(&off, judge_server::OLLAMA_KEEP_ALIVE_ENV).is_none(),
+            "the gate-off arm must not force a keep-alive on the managed runtime"
+        );
+        assert!(
+            env_of(&off, judge_server::LLAMA_ARG_THREADS_ENV).is_none(),
+            "the gate-off arm must not force a thread cap on the managed runtime"
         );
     }
 

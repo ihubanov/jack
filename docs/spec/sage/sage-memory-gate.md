@@ -27,10 +27,13 @@ default: tasks never reach the judge and lifecycle noise is filtered before writ
 The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
 disables it per device. When it is on, Jack:
 
-1. boots the node with **one** env value, `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16`, and
+1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16`,
+   the CPU placement pin `OLLAMA_LLM_LIBRARY=cpu` (#452), and the cost pair
+   `OLLAMA_KEEP_ALIVE=30m` + `LLAMA_ARG_THREADS=4` (#474, §2.1), and
    removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
-   prefer a judge *service* over its managed judge). With the switch off, all three are removed,
-   so a launch environment cannot enable the gate behind Jack's back;
+   prefer a judge *service* over its managed judge). With the switch off the model name and the
+   CPU pin are removed and the cost pair is not set, so a launch environment cannot enable the
+   gate behind Jack's back;
 2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting the dashboard SPA's
    **browser shape only** — `Origin` equal to the request authority plus
    `Sec-Fetch-Site: same-origin` — and **no agent identity**. The node rejects any request
@@ -53,7 +56,7 @@ disables it per device. When it is on, Jack:
    **verified** before it is trusted: SAGE's `start-ollama` *adopts* a healthy loopback API, so an
    engine orphaned by an earlier boot keeps the environment it was launched with. Jack reads the
    pid SAGE recorded (`<SAGE_HOME>/ollamad.pid`) and that process's own environment; only
-   `OLLAMA_LLM_LIBRARY=cpu` matches the plan (#452). On a mismatch Jack stops that process
+   `OLLAMA_LLM_LIBRARY=cpu` **and** the two cost knobs below match the plan (#452, #474). On a mismatch Jack stops that process
    (SIGTERM to its group, then the pid, with the recorded start time guarding a recycled pid) and
    calls `start-ollama` again, whose replacement inherits the node's CPU pin; the node is then
    restarted once as above. A missing pid record or an unreadable environment is reported
@@ -67,6 +70,36 @@ disables it per device. When it is on, Jack:
    itself and never assumes the env it supplied took effect. The node's verdict is merged into the
    sentinel under `judge` as `{mode: "managed-ollama", model, enabled, runtime}` — a report, never
    a pid.
+
+### 2.1 The CPU judge's cost (#474)
+
+The judge runs on the CPU (#452), so its reloads and its thread fan-out are the cost the operator
+sees. Jack tunes the managed Ollama through the node environment only; SAGE still owns the engine,
+the model and every restart.
+
+* `OLLAMA_KEEP_ALIVE=30m` — Ollama's server default is 5m (`envconfig/config.go`,
+  `server/sched.go:518`), and SAGE's judge request (`internal/hunch/local.go`,
+  `/v1/chat/completions`) carries no `keep_alive`, so the server default decides. At 5m a judged
+  write more than five minutes after the last one re-reads the ~1 GB model. SAGE's managed child
+  preserves this name (`internal/ollamad.childEnv` scrubs only `SAGE_*` and `OLLAMA_HOST/MODELS/
+  NO_CLOUD`).
+* `LLAMA_ARG_THREADS=4` — Ollama v0.31.1 has **no** thread environment variable; the runner is
+  llama.cpp, whose argument parser maps `LLAMA_ARG_THREADS` to `--threads`
+  (`common/arg.cpp`), and `llm/llama_server.go` starts the runner with `cmd.Env = os.Environ()`.
+  The cap therefore reaches the runner without patching SAGE or the model.
+
+Neither is set when the gate is off, so an operator's own values are inherited untouched, and an
+adopted engine that predates them reads as a mismatch and is restarted through SAGE's own
+`start-ollama` route (§2 step 4).
+
+Scope of the thread cap: `LLAMA_ARG_THREADS` lives on the node environment, and SAGE's managed
+reranker is another llama.cpp sidecar spawned from that environment (`internal/rerankd`). A
+reranker **newly spawned by this node** therefore also inherits the four-thread cap; a reranker
+already running as the device's shared sidecar keeps its own launch environment. The cap was
+chosen against that side effect, not only the judge: on the SAGE-pinned reranker GGUF with SAGE's
+20-document `/v1/rerank` request, four threads answered p50 1.53 s / p95 1.58 s (inside the
+default `SAGE_RERANK_TIMEOUT_MS=2000`), while two threads reached p95 2.85 s and would fall back
+to RRF.
 
 Every step of this setup is witnessed (#447). Successful steps log `jack-judge: …` in `--debug`
 (the status read, the install/start calls, the restart); a **failure** is loud on stderr, in

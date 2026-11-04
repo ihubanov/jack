@@ -56,7 +56,7 @@ ollama_pidfile = os.environ.get("JUDGE_TEST_OLLAMA_PIDFILE", "")
 
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
     for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
-              "OLLAMA_LLM_LIBRARY"):
+              "OLLAMA_LLM_LIBRARY", "OLLAMA_KEEP_ALIVE", "LLAMA_ARG_THREADS"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
     f.write("boot\n")
 
@@ -609,6 +609,15 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
             .any(|l| l.starts_with("SAGE_HUNCH_INCLUDE_DOMAINS=")
                 && l != "SAGE_HUNCH_INCLUDE_DOMAINS="),
         "the managed judge is unscoped; a service scope must not leak; node env:\n{node_env}"
+    );
+    // #474: the CPU judge's cost knobs are on the node, so SAGE's managed child inherits them.
+    assert!(
+        node_env.lines().any(|l| l == "OLLAMA_KEEP_ALIVE=30m"),
+        "the managed judge must keep its model resident for 30m; node env:\n{node_env}"
+    );
+    assert!(
+        node_env.lines().any(|l| l == "LLAMA_ARG_THREADS=4"),
+        "the managed judge's runner must be capped at four threads; node env:\n{node_env}"
     );
 
     // 2. Jack B attaches beside A, to the SAME node.
