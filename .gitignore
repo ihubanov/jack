@@ -36,3 +36,9 @@ conformance/out/
 
 # Reference-observation sweep scratch (jack-core #164-#172): raw probe captures, never committed.
 .tmp-sweep/
+
+# Debug-only judge request capture (#455) — holds session content, local only, never committed.
+# The default lives under the config home (`~/.jack/debug/`); these rules cover a path that a
+# `JACK_JUDGE_CAPTURE`/`--debug-file` points inside the tree.
+judge-capture.jsonl
+.jack/debug/
