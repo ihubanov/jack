@@ -9342,11 +9342,11 @@ mod tests {
             !ui.stream_frame_pending(),
             "the tick must pay the owed frame"
         );
-        let frame = painted(&ui);
+        let shown = painted(&ui);
         assert!(
-            frame.contains("HELD_LINE_TEXT"),
+            shown.contains("HELD_LINE_TEXT"),
             "the tick did not paint the held delta, so the streamed text lags its arrival: \
-             {frame:?}"
+             {shown:?}"
         );
     }
 }
