@@ -42,6 +42,9 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -707,6 +710,33 @@ pub struct TuiUi<B: Backend> {
     /// column could not be recomputed — nothing redrew. `0` is every ordinary frame; a non-zero
     /// count is what makes the row name the command and what lets the driver's tick keep it live.
     tools_in_flight: Mutex<usize>,
+    /// #478: the minimum interval between frames painted for a *streamed* delta, or `None` for
+    /// "paint every event".
+    ///
+    /// A frame's cost is text measurement — `heights` re-measures every transcript line and
+    /// `paint_transcript_pane` re-wraps the visible rows — and `emit` pays it per event. On the
+    /// measured Jetson profile that made main-thread CPU linear in the model's delta rate (~2 ms
+    /// per delta, 99% of a core at 500/s). Holding streamed deltas to this interval turns that
+    /// law back into a fixed budget.
+    ///
+    /// `None` is [`TuiUi::new`]'s default, so a `TestBackend` unit test still sees every event
+    /// land; [`TuiUi::crossterm`] installs the real budget and [`TuiUi::set_frame_budget`] overrides.
+    frame_budget: Mutex<Option<Duration>>,
+    /// #478: when a streamed delta last painted, so the budget can be enforced.
+    stream_frame_at: Mutex<Option<Instant>>,
+    /// #478: a streamed delta painted no frame but changed state, so a frame is OWED.
+    ///
+    /// Holding a delta to the budget is only safe if something paints the frame it skipped: the
+    /// transcript it just re-rendered must reach the terminal. The protocol's terminal events
+    /// (`AssistantTextDone`, `ThinkingDone`, `ToolCallFinished`, `TurnFinished`) all paint, but the
+    /// frame that carries a delta has to arrive on its OWN, mid-stream, or a gate that waits for
+    /// the streamed text (T-18, `tui_pty.rs` gate36) sees the previous frame instead. `tick` reads
+    /// this flag, so an owed frame paints within one driver tick without a repaint per delta.
+    stream_pending: AtomicBool,
+    /// #478: frames painted since construction, so the guard test can assert a burst of streamed
+    /// deltas is bounded by the frame budget rather than by the number of deltas.
+    #[cfg(test)]
+    frames_painted: AtomicU64,
     /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
     /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
     /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
@@ -877,6 +907,15 @@ pub struct TuiUi<B: Backend> {
 }
 
 impl<B: Backend> TuiUi<B> {
+    /// #478: how often a **streamed** delta may paint a frame (~60 fps).
+    ///
+    /// Not a cosmetic choice: a streamed delta costs ~2 ms of main-thread CPU on the measured
+    /// Jetson profile, almost all of it text measurement, and `emit` pays it per event. At 500
+    /// deltas/s the renderer spent 99% of a core measuring the same conversation over and over.
+    /// At this interval a fast stream paints at most 60 frames/s no matter how many deltas arrive,
+    /// and every skipped delta is still applied to the state — the next frame shows it.
+    pub const STREAM_FRAME_BUDGET: Duration = Duration::from_millis(16);
+
     /// A renderer drawing to `backend`.
     pub fn new(backend: B) -> Self {
         let mut terminal = Terminal::new(backend).expect("terminal init");
@@ -897,6 +936,11 @@ impl<B: Backend> TuiUi<B> {
             #[cfg(test)]
             elapsed_pin: Mutex::new(None),
             tools_in_flight: Mutex::new(0),
+            frame_budget: Mutex::new(None),
+            stream_frame_at: Mutex::new(None),
+            stream_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            frames_painted: AtomicU64::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
@@ -1159,7 +1203,19 @@ impl<B: Backend> TuiUi<B> {
     /// while a call is in flight, which is the only state that is silent by nature. Two frames are
     /// byte-identical when the elapsed cell has not moved a whole step, so an idle tick costs a
     /// diff and paints nothing.
+    ///
+    /// #478: this tick is also the flush for a frame the frame budget held back. A streamed delta
+    /// skips its paint when it lands inside the budget, but the state it changed still owes the
+    /// terminal a frame; without this the streamed text only appeared on the stream's NEXT event,
+    /// which on a slow stream is up to seconds away (gate36 waited on `MID`, saw the frame that
+    /// preceded it, and read the withheld partial line off the screen). A held frame is by
+    /// definition at least one budget overdue when the next tick arrives, and a tick with nothing
+    /// owed is still only a diff, so the flush costs no extra painting on an idle screen.
     pub fn tick(&self) {
+        if self.stream_pending.swap(false, Ordering::Relaxed) {
+            // The frame this paints carries the held delta, so it starts the next budget interval.
+            *self.stream_frame_at.lock().unwrap() = Some(Instant::now());
+        }
         self.draw();
     }
 
@@ -1169,6 +1225,61 @@ impl<B: Backend> TuiUi<B> {
     #[must_use]
     pub fn tool_in_flight(&self) -> bool {
         *self.tools_in_flight.lock().unwrap() > 0
+    }
+
+    /// #478: a streamed delta changed state but the budget held its frame, so a frame is owed to
+    /// the driver's next [`TuiUi::tick`]. That flush is what keeps the budget from delaying a
+    /// streamed line past the next event, which is the bug the pty gate caught.
+    #[must_use]
+    pub fn stream_frame_pending(&self) -> bool {
+        self.stream_pending.load(Ordering::Relaxed)
+    }
+
+    /// #478: set how often a *streamed* delta may paint a frame; `None` paints every event.
+    pub fn set_frame_budget(&self, budget: Option<Duration>) {
+        *self.frame_budget.lock().unwrap() = budget;
+    }
+
+    /// #478: frames actually painted, for the budget guard test.
+    #[cfg(test)]
+    fn frames_painted(&self) -> u64 {
+        self.frames_painted.load(Ordering::Relaxed)
+    }
+
+    /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
+    ///
+    /// The budget drops no event: `emit` has already applied every one to the state, and only the
+    /// paint is held. What it must not do is drop the FRAME — a held delta records that a frame is
+    /// owed, and [`TuiUi::tick`] paints it on the driver's next tick. The protocol's terminal
+    /// events (`AssistantTextDone`, `ThinkingDone`, `ToolCallFinished`, `TurnFinished`) paint
+    /// immediately as well, so the stream's last frame never waits for the tick.
+    fn paint(&self, streamed: bool) {
+        if streamed && self.over_stream_budget() {
+            self.stream_pending.store(true, Ordering::Relaxed);
+            return;
+        }
+        // A frame is being painted and it carries every change made since the last one, so any
+        // frame an earlier held delta was owed is paid by this paint.
+        self.stream_pending.store(false, Ordering::Relaxed);
+        #[cfg(test)]
+        self.frames_painted.fetch_add(1, Ordering::Relaxed);
+        self.draw();
+    }
+
+    /// #478: may this streamed delta paint now? `true` when it is too soon after the last one.
+    ///
+    /// Paints (and records the time) whenever the budget allows, so the caller's next check is
+    /// measured from the last frame that actually reached the terminal.
+    fn over_stream_budget(&self) -> bool {
+        let Some(budget) = *self.frame_budget.lock().unwrap() else {
+            return false;
+        };
+        let mut last = self.stream_frame_at.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < budget) {
+            return true;
+        }
+        *last = Some(Instant::now());
+        false
     }
 
     /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
@@ -3964,6 +4075,9 @@ impl TuiUi<CrosstermBackend<SharedWriter>> {
         // The initial frame inside `new` paints before the deferral handle exists; attach it after.
         let mut ui = Self::new(CrosstermBackend::new(writer.clone()));
         ui.idle_erase = Some(writer);
+        // #478: a real terminal now pays for every frame it is handed, so hold streamed deltas to
+        // ~60 fps. A `TestBackend` keeps `None` and paints every event.
+        ui.set_frame_budget(Some(Self::STREAM_FRAME_BUDGET));
         Ok(ui)
     }
 }
@@ -5002,6 +5116,15 @@ fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
 #[async_trait]
 impl<B: Backend + Send> Ui for TuiUi<B> {
     async fn emit(&self, event: UiEvent) {
+        // #478: a streamed delta is one of hundreds a second, and each one used to paint a full
+        // frame — the measured 99%-of-a-core case. Only these three variants are held to the frame
+        // budget; every other event is a discrete state change and must land at once.
+        let streamed = matches!(
+            &event,
+            UiEvent::AssistantTextDelta { .. }
+                | UiEvent::ThinkingDelta { .. }
+                | UiEvent::ToolOutputDelta { .. }
+        );
         match event {
             UiEvent::TurnStarted { turn } => {
                 // T-24: a turn that ended mid-reasoning still has a live block — commit it before
@@ -5387,7 +5510,8 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             }
             UiEvent::RunResult { .. } => {}
         }
-        self.draw();
+        // #478: hold a streamed delta to the frame budget; every other event paints immediately.
+        self.paint(streamed);
     }
 
     async fn next_input(&self) -> InputEvent {
@@ -9106,6 +9230,123 @@ mod tests {
             text.matches("reasoning-here").count(),
             1,
             "the assistant re-render must not duplicate the committed block: {text:?}"
+        );
+    }
+
+    // --- #478: a streamed turn must not paint one frame per delta ------------------------------
+
+    /// #478: a burst of streamed deltas paints on the **frame budget**, not once per delta.
+    ///
+    /// The measured cost of a frame is text measurement (`heights` re-measures every transcript
+    /// line, `paint_transcript_pane` re-wraps the visible rows), and `emit` used to pay it per
+    /// event — so main-thread CPU was linear in the model's delta rate and a fast stream burned
+    /// ~99% of a core. With a budget installed the burst paints one frame; every delta is still
+    /// applied to the transcript, so the frame that *does* paint carries all of them.
+    ///
+    /// This is the guard: delete the budget check in `paint` and the count becomes 64, not 1.
+    #[tokio::test]
+    async fn a_streamed_delta_burst_paints_on_the_frame_budget_not_per_event() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        // Longer than this test can run, so exactly one delta may paint and the count needs no
+        // sleep to be deterministic.
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.frames_painted();
+        for _ in 0..64 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let painted = ui.frames_painted() - before;
+        assert_eq!(
+            painted, 1,
+            "64 streamed deltas must paint at most one budgeted frame, painted {painted}"
+        );
+        // The skipped frames must not have dropped the text: `emit` applied every delta to the
+        // buffer, and only the paint was held. (Asserted on the buffer, not the transcript — while
+        // streaming, `render_assistant` clips the incomplete tail, so the transcript can legitimately
+        // still be empty.)
+        assert_eq!(
+            ui.assistant_buf.lock().unwrap().len(),
+            64,
+            "every delta must reach the state even though only one frame painted"
+        );
+    }
+
+    /// #478: with no budget installed every event paints, so the `TestBackend` tests above keep
+    /// observing each event land.
+    #[tokio::test]
+    async fn without_a_frame_budget_every_event_paints() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.frames_painted();
+        for _ in 0..4 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        assert_eq!(
+            ui.frames_painted() - before,
+            4,
+            "no budget means no coalescing"
+        );
+    }
+
+    /// #478: a held frame is OWED, and the driver's tick pays it.
+    ///
+    /// The budget alone is not a fix: a held delta leaves the terminal showing the frame BEFORE
+    /// it, and on a slow stream the next event can be seconds away. That is exactly how the pty
+    /// gate failed — it waited for a line that was in the state but had never been painted, read
+    /// the older frame, and saw the withheld partial line still on screen. So a delta inside the
+    /// budget must raise `stream_frame_pending`, and `tick` must clear it BY PAINTING.
+    ///
+    /// This is the guard for the second half: make `tick` a bare `draw()` again and the owed text
+    /// never reaches the frame, so the assertion on the painted buffer fails.
+    #[tokio::test]
+    async fn a_held_delta_owes_a_frame_that_the_tick_paints() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        // Long enough that the second delta cannot paint a frame of its own.
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            // A COMPLETE line, because the streaming tail is clipped (T-18) and an unterminated
+            // line would never be drawn at all — the assertion is about the paint, not the clip.
+            text: "OWED_FRAME_TEXT\n".to_string(),
+        })
+        .await;
+        assert!(
+            !ui.stream_frame_pending(),
+            "the first delta is outside the budget and must have painted its own frame"
+        );
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "HELD_LINE_TEXT\n".to_string(),
+        })
+        .await;
+        assert!(
+            ui.stream_frame_pending(),
+            "a delta inside the frame budget must owe a frame instead of painting one"
+        );
+        assert!(
+            !painted(&ui).contains("HELD_LINE_TEXT"),
+            "a held delta must not have painted, or the budget is not being applied: {:?}",
+            painted(&ui)
+        );
+        ui.tick();
+        assert!(
+            !ui.stream_frame_pending(),
+            "the tick must pay the owed frame"
+        );
+        let shown = painted(&ui);
+        assert!(
+            shown.contains("HELD_LINE_TEXT"),
+            "the tick did not paint the held delta, so the streamed text lags its arrival: \
+             {shown:?}"
         );
     }
 }

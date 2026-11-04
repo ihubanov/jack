@@ -1830,8 +1830,12 @@ pub async fn run_interactive(
                         // byte-identical frame when nothing moved, so this is a diff, not a flood.
                         // Asked only while a call is in flight: that is the silent state the tick
                         // exists for, so a streaming model keeps exactly the frames it had.
+                        // #478: it is ALSO the flush for a frame the renderer's delta budget held
+                        // back. A held delta still owes the terminal a frame, and the next delta
+                        // may be a second away; the tick is that ceiling, so the streamed text can
+                        // never lag its own arrival by more than one step.
                         _ = ticker.tick() => {
-                            if ui.tool_in_flight() {
+                            if ui.tool_in_flight() || ui.stream_frame_pending() {
                                 ui.tick();
                             }
                         }
