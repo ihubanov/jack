@@ -370,7 +370,20 @@ def _git(args, cwd):
 
 
 def release_input_entries(ci_text):
-    """The `changes:` list of `.release-inputs` in .gitlab-ci.yml. Raises on a shape we do not know."""
+    """The `changes:` list of `.release-inputs` in .gitlab-ci.yml. Raises on a shape we do not know.
+
+    Two shapes are accepted, because the anchor was refactored (#367) and the older check read
+    only the first:
+
+      old — the rule and its key on one line:
+          - changes: ["crates/**/*", ...]
+      new — each rule anchored, the key on the following line:
+          - &release-inputs-rule-changes
+            changes: ["crates/**/*", ...]
+
+    A block whose `changes:` key is absent at either shape still raises: the coverage verdict must
+    never pass because the scope became unparseable (#217).
+    """
     lines = ci_text.splitlines()
     start = next((i for i, line in enumerate(lines) if line.startswith(".release-inputs:")), None)
     if start is None:
@@ -378,10 +391,11 @@ def release_input_entries(ci_text):
     for line in lines[start + 1:]:
         if line and not line[0].isspace() and not line.startswith("#"):
             break  # the next top-level key: the block ended without a changes: line
-        match = re.match(r"\s*-\s*changes:\s*(\[.*\])\s*$", line)
+        match = re.match(r"\s*(?:-\s*)?changes:\s*(\[.*\])\s*$", line)
         if match:
             return json.loads(match.group(1))
-    raise ValueError("`.release-inputs:` has no `- changes: [...]` line")
+    raise ValueError("`.release-inputs:` has no `changes: [...]` line (neither `- changes: [...]` "
+                     "nor an anchored rule's `changes: [...]`)")
 
 
 def glob_matches(path, pattern):
@@ -781,6 +795,48 @@ def self_test(argv):
         print("  FAIL: HTTPError body not captured single-line (%r)" % snip); fails += 1
     else:
         print("  ok:   HTTPError body captured single-line (proxy denial stays nameable)")
+
+    # The `.release-inputs` parser must read BOTH anchor shapes (old single-line rule, new
+    # per-rule anchors), and must still RAISE — never return an empty/made-up scope — when the
+    # changes: key is gone. A blanket-accept here would silently blind every coverage verdict.
+    parser_cases = [
+        ("old shape",
+         '.release-inputs: &release-inputs\n'
+         '  - changes: ["crates/**/*", "ops/release.sh", ".gitlab-ci.yml"]\n'
+         'build:\n  rules: *release-inputs\n',
+         ["crates/**/*", "ops/release.sh", ".gitlab-ci.yml"]),
+        ("new per-rule-anchored shape",
+         '.release-inputs: &release-inputs\n'
+         '  - &release-inputs-rule-draft\n'
+         '    if: \'$CI_MERGE_REQUEST_DRAFT == "true"\'\n'
+         '    when: never\n'
+         '  - &release-inputs-rule-tag\n'
+         "    if: '$CI_COMMIT_TAG'\n"
+         '  - &release-inputs-rule-changes\n'
+         '    changes: ["crates/**/*", "bench/**/*", ".gitlab-ci.yml"]\n'
+         '\n'
+         '.judge-inputs: &judge-inputs\n'
+         '  - changes: ["NOT-RELEASE"]\n',
+         ["crates/**/*", "bench/**/*", ".gitlab-ci.yml"]),
+    ]
+    for label, text, want in parser_cases:
+        got = release_input_entries(text)
+        if got != want:
+            print("  FAIL: release_input_entries(%s) -> %r, want %r" % (label, got, want))
+            fails += 1
+        else:
+            print("  ok:   release_input_entries reads the %s (%d paths%s)"
+                  % (label, len(got), ", stops at the next top-level key" if label.startswith("new") else ""))
+    # Planted negative: the NEW shape with its changes: line deleted must still raise.
+    try:
+        release_input_entries(
+            '.release-inputs: &release-inputs\n'
+            '  - &release-inputs-rule-changes\n'
+            '    if: \'$CI_COMMIT_TAG\'\n'
+            'build:\n  rules: *release-inputs\n')
+        print("  FAIL: a `.release-inputs:` without a changes: line did not raise"); fails += 1
+    except ValueError:
+        print("  ok:   `.release-inputs:` with no changes: line -> ERROR (raises), not an empty scope")
 
     # Coverage: a throwaway repo. PASSED across a docs change; STALE across a crates change.
     tmp = tempfile.mkdtemp(prefix="gate-verdict-")
