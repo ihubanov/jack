@@ -9743,9 +9743,14 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
 //      silently running in the shared tree, and leaves no `.jack` tree behind.
 
 /// One gate's scratch git repository: `git init` + one commit, so `git worktree add` has a HEAD to
-/// branch from. `None` when this machine has no usable git — the gate then says it cannot measure
-/// rather than asserting a capability the host lacks.
-fn scratch_git_repo() -> Option<std::path::PathBuf> {
+/// branch from.
+///
+/// #330: this used to return `None` and the two #431 gates `return`ed on it — a green test that
+/// measured nothing, announced only by an `eprintln!` libtest hides for a PASSING test. The host
+/// capability is NOT a test outcome: a machine where git cannot init a throwaway repo cannot verify
+/// a worktree feature, so this PANICS (the gate FAILS) rather than quietly skipping. `git --version`
+/// is asserted first so the failure names the missing capability, not a downstream parse error.
+fn scratch_git_repo() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let repo = std::env::temp_dir().join(format!(
@@ -9754,22 +9759,45 @@ fn scratch_git_repo() -> Option<std::path::PathBuf> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&repo);
-    std::fs::create_dir_all(&repo).ok()?;
+    std::fs::create_dir_all(&repo).expect("scratch git repository");
+    let git_version = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "the #431 worktree gates need a usable git and this host has none: `git --version` \
+                 failed ({e}) — that is a FAILED measurement, not a skip (#330)"
+            )
+        });
+    assert!(
+        git_version.status.success(),
+        "the #431 worktree gates need a usable git; `git --version` exited {:?}: {}",
+        git_version.status.code(),
+        String::from_utf8_lossy(&git_version.stderr)
+    );
     let run = |args: &[&str]| {
-        std::process::Command::new("git")
+        let out = std::process::Command::new("git")
             .args(args)
             .current_dir(&repo)
             .output()
-            .ok()
-            .filter(|o| o.status.success())
+            .unwrap_or_else(|e| {
+                panic!("the #431 worktree gates need a usable git: {args:?} failed ({e})")
+            });
+        assert!(
+            out.status.success(),
+            "the #431 worktree gates need a usable git; `git {}` exited {:?}: {}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
-    run(&["init", "--quiet", "-b", "main"])?;
-    run(&["config", "user.email", "gate@jack.invalid"])?;
-    run(&["config", "user.name", "pty gate"])?;
-    std::fs::write(repo.join("README.md"), "scratch\n").ok()?;
-    run(&["add", "README.md"])?;
-    run(&["commit", "--quiet", "-m", "seed"])?;
-    Some(repo)
+    run(&["init", "--quiet", "-b", "main"]);
+    run(&["config", "user.email", "gate@jack.invalid"]);
+    run(&["config", "user.name", "pty gate"]);
+    std::fs::write(repo.join("README.md"), "scratch\n").expect("seed README");
+    run(&["add", "README.md"]);
+    run(&["commit", "--quiet", "-m", "seed"]);
+    repo
 }
 
 /// Record `dir` as trusted with this gate's config home — the #188 opt-in, done the way a user does.
@@ -9802,10 +9830,9 @@ fn branch_at(dir: &std::path::Path) -> String {
 #[test]
 fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     let _serial = pty_lock();
-    let Some(repo) = scratch_git_repo() else {
-        eprintln!("skipping the #431 worktree gate: no usable git on this machine");
-        return;
-    };
+    // #330: a host without a usable git FAILS this gate (see `scratch_git_repo`) — it used to
+    // `return` here, which reported green having measured nothing.
+    let repo = scratch_git_repo();
     let base_url = serve_sse("ok");
     let home = temp_home();
     trust_dir(&home, &repo); // the repo the launch starts in — what `main` decides trust from
@@ -9851,7 +9878,15 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
         sess.grid_text()
     );
     sess.quit();
-    let _ = sess.wait_exit_code(10);
+    // #330: the wait is ASSERTED, not discarded. `let _ =` here let a session that never exited
+    // pass the gate, which is the silent-skip shape this issue is about. The exit itself is the
+    // subject (the launch must shut down cleanly), so an unmet 10 s deadline fails the row.
+    let code = sess.wait_exit_code(10);
+    assert!(
+        code.is_some(),
+        "the --worktree session did not exit after the quit keys; grid=\n{}",
+        sess.grid_text()
+    );
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -9998,10 +10033,8 @@ fn accept_341_interactive_advertises_send_message_and_it_delivers() {
 #[test]
 fn gate_worktree_tools_enter_and_exit_move_the_session() {
     let _serial = pty_lock();
-    let Some(repo) = scratch_git_repo() else {
-        eprintln!("skipping the #431 worktree-tools gate: no usable git on this machine");
-        return;
-    };
+    // #330: a host without a usable git FAILS this gate (see `scratch_git_repo`), never skips it.
+    let repo = scratch_git_repo();
     let home = temp_home();
     let checkout = repo.join(".jack").join("worktrees").join("gate");
     let inside = checkout.join("inside.txt").display().to_string();
