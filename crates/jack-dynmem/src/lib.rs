@@ -61,6 +61,9 @@ pub mod embed;
 pub mod groups;
 pub mod hybrid;
 pub mod judge;
+/// #455: the debug-only request capture that unblocks the bundled-Hunch bump — one JSONL line per
+/// `judge()` request, local-only and size-capped, written at the transport seam.
+pub mod judge_capture;
 pub mod judge_child;
 /// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.

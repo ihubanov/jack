@@ -213,6 +213,14 @@ pub const JUDGE_MANAGED_CONFIG_KEYS: &[&str] = &["JACK_JUDGE_MANAGED_CONFIG"];
 /// offline `fallback_ref`; Jack reads it for the release-lock precedence and never performs network
 /// provisioning itself (the #202 launch-safety note).
 pub const JUDGE_MANIFEST_KEYS: &[&str] = &["JACK_JUDGE_MANIFEST"];
+/// The env name for the **debug-only judge request capture path** (#455):
+/// `JACK_JUDGE_CAPTURE`. A **path** only. When set, every request Jack sends to the judge is
+/// appended to that file as one JSON line (the payload the judge sees), so a no-regression replay
+/// can run on real requests. Setting the path activates capture even without `--debug`; when unset
+/// and `--debug` is on, capture defaults to `~/.jack/debug/judge-capture.jsonl`. Absent both, no
+/// file is opened and no I/O is done. The file holds session content and is **local only** — it is
+/// never shipped in an artifact and its default path is gitignored.
+pub const JUDGE_CAPTURE_KEYS: &[&str] = &["JACK_JUDGE_CAPTURE"];
 /// The env name for the dynmem **recall scope** opt-out (#220 slice 4): `JACK_DYNMEM_SCOPE`.
 ///
 /// The default (absent/empty) is **session-scoped** recall — only this session's chunks may be

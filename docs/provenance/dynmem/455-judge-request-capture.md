@@ -1,0 +1,11 @@
+# Provenance — dynmem — a debug-only capture of every judge request unblocks the bundled-Hunch bump (#455)
+
+**Jack's own design.** The bundled Hunch judge is being bumped from v1.6.2 to v2.1.0, and that
+bump is held until a no-regression replay runs on **real** `judge()` requests. No request was ever
+captured, so this row records the seam that captures them: the exact payload Jack sends, written
+once per request to a local, size-capped JSONL file that a replay can consume. Nothing here is
+ported or observed from the reference CLI. **Compiled in CI only — this host never compiles.**
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-02 | **Every judge request is captured once as one JSONL line, in the exact shape the judge receives, and capture is default-off.** The library transport records `{id, context, checks, [effort]}` from the same `request_value` object it writes to the child's stdin (the id is the JSON-RPC request id); the HTTP arm records its request body (no correlation id exists there, so none is invented). `capture_path` resolves `JACK_JUDGE_CAPTURE` first, then — only under `--debug` — `~/.jack/debug/judge-capture.jsonl`; absent both, no path and no I/O. A file is capped at 5 MiB: an append that would cross the cap (including one oversized line) is refused, so the capture is a fixed prefix and never grows unbounded. The file holds session content and is local-only (its name is gitignored; nothing ships or embeds it). | Read in `crates/jack-dynmem/src/judge_capture.rs` (`capture_path_from`, `request_record`, `append_capped`), wired at `crates/jack-dynmem/src/judge_child.rs` (`LibraryTransport::with_debug_sink`, `ChildHandle::exchange`) and `crates/jack-dynmem/src/judge.rs` (`judge_yes_no`, the HTTP arm). Graded by `judge_capture::tests::{capture_is_off_by_default, the_env_path_wins_over_the_debug_default, debug_defaults_under_the_config_home, a_record_is_the_request_body_plus_an_id_when_given, each_request_is_one_json_line, the_capture_stops_at_the_size_cap, a_single_line_larger_than_the_cap_is_dropped}` and `judge_child::tests::the_capture_record_is_the_json_rpc_request_payload` (the record built from the real `request_value`). | — (debug-only capture) | `crates/jack-dynmem/src/judge_capture.rs`; `crates/jack-dynmem/src/judge_child.rs` |

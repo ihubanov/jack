@@ -279,6 +279,14 @@ pub async fn judge_yes_no(
     }
     let url = format!("{}/v1/judge", cfg.url);
     let body = judge_request_body(context, checks, cfg.model.as_deref(), effort);
+    // #455: capture the exact HTTP body the judge service receives (`{id, context, checks, …}`;
+    // the HTTP arm has no correlation id). Activation is the same as the library seam —
+    // `JACK_JUDGE_CAPTURE`, else `--debug`. A `None` path does no I/O.
+    if let Some(fields) = body.as_object() {
+        let capture = crate::judge_capture::capture_path(crate::debug::sink().is_some());
+        let record = crate::judge_capture::request_record(None, fields);
+        crate::judge_capture::append(capture.as_deref(), &record);
+    }
     let mut req = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()

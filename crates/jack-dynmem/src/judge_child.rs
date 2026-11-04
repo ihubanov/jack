@@ -288,6 +288,9 @@ pub struct LibraryTransport {
     /// #443: where judge verdicts and failures are written, resolved once per transport. `None`
     /// keeps the transport silent (no `--debug`), and no I/O is ever done.
     debug_sink: Option<PathBuf>,
+    /// #455: where each request is captured for the bundled-Hunch replay, resolved once per
+    /// transport. `None` (capture off) does no I/O at all; see [`crate::judge_capture`].
+    capture: Option<PathBuf>,
 }
 
 impl LibraryTransport {
@@ -304,6 +307,9 @@ impl LibraryTransport {
                 spawn_failure: Mutex::new(None),
             }),
             debug_sink: None,
+            // #455: resolve the env activation now so a transport built without
+            // `with_debug_sink` (a caller with no session) still honours JACK_JUDGE_CAPTURE.
+            capture: crate::judge_capture::capture_path(false),
         }
     }
 
@@ -326,6 +332,9 @@ impl LibraryTransport {
     /// both legible. The sink is a **file**, never stdout/stderr — the TUI owns the terminal.
     #[must_use]
     pub fn with_debug_sink(mut self, sink: Option<PathBuf>) -> Self {
+        // #455: `--debug` activates the request capture too. `JACK_JUDGE_CAPTURE` still wins when
+        // set; with it unset and debug on, the default is `~/.jack/debug/judge-capture.jsonl`.
+        self.capture = crate::judge_capture::capture_path(sink.is_some());
         self.debug_sink = sink;
         self
     }
@@ -488,7 +497,7 @@ impl JudgeTransport for LibraryTransport {
         };
         // The exchange runs under the lock on purpose: it serialises the protocol, and it is what
         // stops a second site spawning a second child through the empty-slot window.
-        let outcome = handle.exchange(context, checks, effort, timeout_ms);
+        let outcome = handle.exchange(context, checks, effort, timeout_ms, self.capture.as_deref());
         let in_sync = !matches!(outcome, Err(()));
         let verdict = match outcome {
             Ok(Some(verdict)) => {
@@ -579,10 +588,18 @@ impl ChildHandle {
         checks: &BTreeMap<String, YesNoCheck>,
         effort: Option<Effort>,
         timeout_ms: u64,
+        capture: Option<&Path>,
     ) -> Result<Option<BTreeMap<String, f64>>, ()> {
         self.next_id += 1;
         let id = self.next_id;
         let request = request_value(id, context, checks, effort);
+        // #455: record the request the child is about to receive — its id, context and checks are
+        // taken verbatim from the same object that is written to stdin, so the capture cannot
+        // drift from what the judge sees. `None` (capture off) does no I/O.
+        if let Some(params) = request.get("params").and_then(Value::as_object) {
+            let record = crate::judge_capture::request_record(Some(id), params);
+            crate::judge_capture::append(capture, &record);
+        }
         let mut line = serde_json::to_string(&request).map_err(|_| ())?;
         line.push('\n');
         self.stdin
@@ -863,6 +880,35 @@ done"#
             YesNoCheck::new("switch?", "yes", "no"),
         );
         checks
+    }
+
+    /// #455: the captured line IS the request the child is sent — its id, context, checks and
+    /// effort come from `request_value`, the same object written to the child's stdin, so the
+    /// recorded request cannot drift from what the judge sees. This is the shape the bundled-Hunch
+    /// bump replay consumes.
+    #[test]
+    fn the_capture_record_is_the_json_rpc_request_payload() {
+        let request = request_value(
+            7,
+            &json!({"turn": "build the table"}),
+            &checks(),
+            Some(Effort::High),
+        );
+        let params = request["params"].as_object().expect("judge params");
+        let record = crate::judge_capture::request_record(Some(7), params);
+        assert_eq!(record["id"], 7);
+        assert_eq!(record["context"]["turn"], "build the table");
+        assert_eq!(record["checks"]["pin"]["question"], "pin?");
+        assert_eq!(record["effort"], "high", "only fields actually sent");
+
+        let dir = temp_dir("capture-record");
+        let path = dir.join("cap.jsonl");
+        crate::judge_capture::append(Some(&path), &record);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["id"], 7, "one JSON object per line: {text:?}");
+        assert_eq!(line["context"]["turn"], "build the table");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
