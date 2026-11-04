@@ -52,6 +52,35 @@ _ordinal_summary() {
           print s }'
 }
 
+# `line: fn name` for every `#[test]` fn that forks a pty but never takes `pty_lock` (#442).
+#
+# Text-level on purpose: the contract is "the guard's drop runs for the whole session", and a test
+# that takes it through a helper still has the string `pty_lock()` in its body. It reads a suite
+# file named by argument, so the self-test can point it at a synthetic one.
+_unlocked_forking_gates() {
+  awk '
+    function flush() {
+      if (infn && is_test && forks && !locks) printf "%d: fn %s\n", fnline, fnname
+      infn = 0
+    }
+    /^[[:space:]]*#\[/ { if ($0 ~ /#\[test\]/) pending = 1; next }
+    /^[[:space:]]*fn [A-Za-z0-9_]+[[:space:]]*\(/ {
+      flush()
+      match($0, /fn [A-Za-z0-9_]+/)
+      fnname = substr($0, RSTART + 3, RLENGTH - 3)
+      fnline = NR; infn = 1; is_test = pending; pending = 0
+      forks = 0; locks = 0
+    }
+    {
+      pending = 0
+      if (!infn) next
+      if ($0 ~ /Session::start\(|boot\(\)|boot_reply\(|boot_accept\(|serve_sse\(|serve_seq\(/) forks = 1
+      if ($0 ~ /pty_lock\(\)/) locks = 1
+    }
+    END { flush() }
+  ' "$1"
+}
+
 _check() {
   fail=0
 
@@ -109,6 +138,22 @@ _check() {
     else
       echo "OK: no fixed-tick wait_for call sites — all waits use the shared deadline."
     fi
+
+    # (4) Every gate that FORKS a pty must hold `pty_lock` (#442). `forkpty` from a multi-threaded
+    #     test harness inherits any std lock a sibling thread holds, held-and-ownerless, and the
+    #     child blocks in `futex` BEFORE `execve` — zero bytes on the pty, which reads as "the
+    #     composer never appeared" in whichever gate happened to be running. Serialising is the
+    #     harness's whole defence, and 5 of the forking gates had drifted outside it, silently and
+    #     one at a time (gate67..gate71). A grep-level guard, like (3), so it cannot erode again.
+    unlocked="$(_unlocked_forking_gates "$SUITE")"
+    if [ -n "$unlocked" ]; then
+      echo "RED: '$SUITE' has gate(s) that fork a pty WITHOUT pty_lock() (#442) — forkpty from a"
+      echo "     concurrent harness can inherit a held std lock and hang the child before exec."
+      printf '%s\n' "$unlocked" | sed 's/^/     /'
+      fail=1
+    else
+      echo "OK: every forking gate holds pty_lock — one pty runs at a time."
+    fi
   fi
 
   if [ "$fail" = 0 ]; then
@@ -138,6 +183,8 @@ _st_case() {  # _st_case <label> <want-rc> <suite:N|missing|waits> <ci-text|@mis
     missing) : ;;
     waits)   _mk_suite "$sp" "$((EXPECTED_GATES - 1))"
              printf 'fn gate%d_tick() { wait_for(20); }\n' "$EXPECTED_GATES" >> "$sp" ;;
+    unlocked) _mk_suite "$sp" "$((EXPECTED_GATES - 1))"
+             printf '#[test]\nfn gate%d_fork() { let s = Session::start("u", "h"); }\n' "$EXPECTED_GATES" >> "$sp" ;;
     *)       _mk_suite "$sp" "$suite_kind" ;;
   esac
   [ "$ci_text" = "@missing" ] || printf '%b\n' "$ci_text" > "$cp"
@@ -188,6 +235,9 @@ _self_test() {
   # (f) a fixed-tick wait comes back -> RED (#209), independent of the count.
   _st_case "fixed-tick wait_for returns" 1 "waits" "$named" \
       "still has a fixed-tick 'wait_for" '^RED$'
+  # (i) a forking gate without pty_lock comes back -> RED (#442), independent of the count.
+  _st_case "forking gate without pty_lock" 1 "unlocked" "$named" \
+      "WITHOUT pty_lock" 'gate83_fork' '^RED$'
   # (g) the suite is missing -> RED, never a vacuous pass on an unreadable file.
   _st_case "suite file missing" 1 "missing" "$named" "suite '.*tui_pty\\.rs' not found"
   # (h) the CI file is missing -> RED, never "nothing names it, fine".
