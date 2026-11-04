@@ -921,6 +921,17 @@ impl PromptQueue {
         }
     }
 
+    /// **Drain** every pending prompt, oldest first (#469). The REPL hands the whole batch to a
+    /// single turn instead of giving each submit its own, so a burst typed into a busy session
+    /// becomes one combined brief. Order is preserved (push order); an empty queue yields an empty
+    /// `Vec`. Only prompts the previous turn did **not** deliver are still here — a delivered one is
+    /// discarded by `discard_delivered` on a settled turn, or left queued by `clear_delivered` on an
+    /// unsafe one — so a drain can neither double- nor drop a prompt.
+    #[must_use]
+    pub fn take_all(&self) -> Vec<QueuedPrompt> {
+        std::mem::take(&mut *self.queue.lock_ok())
+    }
+
     /// #332: mark a prompt as folded into the **live** turn's model-visible context. Set by the
     /// turn at the injection seam, never at enqueue or at the UI emit.
     pub fn mark_delivered(&self, key: &str) {
@@ -957,6 +968,35 @@ impl PromptQueue {
     pub fn is_empty(&self) -> bool {
         self.queue.lock_ok().is_empty()
     }
+}
+
+/// Render a burst of separately-submitted user prompts as **one** turn's text (#469).
+///
+/// A burst is several prompts that arrived while a turn was already running (or in one idle poll).
+/// Delivering them one turn each produces choppy partial answers; delivering them as one brief
+/// keeps the operator's intent together. Order is preserved and each message is prefixed by a
+/// visible `--- message i/n ---` marker, so the model can tell they were sent separately rather
+/// than typed as one paragraph.
+///
+/// A single prompt is returned **verbatim** (no marker): a lone message must read exactly as typed,
+/// which is also what keeps the slash-command / `!` intercepts in the REPL unchanged for the
+/// ordinary one-prompt case. An empty batch renders to the empty string.
+#[must_use]
+pub fn coalesce_user_prompts(texts: &[String]) -> String {
+    if texts.len() == 1 {
+        return texts[0].clone();
+    }
+    let total = texts.len();
+    let mut out = String::new();
+    for (index, text) in texts.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("--- message {}/{} ---\n", index + 1, total));
+        out.push_str(text);
+        out.push('\n');
+    }
+    out
 }
 
 /// Executes a tool call for the loop: id + name + parsed input → [`ToolOutput`].
@@ -4763,8 +4803,10 @@ impl Agent {
         if texts.is_empty() {
             return;
         }
+        // #469: a burst folded into one round keeps its message boundaries visible (a lone prompt
+        // is returned verbatim); this is the same renderer the REPL uses at turn start.
         let block = ContentBlock::Text {
-            text: texts.join("\n\n"),
+            text: coalesce_user_prompts(&texts),
         };
         match messages.last_mut() {
             Some(last) if last.role == Role::User => last.content.push(block),
@@ -10945,6 +10987,117 @@ mod tests {
             queue.len(),
             0,
             "a settled turn discards the delivered prompt — no duplicate follow-up turn"
+        );
+    }
+
+    /// #469: a burst drains as ONE ordered batch, so the REPL can hand the whole thing to a single
+    /// turn. The drain empties the queue (nothing survives for a duplicate per-turn delivery) and
+    /// the rendered block keeps every message boundary visible, in order.
+    #[test]
+    fn a_burst_drains_as_one_ordered_marked_batch() {
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("first chunk"));
+        queue.enqueue(QueuedPrompt::new("second chunk"));
+        queue.enqueue(QueuedPrompt::new("third chunk"));
+
+        let batch = queue.take_all();
+        assert_eq!(batch.len(), 3, "every queued prompt is in the batch");
+        assert_eq!(
+            batch.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            vec!["first chunk", "second chunk", "third chunk"],
+            "order is preserved"
+        );
+        assert!(
+            queue.is_empty(),
+            "the drain leaves nothing for a duplicate follow-up turn"
+        );
+
+        let texts: Vec<String> = batch.into_iter().map(|p| p.text).collect();
+        let block = coalesce_user_prompts(&texts);
+        let first = block.find("first chunk").expect("first present");
+        let second = block.find("second chunk").expect("second present");
+        let third = block.find("third chunk").expect("third present");
+        assert!(first < second && second < third, "chunks stay in order");
+        assert_eq!(
+            block.matches("--- message").count(),
+            3,
+            "each message boundary is marked"
+        );
+    }
+
+    /// #469: a single prompt is returned byte-for-byte (no marker), so the ordinary solo path — and
+    /// headless `-p` — is unchanged; an empty batch renders to the empty string.
+    #[test]
+    fn a_single_prompt_is_not_reframed() {
+        assert_eq!(
+            coalesce_user_prompts(&["just one message".to_string()]),
+            "just one message"
+        );
+        assert_eq!(coalesce_user_prompts(&[]), "");
+    }
+
+    /// #469: a coalesced burst reaches the model as **ONE** user message. The first request carries a
+    /// single user text block holding all three chunks in order, not three back-to-back turns.
+    #[tokio::test]
+    async fn a_coalesced_burst_is_one_user_block_in_the_first_request() {
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("alpha"));
+        queue.enqueue(QueuedPrompt::new("beta"));
+        queue.enqueue(QueuedPrompt::new("gamma"));
+        let texts: Vec<String> = queue.take_all().into_iter().map(|p| p.text).collect();
+        let brief = coalesce_user_prompts(&texts);
+
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "ok".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text: brief.clone() }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut user_texts = Vec::new();
+        for message in &provider.requests()[0].messages {
+            if message.role != Role::User {
+                continue;
+            }
+            for block in &message.content {
+                if let ContentBlock::Text { text } = block {
+                    user_texts.push(text.clone());
+                }
+            }
+        }
+        assert_eq!(
+            user_texts.len(),
+            1,
+            "the burst is ONE user block, not three back-to-back turns"
+        );
+        assert_eq!(
+            user_texts[0], brief,
+            "the block is the coalesced brief verbatim"
+        );
+        assert!(
+            brief.contains("alpha") && brief.contains("beta") && brief.contains("gamma"),
+            "all three chunks arrived, in one block"
         );
     }
 

@@ -92,6 +92,7 @@ pub use agent::{
     ToolOutput, ToolRunner, TurnObserver, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
     SHELL_REPORT_MARKER,
 };
+pub use agent::coalesce_user_prompts;
 pub use agents::{
     agent_tool_definition, agent_type_line, agent_types_reminder_message,
     agent_types_reminder_text, agent_types_reminder_text_with_plugins, agent_types_section,
