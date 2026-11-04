@@ -9,20 +9,40 @@ migration that imports an old node board.
 ## What it does, step by step
 
 1. **Jack's own node.** The gate stands the **shipped** node (`sage-gui serve`, the same four
-   `SAGE_*` isolation envs `sage_node::spawn_and_wait` hands it) up on freshly-chosen free ports and
-   records Jack's ownership sentinel, then `jack --invoke-tool sage_backlog` under a scratch
-   `JACK_CONFIG_DIR` makes `sage_node::ensure()` **attach** to that live node and read the board
+   isolation envs plus — on a genuinely fresh home, like `sage_node::spawn_command` — the
+   Companion bootstrap #335) up on freshly-chosen free ports and records Jack's ownership
+   sentinel, then `jack --invoke-tool sage_backlog` under a scratch `JACK_CONFIG_DIR` makes
+   `sage_node::ensure()` **attach** to that live node and read the board
    (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
-   only the node's *start* is performed by the gate here — see the #218 note below. (The port comes
-   from the sentinel at runtime, never invented here.)
+   only the node's *start* is performed by the gate here — see the #218 note below. Before each
+   launch the gate waits for a free `sage.instance.lock`, so a retry never races a previous node's
+   dying holder into `rc=73`. Before seeding, it then waits for the **chain** to report app-v24
+   applied (`sage-gui upgrade status` → `Chain app version: 24`) — an answering port is not write
+   readiness on a fresh app-v23 genesis (see point 3). `/ready` is NOT that witness: its
+   `vendored_agent` block exists only while the genesis-only bootstrap env is loaded, so a
+   re-booted attempt answers `/ready` 200 with no vendored block while the chain still refuses the
+   write (job 165313, attempts 2-3). (The address comes from the sentinel at runtime, never
+   invented here.)
 2. **A task really exists to import.** A seed task is created through the **node's own API** — the
    legacy source the #436 migration reads once.
 3. **Which write path seeds the READ leg.** The step-4 READ-delivery assertion is deliberately kept
-   independent of the write path: the seed goes through **the node's own auto-import** — a
-   `pending-import.json` under Jack's SAGE data root, which the node signs and submits with its OWN
-   key at startup (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). The
-   first live session's one-time migration then imports that row into the local store. The write
-   tool gets its own leg at step 6.
+   independent of the write path: the seed goes through the node's **own client**, `sage-gui seed`,
+   signed as the **enrolled Companion** — the identity the shipped binary boots with (#335) and the
+   only one app-v23 admits (`memory_type=task`, `task_status=planned`). It is never Jack's
+   `sage_task` route. The node's legacy `autoImport` cannot be used for this: it signs with the
+   genesis **Root**, and the Companion bootstrap activates app-v23 *at genesis*, where Root is not an
+   agent — `/v1/embed` answers 403 "Active local agent required" and the import writes a bare
+   `Imported 0/1` on **both** v11.23.23 and v11.25.1. The Companion is itself only **write-admitted
+   after governed app-v24 activation**: until the personal node's upgrade ladder activates it,
+   FinalizeBlock rejects every companion submission ("first-party companion memory writes require
+   governed app-v24 activation") and the seed prints `Seeded 0/1` — which is why the gate waits for
+   app-v24 before seeding rather than treating the port as ready. **That wait is minutes, not
+   seconds, by SAGE's design:** the ladder's propose tick is 30 s, activation is
+   `propose_height + 200` blocks (`defaultUpgradeDelayBlocks`, not env/config overridable), and an
+   idle chain mints one block per 5 s pump heartbeat — ~1030 s worst case. The gate's budget is
+   1200 s, computed once per run and shared by the retries. The first live
+   session's one-time migration then imports the seeded row into the local store. The write tool
+   gets its own leg at step 6.
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
@@ -50,14 +70,20 @@ is evaluated on that **live** snapshot. A missing sentinel is still a RED (the p
 one), never a vacuous pass.
 
 **Why the gate stands the node up (#218).** #218 also stops the node a `jack` run STARTS when that
-run exits, and the node's own `autoImport` submits the seeded task only after a **~5s** startup delay
-(`cmd/sage-gui/node.go`) before removing `pending-import.json`. A begin-and-immediately-read run
-therefore tears its node down long before the seed lands. The pre-#218 gate never noticed because it
-RETRIED: retry 1 started the node, retry 2 ATTACHED to the same still-running node, by which time the
-import had landed — teardown removed that persistence, so every retry became a fresh node that died
-in <5s and the seed never landed (observed: 90s of an empty board). So the gate starts the node once,
-waits for the import to land (the node's own `import-done.txt`), and lets `jack` attach and read.
-Jack's own *start* path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
+run exits, and the seed submit needs a live node. A begin-and-immediately-read run therefore tears
+its node down long before the seed lands. The pre-#218 gate never noticed because it RETRIED: retry
+1 started the node, retry 2 ATTACHED to the same still-running node, by which time the seed had
+landed — teardown removed that persistence, so every retry became a fresh node that died too early
+and the seed never landed (observed: 90s of an empty board). So the gate starts the node once,
+seeds it through the node's own client, and lets `jack` attach and read. Jack's own *start* path is
+covered by `ops/sage-url-ownership-gate.sh` CASE C.
+
+**Why the retry waits on the lock (job 164472).** A stopped attempt's process group can keep
+`killpg(pid, 0)` answering with a **zombie** member (which holds no lock) while a **dying** holder
+still owns `sage.instance.lock`; a launch ~0 ms later exits `rc=73`. The gate therefore waits
+(bounded, 20 s) for a free lock both before every launch and after every stop, and reports the
+group's and the lock's post-conditions separately — a held lock after the wait is a loud failure,
+never a licence to launch.
 
 ## Usage
 
@@ -79,6 +105,10 @@ refused a foreign listener with no sentinel, and step 4 delivered `"SAGE board: 
 [planned] [TASK] jack-e2e-probe-… (…)"` with `data` the real task list. The same gate went **RED**
 with a named reason against an old `sage-gui` `dev` build — proof the assertion reads the REAL
 board, not a vacuous pass.
+
+After the seed moved to the node's own Companion-signed client (step 3), the full gate is
+re-verified on the same pinned build in the MR's CI; the historical run above used the legacy
+auto-import seed.
 
 ## Why the gate reads the MODEL's content
 
