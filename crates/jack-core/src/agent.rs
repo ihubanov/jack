@@ -1924,7 +1924,8 @@ impl Agent {
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
-        self.run_with_impl(messages, observer, self.cancel.clone()).await
+        self.run_with_impl(messages, observer, self.cancel.clone())
+            .await
     }
 
     /// #435: run with a caller-supplied **per-turn** cancellation token, checked synchronously in
@@ -1957,7 +1958,9 @@ impl Agent {
         if let Some(phase) = &self.shadow_phase {
             phase.open();
         }
-        let mut result = self.run_with_inner(messages, observer, cancel.as_ref()).await;
+        let mut result = self
+            .run_with_inner(messages, observer, cancel.as_ref())
+            .await;
         // #433: say "the loop has stopped" HERE, before anything below it. Everything left in
         // this function is turn-end bookkeeping — and the §13 memory capture is a SYNCHRONOUS
         // call into the SAGE bridge. A live renderer must not keep claiming a running turn while
@@ -2271,14 +2274,17 @@ impl Agent {
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
             let Some(primary) = self
-                .model_call_or_cancel(cancel, self.stream_turn_with_retry(
-                    &messages,
-                    &advertised,
-                    selection.as_ref(),
-                    streamed,
-                    observer,
-                    &self.config.model,
-                ))
+                .model_call_or_cancel(
+                    cancel,
+                    self.stream_turn_with_retry(
+                        &messages,
+                        &advertised,
+                        selection.as_ref(),
+                        streamed,
+                        observer,
+                        &self.config.model,
+                    ),
+                )
                 .await
             else {
                 return Ok(aborted_result(messages, turns, last_turn));
@@ -2289,14 +2295,17 @@ impl Agent {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
                             let Some(fallback_call) = self
-                                .model_call_or_cancel(cancel, self.stream_turn_with_retry(
-                                    &messages,
-                                    &advertised,
-                                    selection.as_ref(),
-                                    streamed,
-                                    observer,
-                                    fallback,
-                                ))
+                                .model_call_or_cancel(
+                                    cancel,
+                                    self.stream_turn_with_retry(
+                                        &messages,
+                                        &advertised,
+                                        selection.as_ref(),
+                                        streamed,
+                                        observer,
+                                        fallback,
+                                    ),
+                                )
                                 .await
                             else {
                                 return Ok(aborted_result(messages, turns, last_turn));
@@ -2328,14 +2337,17 @@ impl Agent {
             {
                 lost_streamed_call = true;
                 let Some(recovered) = self
-                    .model_call_or_cancel(cancel, self.stream_turn_with_retry(
-                        &messages,
-                        &advertised,
-                        selection.as_ref(),
-                        false,
-                        observer,
-                        &self.config.model,
-                    ))
+                    .model_call_or_cancel(
+                        cancel,
+                        self.stream_turn_with_retry(
+                            &messages,
+                            &advertised,
+                            selection.as_ref(),
+                            false,
+                            observer,
+                            &self.config.model,
+                        ),
+                    )
                     .await
                 else {
                     return Ok(aborted_result(messages, turns, last_turn));

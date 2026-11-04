@@ -1799,14 +1799,12 @@ pub async fn run_interactive(
                         // `select!` race is not enough: the live transport's send/read blocks the
                         // loop thread, so the select arm can be starved for the whole run — the
                         // measured shape was a turn that kept issuing requests after Esc.
-                        Ok(rt) => Ok(rt.block_on(turn_agent.run_with_cancel(
+                        Ok(rt) => rt.block_on(turn_agent.run_with_cancel(
                             turn_history,
                             Some(&observer),
                             Some(turn_cancel_thread),
-                        ))),
-                        Err(err) => Err(ProviderError::Transport(format!(
-                            "turn runtime: {err}"
-                        ))),
+                        )),
+                        Err(err) => Err(ProviderError::Transport(format!("turn runtime: {err}"))),
                     };
                     // The receiver is dropped on cancel; a failed send is the expected, silent path.
                     let _ = done_tx.send(result);
