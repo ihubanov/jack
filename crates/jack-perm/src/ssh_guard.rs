@@ -41,16 +41,18 @@
 //! writes: `ssh host`, `ssh user@host cmd`, `ssh -p 22 -i key user@host`, `--`, env-assignment
 //! prefixes (`FOO=1 ssh host`), the transparent wrappers `env`/`timeout`/`nohup`/`command`/
 //! `exec`/`sudo`, `scp src user@host:path` (sources and targets), `rsync -e ssh src host:path`,
-//! `ssh://user@host:22`, bracketed IPv6, and a shell's inline `-c` script. A command merely
+//! `ssh://user@host:22`, bracketed IPv6, `ssh -W host:port`, the `-J`/`ProxyJump` jump chain, and
+//! a shell's inline `-c` script. A command merely
 //! **containing** the string "ssh" (`grep -rn ssh src`, `git log -- ops/release.sh`) is not a
 //! destination and is not refused. An `ssh`/`sftp` invocation whose destination cannot be
 //! proven is refused (default deny), except version/help/query invocations that never connect
 //! (`ssh -V`, `ssh -h`, `ssh -Q cipher`).
 //!
-//! **Declared non-coverage:** port-forward targets (`-L`/`-R`/`-D`), `ProxyCommand`, and
-//! destinations hidden in `git`'s own `sshCommand` are not inspected. `-W host:port` *is*
-//! inspected because it is an explicit direct connection. A different checker must cover those
-//! shapes if the model proves it can reach them.
+//! **Declared non-coverage:** port-forward targets (`-L`/`-R`/`-D`), `ProxyCommand`, the opaque
+//! command strings behind `scp -S` / `rsync -e`, and destinations hidden in `git`'s own
+//! `sshCommand` are not inspected. `-W host:port`, `-J host[,host]`, and
+//! `-o ProxyJump=host[,host]` *are* inspected because each is an explicit connection to that
+//! host. A different checker must cover those shapes if the model proves it can reach them.
 //!
 //! ## Clean-room note
 //!
@@ -287,6 +289,11 @@ impl SshPolicy {
     }
 
     fn check_ssh(&self, args: &[String], program: &str, command: &str) -> Result<(), SshRefusal> {
+        // `-J host` / `-o ProxyJump=host` reaches the jump host regardless of the login
+        // destination, so every link in the chain is an egress target of its own.
+        for host in jump_hosts(args) {
+            self.check_host(&host, command)?;
+        }
         // `-W host:port` is a direct connection independent of the login destination.
         if let Some(forwarded) = ssh_forward_host(args) {
             self.check_host(&forwarded, command)?;
@@ -336,6 +343,10 @@ impl SshPolicy {
     }
 
     fn check_copy(&self, args: &[String], program: &str, command: &str) -> Result<(), SshRefusal> {
+        // `scp -J host` reaches the jump host even though it is not one of the copy operands.
+        for host in jump_hosts(args) {
+            self.check_host(&host, command)?;
+        }
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
@@ -798,6 +809,56 @@ fn ssh_forward_host(args: &[String]) -> Option<String> {
     None
 }
 
+/// Every jump host an `ssh`/`sftp`/`scp` invocation names: `-J a[,b]` and
+/// `-o ProxyJump=a[,b]`. Each link is egress to that host, independent of the login
+/// destination, so each is checked like a destination. `ProxyJump=none` is the documented way to
+/// disable jumping and is not a host.
+fn jump_hosts(args: &[String]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let value = if arg == "-J" || arg == "-o" {
+            let next = args.get(i + 1).map(String::as_str);
+            i += 2;
+            if arg == "-J" {
+                next
+            } else {
+                next.and_then(proxy_jump_value)
+            }
+        } else if let Some(attached) = arg.strip_prefix("-J") {
+            i += 1;
+            (!attached.is_empty()).then_some(attached)
+        } else if let Some(attached) = arg.strip_prefix("-o") {
+            i += 1;
+            proxy_jump_value(attached)
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(value) = value {
+            for part in value.split(',') {
+                let part = part.trim();
+                if part.eq_ignore_ascii_case("none") {
+                    continue;
+                }
+                if let Some(host) = extract_host(part) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// The value of a `ProxyJump=<hosts>` option, if `option` is one.
+fn proxy_jump_value(option: &str) -> Option<&str> {
+    let (name, value) = option.split_once('=')?;
+    name.trim()
+        .eq_ignore_ascii_case("ProxyJump")
+        .then_some(value.trim())
+}
+
 /// Interpret an `ssh` destination operand.
 fn destination_of(dest: &str) -> Destination {
     match extract_host(dest) {
@@ -958,6 +1019,11 @@ mod tests {
             "ssh ssh://user@jetson-agx-orin:22",
             "ssh ssh://fdef-mac-mini",
             "ssh -W jetson-agx-orin:22 jetson-agx-orin",
+            "ssh -J jetson-agx-orin fdef-mac-mini true",
+            "ssh -J jetson-agx-orin,fdef-mac-mini fdef-mac-mini true",
+            "ssh -o ProxyJump=jetson-agx-orin fdef-mac-mini true",
+            "ssh -o ProxyJump=none fdef-mac-mini true",
+            "scp -J fdef-mac-mini /tmp/x jetson-agx-orin:/tmp/x",
             "ssh-keyscan fdef-mac-mini",
             "ssh [::1] true",
             "ssh localhost uptime",
@@ -1002,6 +1068,22 @@ mod tests {
         assert_refused_with("ssh user@[2001:db8::1] true", &["2001:db8::1"]);
         assert_refused_with("ssh -- evil.example", &["evil.example"]);
         assert_refused_with("ssh -W evil.example:22 jetson-agx-orin", &["evil.example"]);
+        assert_refused_with(
+            "ssh -J evil.example jetson-agx-orin true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh -J jetson-agx-orin,evil.example fdef-mac-mini true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh -o ProxyJump=evil.example jetson-agx-orin true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "scp -J evil.example /tmp/x jetson-agx-orin:/tmp/x",
+            &["evil.example", "not on the allowlist"],
+        );
         assert_refused_with("ssh-keyscan evil.example", &["evil.example"]);
         assert_refused_with("FOO=1 ssh evil.example", &["evil.example"]);
         assert_refused_with("bash -c 'ssh evil.example'", &["evil.example"]);
