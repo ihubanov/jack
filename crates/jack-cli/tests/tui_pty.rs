@@ -11222,13 +11222,19 @@ fn accept_480_ctrl_k_stops_a_cycling_foreground_helper() {
         sess.grid_text()
     );
 
-    // (2) The stopped helper is REPORTED as cancelled, never silent. A child with no assistant
-    //     text reports "subagent ended without a report: it was cancelled …" (`end_reason`), so
-    //     the outcome word is the seam — not the empty-text sentence, which this shape never hits.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("it was cancelled")),
-        "the stopped helper left no cancelled report; grid:\n{}",
-        sess.grid_text()
+    // (2) The helper ITSELF stopped. The Agent tool result is rendered in a collapsed row and is
+    //     not in the visible grid (the cancelled report text cannot be asserted there), so measure
+    //     the child on the wire instead: after a settle, two samples a second apart must match — a
+    //     helper still cycling cannot, and this is the same discriminator accept_435 uses for the
+    //     lead. The lead's second request already proves the tool returned; this proves WHY.
+    std::thread::sleep(Duration::from_millis(600));
+    let settled = log.lock().unwrap().child_calls("child-480k");
+    std::thread::sleep(Duration::from_millis(1200));
+    let later = log.lock().unwrap().child_calls("child-480k");
+    assert_eq!(
+        settled, later,
+        "the cancelled helper kept issuing model calls ({settled} -> {later}) — Ctrl-K set the \
+         token but the child's loop never observed it (#480)"
     );
 
     // (3) The stop chord names what it stopped. The screen drops the spaces between cursor
