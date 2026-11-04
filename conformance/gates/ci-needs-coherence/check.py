@@ -23,6 +23,12 @@ THE INVARIANT, mechanically: for every non-optional `needs: N` of a job J, eithe
   * `needs: [{job: N, optional: true}]` (J accepts N's absence), or
   * every rule in J's `rules:` that CREATES J (`when: never` rules delete it) also appears in N's
     `rules:` — J's scope is a SUBSET of N's, so there is no pipeline that creates J without N, or
+  * that creating rule is a `changes:`-only arm whose path set is a SUBSET of one of N's
+    `changes:` arms (added for #367): a commit matching J's narrower list also matches N's
+    shared list, so N is created wherever J is. The literal item-text test would red this CORRECT
+    graph — `judge-qualify` reads the judge's own inputs while `build` must still run for every
+    `crates/**/*` change — so the inclusion is proven per-path (literal-vs-glob, subtree-vs-glob)
+    and unprovable inclusion stays RED, or
   * a rule in N's `rules:` is UNCONDITIONAL — no `if:`/`changes:`, and any `exists:` it names
     resolves in this tree — so N's creation set is universal:
     `- when: always`, or `- exists: ["Cargo.toml"]` where Cargo.toml is present on every commit.
@@ -480,6 +486,84 @@ def _exists_holds(paths, root):
     return all(any(True for _ in Path(root).glob(p)) for p in paths)
 
 
+_GLOB_SPECIAL = re.compile(r"[*?\[]")
+
+
+def _glob_regex(pattern):
+    """A GitLab `changes:` pattern as a regex (its glob: `**` spans directories, `*` one)."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("(?s:" + "".join(out) + r")\Z")
+
+
+def _pattern_covered(path, glob):
+    """True when every path matching `path` also matches `glob` (set inclusion).
+
+    SUFFICIENT ONLY and fail-closed: the provable shapes are a literal path against any glob,
+    and a whole-subtree pattern (`dir/**/*`, `dir/**`) against a glob whose literal prefix it
+    extends. Anything else says False, so the needs edge keeps being judged by the literal
+    rule-subset test (RED, never a false green).
+    """
+    if path == glob:
+        return True
+    if not _GLOB_SPECIAL.search(path):
+        return _glob_regex(glob).match(path) is not None
+    if glob in ("*", "**", "**/*"):
+        return True
+    for suffix in ("/**/*", "/**"):
+        if glob.endswith(suffix):
+            return path.startswith(glob[: -len(suffix)] + "/")
+    return False
+
+
+def _changes_paths(rule):
+    """The `changes:` path list a rule names, or None when it names none."""
+    m = re.search(r"\bchanges:\s*(\[[^\]]*\]|\S+)", rule)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    return [p.strip().strip("\"'") for p in raw.split(",") if p.strip()]
+
+
+def _changes_implied(rule, needed):
+    """A NARROWED `changes:` arm is safe when its path set is a SUBSET of a shared arm's.
+
+    This is the `changes:` analogue of the literal rule-subset test, and it exists because the
+    literal test rejects the very shape #367 wants: `judge-qualify` reads the judge's own inputs
+    while `build` must be created for `crates/**/*`. A commit matching any narrow path also
+    matches the shared arm, so the needed job is created whenever the dependent is — the
+    invariant holds. Scoped to `changes:`-only arms (an `if:`/`exists:` arm is a different
+    condition and is not comparable without evaluating it), and unprovable inclusion says False.
+    """
+    mine = _changes_paths(rule)
+    if mine is None or re.search(r"\b(if|exists):", rule):
+        return False
+    for n in needed:
+        theirs = _changes_paths(n)
+        if theirs is None or re.search(r"\b(if|exists):", n):
+            continue
+        if all(any(_pattern_covered(p, q) for q in theirs) for p in mine):
+            return True
+    return False
+
+
 def _universal(rule, root):
     """True when this ONE rule matches every pipeline (first-match-wins decides the list)."""
     if re.search(r"\b(if|changes):", rule):
@@ -576,7 +660,11 @@ def judge(text, label="ci", root=None):
                 continue
             # A `when: never` rule DELETES the job; it can never be the rule that creates it here,
             # so it must not count as an unshared creation rule (that is the other false RED).
-            extra = [r for r in mine if _creates(r) and r not in needed]
+            # A narrower `changes:` arm is not an "unshared" rule: it is a SUBSET of a shared
+            # arm, so the needed job is created wherever the dependent is (the #367 judge-inputs
+            # shape — a literal text comparison would red a correct graph).
+            extra = [r for r in mine if _creates(r) and r not in needed
+                     and not _changes_implied(r, needed)]
             # But a conditional deletion in the NEEDED job carves pipelines out even when its
             # catch-all text is shared: first match wins, so `- if: X when: never` before a
             # `- when: always` means the job is absent wherever X holds, while the dependent —
@@ -968,6 +1056,35 @@ build:
 e2e:
   rules:
     - *nosuch-rule
+  needs: [build]
+  script: [y]
+"""),
+    # --- `changes:` SUBSET: a dependent may narrow to what it actually reads (#367) -----------
+    ("af: a narrowed changes: list that is a SUBSET of the needed job's list", True, """
+.inputs: &inputs
+  - &chg-rule
+    changes: ["crates/**/*", "bench/**/*", "bundle.lock"]
+build:
+  interruptible: false
+  rules: *inputs
+  script: [x]
+.judge: &judge
+  - &judge-rule
+    changes: ["crates/jack-dynmem/src/judge_child.rs", "bench/judge-qualify/**/*", "bundle.lock"]
+judge:
+  rules: *judge
+  needs: [build]
+  script: [y]
+"""),
+    ("ag: a changes: path the needed job's list does not cover", False, """
+build:
+  interruptible: false
+  rules:
+    - changes: ["docs/**/*"]
+  script: [x]
+judge:
+  rules:
+    - changes: ["crates/jack-tui/src/lib.rs"]
   needs: [build]
   script: [y]
 """),

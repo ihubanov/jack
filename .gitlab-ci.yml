@@ -2258,8 +2258,32 @@ build:
 # `judge-qualify` and NO release job; api p8336 (no variable) created NO judge row at all; api
 # p8337 (`JUDGE_QUALIFY=1`) created `judge-qualify-release`. Both api rows were canceled before
 # they could claim the lock.
-# `rules` are composed from the per-rule anchors (`*release-inputs-rule-*`), never a copied
-# 45-path `changes:` list (#204/#2220); both jobs see exactly `build`'s own scope.
+# `rules` are composed from per-rule anchors, never a copied `changes:` list (#204/#2220).
+#
+# SCOPE, second cut (#367, measured 2026-10-30). The two classes no longer share a `changes:`
+# list. The MR class read `*release-inputs-rule-changes`, which carries `crates/**/*`, so EVERY
+# code MR (TUI, tools, tests) created a ~36-serialized-minute qualification its diff could not
+# move — six MRs were queued ~3.5 h. The MR class now reads the JUDGE-INPUTS list below, which
+# names only what the job's measurement is a function of:
+#   * the Hunch pin — `bundle.lock` (HUNCH_REPO/TAG/SHA/HUNCH_REQUIRED) — and the zipapp
+#     builder that turns it into `hunch.pyz` plus the hunch self-tests that builder's own job
+#     runs (`ops/build-hunch-zipapp.sh`, `ops/hunch-child-contract-test.py`,
+#     `ops/hunch-http-selftest.py`, `ops/hunch-zipapp-main.py`);
+#   * Jack's judge client/child and the managed-config reader it adopts the pin through
+#     (`crates/jack-dynmem/src/judge{,_capture,_child}.rs`, `thread_judge.rs`, the Rust↔zipapp
+#     e2e `crates/jack-dynmem/tests/hunch_e2e.rs`, `crates/jack-sage/src/judge_server.rs`,
+#     `crates/jack-config/src/lib.rs`);
+#   * the seed set and evaluator scripts the job RUNS — `bench/judge-qualify/**/*`
+#     (`qualify.py`, `abstain.py`, `metrics.py`, `pairs/`).
+# Everything the old arm admitted through `crates/**/*` that the job does not read (TUI,
+# tools/perm, sandbox, unrelated tests) is deliberately absent.
+# The RELEASE class is the other half of the proof and stays on the FULL `*release-inputs` list:
+# main/tag is where the whole tip is proven, so a judge change that reached main through a path
+# this narrow list does not name is still judged on the tip. Neither arm is a transcription of
+# the other — each job composes its rules from one shared anchor.
+.judge-inputs: &judge-inputs
+  - &judge-inputs-rule-changes
+    changes: ["bundle.lock", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "crates/jack-dynmem/src/judge.rs", "crates/jack-dynmem/src/judge_capture.rs", "crates/jack-dynmem/src/judge_child.rs", "crates/jack-dynmem/src/thread_judge.rs", "crates/jack-dynmem/tests/hunch_e2e.rs", "crates/jack-sage/src/judge_server.rs", "crates/jack-config/src/lib.rs", "bench/judge-qualify/**/*"]
 .judge-qualify:
   image: rust:1-bookworm
   stage: build
@@ -2354,6 +2378,8 @@ build:
     expire_in: 1 week
 
 # MR class: cancellable, because a superseded MR's row is dead weight in a serial resource group.
+# SCOPE: the narrow judge-inputs list, NOT `*release-inputs-rule-changes` (see the scope block
+# above) — a code MR that cannot move a judge verdict must not queue the serial qualification.
 judge-qualify:
   extends: .judge-qualify
   interruptible: true
@@ -2362,7 +2388,7 @@ judge-qualify:
       when: never
     - *release-inputs-rule-draft
     - *release-inputs-rule-tag
-    - *release-inputs-rule-changes
+    - *judge-inputs-rule-changes
 
 # Release class: the post-merge/tag measurement, and the opt-in for api/web evidence runs.
 # INTERRUPTIBLE since #367: only main's tip may hold the serial resource group; a superseded run is
