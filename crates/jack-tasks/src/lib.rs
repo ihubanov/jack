@@ -606,7 +606,10 @@ impl LocalTaskStore {
             if status != Some("planned") && status != Some("in_progress") {
                 continue;
             }
-            let content = row.get("content").and_then(Value::as_str).unwrap_or_default();
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if !is_lifecycle_noise(content) {
                 continue;
             }
@@ -1047,7 +1050,10 @@ mod tests {
         );
 
         // Re-running moves nothing: the noisy rows are already `dropped`.
-        assert!(store.retire_lifecycle_noise().unwrap().is_empty(), "the cleanup is idempotent");
+        assert!(
+            store.retire_lifecycle_noise().unwrap().is_empty(),
+            "the cleanup is idempotent"
+        );
     }
 
     /// The noise predicate matches the two auto-generated shapes on their prefix only.
