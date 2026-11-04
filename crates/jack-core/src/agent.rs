@@ -11101,6 +11101,191 @@ mod tests {
         );
     }
 
+    /// #469 x #470 — the two frames must not double-frame one ask. A burst of prompts is delivered
+    /// as ONE coalesced brief, whose per-message `--- message i/n ---` markers are the *coalescing*
+    /// frame. #470 pushes a harness `already-delivered` frame above a re-seated ask. Both frames can
+    /// land on the same burst, so this drives the REAL flow — `PromptQueue::take_all` →
+    /// `coalesce_user_prompts` → `request_messages` across a fold — and pins the exact framing so a
+    /// regression cannot frame the same brief twice:
+    ///
+    /// * On the **opening** request (the burst's FIRST delivery) the already-delivered frame must be
+    ///   ABSENT — the `--- message` markers are the burst's own boundaries, not a re-show claim.
+    /// * On every **folded** re-show the already-delivered frame appears EXACTLY ONCE, directly above
+    ///   the ask — not once per burst message, and never a second copy of the brief.
+    /// * The `--- message i/n ---` markers survive one-for-one: exactly one per burst prompt, on
+    ///   every request — coalescing does not duplicate them on a re-seat, nor does the re-seat strip
+    ///   them.
+    ///
+    /// **What makes this red before either fix:** pre-#469 the burst is not coalesced, so the
+    /// marker count is not N; pre-#470 the re-seat pushes the bare ask with no frame, so the
+    /// exactly-one-frame assert fails on every folded round. Both counts are exact, so neither can
+    /// pass on zero frames by accident.
+    #[test]
+    fn a_coalesced_burst_and_the_reseat_frame_never_double_frame_the_ask() {
+        // The real coalescing path: drain the queued burst and render it as the one brief the turn
+        // opens on.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("first chunk of the burst"));
+        queue.enqueue(QueuedPrompt::new("second chunk of the burst"));
+        queue.enqueue(QueuedPrompt::new("third chunk of the burst"));
+        let texts: Vec<String> = queue.take_all().into_iter().map(|p| p.text).collect();
+        let brief = coalesce_user_prompts(&texts);
+        let brief_trim = brief.trim().to_string();
+        // Non-vacuity precondition: the burst really carries three coalescing markers.
+        assert_eq!(
+            brief.matches("--- message").count(),
+            3,
+            "precondition: the coalesced burst marks every message boundary"
+        );
+
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-469x470".into()),
+                // Small window so the fold engages within the first few tool rounds below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+
+        // The turn opens on the coalesced burst: the transcript's newest row is the brief itself.
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: brief.clone() }],
+                is_meta: false,
+            },
+        ];
+
+        let count_frames = |out: &[Message]| {
+            out.iter()
+                .filter(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+                .count()
+        };
+        let count_markers = |out: &[Message]| -> usize {
+            out.iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta)
+                .map(|m| m.user_text().matches("--- message").count())
+                .sum()
+        };
+
+        // Opening request: the burst is delivered once, with its coalescing markers, and is NOT
+        // claimed to be an already-delivered re-show.
+        let opening = agent.request_messages(&history);
+        let first = opening.last().expect("the opening request is never empty");
+        assert!(
+            first.is_user_turn() && !first.is_meta && text_of(first) == brief_trim,
+            "the opening request ends on the coalesced brief verbatim"
+        );
+        assert_eq!(
+            count_frames(&opening),
+            0,
+            "the burst's first delivery must NOT carry the already-delivered frame"
+        );
+        assert_eq!(
+            count_markers(&opening),
+            3,
+            "opening: the burst keeps its three coalescing markers — once each"
+        );
+
+        let mut folded_rounds = 0usize;
+        for i in 0..12u32 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(
+                        "filler line that stands in for a large file read\n".repeat(300),
+                    ),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+
+            let out = agent.request_messages(&history);
+            let folded = out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            });
+            if !folded {
+                continue;
+            }
+            folded_rounds += 1;
+
+            // #434 is KEPT: the request still ends on the coalesced brief, verbatim.
+            let last = out.last().expect("the folded request is never empty");
+            assert!(
+                last.is_user_turn() && !last.is_meta && text_of(last) == brief_trim,
+                "round {i}: the folded request still ends on the coalesced brief (#434)"
+            );
+            // The already-delivered frame sits directly above it — and ONLY there.
+            let marker = out
+                .get(out.len() - 2)
+                .expect("the frame must sit above the ask on a folded round");
+            assert!(
+                marker.is_meta && text_of(marker) == RESEAT_ALREADY_DELIVERED_FRAME,
+                "round {i}: the re-seated burst is marked already-delivered (#470)"
+            );
+            // #469 x #470: no double-frame — the frame appears exactly once (not per burst
+            // message, not twice), the brief exactly once, and its three markers survive.
+            assert_eq!(
+                count_frames(&out),
+                1,
+                "round {i}: the already-delivered frame rides the burst exactly once, never once \
+                 per sub-message"
+            );
+            let copies = out
+                .iter()
+                .filter(|m| {
+                    m.is_user_turn() && !m.is_meta && m.user_text().trim() == brief_trim.as_str()
+                })
+                .count();
+            assert_eq!(copies, 1, "round {i}: exactly one copy of the coalesced brief");
+            assert_eq!(
+                count_markers(&out),
+                3,
+                "round {i}: the burst's three coalescing markers survive one-for-one (no \
+                 re-framing, no stripping)"
+            );
+        }
+
+        assert!(
+            folded_rounds >= 3,
+            "the gate needs 3+ folded tool rounds to be non-vacuous (got {folded_rounds})"
+        );
+        witness(&format!(
+            "WITNESS #469x470 folded_rounds={folded_rounds} frames=1 copies=1 markers=3"
+        ));
+    }
+
     /// #468: the lead-side consumer path end to end, at the seam the CLI uses. Drain the file
     /// inbox → render it → enqueue it → the model's FIRST request carries the worker's body and
     /// the sender, and the drained entry is on disk as `read: true` (a second drain is empty).
