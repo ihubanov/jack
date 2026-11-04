@@ -20,36 +20,12 @@ use std::time::Duration;
 use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
 use serde_json::Value;
 
-/// The ONE canonical namespace for the gte-Qwen2 1.5B embedding space (#475).
+/// The canonical gte namespace and its mapping, re-exported from `jack-config` (#475).
 ///
-/// Measured, not assumed: the Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and the laptop's
-/// `llama-server` serves the Q8_0 GGUF as `gte-Qwen2-1.5B-instruct`, and the two agree at cosine
-/// 0.999+ on plain text (#475 notes 24991/25004). They are the SAME space, so they must share ONE
-/// namespace — otherwise a vector written by the remote would never match a locally embedded query
-/// and recall would silently split in two.
-pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
-
-/// Map a producing model name onto the **canonical namespace** of the embedding space it belongs
-/// to (#475).
-///
-/// Two normalisations, both narrow and named:
-/// - a leading org/user segment is dropped (`org/model` → `model`): the Jetson's vLLM serves the
-///   HuggingFace id, the laptop's `llama-server` the bare name;
-/// - a model whose stem is [`CANONICAL_GTE_NAMESPACE`] maps to it, so a quantization tag
-///   (`…-Q8_0`) stays in the same space — only the weights' precision changed, which is the same
-///   1536-dim space and the interchangeability this issue measured.
-///
-/// Every other model is its own namespace, verbatim: this table is the measured-interchangeability
-/// list, not a guess, and an unlisted model must never be silently merged with another space.
-#[must_use]
-pub fn canonical_namespace(model: &str) -> String {
-    let model = model.trim();
-    let stem = model.rsplit('/').next().unwrap_or(model);
-    if stem.starts_with(CANONICAL_GTE_NAMESPACE) {
-        return CANONICAL_GTE_NAMESPACE.to_string();
-    }
-    stem.to_string()
-}
+/// They are NOT declared here: `jack-sage` stamps the recall space and cannot depend on this
+/// crate, so a second copy would let the writer and the reader drift apart — the exact split the
+/// canonical mapping exists to prevent. One declaration, in the crate both sides depend on.
+pub use jack_config::{canonical_namespace, CANONICAL_GTE_NAMESPACE};
 
 /// The embedding endpoint + model, resolved from Jack's knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]

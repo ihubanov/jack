@@ -159,6 +159,41 @@ pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
 /// any `Debug` output render a fixed placeholder instead of the key (#475).
 pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
 
+/// The ONE canonical namespace for the gte-Qwen2 1.5B embedding space (#475).
+///
+/// Measured, not assumed: the Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
+/// `llama-server` serves the Q8_0 GGUF as `gte-Qwen2-1.5B-instruct`, and the two agree at cosine
+/// 0.999+ on plain text (#475 notes 24991/25004). They are the SAME space, so they must share ONE
+/// namespace — otherwise a vector written by the remote would never match a locally embedded query
+/// and recall would silently split in two.
+///
+/// It lives in `jack-config` because that is the only crate **both** sides depend on: `jack-sage`
+/// stamps the recall space with it, and `jack-dynmem` namespaces stored chunks with it. One
+/// declaration, so the writer and the reader cannot drift.
+pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
+
+/// Map a producing model name onto the **canonical namespace** of the embedding space it belongs
+/// to (#475).
+///
+/// Two normalisations, both narrow and named:
+/// - a leading org/user segment is dropped (`org/model` → `model`): the Jetson's vLLM serves the
+///   HuggingFace id, the laptop's `llama-server` the bare name;
+/// - a model whose stem is [`CANONICAL_GTE_NAMESPACE`] maps to it, so a quantization tag
+///   (`…-Q8_0`) stays in the same space — only the weights' precision changed, which is the same
+///   1536-dim space and the interchangeability this issue measured.
+///
+/// Every other model is its own namespace, verbatim: this table is the measured-interchangeability
+/// list, not a guess, and an unlisted model must never be silently merged with another space.
+#[must_use]
+pub fn canonical_namespace(model: &str) -> String {
+    let model = model.trim();
+    let stem = model.rsplit('/').next().unwrap_or(model);
+    if stem.starts_with(CANONICAL_GTE_NAMESPACE) {
+        return CANONICAL_GTE_NAMESPACE.to_string();
+    }
+    stem.to_string()
+}
+
 /// A secret read from the environment (an API key) that **cannot be printed**.
 ///
 /// `Debug` renders a fixed placeholder, and there is deliberately no `Display` impl, so the value
