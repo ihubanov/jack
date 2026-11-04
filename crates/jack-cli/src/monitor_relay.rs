@@ -618,19 +618,21 @@ mod tests {
         );
         assert!(relay.live().is_empty(), "a fresh session watches nothing");
 
-        relay.started(job("m-1", "until ready; do sleep 1; done", None));
+        // The `event` helper pins the id to `monitor-1`, so the job must carry that id too — an
+        // entry stored under one id is never cleared by an event naming another.
+        relay.started(job("monitor-1", "until ready; do sleep 1; done", None));
         let live = relay.live();
         assert_eq!(live.len(), 1, "the started watch is live: {live:?}");
-        assert_eq!(live[0].id, "m-1");
+        assert_eq!(live[0].id, "monitor-1");
         assert_eq!(live[0].command, "until ready; do sleep 1; done");
-        assert_eq!(live[0].description, "watch m-1");
+        assert_eq!(live[0].description, "watch monitor-1");
 
         // A mid-stream window does not close the watch (#463's rule, reused here).
-        relay.event(event("watch m-1", "still waiting\n", None));
+        relay.event(event("watch monitor-1", "still waiting\n", None));
         assert_eq!(relay.live().len(), 1, "a window is not an exit");
 
         relay.event(event(
-            "watch m-1",
+            "watch monitor-1",
             "",
             Some(jack_tools::MonitorExit::Exited(Some(0))),
         ));
@@ -654,9 +656,9 @@ mod tests {
                 sink.push(count);
             }
         }));
-        relay.started(job("m-1", "sleep 5", None));
+        relay.started(job("monitor-1", "sleep 5", None));
         relay.event(event(
-            "watch m-1",
+            "watch monitor-1",
             "",
             Some(jack_tools::MonitorExit::Exited(Some(0))),
         ));
