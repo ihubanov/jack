@@ -2086,6 +2086,16 @@ pub async fn run_interactive(
                             detail,
                         })
                         .await;
+                        // #381: the same check the `-p` driver makes at its own ending seam. A
+                        // reply that promises to continue once something outside lands strands the
+                        // user, because the next turn starts only when they type. Reported to the
+                        // debug log (the alternate screen is up here, so no stderr); the reply
+                        // itself is never rewritten.
+                        crate::turn::note_promised_resume(
+                            &crate::turn::final_text(&result.messages),
+                            "the turn is ending",
+                            false,
+                        );
                         history = result.messages;
                     }
                     Some(Err(err)) => {
