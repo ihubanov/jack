@@ -132,16 +132,22 @@ impl RememberRequest {
 
 /// `sage_reflect` request (spec §4): per-task fitness feedback. `task_summary` is required.
 ///
-/// **OPEN (type not pinned):** the spec tables `dos`/`donts` without a type, so they are held as
-/// raw [`Value`] — the implementer does **not** guess whether they are strings or arrays.
+/// `dos`/`donts` are held as raw [`Value`]. The node's **own** client, observed (#461), takes only
+/// a JSON **string** for either half and builds one memory per half: `dos` → a `fact`
+/// `"[DO] <text>"`, `donts` → an `observation` `"[DON'T] <text>"`, plus an `observation`
+/// `"[Task Reflection] <task_summary>"`. A non-string half is **dropped in silence** — an array of
+/// two strings, an object and a number each emitted only the `[Task Reflection]` write and no
+/// `[DO]`/`[DON'T]` request at all (observed), so the caller could not tell a stored half from an
+/// ignored one. Jack therefore refuses a non-string half loudly instead of serialising a shape the
+/// node throws away.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflectRequest {
     /// Summary of the task just completed (**required**).
     pub task_summary: String,
-    /// What went right. **OPEN** — the spec does not pin the type (see type-level doc).
+    /// What went right: one string (see the type-level doc).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dos: Option<Value>,
-    /// What went wrong. **OPEN** — the spec does not pin the type (see type-level doc).
+    /// What went wrong: one string (see the type-level doc).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donts: Option<Value>,
     /// Domain tag.

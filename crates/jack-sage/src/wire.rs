@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
 use crate::judge_server;
-use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
+use crate::request::{BacklogRequest, MemoryType, RecallRequest, ReflectRequest, RememberRequest};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
@@ -70,6 +70,16 @@ pub const SUBMIT_PATH: &str = "/v1/memory/submit";
 /// The node's **text** recall lane (`POST /v1/memory/search`, an FTS5 match over content rather
 /// than a cosine over vectors) — the lane `keyword_only` has always claimed to run (#364).
 pub const SEARCH_PATH: &str = "/v1/memory/search";
+/// The write **pre-check** (`POST /v1/memory/pre-validate`, signed). It runs the node's three
+/// validators (dedup / quality / consistency) and answers
+/// `{"accepted":bool,"quorum":"N/3","votes":[{validator,decision,reason}]}` (#461).
+///
+/// It is a **gate**, not advice: the node's own client pre-validates every part it means to store
+/// and submits only the parts that came back `accepted` (observed — with every pre-validate forced
+/// to reject, zero submits followed on the whole `sage_reflect` path). `POST /v1/memory/submit`
+/// does **not** re-run the check (observed — forced-accept let a 10-char body commit), so a
+/// caller that skips this route can write past the quality validator.
+pub const PRE_VALIDATE_PATH: &str = "/v1/memory/pre-validate";
 /// The one embedding space in which a stored vector can **never** match a different text: the
 /// node's SHA-256 pseudo-embedder (`internal/embedding/hash.go`), whose space id is `hash`.
 /// Any difference between the written and queried text — one character, one suffix — yields an
@@ -1046,6 +1056,52 @@ fn held_retry_log(attempt: usize, max: usize) -> String {
     format!("sage-submit: held, retry {attempt}/{max}")
 }
 
+/// The node's verdict on one would-be write (`POST /v1/memory/pre-validate`, #461).
+///
+/// `accepted` alone is not enough to act on: a **duplicate** is realised as a rejection (the dedup
+/// validator votes `reject`), and the node's own client still treats it as a success — the lesson is
+/// already in the store. Only the validator that voted is read for that distinction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreVerdict {
+    /// Every validator passed (or the quorum did).
+    Accepted,
+    /// Rejected, and the only rejecting validator was dedup: the content is already stored.
+    Duplicate(String),
+    /// Rejected by a substantive validator (quality / consistency).
+    Rejected(String),
+}
+
+impl PreVerdict {
+    /// Read the verdict off the observed answer:
+    /// `{"accepted":bool,"quorum":"N/3","votes":[{validator,decision,reason}]}`.
+    fn from_answer(answer: &Value) -> Self {
+        if answer.get("accepted").and_then(Value::as_bool) == Some(true) {
+            return Self::Accepted;
+        }
+        let rejection = answer
+            .get("votes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|vote| vote.get("decision").and_then(Value::as_str) == Some("reject"));
+        let Some(vote) = rejection else {
+            return Self::Rejected(format!(
+                "pre-validate refused without a vote to name why: {answer}"
+            ));
+        };
+        let reason = format!(
+            "{}: {}",
+            vote.get("validator").and_then(Value::as_str).unwrap_or("?"),
+            vote.get("reason").and_then(Value::as_str).unwrap_or("?")
+        );
+        if vote.get("validator").and_then(Value::as_str) == Some("dedup") {
+            Self::Duplicate(reason)
+        } else {
+            Self::Rejected(reason)
+        }
+    }
+}
+
 impl HttpSageTransport {
     /// Build from explicit configuration.
     ///
@@ -1536,11 +1592,7 @@ impl HttpSageTransport {
     /// **never** retried — it is a 2xx whose tx may already have committed and these writes carry
     /// no idempotency key, so a resubmit would double-write (the node reconciles by `tx_hash`).
     fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
-        let schedule: Vec<Duration> = HELD_RETRY_BACKOFF_SECS
-            .iter()
-            .map(|&secs| Duration::from_secs(secs))
-            .collect();
-        self.submit_with_schedule(request, &schedule)
+        self.submit_with_schedule(request, &self.held_schedule())
     }
 
     /// §13.8: commit one record **now** — the harness path, at verified turn end. This is the
@@ -1548,6 +1600,191 @@ impl HttpSageTransport {
     /// changes (the verified-end gate, never a mid-turn tool call).
     fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
         self.submit(request)
+    }
+
+    /// `sage_reflect` (#461): record a per-task fitness reflection on the observed write wire.
+    ///
+    /// There is **no** `POST /v1/memory/reflect` route (observed: 405 — that path only serves a
+    /// `GET` single-memory lookup by id). The node's own client reflects by building three
+    /// memories and running each through the ordinary write path, which is what this reproduces
+    /// (established by observation, `docs/provenance/sage/461-sage-reflect-write.md`):
+    ///
+    /// | part | confidence | `memory_type` |
+    /// |---|---|---|
+    /// | `[Task Reflection] <task_summary>` | 0.85 | `observation` |
+    /// | `[DO] <dos>` | 0.90 | `fact` |
+    /// | `[DON'T] <donts>` | 0.90 | `observation` |
+    ///
+    /// Each part is `POST /v1/memory/pre-validate` **first** and submitted **only if accepted**.
+    /// That order is load-bearing, not decoration: the check is a gate (forced-reject ⇒ zero
+    /// submits; forced-accept ⇒ `submit` committed a 10-char body the quality validator rejects),
+    /// so skipping it would let a reflection past the node's own quality floor.
+    ///
+    /// A rejected part is reported in the returned `store_errors`, and a run where **no** part
+    /// landed at all **and a part was rejected** is a loud [`SageError::Rejected`] — never a silent
+    /// success (#185). An all-duplicate reflection is the one benign "nothing new stored": the node's
+    /// client skips the submit for it too, and the lesson is already in the store, so it answers
+    /// `already_reflected` rather than an error.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] if the node is unreachable; [`SageError::Malformed`] if a half is
+    /// not a string; [`SageError::Rejected`] if a part was rejected and nothing was stored.
+    fn reflect(&self, request: &ReflectRequest) -> Result<Value, SageError> {
+        let tool = "sage_reflect";
+        let domain = request
+            .domain
+            .clone()
+            .or_else(|| self.config.domain_tag.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
+        // The node's own client takes ONE STRING per half and silently drops anything else (an
+        // array of two `dos` strings stores no `[DO]` memory at all). Refuse loudly rather than
+        // serialise a shape the node throws away.
+        let mut parts: Vec<(String, f64, MemoryType)> = vec![(
+            format!("[Task Reflection] {}", request.task_summary.trim()),
+            0.85,
+            MemoryType::Observation,
+        )];
+        for (key, tag, text, memory_type) in [
+            ("dos", "DO", &request.dos, MemoryType::Fact),
+            ("donts", "DON'T", &request.donts, MemoryType::Observation),
+        ] {
+            let Some(value) = text else { continue };
+            let Some(half) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(SageError::Malformed {
+                    tool: tool.into(),
+                    detail: format!(
+                        "`{key}` must be a single non-empty string; the SAGE node drops any other \
+                         shape silently, so it would report the reflection stored while that half \
+                         never landed"
+                    ),
+                });
+            };
+            parts.push((format!("[{tag}] {half}"), 0.9, memory_type));
+        }
+
+        let mut stored = 0usize;
+        let mut skipped_duplicates = 0usize;
+        let mut store_errors: Vec<String> = Vec::new();
+        for (content, confidence, memory_type) in parts {
+            let remember = RememberRequest {
+                content: content.clone(),
+                memory_type: Some(memory_type),
+                confidence: Some(confidence),
+                domain: Some(domain.clone()),
+                tags: None,
+                replaces_memory_id: None,
+                replacement_reason: None,
+            };
+            match self.pre_validate(&remember, memory_type)? {
+                PreVerdict::Accepted => {}
+                // Dedup is the one rejection the node's client treats as benign: the lesson is
+                // already in the store.
+                PreVerdict::Duplicate(reason) => {
+                    skipped_duplicates += 1;
+                    eprintln!(
+                        "sage-reflect: kept an existing memory instead of duplicating: {reason}"
+                    );
+                    continue;
+                }
+                PreVerdict::Rejected(reason) => {
+                    store_errors.push(format!("memory rejected by validators: {reason}"));
+                    continue;
+                }
+            }
+            match self.submit_capturing(tool, &remember, &self.held_schedule()) {
+                Ok(_) => stored += 1,
+                Err(err) => store_errors.push(format!("{err}")),
+            }
+        }
+
+        // Nothing NEW landed, but duplicates are not a failure: the lesson is already in the store,
+        // which is the outcome a reflection is for. Only a reflection where a part was actually
+        // REJECTED (a substantive validator, or a submit that failed) is a loud error — never a
+        // count that reads "stored" over an empty write, and never an error over "already known".
+        if stored == 0 && !store_errors.is_empty() {
+            return Err(SageError::Rejected {
+                tool: tool.into(),
+                detail: store_errors.join("; "),
+            });
+        }
+        let (status, message) = match (stored, skipped_duplicates, store_errors.is_empty()) {
+            (_, _, false) => (
+                "partially_stored",
+                format!(
+                    "Reflection only partially stored: {} of {} parts failed to commit.",
+                    store_errors.len(),
+                    stored + store_errors.len()
+                ),
+            ),
+            (0, n, true) => (
+                "already_reflected",
+                format!(
+                    "Every part of the reflection is already in the store ({n} duplicate(s)); \
+                     nothing was rewritten."
+                ),
+            ),
+            (_, _, true) => ("reflected", "Reflection stored.".to_string()),
+        };
+        let mut out = json!({
+            "status": status,
+            "message": message,
+            "task": request.task_summary,
+            "memories_stored": stored,
+            "skipped_duplicates": skipped_duplicates,
+        });
+        if !store_errors.is_empty() {
+            out["store_errors"] = json!(store_errors);
+        }
+        Ok(out)
+    }
+
+    /// The bounded fence-retry schedule `submit` uses (`HELD_RETRY_BACKOFF_SECS`).
+    fn held_schedule(&self) -> Vec<Duration> {
+        HELD_RETRY_BACKOFF_SECS
+            .iter()
+            .map(|&secs| Duration::from_secs(secs))
+            .collect()
+    }
+
+    /// One signed `POST /v1/memory/pre-validate` (#461): the node's three validators over the
+    /// record a submit would carry. The verdict is read off the node's own `votes[]`, because
+    /// `accepted` alone cannot tell "already in the store" (benign) from "failed a validator".
+    fn pre_validate(
+        &self,
+        request: &RememberRequest,
+        memory_type: MemoryType,
+    ) -> Result<PreVerdict, SageError> {
+        let body = json!({
+            "content": request.content,
+            "domain": request.domain,
+            "type": memory_type,
+            "confidence": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
+        });
+        let body = serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
+            tool: "sage_reflect".into(),
+            detail: format!("serialize pre-validate request: {e}"),
+        })?;
+        let url = format!("{}{PRE_VALIDATE_PATH}", self.config.endpoint);
+        // #344: sign the path the request will actually carry (endpoint prefix included).
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let status = response.status;
+        if !(200..300).contains(&status) {
+            return Err(SageError::Rejected {
+                tool: "sage_reflect".into(),
+                detail: format!("pre-validate HTTP {status}: {parsed}"),
+            });
+        }
+        Ok(PreVerdict::from_answer(&parsed))
     }
 
     /// §13.8: take everything staged this turn out of the buffer. Draining before submitting is
@@ -1964,19 +2201,31 @@ impl SageTransport for HttpSageTransport {
                  removed"
                     .into(),
             )),
-            // The remaining kanban **write** tools (`sage_reflect`/`sage_turn`) are NOT part of the
-            // captured wire and are deliberately not invented. They fail LOUDLY with the reason,
-            // never a silent success (#185) — an absent write route must be distinguishable from a
-            // completed one in the model-visible result.
-            //
-            // The bundled node (v11.23.23) serves no POST turn/reflect route at all (observed: POST
-            // /v1/memory/{turn,reflect} -> 405; the paths only match a GET single-memory lookup by
-            // id), so there is no write RPC to route these two onto.
-            other @ ("sage_reflect" | "sage_turn") => Err(SageError::Transport(format!(
-                "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
-                     of the captured wire; Jack refuses to invent a route. Semantic recall is \
-                     available as `sage_recall`; the task board is Jack's local store."
-            ))),
+            // #461: `sage_reflect` is on the wire after all. There is no POST
+            // `/v1/memory/reflect` route (405 — the path only serves a GET single-memory lookup by
+            // id), so it rides the observed write path: three memories, each pre-validated and
+            // submitted. See `Self::reflect` and
+            // `docs/provenance/sage/461-sage-reflect-write.md`.
+            "sage_reflect" => {
+                let request: ReflectRequest =
+                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
+                        tool: "sage_reflect".into(),
+                        detail: format!("invalid input: {e}"),
+                    })?;
+                self.reflect(&request)
+            }
+            // `sage_turn` is NOT on the captured write wire in the same sense: the node serves no
+            // `POST /v1/memory/turn` (observed 405), and the turn is a recall+store cycle Jack
+            // does not reproduce. It fails LOUDLY with the reason, never a silent success (#185) —
+            // an absent write route must be distinguishable from a completed one in the
+            // model-visible result.
+            "sage_turn" => Err(SageError::Transport(
+                "SAGE tool `sage_turn` needs a turn write RPC; the observed node (v11.23.23) \
+                 serves none (POST /v1/memory/turn -> 405), and Jack refuses to invent a route. \
+                 Semantic recall is available as `sage_recall`; the task board is Jack's local \
+                 store."
+                    .into(),
+            )),
             other => Err(SageError::Transport(format!(
                 "SAGE tool `{other}` is not on the observed wire"
             ))),
@@ -2513,23 +2762,25 @@ mod egress_tests {
         );
     }
 
-    /// #185: a kanban **write** tool still on no captured route (`sage_reflect`/`sage_turn`) fails
-    /// LOUDLY (Transport), never a silent success, so an absent write route is distinguishable from
+    /// #185: a kanban **write** tool still on no captured route (`sage_turn`) fails LOUDLY
+    /// (Transport), never a silent success, so an absent write route is distinguishable from
     /// a completed one.
+    ///
+    /// #461 moved `sage_reflect` OFF this list: it now rides the observed write wire (see
+    /// `sage_reflect_records_every_part_through_the_observed_write_wire`). Only `sage_turn`
+    /// remains genuinely absent.
     #[test]
     fn uncaptured_kanban_write_tools_fail_loudly_not_silently() {
         let t = transport("http://127.0.0.1:1");
-        for tool in ["sage_reflect", "sage_turn"] {
-            let err = t.call(tool, &json!({})).unwrap_err();
-            assert!(
-                err.is_transport(),
-                "`{tool}` must be a loud transport error"
-            );
-            assert!(
-                err.to_string().contains("write RPC"),
-                "`{tool}` must name the missing write route: {err}"
-            );
-        }
+        let err = t.call("sage_turn", &json!({})).unwrap_err();
+        assert!(
+            err.is_transport(),
+            "`sage_turn` must be a loud transport error"
+        );
+        assert!(
+            err.to_string().contains("write RPC"),
+            "`sage_turn` must name the missing write route: {err}"
+        );
     }
 
     /// #436: a `memory_type:"task"` record is REFUSED **before anything is signed or sent**, on
@@ -2774,6 +3025,265 @@ mod egress_tests {
             .map(|(_, b)| b)
             .unwrap_or_default();
         serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    /// The **path** of a recorded HTTP request (`POST /v1/memory/submit HTTP/1.1` -> that path).
+    fn request_path(raw: &str) -> String {
+        raw.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// #461: a scripted node that also answers by **path**, so a test can script the
+    /// pre-validate verdict and the submit separately and see which one was asked first. Each
+    /// `(path, response)` is consumed by one connection; a request to any other path gets a 404,
+    /// so a misplaced route shows up as a refusal rather than passing on the wrong answer.
+    fn serve_by_path(script: Vec<(&'static str, String)>) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for (path, response) in script {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_full_request(&mut sock);
+                let answered = if request_path(&request) == path {
+                    response
+                } else {
+                    http_response("404 Not Found", r#"{"detail":"unscripted path"}"#)
+                };
+                sink.lock().unwrap().push(request);
+                let _ = sock.write_all(answered.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// The observed pre-validate answer, with all three validators on one side.
+    fn pre_validate_answer(accepted: bool, reason: &str) -> String {
+        let decision = if accepted { "accept" } else { "reject" };
+        http_response(
+            "200 OK",
+            &format!(
+                r#"{{"accepted":{accepted},"quorum":"3/3","votes":[
+                    {{"validator":"dedup","decision":"accept","reason":"content is unique"}},
+                    {{"validator":"quality","decision":"{decision}","reason":"{reason}"}},
+                    {{"validator":"consistency","decision":"accept","reason":"passes"}}]}}"#
+            ),
+        )
+    }
+
+    /// #461 (RED before the change, GREEN after): `sage_reflect` is **on** the observed write wire.
+    ///
+    /// This is the regression test, and it goes through [`SageTransport::call`] — the dispatch the
+    /// model's tool call resolves to — **not** `reflect()`, so it compiles on the pre-#461 tree and
+    /// fails there on its assertion rather than on a missing method. On that tree the arm matched
+    /// `sage_reflect` and returned
+    /// `needs the SAGE node's kanban write RPC, which is not part of the captured wire`, sending
+    /// **nothing**: a tool that always fails costs the model a turn and teaches it to distrust the
+    /// memory tools, which is the harm the issue is about.
+    ///
+    /// The node is scripted with the observed shapes: one pre-validate per part, then one submit
+    /// per accepted part.
+    #[test]
+    fn sage_reflect_records_every_part_through_the_observed_write_wire() {
+        let mut script: Vec<(&'static str, String)> = Vec::new();
+        for _ in 0..3 {
+            script.push(("/v1/memory/pre-validate", pre_validate_answer(true, "ok")));
+            script.push((
+                SUBMIT_PATH,
+                http_response("201 Created", r#"{"memory_id":"m","status":"proposed"}"#),
+            ));
+        }
+        let (endpoint, seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+
+        let answer = t
+            .call(
+                "sage_reflect",
+                &json!({
+                    "task_summary": "port the reflect tool onto the write wire",
+                    "dos": "observe the route, never invent it",
+                    "donts": "assume pre-validate is optional",
+                    "domain": "d",
+                }),
+            )
+            .unwrap_or_else(|err| {
+                panic!("sage_reflect must reach the node, not refuse locally: {err}")
+            });
+        assert_eq!(answer["status"], "reflected");
+        assert_eq!(answer["memories_stored"], 3);
+        assert_eq!(answer["skipped_duplicates"], 0);
+
+        let seen = seen.lock().unwrap();
+        let paths: Vec<String> = seen.iter().map(|raw| request_path(raw)).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/memory/pre-validate",
+                SUBMIT_PATH, // [Task Reflection]
+                "/v1/memory/pre-validate",
+                SUBMIT_PATH, // [DO]
+                "/v1/memory/pre-validate",
+                SUBMIT_PATH, // [DON'T]
+            ],
+            "every part must be pre-validated BEFORE it is submitted"
+        );
+        // The three contents, in order, are the node's own shape (#461).
+        let bodies: Vec<Value> = seen.iter().map(|raw| request_body(raw)).collect();
+        assert_eq!(
+            bodies[1]["content"],
+            "[Task Reflection] port the reflect tool onto the write wire"
+        );
+        assert_eq!(
+            bodies[3]["content"],
+            "[DO] observe the route, never invent it"
+        );
+        assert_eq!(
+            bodies[5]["content"],
+            "[DON'T] assume pre-validate is optional"
+        );
+        assert_eq!(bodies[1]["memory_type"], "observation");
+        assert_eq!(bodies[3]["memory_type"], "fact");
+        assert_eq!(bodies[5]["memory_type"], "observation");
+        assert_eq!(bodies[3]["confidence_score"], 0.9);
+    }
+
+    /// #461: **pre-validate is a GATE**. A part the validators reject is never submitted — the node
+    /// does not re-check on `submit` (observed), so submitting past it would write below the
+    /// quality floor. Only the accepted parts commit, and the result says which one was refused.
+    #[test]
+    fn sage_reflect_never_submits_a_part_the_validators_rejected() {
+        let mut script: Vec<(&'static str, String)> = vec![
+            ("/v1/memory/pre-validate", pre_validate_answer(true, "ok")),
+            (
+                SUBMIT_PATH,
+                http_response("201 Created", r#"{"memory_id":"m"}"#),
+            ),
+            (
+                "/v1/memory/pre-validate",
+                pre_validate_answer(false, "content too short (4 chars, minimum 20)"),
+            ),
+            ("/v1/memory/pre-validate", pre_validate_answer(true, "ok")),
+            (
+                SUBMIT_PATH,
+                http_response("201 Created", r#"{"memory_id":"m"}"#),
+            ),
+        ];
+        script.push((
+            SUBMIT_PATH,
+            http_response("500 Internal Server Error", "{}"),
+        ));
+        let (endpoint, seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let mut request = ReflectRequest::new("a rejected half is never submitted");
+        request.dos = Some(json!("too short"));
+        request.donts = Some(json!("a donts half long enough to pass every validator"));
+
+        let answer = t
+            .reflect(&request)
+            .expect("a partial store is still an answer");
+        assert_eq!(answer["status"], "partially_stored");
+        assert_eq!(answer["memories_stored"], 2);
+        let errors = answer["store_errors"]
+            .as_array()
+            .expect("the refusal is named");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.as_str().unwrap_or_default().contains("content too short")),
+            "the model must see WHY the half was dropped: {answer}"
+        );
+        let submissions = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|raw| request_path(raw) == SUBMIT_PATH)
+            .count();
+        assert_eq!(
+            submissions, 2,
+            "the rejected [DO] part must never be submitted"
+        );
+    }
+
+    /// #461: an all-duplicate reflection is a benign no-op (the node's own client treats a dedup
+    /// rejection as "already in the store"), while a reflection where **nothing** landed is a loud
+    /// error — never a count that says "stored" over an empty write.
+    #[test]
+    fn sage_reflect_distinguishes_duplicates_from_a_total_failure() {
+        let dedup = http_response(
+            "200 OK",
+            r#"{"accepted":false,"quorum":"2/3","votes":[
+                {"validator":"dedup","decision":"reject","reason":"duplicate content (hash: ab)"},
+                {"validator":"quality","decision":"accept","reason":"passes"},
+                {"validator":"consistency","decision":"accept","reason":"passes"}]}"#,
+        );
+        let script: Vec<(&'static str, String)> = vec![
+            ("/v1/memory/pre-validate", dedup.clone()),
+            ("/v1/memory/pre-validate", dedup.clone()),
+            ("/v1/memory/pre-validate", dedup),
+        ];
+        let (endpoint, seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let mut request = ReflectRequest::new("say the same thing twice");
+        request.dos = Some(json!("one string dos"));
+        request.donts = Some(json!("one string donts"));
+        let answer = t
+            .reflect(&request)
+            .expect("an all-duplicate reflection is not a failure");
+        assert_eq!(answer["memories_stored"], 0);
+        assert_eq!(answer["skipped_duplicates"], 3);
+        assert_eq!(answer["status"], "already_reflected");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| request_path(r) == SUBMIT_PATH)
+                .count(),
+            0,
+            "a duplicate must not be resubmitted"
+        );
+
+        // Everything rejected by quality: nothing landed, so the call is a loud error.
+        let script: Vec<(&'static str, String)> = (0..3)
+            .map(|_| {
+                (
+                    "/v1/memory/pre-validate",
+                    pre_validate_answer(false, "content passes no quality check"),
+                )
+            })
+            .collect();
+        let (endpoint, _seen) = serve_by_path(script);
+        let mut request = ReflectRequest::new("nothing lands at all");
+        request.dos = Some(json!("one string dos"));
+        request.donts = Some(json!("one string donts"));
+        let err = transport(&endpoint).reflect(&request).unwrap_err();
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        assert!(err.to_string().contains("quality"), "{err}");
+    }
+
+    /// #461: the node drops a non-string `dos`/`donts` **in silence** (an array of two strings
+    /// stores no `[DO]` memory while the count still reads 2), so Jack refuses it loudly instead of
+    /// reporting a reflection whose half never landed.
+    #[test]
+    fn sage_reflect_refuses_a_non_string_half_instead_of_dropping_it_silently() {
+        let (endpoint, seen) = serve_by_path(Vec::new());
+        let t = transport(&endpoint);
+        let mut request = ReflectRequest::new("an array half");
+        request.dos = Some(json!(["first", "second"]));
+        let err = t.reflect(&request).unwrap_err();
+        assert!(matches!(err, SageError::Malformed { .. }), "{err:?}");
+        assert!(err.to_string().contains("`dos`"), "{err}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused input must not reach the node"
+        );
     }
 
     /// Acceptance (1): a write the node holds behind the signer fence is retried **identically**
