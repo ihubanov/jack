@@ -90,6 +90,7 @@ impl BackgroundShells for ShellJobs {
             handle: SpawnHandle::shell(completion.id.clone(), completion.description.clone()),
             report: completion.report(),
             is_error: completion.is_error(),
+            terminal: true,
         });
         let status = if completion.is_error() {
             TaskStatus::Failed

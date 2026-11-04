@@ -630,9 +630,11 @@ const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 /// them), and no wall-clock timeout applies (`timeout` is a wait bound, and the point of the flag
 /// is not to wait).
 ///
-/// The job ends when its direct shell exits: its process group is taken down with it, the same
-/// policy a foreground call applies to a descendant that inherited its pipes (#396), so a `cmd &`
-/// inside a background job cannot outlive the report that says the job finished.
+/// The job ends when its whole **process group** has exited, not when the direct shell does
+/// (#463): a command may fork the real work (`( loop ) &`, `nohup ... &`) and the launcher shell
+/// can exit first. Reporting at that exit announced completion while the live child still held its
+/// output, and the group kill that followed destroyed it. The supervisor now waits for the group
+/// to drain and reads the output then; `TaskStop` (which signals the group) still ends it early.
 #[cfg(unix)]
 fn spawn_background(
     command: &str,
@@ -715,8 +717,17 @@ fn spawn_background(
     let job_command = command.to_string();
     let job_path = output_path.clone();
     std::thread::spawn(move || {
+        // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
+        // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
+        // on that direct-shell exit reported a running job as done with an empty log, because the
+        // live child still held its output in userspace — and the SIGKILL of the group that
+        // followed destroyed that output. Wait for every member of the group to leave the RUNNING
+        // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
+        // signals the group, and this poll then sees it empty.
         let exit_code = child.wait().ok().and_then(|status| status.code());
-        kill_group(group);
+        while group_has_live_member(group) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         live_groups()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

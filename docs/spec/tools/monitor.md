@@ -75,7 +75,10 @@ The CLI's one implementation (`MonitorRelay`) is shared by both live launches so
    bytes, then the full-output path). Reusing that channel means ONE tested wake path — the same
    one both drivers already drain — instead of a second notification system with its own timing.
    A window is deposited **before** the wake fires, so the relay turn always finds a non-empty
-   queue.
+   queue. #463: the channel's fold now carries a **progress/ending** flag, and only the terminal
+   event is a `completed`/`failed` report. A mid-stream window is an `update`; folding it as a
+   completion made the lead stop watching after the first sample while the script kept printing.
+   The flag also keeps the durable report log to **endings** — a window is transient.
 2. It fires the driver's **own waker** (the interactive loop's `Notify`; the same callback
    `TaskRegistry::on_change` uses). The interactive idle loop selects on a keystroke, the sub-agent
    tree and one `Notify` — it never polls the channel — so a deposit alone would wait for the user

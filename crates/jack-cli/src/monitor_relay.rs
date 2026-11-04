@@ -115,6 +115,10 @@ impl MonitorSink for MonitorRelay {
             handle: SpawnHandle::new(event.id.clone(), event.description.clone()),
             report: render(&event.description, &event),
             is_error: event.exit.is_some_and(|exit| exit.is_error()),
+            // #463: a window (`exit: None`) is progress; only the event that carries the exit
+            // closes the watch. Folding a window as `completed` told the lead the job was over
+            // while the script was still printing.
+            terminal: event.exit.is_some(),
         });
         // Deposited FIRST, woken SECOND: the driver's wake must observe a non-empty queue, or the
         // relay turn it starts would find nothing to narrate.
