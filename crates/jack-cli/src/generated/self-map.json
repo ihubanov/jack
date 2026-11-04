@@ -686,6 +686,10 @@
         },
         {
           "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
         },
         {
