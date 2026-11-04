@@ -940,6 +940,67 @@ pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack --retire-lifecycle-noise [--json]` — the #479 one-off cleanup, **reported** not silent.
+///
+/// #479 stopped the two writers that filled the task store with lifecycle noise, but a store
+/// written before the fix still carries the rows. This moves each still-open noise row
+/// (`Multi-step turn completed: …`, `Objective: "…"`) to `dropped` and **names every id it moved**,
+/// so the operator can see exactly what changed rather than discovering it later.
+///
+/// It is a **status move, never a delete**: every row stays in the store and a finished task is
+/// never taken away. Running it twice is safe — the second run reports nothing because the rows
+/// are already `dropped`, and a row an operator already advanced keeps that status.
+///
+/// **Broken vs empty is preserved:** an unreadable store is **broken** (exit 2), never a silent
+/// "nothing to do".
+pub fn retire_lifecycle_noise(json_out: bool) -> ExitCode {
+    let store = jack_tasks::LocalTaskStore::from_env();
+    let before = match store.list(None, None, None) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("error: local task store is broken, not empty: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let total_before = before.len();
+    let retired = match store.retire_lifecycle_noise() {
+        Ok(ids) => ids,
+        Err(err) => {
+            eprintln!("error: cannot retire lifecycle noise: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if json_out {
+        let document = json!({
+            "retired": retired,
+            "retired_count": retired.len(),
+            "total_before": total_before,
+            "total_after": before.len(),
+        });
+        println!("{document}");
+        return ExitCode::SUCCESS;
+    }
+    if retired.is_empty() {
+        println!(
+            "No lifecycle noise to retire: {total_before} task(s) in the store, none auto-generated."
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "Retired {} auto-generated row(s) to `dropped` (kept, not deleted) out of {total_before} \
+         task(s):",
+        retired.len()
+    );
+    for id in &retired {
+        println!("  {id}");
+    }
+    println!(
+        "The store still holds {total_before} task(s); the moved rows are `dropped`, so the board's \
+         open count no longer includes them."
+    );
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tasks [--json]` (#175, re-based by #436).
 ///
 /// Render **Jack's local task board** (`docs/spec/core/task-board.md`): `sage_backlog` is served

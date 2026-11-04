@@ -264,7 +264,7 @@ async fn a_verified_commit_reports_how_many_staged_facts_were_stored() {
 }
 
 #[tokio::test]
-async fn a_multi_step_turn_adds_a_task_record() {
+async fn a_multi_step_turn_writes_an_observation_and_no_task() {
     // One user turn, two model calls: the model asks for a Read, clears it, then answers.
     let stub = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
@@ -298,16 +298,21 @@ async fn a_multi_step_turn_adds_a_task_record() {
 
     let records = sink.records.lock().unwrap();
     let kinds: Vec<MemoryKind> = records.iter().map(|record| record.kind).collect();
+    // #479: the turn-end observation remains; the task it used to mint is gone, because #436
+    // routes every task record into Jack's local store where it was never advanced.
     assert_eq!(
         kinds,
-        vec![MemoryKind::Observation, MemoryKind::Task],
-        "multi-step work is also a task record"
+        vec![MemoryKind::Observation],
+        "a multi-step turn writes its turn-end observation and NO task (#479)"
     );
     assert_eq!(records[0].domain, "project.test");
     assert_eq!(records[0].kind.as_str(), "observation");
-    assert_eq!(records[1].kind.as_str(), "task");
+    assert!(
+        records.iter().all(|record| record.kind != MemoryKind::Task),
+        "the lane's task store must not gain a per-turn task: {records:?}"
+    );
     eprintln!(
-        "WITNESS #303-S2 multi_step turns={} kinds=observation,task",
+        "WITNESS #479 multi_step turns={} kinds=observation (no task)",
         result.turns
     );
 }
@@ -401,14 +406,17 @@ impl ThreadJudge for ObjectiveJudge {
     }
 }
 
-/// #303 M4: a real `ThreadState` + stub judge pins an objective, and `record_objective` writes
-/// exactly one `task` record tagged `objective` into the configured memory tier. A second judged
-/// turn, and a replay of the first pin's source id, must not add a second entry. This is the
-/// task-ledger (the tier the harness reads) — **not** a SAGE `sage_task` RPC.
+/// #479 (supersedes #303 M4's task-ledger half): a judged objective pin still pins, and writes
+/// **no task** into the capture's sink.
+///
+/// #303 M4 wrote the pin out as a `MemoryKind::Task` record. #436 then routed every task record
+/// into Jack's local task store, so each judged turn minted an `Objective: "<the user's message>"`
+/// row that was created `planned` and never advanced — one of the two writers this issue removed.
+/// The pin itself is unaffected: the tier still pins, still names a topic, and a re-judged turn
+/// still does not re-pin the same id. Only the task-board copy is gone.
 #[test]
-fn an_objective_pin_writes_exactly_one_task_ledger_entry() {
+fn an_objective_pin_writes_no_task() {
     let sink = Arc::new(RecordingSink::default());
-    let capture = MemoryCapture::new(sink.clone(), "project.test");
     let judge = ObjectiveJudge;
     let mut st = ThreadState::new(true);
 
@@ -419,46 +427,31 @@ fn an_objective_pin_writes_exactly_one_task_ledger_entry() {
     };
     assert_eq!(first_pin.topic, "release");
     assert!(
-        capture.record_objective(&first_pin.text, &first_pin.topic, &first_pin.id),
-        "the first objective write lands"
+        first_pin.text.contains("ship the release gate"),
+        "the pin still carries the objective: {:?}",
+        first_pin.text
     );
 
-    // A second judged turn re-states the objective. The tier pins a new id; the ledger dedupes on
-    // the source id, so replaying the first one (a re-judged turn) must be a no-op.
+    // A second judged turn re-states the objective and pins a new id; the pipeline is unchanged
+    // by #479 — what changed is only that a pin no longer reaches the task store.
     let second = st.observe_turn("s4:u1", "ship the release gate now", &judge);
     assert!(
         matches!(&second, ThreadUpdate::Pinned { .. }),
         "the second turn is judged objective too: {second:?}"
     );
-    let suppressed = !capture.record_objective(&first_pin.text, &first_pin.topic, &first_pin.id);
 
     let records = sink.records.lock().unwrap();
-    let objectives: Vec<&MemoryRecord> = records
-        .iter()
-        .filter(|record| {
-            record.kind == MemoryKind::Task && record.tags.iter().any(|tag| tag == "objective")
-        })
-        .collect();
-    assert_eq!(objectives.len(), 1, "one ledger entry: {records:?}");
     assert!(
-        objectives[0].tags.iter().any(|tag| tag == "task-ledger"),
-        "the entry is tagged task-ledger: {:?}",
-        objectives[0]
+        records.iter().all(|record| record.kind != MemoryKind::Task),
+        "an objective pin must not write a task (#479): {records:?}"
     );
-    assert_eq!(objectives[0].domain, "project.test");
-    assert_eq!(objectives[0].confidence, 0.90);
     assert!(
-        objectives[0]
-            .content
-            .contains("Objective: \"ship the release gate\""),
-        "the entry names the objective: {}",
-        objectives[0].content
+        records.is_empty(),
+        "the #479 change removes the only writer here, so nothing reaches the sink: {records:?}"
     );
-    assert!(suppressed, "the replayed source id writes nothing");
     eprintln!(
-        "WITNESS #303-M4 task-ledger entries={} dedupe={}",
-        objectives.len(),
-        if suppressed { 1 } else { 0 }
+        "WITNESS #479 objective-pin task-ledger entries=0 pinned=\"{}\"",
+        first_pin.text
     );
 }
 

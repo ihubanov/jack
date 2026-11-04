@@ -4404,25 +4404,20 @@ impl Agent {
         if state.lock_ok().seen(&turn_id) {
             return;
         }
-        let capture = self.memory.clone();
         let _ = std::thread::Builder::new()
             .name("jack-thread-tier".to_string())
             .spawn(move || {
                 let mut st = state.lock_ok();
-                let update = st.observe_turn(&turn_id, &text, judge.as_ref());
+                st.observe_turn(&turn_id, &text, judge.as_ref());
                 jack_dynmem::log_pins(sink.as_deref(), &session, "main", st.pins());
                 // #303 S2b: the `per_turn` capture point — the pin this turn just judged, written
                 // best-effort from this already-off-turn-path thread. A closed phase refuses it.
                 st.write_shadow(jack_dynmem::CapturePoint::PerTurn);
-                drop(st);
-                // #303 M4: an objective pin is this session's task-ledger entry — one `task` record,
-                // deduped per pin id. Written after the tier lock is released so the bridge call
-                // never extends the lock, and off the turn path either way.
-                if let jack_dynmem::ThreadUpdate::Pinned { pin, .. } = update {
-                    if let Some(capture) = capture.as_ref() {
-                        let _ = capture.record_objective(&pin.text, &pin.topic, &pin.id);
-                    }
-                }
+                // #479: the pin no longer writes a task. #303 M4's "objective ledger" entry was
+                // `MemoryKind::Task`, which #436 routes into Jack's local task store — so every
+                // judged turn minted an `Objective: "<the user's message>"` task that nothing ever
+                // advanced. The pin itself is still recorded here (`write_shadow`, `log_pins`);
+                // only the task-board copy is gone.
             });
     }
 
