@@ -1021,8 +1021,7 @@ mod tests {
             "both noise rows were moved, in store order"
         );
 
-        let status_of = |id: &Value| {
-            let id = id.as_str().unwrap();
+        let status_of = |id: &str| {
             let rows = store.list(None, None, None).unwrap();
             let row = rows
                 .iter()
@@ -1030,16 +1029,21 @@ mod tests {
                 .expect("the row is kept, never taken away");
             row["task_status"].as_str().unwrap().to_string()
         };
-        assert_eq!(status_of(&multi), "dropped");
-        assert_eq!(status_of(&objective), "dropped");
-        assert_eq!(status_of(&real), "planned", "a real task keeps its status");
+        let id_of = |row: &Value| row["memory_id"].as_str().unwrap().to_string();
+        assert_eq!(status_of(&id_of(&multi)), "dropped");
+        assert_eq!(status_of(&id_of(&objective)), "dropped");
         assert_eq!(
-            status_of(&mentions),
+            status_of(&id_of(&real)),
+            "planned",
+            "a real task keeps its status"
+        );
+        assert_eq!(
+            status_of(&id_of(&mentions)),
             "planned",
             "a real task that mentions an objective is not noise"
         );
         assert_eq!(
-            status_of(&already_done),
+            status_of(&id_of(&already_done)),
             "done",
             "an already-advanced row keeps the status the operator gave it"
         );
