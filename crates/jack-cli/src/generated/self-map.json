@@ -1106,7 +1106,7 @@
           "eager": false,
           "kind": "sage",
           "name": "sage_reflect",
-          "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`), under one `task_summary`. The result echoes the `task_summary` it recorded. Use it right after you finish or abandon a task, so the next attempt"
+          "summary": "Record a per-task fitness reflection after a task: what went right (`dos`) and wrong (`donts`), under one `task_summary`. Each half must be ONE STRING — the node stores it as a separate memory and silently drops any other shape, and the nod"
         },
         {
           "eager": false,
