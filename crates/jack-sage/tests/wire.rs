@@ -140,6 +140,8 @@ fn config(endpoint: String) -> HttpSageConfig {
         verify_write: false,
         replaces: false,
         write_audit_path: None,
+        // #475: no embedder key in the fixture — the mock endpoint needs none.
+        embed_api_key: None,
         recall_timeout: std::time::Duration::from_secs(60),
     }
 }
