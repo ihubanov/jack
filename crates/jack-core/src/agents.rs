@@ -1679,17 +1679,31 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         }];
         // #319: the child's own tool calls are forwarded to the tree, tagged with the spawn id;
         // its text never is — the lead's transcript carries only the folded report.
-        let child_observer = self
-            .observer
+        //
+        // #480: a FOREGROUND child must also feed the task registry's progress clock. The
+        // background dispatcher already did (#306 S2), but this path passed `None`, so a live
+        // foreground child never stamped `note_activity`/`add_usage` and never called
+        // `turn_settled`. Its row's tool and token counts therefore froze while it worked, and
+        // the stall predicate could not tell its silence from a wedge — exactly the rescue-#2
+        // report ("helpers whose tool counts froze"). One observer, both sinks.
+        let progress = self
+            .tasks
             .as_ref()
-            .map(|tree| ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), None));
-        let run = run_child_for_report(
-            &child,
-            &spec.description,
-            messages,
-            child_observer.as_ref().map(|o| o as &dyn TurnObserver),
-        )
-        .await;
+            .map(|tasks| crate::TaskProgress::new(Arc::clone(tasks), agent_id.clone()));
+        let child_observer = self.observer.as_ref().map(|tree| {
+            ChildToolObserver::new(
+                agent_id.clone(),
+                Arc::clone(tree),
+                progress.as_ref().map(|p| p as &dyn TurnObserver),
+            )
+        });
+        let observer: Option<&dyn TurnObserver> = match (child_observer.as_ref(), progress.as_ref())
+        {
+            (Some(tree), _) => Some(tree as &dyn TurnObserver),
+            (None, Some(progress)) => Some(progress as &dyn TurnObserver),
+            (None, None) => None,
+        };
+        let run = run_child_for_report(&child, &spec.description, messages, observer).await;
         let last_message = match &run {
             Ok(result) => final_report(result),
             Err(err) => subagent_error(err),

@@ -6062,6 +6062,23 @@ fn agent_call(id: &str, description: &str, prompt: &str, child_model: &str) -> S
     )
 }
 
+/// A scripted `Agent` tool call whose child runs IN the lead's turn (foreground): the lead's next
+/// model request cannot happen until the child returns. Used by the #480 rows, which need the lead
+/// to be observably blocked so "the helper stopped" is measured, not inferred.
+fn foreground_agent_call(id: &str, description: &str, prompt: &str, child_model: &str) -> String {
+    tool_use_turn_body(
+        id,
+        "Agent",
+        &serde_json::json!({
+            "description": description,
+            "prompt": prompt,
+            "run_in_background": false,
+            "model": child_model,
+        })
+        .to_string(),
+    )
+}
+
 /// The `[thread]` lines the active-thread tier wrote to `JACK_DYN_MEM_DEBUG_FILE`.
 fn thread_lines(path: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(path)
@@ -9660,11 +9677,13 @@ fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
 /// #371 — the matching `Esc` assertion, so both stop keys are proven on a real child.
 ///
 /// `Esc` reaches **foreground** children (`cancel_foreground_tasks`), which is the division the
-/// harness spec keeps: `Esc` interrupts this turn, `^K` stops every child of the session. The
-/// proof that `Esc` stopped the running agent is behavioural, not cosmetic: the lead's turn is
-/// blocked inside the foreground child's 300 s command, so a *second* lead request can only happen
-/// once that child has actually been stopped. An event-only assertion would pass even if the agent
-/// kept running.
+/// harness spec keeps: `Esc` interrupts this turn, `^K` stops every child of the session.
+///
+/// #435 changed the witness, not the rule: `Esc` now cancels the TURN itself, so the lead does not
+/// resume with a second request. The child-stop proof is therefore behavioural on the child's own
+/// process — measured on the pid its shell wrote — plus the committed cancelled-turn marker. (Before
+/// #435 the proof was "the lead's second request", which encoded the old contract that the turn
+/// continued past a stopped child.)
 #[test]
 fn accept_371_esc_stops_a_running_foreground_agent() {
     let _serial = pty_lock();
@@ -9722,10 +9741,18 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
         1,
         "the lead was not blocked in the foreground child — the Esc gate would measure nothing"
     );
+    let child_pid = read_pid().expect("foreground child shell pid");
 
     sess.send(&[0x1b]); // Esc
 
-    let unblocked = sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2);
+    // #435: the turn is cancelled (committed as interrupted), and the foreground child's shell is
+    // GONE — the same behavioural witness GATE 83 uses for the lead's own command.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "Esc did not commit the cancelled turn (#371/#435):\n{}",
+        sess.grid_text()
+    );
+    let gone = wait_process_gone(child_pid, 10);
     let raw = sess.raw_bytes();
     let tail: String = String::from_utf8_lossy(&raw)
         .chars()
@@ -9736,9 +9763,9 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
         .rev()
         .collect();
     assert!(
-        unblocked,
-        "Esc did not stop the running foreground agent (#371): the lead's turn never resumed past \
-         the child's 300 s command.\nraw tail:\n{tail}"
+        gone,
+        "Esc did not stop the running foreground agent (#371): its shell (pid {child_pid}) \
+         survived the interrupt.\nraw tail:\n{tail}"
     );
     sess.quit();
 }
@@ -11039,6 +11066,281 @@ fn gate83_esc_stops_a_turn_blocked_in_a_foreground_command() {
     assert!(
         !sess.wait_exit(0),
         "the session EXITED on Esc — cancelling a turn must not exit"
+    );
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------------------------
+// #480 / #435 — the shared cancellation path: a turn cycling model and tool calls, and a helper
+// stuck in a MODEL call.
+//
+// GATE 83 (#435) covers a turn blocked in one FOREGROUND command; #371 covers Esc/^K reaching a
+// child blocked in a SHELL. Neither covers the live 12:07Z repro: a turn cycling model requests
+// and short tool calls with no long command, and helpers whose tool counts froze mid-request.
+// Until this MR the lead's turn was merely ABANDONED on Esc — the driver returned to the composer
+// while the turn thread kept issuing model requests — and a child's token was only polled at its
+// loop boundaries, which a wedged model call never reaches.
+// ---------------------------------------------------------------------------------------------
+
+/// #435 (open half) — Esc must cancel a turn that is cycling model calls and tool calls.
+///
+/// Discriminator: after the cancelled-turn marker the lead's model-call count must STOP. Before
+/// this MR the driver abandoned the turn thread, so the screen said "cancelled" while the turn
+/// ran on issuing requests — the operator's 12:07Z note exactly.
+#[test]
+fn accept_435_esc_stops_a_turn_cycling_model_and_tool_calls() {
+    let _serial = pty_lock();
+    let home = private_home("435-cycling-turn");
+    // Every lead reply is a fast tool call, so each round ends on a tool call and the loop has no
+    // stop gate to reach: it cycles model -> Bash -> model until cancelled. Distinct ids per
+    // round; after the last, the gateway repeats it.
+    let lead: Vec<GatewayReply> = (0..12)
+        .map(|i| {
+            GatewayReply::now(tool_use_turn_body(
+                &format!("cycle-{i}"),
+                "Bash",
+                &serde_json::json!({ "command": "true" }).to_string(),
+            ))
+        })
+        .collect();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead,
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "keep cycling");
+
+    // The loop must be OBSERVABLY cycling before Esc, or the gate measures nothing.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 3),
+        "the turn never cycled three model calls; requests={}\ngrid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+
+    sess.send(&[0x1b]); // Esc
+
+    // (1) The turn is COMMITTED as cancelled (T-45), not silently dropped.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "Esc did not cancel a cycling turn (#435):\n{}",
+        sess.grid_text()
+    );
+
+    // (2) The turn STOPPED issuing model calls. Let any request already on the wire land, then
+    //     take two samples a second apart: a turn that is still cycling cannot match.
+    std::thread::sleep(Duration::from_millis(600));
+    let settled = log.lock().unwrap().lead_count();
+    std::thread::sleep(Duration::from_millis(1200));
+    let later = log.lock().unwrap().lead_count();
+    assert_eq!(
+        settled, later,
+        "the cancelled turn kept issuing model calls ({settled} -> {later}) — Esc abandoned the \
+         turn on screen but did not stop it (#435)\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // (3) The composer takes the next submission: the session is usable again.
+    std::thread::sleep(Duration::from_millis(150));
+    for b in b"AFTER435CYCLE" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("AFTER435CYCLE")),
+        "the session stopped accepting input after cancelling a cycling turn; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "the session EXITED on Esc — cancelling a turn must not exit"
+    );
+    sess.quit();
+}
+
+/// #480 — Ctrl-K must terminate a helper stuck in a MODEL call, and release the lead.
+///
+/// The helper's first (and only) reply is HELD, so it is inside a model request, not a shell: the
+/// gap #371's shell group-kill could not reach. The lead's second model call is the behavioural
+/// proof the helper actually stopped — the lead cannot ask again while its foreground child runs.
+#[test]
+fn accept_480_ctrl_k_stops_a_helper_stuck_in_a_model_call() {
+    let _serial = pty_lock();
+    let home = private_home("480-ctrl-k-model-call");
+    let held = Duration::from_secs(60);
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(foreground_agent_call(
+                "agent-480k",
+                BRIEF_A,
+                "Think forever.",
+                "child-480k",
+            )),
+            GatewayReply::now(text_turn_body("The helper was stopped.")),
+        ],
+        children: vec![(
+            "child-480k".to_string(),
+            vec![GatewayReply::held(text_turn_body("never arrives"), held)],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "spawn a helper and wait for it");
+
+    // The helper's request must be IN FLIGHT (its held reply has not been written) and the lead
+    // blocked in the Agent tool — one request and no more.
+    await_or_block!(
+        sess.wait_until(|_| {
+            let l = log.lock().unwrap();
+            l.child_calls("child-480k") >= 1 && l.child_served("child-480k") == 0
+        }),
+        "the helper never reached a held model call; grid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        log.lock().unwrap().lead_count(),
+        1,
+        "the lead was not blocked in the foreground helper — the Ctrl-K gate measures nothing"
+    );
+
+    sess.send(&[0x0b]); // Ctrl-K
+
+    // (1) The helper stops and the LEAD resumes: its second request can only happen after the
+    //     Agent tool returns, which requires the child to have ended.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
+        "Ctrl-K did not release the lead from a helper stuck in a model call (#480); lead \
+         requests still {}; grid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+
+    // (2) The stopped helper is REPORTED as cancelled, never silent. A child with no assistant
+    //     text reports "subagent ended without a report: it was cancelled …" (`end_reason`), so
+    //     the outcome word is the seam — not the empty-text sentence, which this shape never hits.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("it was cancelled")),
+        "the stopped helper left no cancelled report; grid:\n{}",
+        sess.grid_text()
+    );
+
+    // (3) The stop chord names what it stopped. The screen drops the spaces between cursor
+    //     escapes, so compare with whitespace removed — the same normalisation accept_371 uses.
+    let announced = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("stopped1agent(s)")
+    });
+    assert!(
+        announced,
+        "^K stopped the helper but did not say so; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// #480 — the stall notice fires for a helper that stops progressing. The helper is held inside a
+/// model request (not a shell), and the debug seam is measured because the grid can scroll a notice
+/// away. This is the "no progress ⇒ notice fires" half.
+#[test]
+fn accept_480_stall_notice_fires_for_a_stuck_foreground_helper() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(60);
+    let home = private_home("480-stall-fires");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(foreground_agent_call(
+                "agent-480s",
+                BRIEF_A,
+                "Think forever.",
+                "child-480s",
+            )),
+            GatewayReply::now(text_turn_body("done")),
+        ],
+        children: vec![(
+            "child-480s".to_string(),
+            vec![GatewayReply::held(text_turn_body("never arrives"), held)],
+        )],
+    });
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_STALL_SECS", "2"),
+            ("JACK_TTFB_SECS", "2"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "spawn a helper that stops progressing");
+    let flagged = sess.wait_until(|_| {
+        std::fs::read_to_string(&debug)
+            .map(|text| text.contains("stalled [cause="))
+            .unwrap_or(false)
+    });
+    assert!(
+        flagged,
+        "no stall notice for a foreground helper silent past its budget (#480)\ngrid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// #480 — a helper cancelled BEFORE its budget expires is NOT reported as stalled: its silence is
+/// the user's stop, not a lack of progress. This is the "cancelled ⇒ notice suppressed" half; the
+/// budget (3 s) is set so the Ctrl-K below beats it, and the sample waits past it.
+#[test]
+fn accept_480_a_cancelled_helper_is_not_reported_as_stalled() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(60);
+    let home = private_home("480-cancelled-not-stalled");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(foreground_agent_call(
+                "agent-480c",
+                BRIEF_A,
+                "Think forever.",
+                "child-480c",
+            )),
+            GatewayReply::now(text_turn_body("done")),
+        ],
+        children: vec![(
+            "child-480c".to_string(),
+            vec![GatewayReply::held(text_turn_body("never arrives"), held)],
+        )],
+    });
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            // A budget the Ctrl-K below must beat, so the cancel — not the finish — is sampled.
+            ("JACK_STALL_SECS", "3"),
+            ("JACK_TTFB_SECS", "3"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "spawn a helper and stop it at once");
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_calls("child-480c") >= 1),
+        "the helper never reached a model call; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x0b]); // Ctrl-K, before the 3 s budget expires
+
+    // Watch longer than the budget: a cancelled helper must never be reported as stalled.
+    std::thread::sleep(Duration::from_millis(4500));
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        !log_text.contains("stalled [cause="),
+        "a CANCELLED helper was reported as stalled (#480) — the stop chord's own silence was \
+         named a defect\nlog:\n{log_text}"
     );
     sess.quit();
 }

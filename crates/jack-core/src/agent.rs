@@ -2252,30 +2252,38 @@ impl Agent {
             // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
-            let mut turn = match self
-                .stream_turn_with_retry(
+            let Some(primary) = self
+                .model_call_or_cancel(self.stream_turn_with_retry(
                     &messages,
                     &advertised,
                     selection.as_ref(),
                     streamed,
                     observer,
                     &self.config.model,
-                )
+                ))
                 .await
-            {
+            else {
+                return Ok(aborted_result(messages, turns, last_turn));
+            };
+            let mut turn = match primary {
                 Ok(turn) => turn,
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
-                            self.stream_turn_with_retry(
-                                &messages,
-                                &advertised,
-                                selection.as_ref(),
-                                streamed,
-                                observer,
-                                fallback,
-                            )
-                            .await?
+                            let Some(fallback_call) = self
+                                .model_call_or_cancel(self.stream_turn_with_retry(
+                                    &messages,
+                                    &advertised,
+                                    selection.as_ref(),
+                                    streamed,
+                                    observer,
+                                    fallback,
+                                ))
+                                .await
+                            else {
+                                return Ok(aborted_result(messages, turns, last_turn));
+                            };
+                            fallback_call?
                         }
                         None => return Err(err),
                     }
@@ -2293,16 +2301,20 @@ impl Agent {
                 && tool_calls(&turn.blocks).is_empty()
             {
                 lost_streamed_call = true;
-                turn = self
-                    .stream_turn_with_retry(
+                let Some(recovered) = self
+                    .model_call_or_cancel(self.stream_turn_with_retry(
                         &messages,
                         &advertised,
                         selection.as_ref(),
                         false,
                         observer,
                         &self.config.model,
-                    )
-                    .await?;
+                    ))
+                    .await
+                else {
+                    return Ok(aborted_result(messages, turns, last_turn));
+                };
+                turn = recovered?;
                 turns += 1;
             }
 
@@ -3109,6 +3121,35 @@ impl Agent {
                 tool_started: false,
             })?;
         drive(stream, observer).await
+    }
+
+    /// #480 / #435: race one logical model call against this child's cancellation token, so a
+    /// cancel reaches a request **already in flight** and not only the next loop boundary.
+    ///
+    /// #371 raced the *tool* call against the token, but a model request had no such race: a
+    /// child wedged in a silent model call could only be stopped when that call returned, which a
+    /// wedged request never does. That is the rescue-#2 shape (#480): the lead waited on helpers
+    /// whose tool counts had frozen, and Ctrl-K set the flag while the request kept running.
+    ///
+    /// `None` means the token fired first: the caller must end the turn [`TurnOutcome::Aborted`]
+    /// (the transcript is a complete round, so nothing is left unpaired) rather than wait.
+    async fn model_call_or_cancel<F>(
+        &self,
+        call: F,
+    ) -> Option<Result<jack_provider::AssistantTurn, ProviderError>>
+    where
+        F: std::future::Future<Output = Result<jack_provider::AssistantTurn, ProviderError>>,
+    {
+        // Clone the handle (an `Arc`) so the borrow does not straddle the awaited race.
+        let Some(token) = self.cancel.clone() else {
+            return Some(call.await);
+        };
+        let cancelled = token.cancelled();
+        futures_util::pin_mut!(call, cancelled);
+        match futures_util::future::select(call, cancelled).await {
+            futures_util::future::Either::Left((result, _)) => Some(result),
+            futures_util::future::Either::Right(((), _)) => None,
+        }
     }
 
     /// One model call with **bounded same-model retry** on transient gateway failures (#290,
@@ -5757,6 +5798,20 @@ fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     }
     let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
     Some((text, machine_delivered))
+}
+
+/// The run result a cancel produces (#480 / #435): the loop stops [`TurnOutcome::Aborted`] with
+/// the transcript it already holds. The same shape the between-calls check returns, so a cancel
+/// that lands mid-model-call and one that lands at the loop top are indistinguishable downstream.
+fn aborted_result(messages: Vec<Message>, turns: u32, last_turn: LastTurnFacts) -> RunResult {
+    RunResult {
+        messages,
+        outcome: TurnOutcome::Aborted,
+        turns,
+        verified: false,
+        last_turn,
+        nudge_error: None,
+    }
 }
 
 /// The `tool_result` a cancelled call returns (#371): paired with its `tool_use` like any skipped
