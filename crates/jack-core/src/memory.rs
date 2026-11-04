@@ -608,7 +608,10 @@ mod tests {
             None,
         );
         let records = sink.records.lock_ok();
-        assert_eq!(records.len(), 2, "one observation plus the multi-step task");
+        // #479: a multi-step turn writes the observation only. It used to also write a
+        // `Multi-step turn completed` task, which #436 routed into the local task store.
+        assert_eq!(records.len(), 1, "the observation, and no task");
+        assert_eq!(records[0].kind, MemoryKind::Observation);
         for record in records.iter() {
             assert!(
                 !record.content.contains("sleep 3001"),
