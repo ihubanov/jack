@@ -1653,6 +1653,14 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         }
         // #303 S1: a directive string is not evidence a child exists — this registration is.
         self.register_task(&agent_id, &spec, agent_type, false);
+        // #462: a foreground child is awaited on the lead's future, so it cannot outlive a
+        // dropped lead the way a background task can — but a panic still unwinds past
+        // `finish_task` and would leave the entry `Running`. The guard closes it at the true
+        // exit; the normal outcome recorded below wins and the guard is then a no-op.
+        let _exit = self
+            .tasks
+            .as_ref()
+            .map(|tasks| crate::tasks::TaskExitGuard::arm(Arc::clone(tasks), agent_id.clone()));
         if let Some(observer) = &self.observer {
             observer.subagent_started(&agent_id, &spec.description, agent_type);
         }
