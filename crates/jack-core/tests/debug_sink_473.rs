@@ -234,7 +234,10 @@ async fn the_debug_sink_keeps_writing_after_a_fold_and_after_a_stop_gate_turn_en
     // A second turn of the SAME session, with the folded history carried forward.
     let mut next = folded.messages.clone();
     next.push(user("carry on after the fold"));
-    let resumed = folding.run(next).await.expect("the turn after the fold runs");
+    let resumed = folding
+        .run(next)
+        .await
+        .expect("the turn after the fold runs");
     assert_eq!(resumed.outcome, TurnOutcome::EndTurn);
 
     let after_resume = sink.request_lines();
@@ -259,7 +262,10 @@ async fn the_debug_sink_keeps_writing_after_a_fold_and_after_a_stop_gate_turn_en
     let stopper = agent_with(stopper_stub, "sess-473-stop");
 
     let before_stop = sink.request_lines();
-    let stopped = stopper.run(vec![user("wrap up now")]).await.expect("turn B runs");
+    let stopped = stopper
+        .run(vec![user("wrap up now")])
+        .await
+        .expect("turn B runs");
     assert_eq!(
         stopped.outcome,
         TurnOutcome::StopCondition(jack_core::StopCondition::NarratedToolCall),
@@ -275,7 +281,10 @@ async fn the_debug_sink_keeps_writing_after_a_fold_and_after_a_stop_gate_turn_en
     // A turn AFTER the stop-gate end, same session.
     let mut after = stopped.messages.clone();
     after.push(user("one more after the stop"));
-    let carried = stopper.run(after).await.expect("the turn after the stop runs");
+    let carried = stopper
+        .run(after)
+        .await
+        .expect("the turn after the stop runs");
     assert_eq!(carried.outcome, TurnOutcome::EndTurn);
 
     let after_carry = sink.request_lines();
