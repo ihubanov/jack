@@ -30,6 +30,13 @@
 //! output nobody can be woken by — the #431 failure shape, where the call blocked, the run exited
 //! and no notification ever fired. That refusal writes one `jack_provider::debug` line naming the
 //! tool and the call context (#491): it used to be silent, so "no sink" was invisible in `--debug`.
+//!
+//! Since #491 the whole lifecycle is logged, not just the refusal: `armed=` at spawn, one
+//! `window=` per delivered window, and `exit=` with the ending, alongside `refused=`. They are
+//! written where the event is **produced** (the tool's own sampler), so they prove the tool
+//! emitted a window with that content — not that a lead was woken by it:
+//! [`MonitorSink::event`] returns `()`, and so does the report channel's `notify`, so a sink that
+//! drops an event is unobservable from either side. What is measured is the producer.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -465,6 +472,13 @@ impl Tool for MonitorTool {
             timeout_secs,
             process_group,
         });
+        // #491: `armed=` — the first lifecycle line, emitted AFTER the spawn so it names a job that
+        // really started and an id that really exists. Logging it before `spawn` could report a
+        // watch for a script that failed to start.
+        jack_provider::debug::log(&format!(
+            "tool=Monitor armed={id} command={} timeout={timeout_secs}s",
+            one_line(&command)
+        ));
 
         // Both pipes are drained on their own threads into ONE buffer, so the sampler sees a
         // single merged stream and a full pipe buffer can never wedge the script.
@@ -548,6 +562,18 @@ impl Tool for MonitorTool {
                 // printed is never swallowed by the notification that it ended.
                 let window = take(&pending);
                 if !window.is_empty() {
+                    // #491: `window=` — the sampler's own record that it EMITTED this window. It is
+                    // logged immediately before the event is handed over, so "the tool had output"
+                    // and "the tool told its sink" are the same instant; what the sink did with it
+                    // is not observable here (see the module note on the producer boundary).
+                    jack_provider::debug::log(&format!(
+                        "tool=Monitor window={job_id} bytes={} lines={} first={} \
+                         sample_interval_ms={}",
+                        window.len(),
+                        window.lines().count(),
+                        one_line(&window),
+                        interval.as_millis()
+                    ));
                     sampler_sink.event(MonitorEvent {
                         id: job_id.clone(),
                         description: label.clone(),
@@ -590,6 +616,26 @@ impl Tool for MonitorTool {
             let window = take(&pending);
             #[cfg(unix)]
             crate::bash::untrack_group_of(child.id());
+            // #491: the terminal residue is a window like any other, so it gets the same line —
+            // otherwise the closing output would be missing from `--debug` while the mid-stream
+            // windows were all there, and a tail lost to the #431 race would look like one.
+            if !window.is_empty() {
+                jack_provider::debug::log(&format!(
+                    "tool=Monitor window={job_id} bytes={} lines={} first={} \
+                     sample_interval_ms={}",
+                    window.len(),
+                    window.lines().count(),
+                    one_line(&window),
+                    interval.as_millis()
+                ));
+            }
+            // #491: `exit=` — the last lifecycle line. `job_id` is borrowed here and moved into the
+            // event below, so the log must be written first. `ending`/`code` are separate fields
+            // because `MonitorExit::describe` is prose (`code=none` covers a signal and a timeout).
+            let (ending, code) = debug_ending(exit);
+            jack_provider::debug::log(&format!(
+                "tool=Monitor exit={job_id} ending={ending} code={code} timeout={timeout_secs}s"
+            ));
             sampler_sink.event(MonitorEvent {
                 id: job_id,
                 description: label,
@@ -673,6 +719,26 @@ fn command_summary(command: &str) -> String {
     } else {
         let head: String = collapsed.chars().take(MAX).collect();
         format!("{head}…")
+    }
+}
+
+/// The one-line form of a script or a window for a `--debug` lifecycle record (#491).
+///
+/// Deliberately [`command_summary`] rather than a second truncator: a `--debug` line that cut text
+/// differently from the live set would make two views of the same job disagree about what it ran.
+/// A window is collapsed the same way, so its first line is one `key=value` field and a multi-line
+/// batch cannot break the record into several lines.
+fn one_line(text: &str) -> String {
+    command_summary(text)
+}
+
+/// The `--debug` spelling of how a job ended (#491): separate key=value fields, because
+/// [`MonitorExit::describe`] is prose. `code=none` covers both a signal and a timeout kill.
+fn debug_ending(exit: MonitorExit) -> (&'static str, String) {
+    match exit {
+        MonitorExit::Exited(Some(code)) => ("exited", code.to_string()),
+        MonitorExit::Exited(None) => ("signal", "none".to_string()),
+        MonitorExit::TimedOut(_) => ("timed_out", "none".to_string()),
     }
 }
 
