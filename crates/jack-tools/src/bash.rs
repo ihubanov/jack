@@ -786,7 +786,9 @@ fn spawn_background(
 
     let mut content = format!(
         "Command running in background with id {id}. Output is being written to: {}. You will be \
-         told when it finishes — do not poll or sleep; continue with other work or end your turn.",
+         told when it finishes — do not poll or sleep; continue with other work or end your turn. \
+         If this command is watching for an event and keeps running after it prints (a poll loop, \
+         a tail), you will be told only at exit: use the Monitor tool instead (#490).",
         output_path.display()
     );
     if let Some(note) = sandbox_note {
@@ -1772,6 +1774,99 @@ mod tests {
             done[0].output_tail
         );
         assert!(!done[0].is_error());
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #490: a background shell does NOT wake the lead while it runs, and the dispatch result must
+    /// say so and point at the tool that does.
+    ///
+    /// The dogfood defect: J2 armed `ops/ci-watch.py` as a `run_in_background` shell, said "the
+    /// watcher will report the first blocking red as EARLY-RED", and ended its turn. The watcher
+    /// printed EARLY-RED mid-run — `watch()` loops until the pipeline TERMINALISES, so it had not
+    /// exited — and nothing woke the lead. A poll loop is the shape the Monitor tool exists for;
+    /// a background shell reports once, at exit.
+    ///
+    /// The gate is behavioural, not a string check: the script prints WATCHER-RED and then keeps
+    /// polling a gate only this test releases, so "no completion before the release" can only mean
+    /// the mid-run line was not delivered. The result text must then name the Monitor tool, which is
+    /// what the lead reads at the moment it decides to watch something. On the pre-#490 tree that
+    /// sentence is absent, so this test fails there.
+    #[tokio::test]
+    async fn a_background_watcher_line_does_not_wake_the_lead_while_it_runs() {
+        let (sinks, ctx) = recording_shells("watcher");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        // The ci-watch shape: print the event, then KEEP POLLING. The loop cannot reach its exit on
+        // its own — it waits for a file only this test creates — so "no completion yet" is a
+        // control-flow fact, not a sleep long enough to usually hold under load.
+        let command = format!(
+            "echo WATCHER-RED-490; while [ ! -e '{gate}' ]; do sleep 0.02; done; echo WATCHER-DONE",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "ci watcher",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        let job = sinks
+            .started
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the watcher was recorded as started");
+
+        // The line is really on disk — the watcher DID report — while the shell is still running.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(&job.output_path).unwrap_or_default();
+            if log.contains("WATCHER-RED-490") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the watcher never printed its line: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // ... and nothing reached the session: a background shell has no mid-run delivery path.
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "a background shell reported while its watcher loop was still running (#490)"
+        );
+
+        // The steer the lead reads: this shape needs a Monitor, whose windows DO wake it.
+        assert!(
+            content.contains("Monitor"),
+            "the background result must point a would-be watcher at the Monitor tool, got: {content}"
+        );
+
+        // Release the loop; the completion then arrives as the single, exit-time wake.
+        std::fs::write(&gate, b"go").expect("release the watcher");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher never reported its completion after the release"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert!(
+            done[0].output_tail.contains("WATCHER-DONE"),
+            "the exit-time report carries what the watcher wrote: {}",
+            done[0].output_tail
+        );
         let _ = std::fs::remove_dir_all(sinks.dir.clone());
     }
 
