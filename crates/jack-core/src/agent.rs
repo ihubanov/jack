@@ -2332,6 +2332,7 @@ impl Agent {
                         streamed,
                         observer,
                         &self.config.model,
+                        cancel,
                     ),
                 )
                 .await;
@@ -2358,6 +2359,7 @@ impl Agent {
                                         streamed,
                                         observer,
                                         fallback,
+                                        cancel,
                                     ),
                                 )
                                 .await;
@@ -2404,6 +2406,7 @@ impl Agent {
                             false,
                             observer,
                             &self.config.model,
+                            cancel,
                         ),
                     )
                     .await;
@@ -3305,12 +3308,12 @@ impl Agent {
     /// one stop is the **action boundary**: once a tool call has started streaming the abort stands
     /// and the caller renders the one error line, because an action is not replayed.
     ///
-    /// The sleep is runtime-agnostic deliberately: jack-core carries no `tokio` dependency. On the
-    /// turn's own thread, on an error path, and only between attempts, a run with no cancel token
-    /// takes the plain thread sleep; a cancellable run awaits [`Self::backoff_sleep`] instead, so
-    /// the caller's cancel race can win mid-wait (#433). Either way the waits are what let a
-    /// multi-minute outage pass (the #297 defect was a 0.75 s ceiling on that same thread, not
-    /// the sleep itself).
+    /// Each wait is the *same* injected sleeper in both retry arms (transient and idle-stream),
+    /// run on a short-lived monitor thread and awaited through [`Agent::backoff_sleep`]: jack-core
+    /// is runtime-agnostic (the crate carries no `tokio` dependency), so the await yields into the
+    /// caller's own race instead of blocking the loop thread. The waits are what let a multi-minute
+    /// outage pass (the #297 defect was a 0.75 s ceiling on that same thread, not the sleep
+    /// itself).
     // #480 added the per-run cancel token (8th argument); it mirrors `stream_turn`'s own allow.
     #[allow(clippy::too_many_arguments)]
     async fn stream_turn_with_retry(
@@ -3321,6 +3324,7 @@ impl Agent {
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let mut attempt = 0u32;
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
@@ -3375,7 +3379,10 @@ impl Agent {
                                 "model call failed: {IDLE_LABEL} after {attempt} attempts",
                             )));
                         };
-                        (self.retry_sleep)(wait);
+                        // #433: the same interruptible wait as the transient arm — an idle-stream
+                        // retry is an error-path backoff too, and blocking here would leave the
+                        // caller's cancel unobserved for the whole sleep.
+                        self.backoff_sleep(wait).await;
                         spent_ms = spent_ms.saturating_add(wait);
                         continue;
                     }

@@ -11787,14 +11787,20 @@ fn retry_backoff_cancel_witness(tag: &str, key: u8) {
     let sess = boot_accept(
         &base,
         &home,
-        &[("JACK_DYN_MEM_THREAD", "0")],
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            // #433: the shared harness caps EVERY retry wait at 1 ms (#297, `start_full`), so the
+            // ladder would run to ten attempts in a few milliseconds and the keystroke below could
+            // only ever land after it — a race, not a measurement. Re-raise the cap to the shipped
+            // fifth wait (8 s) so the cancel genuinely arrives DURING a backoff.
+            ("JACK_RETRY_WAIT_CAP_MS", "8000"),
+        ],
         &["--debug-file", debug_s.as_str()],
     );
     submit(&sess, "hi");
 
-    // Reach the ladder's 8 s wait: after five 503s the loop logs `attempt 6/10` and then sleeps.
-    // The shipped ladder is not capped here (no `JACK_RETRY_WAIT_CAP_MS`), so the wait is real and
-    // the keystroke below lands inside it.
+    // Reach the ladder's 8 s wait: after five 503s the loop logs `attempt 6/10` and then sleeps
+    // (the cap above keeps that wait real), so the keystroke below lands inside it.
     await_or_block!(
         sess.wait_until(|_| std::fs::read_to_string(&debug)
             .map(|text| text.contains("model retry attempt 6/10"))
