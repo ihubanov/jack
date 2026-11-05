@@ -43,6 +43,20 @@ pub(crate) const READ_ONLY_BUDGET: usize = 40;
 /// has read enough to act. Higher than the child's hard budget for exactly that reason.
 pub(crate) const LEAD_NUDGE_BUDGET: usize = 60;
 
+/// #390: read-only calls an **armed** lead may spend writing its brief before the harness reminds
+/// it to hand the work off.
+///
+/// The armed directive tells the lead to "read just enough to write a brief that stands on its own",
+/// and `#383` deliberately exempts read-only inspection from the gate — so at the documented default
+/// `gate=false` nothing bounds that warm-up. It does not bound itself: measured over 107 armed lead
+/// turns in the lane transcripts, the turns that never handed the work off spent a median of **16**
+/// read-only calls before their first action (max 194; 47 of those 66 passed six, 43 of them ten),
+/// while the turns that did hand off spent a median of 10. The lead's own guard fires at
+/// [`LEAD_NUDGE_BUDGET`] = 60, which the failing population never reaches — the reminder exists but
+/// almost never fires in the window where it would help. Six is one survey: enough to name the
+/// goal, the paths and the check, and far short of doing the work.
+pub(crate) const ARMED_INSPECTION_BUDGET: usize = 6;
+
 /// How many refused read-only calls a child may make before the loop asks for the report in its
 /// own words. Each refusal is already an instruction; a model that ignores this many of them has
 /// stopped reading the tool results, and the harness takes over the "say why" half of the deal.
@@ -249,6 +263,72 @@ pub(crate) fn lead_nudge_message(messages: &[Message]) -> Option<Message> {
     (reads >= LEAD_NUDGE_BUDGET).then(|| lead_nudge(reads))
 }
 
+/// #390: read-only calls made **within the current turn**, counted from the turn's opening user
+/// message. [`reads_since_edit`] cannot serve here: an armed lead never edits (handing off and
+/// editing are opposites), so its window would span every earlier turn and a freshly armed turn
+/// would look already-spent on the first request.
+///
+/// The boundary must be the ask — a non-meta user message carrying **text** — not merely "the last
+/// non-meta user message". Every tool round is pushed as a non-meta user message holding the
+/// results, so keying on `!is_meta` alone would anchor on the newest tool round, count nothing
+/// after it, and leave this budget unable to fire at all.
+pub(crate) fn reads_this_turn(messages: &[Message]) -> usize {
+    let start = messages
+        .iter()
+        .rposition(|message| {
+            matches!(message.role, Role::User)
+                && !message.is_meta
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { .. }))
+        })
+        .map_or(0, |index| index + 1);
+    messages[start..]
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| match block {
+            ContentBlock::ToolUse { name, input, .. } => is_read_only_call(name, input),
+            _ => false,
+        })
+        .count()
+}
+
+/// #390: the **armed** lead's inspection budget. Fires far earlier than [`lead_nudge_message`]
+/// because an armed turn is not supposed to be reading at all — it is supposed to be handing the
+/// work off, and every read it takes it is taking on borrowed time.
+///
+/// Unarmed leads are untouched: a lead doing its own work reads widely and legitimately, and that
+/// is what [`LEAD_NUDGE_BUDGET`] guards.
+pub(crate) fn armed_inspection_nudge_message(messages: &[Message]) -> Option<Message> {
+    let reads = reads_this_turn(messages);
+    (reads >= ARMED_INSPECTION_BUDGET).then(|| armed_inspection_nudge(reads))
+}
+
+/// The armed lead's reminder. It is the counterpart of the armed directive, not a second budget to
+/// spend: the directive says "read just enough to write a brief", and this says the brief is
+/// already writable. It offers the same two honest ways out as the discipline — hand off, or say
+/// the request is not work — because a lead that genuinely cannot write a brief has to be able to
+/// say so rather than keep reading.
+fn armed_inspection_nudge(reads: usize) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "<read-budget>\n\
+                 This turn is armed for dispatch: it was classified as work to hand off, and you \
+                 have now made {reads} read-only tool calls without handing any of it off. The \
+                 brief is writable — the goal, the paths, the check that proves it done. Stop \
+                 surveying and spawn the teammate(s) with the Agent tool now, then end the turn. \
+                 If this request is genuinely not work, say so in plain text instead of reading \
+                 further.\n\
+                 </read-budget>"
+            ),
+        }],
+        is_meta: true,
+    }
+}
+
 /// The streak an edit starts: how many write calls the transcript holds. The lead's latch keys on
 /// this, so a reminder fired once stays fired until an edit begins a new streak.
 pub(crate) fn edit_streak(messages: &[Message]) -> usize {
@@ -315,6 +395,14 @@ fn segment_is_read_only(segment: &str) -> bool {
     let Some((program, args)) = tokens.split_first() else {
         return false;
     };
+    // #390: `cd <dir>` only changes which tree the next segment reads; it cannot write. It is the
+    // opening segment of **88%** of the lead's shell calls on this machine (20 414 of 23 098), and
+    // rejecting it made `cd /repo && grep …` — the canonical survey — count as no read at all, so
+    // the counters below never saw the reads they exist to bound. Every other disqualifier runs
+    // before this point, so `cd "$(rm -rf x)"` is already not a read.
+    if program == "cd" {
+        return true;
+    }
     // A path-qualified program (`./ls`, `/bin/cat`) is refused, as is a leading assignment
     // (`PATH=/tmp/evil ls`): neither proves the named read ran.
     if program.contains('/') || program.contains('=') {
@@ -462,6 +550,10 @@ mod tests {
             "find . -delete",
             "ls $(cat x)",
             "./ls crates",
+            // #390: allowing `cd` must not open a write path — the other segments decide.
+            "cd /repo && rm -rf crates",
+            "cd /repo && git commit -am wip",
+            "cd /repo && echo x > f",
         ] {
             assert!(
                 !read_only_command(command),
@@ -474,9 +566,29 @@ mod tests {
             "sed -n '1,20p' a.rs",
             "ls -la crates/",
             "find . -name '*.rs'",
+            // #390: the canonical survey shape — 88% of the lead's shell calls start this way.
+            "cd /media/data/fun-noSync/tools/jack-wt/jack-j2 && grep -rn budget crates/",
+            "cd /repo && git status -sb && git log --oneline -3",
         ] {
             assert!(read_only_command(command), "`{command}` is a read");
         }
+    }
+
+    /// #390: before `cd` was read-only, a `cd … && <survey>` chain classified as **no read at
+    /// all**, so no budget in this module ever saw the lead's survey — measured on this machine,
+    /// only 9 of 2 635 shell calls in armed non-dispatching turns counted, because 88% of them
+    /// open with `cd <path> &&`. This is the regression test for that specific blindness.
+    #[test]
+    fn a_cd_prefixed_survey_chain_counts_as_reads() {
+        let messages: Vec<Message> = (0..ARMED_INSPECTION_BUDGET)
+            .map(|_| shell("cd /media/data/fun-noSync/tools/jack-wt/jack-j2 && grep -rn x crates/"))
+            .collect();
+        assert_eq!(
+            reads_this_turn(&messages),
+            ARMED_INSPECTION_BUDGET,
+            "a cd-prefixed survey must count, or the armed budget never fires"
+        );
+        assert!(armed_inspection_nudge_message(&messages).is_some());
     }
 
     #[test]
@@ -548,6 +660,95 @@ mod tests {
     fn the_refusal_limit_tracks_the_effective_budget() {
         assert!(refusal_limit() > 0);
         assert_eq!(refusal_limit(), budget());
+    }
+
+    /// #390: the armed lead gets its reminder at its own, far tighter budget, and only while the
+    /// directive is armed. Below the budget it draws nothing, so the reminder lands when the brief
+    /// became writable rather than on every request.
+    #[test]
+    fn the_armed_inspection_budget_fires_well_before_the_lead_budget() {
+        let under: Vec<Message> = (0..ARMED_INSPECTION_BUDGET - 1).map(|_| call("Read")).collect();
+        assert!(
+            armed_inspection_nudge_message(&under).is_none(),
+            "one call under the armed budget draws no reminder"
+        );
+        let at: Vec<Message> = (0..ARMED_INSPECTION_BUDGET).map(|_| call("Read")).collect();
+        let nudge = armed_inspection_nudge_message(&at).expect("it crosses the budget");
+        let text: String = nudge
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("armed for dispatch"), "{text}");
+        assert!(text.contains("Agent tool"), "{text}");
+        assert!(text.contains("then end the turn"), "{text}");
+        assert!(
+            text.contains("genuinely not work"),
+            "a lead that cannot write a brief must be able to say so: {text}"
+        );
+        assert!(
+            ARMED_INSPECTION_BUDGET < LEAD_NUDGE_BUDGET,
+            "the armed budget must fire inside the window the failing turns occupy"
+        );
+    }
+
+    /// #390: the armed lead never edits (handing off and editing are opposites), so a since-edit
+    /// window would span every earlier turn and a freshly armed turn would look already-spent. The
+    /// count is per turn, from the turn's opening user message.
+    #[test]
+    fn the_armed_count_is_per_turn_not_since_the_last_edit() {
+        let mut messages: Vec<Message> = Vec::new();
+        for _ in 0..LEAD_NUDGE_BUDGET + 20 {
+            messages.push(call("Read"));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "new turn: fix the pty test".into(),
+            }],
+            is_meta: false,
+        });
+        for _ in 0..ARMED_INSPECTION_BUDGET {
+            messages.push(call("Read"));
+        }
+        assert_eq!(
+            reads_since_edit(&messages),
+            LEAD_NUDGE_BUDGET + 20 + ARMED_INSPECTION_BUDGET,
+            "the since-edit window spans every earlier turn — why it cannot be used here"
+        );
+        assert_eq!(
+            reads_this_turn(&messages),
+            ARMED_INSPECTION_BUDGET,
+            "only the current turn's reads count"
+        );
+        assert!(armed_inspection_nudge_message(&messages).is_some());
+    }
+
+    /// The turn boundary is a **non-meta** user message. A harness block (a report, a recall) is
+    /// meta, so a turn that opens with one must not reset the count to zero and silence the
+    /// reminder for good.
+    #[test]
+    fn a_meta_block_does_not_start_a_new_counting_window() {
+        let mut messages: Vec<Message> = Vec::new();
+        for _ in 0..ARMED_INSPECTION_BUDGET {
+            messages.push(call("Grep"));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "<read-budget>harness feedback</read-budget>".into(),
+            }],
+            is_meta: true,
+        });
+        assert_eq!(
+            reads_this_turn(&messages),
+            ARMED_INSPECTION_BUDGET,
+            "a meta block is harness feedback, never the user's next ask"
+        );
+        assert!(armed_inspection_nudge_message(&messages).is_some());
     }
 
     /// #390: a verifier's calls are checks, not only reads. A `Bash` gate/build invocation is
