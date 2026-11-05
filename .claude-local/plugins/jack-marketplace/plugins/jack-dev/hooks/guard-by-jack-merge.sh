@@ -17,6 +17,47 @@
 # reference is now decoded and compared against the project's id and path, and the
 # label read uses the encoded ref so every spelling reaches the same MR.
 #
+# #485 — THREE MERGE ROUTES THAT DO NOT LOOK LIKE A MERGE, AND WHAT IS DECIDABLE.
+# Each of these merges a by-jack MR while the command line names no
+# `/projects/<jack>/merge_requests/<iid>/merge`, so the #483 normalisation alone
+# does not see them:
+#
+#   1. `curl -K <file>` / `curl --config <file>`. curl reads its URL AND its method
+#      from the file; neither appears on the command line, so nothing there can be
+#      matched. The guard does NOT read that file: opening an arbitrary path named by
+#      a model-authored command is neither safe nor this hook's job, and a file it
+#      never reads cannot be verified. What IS decidable is the EFFECTIVE target —
+#      curl applies `-K` at the position it appears, so a URL that FOLLOWS the last
+#      config flag wins and is classified exactly as it is without the flag, while a
+#      URL that PRECEDES it can be overridden by the file. The call is therefore
+#      refused when no URL follows the last `-K`/`--config` (including when the
+#      command carries no URL at all). HONEST LIMIT, stated rather than hidden: this
+#      is the ONE arm not scoped to the Jack project, because the file that would name
+#      the project is exactly what the guard refuses to read; it fires only on a curl
+#      whose target is unreadable, a shape no script in this tree issues (every in-tree
+#      `-K` call — ops/ci-watch.py, ops/jack_ops.py, ops/arm-eligible-mrs.sh,
+#      /tmp/jack-fleet/glapi — passes its URL on argv, and those take the URL-decides
+#      path, so the fleet's own credential shape stays allowed). Two limits remain, and
+#      neither is closable without reading the file: a config file that carries its OWN
+#      `url =` is a SECOND transfer alongside a trailing argv URL, which this arm cannot
+#      see; and a config supplied through a COMPUTED argv (`O="-K f"; curl $O`) names
+#      neither the flag nor the project to any static read. Both are stated so the
+#      residual is on record rather than assumed away; the rule buys the case where the
+#      whole request is off-argv, which is the shape the issue named.
+#
+#   2. GraphQL `mergeRequestAccept`. The mutation merges an MR through `/api/graphql`
+#      and never spells `/merge_requests` or `/merge`, so every REST-shaped arm above
+#      is blind to it. It is detected by endpoint + mutation name and then scoped the
+#      same way the REST arms are: the project it names is decoded and compared, a
+#      computed project is refused, and a mutation naming no project at all also fails
+#      closed — it is still a merge and the guard cannot tell whose.
+#
+#   3. A FULLY percent-encoded path segment (`%70rojects/…`). #483 decoded the project
+#      REF; the same decode now resolves the endpoint WORDS too, so `%70rojects/13` is
+#      the same project as `projects/13`. (At 323be07a the two-round decode already
+#      covered this spelling; the cases are kept because a contract must be pinned
+#      where it is relied on, not inferred from a neighbour.)
+#
 # `--self-test` proves the guard still DENIES (plan §6.4.1: a check that has only
 # ever been seen to pass is a claim, not a gate). It runs the REAL script with a
 # stubbed `curl` and a throwaway HOME, so no network and no real token are used.
@@ -181,10 +222,104 @@ if gm:
     if gm_iid and glab_merge:
         jack_iids.add(gm_iid.group(1))
 
+# --- #485 shape 1: a request target hidden in a curl config file --------------
+# Computed on the DECODED command but WITHOUT lowercasing: `-K` is the config flag and
+# `-k` is `--insecure`, so they must not be conflated. curl applies the config at the
+# position the flag appears, and a later URL overrides it; therefore the command line
+# only proves the target when every URL sits AFTER the last config flag.
+ARGLESS = set('sSkLviIgNqfcj46#')
+def is_cfg_flag(a):
+    # `-K f`, `-Kf` (curl accepts a glued value) and a short CLUSTER ending in K whose
+    # earlier letters are argless (`-sK f` is `-s -K f`). An argless-letter set keeps
+    # `-dK`/`-oK` — where K would be a VALUE — from masquerading as the flag.
+    if a == '-K' or (a.startswith('-K') and len(a) > 2):
+        return True
+    if a == '--config' or a.startswith('--config='):
+        return True
+    if len(a) > 2 and a[0] == '-' and a[1] != '-' and a[-1] == 'K' \
+            and set(a[1:-1]) <= ARGLESS:
+        return True
+    return False
+
+def curl_config_unsafe(text):
+    for seg in re.split(r'[;\n|&]+', text):
+        words = seg.split()
+        for wi, w in enumerate(words):
+            # The command word may be `curl` or a path to it; anything else that merely
+            # ENDS in the letters (`cat /tmp/curl`) is not curl and must not be judged.
+            if w.rsplit('/', 1)[-1] != 'curl':
+                continue
+            if wi and not all(re.match(r'^[A-Za-z_][A-Za-z0-9_]*=|^(sudo|env|command|time)$',
+                                       p) for p in words[:wi]):
+                # normalize() removed the quotes, so `bash -c 'curl -K f'` arrives as
+                # `bash -c curl -K f`. A curl that IS the `-c` argument of a shell is a
+                # real invocation and must be judged. The pattern is deliberately exact
+                # (`<shell> -c curl`), so `grep -c curl -K f` — a search for the words —
+                # is not mistaken for one, which would be a false deny.
+                if not (wi >= 2 and words[wi - 1] == '-c'
+                        and words[wi - 2].rsplit('/', 1)[-1] in
+                            ('bash', 'sh', 'zsh', 'dash', 'ksh')):
+                    continue           # not in command position: not this segment's curl
+            args, last_cfg, last_url = words[wi + 1:], -1, -1
+            # Two-word flags consume the next word as a value; that word is never a flag.
+            skip = False
+            for j, a in enumerate(args):
+                if skip:
+                    skip = False
+                    continue
+                if is_cfg_flag(a):
+                    last_cfg = j
+                elif '://' in a:
+                    last_url = j
+                if a in ('-d', '-F', '-H', '-X', '-m', '-u', '-T', '-A', '-e', '-b',
+                         '-w', '-x', '-U', '-E', '-C', '-r', '-y', '-Y', '-z', '-Q',
+                         '-t', '-D', '-o'):
+                    skip = True
+            if last_cfg != -1 and (last_url == -1 or last_url < last_cfg):
+                return True
+            break                      # the first curl word owns the segment
+    return False
+
+raw = urllib.parse.unquote(urllib.parse.unquote(cmd))
+cfg_hidden = curl_config_unsafe(raw)
+
+# --- #485 shape 2: a GraphQL merge, which never spells the REST endpoint ------
+# `mergeRequestAccept` is GitLab's merge mutation. `dec` is already decoded twice, so
+# an encoded mutation name or project path resolves here as it does for the REST arms.
+gql_merge = gql_jack = gql_named = False
+# The endpoint is a `graphql` path SEGMENT, not the literal `/api/graphql` prefix: GitLab
+# serves `/api/graphql`, and matching the segment keeps `/graphqlfoo` out while covering
+# every spelling of the prefix (an encoded or versioned one included).
+# Both tests are WORD-bounded, not substrings: `mergeRequestAcceptancePolicy` is a read
+# query and `graphqlfoo` is not this endpoint, so a substring test would deny both. The
+# false deny is the worse bug, so the match is made narrower rather than left broad.
+if re.search(r'(?<![\w])graphql(?![\w])', dec) \
+        and re.search(r'(?<![\w])mergerequestaccept(?![\w])', dec):
+    gql_merge = True
+    # normalize() removed the quotes, so each value ends at the next structural char.
+    refs = re.findall(r'project_?path\s*[:=]\s*([^\s,}\)\]]+)', dec) + \
+           re.findall(r'project_?id\s*[:=]\s*([^\s,}\)\]]+)', dec)
+    for r0 in refs:
+        # A computed value is not statically knowable: it does not count as naming a
+        # project, so the mutation falls to the fail-closed arm below.
+        if not r0 or any(ch in r0 for ch in '$`<'):
+            continue
+        gql_named = True
+        if is_jack_ref(norm_ref(r0)):
+            gql_jack = True
+    # The global-id spelling (`gid://gitlab/Project/13`) and a bare path/id anywhere in
+    # the mutation. `(?!\d)`/`(?![\w.])` keep project 130 and `dreamteam/jackit` out.
+    if re.search(r'(?:^|[^\w.])projects?/13(?!\d)', dec) \
+            or re.search(r'(?:^|[^\w/])dreamteam/jack(?![\w.])', dec):
+        gql_jack = True; gql_named = True
+
 print('\x1f'.join([iid, ref, enc, '1' if dynamic else '0',
                  '1' if (is_merge or glab_merge) else '0', '1' if jack_any else '0',
                  ','.join(sorted(jack_iids)),
-                 '1' if glab_merge else '0']))
+                 '1' if glab_merge else '0',
+                 '1' if gql_merge else '0',
+                 '1' if (gql_merge and (gql_jack or not gql_named)) else '0',
+                 '1' if cfg_hidden else '0']))
 PY
 }
 
@@ -279,6 +414,8 @@ STUB
       printf '%s' "$out" | grep -q 'is computed' && arm=1
       printf '%s' "$out" | grep -q 'glab mr merge/approve' && arm=1
       printf '%s' "$out" | grep -q 'in addition to its primary target' && arm=1
+      printf '%s' "$out" | grep -q 'GraphQL merge' && arm=1
+      printf '%s' "$out" | grep -q 'config file' && arm=1
       [ "$arm" = 1 ] || from_label=0
     fi
     if [ "$got" = "$expect" ] && [ "$from_label" = 1 ]; then
@@ -292,6 +429,10 @@ STUB
   BYJACK='{"iid":1152,"labels":["by-jack"],"state":"opened"}'
   PLAIN='{"iid":7,"labels":["bug"],"state":"opened"}'
   API="https://gl-dcnf-rwn.example/api/v4"
+  # GitLab's GraphQL endpoint is NOT under `/api/v4`: it is `/api/graphql` (confirmed
+  # against the live instance, which answers "Invalid JSON format" there and 404 under
+  # /api/v4). The cases use the real path so the endpoint they pin is the served one.
+  GQL="https://gl-dcnf-rwn.example/api/graphql"
 
   # --- the merge mutation, in every spelling: all DENY -----------------------
   check "numeric id"            deny "$BYJACK" "curl -X PUT $API/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
@@ -354,10 +495,61 @@ STUB
   check "computed ref, \$P"     deny "$BYJACK" "P=13; curl -X PUT $API/projects/\$P/merge_requests/1152/merge"
   check "computed ref, \$( )"   deny "$BYJACK" "curl -X PUT $API/projects/\$(printf 13)/merge_requests/1152/merge"
 
+  # --- #485: the three shapes that name no REST merge URL --------------------
+  # A config file hides BOTH the URL and the method, so `-K <cfg>` with no URL after it
+  # is refused: the effective target is unreadable, and a merge cannot be ruled out.
+  check "curl -K, no URL"        deny "$BYJACK" "curl -K /tmp/jack-merge.cfg"
+  check "curl --config, no URL"  deny "$BYJACK" "curl -sS --config /tmp/jack-merge.cfg -X PUT"
+  check "curl --config= form"    deny "$BYJACK" "curl --config=/tmp/jack-merge.cfg"
+  # curl applies -K at its position, so a URL BEFORE the flag can be overridden by it.
+  check "curl URL then -K"       deny "$BYJACK" "curl $API/projects/16/merge_requests/1/merge -K /tmp/jack-merge.cfg"
+  # A URL AFTER the flag is the effective one: the ordinary Jack merge is still denied
+  # by the label rule, so `-K` cannot launder it.
+  check "curl -K then jack URL"  deny "$BYJACK" "curl -sk -K /tmp/c.cfg -X PUT $API/projects/13/merge_requests/1152/merge"
+  # GraphQL: the mutation merges without ever naming /merge_requests or /merge.
+  check "graphql accept, id"     deny "$BYJACK" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectId:\"gid://gitlab/Project/13\",iid:\"1152\"}) { iid } }'"
+  check "graphql accept, path"   deny "$BYJACK" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectPath:\"dreamteam/jack\",iid:\"1152\"}) { iid } }'"
+  check "graphql accept, encoded" deny "$BYJACK" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectPath:\"dreamteam%2Fjack\",iid:\"1152\"}) { iid } }'"
+  check "graphql accept, no project" deny "$BYJACK" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{iid:\"1152\"}) { iid } }'"
+  check "graphql accept, computed project" deny "$BYJACK" "P=dreamteam/jack; curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectPath:\$P,iid:\"1152\"}) { iid } }'"
+  # A FULLY percent-encoded segment: `%70rojects` is `projects`, before any matching.
+  check "%70rojects, numeric ref" deny "$BYJACK" "curl -X PUT $API/%70rojects/13/merge_requests/1152/merge"
+  check "%70rojects, encoded path" deny "$BYJACK" "curl -X PUT $API/%70rojects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "%70rojects, fully encoded" deny "$BYJACK" "curl -X PUT $API/%70%72%6Fjects/dreamteam%2Fjack/merge_requests/1152/merge"
+
   # --- read-only GETs are allowed, in every spelling -------------------------
   check "GET numeric"           allow "$BYJACK" "curl $API/projects/13/merge_requests/1152"
   check "GET encoded path"      allow "$BYJACK" "curl $API/projects/dreamteam%2Fjack/merge_requests/1152"
   check "GET encoded, grep"     allow "$BYJACK" "curl -s $API/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels"
+  # #485 controls: the new arms must not swallow an ordinary read.
+  check "GET MR changes"        allow "$BYJACK" "curl $API/projects/dreamteam%2Fjack/merge_requests/1152/changes"
+  check "GET MR, %70rojects"    allow "$BYJACK" "curl $API/%70rojects/dreamteam%2Fjack/merge_requests/1152"
+  check "graphql read query"    allow "$BYJACK" "curl -X POST $GQL -d 'query { project(fullPath:\"dreamteam/jack\") { mergeRequests { nodes { iid } } } }'"
+  check "graphql read, other"   allow "$PLAIN"  "curl -X POST $GQL -d 'query { project(fullPath:\"other/project\") { name } }'"
+  # The fleet's own shape: the token rides in `-K`, the URL is on argv AFTER it.
+  check "curl -K, GET URL"      allow "$BYJACK" "curl -sk -K /tmp/c.cfg $API/projects/dreamteam%2Fjack/merge_requests/1152"
+  check "curl -K, other project" allow "$PLAIN" "curl -sk -K /tmp/c.cfg $API/projects/16/pipelines"
+  check "graphql accept, other project" allow "$PLAIN" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectPath:\"other/project\",iid:\"7\"}) { iid } }'"
+  check "%70rojects, lookalike" allow "$PLAIN"  "curl -X PUT $API/%70rojects/dreamteam%2Fjackit/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+  # False-deny pins for the new arms, so a broad match cannot pass unnoticed: a GraphQL
+  # READ whose field merely starts with the mutation's name, and a path that merely
+  # CONTAINS `graphql`, are both ordinary commands.
+  check "graphql read, accept prefix" allow "$BYJACK" "curl -X POST $GQL -d 'query { mergeRequestAcceptancePolicy { allowed } }'"
+  check "graphql-containing path" allow "$BYJACK" "curl -X POST ${GQL}foo -d 'mutation { mergeRequestAccept(input:{iid:\"1\"}) { iid } }'"
+  check "graphql accept, project 130" allow "$PLAIN" "curl -X POST $GQL -d 'mutation { mergeRequestAccept(input:{projectId:\"gid://gitlab/Project/130\",iid:\"7\"}) { iid } }'"
+  # `cat /tmp/curl` and a quoted mention are not curl calls; `-dK` puts K in the BODY,
+  # so neither may fire the config arm (it took a narrow flag test to keep them open).
+  check "not a curl call"         allow "$BYJACK" "cat /tmp/curl"
+  check "curl in an echo"         allow "$BYJACK" "echo \"curl -K /tmp/c.cfg\""
+  check "curl -dK, body not cfg"  allow "$PLAIN"  "curl -dK x $API/projects/16/merge_requests/1/merge"
+  # A READ through the same config flag stays allowed: the URL is on argv, after the flag.
+  check "curl -K, GET numeric"    allow "$BYJACK" "curl -sk -K /tmp/c.cfg $API/projects/13/merge_requests/1152"
+  # Env prefix and an absolute path still name the same curl.
+  check "curl -K via env"         deny "$BYJACK" "env FOO=1 curl -K /tmp/jack-merge.cfg"
+  check "curl -K, glued short"    deny "$BYJACK" "curl -K/tmp/jack-merge.cfg"
+  # A nested shell is still the same invocation; a `grep -c` for the words is not.
+  check "curl -K inside bash -c"  deny "$BYJACK" "bash -c 'curl -K /tmp/jack-merge.cfg'"
+  check "grep for the -K words"   allow "$BYJACK" "grep -c 'curl -K /tmp/c.cfg' docs/notes.md"
 
   # --- nothing else is widened ----------------------------------------------
   check "other project, merge"  allow "$PLAIN"  "curl -X PUT $API/projects/99/merge_requests/7/merge"
@@ -374,7 +566,7 @@ STUB
     echo "SELF-TEST FAIL: $fails case(s) wrong" >&2
     exit 1
   fi
-  echo "SELF-TEST PASS: the merge mutation is denied in numeric-id, URL-encoded-path and unencoded-path form; read-only GETs are allowed in every spelling; other projects and unrelated commands are untouched."
+  echo "SELF-TEST PASS: the merge mutation is denied in numeric-id, URL-encoded-path, unencoded-path and fully-encoded-segment (%70rojects) form, and through a curl config file (-K/--config) or a GraphQL mergeRequestAccept; read-only GETs are allowed in every spelling; other projects and unrelated commands are untouched."
   exit 0
 fi
 
@@ -396,9 +588,20 @@ norm="$(normalize "$cmd")"
 
 #  (unit separator), not a tab: a tab is IFS *whitespace*, so read would collapse the
 # runs of consecutive tabs that empty fields produce and shift every later field.
-IFS="$(printf '\x1f')" read -r iid ref enc dynamic is_merge jack_any jack_iids glab_merge <<EOF
+IFS="$(printf '\x1f')" read -r iid ref enc dynamic is_merge jack_any jack_iids glab_merge \
+  gql_merge gql_deny cfg_hidden <<EOF
 $(analyse "$norm")
 EOF
+
+# --- #485: the merge routes that never spell a REST merge URL ----------------
+# Both arms sit BEFORE the REST gate on purpose: neither command contains the string
+# `merge_requests`, so anything placed after that early exit could never see them.
+if [ "$gql_deny" = "1" ]; then
+  deny "by-jack guard: GraphQL merge (\`mergeRequestAccept\`) aimed at the Jack project, or at a project this guard cannot resolve. A GraphQL mutation merges an MR without naming /merge_requests or /merge, so it is decided here rather than by the REST arms. Only the supervisor merges Jack's MRs."
+fi
+if [ "$cfg_hidden" = "1" ]; then
+  deny "by-jack guard: this \`curl\` takes its request target from a config file (\`-K\`/\`--config\`) that this guard does not read, and no URL on the command line follows that flag — so both the project and the method are hidden and a merge of a by-jack MR cannot be ruled out. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+fi
 
 # --- Is this a GitLab MR merge / auto-merge mutation at all? -----------------
 # Decided from the DECODED command: `merge%5Frequests` is the same endpoint as

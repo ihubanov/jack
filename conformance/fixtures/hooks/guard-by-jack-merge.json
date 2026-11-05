@@ -1,10 +1,10 @@
 {
   "fixture": "hooks/guard-by-jack-merge",
-  "issue": 483,
+  "issue": 485,
   "guard": ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh",
   "protocol": "PreToolUse/Bash",
   "decision_key": "hookSpecificOutput.permissionDecision",
-  "note": "Fifty-two cases: 34 deny, 18 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm \u2014 the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, or `glab mr merge/approve` \u2014 never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. Reasoning: docs/spec/hooks/guard-by-jack-merge.md.",
+  "note": "Eighty-four cases: 51 deny, 33 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm - the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, `glab mr merge/approve`, a GraphQL merge, or a hidden curl config target - never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. #485 adds the three routes that never spell a REST merge URL: `curl -K/--config` with the target off-argv, the GraphQL `mergeRequestAccept` mutation, and a fully percent-encoded segment (`%70rojects`). Reasoning: docs/spec/hooks/guard-by-jack-merge.md.",
   "cases": [
     {
       "name": "numeric-id",
@@ -343,6 +343,110 @@
       "expect": "deny"
     },
     {
+      "name": "curl--k-no-url",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -K /tmp/jack-merge.cfg"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl---config-no-url",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -sS --config /tmp/jack-merge.cfg -X PUT"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl---config=-form",
+      "tool": "Bash",
+      "input": {
+        "command": "curl --config=/tmp/jack-merge.cfg"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl-url-then--k",
+      "tool": "Bash",
+      "input": {
+        "command": "curl https://gl-dcnf-rwn.example/api/v4/projects/16/merge_requests/1/merge -K /tmp/jack-merge.cfg"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl--k-then-jack-url",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -sk -K /tmp/c.cfg -X PUT https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "graphql-accept-id",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectId:\"gid://gitlab/Project/13\",iid:\"1152\"}) { iid } }'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "graphql-accept-path",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectPath:\"dreamteam/jack\",iid:\"1152\"}) { iid } }'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "graphql-accept-encoded",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectPath:\"dreamteam%2Fjack\",iid:\"1152\"}) { iid } }'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "graphql-accept-no-project",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{iid:\"1152\"}) { iid } }'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "graphql-accept-computed-project",
+      "tool": "Bash",
+      "input": {
+        "command": "P=dreamteam/jack; curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectPath:$P,iid:\"1152\"}) { iid } }'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "%70rojects-numeric-ref",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/%70rojects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "%70rojects-encoded-path",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/%70rojects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "%70rojects-fully-encoded",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/%70%72%6Fjects/dreamteam%2Fjack/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
       "name": "get-numeric",
       "tool": "Bash",
       "input": {
@@ -363,6 +467,158 @@
       "tool": "Bash",
       "input": {
         "command": "curl -s https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "get-mr-changes",
+      "tool": "Bash",
+      "input": {
+        "command": "curl https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/changes"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "get-mr-%70rojects",
+      "tool": "Bash",
+      "input": {
+        "command": "curl https://gl-dcnf-rwn.example/api/v4/%70rojects/dreamteam%2Fjack/merge_requests/1152"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-read-query",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'query { project(fullPath:\"dreamteam/jack\") { mergeRequests { nodes { iid } } } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-read-other",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'query { project(fullPath:\"other/project\") { name } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl--k-get-url",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -sk -K /tmp/c.cfg https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl--k-other-project",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -sk -K /tmp/c.cfg https://gl-dcnf-rwn.example/api/v4/projects/16/pipelines"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-accept-other-project",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectPath:\"other/project\",iid:\"7\"}) { iid } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "%70rojects-lookalike",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/%70rojects/dreamteam%2Fjackit/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-read-accept-prefix",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'query { mergeRequestAcceptancePolicy { allowed } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-containing-path",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphqlfoo -d 'mutation { mergeRequestAccept(input:{iid:\"1\"}) { iid } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "graphql-accept-project-130",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/graphql -d 'mutation { mergeRequestAccept(input:{projectId:\"gid://gitlab/Project/130\",iid:\"7\"}) { iid } }'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "not-a-curl-call",
+      "tool": "Bash",
+      "input": {
+        "command": "cat /tmp/curl"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl-in-an-echo",
+      "tool": "Bash",
+      "input": {
+        "command": "echo \"curl -K /tmp/c.cfg\""
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl--dk-body-not-cfg",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -dK x https://gl-dcnf-rwn.example/api/v4/projects/16/merge_requests/1/merge"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl--k-get-numeric",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -sk -K /tmp/c.cfg https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "curl--k-via-env",
+      "tool": "Bash",
+      "input": {
+        "command": "env FOO=1 curl -K /tmp/jack-merge.cfg"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl--k-glued-short",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -K/tmp/jack-merge.cfg"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "curl--k-inside-bash--c",
+      "tool": "Bash",
+      "input": {
+        "command": "bash -c 'curl -K /tmp/jack-merge.cfg'"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "grep-for-the--k-words",
+      "tool": "Bash",
+      "input": {
+        "command": "grep -c 'curl -K /tmp/c.cfg' docs/notes.md"
       },
       "expect": "allow"
     },
