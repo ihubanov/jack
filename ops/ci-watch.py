@@ -28,8 +28,11 @@ TERMINAL line when the pipeline settles) so nothing the previous watch gave us i
     EARLY-RED  <job name> <job id>  — failed (allow_failure=false, stage=..., finished=...);
                PIPELINE STILL RUNNING (status=running) — the badge will not say failed yet
     ADVISORY-FAIL <job name> <job id> — failed with allow_failure=true; NOT a blocking red
+    NOT-RUN    <job name> <job id> — BLOCKING gate measured nothing (skipped|canceled|manual);
+               this is NOT a pass
     TERMINAL <status> — pipeline <id> reached a terminal status
-    POLL pipeline <id> status=<status> <n> job(s), <m> blocking red(s) at <iso>
+    POLL pipeline <id> status=<status> <n> job(s), <m> blocking red(s), <k> blocking gate(s)
+         NOT RUN at <iso>
     FETCH-FAIL (<n> consecutive) — <cause>
     NO STATE OBSERVED — <n> consecutive fetch failures; the pipeline's colour is UNKNOWN
 
@@ -38,15 +41,31 @@ name says what broke, the id is the one thing that resolves to the job's trace.
 
 An `allow_failure: true` failure is never an early red: it cannot block the pipeline, so waking
 someone for it would train them to ignore the watcher. It is reported once, clearly labelled
-advisory. `skipped` / `manual` / `created` / `running` / `success` never trigger anything.
+advisory. `created` / `running` / `success` never trigger anything.
+
+## #217 — a gate that never ran is not a gate that passed
+
+A blocking job (`allow_failure: false`) that the pipeline *skipped* measured NOTHING. Its absence
+from the reds used to be indistinguishable from a pass: the pipeline is green either way, and this
+tool said nothing. That is exactly how main stayed red for seven hours behind a green badge — the
+release-inputs gates were filtered out of the 13-job pipeline and never ran, so "green" certified
+a set the gates were not in.
+
+So a blocking gate that did not run is reported as `NOT-RUN … this is NOT a pass`, the POLL line
+carries the count, and the exit code is 5 — never 0. `skipped`, `canceled` and `manual` are three
+different causes and the line names which one; `canceled` in particular can mean "superseded",
+which is a timing fact, not a statement about the code.
 
 ## Exit codes
 
     0  a terminal pipeline status that is not `failed` was observed (success/canceled/manual/skipped)
+       AND every blocking gate either ran or was an allow_failure job
     1  the pipeline reached `failed`
     2  configuration error — no usable API base (refused, never guessed)
     3  an EARLY-RED was observed while the pipeline was still running (--once, or the loop ended)
     4  NO STATE OBSERVED — N consecutive fetch failures; the answer is unknown, not green
+    5  a BLOCKING gate did not run (skipped/canceled/manual) — the pipeline's green does NOT
+       certify that gate, so the answer is "not measured", never "passed"
 
 A failed fetch is LOUD and never reported as "unchanged": an empty or garbled body is a failure,
 not "nothing is red". The repo treats a vacuous pass as the cardinal sin, and a watcher that goes
@@ -85,6 +104,17 @@ PROJECT_DEFAULT = os.environ.get("CI_PROJECT_ID", "13")
 FIXTURES = Path(__file__).resolve().parent / "ci-watch-fixtures"
 
 TERMINAL = ("success", "failed", "canceled", "skipped", "manual")
+
+# #217: job statuses that mean "this gate measured NOTHING" — deliberately distinct from both a
+# pass and a failure. Mapped to the cause, because the three are not the same fact: `skipped` means
+# the rules selected it out (a `rules: changes` filter), `canceled` can mean the pipeline was
+# superseded (a timing fact, not a statement about the code), and `manual` means it is waiting for
+# a human. A single "not passed" would erase the distinction the operator needs to act.
+DID_NOT_RUN = {
+    "skipped": "was skipped by its rules",
+    "canceled": "was canceled (superseded, or the pipeline was)",
+    "manual": "is manual and no human has run it",
+}
 
 # (kind, job_id, line) — `line` is what the operator reads and what the self-test asserts on.
 Event = namedtuple("Event", "kind job_id line")
@@ -128,19 +158,26 @@ def early_reds(pipeline_status, jobs, already_reported=None):
             ("pipeline status=%s (terminal)" % pipeline_status)
 
     events = []
-    reds, advisories = [], []
+    reds, advisories, not_run = [], [], []
     for job in jobs:
-        if job.get("status") != "failed":
-            continue                       # skipped/manual/created/running/success never trigger
         key = job["id"]
         if key in reported:
             continue
-        if job.get("allow_failure"):
-            advisories.append(job)         # never an early red: it cannot block the pipeline
-        else:
-            reds.append(job)
+        status = job.get("status")
+        if status == "failed":
+            if job.get("allow_failure"):
+                advisories.append(job)     # never an early red: it cannot block the pipeline
+            else:
+                reds.append(job)
+        elif status in DID_NOT_RUN and not job.get("allow_failure"):
+            # #217: a BLOCKING gate that measured nothing. Not a red — and not a pass either.
+            # An allow_failure job is excluded for the same reason it is never an early red: its
+            # absence cannot block anything, so reporting it would be noise.
+            not_run.append(job)
+        # created/running/success and any allow_failure non-failure never trigger.
 
-    # Reds before advisories: the operator acts on the red first.
+    # Reds before advisories before not-runs: the operator acts on the red first, and "did not run"
+    # is a caveat on an otherwise-green pipeline rather than a fault in it.
     for job in reds:
         line = ("EARLY-RED  %s %s — failed (allow_failure=false, stage=%s, finished=%s); %s"
                 % (job.get("name"), job["id"], job.get("stage") or "?",
@@ -152,15 +189,31 @@ def early_reds(pipeline_status, jobs, already_reported=None):
                 "(advisory only, %s)" % (job.get("name"), job["id"], where))
         reported.add(job["id"])
         events.append(Event("ADVISORY-FAIL", job["id"], line))
+    for job in not_run:
+        cause = DID_NOT_RUN[job["status"]]
+        line = ("NOT-RUN    %s %s — BLOCKING gate %s; nothing was measured, so this is NOT a pass "
+                "(stage=%s, %s) [#217]" % (job.get("name"), job["id"], cause,
+                                           job.get("stage") or "?", where))
+        reported.add(job["id"])
+        events.append(Event("NOT-RUN", job["id"], line))
 
     if not still_running and "TERMINAL" not in reported:
         reported.add("TERMINAL")
         note = (" (%d blocking red(s) reported)" % len(reds)) if (pipeline_status == "failed"
                                                                 and reds) else ""
+        if not note and not_run:
+            # A green pipeline whose blocking gate never ran must not read as a clean one.
+            note = ("; %d blocking gate(s) did NOT run — green here does NOT certify them"
+                    % len(not_run))
         events.append(Event("TERMINAL", None,
                             "TERMINAL %s — pipeline reached a terminal status%s"
                             % (pipeline_status, note)))
     return events
+
+def not_run_count(events):
+    """How many blocking gates did not run. The exit code and the POLL line both read this, so the
+    number is computed once and never re-derived from the printed text."""
+    return sum(1 for e in events if e.kind == "NOT-RUN")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -273,9 +326,12 @@ def fetch_jobs(project, pipeline_id):
 def report(events, pipeline_id, pipeline_status, n_jobs, reds):
     for event in events:
         print(event.line)
-    print("POLL pipeline %s status=%s %d job(s), %d blocking red(s) at %s"
-          % (pipeline_id, pipeline_status, n_jobs, reds,
-             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    # #217: the count is part of the summary line, not only of the event stream. A reader (or a
+    # log-scraper) that takes the POLL line as "the state" must not see a green pipeline reported
+    # identically whether its blocking gates ran or were filtered out.
+    print("POLL pipeline %s status=%s %d job(s), %d blocking red(s), %d blocking gate(s) NOT RUN "
+          "at %s" % (pipeline_id, pipeline_status, n_jobs, reds, not_run_count(events),
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     sys.stdout.flush()
 
 
@@ -305,11 +361,22 @@ def watch(pipeline_id, project, interval, once, max_failures):
 
         failures = 0
         reds = sum(1 for e in events if e.kind == "EARLY-RED")
+        not_run = not_run_count(events)
         report(events, pipeline_id, status, len(jobs), reds)
         if status in TERMINAL:
-            return 1 if status == "failed" else 0
+            # Order matters: a red is the stronger statement, and `failed` already means "not
+            # green". A green pipeline with a blocking gate that never ran is 5, never 0 — the
+            # whole point of #217 is that 0 must mean "the blocking gates passed".
+            if status == "failed":
+                return 1
+            return 5 if not_run else 0
         if once:
-            return 3 if reds or any(e.kind == "EARLY-RED" for e in events) else 0
+            # 3 stays the "act now, a blocking job is red" signal and outranks not-run: a red is
+            # never a caveat. But a not-run gate must NOT return 0 here either. The scheduled
+            # plugin task polls the NEWEST pipeline, which is usually still running, so `--once`
+            # is the path most callers actually take — returning 0 there would leave #217 open on
+            # the one path that matters most.
+            return 3 if reds else (5 if not_run else 0)
         time.sleep(interval)
 
 
@@ -408,8 +475,17 @@ def self_test(argv):
           "STILL RUNNING" in out and "status=running" in out, out)
     check("POSITIVE: the pipeline has NOT terminalised in this poll (no TERMINAL line yet)",
           "TERMINAL" not in out, out)
-    check("POSITIVE: skipped conformance/tui-parity never trigger",
-          out.count("EARLY-RED") == 1 and "conformance" not in out and "tui-parity" not in out, out)
+    check("POSITIVE: the still-running poll reports exactly ONE early red (feature-tui)",
+          out.count("EARLY-RED") == 1, out)
+    # #217: p8501's conformance and tui-parity are `skipped` with allow_failure=false — BLOCKING
+    # gates that measured nothing. They are not reds (nothing failed), but they must not vanish
+    # either: that silence is the defect this fix closes.
+    check("POSITIVE: skipped BLOCKING conformance/tui-parity are reported as NOT-RUN",
+          "NOT-RUN" in out and "conformance" in out and "tui-parity" in out, out)
+    check("POSITIVE: NOT-RUN says it is not a pass, and names the cause",
+          "NOT a pass" in out and "skipped by its rules" in out, out)
+    check("POSITIVE: a not-run gate is NOT reported as an early red",
+          "EARLY-RED  tui-parity" not in out and "EARLY-RED  conformance" not in out, out)
     print("       positive output: " + " | ".join(l for l in out.splitlines() if l))
 
     # p8506 is the second live instance.
@@ -431,7 +507,55 @@ def self_test(argv):
     code, out_g = _run({"pipeline_status": "running", "jobs": green["jobs"]}, pipeline_id=8507)
     check("NEGATIVE: all-green running inventory -> no events, exit 0",
           code == 0 and "EARLY-RED" not in out_g and "ADVISORY-FAIL" not in out_g
-          and "TERMINAL" not in out_g, out_g)
+          and "NOT-RUN" not in out_g and "TERMINAL" not in out_g, out_g)
+
+    # ---- #217 THE SELF-TEST THAT MATTERS: on a GREEN pipeline, a blocking gate that never ran
+    # must not read as a pass. This is the defect that hid a red main for seven hours: the
+    # release-inputs gates were filtered out of the 13-job pipeline, so "green" certified a set
+    # the gates were not in. The control is the same inventory with the gate PASSING — if the two
+    # produced the same exit code, skip would still read as pass.
+    skipped_blocking = {"pipeline_status": "success", "jobs": green["jobs"] + [
+        {"id": 990001, "name": "vendor-voice-gate", "status": "skipped", "stage": "build",
+         "allow_failure": False, "created_at": "x", "started_at": None, "finished_at": None},
+        {"id": 990002, "name": "gate70_a_fake_gate", "status": "manual", "stage": "test",
+         "allow_failure": False, "created_at": "x", "started_at": None, "finished_at": None},
+        # An ADVISORY gate that never ran. Its absence cannot block the pipeline, so it is not a
+        # caveat on the verdict; counting it would inflate the number with non-gates.
+        {"id": 990003, "name": "m8-evidence-staleness", "status": "skipped", "stage": "build",
+         "allow_failure": True, "created_at": "x", "started_at": None, "finished_at": None},
+    ]}
+    code_s, out_s = _run(skipped_blocking, pipeline_id=8507)
+    check("#217 NEGATIVE CONTROL: a green pipeline whose blocking gate PASSED exits 0",
+          code == 0 and "NOT-RUN" not in out_g, out_g)
+    check("#217 THE PROOF: the same green pipeline with a skipped blocking gate exits 5, not 0",
+          code_s == 5, "exit=%d\n%s" % (code_s, out_s))
+    check("#217 the NOT-RUN line names the gate, says 'NOT a pass', and names 'skipped'",
+          "NOT-RUN" in out_s and "vendor-voice-gate" in out_s and "NOT a pass" in out_s
+          and "skipped by its rules" in out_s, out_s)
+    check("#217 a MANUAL blocking gate is told apart from a skipped one (different cause)",
+          "gate70_a_fake_gate" in out_s and "manual" in out_s, out_s)
+    check("#217 the POLL line carries the not-run count, so it cannot be mistaken for a clean run",
+          "blocking gate(s) NOT RUN" in out_s and "2 blocking gate(s) NOT RUN" in out_s, out_s)
+    check("#217 the TERMINAL line refuses to call that green a clean one",
+          "does NOT certify them" in out_s, out_s)
+    # The count is exactly 2 — the af=true skipped job (990003) is present in the inventory and
+    # must contribute nothing. If the allow_failure exclusion is dropped this becomes 3.
+    check("#217 an allow_failure skipped job never produces NOT-RUN (cannot block anything)",
+          out_s.count("NOT-RUN") == 2 and "990003" not in out_s, out_s)
+    print("       #217 proof output: " + " | ".join(l for l in out_s.splitlines() if l))
+
+    # The scheduled plugin task polls the NEWEST pipeline with --once, and that pipeline is usually
+    # still running. If a not-run gate returned 0 on that path the fix would be invisible exactly
+    # where it is most used, so this row is not optional.
+    still = dict(skipped_blocking, pipeline_status="running")
+    code_r, out_r = _run(still, pipeline_id=8507)
+    check("#217 --once on a STILL-RUNNING pipeline with a skipped blocking gate exits 5, not 0",
+          code_r == 5, "exit=%d\n%s" % (code_r, out_r))
+    check("#217 ...and a red still outranks it (3, the act-now signal)",
+          _run({"pipeline_status": "running", "jobs": skipped_blocking["jobs"] + [
+              {"id": 990004, "name": "a_red_gate", "status": "failed", "stage": "build",
+               "allow_failure": False, "created_at": "x", "started_at": "x",
+               "finished_at": "x"}]}, pipeline_id=8507)[0] == 3)
 
     # ---- TERMINAL is kept: the old behaviour is not lost.
     code, out_t = _run({"pipeline_status": "failed", "jobs": p8501["jobs"]})
@@ -439,6 +563,10 @@ def self_test(argv):
           code == 1 and "TERMINAL failed" in out_t, out_t)
     check("TERMINAL preserved: the blocking red is reported in the same poll",
           "EARLY-RED" in out_t and "164366" in out_t, out_t)
+    # A red outranks a not-run gate: `failed` already means "not green", and the red is what an
+    # operator acts on. Exit 1 must not become 5 merely because a gate also did not run.
+    check("TERMINAL preserved: a FAILED pipeline with not-run gates still exits 1 (red ranks first)",
+          code == 1 and "NOT-RUN" in out_t, out_t)
 
     # ---- DEDUPE: a second poll must not re-report the same job.
     reported = set()

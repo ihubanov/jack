@@ -38,8 +38,34 @@ clearly labelled:
 ADVISORY-FAIL m8-evidence-staleness 162000 — failed with allow_failure=true; NOT a blocking red (advisory only, ...)
 ```
 
-`skipped` / `manual` / `created` / `running` / `success` never trigger. The old behaviour is kept:
+`created` / `running` / `success` never trigger. The old behaviour is kept:
 when the pipeline settles, the watch prints `TERMINAL <status>`.
+
+## #217 — a gate that never ran is not a gate that passed
+
+A blocking job (`allow_failure: false`) that the pipeline *skipped* measured **nothing**, and its
+silence used to be indistinguishable from a pass: the pipeline is green either way. That is how main
+stayed red for seven hours behind a green badge — the release-inputs gates were filtered out of the
+13-job pipeline entirely, so "green" certified a set the gates were not in.
+
+A blocking gate that did not run now gets its own event, its own count in the POLL line, and its
+own exit code:
+
+```
+NOT-RUN    conformance 164367 — BLOCKING gate was skipped by its rules; nothing was measured, so this is NOT a pass (stage=conformance, ...) [#217]
+POLL pipeline 8501 status=running 49 job(s), 1 blocking red(s), 2 blocking gate(s) NOT RUN at ...
+```
+
+The cause is always named, because the three are not the same fact: `skipped` means the rules
+selected it out, `canceled` can mean the pipeline was superseded (a timing fact, not a statement
+about the code), and `manual` means no human has run it. On a green pipeline the `TERMINAL` line
+adds `N blocking gate(s) did NOT run — green here does NOT certify them`, so a settled green can
+never be read as "every blocking gate passed".
+
+An `allow_failure: true` job that did not run is **not** reported: its absence cannot block
+anything, so counting it would inflate the number with non-gates — the same reason an `af` failure
+is advisory, never an early red. A blocking job that *ran and failed* is still `EARLY-RED`; `NOT-RUN`
+never fires for a job that ran.
 
 ## The poll contract
 
@@ -59,11 +85,21 @@ per poll.
 
 | code | meaning |
 |---|---|
-| `0` | a terminal pipeline status that is not `failed` was observed (success / canceled / manual / skipped), or `--once` found nothing to act on |
+| `0` | a terminal pipeline status that is not `failed` was observed (success / canceled / manual / skipped), or `--once` found nothing to act on — **and every blocking gate either ran or was an `allow_failure` job** |
 | `1` | the pipeline reached `failed` |
 | `2` | configuration error: no usable API base (refused, never guessed) |
 | `3` | an `EARLY-RED` was observed while the pipeline was still running |
 | `4` | `NO STATE OBSERVED` — N consecutive fetch failures; the pipeline's colour is **UNKNOWN** |
+| `5` | a **blocking** gate did not run (skipped / canceled / manual) — green does **not** certify it, so the answer is "not measured", never "passed" |
+
+`1` outranks `5`: a `failed` pipeline is already "not green", and the red is what an operator acts
+on, so a red does not become a not-run merely because a gate also did not run. `3` outranks `5` for
+the same reason on the `--once` path.
+
+`--once` also returns `5` when a blocking gate did not run, even while the pipeline is still
+running. This matters because the scheduled plugin task polls the **newest** pipeline with `--once`
+and that pipeline is usually mid-flight — returning `0` there would have left the defect open on the
+path the fleet actually uses.
 
 **A failed fetch is loud, never "unchanged".** A non-JSON body, a transport error, or an empty job
 inventory prints `FETCH-FAIL (n consecutive) — <cause>`; after the budget it prints
@@ -82,9 +118,14 @@ command line: it goes into a mode-600 curl `-K` config that is removed at proces
 
 * **It cannot see a job before GitLab creates it.** A gate filtered out by `rules: changes`, or a
   job in a stage the pipeline has not reached, is absent from the inventory and invisible here.
+  `#217`'s fix covers the gate that IS in the inventory and reads `skipped`/`canceled`/`manual`;
+  a gate GitLab never created at all still has no row to report. That case is
+  `ops/gate-verdict.py`'s (`NEVER_RAN` asks whether the gate is *in* the pipeline at all). The two
+  are complementary and neither subsumes the other: this tool now answers "did every blocking job
+  in this inventory actually run", and `gate-verdict` answers "was the gate even selected".
 * **A blue pipeline with a never-created gate is out of scope.** That is `ops/gate-verdict.py`'s
   question (it asks whether the gate is *in* the pipeline and whether it ran); this tool asks
-  whether an *existing* job went red. Neither subsumes the other.
+  whether an *existing* job went red or did not run. Neither subsumes the other.
 * It reports reds **in the pipeline you name**. It does not search other pipelines for the same
   commit.
 * It reads the job inventory, which is eventually consistent with a very recent job start; a job
