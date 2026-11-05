@@ -733,10 +733,27 @@ pub struct TuiUi<B: Backend> {
     /// the streamed text (T-18, `tui_pty.rs` gate36) sees the previous frame instead. `tick` reads
     /// this flag, so an owed frame paints within one driver tick without a repaint per delta.
     stream_pending: AtomicBool,
+    /// #478: a streamed delta changed the assistant/thinking buffer but has NOT been rendered.
+    ///
+    /// The frame budget alone bounded only the *paint*. The expensive part — re-rendering the whole
+    /// in-flight message (`render_markdown_cached` over the entire buffer) and rebuilding the
+    /// transcript — still ran on **every** delta in the event arm, and a held delta threw the
+    /// result away. So the budget capped the frame rate while the work stayed per-event: at 500
+    /// deltas/s the renderer still did 500 full markdown re-renders a second to paint 60 of them.
+    ///
+    /// The delta arms now only raise this flag, and the render happens where the paint actually
+    /// does ([`TuiUi::flush_stream_render`], called from `draw`). Nothing a held delta did is lost:
+    /// the buffer it pushed into is the input to that one deferred render.
+    render_dirty: AtomicBool,
     /// #478: frames painted since construction, so the guard test can assert a burst of streamed
     /// deltas is bounded by the frame budget rather than by the number of deltas.
     #[cfg(test)]
     frames_painted: AtomicU64,
+    /// #478: assistant/thinking renders performed since construction. `frames_painted` bounds the
+    /// PAINT; this bounds the WORK. Holding a delta to the budget is only a fix if the re-render
+    /// travels with it, and this counter is what makes that claim testable.
+    #[cfg(test)]
+    renders: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -967,8 +984,11 @@ impl<B: Backend> TuiUi<B> {
             frame_budget: Mutex::new(None),
             stream_frame_at: Mutex::new(None),
             stream_pending: AtomicBool::new(false),
+            render_dirty: AtomicBool::new(false),
             #[cfg(test)]
             frames_painted: AtomicU64::new(0),
+            #[cfg(test)]
+            renders: AtomicU64::new(0),
             monitors: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
@@ -1277,6 +1297,13 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn frames_painted(&self) -> u64 {
         self.frames_painted.load(Ordering::Relaxed)
+    }
+
+    /// #478: assistant re-renders performed, for the render-work guard test. The budget test above
+    /// bounds the PAINT; this bounds the WORK that the paint used to drag along per event.
+    #[cfg(test)]
+    fn renders(&self) -> u64 {
+        self.renders.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -2231,18 +2258,43 @@ impl<B: Backend> TuiUi<B> {
         *self.transcript_version.lock().unwrap() += 1;
     }
 
-    /// Re-render the current assistant message into the transcript **in place** (#189), attributed
-    /// (#145): truncate back to where the message began and re-emit the whole markdown-rendered
-    /// block. Called on every delta, so text is visible as it arrives and a table is aligned the
-    /// moment its rows are complete — progressive rendering, not a message-end flush. The final
-    /// (incomplete) line is **clipped** (T-18, spec §4.2/§13.4) while the turn is in flight.
+    /// Mark the in-flight assistant message for an in-place re-render (#189), attributed (#145).
+    ///
+    /// The render re-emits the whole markdown block from where the message began, so text appears
+    /// as it arrives and a table is aligned the moment its rows are complete — progressive
+    /// rendering, not a message-end flush. The final (incomplete) line is **clipped** while the
+    /// turn is in flight (T-18, spec §4.2/§13.4).
+    ///
+    /// #478: the render itself is DEFERRED to [`TuiUi::flush_stream_render`], which the next frame
+    /// runs immediately before it reads the transcript. Doing it here meant every delta paid the
+    /// whole message's markdown cost and a full transcript rebuild, and a delta the frame budget
+    /// then held threw that work away — the budget capped the frame rate but left the cost
+    /// per-event, which is the reported burn. Raising a flag instead makes the work per-FRAME, so
+    /// it travels with the paint that needs it.
     fn rerender_assistant(&self) {
-        self.render_assistant(true);
+        self.render_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// #478: pay a deferred assistant render, if one is owed.
+    ///
+    /// Called at the top of [`TuiUi::draw`] (before it clones the transcript) and from
+    /// [`TuiUi::seal_assistant_block`] (before it clears the buffer it would read). Cheap when
+    /// nothing is owed: one relaxed load.
+    fn flush_stream_render(&self) {
+        if self.render_dirty.swap(false, Ordering::Relaxed) {
+            self.render_assistant(true);
+        }
     }
 
     /// Render the assistant buffer into the transcript in place; `clipped` hides the partial final
     /// line while streaming (T-18), `false` draws the whole buffer (message end / commit).
     fn render_assistant(&self, clipped: bool) {
+        // #478: a render of the buffer satisfies any deferred request for one, and the counter
+        // lives HERE rather than in the caller so it counts the work — revert the deferral and a
+        // burst of deltas renders 64 times instead of once, which is what the guard asserts.
+        self.render_dirty.store(false, Ordering::Relaxed);
+        #[cfg(test)]
+        self.renders.fetch_add(1, Ordering::Relaxed);
         let buf = self.assistant_buf.lock().unwrap().clone();
         if buf.is_empty() {
             return;
@@ -2308,6 +2360,9 @@ impl<B: Backend> TuiUi<B> {
     /// interleaved output and erases it — the tool-call line between two text messages, the defect
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
+        // #478: a deferred render still owed for this block must land before the buffer it reads
+        // is cleared, or the streamed text would be sealed away unrendered.
+        self.flush_stream_render();
         self.assistant_buf.lock().unwrap().clear();
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
     }
@@ -3478,6 +3533,10 @@ impl<B: Backend> TuiUi<B> {
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
+        // #478: pay any deferred in-flight re-render BEFORE the terminal lock and before the
+        // transcript is read, so this frame carries the text every held delta left in the buffer
+        // and the render cost is paid once per frame instead of once per delta.
+        self.flush_stream_render();
         let mut term = self.terminal.lock().unwrap();
         // #387: the transcript pane renders the ACTIVE view. Main's rows are the default; an agent
         // view renders that agent's own captured lines. A selected id that has vanished falls back
@@ -5392,7 +5451,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // Accumulate then RE-RENDER the message in place (#189): plain text appears on the
                 // first delta (never withheld until the message ends — that blanked a completed
                 // turn, gate7/gate8), and markdown structure — a pipe table — resolves as soon as it
-                // is recognisable, as more text arrives.
+                // is recognisable, as more text arrives. #478: the re-render is DEFERRED to the next
+                // frame (`flush_stream_render`), so a delta the frame budget holds back costs a
+                // buffer push instead of a full markdown pass over the whole in-flight message.
                 self.assistant_buf.lock().unwrap().push_str(&text);
                 self.rerender_assistant();
             }
@@ -9636,6 +9697,44 @@ mod tests {
             ui.assistant_buf.lock().unwrap().len(),
             64,
             "every delta must reach the state even though only one frame painted"
+        );
+    }
+
+    /// #478: the frame budget must bound the WORK, not only the paint.
+    ///
+    /// The budget above stopped a burst from painting 64 frames, but the expensive part —
+    /// re-rendering the whole in-flight message and rebuilding the transcript — still ran in the
+    /// delta arm on every event, and the held frames threw the result away. So main-thread CPU
+    /// stayed linear in the delta rate while the frame COUNT was flat, which is exactly what the
+    /// reported burn looked like.
+    ///
+    /// The deferral is the fix: a delta raises a flag and the render happens where the paint does.
+    /// This is the guard — restore `renders.fetch_add` to the delta arm (or call
+    /// `render_assistant` there again) and it reads 64, not 1.
+    #[tokio::test]
+    async fn a_streamed_delta_burst_renders_on_the_frame_budget_not_per_event() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.renders();
+        for _ in 0..64 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let rendered = ui.renders() - before;
+        assert_eq!(
+            rendered, 1,
+            "64 streamed deltas must re-render the message at most once, rendered {rendered}"
+        );
+        // ...and the text still arrives: the deferred render reads the same buffer, so the single
+        // frame that does paint carries every delta the budget held.
+        assert_eq!(
+            ui.assistant_buf.lock().unwrap().len(),
+            64,
+            "the deferral must not drop a delta's text"
         );
     }
 
