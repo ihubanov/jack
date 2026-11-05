@@ -340,6 +340,13 @@ pub enum ComposerKey {
     NextAgent,
     /// `Shift+Up` — cycle to the previous active agent's view (#387), wrapping through main.
     PrevAgent,
+    /// `Ctrl-T` — open/close the **task list** (#295 gap 4).
+    ///
+    /// The model's own checklist arrived as a `TodoWrite` call and lived only as a plan row in the
+    /// transcript — scrolled away, with no way to ask for the current state again. This is that
+    /// view's key. (The onboarding screen's syntax-theme toggle is a different screen's binding;
+    /// [`toggles_theme`] still owns it there.)
+    ToggleTaskList,
 }
 
 impl ComposerKey {
@@ -360,6 +367,7 @@ impl ComposerKey {
             "toggle-agent-detail" | "toggle_agent_detail" => Some(Self::ToggleAgentDetail),
             "next-agent" | "next_agent" => Some(Self::NextAgent),
             "prev-agent" | "prev_agent" => Some(Self::PrevAgent),
+            "toggle-task-list" | "toggle_task_list" => Some(Self::ToggleTaskList),
             _ => None,
         }
     }
@@ -460,6 +468,7 @@ impl Keymap {
                 (Key::CTRL_P, ComposerKey::ToggleAgentDetail),
                 (Key::SHIFT_DOWN, ComposerKey::NextAgent),
                 (Key::SHIFT_UP, ComposerKey::PrevAgent),
+                (Key::CTRL_T, ComposerKey::ToggleTaskList),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -588,8 +597,9 @@ impl Keymap {
     /// Tab completion are raw-key paths); the mode-cycle, cancel and exit hints are read from the
     /// table so a rebound key is advertised under its new name and an unbound action disappears.
     /// The mode-cycle hint is what makes the composer's right-aligned mode chip actionable (#295
-    /// U4); no `ctrl+t` hint is drawn because nothing in the composer binds that key — advertising
-    /// it would be the dead-key class the status row bans (#145/T-50).
+    /// U4). `ctrl+t` is NOT named here: it opens the task list (#295 gap 4) and only when there is
+    /// one, so the renderer appends that hint itself — a key named here would advertise a panel a
+    /// session with no `TodoWrite` cannot open (the dead-key class #145/T-50 bans).
     #[must_use]
     pub fn composer_hints(&self) -> String {
         let mut parts: Vec<String> = vec![
@@ -918,8 +928,8 @@ mod tests {
 
     /// #295 U4: the idle hint line advertises the mode-cycle key that makes the composer's mode
     /// chip actionable — derived from the LIVE table like every other hint (T-50), so a rebound
-    /// key is named and an unbound action disappears. No `ctrl+t` hint: nothing in the composer
-    /// binds it (#145/T-50 dead-key ban).
+    /// key is named and an unbound action disappears. (The task-list hint is the renderer's, not
+    /// this one's: it is drawn only when the model has actually written a list — #295 gap 4.)
     #[test]
     fn hints_name_the_live_mode_cycle_key() {
         let defaults = Keymap::defaults().composer_hints();

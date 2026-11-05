@@ -1307,6 +1307,9 @@ pub async fn run_interactive(
     let card_pager_ui = Arc::clone(&ui);
     // #472: the key reader expands/collapses the running children's raw tool calls.
     let agent_detail_ui = Arc::clone(&ui);
+    // #295 gap 4: the key reader opens/closes the model's live task list.
+    let task_list_ui = Arc::clone(&ui);
+    let task_list_query = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
@@ -1491,6 +1494,9 @@ pub async fn run_interactive(
         move || cancel_ui.cancel_selection(),
         // #472: `ctrl+p` expands/collapses the running children's raw tool calls (renderer-owned).
         move || agent_detail_ui.toggle_agent_detail(),
+        // #295 gap 4: `ctrl+t` opens/closes the model's live task list (renderer-owned).
+        move || task_list_ui.toggle_task_list(),
+        move || task_list_query.task_list_open(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -3097,7 +3103,7 @@ impl PermissionEngine for UiEngine {
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -3120,6 +3126,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
     on_block_key: W,
     on_cancel_selection: C,
     on_agent_detail: A,
+    on_task_list: B,
+    task_list_open: Q,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -3138,6 +3146,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
     Y: Fn() + Send + 'static,
     Z: Fn() -> bool + Send + 'static,
     A: Fn() + Send + 'static,
+    B: Fn() + Send + 'static,
+    Q: Fn() -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -3323,6 +3333,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
                         // The tree is compact by default (a busy child redrew the pane on every
                         // call); the raw commands are opt-in. Renderer-owned, like the pager.
                         Some(ComposerKey::ToggleAgentDetail) => on_agent_detail(),
+                        // #295 gap 4: `ctrl+t` opens/closes the model's live task list. Like the
+                        // pager, the renderer owns the view and the list itself; the reader only
+                        // asks it to flip. A session with no `TodoWrite` yet ignores the key.
+                        Some(ComposerKey::ToggleTaskList) => on_task_list(),
                         // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.
@@ -3338,6 +3352,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A>(
                         // #319: while the card pager is open, `esc` closes it rather than
                         // interrupting a turn the operator cannot see.
                         Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),
+                        // #295 gap 4: same for the task list — it owns the whole frame, so `esc`
+                        // closes the view the operator is reading instead of aborting a turn
+                        // behind it.
+                        Some(ComposerKey::Interrupt) if task_list_open() => on_task_list(),
                         // #358: `Esc` leaves block focus before it means anything else — but never
                         // while a turn is streaming, where Esc must still abort (T-08/T-45).
                         Some(ComposerKey::Interrupt)
