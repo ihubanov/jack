@@ -71,9 +71,8 @@ def is_byjack(m):
 # non-Draft marker job, not a looser reconciler. `run-build` on a Draft MR produces the full
 # release set, so it is armable like any other marker-bearing pipeline.
 def raw_file(path):
-    r = subprocess.run(["curl", "-sk", "-m", "25", "-K", j.curl_cfg(TOKEN),
-                        "%s/projects/%s%s" % (API, PROJ, path)],
-                       capture_output=True, text=True, timeout=30)
+    # #486: the -K config rides STDIN, so no credential is written to a temp file or argv.
+    r = j.curl(["-m", "25", "%s/projects/%s%s" % (API, PROJ, path)], tok=TOKEN)
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None
 
 
@@ -349,6 +348,29 @@ if "--self-test" in sys.argv:
     assert v == "refuse" and "WOULD carry a marker" in why, why
     # (d) no marker and the diff's anchor coverage is undetermined -> refuse, never assume.
     assert head_pipeline_verdict("abc", HP, ["test"], M, "ready", None)[0] == "refuse"
+    # #486: the credential is fed to curl on STDIN — no temp file, no token on the command line.
+    # Prove it by stubbing subprocess.run and making any mkstemp() a hard failure.
+    import subprocess as _sp, tempfile as _tf
+    _calls = []
+    class _R:
+        returncode, stdout, stderr = 1, "", ""
+    _orig_run, _orig_mk = _sp.run, _tf.mkstemp
+    _sp.run = lambda argv, **kw: (_calls.append((argv, kw)), _R())[1]
+    _tf.mkstemp = lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("#486: a credential temp file was created"))
+    try:
+        assert j.gl("/merge_requests/1") is None       # stubbed curl "fails" -> FETCH FAILED
+        j.curl(["/x"], tok="tok-486")
+    finally:
+        _sp.run, _tf.mkstemp = _orig_run, _orig_mk
+    assert len(_calls) == 2, _calls
+    for argv, _kw in _calls:
+        assert argv[:1] == ["curl"], argv
+        k = argv.index("-K")
+        assert argv[k + 1] == "-", argv                 # the config comes from stdin, not a path
+        assert "tok-486" not in " ".join(argv), argv    # the token never rides argv
+    assert _calls[0][1].get("input", "").startswith('header = "PRIVATE-TOKEN: '), _calls[0][1]
+    assert "tok-486" in _calls[1][1].get("input", ""), _calls[1][1]
     print("SELF-TEST PASS: a by-jack MR is refused; an MR without the label is not. The Draft "
           "regime is read from the MR's own history at the pipeline's creation time, so a "
           "path-filtered non-Draft pipeline (!1018, no marker, no release-input in the diff) IS "
@@ -380,11 +402,10 @@ if "--check-staleness" in sys.argv:
 
 
 def arm(iid):
-    # The token rides in a mode-600 curl -K config, never a `-H` on the command line (fleet rule).
-    r = subprocess.run(["curl", "-sk", "-X", "PUT", "-K", j.curl_cfg(TOKEN),
-                        "--data", "merge_when_pipeline_succeeds=true",
-                        f"{API}/projects/{PROJ}/merge_requests/{iid}/merge"],
-                       capture_output=True, text=True)
+    # The token rides in a -K config on STDIN, never a `-H` and never a temp file (fleet rule).
+    r = j.curl(["-X", "PUT", "--data", "merge_when_pipeline_succeeds=true",
+                f"{API}/projects/{PROJ}/merge_requests/{iid}/merge"],
+               tok=TOKEN, timeout=None)
     try:
         return json.loads(r.stdout or "{}")
     except Exception:
@@ -395,10 +416,10 @@ def disarm(iid):
     """Cancel merge-when-pipeline-succeeds. Mirrors arm()'s own curl pattern deliberately:
     jack_ops.gl() is GET-only (signature is gl(path)), so routing a POST through it raises
     TypeError and takes the whole reconciler down."""
-    r = subprocess.run(["curl", "-sk", "-X", "POST", "-K", j.curl_cfg(TOKEN),
-                        f"{API}/projects/{PROJ}/merge_requests/{iid}"
-                        "/cancel_merge_when_pipeline_succeeds"],
-                       capture_output=True, text=True)
+    r = j.curl(["-X", "POST",
+                f"{API}/projects/{PROJ}/merge_requests/{iid}"
+                "/cancel_merge_when_pipeline_succeeds"],
+               tok=TOKEN, timeout=None)
     try:
         return json.loads(r.stdout or "{}")
     except Exception:

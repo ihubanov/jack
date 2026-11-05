@@ -85,8 +85,9 @@ This inspects the `PreToolUse` **path/command STRING**. It cannot see:
 - a relative spelling resolved by the shell after the guard (`cd ~/.config/gh && cat hosts.yml`);
 - a reader not in its reader set.
 
-The guard is a speed bump for the common mistake. The control is procedural: the fleet keeps the
-secret in a 0600 `curl -K` config and passes only the config's PATH.
+The guard is a speed bump for the common mistake. The control is procedural: the fleet passes the
+secret to curl as a `-K` config on STDIN (`-K -`), so it is never on the command line and never in
+a temp file (#486).
 
 ## 6. Wiring
 
