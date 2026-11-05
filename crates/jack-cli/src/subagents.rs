@@ -867,6 +867,7 @@ mod tests {
     use jack_core::testing::StubProvider;
     use jack_perm::RulesEngine;
     use jack_provider::{ContentBlock, Event, Message, Request, Role, StopReason};
+    use jack_tools::{new_ledger, Outcome, Read, Tool, ToolContext};
     use serde_json::json;
 
     /// A fixture session, mirroring the lead's own golden facts.
@@ -1774,6 +1775,148 @@ mod tests {
         for d in [&repo, &sibling, &plain, &nowhere] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// The interactive host's read scope as #492 seeds it: the workspace root plus the
+    /// repository's worktree family. The rows below use it so each one exercises the real
+    /// `Read` outcome, never the predicate in isolation.
+    fn read_scope_ctx(root: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace_root: root.to_path_buf(),
+            cwd: root.to_path_buf(),
+            call_id: "read-scope".into(),
+            allowed_roots: super::worktree_family(root),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+        }
+    }
+
+    /// The refusal the read gate returns for an out-of-scope path (spec cli-surface §3). Both
+    /// halves are asserted: a message edit that drops the real remedy reds the row instead of
+    /// passing on a prefix.
+    fn assert_scope_refusal(outcome: &Outcome) {
+        let Outcome::Error { message } = outcome else {
+            panic!("an out-of-scope read must be refused: {outcome:?}");
+        };
+        assert!(
+            message.contains("is outside the session's workspace"),
+            "the refusal must name the scope rule: {message}"
+        );
+        assert!(
+            message.contains("--add-dir"),
+            "the refusal must state the real remedy: {message}"
+        );
+    }
+
+    /// #492 ALLOWED: a read reaches the session's own checkout AND any other checkout of the
+    /// same repository — including a sibling worktree this session never created. The scope is
+    /// supplied exactly as the interactive host supplies it (`worktree_family`), so a regression
+    /// in that derivation or in the gate reds this row.
+    #[tokio::test]
+    async fn read_reaches_every_checkout_of_this_repository() {
+        let repo = git_repo("read-family");
+        let sibling =
+            std::env::temp_dir().join(format!("jack-492-read-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sibling);
+        git(
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "read-family-b",
+                sibling.to_str().expect("utf-8 temp path"),
+            ],
+            &repo,
+        );
+        let own_file = repo.join("own.md");
+        let lane_file = sibling.join("lane.md");
+        std::fs::write(&own_file, "alpha\n").unwrap();
+        std::fs::write(&lane_file, "bravo\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        // `Read` reproduces the observed phantom line after a trailing newline (read.rs docs),
+        // so a one-line file reports a second, empty numbered line.
+        for (path, expected) in [(&own_file, "1\talpha\n2\t"), (&lane_file, "1\tbravo\n2\t")] {
+            match Read::new(new_ledger())
+                .call(json!({ "file_path": path.to_str().unwrap() }), &ctx)
+                .await
+            {
+                Outcome::Ok { content, .. } => {
+                    assert_eq!(content, expected, "read of {}", path.display());
+                }
+                other => panic!("{} must be readable: {other:?}", path.display()),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&sibling);
+    }
+
+    /// #492 REFUSED: a plain sibling directory that is NOT a checkout of the repository stays
+    /// refused, with the scope message. This is the discriminator between "this repository's
+    /// checkouts" and "anything beside the repository".
+    #[tokio::test]
+    async fn read_refuses_a_non_checkout_sibling_directory() {
+        let repo = git_repo("read-plain");
+        let plain =
+            std::env::temp_dir().join(format!("jack-492-read-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+        let secret = plain.join("secret.md");
+        std::fs::write(&secret, "not-a-checkout\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": secret.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    /// #492 REFUSED: a checkout of a DIFFERENT git repository stays refused — the family is
+    /// repo-bounded, so another repository's checkout is out of scope even though it IS a
+    /// checkout.
+    #[tokio::test]
+    async fn read_refuses_a_checkout_of_a_different_repository() {
+        let repo = git_repo("read-owner");
+        let other = git_repo("read-foreign");
+        let foreign = other.join("foreign.md");
+        std::fs::write(&foreign, "another-repository\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": foreign.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// #492 REFUSED: a path under `~` is not in scope — the home directory is neither the
+    /// workspace nor a checkout of this repository, and `--add-dir` is the documented remedy.
+    #[tokio::test]
+    async fn read_refuses_the_home_directory() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            panic!("HOME must be set for this row to exercise the `~` form");
+        };
+        let repo = git_repo("read-home");
+        let probe = home.join(format!(".jack-492-read-scope-{}", std::process::id()));
+        std::fs::write(&probe, "home\n").expect("write the ~ probe file");
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": probe.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        std::fs::remove_file(&probe).ok();
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// Build and run one `isolation: "worktree"` child of a session rooted at `repo`, asking it
