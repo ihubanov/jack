@@ -95,6 +95,38 @@ separate direction — six allowed commands containing quotes and backslashes (`
 `echo "PUT merging docs"`, a `grep` for `merge_requests`, GETs, another project's merge) all stay
 allowed.
 
+### 3.3 Draft 3 normalised the text but was still not shell-faithful
+
+Draft 3 applied `normalize()` to the whole command and passed 25 cases — then a third adversarial
+pass found four more ways in. Two were **newly introduced by normalising**, which is the lesson:
+making the guard read shell text faithfully requires modelling *all* of the shell, not one rule.
+
+| call | why it was allowed | fix |
+|---|---|---|
+| `curl -d '' …/merge_requests/1152/merge` | curl sends **POST** as soon as a body flag appears; the guard only looked for an explicit verb | `looks_write()` treats `-d`/`-F`/`--data`/`--form`/`--json`/`--upload-file` as a write |
+| `…/merge%5Frequests/1152/merge` | the gate matched the literal word `merge_requests`; GitLab routes the encoded form identically | structure is decided on the **decoded** command (two rounds, since `%252F` is a valid `/`) |
+| `glab api --method PUT projects/13/…` | `--method` is glab's verb spelling and the path has **no leading slash** | `--method`/`--verb` accepted; the `/projects/` boundary may be start-of-string or whitespace |
+| `projects/dreamteam/$'\x6a'ack/…` | bash expands ANSI-C escapes (`\x6a`→`j`) *before* curl runs; `normalize` turned it into `x6a`, inventing a stranger's project | `normalize()` resolves `$'…'` with bash's own `\x`/`\u`/`\n` rules |
+| `projects/$P/…`, `projects/$(…)` | the ref is computed, so no static read can know it | refuse (fail-closed) — allowing a mutation *because* it could not be read is the bypass |
+
+The `%5F` and `$'\x…'` rows are the dangerous shape: each makes a **real** mutation look like a
+different project, so the guard would not merely miss a deny — it would read the wrong MR's labels.
+
+### 3.4 The self-test could pass without the label rule ever being reached
+
+A third-pass finding that is not a bypass but makes every earlier green meaningless: the guard has
+fail-closed arms that deny just as loudly when the API cannot be read. A **broken stub** therefore
+satisfied all 15 deny expectations for free (`could not read labels … (API error)`), and `check()`
+printed the label URL only on failure — so the defect was invisible.
+
+The test now requires each deny to name a real decision arm — the label rule, an unpinnable MR id,
+or a computed ref — and never the could-not-read fallback. Verified by breaking the stub on purpose:
+22 cases go red instead of passing.
+
+**One gate is provably redundant, and this is recorded rather than hidden.** Disabling the
+`is_merge` early exit changes no outcome, because `looks_write` is already derived from the same
+decoded analysis. It is kept as a cheap short-circuit, not claimed to be pinned by a test.
+
 ## 4. What is allowed, and what is deliberately not widened
 
 Read-only GETs remain allowed in every spelling (`curl …/projects/dreamteam%2Fjack/merge_requests/1152`),
@@ -109,7 +141,9 @@ supervisor's instruction not to widen what the guard blocks.
 ## 5. The self-test, and the failures it must catch
 
 `--self-test` runs the **real script** with a stubbed `curl` and a throwaway `HOME`, so no network
-and no real token are used. Twenty-five cases: 15 deny, 10 allow.
+and no real token are used. Thirty-six cases: 26 deny, 10 allow. The conformance fixture is
+**generated from the guard's own case list** (`JACK_GUARD_DUMP`), so the fixture and the test cannot
+drift apart — hand-copying them had already produced a 32-vs-36 mismatch.
 
 The stub answers labels from the URL's **project** (project 13 / `dreamteam%2Fjack` answers
 `by-jack`, every other project answers `bug`), not from the MR number. That detail is what makes
@@ -122,15 +156,18 @@ negative-controlled by mutating the guard in place:
 
 | mutant | expected | observed |
 |---|---|---|
-| restore the numeric-only regex (the live #483 defect) | the encoded-deny cases fail | 3 FAIL — encoded, `--request`, merge-trains all `allow` |
-| restore `rstrip('.git')` (the widening) | the lookalike allow cases fail | 4 FAIL — `jackit`/`jackt`/`jackiiii`/`jack.t` denied, each naming project 13 as the label-read URL |
-| drop quote-stripping / match raw text (`norm="$cmd"`) | the quote and backslash cases fail | 4 FAIL — quote-split, `-X"PUT"`, `-X 'PUT'`, backslash-ref all `allow` |
-| make the label test unconditional (over-broad) | the other-project allow cases fail | 2 FAIL — `projects/99` and `projects/other%2Fthing` denied |
-| make the label test `false` (inert guard) | every deny case fails | 10 FAIL |
+| restore the numeric-only regex (the live #483 defect) | the encoded-deny cases fail | 3 FAIL |
+| restore `rstrip('.git')` (the widening) | the lookalike allow cases fail | 4 FAIL |
+| drop quote-stripping / match raw text (`norm="$cmd"`) | the quote and backslash cases fail | 4 FAIL |
+| stop decoding the command (`dec = cmd.lower()`) | the encoded-endpoint cases fail | 2 FAIL |
+| remove the implied-verb test | the `-d`/`-F`/`--json` cases fail | 3 FAIL |
+| remove the computed-ref refusal | the `$P`/`$( )` cases fail | 2 FAIL |
+| make the label test `false` (inert guard) | every label deny fails | 22 FAIL |
+| break the stub so every label read errors | deny cases deny via the fallback, not the rule | 22 FAIL |
 
-The first mutant is the #483 bug reproduced through the test; the second is the widening a careless
-"normalise it" introduces; the third is the raw-text family of §3.2; the last proves the test cannot
-pass with the guard doing nothing.
+The `is_merge` early exit is **not** in this table: disabling it produces 0 failures because
+`looks_write` already carries the same decoded analysis. That is stated here rather than papered
+over with a case that would pass either way.
 
 ## 6. Verified against the live API, and what a lane token cannot see
 

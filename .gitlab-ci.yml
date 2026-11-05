@@ -707,6 +707,11 @@ clean-room-guard-selftest:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
         - "run-jack-session.sh"
   script:
+    # ASSERT the interpreter, never install it: both guards below are python3-dependent for
+    # parsing, and a missing one would surface as an opaque hook error rather than a clear
+    # failure. `clean-room-guard.sh` already used python3 here and stayed green, so the image
+    # carries it — this line makes that a stated precondition instead of an implicit one.
+    - python3 --version
     - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh --self-test
     # #483 — the by-jack merge guard is the same shape of gate, and it had the same class of
     # defect it had never been shown to fail on: it matched only `projects/<digits>/…`, so the

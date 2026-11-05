@@ -1,109 +1,112 @@
 {
-  "spec": "docs/spec/hooks/guard-by-jack-merge.md",
-  "issue": "#483",
-  "note": "PreToolUse contract for the shipped guard-by-jack-merge.sh. Twenty-five cases: 15 deny, 10 allow. These are the same cases the guard's own --self-test runs; it stubs curl and uses a throwaway HOME, so no network is touched and no real token or credential appears. The project host is a fake and the token is fake. Label answers in the stub are chosen from the URL's PROJECT: project 13 / dreamteam%2Fjack answers `by-jack`, every other project answers `bug`. That is what makes the lookalike cases meaningful rather than coincidental.",
+  "fixture": "hooks/guard-by-jack-merge",
+  "issue": 483,
+  "guard": ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh",
+  "protocol": "PreToolUse/Bash",
+  "decision_key": "hookSpecificOutput.permissionDecision",
+  "note": "Thirty-six cases: 26 deny, 10 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm \u2014 the label rule, an unpinnable MR id, or a computed ref \u2014 and never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. Reasoning: docs/spec/hooks/guard-by-jack-merge.md.",
   "cases": [
     {
-      "name": "merge-numeric-id",
+      "name": "numeric-id",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-url-encoded-path",
+      "name": "url-encoded-path",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-unencoded-path",
+      "name": "unencoded-path",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam/jack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam/jack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-long-flag",
+      "name": "encoded---request",
       "tool": "Bash",
       "input": {
-        "command": "curl --request POST https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+        "command": "curl --request POST https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-long-flag-equals",
+      "name": "encoded---request=",
       "tool": "Bash",
       "input": {
-        "command": "curl --request=PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+        "command": "curl --request=PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-short-flag-equals",
+      "name": "encoded--x=put",
       "tool": "Bash",
       "input": {
-        "command": "curl -X=PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+        "command": "curl -X=PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-merge-train",
+      "name": "encoded-merge-trains",
       "tool": "Bash",
       "input": {
-        "command": "curl -X POST https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge"
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-git-suffix",
+      "name": "encoded-.git-suffix",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack.git/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack.git/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-mixed-case",
+      "name": "encoded-mixed-case",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "merge-encoded-quote-split",
+      "name": "encoded-quote-split",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "deny"
     },
     {
-      "name": "quoted-verb-dq",
+      "name": "quoted-verb--x\"put\"",
       "tool": "Bash",
       "input": {
-        "command": "curl -X\"PUT\" https://gl.example/api/v4/projects/13/merge_requests/1152/merge"
+        "command": "curl -X\"PUT\" https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "quoted-verb-equals",
+      "name": "quoted-verb---request=",
       "tool": "Bash",
       "input": {
-        "command": "curl --request=PUT https://gl.example/api/v4/projects/13/merge_requests/1152/merge"
+        "command": "curl --request=PUT https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "quoted-verb-sq",
+      "name": "quoted-verb--x-'put'",
       "tool": "Bash",
       "input": {
-        "command": "curl -X 'PUT' https://gl.example/api/v4/projects/13/merge_requests/1152/merge"
+        "command": "curl -X 'PUT' https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
@@ -111,39 +114,127 @@
       "name": "backslash-in-ref",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2F\\jack/merge_requests/1152/merge"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2F\\jack/merge_requests/1152/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "unpinnable-iid-encoded",
+      "name": "no-iid-encoded",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/merge"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/merge"
       },
       "expect": "deny"
     },
     {
-      "name": "read-only-get-numeric",
+      "name": "implied-post-via--d",
       "tool": "Bash",
       "input": {
-        "command": "curl https://gl.example/api/v4/projects/13/merge_requests/1152"
+        "command": "curl -d '' https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "implied-post-via--f",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -F x=1 https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "implied-post-via---json",
+      "tool": "Bash",
+      "input": {
+        "command": "curl --json {} https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "encoded-endpoint-word",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/v4/projects/13/merge%5Frequests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "encoded-endpoint-hex",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST https://gl-dcnf-rwn.example/api/v4/projects/13/%6Derge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "glab---method-put",
+      "tool": "Bash",
+      "input": {
+        "command": "glab api --method PUT projects/13/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "glab---method-encoded",
+      "tool": "Bash",
+      "input": {
+        "command": "glab api --method=PUT projects/dreamteam%2Fjack/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "ansi-c-ref",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam/$'\\x6a'ack/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-train-no-iid",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_trains/main/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "computed-ref-$p",
+      "tool": "Bash",
+      "input": {
+        "command": "P=13; curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/$P/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "computed-ref-$(-)",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/$(printf 13)/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "get-numeric",
+      "tool": "Bash",
+      "input": {
+        "command": "curl https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152"
       },
       "expect": "allow"
     },
     {
-      "name": "read-only-get-encoded",
+      "name": "get-encoded-path",
       "tool": "Bash",
       "input": {
-        "command": "curl https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152"
+        "command": "curl https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152"
       },
       "expect": "allow"
     },
     {
-      "name": "read-only-get-encoded-piped",
+      "name": "get-encoded-grep",
       "tool": "Bash",
       "input": {
-        "command": "curl -s https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels"
+        "command": "curl -s https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels"
       },
       "expect": "allow"
     },
@@ -151,47 +242,47 @@
       "name": "other-project-merge",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/99/merge_requests/7/merge"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/99/merge_requests/7/merge"
       },
       "expect": "allow"
     },
     {
-      "name": "other-project-merge-encoded",
+      "name": "other-project-enc",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/other%2Fthing/merge_requests/7/merge"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/other%2Fthing/merge_requests/7/merge"
       },
       "expect": "allow"
     },
     {
-      "name": "lookalike-jackit",
+      "name": "lookalike:-jackit",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackit/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjackit/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "allow"
     },
     {
-      "name": "lookalike-jackt",
+      "name": "lookalike:-jackt",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackt/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjackt/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "allow"
     },
     {
-      "name": "lookalike-jackiiii",
+      "name": "lookalike:-jackiiii",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackiiii/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjackiiii/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "allow"
     },
     {
-      "name": "lookalike-jack-dot-t",
+      "name": "lookalike:-jack.t",
       "tool": "Bash",
       "input": {
-        "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack.t/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+        "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/dreamteam%2Fjack.t/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
       },
       "expect": "allow"
     },
