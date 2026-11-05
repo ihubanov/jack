@@ -1028,8 +1028,58 @@ pub struct HttpSageTransport {
     /// at turn end, once per turn. Shared by every clone so the CLI's sink handle and the tool
     /// transport are the same buffer.
     staged: Arc<Mutex<Vec<RememberRequest>>>,
+    /// #456: the process-local replacement pairs the recall-side client defence uses. A pair is
+    /// recorded only after the write path accepted a replacement (submit 2xx with a new id) while
+    /// `JACK_SAGE_REPLACES` is on. It is intentionally not persisted: after a restart the map is
+    /// empty and the node-side `status_filter = committed` is the only supersession guarantee.
+    applied_replacements: Arc<Mutex<Vec<ReplacementPair>>>,
     /// #345: the seeded source of the additive jitter on held-retry sleeps.
     jitter: RetryJitter,
+}
+
+/// One accepted REPLACES pair (#456): the record a write superseded and the record that replaced
+/// it. Direction comes from the accepted write, never from a timestamp or a score.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplacementPair {
+    old_id: String,
+    new_id: String,
+}
+
+/// The recall-side client defence for REPLACES (#456): drop a record only when the write path
+/// accepted a replacement pair **and both of its ids appear in this one result set**.
+///
+/// Pure and deliberately narrow: it never reorders the survivors, changes a confidence, or filters
+/// on relevance — it is not a recall judge. Requiring the new id to be present too means an old
+/// record is never dropped just because its replacement fell outside `top_k`, the confidence floor,
+/// or the query's match set; the node-side `status_filter = committed` remains the primary
+/// guarantee. An empty pair set (and therefore the flag-off path) is exact identity.
+fn collapse_superseded(
+    records: Vec<MemoryRecord>,
+    applied_replacements: &[ReplacementPair],
+) -> Vec<MemoryRecord> {
+    if applied_replacements.is_empty() || records.is_empty() {
+        return records;
+    }
+    let present: std::collections::HashSet<&str> = records
+        .iter()
+        .map(|record| record.memory_id.as_str())
+        .collect();
+    let superseded: std::collections::HashSet<&str> = applied_replacements
+        .iter()
+        .filter(|pair| {
+            pair.old_id != pair.new_id
+                && present.contains(pair.old_id.as_str())
+                && present.contains(pair.new_id.as_str())
+        })
+        .map(|pair| pair.old_id.as_str())
+        .collect();
+    if superseded.is_empty() {
+        return records;
+    }
+    records
+        .into_iter()
+        .filter(|record| !superseded.contains(record.memory_id.as_str()))
+        .collect()
 }
 
 /// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, port of the
@@ -1166,6 +1216,7 @@ impl HttpSageTransport {
             signer,
             write_lock: Arc::new(Mutex::new(())),
             staged: Arc::new(Mutex::new(Vec::new())),
+            applied_replacements: Arc::new(Mutex::new(Vec::new())),
             jitter: RetryJitter::system(),
         })
     }
@@ -1715,8 +1766,61 @@ impl HttpSageTransport {
     /// the read-back can say the old record became `deprecated`.
     fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
         let accepted = self.submit(request)?;
+        self.note_applied_replacement(request, &accepted);
         self.audit_write(request, &accepted);
         Ok(())
+    }
+
+    /// Record one accepted REPLACES pair for the recall-side client defence (#456).
+    ///
+    /// Only with the flag on, and only when the submit was accepted **and** returned a new id: the
+    /// pair is `(replaces_memory_id, accepted memory_id)`. It is direction, not a verdict — the
+    /// write audit's read-back `applied` boolean remains the node-side witness. The map is
+    /// process-local by construction, so after a restart the collapse is a no-op.
+    fn note_applied_replacement(&self, request: &RememberRequest, accepted: &Value) {
+        if !self.config.replaces {
+            return;
+        }
+        let Some(old_id) = request
+            .replaces_memory_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let Some(new_id) = accepted
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        if old_id == new_id {
+            return;
+        }
+        let pair = ReplacementPair {
+            old_id: old_id.to_string(),
+            new_id: new_id.to_string(),
+        };
+        let mut map = self
+            .applied_replacements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !map.contains(&pair) {
+            map.push(pair);
+        }
+    }
+
+    /// A consistent snapshot of the accepted replacement pairs (#456). The map is small (one
+    /// entry per accepted replacement in this process), so the recall path clones it rather than
+    /// holding the lock while it filters.
+    fn applied_replacements_snapshot(&self) -> Vec<ReplacementPair> {
+        self.applied_replacements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Emit one REPLACES write-audit line (#456). No path means no I/O. A replacement forwarded
@@ -2278,6 +2382,23 @@ impl SageTransport for HttpSageTransport {
                 if judge_server::gate_active() {
                     self.merge_held(&request, &embedding, space.as_deref(), &mut envelope);
                 }
+                // #456: the recall-side client defence, ONLY in the flag path. The node-side
+                // `status_filter = committed` remains the primary guarantee; this removes a
+                // superseded record when an accepted replacement pair is both present in one
+                // result set (for example when the node accepted the write but did not deprecate
+                // the old record). Flag off means the map is never consulted, so the envelope is
+                // the pre-#456 shape byte for byte.
+                if self.config.replaces {
+                    let applied = self.applied_replacements_snapshot();
+                    let before = envelope.memories.len();
+                    let records = std::mem::take(&mut envelope.memories);
+                    envelope.memories = collapse_superseded(records, &applied);
+                    if envelope.memories.len() != before {
+                        // `total_count` is the number RETURNED (response.rs), so it follows the
+                        // collapse. Only recomputed when a record was actually removed.
+                        envelope.total_count = envelope.memories.len() as i64;
+                    }
+                }
                 if lane == RecallLane::Keyword {
                     // The mode fields already say keyword-only; the note says **why**, so an
                     // empty result on a hash node is diagnosable rather than looking like a
@@ -2588,6 +2709,195 @@ mod egress_tests {
             "a hash node must not post a vector whose cosine is ~0"
         );
         assert_eq!(request_body(&seen[1])["query"], "the fact");
+    }
+
+    // ---- #456: the recall-side REPLACES collapse -----------------------------------------
+
+    /// One `MemoryRecord` for the pure-collapse tests (the wire shape parsed as the tool envelope
+    /// would parse it).
+    fn record(id: &str, content: &str, status: &str) -> MemoryRecord {
+        serde_json::from_value(json!({
+            "memory_id": id,
+            "content": content,
+            "confidence": 0.9,
+            "type": "fact",
+            "domain": "d",
+            "status": status,
+            "created_at": "2026-11-05T00:00:00Z",
+            "content_hash": "00",
+            "submitting_agent": "11",
+            "corroboration_count": 0,
+            "challenge_count": 0,
+            "source_kind": "local_native",
+            "foreign": false,
+            "classification": 0,
+            "trust": "",
+            "evidence_counts_available": false
+        }))
+        .expect("a memory record")
+    }
+
+    fn replacement(old_id: &str, new_id: &str) -> ReplacementPair {
+        ReplacementPair {
+            old_id: old_id.into(),
+            new_id: new_id.into(),
+        }
+    }
+
+    fn record_ids(records: &[MemoryRecord]) -> Vec<&str> {
+        records
+            .iter()
+            .map(|record| record.memory_id.as_str())
+            .collect()
+    }
+
+    /// Empty pair set (the flag-off condition) is EXACT identity: same records, same order.
+    #[test]
+    fn the_replaces_collapse_is_identity_without_a_pair() {
+        let records = vec![
+            record("old", "the port is 6432", "committed"),
+            record("new", "the port is 6433", "committed"),
+        ];
+        let out = collapse_superseded(records.clone(), &[]);
+        assert_eq!(out, records, "an empty map must not change anything");
+        assert_eq!(record_ids(&out), vec!["old", "new"]);
+    }
+
+    /// Both ids present: the superseded record is dropped, the newer one kept, and the survivors
+    /// keep their returned order (the collapse never reorders).
+    #[test]
+    fn the_replaces_collapse_drops_the_old_only_when_both_are_present() {
+        let records = vec![
+            record("old", "the port is 6432", "committed"),
+            record("other", "an unrelated fact", "committed"),
+            record("new", "the port is 6433", "committed"),
+        ];
+        let out = collapse_superseded(records, &[replacement("old", "new")]);
+        assert_eq!(
+            record_ids(&out),
+            vec!["other", "new"],
+            "the superseded record is gone and the survivors keep their order"
+        );
+    }
+
+    /// The replacement (new) record is absent: the old record is NOT dropped, because dropping it
+    /// would lose the only matching answer.
+    #[test]
+    fn the_replaces_collapse_leaves_the_set_when_the_new_record_is_absent() {
+        let records = vec![
+            record("old", "the port is 6432", "committed"),
+            record("other", "an unrelated fact", "committed"),
+        ];
+        let out = collapse_superseded(records.clone(), &[replacement("old", "new")]);
+        assert_eq!(
+            out, records,
+            "an absent replacement must not remove the old"
+        );
+    }
+
+    /// A pair is known but its superseded (old) id is not in this result set: no-op.
+    #[test]
+    fn the_replaces_collapse_leaves_the_set_when_the_old_record_is_absent() {
+        let records = vec![
+            record("new", "the port is 6433", "committed"),
+            record("other", "an unrelated fact", "committed"),
+        ];
+        let out = collapse_superseded(records.clone(), &[replacement("old", "new")]);
+        assert_eq!(out, records, "nothing names an id that is present");
+    }
+
+    fn semantic_embed_response() -> String {
+        http_response(
+            "200 OK",
+            r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:test:1536"}"#,
+        )
+    }
+
+    /// A hybrid recall that returns BOTH the superseded and the replacing record, as would happen
+    /// when the node accepted the write but did not deprecate the old one.
+    fn hybrid_response_with_both_records() -> String {
+        http_response(
+            "200 OK",
+            r#"{"results":[
+                {"memory_id":"old","content":"the port is 6432","memory_type":"fact",
+                 "domain_tag":"d","confidence_score":0.9,"status":"committed",
+                 "created_at":"2026-11-04T00:00:00Z"},
+                {"memory_id":"new","content":"the port is 6433","memory_type":"fact",
+                 "domain_tag":"d","confidence_score":0.9,"status":"committed",
+                 "created_at":"2026-11-05T00:00:00Z"}
+            ],"total_count":2}"#,
+        )
+    }
+
+    /// A transport whose REPLACES arm is explicitly on/off for the recall-side tests.
+    fn transport_with_replaces(endpoint: &str, replaces: bool) -> HttpSageTransport {
+        let mut built = transport(endpoint);
+        built.config.replaces = replaces;
+        built
+    }
+
+    /// Flag OFF: the map must never be consulted. A transport holding the pair and one holding an
+    /// empty map return byte-identical envelopes (both records, same order).
+    #[test]
+    fn the_replaces_recall_is_unchanged_with_the_flag_off() {
+        let control = {
+            let (endpoint, _seen) = serve_scripted(vec![
+                semantic_embed_response(),
+                hybrid_response_with_both_records(),
+            ]);
+            let transport = transport_with_replaces(&endpoint, false);
+            transport
+                .call("sage_recall", &json!({"query":"the port"}))
+                .unwrap()
+        };
+        let with_map = {
+            let (endpoint, _seen) = serve_scripted(vec![
+                semantic_embed_response(),
+                hybrid_response_with_both_records(),
+            ]);
+            let transport = transport_with_replaces(&endpoint, false);
+            transport
+                .applied_replacements
+                .lock()
+                .unwrap()
+                .push(replacement("old", "new"));
+            transport
+                .call("sage_recall", &json!({"query":"the port"}))
+                .unwrap()
+        };
+        assert_eq!(
+            with_map, control,
+            "flag off must never consult the replacement map"
+        );
+        assert_eq!(with_map["memories"][0]["memory_id"], "old", "{with_map}");
+        assert_eq!(with_map["memories"][1]["memory_id"], "new", "{with_map}");
+        assert_eq!(with_map["total_count"], 2u64, "{with_map}");
+    }
+
+    /// Flag ON with both ids present: the superseded record is removed, the newer one survives,
+    /// and `total_count` follows the number returned.
+    #[test]
+    fn the_replaces_recall_collapses_a_both_present_pair_with_the_flag_on() {
+        let (endpoint, _seen) = serve_scripted(vec![
+            semantic_embed_response(),
+            hybrid_response_with_both_records(),
+        ]);
+        let transport = transport_with_replaces(&endpoint, true);
+        transport
+            .applied_replacements
+            .lock()
+            .unwrap()
+            .push(replacement("old", "new"));
+        let out = transport
+            .call("sage_recall", &json!({"query":"the port"}))
+            .unwrap();
+        let memories = out["memories"].as_array().expect("memories array");
+        assert_eq!(memories.len(), 1, "{out}");
+        assert_eq!(out["memories"][0]["memory_id"], "new", "{out}");
+        assert_eq!(
+            out["total_count"], 1u64,
+            "total_count is the number returned: {out}"
+        );
     }
 
     /// #436 S1b: a recall on a node that stamps a SEMANTIC space (or no stamp at all, an older
