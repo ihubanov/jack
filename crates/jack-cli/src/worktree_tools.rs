@@ -916,6 +916,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The per-call context a session builds after a move: `workspace_root`/`cwd` from the shared
+    /// cwd cell and `allowed_roots` from the scope cell — exactly what `SessionRunner::run` does.
+    fn session_read_ctx(
+        cwd: &Arc<Mutex<PathBuf>>,
+        scope: &Arc<Mutex<Vec<PathBuf>>>,
+    ) -> ToolContext {
+        let root = cwd.lock().unwrap().clone();
+        ToolContext {
+            workspace_root: root.clone(),
+            cwd: root,
+            call_id: "read-after-move".into(),
+            allowed_roots: scope.lock().unwrap().clone(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+        }
+    }
+
+    /// Read `path` through the REAL file tool — the same permission path a session's call takes.
+    async fn read_through_tool(ctx: &ToolContext, path: &Path) -> Outcome {
+        jack_tools::Read::new(jack_tools::new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().expect("utf-8 temp path") }),
+                ctx,
+            )
+            .await
+    }
+
+    /// Assert a `Read` outcome is the spec §3 scope refusal, both halves.
+    fn assert_scope_refusal(outcome: &Outcome) {
+        let Outcome::Error { message } = outcome else {
+            panic!("a path outside the family must be refused: {outcome:?}");
+        };
+        assert!(
+            message.contains("is outside the session's workspace"),
+            "the refusal must name the scope rule: {message}"
+        );
+        assert!(
+            message.contains("--add-dir"),
+            "the refusal must state the remedy: {message}"
+        );
+    }
+
+    /// A temp directory beside the repository that is NOT one of its checkouts — the refused
+    /// arm's path form.
+    fn outside_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("jack-492-outside-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// #492: `EnterWorktree` makes a file inside the NEW checkout readable through the real
+    /// `Read` tool, and `ExitWorktree keep` restores the origin as readable while a path outside
+    /// the repository family stays refused. `keep` leaves the checkout on disk by contract, so
+    /// the test removes the temp repository (never the real one) at the end.
+    ///
+    /// Isolation: the worktree tools mutate the shared cwd/scope CELLS only — nothing in this
+    /// tree calls `set_current_dir` or a process-wide cache reset — so these rows are
+    /// parallel-safe without a serial gate, each over its own temp repository and its own cells.
+    #[tokio::test]
+    async fn enter_checkout_is_readable_and_keep_restores_the_origin() {
+        let Some(dir) = repo("read-enter-keep") else {
+            eprintln!("skipping: no usable git on this machine");
+            return;
+        };
+        std::fs::write(dir.join("origin.md"), "origin\n").unwrap();
+        let outside = outside_dir("keep");
+        let outside_file = outside.join("outside.md");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+
+        let cell = Arc::new(Mutex::new(dir.clone()));
+        let scope: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![dir.clone()]));
+        let session = Arc::new(WorktreeSession::new());
+        let enter = EnterWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let entered = enter.call(json!({"name": "reading"}), &ctx(&dir)).await;
+        assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
+        let checkout = dir.join(".jack").join("worktrees").join("reading");
+        std::fs::write(checkout.join("inside.md"), "inside\n").unwrap();
+
+        let in_ctx = session_read_ctx(&cell, &scope);
+        assert_eq!(in_ctx.cwd, checkout, "the session is in the checkout");
+        match read_through_tool(&in_ctx, &checkout.join("inside.md")).await {
+            Outcome::Ok { content, .. } => assert_eq!(content, "1\tinside\n2\t"),
+            other => panic!("the entered checkout must be readable: {other:?}"),
+        }
+
+        let exit = ExitWorktreeTool::new(session)
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let left = exit.call(json!({"action": "keep"}), &ctx(&checkout)).await;
+        assert!(matches!(left, Outcome::Ok { .. }), "{left:?}");
+        assert!(checkout.is_dir(), "keep leaves the checkout on disk");
+        assert_eq!(
+            *cell.lock().unwrap(),
+            dir,
+            "the session is back at the origin"
+        );
+
+        let out_ctx = session_read_ctx(&cell, &scope);
+        match read_through_tool(&out_ctx, &dir.join("origin.md")).await {
+            Outcome::Ok { content, .. } => assert_eq!(content, "1\torigin\n2\t"),
+            other => panic!("the origin must be readable after keep: {other:?}"),
+        }
+        assert_scope_refusal(&read_through_tool(&out_ctx, &outside_file).await);
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #492: `ExitWorktree remove` actually deletes the checkout, restores the origin as
+    /// readable, and leaves every path outside the repository family refused.
+    #[tokio::test]
+    async fn remove_deletes_the_checkout_and_restores_the_origin() {
+        let Some(dir) = repo("read-enter-remove") else {
+            eprintln!("skipping: no usable git on this machine");
+            return;
+        };
+        std::fs::write(dir.join("origin.md"), "origin\n").unwrap();
+        let outside = outside_dir("remove");
+        let outside_file = outside.join("outside.md");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+
+        let cell = Arc::new(Mutex::new(dir.clone()));
+        let scope: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![dir.clone()]));
+        let session = Arc::new(WorktreeSession::new());
+        let enter = EnterWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let entered = enter.call(json!({"name": "reading-rm"}), &ctx(&dir)).await;
+        assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
+        let checkout = dir.join(".jack").join("worktrees").join("reading-rm");
+        // No file is written into the checkout: `remove` refuses a dirty tree by contract, and
+        // this row must prove the CLEAN removal actually deletes the checkout.
+
+        let exit = ExitWorktreeTool::new(session)
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let left = exit
+            .call(json!({"action": "remove"}), &ctx(&checkout))
+            .await;
+        assert!(matches!(left, Outcome::Ok { .. }), "{left:?}");
+        assert!(
+            !checkout.exists(),
+            "remove must delete the checkout at {}",
+            checkout.display()
+        );
+        assert_eq!(
+            *cell.lock().unwrap(),
+            dir,
+            "the session is back at the origin"
+        );
+
+        let out_ctx = session_read_ctx(&cell, &scope);
+        match read_through_tool(&out_ctx, &dir.join("origin.md")).await {
+            Outcome::Ok { content, .. } => assert_eq!(content, "1\torigin\n2\t"),
+            other => panic!("the origin must be readable after remove: {other:?}"),
+        }
+        assert_scope_refusal(&read_through_tool(&out_ctx, &outside_file).await);
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn entering_outside_a_repository_is_refused_not_silently_shared() {
         let dir = scratch("norepo");
