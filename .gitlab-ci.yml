@@ -681,6 +681,42 @@ m6-peer-gate-selftest:
   script:
     - bash ops/m6-peer-gate.sh --self-test
 
+# Two-Jack peer gate (#431 Tier 1 gap 4). TWO real jack held sessions, isolated homes and
+# distinct socket dirs, exchange fresh nonces over their own unix sockets: the sender's
+# `success:true`, the receiver's `<peer-message>` record, and the reply landing back are all
+# asserted. The model is a loopback stub (the bundle-session-smoke shape); both peer endpoints
+# are real processes. No reference tree and no gateway are needed.
+#
+# The gate is deterministic: the whole exchange is scripted against the stub. The row runs
+# `--negative-control` (proves the `success:true` arm goes RED when the receiver is absent) and
+# the FULL acceptance (`--two-jack`, no `--transport-only`), whose turn-context arm requires the
+# receiver's live model context to carry the inbound peer text. That arm is GREEN 3/3 on the
+# Jetson at main tip 323ca41a (issue #464), so it is the standing gate, not an expected red.
+peer-gate-two-jack:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes:
+        - "ops/m6_peer_gate.py"
+        - "ops/m6-peer-gate.sh"
+        - "crates/jack-cli/src/peer.rs"
+        - "crates/jack-cli/src/turn.rs"
+        - "crates/jack-peer/**/*"
+        - "crates/jack-core/src/session.rs"
+        - "crates/jack-core/src/team.rs"
+        - "docs/gates/m6-peer-gate.md"
+        - ".gitlab-ci.yml"
+  script:
+    - bash ops/m6-peer-gate.sh --self-test
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "peer-gate-two-jack: no binary at target/debug/jack — refusing a harness-only PASS" >&2
+        exit 1
+      fi
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 180 bash ops/m6-peer-gate.sh --negative-control --no-build
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" M6_PEER_TIMEOUT=45 timeout 300 bash ops/m6-peer-gate.sh --two-jack --repeats 3 --no-build
+
 # Clean-room guard self-test. The guard (`.claude-local/.../hooks/clean-room-guard.sh`) is what
 # makes plan §2 mechanically unbreakable: it DENIES reading the reference source tree while
 # ALLOWING the reference CLI to be run. On 2026-10-12 it was found INERT — the session exported

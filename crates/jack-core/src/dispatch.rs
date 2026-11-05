@@ -14,6 +14,14 @@
 //!   dispatches in ~13 h; the gate is the arm that makes hand-off a constraint. It is a counter,
 //!   not a wall: after [`MAX_REFUSALS`] refusals it fails open and says so.
 //!
+//! #390: the gate also resolves from the trial **settings file** (`autoDispatchGate`), so a
+//! deployment that writes its trial config does not depend on every launcher exporting the env
+//! var; explicit settings outrank the environment ([`DispatchSettings::resolve`]). And the
+//! directive, plus a retarget refusal on a generic `Agent` call with a read-only brief, names the
+//! **specialist**: `Explore` for read-only investigation, `Plan` for multi-step implementation
+//! ([`classify_specialist`]). The type is the harness's choice, because leaving it to the model
+//! measured `general-purpose` 4 of 4 for read-only investigation.
+//!
 //! Everything here is synchronous and fail-open. A judge that is unreachable leaves the directive
 //! **armed** (spec :424) — an outage must not silently disable the feature.
 
@@ -37,6 +45,32 @@ pub const JUDGE_BAR: f64 = 0.7;
 pub const MAX_REFUSALS: usize = 3;
 /// The judge check id for the work question.
 pub const WORK_CHECK: &str = "real_work";
+/// The delegation tool whose `subagent_type` the specialist rule reads (#390).
+pub const AGENT_TOOL_NAME: &str = "Agent";
+
+/// The specialist a hand-off should name (#390).
+///
+/// The model chooses `subagent_type` when the directive does not, and the measured run chose
+/// `general-purpose` 4 of 4 for read-only investigation. The harness now names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Specialist {
+    /// Read-only investigation: find/where/how/investigate/measure/audit/check.
+    #[default]
+    Explore,
+    /// Multi-step implementation: implement/add/fix/refactor/build.
+    Plan,
+}
+
+impl Specialist {
+    /// The `subagent_type` spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explore => "Explore",
+            Self::Plan => "Plan",
+        }
+    }
+}
 
 /// Which switch position the directive runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,6 +164,64 @@ impl DispatchSettings {
         }
         settings
     }
+
+    /// Resolve the switches with the trial **settings file** able to pin the gate (#390).
+    ///
+    /// `settings_gate` is the resolved `autoDispatchGate` value from the settings layers (CLI
+    /// side); `None` means no layer names it. Precedence for this switch: **explicit settings >
+    /// environment > default (`false`)**. The library default stays off (spec §11.5); a trial
+    /// deployment opts in by its config file, and does not depend on every launcher exporting
+    /// `JACK_AUTODISPATCH_GATE` — the measured run had the gate unreachable for exactly that
+    /// reason. Mode and cap keep the env/default resolution.
+    #[must_use]
+    pub fn resolve(settings_gate: Option<bool>, get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut settings = Self::from_get(get);
+        if let Some(gate) = settings_gate {
+            settings.gate = gate;
+        }
+        settings
+    }
+}
+
+/// Infer the specialist a hand-off should name, from the request text (#390).
+///
+/// Deterministic and synchronous: no judge call, no second model call. The **first** matching
+/// verb decides, scanning left to right. That ordering is deliberate — "find where X is
+/// implemented" is a read-only brief, and the read verb comes first; "implement a retry and check
+/// it works" is implementation, and its verb does. No verb at all fails open to
+/// [`Specialist::Explore`], the read-only specialist: a wrongly explored read costs a report, a
+/// wrongly planned edit can change the tree.
+#[must_use]
+pub fn classify_specialist(text: &str) -> Specialist {
+    const IMPLEMENTATION: &[&str] = &["implement", "add", "fix", "refactor", "build"];
+    const READ_ONLY: &[&str] = &[
+        "find",
+        "where",
+        "how",
+        "investigate",
+        "measure",
+        "audit",
+        "check",
+    ];
+    for word in words(text) {
+        if verb_matches(&word, IMPLEMENTATION) {
+            return Specialist::Plan;
+        }
+        if verb_matches(&word, READ_ONLY) {
+            return Specialist::Explore;
+        }
+    }
+    Specialist::Explore
+}
+
+/// Whether `word` is `stem` or a common inflection of it (`-s`, `-es`, `-ed`, `-ing`, `-d`).
+fn verb_matches(word: &str, stems: &[&str]) -> bool {
+    stems.iter().any(|stem| {
+        word == *stem
+            || word
+                .strip_prefix(*stem)
+                .is_some_and(|rest| matches!(rest, "s" | "es" | "ed" | "ing" | "d"))
+    })
 }
 
 /// The shape of the turn being judged. Pure input: every hard skip is decided here, so the
@@ -218,6 +310,8 @@ pub struct DispatchDecision {
     /// `always` mode already has the configured number of live teammates: the directive asks for
     /// an idle teammate instead of a new spawn (spec :424).
     pub at_cap: bool,
+    /// The specialist the directive names and a generic `Agent` call is retargeted to (#390).
+    pub specialist: Specialist,
 }
 
 impl DispatchDecision {
@@ -228,6 +322,7 @@ impl DispatchDecision {
             score: None,
             reason,
             at_cap: false,
+            specialist: Specialist::Explore,
         }
     }
 
@@ -238,7 +333,13 @@ impl DispatchDecision {
             score,
             reason,
             at_cap: false,
+            specialist: Specialist::Explore,
         }
+    }
+
+    fn with_specialist(mut self, specialist: Specialist) -> Self {
+        self.specialist = specialist;
+        self
     }
 }
 
@@ -289,7 +390,7 @@ pub fn decide(
         return DispatchDecision::skip(mode, DispatchReason::SelfDoing);
     }
 
-    match mode {
+    let decision = match mode {
         DispatchMode::Off => unreachable!("handled above"),
         DispatchMode::Always => {
             // At the cap, "always" switches from spawning to reusing an idle teammate.
@@ -316,7 +417,10 @@ pub fn decide(
             Some(score) => DispatchDecision::skip(mode, DispatchReason::JudgeNo).with_score(score),
             None => DispatchDecision::arm(mode, None, DispatchReason::JudgeUnavailable),
         },
-    }
+    };
+    // #390: the specialist is a pure function of the request text; it rides the decision so the
+    // directive and the retarget refusal name the same type.
+    decision.with_specialist(classify_specialist(text))
 }
 
 impl DispatchDecision {
@@ -608,17 +712,26 @@ pub fn directive(settings: &DispatchSettings, decision: &DispatchDecision) -> Op
     } else {
         ""
     };
+    let specialist = decision.specialist;
+    let specialist_reason = match specialist {
+        Specialist::Explore => "read-only investigation",
+        Specialist::Plan => "multi-step implementation",
+    };
     Some(format!(
         "# Auto-dispatch armed\n\
          This request is work. Hand it off — do NOT start it yourself.\n\
          {first}\n\
+         - Pass `subagent_type=\"{kind}\"` on the Agent call: this request is {specialist_reason}, \
+         so the {kind} specialist is the one to use. Do not leave the type generic \
+         (`general-purpose`) and do not invent another.\n\
          - Do not start the work. You may read just enough to write a brief that stands on its \
          own: the goal, the paths, and the check that proves it done. A worker inherits none of \
          this conversation.\n\
          - Tell each teammate to verify its own work and to state how it verified.\n\
          - Put one board entry per teammate, and paste that entry's id into the teammate's brief.\n\
          - Then tell the user in one line who is doing what, and END THE TURN. Do not start, \
-         verify, wait, or re-verify the work.{gate}"
+         verify, wait, or re-verify the work.{gate}",
+        kind = specialist.as_str(),
     ))
 }
 
@@ -879,6 +992,63 @@ pub fn refusal_reason(count: usize) -> String {
          {MAX_REFUSALS}): edits and work-running shell ARE the work you were asked to hand off. \
          Delegate now with the Agent tool (or message an idle teammate), then end your turn. \
          Read-only inspection, board, memory, and to-do tools remain available."
+    )
+}
+
+/// The `subagent_type` values that count as "generic" — the model declined to pick a specialist.
+const GENERIC_SUBAGENT_TYPES: &[&str] = &[
+    "",
+    "general-purpose",
+    "general_purpose",
+    "default",
+    "generic",
+];
+
+/// Whether an `Agent` call is misrouted: a generic/absent `subagent_type` on a **read-only**
+/// brief, while the directive is armed (#390).
+///
+/// Mirrors [`tool_is_refused`]'s shape and uses the **same** per-turn refusal counter and
+/// fail-open path — a second, parallel policy engine was explicitly not wanted. A brief that
+/// classifies as implementation ([`Specialist::Plan`]) is not retargeted: the model's generic
+/// choice is allowed to stand there.
+#[must_use]
+pub fn agent_is_misrouted(
+    state: &DispatchState,
+    gate: bool,
+    name: &str,
+    input: &serde_json::Value,
+) -> bool {
+    if !gate || !state.is_armed() || name != AGENT_TOOL_NAME || state.refusals() >= MAX_REFUSALS {
+        return false;
+    }
+    let generic = match input
+        .get("subagent_type")
+        .and_then(serde_json::Value::as_str)
+    {
+        None => true,
+        Some(kind) => GENERIC_SUBAGENT_TYPES
+            .iter()
+            .any(|generic| kind.trim().eq_ignore_ascii_case(generic)),
+    };
+    if !generic {
+        return false;
+    }
+    let Some(brief) = input.get("prompt").and_then(serde_json::Value::as_str) else {
+        // No brief to classify: fail open rather than refuse a call we cannot read.
+        return false;
+    };
+    classify_specialist(brief) == Specialist::Explore
+}
+
+/// The corrective the model receives for a misrouted `Agent` call (#390), naming the type to use.
+#[must_use]
+pub fn retarget_reason(count: usize) -> String {
+    format!(
+        "auto-dispatch is armed for this turn: this Agent call was refused ({count} of \
+         {MAX_REFUSALS}) because it named no specialist (or `general-purpose`) while its brief is \
+         read-only investigation. Re-issue the SAME brief with `subagent_type=\"Explore\"` — \
+         read-only work belongs on the Explore specialist, not general-purpose. After \
+         {MAX_REFUSALS} refusals the gate fails open and a call left generic will run as-is."
     )
 }
 
@@ -1506,6 +1676,155 @@ mod tests {
             "<task-notification>done</task-notification>"
         ));
         assert!(!is_machine_delivered("fix the build, it is failing"));
+    }
+
+    #[test]
+    fn the_specialist_is_classified_from_the_request_text() {
+        // The measured run's own briefs: read-only investigation must stay Explore.
+        assert_eq!(
+            classify_specialist("Measure main-thread CPU while the helper is stopped"),
+            Specialist::Explore
+        );
+        assert_eq!(
+            classify_specialist("find where the release gate is implemented"),
+            Specialist::Explore,
+            "the read verb comes first; the noun 'implemented' must not flip it to Plan"
+        );
+        assert_eq!(
+            classify_specialist("investigate why the archive gate rejects us"),
+            Specialist::Explore
+        );
+        assert_eq!(
+            classify_specialist("refactor the session store and run the failing tests"),
+            Specialist::Plan
+        );
+        assert_eq!(
+            classify_specialist("implement a retry and check it works"),
+            Specialist::Plan
+        );
+        assert_eq!(
+            classify_specialist("fixing the pty test"),
+            Specialist::Plan,
+            "inflections of the implementation verbs count"
+        );
+        // No verb at all fails open to Explore (the non-destructive specialist).
+        assert_eq!(
+            classify_specialist("Acceptance: Ctrl-K stops helper"),
+            Specialist::Explore
+        );
+    }
+
+    #[test]
+    fn the_directive_names_the_specialist() {
+        let s = settings(DispatchMode::Always);
+        let explore = directive(
+            &s,
+            &decide(
+                &s,
+                &turn("find where the archive gate lives and report the paths"),
+                None,
+            ),
+        )
+        .expect("armed");
+        assert!(
+            explore.contains("subagent_type=\"Explore\""),
+            "the directive must name Explore for read-only investigation: {explore}"
+        );
+        let plan = directive(
+            &s,
+            &decide(&s, &turn("implement the retry and run the tests"), None),
+        )
+        .expect("armed");
+        assert!(
+            plan.contains("subagent_type=\"Plan\""),
+            "the directive must name Plan for implementation: {plan}"
+        );
+        assert!(
+            !plan.contains("subagent_type=\"Explore\""),
+            "one specialist is named, not both: {plan}"
+        );
+    }
+
+    #[test]
+    fn the_trial_config_gate_outranks_the_environment() {
+        // #390: precedence is explicit settings > env > default. This is the exact gap the
+        // measured run hit: the trial config said on, the launcher exported nothing.
+        let trial = DispatchSettings::resolve(Some(true), |key| {
+            (key == "JACK_AUTODISPATCH_GATE").then(|| "0".to_string())
+        });
+        assert!(
+            trial.gate,
+            "explicit settings must beat an ambient JACK_AUTODISPATCH_GATE=0"
+        );
+
+        // No explicit setting: the env decides, both directions.
+        assert!(
+            DispatchSettings::resolve(None, |key| {
+                (key == "JACK_AUTODISPATCH_GATE").then(|| "1".to_string())
+            })
+            .gate
+        );
+        assert!(
+            !DispatchSettings::resolve(None, |key| {
+                (key == "JACK_AUTODISPATCH_GATE").then(|| "0".to_string())
+            })
+            .gate
+        );
+
+        // Neither: the spec default, still off.
+        assert!(!DispatchSettings::resolve(None, |_| None).gate);
+        assert!(!DispatchSettings::default().gate);
+    }
+
+    #[test]
+    fn a_generic_agent_call_on_a_read_only_brief_is_retargeted() {
+        let state = DispatchState::default();
+        state.arm("always", None, Some("directive".into()));
+        let read_only = serde_json::json!({
+            "description": "locate the gate",
+            "prompt": "find where the archive gate lives and report the paths",
+        });
+        // Absent and generic both count.
+        assert!(agent_is_misrouted(&state, true, "Agent", &read_only));
+        let generic = serde_json::json!({
+            "subagent_type": "general-purpose",
+            "prompt": "find where the archive gate lives and report the paths",
+        });
+        assert!(agent_is_misrouted(&state, true, "Agent", &generic));
+
+        // A named specialist is never retargeted — this is the correction the model makes.
+        let named = serde_json::json!({
+            "subagent_type": "Explore",
+            "prompt": "find where the archive gate lives and report the paths",
+        });
+        assert!(!agent_is_misrouted(&state, true, "Agent", &named));
+
+        // An implementation brief is allowed the model's generic choice.
+        let implementation = serde_json::json!({
+            "description": "fix it",
+            "prompt": "implement the retry and run the tests",
+        });
+        assert!(!agent_is_misrouted(&state, true, "Agent", &implementation));
+
+        // The gate is inert when off or unarmed, and another tool is never retargeted.
+        assert!(!agent_is_misrouted(&state, false, "Agent", &read_only));
+        assert!(!agent_is_misrouted(
+            &DispatchState::default(),
+            true,
+            "Agent",
+            &read_only
+        ));
+        assert!(!agent_is_misrouted(&state, true, "SendMessage", &read_only));
+
+        // Same counter, same fail-open: after MAX_REFUSALS the call runs as-is.
+        for _ in 0..MAX_REFUSALS {
+            state.note_refusal();
+        }
+        assert!(!agent_is_misrouted(&state, true, "Agent", &read_only));
+
+        let reason = retarget_reason(1);
+        assert!(reason.contains("subagent_type=\"Explore\""), "{reason}");
+        assert!(reason.contains("(1 of 3)"), "{reason}");
     }
 
     #[test]

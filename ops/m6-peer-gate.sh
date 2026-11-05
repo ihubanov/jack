@@ -7,7 +7,8 @@
 # docs/gates/m6-peer-gate.md for the design, the assert set, and the explicit NOT-COVERED list.
 #
 #   bash ops/m6-peer-gate.sh --two-jack   # #431 gate: TWO real jack sessions, no reference/gateway
-#   bash ops/m6-peer-gate.sh --two-jack --transport-only   # the CI row (skips the known-red arm)
+#   bash ops/m6-peer-gate.sh --two-jack --transport-only   # transport-only diagnostic (omits the
+#                                         # turn-context arm; not the acceptance)
 #   bash ops/m6-peer-gate.sh --negative-control            # proves the gate can go RED
 #   bash ops/m6-peer-gate.sh              # the reference ⇄ jack parity gate (needs the pinned
 #                                         # reference + live gateway; architect-run)

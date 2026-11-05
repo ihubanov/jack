@@ -285,22 +285,21 @@ Fresh nonces are minted per run and per direction; neither is ever given to the 
 Every step is bounded (`M6_PEER_TIMEOUT`, default 60 s); the CI row bounds the whole invocation and
 runs `--repeats 3`.
 
-### 9.3 Known gap — the live turn does not consume an inbound peer message
+### 9.3 Turn-context arm — the live turn consumes an inbound peer message
 
-The held session journals an inbound `<peer-message>` as a transcript **chain root**
-(`parentUuid:null`; `crates/jack-core/src/session.rs`, `peer_writer`) and does **not** append it to
-the `messages` the live turn sends. The full gate therefore has a fifth arm: the receiver's model
-request for its next turn must carry `nonce_A`. It is **ABSENT today**, measured 3/3 on the Jetson,
-so the full `--two-jack` command REDs and the CI row runs `--transport-only`, which prints the
-result as `DIAG` and gates the transport instead. The gap is tracked in issue #464; fixing it is
-a product change (inject the inbound record into the live turn chain), not a harness change.
+The held session journals an inbound `<peer-message>` as a transcript **chain root**, and the
+full gate has a fifth arm: the receiver's model request for its next turn must carry `nonce_A`.
+That arm is **PRESENT**: the receiver's live turn context carried the inbound peer text, measured
+3/3 on the Jetson at main tip `323ca41a` (rust 1.96.1) after !1164 (merge `2bc73ea3`). The full
+`--two-jack` command therefore PASSES and is the standing CI row; `--transport-only` remains as a
+diagnostic that omits the arm.
 
 ### 9.4 Does NOT cover (the two-Jack gate)
 
 - **Model behaviour.** The model is a stub; PASS does not grade what a real model would do with an
   inbound message, and the turn-context arm is the explicit stand-in for that question.
-- **Live-turn injection.** See §9.3 — the full acceptance REDs until the product injects inbound
-  records; `--transport-only` is not that assertion.
+- **Live-turn injection.** Covered by §9.3 — the full acceptance requires the receiver's live
+  turn context to carry the inbound peer text.
 - **Teams, named peers and broadcast.** Only the explicit `uds:<path>` address is exercised.
 - **herdr, `bridge:` peers, cross-host, discovery/liveness beyond registry+ping, ordering,
   concurrency, retries, authentication.** Same boundary as §6.
