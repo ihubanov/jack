@@ -434,6 +434,10 @@
         },
         {
           "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-dynmem/src/judge.rs"
         },
         {
