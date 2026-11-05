@@ -4822,6 +4822,11 @@ fn decorate_row(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static>
 /// #319: Jack's startup mark — block letters on a roomy frame, a one-line wordmark on a narrow
 /// one, and nothing when the frame is too short to hold it without squeezing the transcript.
 ///
+/// #493: the mark is the WHOLE six-row ANSI-Shadow wordmark. An earlier cut kept only its top
+/// three rows, which are exactly the part of every letter that is still open at the bottom, so
+/// the startup screen read as a mark cut off mid-stroke. A three-row font would have to be a
+/// different typeface; this keeps the intended one and lets the layout carry all six rows.
+///
 /// The mark is drawn only while the transcript is empty: it greets the operator at launch and
 /// yields the screen to the conversation at the first turn, so it never competes with content.
 fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -4829,16 +4834,19 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
-    // The 3-row block wordmark needs MORE than 60 cells; a 60-wide frame still gets the one-row
+    // The six-row block wordmark needs MORE than 60 cells; a 60-wide frame still gets the one-row
     // `░ JACK ░`. The boundary is INCLUSIVE at 60 — `width < 46` was the arithmetic slip that made
     // the 60-wide assertion below unreachable, and an exclusive `< 60` would repeat it.
     if width <= 60 {
         return vec![Line::from(Span::styled(" \u{2591} JACK \u{2591}", style))];
     }
     [
-        " \u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
-        " \u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
-        "\u{2588}\u{2588}\u{2554}\u{255d} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}",
+        "    \u{2588}\u{2588}\u{2557} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
+        "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
+        "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d} ",
+        "\u{2588}\u{2588}  \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2554}\u{2550}\u{2588}\u{2588}\u{2557} ",
+        "\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2551}\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2557}",
+        " \u{255a}\u{2550}\u{2550}\u{2550}\u{255d} \u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d} \u{255a}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d}",
     ]
     .into_iter()
     .map(|row| Line::from(Span::styled(row, style)))
@@ -8176,17 +8184,48 @@ mod tests {
         );
     }
 
-    /// #319: the startup mark is three rows on a roomy frame, one row on a narrow one, and absent
+    /// #319: the startup mark is six rows on a roomy frame, one row on a narrow one, and absent
     /// when the frame is too short to hold it without squeezing the transcript.
     #[test]
     fn the_banner_collapses_and_yields_to_a_small_frame() {
         let theme = Theme::dark();
         let roomy = banner_lines(90, 30, &theme);
-        assert_eq!(roomy.len(), 3, "block letters on a roomy frame");
+        assert_eq!(roomy.len(), 6, "the whole block wordmark on a roomy frame");
         assert!(roomy[0].spans[0].content.contains('\u{2588}'));
+        // #493: the last row is the letters' closing shadow (`╚═╝`), not more stem.
+        let bottom = &roomy[5].spans[0].content;
+        assert!(
+            bottom.contains('\u{255a}') && bottom.contains('\u{2550}'),
+            "the mark's bottoms must be closed: {bottom:?}"
+        );
         assert_eq!(banner_lines(60, 24, &theme).len(), 1, "one-row wordmark");
         assert!(banner_lines(39, 30, &theme).is_empty(), "too narrow");
         assert!(banner_lines(90, 20, &theme).is_empty(), "too short");
+    }
+
+    /// #493: the startup mark must READ as JACK, not the top half of it. The old `banner_lines`
+    /// kept only the first three rows of a six-row ANSI-Shadow font — exactly the rows where every
+    /// letter is still open — so the operator saw a mark cut off at the bottom. This pins the
+    /// mark AS THE DRAW PATH RENDERS IT at 120x40 (the acceptance window): six rows, bottoms
+    /// closed. A helper-only assertion could not catch a layout or masking regression; this reads
+    /// the `TestBackend` frame the operator would see before the first turn.
+    #[test]
+    fn the_startup_mark_is_a_complete_six_row_wordmark_at_120x40() {
+        let ui = TuiUi::new(TestBackend::new(120, 40));
+        let frame = frame(&ui);
+        let rows: Vec<&str> = frame.lines().take(6).map(str::trim_end).collect();
+        let want = [
+            "    \u{2588}\u{2588}\u{2557} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
+            "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
+            "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}",
+            "\u{2588}\u{2588}  \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2554}\u{2550}\u{2588}\u{2588}\u{2557}",
+            "\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2551}\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2557}",
+            " \u{255a}\u{2550}\u{2550}\u{2550}\u{255d} \u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d} \u{255a}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d}",
+        ];
+        assert_eq!(
+            rows, want,
+            "the 120x40 banner is not the full wordmark:\n{frame}"
+        );
     }
 
     /// #145: a normal end of turn draws no footer at all; an abnormal one draws plain English.
