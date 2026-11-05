@@ -1822,7 +1822,7 @@ tui-parity:
   - &release-inputs-rule-tag
     if: '$CI_COMMIT_TAG'
   - &release-inputs-rule-changes
-    changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+    changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -2593,6 +2593,10 @@ bundle-session-smoke:
     - |
       set +e
       set -uo pipefail
+      # (#484) The classifier must pass its own table — including the control where a FAIL
+      # payload QUOTES ` REFUSED` — before it is allowed to classify a real run.
+      bash ops/classify-smoke-token.sh --self-test \
+        || { echo "bundle-session-smoke: classifier self-test FAILED — refusing to classify the run"; exit 1; }
       TOKEN_LOG="${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log"
       OUT="${CI_PROJECT_DIR:-/tmp}/smoke-session.log"
       # Anti-laundering: a stale token log would be read as THIS run's verdict. The script
@@ -2611,26 +2615,16 @@ bundle-session-smoke:
       echo "bundle-session-smoke rc=$rc token='${last}'"
       # SIX CLASSES, only ONE of them a #272 defect. The script emits five token SHAPES
       # (`SMOKE PASS`, `SMOKE ARM <n> PASS`, `SMOKE ARM <n> FAIL <text>`, `SMOKE ARM <n> REFUSED
-      # <text>`, `SMOKE PREFLIGHT REFUSED <text>`), so every arm below fires from a path that
-      # exists. An ARM REFUSED means the arm declined to run here — a non-TTY, no disk, no
-      # python3 — so it asserts nothing about #272 and must not reach the catch-all, which is
-      # reserved for a genuine product red. A runner kill mid-run leaves an ARM-progress token as
-      # the LAST line; calling that a product red sends the reader after a defect that does not
-      # exist, and on a loaded queue it is the LIKELIEST first row.
-      case "$last" in
-        'SMOKE PASS')
-          echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)" ;;
-        '')
-          echo "bundle-session-smoke: NO TERMINAL TOKEN — killed or aborted before a verdict (rc=$rc); this is NOT a product red"; exit 1 ;;
-        *'PREFLIGHT REFUSED'*)
-          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the smoke could not run here, so this is NOT a #272 verdict"; exit 1 ;;
-        'SMOKE ARM '*' PASS')
-          echo "bundle-session-smoke: KILLED — last token is arm progress ('$last', rc=$rc); the run died before a verdict, NOT a product red — retry the job"; exit 1 ;;
-        'SMOKE ARM '*' REFUSED'*)
-          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the arm never ran here, so this is NOT a #272 verdict"; exit 1 ;;
-        *)
-          echo "bundle-session-smoke: RED — terminal token '$last' (rc=$rc)"; exit 1 ;;
-      esac
+      # <text>`, `SMOKE PREFLIGHT REFUSED <text>`). An ARM REFUSED means the arm declined to run
+      # here — a non-TTY, no disk, no python3 — so it asserts nothing about #272 and must not reach
+      # the catch-all, which is reserved for a genuine product red. A runner kill mid-run leaves an
+      # ARM-progress token as the LAST line; calling that a product red sends the reader after a
+      # defect that does not exist, and on a loaded queue it is the LIKELIEST first row.
+      # (#484) The class is read from the VERDICT FIELD by ops/classify-smoke-token.sh, never by
+      # matching text: whole-line globs used to launder `SMOKE ARM <n> FAIL … REFUSED …` (a product
+      # red) into an ENVIRONMENT REFUSAL. This job only supplies the last token and its rc.
+      bash ops/classify-smoke-token.sh "$last" "$rc"
+      exit $?
 
 # --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------
 # They were written, reviewed and merged; `gate-wiring` reported 9-of-9 green while looking in one
