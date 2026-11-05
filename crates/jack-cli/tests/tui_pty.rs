@@ -484,6 +484,33 @@ fn serve_http_status(status: &str, body: &str) -> String {
     format!("http://{addr}")
 }
 
+/// #433: every model call is refused with `status`, and the number of requests served is counted.
+/// A retry-backoff witness uses the count to prove a cancel stops FURTHER attempts — the shipped
+/// blocking sleep let an orphaned turn keep retrying after the keystroke.
+fn serve_http_status_counted(status: &str, body: &str) -> (String, Arc<Mutex<u32>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let status = status.to_string();
+    let body = body.to_string();
+    let count = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let _ = read_full_request(&mut sock);
+            *hits.lock().unwrap() += 1;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), count)
+}
+
 /// Every transcript file under a scratch config home (`projects/<slug>/<id>.jsonl`).
 fn transcripts(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -11727,6 +11754,83 @@ fn accept_480_a_cancelled_helper_is_not_reported_as_stalled() {
         !log_text.contains("stalled [cause="),
         "a CANCELLED helper was reported as stalled (#480) — the stop chord's own silence was \
          named a defect\nlog:\n{log_text}"
+    );
+    sess.quit();
+}
+
+/// #433 — Esc during a RETRY BACKOFF stops the ladder instead of waiting the sleep out.
+///
+/// The gateway refuses every call (503), so the turn enters the #297 transient ladder. After five
+/// failures the next wait is 8 s; during it Esc cancels the turn token. Discriminator: a
+/// cancellable backoff YIELDS, so `model_call_or_cancel` wins the race and the turn issues NO
+/// further request. Before the fix the sleep blocked the loop thread and the token was observed
+/// only after the ladder finished, so the gateway kept being asked. (The blocked-SEND half needs
+/// the synchronous-transport change and belongs to MR-A; this witness does not duplicate it.)
+#[test]
+fn accept_433_esc_ends_a_retry_backoff() {
+    retry_backoff_cancel_witness("433-esc-backoff", 0x1b);
+}
+
+/// #433 — the first Ctrl-C during a retry backoff is the same interrupt as Esc.
+#[test]
+fn accept_433_ctrl_c_ends_a_retry_backoff() {
+    retry_backoff_cancel_witness("433-ctrl-c-backoff", 0x03);
+}
+
+/// Drive one retry-backoff cancel witness with `key` (Esc `0x1b` or Ctrl-C `0x03`).
+fn retry_backoff_cancel_witness(tag: &str, key: u8) {
+    let _serial = pty_lock();
+    let home = private_home(tag);
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let (base, count) = serve_http_status_counted("503 Service Unavailable", "overloaded_error");
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            // #433: the shared harness caps EVERY retry wait at 1 ms (#297, `start_full`), so the
+            // ladder would run to ten attempts in a few milliseconds and the keystroke below could
+            // only ever land after it — a race, not a measurement. Re-raise the cap to the shipped
+            // fifth wait (8 s) so the cancel genuinely arrives DURING a backoff.
+            ("JACK_RETRY_WAIT_CAP_MS", "8000"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "hi");
+
+    // Reach the ladder's 8 s wait: after five 503s the loop logs `attempt 6/10` and then sleeps
+    // (the cap above keeps that wait real), so the keystroke below lands inside it.
+    await_or_block!(
+        sess.wait_until(|_| std::fs::read_to_string(&debug)
+            .map(|text| text.contains("model retry attempt 6/10"))
+            .unwrap_or(false)),
+        "the retry ladder never reached its 8 s backoff; requests={}; grid:\n{}",
+        *count.lock().unwrap(),
+        sess.grid_text()
+    );
+
+    // The fifth 503 has been served; the 8 s wait is running.
+    let before = *count.lock().unwrap();
+    sess.send(&[key]);
+
+    // Outwait the backoff window. A cancelled turn must issue NO further request; the shipped
+    // blocking sleep would resume the ladder here and serve attempt 6.
+    std::thread::sleep(Duration::from_millis(10_000));
+    let after = *count.lock().unwrap();
+    assert_eq!(
+        before,
+        after,
+        "a cancel during the retry backoff did not stop the ladder (#433): {before} requests at \
+         the cancel, {after} after the backoff window — an orphaned turn kept retrying\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The keystroke reached the driver: the turn is committed as cancelled.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "the cancel keystroke did not reach the driver (#433)\ngrid:\n{}",
+        sess.grid_text()
     );
     sess.quit();
 }

@@ -1739,8 +1739,13 @@ stop is felt promptly but not instantaneously; the abandoned request itself is n
 wire and stays bounded by its first-byte deadline (#372), not short-circuited. A cancel that arrives
 while the **response body** is being read still has no polling point — the synchronous reader
 returns control to the loop only between events, and the loop checks the token after the call, not
-mid-body. (2) The between-attempt retry sleep (a plain thread
-sleep, #297) is not checked either; a cancel during that backoff is observed after it. (3) The token
+mid-body. (2) The between-attempt retry sleep (#297) is now **interruptible**: `Agent::backoff_sleep`
+runs the injected sleeper on a short-lived monitor thread and awaits its wake through an
+`AtomicWaker`, so the `model_call_or_cancel` race the caller already holds can win *while* a
+cancellable run waits — a cancel during the backoff ends the turn at once instead of after the
+sleep. `accept_433_esc_ends_a_retry_backoff` and `accept_433_ctrl_c_ends_a_retry_backoff` prove the
+gateway is asked no further attempt after the keystroke. A run with no token simply awaits the same
+sleeper to completion. (3) The token
 is the same type and the same checks for the lead and its children, but it is per **run**: the lead
 passes its per-turn token, a child its spawn token. A lead cancel reaches its foreground children
 through the registry; a child cancel does not cancel the lead. (4) **#371's Esc row changed its
