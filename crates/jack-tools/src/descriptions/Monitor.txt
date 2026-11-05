@@ -12,7 +12,6 @@ Input:
 How it differs from Bash:
 - Bash with `run_in_background: true` notifies you once, when the command exits.
 - Monitor notifies you while the script is still running, in ~5s windows of new output, then again on exit — useful when you don't know how long the wait will be, or when the interesting signal is mid-stream.
-- A watcher that prints an event and then keeps polling must be a `Monitor`: a background shell wakes you only when its script *exits*, so a poll loop that prints "something went red" and carries on will never wake you, however clearly it prints.
 - For a one-shot "wait until X is true" pattern, write an `until` loop that prints once the condition is met: `until <check>; do sleep 2; done; echo done` — Monitor delivers a notification when the loop exits (or earlier, if your check loop prints status).
 
 The script outlives the tool call. Kill it via the background tasks dialog or by waiting for it to exit naturally.

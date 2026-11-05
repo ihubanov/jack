@@ -568,9 +568,11 @@ behind it.
 - **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
 session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
 and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
-continue later: nothing will wake you, and that promise cannot be kept. If you watch for it, arm a
-`Monitor`: a `run_in_background` shell reports once, when its script *exits*, so a watch that prints
-an event and keeps polling there is silent until it finishes. Arm the watch, or say you are stopping.
+continue later: nothing will wake you, and that promise cannot be kept. A watch must be a `Monitor`,
+not a background shell: `Monitor` wakes you on each window of output while its script is still
+running, and a `run_in_background` shell notifies you once, at exit — so a poll loop that prints
+"went red" and carries on is silent there however clearly it prints. Arm the `Monitor`, or say you
+are stopping.
 - **Plan once, then delegate, then verify.** For a task whose shape is not yet settled — several
 stages, more than one file or subsystem, or a design choice you would otherwise be guessing at — lay
 the stages out with the Plan agent (`subagent_type="Plan"`) before you start editing, and work from
@@ -1368,18 +1370,16 @@ mod tests {
             .join(" ")
             .to_ascii_lowercase();
         assert!(
-            flat.contains("arm a `monitor`"),
-            "the keep-watching arm must name the Monitor tool: {flat}"
-        );
-        // Deliberately spans no markdown emphasis: the overlay italicises *exits*, and an
-        // assertion straddling it would fail on correct prose.
-        assert!(
-            flat.contains("reports once, when its script")
-                && flat.contains("silent until it finishes"),
-            "the arm must say why a background shell cannot serve as a watcher: {flat}"
+            flat.contains("a watch must be a `monitor`, not a background shell"),
+            "the keep-watching arm must send a watch to the Monitor tool: {flat}"
         );
         assert!(
-            flat.contains("arm the watch, or say you are stopping"),
+            flat.contains("wakes you on each window of output")
+                && flat.contains("notifies you once, at exit"),
+            "the arm must say WHY a background shell cannot serve as a watcher: {flat}"
+        );
+        assert!(
+            flat.contains("arm the `monitor`, or say you are stopping"),
             "the arm must keep offering the honest stop as the alternative: {flat}"
         );
     }
