@@ -503,6 +503,17 @@ struct CardPager {
     lines: Vec<String>,
 }
 
+/// One entry of the model's task list (#295 gap 4), captured from a `TodoWrite` call's arguments.
+///
+/// Kept verbatim: `content` is what the model wrote and `status` is one of the three the tool
+/// documents (`pending`, `in_progress`, `completed`). An unrecognised status renders as pending
+/// rather than being dropped, so a newer tool spelling shows up as an item instead of vanishing.
+#[derive(Debug, Clone)]
+struct TaskItem {
+    content: String,
+    status: String,
+}
+
 /// One finished tool call inside a [`ToolRun`] (#358).
 #[derive(Debug, Clone)]
 struct ToolMember {
@@ -820,6 +831,16 @@ pub struct TuiUi<B: Backend> {
     card_pager: Mutex<Option<CardPager>>,
     /// Scroll offset (rows from the top) in the card pager.
     card_pager_scroll: Mutex<u16>,
+    /// The model's **current** task list (#295 gap 4) — the latest `TodoWrite` checklist, captured
+    /// from the call's own arguments.
+    ///
+    /// Before this the checklist existed only as a plan row in the transcript: it scrolled away,
+    /// and asking "what is still open?" meant scrolling back to it. The list is kept here so
+    /// `ctrl+t` can draw it at any time. Empty means the model has never written one, which draws
+    /// no key and no panel — a session that never uses `TodoWrite` is byte-identical to before.
+    tasks: Mutex<Vec<TaskItem>>,
+    /// Whether the task-list panel is open (#295 gap 4).
+    task_list_open: Mutex<bool>,
     /// Sub-agent activity rows for the pinned tree (#319), in start order.
     agent_rows: Mutex<Vec<AgentRow>>,
     /// Each active agent's own captured transcript (#387), keyed by spawn id. Kept beside the rows
@@ -1077,6 +1098,8 @@ impl<B: Backend> TuiUi<B> {
             last_finished_card: Mutex::new(None),
             card_pager: Mutex::new(None),
             card_pager_scroll: Mutex::new(0),
+            tasks: Mutex::new(Vec::new()),
+            task_list_open: Mutex::new(false),
             agent_rows: Mutex::new(Vec::new()),
             agent_transcripts: Mutex::new(BTreeMap::new()),
             view: Mutex::new(View::Main),
@@ -3172,6 +3195,62 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript();
     }
 
+    /// Replace the live task list from a `TodoWrite` call's arguments (#295 gap 4).
+    ///
+    /// Only the `todos` array is read; an item without a `content` string is skipped rather than
+    /// rendered as an empty row. An absent/!=array `todos` leaves the previous list alone — a
+    /// malformed call must not erase a list the operator is looking at.
+    fn capture_tasks(&self, input: &serde_json::Value) {
+        let Some(items) = input.get("todos").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let tasks: Vec<TaskItem> = items
+            .iter()
+            .filter_map(|item| {
+                let content = item.get("content").and_then(serde_json::Value::as_str)?;
+                let status = item
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending");
+                Some(TaskItem {
+                    content: content.to_string(),
+                    status: status.to_string(),
+                })
+            })
+            .collect();
+        *self.tasks.lock().unwrap() = tasks;
+    }
+
+    /// Open or close the task list (#295 gap 4).
+    ///
+    /// A no-op when the model has never written a checklist: `ctrl+t` on a session with no tasks
+    /// would open an empty panel, which is the dead-key class this tree bans. The idle hint names
+    /// the key only when there is a list to open, so the operator is never told about a key that
+    /// does nothing.
+    pub fn toggle_task_list(&self) {
+        if self.tasks.lock().unwrap().is_empty() {
+            return;
+        }
+        {
+            let mut open = self.task_list_open.lock().unwrap();
+            *open = !*open;
+        }
+        self.draw();
+    }
+
+    /// Whether the task-list panel is open (#295 gap 4) — the key reader routes `Esc` through it.
+    #[must_use]
+    pub fn task_list_open(&self) -> bool {
+        *self.task_list_open.lock().unwrap()
+    }
+
+    /// How many tasks the model's live list holds (#295 gap 4). `0` means "no list", which is what
+    /// suppresses both the key hint and the panel.
+    #[must_use]
+    pub fn task_count(&self) -> usize {
+        self.tasks.lock().unwrap().len()
+    }
+
     /// Open or close the expand pager for the **last finished** card (#319). The transcript pager
     /// (`ctrl+o`) is a different view: this one is the tool's whole output, and chat never moves.
     pub fn toggle_card_pager(&self) {
@@ -3877,6 +3956,50 @@ impl<B: Backend> TuiUi<B> {
                 *self.agent_hit_rows.lock().unwrap() = Vec::new();
                 return;
             }
+            // #295 gap 4: the model's task list, behind `ctrl+t`. Same full-frame posture as the
+            // card pager above: the list is a view of its own, so it must not be drawn over a chat
+            // row that the operator is reading. Drawn only when it holds something — the toggle
+            // refuses to open an empty panel, so this can never paint a bare box.
+            //
+            // The flag is read into a local FIRST: testing it inline would hold the `Mutex` guard
+            // for the whole block, and the empty-list branch below writes that same flag — a
+            // non-reentrant `Mutex` would deadlock the draw thread.
+            let task_panel_open = *self.task_list_open.lock().unwrap();
+            if task_panel_open {
+                let tasks: Vec<TaskItem> = self.tasks.lock().unwrap().clone();
+                if tasks.is_empty() {
+                    // The list was emptied underneath an open panel (a `TodoWrite` with no
+                    // items): close it rather than leave a view of nothing.
+                    *self.task_list_open.lock().unwrap() = false;
+                } else {
+                    let block = Block::default().borders(Borders::ALL).title(format!(
+                        "task list \u{b7} {} \u{b7} ctrl+t to close",
+                        tasks.len()
+                    ));
+                    let body = Paragraph::new(
+                        tasks
+                            .iter()
+                            .map(|task| {
+                                let (mark, token) = match task.status.as_str() {
+                                    "completed" => ("\u{2714}", Token::Success),
+                                    "in_progress" => ("\u{25fc}", Token::SpeakerJack),
+                                    _ => ("\u{25fb}", Token::DimDetail),
+                                };
+                                Line::from(Span::styled(
+                                    format!("{mark} {}", task.content),
+                                    Style::default().fg(theme.resolve(token)),
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .block(block);
+                    f.render_widget(body, f.area());
+                    // Like the pager: the frame now holds no agent rows, so a stale click target
+                    // from the previous frame must not steal a press.
+                    *self.agent_hit_rows.lock().unwrap() = Vec::new();
+                    return;
+                }
+            }
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
@@ -4312,7 +4435,23 @@ impl<B: Backend> TuiUi<B> {
                             .with_tool_running(tool_running)
                             .with_waiting(self.waiting_on())
                     }
-                    None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
+                    None => {
+                        let tasks = self.task_count();
+                        let keymap = self.keymap.lock().unwrap();
+                        let mut hints = keymap.composer_hints();
+                        // #295 gap 4: name the task-list key only when there IS a list to open.
+                        // Advertising a key that does nothing is the dead-key class the status row
+                        // bans (#145/T-50), and a session that never uses `TodoWrite` must render
+                        // exactly the footer it rendered before this change.
+                        if tasks > 0 {
+                            let bound = keymap.composer_binding(ComposerKey::ToggleTaskList);
+                            if let Some(key) = bound {
+                                hints.push_str(&format!(" \u{b7} {} tasks", key.label()));
+                            }
+                        }
+                        drop(keymap);
+                        Row::idle(&hints)
+                    }
                 };
                 // #471: the live monitor count, on either row. The renderer cannot derive it (a
                 // monitor is not a registry row), so the runner pushes it as `MonitorsChanged`;
@@ -5755,6 +5894,14 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .insert(call_id.clone(), name.clone());
+                // #295 gap 4: a `TodoWrite` call IS the model's task list, so the live one is
+                // replaced from its arguments here — at REQUEST time, because the arguments are
+                // what the model is asking for; the result only reports that it was written. The
+                // renderer is otherwise blind to tool arguments, so this is the one place the
+                // checklist is readable without parsing a rendered transcript row back.
+                if name == "TodoWrite" {
+                    self.capture_tasks(&input);
+                }
                 // #319: the call opens a live card in the pinned activity pane — its own visual
                 // layer with a fixed-height tail. The transcript stays clean: the card collapses to
                 // one badge line when the call finishes, and the full output is one key away.
@@ -10666,6 +10813,207 @@ mod tests {
             ui.frames_painted() - before,
             4,
             "no budget means no coalescing"
+        );
+    }
+
+    /// #295 gap 4: a session that never writes a task list must render EXACTLY what it rendered
+    /// before this feature — no panel, and no `ctrl+t` in the footer (the dead-key ban, #145).
+    ///
+    /// This is the guard that keeps the change invisible to every session that does not use
+    /// `TodoWrite`, which is most of them.
+    #[tokio::test]
+    async fn a_session_with_no_task_list_draws_no_key_and_no_panel() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        assert_eq!(ui.task_count(), 0, "a fresh session has no task list");
+        let text = frame(&ui);
+        // The exact hint I append, not a loose `tasks` match: `tool_render` draws `(no tasks)`
+        // inside a call body, so a substring test would pass or fail for the wrong reason.
+        assert!(
+            !text.contains("^T tasks"),
+            "the footer must not advertise a task list that does not exist (#295 gap 4):\n{text}"
+        );
+        assert!(
+            !text.contains("task list"),
+            "no panel may be drawn for an empty list:\n{text}"
+        );
+        // The toggle is a no-op, not an empty panel — the key must never open a bare box.
+        ui.toggle_task_list();
+        assert!(!ui.task_list_open(), "ctrl+t opened an empty task list");
+        let text = frame(&ui);
+        assert!(
+            !text.contains("task list"),
+            "ctrl+t painted a panel with nothing in it (#295 gap 4):\n{text}"
+        );
+    }
+
+    /// #295 gap 4: a `TodoWrite` call replaces the live list, and `ctrl+t` draws it — the three
+    /// statuses keep distinct marks, so `in progress` reads differently from `pending`.
+    #[tokio::test]
+    async fn a_todo_write_call_fills_the_task_list_and_ctrl_t_draws_it() {
+        // A WIDE frame on purpose: the default hint line is already exactly 80 columns, so at
+        // width 80 the appended `· ^T tasks` would be clipped and the hint assertion would fail
+        // for a reason that has nothing to do with the hint being drawn.
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "todo1".into(),
+            name: "TodoWrite".into(),
+            input: serde_json::json!({
+                "todos": [
+                    {"content": "TASK_ALPHA_DONE", "status": "completed", "activeForm": "a"},
+                    {"content": "TASK_BETA_NOW", "status": "in_progress", "activeForm": "b"},
+                    {"content": "TASK_GAMMA_NEXT", "status": "pending", "activeForm": "c"},
+                ]
+            }),
+        })
+        .await;
+        assert_eq!(ui.task_count(), 3, "the three todos were not captured");
+        // Closed by default: the list lives behind the key, not over the conversation.
+        let text = frame(&ui);
+        assert!(
+            !text.contains("TASK_ALPHA_DONE"),
+            "the list must not draw itself without ctrl+t:\n{text}"
+        );
+        // The footer hint is the IDLE row's (the working row has no hint line at all), so settle
+        // the turn before reading it.
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        let text = frame(&ui);
+        // The footer now names the key, because there IS a list to open.
+        assert!(
+            text.contains("^T tasks"),
+            "the footer did not name the task-list key once a list exists:\n{text}"
+        );
+
+        ui.toggle_task_list();
+        assert!(ui.task_list_open(), "ctrl+t did not open the task list");
+        let text = frame(&ui);
+        for marker in ["TASK_ALPHA_DONE", "TASK_BETA_NOW", "TASK_GAMMA_NEXT"] {
+            assert!(
+                text.contains(marker),
+                "the open task list is missing {marker} (#295 gap 4):\n{text}"
+            );
+        }
+        // The three statuses carry three DIFFERENT marks — otherwise the list is a bag of words
+        // and cannot answer "what is still open?".
+        assert!(
+            text.contains("\u{2714} TASK_ALPHA_DONE"),
+            "a completed task must carry its own mark:\n{text}"
+        );
+        assert!(
+            text.contains("\u{25fc} TASK_BETA_NOW"),
+            "an in-progress task must carry its own mark:\n{text}"
+        );
+        assert!(
+            text.contains("\u{25fb} TASK_GAMMA_NEXT"),
+            "a pending task must carry its own mark:\n{text}"
+        );
+
+        // And the same key closes it, returning the frame to the conversation.
+        ui.toggle_task_list();
+        assert!(!ui.task_list_open(), "ctrl+t did not close the task list");
+        let text = frame(&ui);
+        assert!(
+            !text.contains("TASK_ALPHA_DONE"),
+            "the closed list is still on screen:\n{text}"
+        );
+    }
+
+    /// #295 gap 4: a LATER `TodoWrite` replaces the list rather than appending to it, and a
+    /// malformed call (no `todos` array) leaves the list alone instead of erasing what the
+    /// operator is reading.
+    #[tokio::test]
+    async fn a_second_todo_write_replaces_the_list_and_a_bad_one_keeps_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let write = |call_id: &'static str, input: serde_json::Value| UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: call_id.into(),
+            name: "TodoWrite".into(),
+            input,
+        };
+        ui.emit(write(
+            "t1",
+            serde_json::json!({"todos": [
+                {"content": "OLD_ONE", "status": "pending", "activeForm": "o"},
+                {"content": "OLD_TWO", "status": "pending", "activeForm": "o"},
+            ]}),
+        ))
+        .await;
+        assert_eq!(ui.task_count(), 2, "the first list was not captured");
+
+        // A malformed call must not erase a list the operator may be looking at.
+        ui.emit(write("t2", serde_json::json!({"note": "no todos here"})))
+            .await;
+        assert_eq!(
+            ui.task_count(),
+            2,
+            "a TodoWrite with no `todos` array erased the live list"
+        );
+
+        // A well-formed one REPLACES it — the checklist is the model's current state, not a log.
+        ui.emit(write(
+            "t3",
+            serde_json::json!({"todos": [
+                {"content": "NEW_ONLY", "status": "in_progress", "activeForm": "n"},
+            ]}),
+        ))
+        .await;
+        assert_eq!(
+            ui.task_count(),
+            1,
+            "the second list did not replace the first"
+        );
+        ui.toggle_task_list();
+        let text = frame(&ui);
+        assert!(
+            text.contains("NEW_ONLY"),
+            "the replacement item is missing:\n{text}"
+        );
+        for stale in ["OLD_ONE", "OLD_TWO"] {
+            assert!(
+                !text.contains(stale),
+                "the previous list's {stale} survived the replacement (#295 gap 4):\n{text}"
+            );
+        }
+    }
+
+    /// #295 gap 4: the panel owns the whole frame, so nothing from the conversation shows through
+    /// it — the same posture the card pager takes. Without this a task list would be a translucent
+    /// overlay drawn over rows the operator is reading.
+    #[tokio::test]
+    async fn the_task_list_panel_replaces_the_frame_instead_of_overlaying_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "CHAT_ROW_UNDER_THE_PANEL".into(),
+        })
+        .await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        assert!(
+            frame(&ui).contains("CHAT_ROW_UNDER_THE_PANEL"),
+            "precondition: the chat row must be on screen before the panel opens"
+        );
+
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "todo2".into(),
+            name: "TodoWrite".into(),
+            input: serde_json::json!({"todos": [
+                {"content": "PANEL_ITEM", "status": "pending", "activeForm": "p"},
+            ]}),
+        })
+        .await;
+        ui.toggle_task_list();
+        let text = frame(&ui);
+        assert!(
+            text.contains("PANEL_ITEM"),
+            "the panel did not draw its item:\n{text}"
+        );
+        assert!(
+            !text.contains("CHAT_ROW_UNDER_THE_PANEL"),
+            "the task list must own the frame, not overlay the chat (#295 gap 4):\n{text}"
         );
     }
 }
