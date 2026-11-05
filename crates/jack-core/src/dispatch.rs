@@ -185,12 +185,23 @@ impl DispatchSettings {
 
 /// Infer the specialist a hand-off should name, from the request text (#390).
 ///
-/// Deterministic and synchronous: no judge call, no second model call. The **first** matching
-/// verb decides, scanning left to right. That ordering is deliberate — "find where X is
-/// implemented" is a read-only brief, and the read verb comes first; "implement a retry and check
-/// it works" is implementation, and its verb does. No verb at all fails open to
-/// [`Specialist::Explore`], the read-only specialist: a wrongly explored read costs a report, a
-/// wrongly planned edit can change the tree.
+/// Deterministic and synchronous: no judge call, no second model call.
+///
+/// The classifier used to scan for the **first** matching verb and fall back to
+/// [`Specialist::Explore`] when none matched. On `a310ae9d` that handed a real supervisor brief —
+/// "… Next: gap 2 from your ranked list on #295, again one MR with a snapshot gate." — to Explore,
+/// a read-only specialist that can neither edit nor push. Three rules now keep an implementation
+/// brief off Explore:
+///
+/// 1. a request for an implementation **deliverable** (`one MR`, `merge request`, `commit`,
+///    `push`, `snapshot gate`, …) is [`Specialist::Plan`] even when the brief names no verb;
+/// 2. an **ordered** implementation verb — the bare stem or its `-ing` form — is Plan even when a
+///    read verb comes first, so "check the code and fix it" is not exploration;
+/// 3. otherwise the first matching verb decides, as before: "find where X is implemented" is
+///    read-only because `implemented` is the passive form, not an order.
+///
+/// No verb and no deliverable still fails open to Explore, the non-destructive specialist: a
+/// wrongly explored read costs a report, a wrongly planned edit can change the tree.
 #[must_use]
 pub fn classify_specialist(text: &str) -> Specialist {
     const IMPLEMENTATION: &[&str] = &["implement", "add", "fix", "refactor", "build"];
@@ -203,15 +214,59 @@ pub fn classify_specialist(text: &str) -> Specialist {
         "audit",
         "check",
     ];
-    for word in words(text) {
-        if verb_matches(&word, IMPLEMENTATION) {
+    let text_words: Vec<String> = words(text).collect();
+    // #390 follow-up: the reproduced brief asked for the deliverable ("one MR with a snapshot
+    // gate") and named no verb at all, so verb order alone could never reach Plan.
+    if asks_for_deliverable(&text_words) {
+        return Specialist::Plan;
+    }
+    // An imperative implementation verb outranks a read verb wherever it appears. The inflected
+    // forms stay in the ordered scan below, so a descriptive "…is implemented" does not flip a
+    // "find where" brief.
+    if text_words
+        .iter()
+        .any(|word| ordered_verb_matches(word, IMPLEMENTATION))
+    {
+        return Specialist::Plan;
+    }
+    for word in &text_words {
+        if verb_matches(word, IMPLEMENTATION) {
             return Specialist::Plan;
         }
-        if verb_matches(&word, READ_ONLY) {
+        if verb_matches(word, READ_ONLY) {
             return Specialist::Explore;
         }
     }
     Specialist::Explore
+}
+
+/// Whether the brief asks for an implementation **deliverable**, which is an implementation brief
+/// even when no verb names it (#390 follow-up: "one MR with a snapshot gate").
+fn asks_for_deliverable(text_words: &[String]) -> bool {
+    const WORDS: &[&str] = &[
+        "mr", "commit", "push", "branch", "rebase", "patch", "by-jack",
+    ];
+    const PHRASES: &[&[&str]] = &[&["merge", "request"], &["snapshot", "gate"]];
+    if text_words.iter().any(|word| WORDS.contains(&word.as_str())) {
+        return true;
+    }
+    PHRASES.iter().any(|phrase| {
+        text_words.windows(phrase.len()).any(|window| {
+            window
+                .iter()
+                .zip(*phrase)
+                .all(|(word, stem)| word.as_str() == *stem)
+        })
+    })
+}
+
+/// Whether `word` is an **ordered** implementation verb: the bare stem ("fix it") or its `-ing`
+/// form ("fixing the pty test"). The inflections are left to [`verb_matches`], so a passive
+/// "implemented" cannot outrank the read verb that a "find where …" brief actually asks for.
+fn ordered_verb_matches(word: &str, stems: &[&str]) -> bool {
+    stems
+        .iter()
+        .any(|stem| word == *stem || word.strip_prefix(*stem).is_some_and(|rest| rest == "ing"))
 }
 
 /// Whether `word` is `stem` or a common inflection of it (`-s`, `-es`, `-ed`, `-ing`, `-d`).
@@ -1710,6 +1765,60 @@ mod tests {
         // No verb at all fails open to Explore (the non-destructive specialist).
         assert_eq!(
             classify_specialist("Acceptance: Ctrl-K stops helper"),
+            Specialist::Explore
+        );
+    }
+
+    /// #390 follow-up: the exact brief J1 reproduced on `a310ae9d`.
+    ///
+    /// J1's note on issue #390 carries the trace and the misroute:
+    /// `auto-dispatch mode=always armed=true gate=false specialist=Explore judge=- reason=always`.
+    /// The message is verbatim from the session record (`a8a5fe1a…`, turn at 18:13:25Z): it names
+    /// an implementation deliverable — "one MR with a snapshot gate" — and no verb at all, so the
+    /// old first-matching-verb scan fell through to Explore, which can neither edit nor push.
+    #[test]
+    fn the_reproduced_implementation_brief_is_never_explore() {
+        const BRIEF: &str = "Supervisor: !1181 (#295 gap 1: prompt tokens on the live row) merged \
+                             after review. Next: gap 2 from your ranked list on #295, again one MR \
+                             with a snapshot gate.";
+        assert_eq!(
+            classify_specialist(BRIEF),
+            Specialist::Plan,
+            "a brief asking for an MR and a CI gate must not select the read-only specialist"
+        );
+
+        // Pin the same verdict at the seam the directive and trace line read, not only in the
+        // helper: the specialist rides the decision and the injected directive must name Plan.
+        let s = settings(DispatchMode::Always);
+        let decision = decide(&s, &turn(BRIEF), None);
+        assert_eq!(decision.specialist, Specialist::Plan);
+        let injected = directive(&s, &decision).expect("armed");
+        assert!(
+            injected.contains("subagent_type=\"Plan\""),
+            "the directive must name Plan for the reproduced brief: {injected}"
+        );
+        assert!(
+            !injected.contains("subagent_type=\"Explore\""),
+            "Explore must not be named for an implementation brief: {injected}"
+        );
+    }
+
+    /// #390 follow-up: an imperative implementation verb outranks an earlier read verb, so a brief
+    /// that asks to look first and then change the tree is still implementation.
+    #[test]
+    fn an_ordered_implementation_verb_outranks_a_read_verb() {
+        assert_eq!(
+            classify_specialist("investigate why the pty test flakes and fix it"),
+            Specialist::Plan
+        );
+        assert_eq!(
+            classify_specialist("check the status row, then add the input counter"),
+            Specialist::Plan
+        );
+        // The passive form is description, not an order: the pinned "find where … implemented"
+        // case above must stay Explore, and so must this read-verb-first brief.
+        assert_eq!(
+            classify_specialist("find where the retry is implemented in the session store"),
             Specialist::Explore
         );
     }
