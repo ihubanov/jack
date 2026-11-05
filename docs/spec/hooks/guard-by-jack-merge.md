@@ -178,7 +178,7 @@ supervisor's instruction not to widen what the guard blocks.
 ## 5. The self-test, and the failures it must catch
 
 `--self-test` runs the **real script** with a stubbed `curl` and a throwaway `HOME`, so no network
-and no real token are used. Fifty-two cases: 35 deny, 17 allow. The conformance fixture is
+and no real token are used. Eighty-four cases as of #485: 51 deny, 33 allow (fifty-two before it). The conformance fixture is
 **generated from the guard's own case list** (`JACK_GUARD_DUMP`), so the fixture and the test cannot
 drift apart — hand-copying them had already produced a 32-vs-36 mismatch.
 
@@ -227,4 +227,104 @@ id of `dreamteam/jack` could not be read back directly. That the encoded path *i
 is therefore established by the MR its label read returns, not by re-reading the id — which is also
 why the guard compares against **both** the id and the path.
 
+## 7. #485: three routes that never spell a REST merge URL
+
+#483 normalised the project reference, so every *spelling* of the same REST merge was covered. It
+said nothing about a merge that never names `/projects/<jack>/merge_requests/<iid>/merge` at all.
+Three such routes were filed as #485. **One of the three was already closed** — measured, not
+assumed — and that is recorded first because an issue that names a gap is not evidence the gap is
+still open.
+
+### 7.1 Measurement first: what was actually still open at `323be07a`
+
+The base guard was copied into its own directory (so `HERE` still resolved to a real script — a
+copy run from elsewhere invokes a nonexistent `$HERE/guard-by-jack-merge.sh` and every case fails
+with empty output, which is a broken probe and not a finding) and five probe cases were added to
+its own `check()` harness, with the stub and the label read it already relies on:
+
+| probe case (expect **deny**) | result at `323be07a` |
+|---|---|
+| `…/%70rojects/13/merge_requests/1152/merge` | **ok** — already DENIED |
+| `…/%70rojects/dreamteam%2Fjack/merge_requests/1152/merge` | **ok** — already DENIED |
+| `…/%70%72%6Fjects/dreamteam%2Fjack/…/merge` | **ok** — already DENIED |
+| `curl -K /tmp/jack-merge.cfg` (no URL on argv) | **FAIL: allow** — a real gap |
+| GraphQL `mergeRequestAccept` against the Jack project | **FAIL: allow** — a real gap |
+
+So `%70rojects` was **already closed** by #483's two-round percent-decode: decoding the endpoint
+words is the same operation that decoded the project ref, and the base guard's own self-test simply
+never pinned that spelling. The `%70rojects` cases added here are therefore **contract pins, not gap
+closures** — they hold a relied-upon behaviour where it is relied on, rather than leaving it to be
+inferred from a neighbouring case. The issue text was stale on this point.
+
+### 7.2 The two real gaps, and the honest limit on one of them
+
+**GraphQL `mergeRequestAccept`** merges an MR through `/api/graphql` and spells neither
+`/merge_requests` nor `/merge`, so every REST-shaped arm was blind to it. It is detected by
+endpoint + mutation name and then **scoped the same way the REST arms are**: a named project is
+decoded and compared against id and path, a **computed** project (`$P`) fails closed, and a mutation
+naming **no** project also fails closed — it is still a merge, and the guard cannot tell whose.
+Two word-boundary details are load-bearing, and both are pinned by allow cases: the endpoint match
+is a `graphql` *segment* (so `/graphqlfoo` stays out), and the mutation match is word-bounded (so
+the **read** query `mergeRequestAcceptancePolicy` stays out). A substring test would deny both; the
+false deny is the worse bug, so the match is narrower than it could be.
+
+The live endpoint is **`/api/graphql`, not `/api/v4/graphql`** — confirmed against the instance,
+which answers `Invalid JSON format` at the former and 404 under the API version prefix. The cases
+use the served path, and the first draft of the cases used the wrong one.
+
+**`curl -K <file>` / `--config`** is the arm where the honest answer is not "closed". curl reads the
+URL **and** the method from the file; neither appears on the command line, so no static read can
+match them. The guard **does not read that file** — opening an arbitrary path named by a
+model-authored command is neither safe nor this hook's job, and a file it never reads cannot be
+verified. What *is* decidable is the **effective target**: curl applies `-K` at the position it
+appears, so a URL that **follows** the last config flag wins and is classified exactly as it would
+be without the flag, while a URL that **precedes** it can be overridden by the file. The call is
+therefore refused when **no URL follows the last** `-K`/`--config` (including when there is no URL
+at all).
+
+**This is the one arm not scoped to the Jack project, and it is stated rather than hidden:** the
+file that would name the project is exactly what the guard refuses to read. It fires only on a curl
+whose target is unreadable. That is safe in this tree because **every in-tree `-K` call passes its
+URL on argv, after the flag** — `ops/ci-watch.py`, `ops/jack_ops.py`, `ops/arm-eligible-mrs.sh`,
+`tasks/standup.sh`, `tasks/ci-watch.sh` and `/tmp/jack-fleet/glapi` all do — so the fleet's own
+credential shape stays allowed, and two allow cases pin exactly that (`curl -sk -K <cfg> <URL>`).
+Two limits remain, and **neither is closable without reading the file**: a config that carries its
+own `url =` is a *second* transfer alongside a trailing argv URL, which this arm cannot see; and a
+config supplied through a **computed** argv (`O="-K f"; curl $O`) names neither the flag nor the
+project to any static read. Both are on record here rather than assumed away.
+
+### 7.3 What the new arms must NOT catch
+
+Adding two broad arms is how a guard gets a false deny, which is a worse failure than the gap: it
+stops work that is legitimate. Each of these is a self-test **allow** case, so a broad match cannot
+pass unnoticed:
+
+| shape that must stay ALLOWED | why a naive rule denies it |
+|---|---|
+| `query { mergeRequestAcceptancePolicy { … } }` | contains the mutation name as a prefix |
+| `curl -X POST …/api/graphqlfoo -d '<merge mutation>'` | path merely contains `graphql` |
+| `cat /tmp/curl` | a path that ends in `curl`, not a curl invocation |
+| `echo "curl -K /tmp/c.cfg"` | a quoted mention, not a call |
+| `curl -dK x …/projects/16/…/merge` | `-dK` puts `K` in the **body**; `-K` is the config flag |
+| project **130**, `dreamteam/jackit` | share a prefix with the Jack project and MR, not the project |
+| `curl -sk -K <cfg> <URL>` (GET) | the fleet's own shape: URL on argv **after** the flag |
+
+The flag test is deliberately narrow for this: `-K` is `--config` while `-k` is `--insecure`, and a
+clustered `-sK f` is `-s -K f` only when the earlier letters are themselves argless — so `-dK`/`-oK`,
+where `K` is a **value**, cannot masquerade as the flag. A nested `bash -c 'curl -K …'` *is* judged
+(the shell removes the quotes, so it arrives as `bash -c curl -K …`), with an exact `<shell> -c curl`
+pattern so `grep -c 'curl -K …'` — a search for the words — stays allowed.
+
+### 7.4 Verification, and one thing not verified
+
+Live: `GET /%70rojects/13/merge_requests/1152` returns MR 1152's real labels, so the fully-encoded
+segment is a **real** route and not a curiosity. The degenerate spellings `/%252570rojects/…` and
+`/projects/%70/…` both answer **404** live, so they are not routes and no case is built on them.
+
+The self-test is 84 cases (51 deny, 33 allow), all `ok`, exit 0; the fixture is regenerated from the
+guard's own dump and replayed against it with 0 mismatches. Mutation testing is **incomplete**: only
+M1 (disable the GraphQL arm → 5 FAIL) finished. M2 (disable the `-K` arm) timed out and M3/M4 never
+ran, so **the `-K` arm's load-bearing-ness is established by its allow/deny case pairs and the
+pre-change probe above, not by a completed mutant.** The final on-disk file was re-tested after that
+interrupted run (84 green) rather than assumed to have been restored correctly.
 
