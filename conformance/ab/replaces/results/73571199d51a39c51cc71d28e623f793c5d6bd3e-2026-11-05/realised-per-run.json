@@ -1,0 +1,42 @@
+{
+  "A": [
+    {
+      "applied": 0,
+      "replacement_forwarded": 0,
+      "run": 1,
+      "write_records": 44
+    },
+    {
+      "applied": 0,
+      "replacement_forwarded": 0,
+      "run": 2,
+      "write_records": 44
+    },
+    {
+      "applied": 0,
+      "replacement_forwarded": 0,
+      "run": 3,
+      "write_records": 45
+    }
+  ],
+  "B": [
+    {
+      "applied": 0,
+      "replacement_forwarded": 26,
+      "run": 1,
+      "write_records": 45
+    },
+    {
+      "applied": 0,
+      "replacement_forwarded": 26,
+      "run": 2,
+      "write_records": 44
+    },
+    {
+      "applied": 0,
+      "replacement_forwarded": 26,
+      "run": 3,
+      "write_records": 44
+    }
+  ]
+}
