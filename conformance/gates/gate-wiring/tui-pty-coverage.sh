@@ -35,6 +35,22 @@ SUITE="${TUI_PTY_SUITE:-crates/jack-cli/tests/tui_pty.rs}"
 # the ordinal range, so the next addition cannot be a silent one.
 EXPECTED_GATES=84
 
+# The acceptance family (`fn accept_<issue>_…`) is the OTHER family in this suite: each row carries
+# a shipped-behaviour claim for one issue, and the ordinal pin above CANNOT see them — it counts
+# `fn gateN_` only. #433 shipped a fix whose own witness sat `#[ignore]`d: EXPECTED_GATES moved and
+# the ignore did not, so the row read as covered while CI never ran it, and the count above still
+# agreed. So the accept family gets a pin of its own, plus a LEDGER: an ignored accept row is legal
+# only when it is named below with the tracker that owns it, and every entry below must still match
+# a still-ignored row — a fixed row drops its entry (a stale entry would license the next silent
+# ignore), and a row that vanished is RED too.
+EXPECTED_ACCEPTS=32
+ALLOWED_IGNORED_ACCEPTS="
+accept_306_milestone_is_posted_without_a_prompt	#331 — child lifecycle notices never reach the user without a prompt
+accept_303_thread_tier_objective_switch_and_done	#303 — objective restore after a thread switch not implemented
+"
+# Self-test only: replace the ledger, so both arms can be driven from a synthetic suite.
+if [ -n "${TUI_PTY_ALLOWED_IGNORES+x}" ]; then ALLOWED_IGNORED_ACCEPTS="$TUI_PTY_ALLOWED_IGNORES"; fi
+
 # Ordinals of the gate fns in a suite file, summarised as `gate1..gate57 (57 fns)`. Gaps and
 # duplicates are named too: a renumber that drops gate17 is as invisible as a deletion.
 _ordinal_summary() {
@@ -78,6 +94,23 @@ _unlocked_forking_gates() {
       if ($0 ~ /pty_lock\(\)/) locks = 1
     }
     END { flush() }
+  ' "$1"
+}
+
+# `name<TAB>#[ignore …]` for every acceptance fn that carries an `#[ignore]`, one per line (#433).
+# Text-level like the arms above: the attribute order in this file is `#[test]`, then `#[ignore]`,
+# then `fn`, and a row ignored under any other spelling still has its `#[ignore` line above the fn.
+_ignored_accepts() {
+  awk '
+    /^[[:space:]]*#\[ignore/ { pend = $0; next }
+    /^[[:space:]]*#\[/ { next }
+    /^[[:space:]]*fn [A-Za-z0-9_]+[[:space:]]*\(/ {
+      match($0, /fn [A-Za-z0-9_]+/)
+      nm = substr($0, RSTART + 3, RLENGTH - 3)
+      if (pend != "" && nm ~ /^accept_/) printf "%s\t%s\n", nm, pend
+      pend = ""; next
+    }
+    { pend = "" }
   ' "$1"
 }
 
@@ -154,6 +187,53 @@ _check() {
     else
       echo "OK: every forking gate holds pty_lock — one pty runs at a time."
     fi
+
+    # (5) The acceptance family, pinned AND ledgered (#433). The ordinal pin above counts `gateN_`
+    #     only, so an accept row could be added as `#[ignore]` — its count bumped, CI never runs it —
+    #     and read as covered. An ignored row is legal only when the ledger names it with its
+    #     tracker; a ledger entry that no longer matches a still-ignored row is RED as well.
+    nacc="$(grep -cE '^[[:space:]]*fn accept_[A-Za-z0-9_]+[[:space:]]*\(' "$SUITE")"
+    if [ "$nacc" != "$EXPECTED_ACCEPTS" ]; then
+      echo "RED: '$SUITE': pinned EXPECTED_ACCEPTS=$EXPECTED_ACCEPTS, file defines $nacc."
+      echo "     Bump EXPECTED_ACCEPTS to $nacc in the SAME change that adds or removes an"
+      echo "     acceptance row — the ordinal pin above cannot see one."
+      fail=1
+    else
+      echo "OK: $nacc acceptance witness fn(s), matching EXPECTED_ACCEPTS."
+    fi
+
+    ignored_acc="$(_ignored_accepts "$SUITE")"
+    ledger="$(printf '%s\n' "$ALLOWED_IGNORED_ACCEPTS" | awk 'NF && $1 !~ /^#/ { print $1 }')"
+    untracked_acc="$(printf '%s\n' "$ignored_acc" | cut -f1 | while IFS= read -r nm; do
+        [ -n "$nm" ] || continue
+        printf '%s\n' "$ledger" | grep -qxF "$nm" || printf '%s\n' "$nm"
+      done)"
+    stale_acc="$(printf '%s\n' "$ledger" | while IFS= read -r nm; do
+        [ -n "$nm" ] || continue
+        printf '%s\n' "$ignored_acc" | cut -f1 | grep -qxF "$nm" || printf '%s\n' "$nm"
+      done)"
+    if [ -n "$untracked_acc" ]; then
+      echo "RED: '$SUITE' has acceptance witness(es) #[ignore]d OUTSIDE the ledger — an ignored"
+      echo "     witness cannot fail, and the ordinal pin does not see it (#433). Either fix the row"
+      echo "     and drop its #[ignore], or name it below with the tracker that owns it:"
+      printf '%s\n' "$untracked_acc" | sed 's/^/       /'
+      fail=1
+    fi
+    if [ -n "$stale_acc" ]; then
+      echo "RED: ALLOWED_IGNORED_ACCEPTS names row(s) that are no longer #[ignore]d, or no longer"
+      echo "     exist. Drop the entry when the row is fixed — a stale entry would license the next"
+      echo "     silent ignore — or restore the row:"
+      printf '%s\n' "$stale_acc" | sed 's/^/       /'
+      fail=1
+    fi
+    if [ -z "$untracked_acc" ] && [ -z "$stale_acc" ]; then
+      if [ -n "$ignored_acc" ]; then
+        echo "OK: every #[ignore]d acceptance witness is ledgered with its tracker:"
+        printf '%s\n' "$ignored_acc" | awk -F'\t' '{ printf "       %s  %s\n", $1, $2 }'
+      else
+        echo "OK: no acceptance witness is #[ignore]d."
+      fi
+    fi
   fi
 
   if [ "$fail" = 0 ]; then
@@ -174,6 +254,18 @@ _mk_suite() {  # _mk_suite <path> <n>  — n gate fns numbered 1..n
   done
 }
 
+_mk_accepts() {  # _mk_accepts <path> <n> [ignore-first] — n accept fns, distinct names
+  local p="$1" n="$2" ign="${3:-}" i=1
+  while [ "$i" -le "$n" ]; do
+    if [ "$i" -eq 1 ] && [ "$ign" = ignore ]; then
+      printf '#[test]\n#[ignore = "self-test synthetic"]\nfn accept_901_case() {}\n' >> "$p"
+    else
+      printf '#[test]\nfn accept_9%02d_case() {}\n' "$i" >> "$p"
+    fi
+    i=$((i + 1))
+  done
+}
+
 _st_case() {  # _st_case <label> <want-rc> <suite:N|missing|waits> <ci-text|@missing> [grep -E pattern...]
   local label="$1" want_rc="$2" suite_kind="$3" ci_text="$4"; shift 4
   local d sp cp out rc pat bad=0
@@ -182,13 +274,18 @@ _st_case() {  # _st_case <label> <want-rc> <suite:N|missing|waits> <ci-text|@mis
   case "$suite_kind" in
     missing) : ;;
     waits)   _mk_suite "$sp" "$((EXPECTED_GATES - 1))"
-             printf 'fn gate%d_tick() { wait_for(20); }\n' "$EXPECTED_GATES" >> "$sp" ;;
+             printf 'fn gate%d_tick() { wait_for(20); }\n' "$EXPECTED_GATES" >> "$sp"
+             _mk_accepts "$sp" "$EXPECTED_ACCEPTS" ;;
     unlocked) _mk_suite "$sp" "$((EXPECTED_GATES - 1))"
-             printf '#[test]\nfn gate%d_fork() { let s = Session::start("u", "h"); }\n' "$EXPECTED_GATES" >> "$sp" ;;
-    *)       _mk_suite "$sp" "$suite_kind" ;;
+             printf '#[test]\nfn gate%d_fork() { let s = Session::start("u", "h"); }\n' "$EXPECTED_GATES" >> "$sp"
+             _mk_accepts "$sp" "$EXPECTED_ACCEPTS" ;;
+    accepts)  _mk_suite "$sp" "$EXPECTED_GATES"; _mk_accepts "$sp" "$EXPECTED_ACCEPTS" ;;
+    accplus)  _mk_suite "$sp" "$EXPECTED_GATES"; _mk_accepts "$sp" "$((EXPECTED_ACCEPTS + 1))" ;;
+    accign)   _mk_suite "$sp" "$EXPECTED_GATES"; _mk_accepts "$sp" "$EXPECTED_ACCEPTS" ignore ;;
+    *)       _mk_suite "$sp" "$suite_kind"; _mk_accepts "$sp" "$EXPECTED_ACCEPTS" ;;
   esac
   [ "$ci_text" = "@missing" ] || printf '%b\n' "$ci_text" > "$cp"
-  if out="$(TUI_PTY_SUITE="$sp" bash "$0" "$cp" 2>&1)"; then rc=0; else rc=$?; fi
+  if out="$(TUI_PTY_SUITE="$sp" TUI_PTY_ALLOWED_IGNORES="$st_ledger" bash "$0" "$cp" 2>&1)"; then rc=0; else rc=$?; fi
   if [ "$rc" != "$want_rc" ]; then
     printf '[self-test] %-56s -> rc %s (want %s) MISMATCH\n' "$label" "$rc" "$want_rc" >&2
     printf '%s\n' "$out" | sed 's/^/    | /' >&2
@@ -214,10 +311,13 @@ _self_test() {
   blocked='job:\n  script:\n    - echo hi\n# tui_pty lives in crates/jack-cli/tests/tui_pty.rs'
   noplus=$((EXPECTED_GATES + 1))
   nominus=$((EXPECTED_GATES - 1))
+  local st_ledger=""
 
-  # (a) the healthy shape — a job names the suite, the pinned count matches -> PASS
-  _st_case "job names the suite, count matches" 0 "$EXPECTED_GATES" "$named" \
-      '^OK: a CI job names the pty suite:' '^PASS$'
+  # (a) the healthy shape — a job names the suite, both pins match, no ignored accept row -> PASS
+  _st_case "job names the suite, count matches" 0 "accepts" "$named" \
+      '^OK: a CI job names the pty suite:' \
+      "OK: $EXPECTED_ACCEPTS acceptance witness fn\(s\)" \
+      '^OK: no acceptance witness is #\[ignore\]d' '^PASS$'
   # (b) THE ISSUE'S OWN BRANCH: nothing names the suite -> RED. This is the pre-#233 shape.
   _st_case "no job names the suite" 1 "$EXPECTED_GATES" 'job:\n  script:\n    - echo hi' \
       "RED: no CI job names '.*tui_pty\.rs' — the pty suite" '^RED$'
@@ -242,11 +342,26 @@ _self_test() {
   _st_case "suite file missing" 1 "missing" "$named" "suite '.*tui_pty\\.rs' not found"
   # (h) the CI file is missing -> RED, never "nothing names it, fine".
   _st_case "CI file missing" 1 "$EXPECTED_GATES" "@missing" 'missing or unreadable'
+  # (j) an acceptance row is #[ignore]d and NOT in the ledger -> RED (#433). This is the arm that
+  #     would have caught the #433 witness: the gate pin saw the count, nothing saw the ignore.
+  _st_case "accept row #[ignore]d, not in ledger" 1 "accign" "$named" \
+      'OUTSIDE the ledger' 'accept_901_case' '^RED$'
+  # (k) a ledger entry outlives its fix (the row is no longer ignored) -> RED, the symmetric arm.
+  st_ledger="$(printf 'accept_902_case\t#330 — synthetic stale entry')"
+  _st_case "ledger entry no longer ignored" 1 "accepts" "$named" \
+      'no longer #\[ignore\]d' 'accept_902_case' '^RED$'
+  st_ledger=""
+  # (l) an acceptance row was added without bumping EXPECTED_ACCEPTS -> RED.
+  _st_case "accept row added, pin not bumped" 1 "accplus" "$named" \
+      "pinned EXPECTED_ACCEPTS=$EXPECTED_ACCEPTS" 'Bump EXPECTED_ACCEPTS'
 
   echo "[self-test] PASS — RED is reachable for: no job naming the suite (the pre-#233 shape); a"
   echo "[self-test] COMMENT that merely mentions it; a gate added without bumping the pin (with the"
   echo "[self-test] measured count and range printed); a gate removed without lowering it; a"
-  echo "[self-test] fixed-tick wait_for returning; a missing suite file; a missing CI file."
+  echo "[self-test] fixed-tick wait_for returning; a forking gate without pty_lock; an acceptance"
+  echo "[self-test] row #[ignore]d outside the ledger; a ledger entry that outlived its fix; an"
+  echo "[self-test] acceptance row added without bumping its pin; a missing suite file; a missing"
+  echo "[self-test] CI file."
 }
 
 if [ "$MODE" = self-test ]; then
