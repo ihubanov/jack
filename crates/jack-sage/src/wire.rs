@@ -1745,29 +1745,19 @@ impl HttpSageTransport {
         })
     }
 
-    /// Submit one write. Serialized within the process and retried on the signer fence (#238).
-    ///
-    /// At most **one** SAGE write is in flight per process ([`Self::write_lock`]); across processes
-    /// of the same user, a response naming the signing-key fence is retried **identically** up to
-    /// three times at 2/4/6 s plus additive jitter ([`HELD_RETRY_BACKOFF_SECS`],
-    /// [`HELD_RETRY_JITTER_MS`]). An `Indeterminate` response is
-    /// **never** retried — it is a 2xx whose tx may already have committed and these writes carry
-    /// no idempotency key, so a resubmit would double-write (the node reconciles by `tx_hash`).
-    fn submit(&self, request: &RememberRequest) -> Result<Value, SageError> {
-        self.submit_with_schedule(request, &self.held_schedule())
-    }
-
     /// §13.8: commit one record **now** — the harness path, at verified turn end. This is the
     /// same signed `POST /v1/memory/submit` the legacy call-time arm used; only *when* it runs
     /// changes (the verified-end gate, never a mid-turn tool call).
     ///
-    /// #456: after a successful submit the REPLACES write-audit record is emitted (when the
-    /// audit is on). The node's `memory_id` is recorded as *accepted*, never as *applied*: only
-    /// the read-back can say the old record became `deprecated`.
+    /// #487: the submit goes through [`Self::submit_audited`], so the record is **read back** and
+    /// an unconfirmed write is a loud [`SageError::Rejected`] — never an `Ok` that says "written"
+    /// over a store that does not have it.
     fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
-        let accepted = self.submit(request)?;
+        // #487: through the audited submit, so a 2xx the store did not keep is an error.
+        // #456: the accepted id still feeds the recall-side collapse, and only on success.
+        let (accepted, _readback) =
+            self.submit_audited("sage_remember", request, &self.held_schedule())?;
         self.note_applied_replacement(request, &accepted);
-        self.audit_write(request, &accepted);
         Ok(())
     }
 
@@ -1823,59 +1813,159 @@ impl HttpSageTransport {
             .clone()
     }
 
-    /// Emit one REPLACES write-audit line (#456). No path means no I/O. A replacement forwarded
-    /// under the flag triggers a read-back; the record's `applied` is derived from that read-back
-    /// alone, never from the submit's 2xx.
-    fn audit_write(&self, request: &RememberRequest, accepted: &Value) {
+    /// The **one** submit path every write site may use (#487): submit, read the record back,
+    /// emit the write-audit line, and refuse an unconfirmed write.
+    ///
+    /// Splitting this out is what makes the read-back impossible to skip: a write that calls
+    /// [`Self::submit_capturing`] directly would never be confirmed, so that method is the raw
+    /// transport loop and this is the only write entry point (the two callers are
+    /// [`Self::commit_now`] and [`Self::reflect`]).
+    ///
+    /// The read-back runs whether or not the debug audit file is on: the confirmation is a
+    /// **model-visible** contract, and [`crate::write_audit`] is off by default.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the submit itself returned, plus [`SageError::Rejected`] when the read-back ran
+    /// and did not find the record **or** could not run at all. An unmeasured write is not a
+    /// written write (#185, #487).
+    ///
+    /// Returns the node's accepted body alongside the read-back: #456's REPLACES bookkeeping
+    /// needs the accepted `memory_id`, and it must only see one the store confirmed.
+    fn submit_audited(
+        &self,
+        tool: &str,
+        request: &RememberRequest,
+        schedule: &[Duration],
+    ) -> Result<(Value, crate::write_audit::Readback), SageError> {
+        let accepted = self.submit_capturing(tool, request, schedule)?;
+        let readback = self.confirm_write(request, &accepted);
+        self.audit_write(request, &accepted, &readback);
+        match readback.unconfirmed_reason() {
+            Some(reason) => Err(SageError::Rejected {
+                tool: tool.into(),
+                detail: reason,
+            }),
+            None => Ok((accepted, readback)),
+        }
+    }
+
+    /// Emit one write-audit line (#456/#487). No path means no I/O — but the **read-back has
+    /// already run**: `readback` is passed in, so the audit file is a *record of* the confirmation,
+    /// never the thing that decides whether a write is confirmed.
+    fn audit_write(
+        &self,
+        request: &RememberRequest,
+        accepted: &Value,
+        readback: &crate::write_audit::Readback,
+    ) {
         let Some(path) = self.config.write_audit_path.as_deref() else {
             return;
         };
-        let old_id = if self.config.replaces {
-            request.replaces_memory_id.as_deref()
-        } else {
-            None
-        }
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
+        let old_id = self.forwarded_replacement(request);
         let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
-        let readback = match old_id.as_deref() {
-            Some(old_id) => self.replacement_readback(request, accepted_id, old_id),
-            None => crate::write_audit::Readback::default(),
-        };
-        let record = crate::write_audit::write_record(accepted_id, old_id.as_deref(), &readback);
+        let record = crate::write_audit::write_record(accepted_id, old_id.as_deref(), readback);
         crate::write_audit::append(Some(path), &record);
     }
 
-    /// Read the replacement back: is the new record committed, and does the node report the old
-    /// id `deprecated`? Every failure leaves the observation `None` (not measured), never a
-    /// guessed verdict. Both queries run only for a forwarded replacement with the audit on.
-    fn replacement_readback(
+    /// The replacement id this submit actually carried (#456): the request's field only when the
+    /// REPLACES arm is on, trimmed and non-empty.
+    fn forwarded_replacement(&self, request: &RememberRequest) -> Option<String> {
+        if !self.config.replaces {
+            return None;
+        }
+        request
+            .replaces_memory_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Read the write back and say what the store now holds: is the accepted record `committed`,
+    /// is it held `proposed` by the gate, and (for a forwarded replacement) did the old id become
+    /// `deprecated`? Every failure leaves the observation `None` (not measured), never a guessed
+    /// verdict.
+    ///
+    /// #487: this runs for **every** write, not only a replacement. A plain write needs the
+    /// "new_present"/"new_held" half; a replacement additionally needs the old id's status.
+    fn confirm_write(
+        &self,
+        request: &RememberRequest,
+        accepted: &Value,
+    ) -> crate::write_audit::Readback {
+        let old_id = self.forwarded_replacement(request);
+        let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
+        self.write_readback(request, accepted_id, old_id.as_deref())
+    }
+
+    /// The generalised read-back (#487, formerly `replacement_readback`): ask the store for the
+    /// accepted record under `committed`; when it is not there, ask the `proposed` lane (the memory
+    /// gate's held status); and, for a forwarded replacement, ask once more for the old id
+    /// `deprecated`.
+    ///
+    /// The query is embedded **once** and each filter reuses that vector, so a plain write costs
+    /// one embed plus one query. `ran` is true iff a query actually completed; a query that could
+    /// not run leaves its field `None`, so "not measured" is never reported as "absent".
+    fn write_readback(
         &self,
         request: &RememberRequest,
         accepted_id: Option<&str>,
-        old_id: &str,
+        old_id: Option<&str>,
     ) -> crate::write_audit::Readback {
         let query = RecallRequest::new(request.content.clone());
-        let mut readback = crate::write_audit::Readback {
-            ran: false,
-            old_deprecated: None,
-            new_present: None,
-        };
-        if let Ok((response, _lane)) = self.recall_lane_with_filter(&query, OBSERVED_STATUS_FILTER)
-        {
-            readback.new_present = Some(response.results.iter().any(|record| {
+        let mut readback = crate::write_audit::Readback::default();
+        let landed = |records: &[WireMemoryRecord]| {
+            records.iter().any(|record| {
                 accepted_id.is_some_and(|id| record.memory_id == id)
                     || record.content.trim() == request.content.trim()
-            }));
-        }
-        if let Ok((response, _lane)) =
-            self.recall_lane_with_filter(&query, DEPRECATED_STATUS_FILTER)
-        {
-            readback.old_deprecated = Some(response.results.iter().any(|record| {
-                record.memory_id == old_id && record.status == DEPRECATED_STATUS_FILTER
-            }));
+            })
+        };
+        let Ok((embedding, space)) = self.recall_embed(&query) else {
+            return readback;
+        };
+        // The confidence floor is a RECALL ranking device, not a visibility one (#436 S3): a write
+        // whose submitted confidence sits under the floor still LANDED, so a floored read-back
+        // would report every such write as missing. Every read-back query therefore asks with no
+        // floor.
+        let mut landing_query = query.clone();
+        landing_query.min_confidence = Some(0.0);
+
+        if let Ok((response, _lane, _)) = self.recall_fetch(
+            &landing_query,
+            embedding.clone(),
+            space.as_deref(),
+            OBSERVED_STATUS_FILTER,
+        ) {
             readback.ran = true;
+            readback.new_present = Some(landed(&response.results));
+        }
+        // #436 S3: a write the gate HELD is `proposed`, not `committed`, so a committed-only query
+        // cannot see it. Ask the held lane before calling the write missing.
+        if readback.new_present != Some(true) {
+            if let Ok((response, _lane, _)) = self.recall_fetch(
+                &landing_query,
+                embedding.clone(),
+                space.as_deref(),
+                HELD_STATUS_FILTER,
+            ) {
+                readback.new_held = Some(response.results.iter().any(|record| {
+                    record.status == HELD_STATUS_FILTER && landed(std::slice::from_ref(record))
+                }));
+            }
+        }
+        // #456: only a forwarded replacement has an old id to account for.
+        if let Some(old_id) = old_id {
+            if let Ok((response, _lane, _)) = self.recall_fetch(
+                &landing_query,
+                embedding,
+                space.as_deref(),
+                DEPRECATED_STATUS_FILTER,
+            ) {
+                readback.old_deprecated = Some(response.results.iter().any(|record| {
+                    record.memory_id == old_id && record.status == DEPRECATED_STATUS_FILTER
+                }));
+            }
         }
         readback
     }
@@ -1971,7 +2061,10 @@ impl HttpSageTransport {
                     continue;
                 }
             }
-            match self.submit_capturing(tool, &remember, &self.held_schedule()) {
+            // #487: through the AUDITED submit, so a part that the node accepts but the read-back
+            // cannot find is counted as a failure — a reflection never reports a part landed on the
+            // node's 2xx alone.
+            match self.submit_audited(tool, &remember, &self.held_schedule()) {
                 Ok(_) => stored += 1,
                 Err(err) => store_errors.push(format!("{err}")),
             }
@@ -2009,6 +2102,10 @@ impl HttpSageTransport {
             "status": status,
             "message": message,
             "task": request.task_summary,
+            // #487: `memories_stored` counts only parts the read-back CONFIRMED, and `stored` is
+            // the one-word verdict so a partial never reads as success: a "partially_stored"
+            // answer is a failure with a count, not a stored reflection.
+            "stored": matches!(status, "reflected" | "already_reflected"),
             "memories_stored": stored,
             "skipped_duplicates": skipped_duplicates,
         });
@@ -2079,6 +2176,11 @@ impl HttpSageTransport {
 
     /// [`Self::submit`] with an explicit retry schedule (the unit tests pass `&[]` or zero-length
     /// delays so the fence logic is exercised without a real 2/4/6 s wait).
+    ///
+    /// Test-only since #487: every production write goes through [`Self::submit_audited`], which
+    /// reads the record back, so a production caller here would be a write that skips the
+    /// confirmation. Gated to the test build rather than left dead in the lib (`-D dead-code`).
+    #[cfg(test)]
     fn submit_with_schedule(
         &self,
         request: &RememberRequest,
@@ -3391,8 +3493,13 @@ mod egress_tests {
     /// A verified turn end commits every staged record — one submit each, buffer drained.
     #[test]
     fn a_verified_turn_end_commits_every_staged_record() {
-        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        let (endpoint, seen) = serve_scripted(vec![ok.clone(), ok]);
+        // #487: a write is submit + read-back, so the node answers by route for as many
+        // connections as it receives — a positional script starves the read-back's embed/query
+        // and every write then reports unconfirmed.
+        let (endpoint, seen) = serve_write_node(
+            &http_response("200 OK", r#"{"memory_id":"m1"}"#),
+            Some(OBSERVED_STATUS_FILTER),
+        );
         let t = transport(&endpoint);
         t.call("sage_remember", &json!({"content": "first"}))
             .unwrap();
@@ -3407,13 +3514,22 @@ mod egress_tests {
         assert_eq!(t.commit_staged().unwrap(), 2);
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "one submit per staged record");
+        // #487 makes a write submit + read back (embed + query), so count the submits by route
+        // rather than assuming one request per record.
+        let submits: Vec<_> = seen
+            .iter()
+            .filter(|raw| request_path(raw.as_str()) == SUBMIT_PATH)
+            .collect();
+        assert_eq!(submits.len(), 2, "one submit per staged record");
         assert_eq!(
-            request_body(&seen[0])["content"].as_str(),
+            request_body(submits[0].as_str())["content"].as_str(),
             Some("first"),
             "the staged payloads are what lands"
         );
-        assert_eq!(request_body(&seen[1])["content"].as_str(), Some("second"));
+        assert_eq!(
+            request_body(submits[1].as_str())["content"].as_str(),
+            Some("second")
+        );
         assert!(
             t.staged.lock().unwrap().is_empty(),
             "the buffer is drained: a landed record is never resubmitted"
@@ -3554,6 +3670,22 @@ mod egress_tests {
         (format!("http://127.0.0.1:{}", addr.port()), seen)
     }
 
+    /// A vector for [`EMBED_PATH`] on the node-embed lane.
+    fn embed_answer() -> String {
+        http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
+    }
+
+    /// A query answer whose single result is `id` with status `committed`.
+    fn committed_answer(id: &str) -> String {
+        http_response(
+            "200 OK",
+            &format!(
+                r#"{{"results":[{{"memory_id":"{id}","content":"x","memory_type":"fact",
+                    "status":"committed","confidence_score":0.9}}],"total_count":1,"filtered":{{}}}}"#
+            ),
+        )
+    }
+
     /// The observed pre-validate answer, with all three validators on one side.
     fn pre_validate_answer(accepted: bool, reason: &str) -> String {
         let decision = if accepted { "accept" } else { "reject" };
@@ -3566,6 +3698,141 @@ mod egress_tests {
                     {{"validator":"consistency","decision":"accept","reason":"passes"}}]}}"#
             ),
         )
+    }
+
+    /// A node that answers **every** request by shape, for as many connections as it receives: the
+    /// submit body for [`SUBMIT_PATH`], a vector for [`EMBED_PATH`], and a query answer for any
+    /// recall lane.
+    ///
+    /// Since #487 a write costs a submit **plus** its read-back, so a positional script would have
+    /// to be rewritten for every extra request a write makes. Answering by shape keeps each test
+    /// about the thing it asserts (the attempt count, the verdict) rather than about the number of
+    /// round-trips the read-back happens to need.
+    ///
+    /// The query answers like a store holding *whatever text was queried*: the recall answer echoes
+    /// the request's own `query` as the record's `content` under `status_filter`, so a read-back
+    /// matches on content for every record a test writes (two staged facts, three reflect parts).
+    /// `stored` is the status the record is held in — `OBSERVED_STATUS_FILTER` for a committed
+    /// write, [`HELD_STATUS_FILTER`] for one the gate held, `None` for a write that never landed.
+    /// Any other lane sees an empty store.
+    fn serve_write_node(submit: &str, stored: Option<&'static str>) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let submit = submit.to_string();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let request = read_full_request(&mut sock);
+                let answered = match request_path(&request).as_str() {
+                    SUBMIT_PATH => submit.clone(),
+                    EMBED_PATH => embed_answer(),
+                    _ => {
+                        let body = request_body(&request);
+                        let asked = body["status_filter"].as_str().unwrap_or_default();
+                        let text = body["query"].as_str().unwrap_or_default();
+                        let holds_it = stored.is_some_and(|status| status == asked);
+                        recall_of(&body, text, asked, holds_it)
+                    }
+                };
+                sink.lock().unwrap().push(request);
+                let _ = sock.write_all(answered.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// The recall answer a read-back receives: one result whose `content` is `text` (the queried
+    /// text) under `status`, or an empty store.
+    fn recall_of(_body: &Value, text: &str, status: &str, found: bool) -> String {
+        let results = if found {
+            format!(
+                r#"[{{"memory_id":"m1","content":"{text}","memory_type":"fact",
+                     "confidence_score":0.9,"status":"{status}"}}]"#
+            )
+        } else {
+            "[]".to_string()
+        };
+        http_response(
+            "200 OK",
+            &format!(r#"{{"results":{results},"total_count":0,"filtered":{{}}}}"#),
+        )
+    }
+
+    /// #487 GATE: a write the node accepts (2xx) but the read-back cannot find must report
+    /// **failed**. This is the defect itself: every write used to be reported done on the submit's
+    /// 2xx alone, with the audit line recording `readback{"ran":false,...}`.
+    ///
+    /// Fail-capable both ways: a submit-2xx-only path returns `Ok`, and a read-back that always
+    /// says "found" hides the absence.
+    #[test]
+    fn a_write_the_read_back_cannot_find_is_a_failure() {
+        let (endpoint, seen) =
+            serve_write_node(&http_response("201 Created", r#"{"memory_id":"m1"}"#), None);
+        let t = transport(&endpoint);
+        let err = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect_err("a write the store does not have is NOT a written write");
+        assert!(
+            err.to_string().contains("NOT confirmed"),
+            "the model must be told the write is unconfirmed: {err}"
+        );
+        // The submit happened, then the read-back actually ran: submit + embed + committed query.
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| request_path(raw))
+            .collect();
+        assert_eq!(paths.first().map(String::as_str), Some(SUBMIT_PATH));
+        assert!(
+            paths.iter().any(|p| p == EMBED_PATH),
+            "the read-back must query the store, not just trust the 2xx: {paths:?}"
+        );
+        assert!(
+            paths.len() >= 3,
+            "submit + embed + at least the committed query: {paths:?}"
+        );
+    }
+
+    /// The positive control: the same scripted node, with the record present, reports `Ok`. Without
+    /// this the gate above could pass by failing every write.
+    #[test]
+    fn a_write_the_read_back_finds_is_a_success() {
+        let (endpoint, _seen) = serve_write_node(
+            &http_response("201 Created", r#"{"memory_id":"m1"}"#),
+            Some(OBSERVED_STATUS_FILTER),
+        );
+        let t = transport(&endpoint);
+        t.commit_now(&RememberRequest::new("a fact"))
+            .expect("a record the read-back sees is a written record");
+    }
+
+    /// The gate is about the READ-BACK, not the status code: a write the node holds `proposed` is
+    /// confirmed (it is recallable, the gate has it) and must not be reported as missing.
+    #[test]
+    fn a_write_the_gate_holds_is_confirmed_by_the_held_lane() {
+        let (endpoint, seen) = serve_write_node(
+            &http_response("201 Created", r#"{"memory_id":"m1","status":"proposed"}"#),
+            Some(HELD_STATUS_FILTER),
+        );
+        let t = transport(&endpoint);
+        t.commit_now(&RememberRequest::new("a fact"))
+            .expect("a held write is in the store, so it is confirmed");
+        let held_asked = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|raw| request_body(raw)["status_filter"] == HELD_STATUS_FILTER);
+        assert!(
+            held_asked,
+            "a write the committed lane cannot see must be looked for in the held lane"
+        );
     }
 
     /// #461 (RED before the change, GREEN after): `sage_reflect` is **on** the observed write wire.
@@ -3589,6 +3856,10 @@ mod egress_tests {
                 SUBMIT_PATH,
                 http_response("201 Created", r#"{"memory_id":"m","status":"proposed"}"#),
             ));
+            // #487: every write is read back before it counts as stored, so a reflected part
+            // costs its embed plus the confirming query on top of the submit.
+            script.push((EMBED_PATH, embed_answer()));
+            script.push((HYBRID_PATH, committed_answer("m")));
         }
         let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
@@ -3611,7 +3882,16 @@ mod egress_tests {
         assert_eq!(answer["skipped_duplicates"], 0);
 
         let seen = seen.lock().unwrap();
-        let paths: Vec<String> = seen.iter().map(|raw| request_path(raw)).collect();
+        // #487 added the confirming read-back (embed + query) after each submit, so this asserts
+        // the *write wire* order — the pre-validate/submit alternation — rather than every request.
+        let writes: Vec<&String> = seen
+            .iter()
+            .filter(|raw| {
+                let p = request_path(raw);
+                p == SUBMIT_PATH || p == "/v1/memory/pre-validate"
+            })
+            .collect();
+        let paths: Vec<String> = writes.iter().map(|raw| request_path(raw)).collect();
         assert_eq!(
             paths,
             vec![
@@ -3625,7 +3905,7 @@ mod egress_tests {
             "every part must be pre-validated BEFORE it is submitted"
         );
         // The three contents, in order, are the node's own shape (#461).
-        let bodies: Vec<Value> = seen.iter().map(|raw| request_body(raw)).collect();
+        let bodies: Vec<Value> = writes.iter().map(|raw| request_body(raw)).collect();
         assert_eq!(
             bodies[1]["content"],
             "[Task Reflection] port the reflect tool onto the write wire"
@@ -3649,12 +3929,17 @@ mod egress_tests {
     /// quality floor. Only the accepted parts commit, and the result says which one was refused.
     #[test]
     fn sage_reflect_never_submits_a_part_the_validators_rejected() {
-        let mut script: Vec<(&'static str, String)> = vec![
+        // #487: each ACCEPTED part now costs a submit plus its confirming read-back (embed + the
+        // committed query), so the script must carry those responses in the order they are asked.
+        let script: Vec<(&'static str, String)> = vec![
             ("/v1/memory/pre-validate", pre_validate_answer(true, "ok")),
             (
                 SUBMIT_PATH,
                 http_response("201 Created", r#"{"memory_id":"m"}"#),
             ),
+            (EMBED_PATH, embed_answer()),
+            (HYBRID_PATH, committed_answer("m")),
+            // The [DO] half is refused by the validators and never submitted — no read-back either.
             (
                 "/v1/memory/pre-validate",
                 pre_validate_answer(false, "content too short (4 chars, minimum 20)"),
@@ -3664,11 +3949,9 @@ mod egress_tests {
                 SUBMIT_PATH,
                 http_response("201 Created", r#"{"memory_id":"m"}"#),
             ),
+            (EMBED_PATH, embed_answer()),
+            (HYBRID_PATH, committed_answer("m")),
         ];
-        script.push((
-            SUBMIT_PATH,
-            http_response("500 Internal Server Error", "{}"),
-        ));
         let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
         let mut request = ReflectRequest::new("a rejected half is never submitted");
@@ -3977,6 +4260,48 @@ mod egress_tests {
         );
     }
 
+    /// #487: "not measured" is not "written". A read-back that could not run leaves the write
+    /// **unconfirmed**, which is a failure — an unobserved write is never rounded up to success.
+    /// The gate above proves "asked and absent"; this proves "could not ask at all", a distinct
+    /// path (`ran=false`) that must not fall through to `Ok`.
+    #[test]
+    fn an_unmeasurable_read_back_reports_failed_not_written() {
+        let submit = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        // Nothing answers the embed, so the read-back cannot run at all.
+        let (endpoint, _) = serve_scripted(vec![submit]);
+        let t = transport(&endpoint);
+        let err = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect_err("an unmeasured read-back must not report the write as written");
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        assert!(err.to_string().contains("could not run"), "{err}");
+    }
+
+    /// #487 regression guard: a replacement whose `deprecated` query fails is **still a confirmed
+    /// write**. The old id's status is what `applied` needs — a failed read of it must leave
+    /// `applied=false`, never turn a landed write into a failure.
+    #[test]
+    fn a_failed_deprecated_query_does_not_unconfirm_a_landed_replacement() {
+        let submit = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let embed = http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#);
+        let found = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m1","content":"a fact","memory_type":"fact",
+                "status":"committed","confidence_score":0.9}],"total_count":1,"filtered":{}}"#,
+        );
+        // The deprecated query gets nothing: the old id's fate stays *unmeasured*.
+        let (endpoint, _) = serve_scripted(vec![submit, embed, found]);
+        let mut config = transport(&endpoint).config.clone();
+        config.replaces = true;
+        let t = HttpSageTransport::new(config).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+        t.commit_now(&request).expect(
+            "the new record landed, so the write is confirmed even if `applied` is unproven",
+        );
+    }
+
     /// The fence backoff is the ledger's 2/4/6 s (three retries), not the classifier's narrower
     /// session-local default.
     #[test]
@@ -4166,8 +4491,13 @@ mod egress_tests {
         let mut request = RememberRequest::new("a fact");
         request.replaces_memory_id = Some("old-1".into());
         request.replacement_reason = Some("stale".into());
-        // The endpoint is unreachable, so the read-back cannot run: `ran=false`, no proof.
-        t.audit_write(&request, &json!({ "memory_id": "new-1" }));
+        // The endpoint is unreachable, so the read-back cannot run: `ran=false`, no proof. The
+        // audit line is now a *record of* that observation, passed in rather than derived (#487).
+        t.audit_write(
+            &request,
+            &json!({ "memory_id": "new-1" }),
+            &crate::write_audit::Readback::default(),
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
         let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -4202,7 +4532,11 @@ mod egress_tests {
         let t = HttpSageTransport::new(config).unwrap();
         let mut request = RememberRequest::new("a fact");
         request.replaces_memory_id = Some("old-1".into());
-        t.audit_write(&request, &json!({ "memory_id": "new-1" }));
+        t.audit_write(
+            &request,
+            &json!({ "memory_id": "new-1" }),
+            &crate::write_audit::Readback::default(),
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
         let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();

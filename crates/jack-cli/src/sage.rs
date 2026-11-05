@@ -2325,24 +2325,62 @@ mod tests {
         serde_json::from_str(body).unwrap_or(Value::Null)
     }
 
-    /// A server serving each canned response in turn, one per connection, recording every request.
+    /// #487: a node that answers by **route**, for as many connections as it receives.
+    ///
+    /// Since #487 a write is submit **plus** a read-back (embed + query), so a positional script
+    /// starves the read-back and every write then reports unconfirmed. `landed` is the record the
+    /// read-back finds when its `status_filter` matches; anything else in the store reads empty.
     #[cfg(feature = "live-transport")]
-    fn serve_scripted(responses: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    fn serve_by_route(
+        submit: String,
+        landed: Option<(&'static str, &'static str, &'static str)>,
+        queue: String,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        std::thread::spawn(move || {
-            for response in responses {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    break;
-                };
-                let request = read_full_request(&mut sock);
-                sink.lock().unwrap().push(request);
-                let _ = sock.write_all(response.as_bytes());
-                let _ = sock.flush();
-            }
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let request = read_full_request(&mut sock);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or_default()
+                .to_string();
+            let body = request_body(&request);
+            let answered = if path == jack_sage::SUBMIT_PATH {
+                submit.clone()
+            } else if path == jack_sage::EMBED_PATH {
+                http_json(r#"{"embedding":[0.1,0.2,0.3]}"#)
+            } else if path == jack_sage::HYBRID_PATH || path == jack_sage::QUERY_PATH {
+                let asked = body["status_filter"].as_str().unwrap_or_default();
+                match landed {
+                    Some((id, content, status)) if asked == status => http_json(
+                        &json!({
+                            "results": [{
+                                "memory_id": id, "content": content, "memory_type": "fact",
+                                "status": status, "confidence_score": 0.9
+                            }],
+                            "total_count": 1,
+                            "filtered": {}
+                        })
+                        .to_string(),
+                    ),
+                    _ => http_json(r#"{"results":[],"total_count":0,"filtered":{}}"#),
+                }
+            } else if path.starts_with(jack_sage::REVIEW_QUEUE_PATH) {
+                queue.clone()
+            } else {
+                http_json(r#"{"results":[],"total_count":0,"filtered":{}}"#)
+            };
+            sink.lock().unwrap().push(request);
+            let _ = sock.write_all(answered.as_bytes());
+            let _ = sock.flush();
         });
         (format!("http://127.0.0.1:{}", addr.port()), seen)
     }
@@ -2556,35 +2594,14 @@ mod tests {
     #[cfg(feature = "live-transport")]
     #[test]
     fn a_fact_committed_through_submit_comes_back_from_the_sage_recall_tool() {
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let fact = "a fact committed in an earlier session";
-        let submit = http_json(r#"{"status":"committed","committed":true}"#);
-        let embed = http_json(r#"{"embedding":[0.1,0.2,0.3]}"#);
-        let query = http_json(
-            &json!({
-                "results": [{
-                    "memory_id": "m1", "content": fact, "memory_type": "fact",
-                    "domain_tag": "d", "confidence_score": 0.9
-                }],
-                "total_count": 1,
-                "filtered": {"confidence_floor": 0.7, "hidden_by_confidence_floor": 0}
-            })
-            .to_string(),
+        // #487: the write reads back (embed + query) before it may be called done, and the recall
+        // then reuses those same routes — so the node must answer by ROUTE, not by position.
+        let (base, _seen) = serve_by_route(
+            http_json(r#"{"status":"committed","committed":true}"#),
+            Some(("m1", fact, jack_sage::OBSERVED_STATUS_FILTER)),
+            http_json(r#"{"gate":{"enabled":true},"items":[],"count":0}"#),
         );
-        std::thread::spawn(move || {
-            for body in [submit, embed, query] {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                read_full_request(&mut sock);
-                let _ = sock.write_all(body.as_bytes());
-                let _ = sock.flush();
-            }
-        });
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
         let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
@@ -2634,7 +2651,6 @@ mod tests {
     #[test]
     fn a_held_verdict_is_reported_as_held_with_its_probability() {
         let fact = "a fact the judge scored below its acceptance bar";
-        let submit = http_json(r#"{"status":"proposed","memory_id":"mem-held"}"#);
         let queue = http_json(
             &json!({
                 "gate": { "enabled": true, "judges": 1 },
@@ -2653,7 +2669,13 @@ mod tests {
             })
             .to_string(),
         );
-        let (base, seen) = serve_scripted(vec![submit, queue]);
+        // #487: the submit is now followed by a read-back (embed + query) that must SEE the record
+        // as `proposed`, or the write is reported unconfirmed and never reaches the gate count.
+        let (base, seen) = serve_by_route(
+            http_json(r#"{"status":"proposed","memory_id":"mem-held"}"#),
+            Some(("mem-held", fact, jack_sage::HELD_STATUS_FILTER)),
+            queue,
+        );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
         let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
@@ -2700,16 +2722,23 @@ mod tests {
         );
 
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "the sink makes exactly two calls: {seen:?}");
+        // #487: a write is submit + read-back, so count the calls by ROUTE — the submit is first,
+        // the operator queue read is last, and the read-back's embed/query sit between them.
+        let submits = seen
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/memory/submit "))
+            .count();
+        assert_eq!(submits, 1, "exactly one submit for this turn: {seen:?}");
         assert!(
             seen[0].starts_with("POST /v1/memory/submit "),
             "the commit is the first call: {}",
             seen[0]
         );
         assert!(
-            seen[1].starts_with("GET /v1/dashboard/memory/review-queue"),
-            "the verdict read is the node's own operator route: {}",
-            seen[1]
+            seen.last()
+                .expect("the sink makes calls")
+                .starts_with("GET /v1/dashboard/memory/review-queue"),
+            "the verdict read is the node's own operator route: {seen:?}"
         );
     }
 
@@ -2719,10 +2748,12 @@ mod tests {
     #[test]
     fn a_committed_write_still_reports_committed() {
         let fact = "a fact the judge accepted";
-        let submit = http_json(r#"{"status":"committed","memory_id":"mem-ok"}"#);
-        let queue =
-            http_json(&json!({ "gate": { "enabled": true }, "items": [], "count": 0 }).to_string());
-        let (base, _seen) = serve_scripted(vec![submit, queue]);
+        // #487: the read-back must find the record `committed`, or the write is unconfirmed.
+        let (base, _seen) = serve_by_route(
+            http_json(r#"{"status":"committed","memory_id":"mem-ok"}"#),
+            Some(("mem-ok", fact, jack_sage::OBSERVED_STATUS_FILTER)),
+            http_json(r#"{"gate":{"enabled":true},"items":[],"count":0}"#),
+        );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
         let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
@@ -3218,8 +3249,17 @@ mod tests {
     #[cfg(feature = "live-transport")]
     #[test]
     fn lifecycle_observations_never_reach_the_node() {
-        let ok = http_json(r#"{"memory_id":"m1","status":"committed","committed":true}"#);
-        let (endpoint, seen) = serve_scripted(vec![ok]);
+        // #487: the one genuine write is submit + read-back (embed + query); the two lifecycle
+        // records must still produce NO submit at all.
+        let (endpoint, seen) = serve_by_route(
+            http_json(r#"{"memory_id":"m1","status":"committed","committed":true}"#),
+            Some((
+                "m1",
+                "A genuine observation about the build",
+                jack_sage::OBSERVED_STATUS_FILTER,
+            )),
+            http_json(r#"{"gate":{"enabled":true},"items":[],"count":0}"#),
+        );
         let live = HttpSageTransport::new(observed_wire_config(&endpoint)).unwrap();
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
             "lifecycle-filter",
@@ -3257,12 +3297,18 @@ mod tests {
         MemorySink::write(&sink, &genuine).expect("a genuine observation must land");
 
         let seen = seen.lock().unwrap();
+        // #487: the genuine write is submit + read-back, so count submits by ROUTE; the two
+        // lifecycle records must contribute none at all.
+        let submits: Vec<_> = seen
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/memory/submit "))
+            .collect();
         assert_eq!(
-            seen.len(),
+            submits.len(),
             1,
             "only the genuine observation may submit, saw: {seen:?}"
         );
-        let body = request_body(&seen[0]);
+        let body = request_body(submits[0]);
         assert_eq!(body["content"], "A genuine observation about the build");
         assert_eq!(body["memory_type"], "observation");
     }
