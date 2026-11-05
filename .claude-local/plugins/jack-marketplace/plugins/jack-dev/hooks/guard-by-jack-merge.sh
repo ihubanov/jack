@@ -47,18 +47,39 @@ PY
 #   dreamteam%2Fjack          URL-encoded path (the #483 bypass)
 #   dreamteam/jack            unencoded path
 # `merge_trains/` is tolerated because merge-trains address the same MR.
+# The shell normalises the command BEFORE curl ever sees it: it removes quotes and
+# consumes backslashes. This guard reads raw text, so it must apply the same
+# normalisation or a caller walks around it with one character — `-X"PUT"` is `curl -X PUT`,
+# `dreamteam%2F\jack` is `dreamteam%2Fjack`. Every match below runs on this normalised
+# copy; anything that is not a shell-quote or a shell escape is left untouched.
+normalize() {
+  python3 - "$1" <<'PY'
+import sys
+s = sys.argv[1]
+out = []
+i = 0
+while i < len(s):
+    c = s[i]
+    if c == '\\' and i + 1 < len(s):
+        out.append(s[i + 1]); i += 2          # `<backslash>X` -> `X`
+    elif c in '"\'':
+        i += 1                               # a quote character disappears
+    else:
+        out.append(c); i += 1
+print(''.join(out))
+PY
+}
+
 parse() {
   python3 - "$1" <<'PY'
 import re, sys, urllib.parse
+# The command arrives already shell-normalised (see normalize()), so the ref holds no
+# quote or backslash characters at this point.
 cmd = sys.argv[1]
 m = re.search(r'/projects/(.+?)/(?:merge_trains/)?merge_requests/(\d+)', cmd)
 if not m:
     sys.exit(0)
 raw = m.group(1).strip('/')
-# Drop shell quote characters first: the shell removes them, so `dreamteam%2F"jack"`
-# requests `dreamteam%2Fjack`. Matching the literal quoted form would let a caller
-# walk a leading `deny` by quoting one character of the ref.
-raw = raw.replace('"', '').replace("'", '')
 decoded = urllib.parse.unquote(raw).strip('/').lower()
 # A `.git` suffix is tolerated — but ONLY that exact suffix. `rstrip('.git')` strips any
 # trailing run of the characters {.,g,i,t}, which turns `dreamteam/jackit` into
@@ -82,6 +103,26 @@ is_jack() { # decoded-ref
     */"$JACK_PROJECT_PATH") return 0 ;;   # any namespace prefix that still names it
   esac
   return 1
+}
+
+# Does a whole COMMAND name the Jack project, in any spelling? Used by the arms that have
+# no parsed ref to work from (an unpinnable MR id, unreadable labels). Shares the same
+# decode-and-compare as is_jack, so those arms cannot drift from the main one.
+refs_jack() { # command (already shell-normalised)
+  local cmd="$1" m
+  m="$(python3 - "$cmd" "$JACK_PROJECT_ID" "$JACK_PROJECT_PATH" <<'PY'
+import re, sys, urllib.parse
+cmd, pid, path = sys.argv[1], sys.argv[2], sys.argv[3]
+# Collect every /projects/<ref>/ occurrence, including a trailing-slash variant.
+for raw in re.findall(r'/projects/([^/]+?)(?=/|$)', cmd):
+    d = urllib.parse.unquote(raw).strip('/').lower()
+    if d.endswith('.git'):
+        d = d[:-4]
+    if d == pid or d == path or d.endswith('/' + path):
+        print(d); break
+PY
+)"
+  [ -n "$m" ]
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -147,6 +188,13 @@ STUB
   check "encoded, mixed case"   deny "$BYJACK" "curl -X PUT $API/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
   # The shell removes these quotes, so this requests the Jack MR and must be denied.
   check "encoded, quote-split"  deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  # The shell removes the quotes and consumes the backslash, so each of these requests the
+  # Jack MR. Matching raw text let every one of them through.
+  check "quoted verb, -X\"PUT\""  deny "$BYJACK" "curl -X\"PUT\" $API/projects/13/merge_requests/1152/merge"
+  check "quoted verb, --request=" deny "$BYJACK" "curl --request=PUT $API/projects/13/merge_requests/1152/merge"
+  check "quoted verb, -X 'PUT'"  deny "$BYJACK" "curl -X 'PUT' $API/projects/13/merge_requests/1152/merge"
+  check "backslash in ref"      deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\\jack/merge_requests/1152/merge"
+  check "no iid, encoded"       deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_requests/merge"
 
   # --- read-only GETs are allowed, in every spelling -------------------------
   check "GET numeric"           allow "$BYJACK" "curl $API/projects/13/merge_requests/1152"
@@ -182,33 +230,37 @@ except Exception:
 ' 2>/dev/null)"
 [ -n "$cmd" ] || exit 0
 
+# Every match below runs on the SHELL-NORMALISED command, not the raw text: the shell
+# removes quotes and consumes backslashes before curl sees the command, so a guard that
+# matched raw text would be walked around by `-X"PUT"` or `dreamteam%2F\jack`.
+norm="$(normalize "$cmd")"
+
 # --- Is this a GitLab MR merge / auto-merge mutation at all? -----------------
-case "$cmd" in
+case "$norm" in
   *merge_requests/*|*merge_trains*) : ;;
   *) exit 0 ;;
 esac
 
-# A mutation is a write verb in ANY spelling curl accepts. `--request=PUT` (the `=` form)
-# slipped through an earlier pattern that required whitespace after `--request`, which is the
-# same class of hole as #483: one spelling of the same call walking around the guard. The
-# alternatives cover `-X PUT`, `-XPUT`, `-X=PUT`, `--request PUT`, `--request=PUT`, and the
-# auto-merge arming form that needs no verb at all.
-if ! printf '%s' "$cmd" | grep -Eqi '(-X|--request)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH)|-X=?(PUT|POST|PATCH)|merge_when_pipeline_succeeds'; then
+# A mutation is a write verb in ANY spelling curl accepts. `--request=PUT` (the `=` form) and
+# `-X"PUT"` (the quoted form) each slipped through an earlier pattern, which is the same class
+# of hole as #483: one spelling of the same call walking around the guard. The alternatives
+# cover `-X PUT`, `-XPUT`, `-X=PUT`, `--request PUT`, `--request=PUT`, and the auto-merge
+# arming form that needs no verb at all.
+if ! printf '%s' "$norm" | grep -Eqi '(-X|--request)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH)|-X=?(PUT|POST|PATCH)|merge_when_pipeline_succeeds'; then
   exit 0
 fi
 
 # --- Resolve project reference + MR iid --------------------------------------
-parsed="$(parse "$cmd")"
+parsed="$(parse "$norm")"
 iid="$(printf '%s' "$parsed" | cut -f1)"
 ref="$(printf '%s' "$parsed" | cut -f2)"
 enc="$(printf '%s' "$parsed" | cut -f3)"
 
 if [ -z "$iid" ] || [ -z "$ref" ]; then
-  # A merge/merge-train mutation we cannot pin to an MR. Refuse only in the Jack
-  # project, and only when the call is not a read. The literal `projects/13/` test is
-  # kept alongside the normalised one so an unparseable spelling in project 13 still
-  # fails closed rather than slipping through.
-  if printf '%s' "$cmd" | grep -Eq "projects/($JACK_PROJECT_ID|$JACK_PROJECT_PATH)(/|%2F|%2f)"; then
+  # A merge/merge-train mutation we cannot pin to an MR. Refuse only in the Jack project.
+  # The test is normalised and decoded here too — matching the raw text left the encoded
+  # spelling outside the refuse arm, so a caller could drop the iid and be allowed.
+  if refs_jack "$norm"; then
     deny "by-jack guard: could not resolve the MR id from this merge/auto-merge call in the Jack project. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
   fi
   exit 0
