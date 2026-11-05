@@ -7135,7 +7135,9 @@ mod tests {
         agent.reseat_live_ask(&transcript, "sess-470-followup", true, &mut carried);
 
         assert!(
-            carried.last().is_some_and(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            carried
+                .last()
+                .is_some_and(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
             "the carried arm must still END on the ask (#434) — got {carried:#?}"
         );
         assert_eq!(
