@@ -3230,6 +3230,96 @@ mod tests {
         assert_eq!(body["memory_type"], "observation");
     }
 
+    /// #479 end-to-end: a **multi-step turn on the production sink** writes no task.
+    ///
+    /// The unit tests shape the records and the integration test drives a real `Agent` with a
+    /// recording sink; this closes the last seam by routing the same two-call turn through the
+    /// shipped [`SageMemorySink`] over a scratch [`jack_tasks::LocalTaskStore`]. Before !1130 the
+    /// turn minted a `MemoryKind::Task` "Multi-step turn completed" record, and the sink's task
+    /// arm created a `planned` row here — this test would have seen it. The store is the
+    /// product's own board (#436), so an empty board after a busy turn is the end-to-end witness.
+    #[cfg(feature = "live-transport")]
+    #[tokio::test]
+    async fn a_multi_step_turn_writes_no_task_to_the_local_store() {
+        use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+        use jack_core::{Agent, AgentConfig};
+        use jack_provider::{
+            ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition,
+        };
+
+        let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
+            "production-sink-no-task",
+        )));
+        let surface = SageSurface::wrap(CliTransport::with_store(
+            TransportMode::Staging(StagingTransport::default()),
+            Arc::clone(&store),
+        ));
+        let capture = MemoryCapture::new(
+            Arc::new(SageMemorySink {
+                surface: surface.clone(),
+            }),
+            jack_sage::observations_domain(),
+        );
+        // One user turn, two model calls: the model asks for a Read, clears it, then answers.
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "t1".into(),
+                        name: Some("Read".into()),
+                        arguments_json: json!({ "file_path": "/tmp/ops/release-gate.sh" })
+                            .to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "the gate rejects signature-less archives".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(stub),
+            AgentConfig {
+                session_id: Some("s479".to_string()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "Read".to_string(),
+                description: "read a file".to_string(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(StubToolRunner::returning("archive gate contents")),
+        )
+        .with_memory_capture(capture);
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "work out why the release gate rejects our archive".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("turn");
+        assert_eq!(
+            result.turns, 2,
+            "the turn must be multi-step for this witness"
+        );
+        let rows = store.list(None, None, None).expect("the board reads");
+        assert!(
+            rows.is_empty(),
+            "a multi-step turn must write no task, found {rows:?}"
+        );
+    }
+
     /// #436: with **no node** (Staging), the task board and its writes still work locally; the
     /// tools that genuinely need the node (`sage_reflect`/`sage_turn`) fail loudly.
     #[test]
