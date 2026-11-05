@@ -123,6 +123,25 @@ The test now requires each deny to name a real decision arm — the label rule, 
 or a computed ref — and never the could-not-read fallback. Verified by breaking the stub on purpose:
 22 cases go red instead of passing.
 
+### 3.5 A fourth pass found shapes the normalisation still did not model
+
+Draft 4's `-X PUT` was correct only for the spellings it happened to test. Four more shell facts
+were unmodelled, and all but one allowed a real merge:
+
+| call | why it was allowed | fix |
+|---|---|---|
+| `curl -X \<newline> PUT …/merge` | bash joins a **line continuation** before word splitting; left in, the verb test saw `-X` then a newline | `normalize()` removes `\\\n` |
+| `M=PUT; curl -X $M …/merge` | the verb is a **shell variable**; `normalize` never expanded it | `verb_computed()` → fail closed, same rule as a computed ref |
+| `curl -X PUT <other-URL> <jack-URL>` | only the **first** URL was analysed; curl acts on every one | every `merge_requests/<iid>` in the command is collected |
+| `glab mr merge 1152 --yes` | no `/projects/` URL at all — glab resolves the project from `-R` or the git remote | its own arm: deny unless an explicit non-Jack `-R` |
+| `# curl -X PUT …/merge` | a **comment** was analysed as code (false deny, plus a real label read) | `normalize()` strips a `#` that starts a word |
+
+Two consequences worth stating plainly. `glab mr merge` is a *real* merge shape in this tree
+(`crates/jack-core/src/dispatch.rs:1403` calls it one), so leaving it open would have left the most
+natural bypass in place. And the four unmodelled shapes were all in the **allow** direction, so a
+"the tests are green" reading of draft 4 was wrong four times over — which is the reason this page
+records what was *not* pinned rather than only what was.
+
 **One gate is provably redundant, and this is recorded rather than hidden.** Disabling the
 `is_merge` early exit changes no outcome, because `looks_write` is already derived from the same
 decoded analysis. It is kept as a cheap short-circuit, not claimed to be pinned by a test.
@@ -141,7 +160,7 @@ supervisor's instruction not to widen what the guard blocks.
 ## 5. The self-test, and the failures it must catch
 
 `--self-test` runs the **real script** with a stubbed `curl` and a throwaway `HOME`, so no network
-and no real token are used. Thirty-six cases: 26 deny, 10 allow. The conformance fixture is
+and no real token are used. Fifty-two cases: 35 deny, 17 allow. The conformance fixture is
 **generated from the guard's own case list** (`JACK_GUARD_DUMP`), so the fixture and the test cannot
 drift apart — hand-copying them had already produced a 32-vs-36 mismatch.
 
@@ -156,14 +175,18 @@ negative-controlled by mutating the guard in place:
 
 | mutant | expected | observed |
 |---|---|---|
-| restore the numeric-only regex (the live #483 defect) | the encoded-deny cases fail | 3 FAIL |
-| restore `rstrip('.git')` (the widening) | the lookalike allow cases fail | 4 FAIL |
-| drop quote-stripping / match raw text (`norm="$cmd"`) | the quote and backslash cases fail | 4 FAIL |
-| stop decoding the command (`dec = cmd.lower()`) | the encoded-endpoint cases fail | 2 FAIL |
-| remove the implied-verb test | the `-d`/`-F`/`--json` cases fail | 3 FAIL |
-| remove the computed-ref refusal | the `$P`/`$( )` cases fail | 2 FAIL |
-| make the label test `false` (inert guard) | every label deny fails | 22 FAIL |
-| break the stub so every label read errors | deny cases deny via the fallback, not the rule | 22 FAIL |
+| set `norm="$cmd"` (no normalisation at all) | the quote, backslash and encoded cases fail | 6 FAIL |
+| make the label rule inert | every label deny fails | 24 FAIL |
+| keep backslash-newline in `normalize()` | the split-verb case fails | 1 FAIL |
+| stop stripping comments | the commented-out case fails | 1 FAIL |
+| disable the `glab mr merge` arm | the four glab deny cases fail | 4 FAIL |
+| disable the computed-verb refusal | the two `$M` cases fail | 2 FAIL |
+| disable the co-targeted-Jack-MR check | the two-URL case fails | 1 FAIL |
+| break the stub so every label read errors | deny cases deny via the fallback, not the rule | see §3.4 |
+
+Every arm now has at least one case that goes red when it is removed. The `is_merge` early exit is
+deliberately absent: disabling it produces 0 failures because `looks_write` carries the same decoded
+analysis, so it is recorded as redundant rather than given a case that would pass either way.
 
 The `is_merge` early exit is **not** in this table: disabling it produces 0 failures because
 `looks_write` already carries the same decoded analysis. That is stated here rather than papered
