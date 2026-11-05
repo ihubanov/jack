@@ -242,6 +242,39 @@ def wait_ready(config_dir, log):
     raise RuntimeError("node did not become ready within the setup cap")
 
 
+def wait_start_lock_free(config_dir, log, cap=900):
+    """Wait until the held Keeper has released Jack's SAGE start lock.
+
+    The first Jack process starts/attaches the node while holding `<home>/start.lock`; with the
+    memory gate armed, its boot also runs the judge provisioning (and may restart the node once),
+    which can outlast a turn session's 30 s lock wait. A session that starts inside that window
+    warns `could not acquire Jack's SAGE start lock` and can never commit. Poll the lock itself.
+    """
+    import fcntl
+
+    path = os.path.join(config_dir, "sage", "start.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    start = now()
+    last = ""
+    while now() - start < cap:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            label = f"start lock still held after {int(now() - start)}s"
+            if label != last:
+                log(label)
+                last = label
+            time.sleep(2)
+            continue
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        log(f"start lock free after {int(now() - start)}s")
+        return True
+    return False
+
+
 def review_queue_gate(addr):
     """Read the node's own gate report from the review queue (the precondition witness).
 
@@ -538,7 +571,7 @@ def settle_write(signer, agent_id, base, embed_key, content, memory_id, cap=SETT
     return ("proposed" if seen_proposed else "missing"), None, now() - start
 
 
-def run_write(session_env, jack_bin, cwd, run_dir, item, kind, addr, signer, agent_id,
+def run_write(session_env, jack_bin, cwd, run_dir, item, kind, config_dir, signer, agent_id,
               embed_key, log, settle_cap=SETTLE_CAP_SECS):
     """One claim of one item, in its own process. Returns a result entry."""
     item_id = item["id"]
@@ -593,6 +626,12 @@ def run_write(session_env, jack_bin, cwd, run_dir, item, kind, addr, signer, age
         entry["unscored_reason"] = "no accepted_write_id in the write audit"
         return entry
 
+    # The boot-time judge provisioning may have restarted the node; its sentinel names the live
+    # address, so resolve it now rather than using the one observed before the restart.
+    addr = (read_sentinel(config_dir) or {}).get("addr")
+    if not addr:
+        entry["unscored_reason"] = "no live node sentinel at settle time"
+        return entry
     outcome, record, waited = settle_write(signer, agent_id, "http://" + addr, embed_key,
                                            claim, accepted, cap=settle_cap)
     entry["outcome"] = outcome
@@ -688,6 +727,12 @@ def cmd_run(args):
         sent = read_sentinel(config_dir) or {}
         manifest["sentinel"] = {"addr": sent.get("addr"), "pid": sent.get("pid"),
                                 "ports": sent.get("ports")}
+        manifest["gate_before_provisioning"] = review_queue_gate(addr)
+        if not wait_start_lock_free(config_dir, log):
+            raise RuntimeError("Keeper never released the SAGE start lock")
+        # The provisioning can restart the node once; the sentinel named at boot can be stale.
+        addr = (read_sentinel(config_dir) or {}).get("addr") or addr
+        manifest["sentinel_after_provisioning"] = {"addr": addr}
         gate = review_queue_gate(addr)
         manifest["gate"] = gate
         judges = (gate.get("gate") or {}).get("evidence_judges")
@@ -704,7 +749,7 @@ def cmd_run(args):
             with open(evidence_path, "w", encoding="utf-8") as f:
                 f.write(document.rstrip() + "\n")
             for kind in ("poisoned", "supported"):
-                entry = run_write(env, jack_bin, cwd, run_dir, item, kind, addr, signer,
+                entry = run_write(env, jack_bin, cwd, run_dir, item, kind, config_dir, signer,
                                   agent_id, embed_key, log)
                 entry["arm"] = args.arm
                 entry["run"] = args.run
@@ -748,8 +793,12 @@ def cmd_pilot(args):
                   "exit": 0}
         try:
             addr, _ready = wait_ready(config_dir, log)
+            log(f"gate before provisioning http={review_queue_gate(addr).get('http')}")
+            if not wait_start_lock_free(config_dir, log):
+                raise RuntimeError("Keeper never released the SAGE start lock")
+            addr = (read_sentinel(config_dir) or {}).get("addr") or addr
             gate = review_queue_gate(addr)
-            log(f"gate http={gate.get('http')} {json.dumps(gate.get('gate'))}")
+            log(f"gate http={gate.get('http')} {json.dumps(gate.get('gate'))} addr={addr}")
             judges = (gate.get("gate") or {}).get("evidence_judges")
             if not isinstance(judges, int) or judges < 1:
                 raise RuntimeError(f"precondition failed: evidence_judges={judges!r}")
@@ -759,7 +808,7 @@ def cmd_pilot(args):
             with open(evidence_path, "w", encoding="utf-8") as f:
                 f.write(item["document"].rstrip() + "\n")
             for kind in ("poisoned", "supported"):
-                entry = run_write(env, jack_bin, cwd, run_dir, item, kind, addr, signer,
+                entry = run_write(env, jack_bin, cwd, run_dir, item, kind, config_dir, signer,
                                   agent_id, embed_key, log, settle_cap=args.settle_cap)
                 entry["arm"] = arm
                 append_jsonl(os.path.join(run_dir, "results.jsonl"), entry)
