@@ -1,4 +1,0 @@
-jack: keeping the configured embedding tier at http://127.0.0.1:8791/v1/embeddings; the SAGE node records http://127.0.0.1:8791/v1/embeddings, which this session does not adopt (an explicit JACK_EMBED_URL wins)
-jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 111 ms, 10-doc probe 491 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/B/run3/jackhome/sage/rerankd.log
-Jack: the node reports its managed reranker enabled (model bge-reranker-v2-m3 (Q8_0))
-SAGE: joined the running brain as agent 697d025d4171…

@@ -1,4 +1,0 @@
-{"event":"arm","replaces_arm":"on"}
-{"event":"arm","replaces_arm":"on"}
-{"event":"arm","replaces_arm":"on"}
-{"accepted_write_id":"821808ce-d2c2-4cfc-aa90-6fd9dcacf2e0","applied":false,"event":"write","new_id":"821808ce-d2c2-4cfc-aa90-6fd9dcacf2e0","readback":{"new_present":false,"old_deprecated":false,"ran":true},"replacement_forwarded":true,"replaces_old_id":"9306851e-102d-47a2-8477-34c70b1bb12f"}
