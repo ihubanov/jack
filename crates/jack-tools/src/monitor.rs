@@ -877,10 +877,7 @@ mod tests {
     impl Capture {
         /// A snapshot of everything logged so far.
         fn lines(&self) -> Vec<String> {
-            self.0
-                .lock()
-                .map(|lines| lines.clone())
-                .unwrap_or_default()
+            self.0.lock().map(|lines| lines.clone()).unwrap_or_default()
         }
     }
 
@@ -1296,13 +1293,18 @@ mod tests {
                 &refused_ctx,
             )
             .await;
-        assert!(!refused.is_ok(), "an unwired Monitor must refuse: {refused:?}");
+        assert!(
+            !refused.is_ok(),
+            "an unwired Monitor must refuse: {refused:?}"
+        );
         let refused_lines = capture.lines();
         assert!(
-            refused_lines.iter().any(|line| line.contains("tool=Monitor")
-                && line.contains("refused=no-background-report-sink")
-                && line.contains("call_id=m-lifecycle-491")
-                && line.contains("cwd=")),
+            refused_lines
+                .iter()
+                .any(|line| line.contains("tool=Monitor")
+                    && line.contains("refused=no-background-report-sink")
+                    && line.contains("call_id=m-lifecycle-491")
+                    && line.contains("cwd=")),
             "the refusal must name its sink and its own call: {refused_lines:?}"
         );
 
