@@ -703,10 +703,9 @@ mod tests {
             text.contains("genuinely not work"),
             "a lead that cannot write a brief must be able to say so: {text}"
         );
-        assert!(
-            ARMED_INSPECTION_BUDGET < LEAD_NUDGE_BUDGET,
-            "the armed budget must fire inside the window the failing turns occupy"
-        );
+        // A compile-time invariant: the armed budget must fire inside the window the failing
+        // turns occupy, not at the much later point the standing lead reminder uses.
+        const { assert!(ARMED_INSPECTION_BUDGET < LEAD_NUDGE_BUDGET) };
     }
 
     /// #390: the armed lead never edits (handing off and editing are opposites), so a since-edit
