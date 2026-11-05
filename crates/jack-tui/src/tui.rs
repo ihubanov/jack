@@ -684,6 +684,13 @@ pub struct TuiUi<B: Backend> {
     /// Lets [`TuiUi::draw`] build and measure only the lines inside the viewport instead of
     /// re-wrapping the whole history every frame (T-20/T-22).
     line_heights: Mutex<Vec<u16>>,
+    /// #478: `(width, valid_prefix)` — how many **leading** entries of [`TuiUi::line_heights`] are
+    /// still correct at that width. The version key alone made every streaming delta a cache miss,
+    /// so each frame re-wrapped the entire conversation; that is the scaling term this bounds.
+    /// An append leaves every existing row valid (so the prefix stands), an in-flight re-render
+    /// leaves everything before the block it rewrites valid, and only an edit that can touch any
+    /// row resets it to zero.
+    heights_valid: Mutex<(u16, usize)>,
     /// The status line (turn / stop reason, for now).
     status: Mutex<String>,
     /// The active turn, if one is in flight (#12, T-09/T-32): `(turn_id, live metrics)`. `None`
@@ -754,6 +761,12 @@ pub struct TuiUi<B: Backend> {
     /// travels with it, and this counter is what makes that claim testable.
     #[cfg(test)]
     renders: AtomicU64,
+    /// #478: transcript lines re-wrapped since construction. This is the scaling half of the same
+    /// guard: the render counter above bounds the markdown work, this one bounds how much of the
+    /// conversation a single frame re-measures. A frame that reuses the cached prefix adds only the
+    /// lines that actually changed.
+    #[cfg(test)]
+    heights_measured: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -975,6 +988,7 @@ impl<B: Backend> TuiUi<B> {
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
             line_heights: Mutex::new(Vec::new()),
+            heights_valid: Mutex::new((0, 0)),
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
@@ -989,6 +1003,8 @@ impl<B: Backend> TuiUi<B> {
             frames_painted: AtomicU64::new(0),
             #[cfg(test)]
             renders: AtomicU64::new(0),
+            #[cfg(test)]
+            heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
@@ -1304,6 +1320,14 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn renders(&self) -> u64 {
         self.renders.load(Ordering::Relaxed)
+    }
+
+    /// #478: transcript lines re-wrapped since construction, for the height-cache guard. Bounds the
+    /// scaling term the render counter cannot see: how much of the conversation one frame
+    /// re-measures.
+    #[cfg(test)]
+    fn heights_measured(&self) -> u64 {
+        self.heights_measured.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -2236,13 +2260,13 @@ impl<B: Backend> TuiUi<B> {
             .lock()
             .unwrap()
             .push(Line::from(line.into()));
-        self.bump_transcript();
+        self.bump_transcript_append();
     }
 
     /// Append a styled line.
     fn push_styled(&self, spans: Vec<Span<'static>>) {
         self.transcript.lock().unwrap().push(Line::from(spans));
-        self.bump_transcript();
+        self.bump_transcript_append();
     }
 
     /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
@@ -2254,7 +2278,27 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// Invalidate the wrapped-height cache after a transcript edit (T-20/T-22).
+    ///
+    /// #478: the conservative form — it discards the whole cached table. Use
+    /// [`TuiUi::bump_transcript_from`] when the edit is known to have left the leading lines alone
+    /// and [`TuiUi::bump_transcript_append`] for a pure append, so a streaming frame re-wraps only
+    /// the suffix instead of the history.
     fn bump_transcript(&self) {
+        *self.transcript_version.lock().unwrap() += 1;
+        self.heights_valid.lock().unwrap().1 = 0;
+    }
+
+    /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
+    /// truncated back to `row` and re-extended from there, so the heights before `row` still hold.
+    fn bump_transcript_from(&self, row: usize) {
+        *self.transcript_version.lock().unwrap() += 1;
+        let mut valid = self.heights_valid.lock().unwrap();
+        valid.1 = valid.1.min(row);
+    }
+
+    /// #478: invalidate a pure append. Every row already measured is still correct, so the cached
+    /// prefix stands and the next frame wraps only the lines that were just added.
+    fn bump_transcript_append(&self) {
         *self.transcript_version.lock().unwrap() += 1;
     }
 
@@ -2345,12 +2389,15 @@ impl<B: Backend> TuiUi<B> {
             out.push(Line::from(spans));
         }
         let mut t = self.transcript.lock().unwrap();
+        // #478: the row the rewrite actually starts from — `start` when the block still exists,
+        // else the live tail (the truncate below is skipped, so the append happens there).
+        let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
         }
         t.extend(out);
         drop(t);
-        self.bump_transcript();
+        self.bump_transcript_from(from);
     }
 
     /// Seal the current assistant message block (#189). Any line that is **not** part of the
@@ -2394,13 +2441,16 @@ impl<B: Backend> TuiUi<B> {
         let start = *self.thinking_start.lock().unwrap();
         let n = lines.len();
         let mut t = self.transcript.lock().unwrap();
+        // #478: same rule as `render_assistant` — the prefix that survives is whatever the rewrite
+        // did not touch.
+        let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
         }
         t.extend(lines);
         drop(t);
         *self.thinking_len.lock().unwrap() = n;
-        self.bump_transcript();
+        self.bump_transcript_from(from);
     }
 
     /// Commit the live thinking block, if one is open (**T-24**), recording its transcript range so
@@ -3509,24 +3559,57 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
-    /// the pane width changed (T-20/T-22). A frame that arrives with no content change — a spinner
-    /// tick, a keystroke redraw — recomputes nothing, so the redraw cost no longer tracks the
-    /// conversation length.
+    /// the pane width changed (T-20/T-22).
+    ///
+    /// #478: a version bump alone used to mean a FULL rebuild, and every streaming delta bumps the
+    /// version — so during a turn this re-wrapped the entire conversation on every frame, the one
+    /// case where the history is longest and the frames are most frequent. It now reuses the
+    /// leading run of heights that [`TuiUi::bump_transcript_from`] /
+    /// [`TuiUi::bump_transcript_append`] proved untouched and re-wraps only the changed suffix, so
+    /// the per-frame cost tracks what changed rather than how long the conversation is.
     fn heights(&self, width: u16) -> Vec<u16> {
         let width = width.max(1);
         let version = *self.transcript_version.lock().unwrap();
         if *self.heights_key.lock().unwrap() == (version, width) {
             return self.line_heights.lock().unwrap().clone();
         }
-        // Rebuild outside any nested lock (each guard is released before the next is taken).
-        let transcript = self.transcript.lock().unwrap();
-        let mut heights: Vec<u16> = Vec::with_capacity(transcript.len());
-        for line in transcript.iter() {
-            heights.push(wrapped_height(line, width));
+        // Where the still-valid prefix ends, and how many rows there are. Each guard is taken and
+        // released on its own, matching the rest of this file's lock discipline — nothing here is
+        // ever nested inside the transcript guard.
+        let cached_len = self.line_heights.lock().unwrap().len();
+        let (valid_width, valid_prefix) = *self.heights_valid.lock().unwrap();
+        let len = self.transcript.lock().unwrap().len();
+        // Reuse the cached prefix only when it was measured at THIS width and still fits the
+        // transcript. Anything else (a resize, a wholesale edit) starts from zero.
+        let mut start = if valid_width == width {
+            valid_prefix.min(len)
+        } else {
+            0
+        };
+        // Defensive: a prefix the table cannot back is not reusable.
+        if cached_len < start {
+            start = 0;
         }
-        drop(transcript);
-        *self.line_heights.lock().unwrap() = heights.clone();
+        // Measure only the changed suffix, outside every lock.
+        let tail: Vec<u16> = {
+            let transcript = self.transcript.lock().unwrap();
+            transcript[start..]
+                .iter()
+                .map(|line| {
+                    #[cfg(test)]
+                    self.heights_measured.fetch_add(1, Ordering::Relaxed);
+                    wrapped_height(line, width)
+                })
+                .collect()
+        };
+        let heights = {
+            let mut heights = self.line_heights.lock().unwrap();
+            heights.truncate(start);
+            heights.extend(tail);
+            heights.clone()
+        };
         *self.heights_key.lock().unwrap() = (version, width);
+        *self.heights_valid.lock().unwrap() = (width, len);
         heights
     }
 
@@ -9735,6 +9818,144 @@ mod tests {
             ui.assistant_buf.lock().unwrap().len(),
             64,
             "the deferral must not drop a delta's text"
+        );
+    }
+
+    /// #478: a streaming frame must re-wrap only the lines that changed, not the history.
+    ///
+    /// The version key alone made every streaming delta a cache miss, because every delta bumps the
+    /// version — so the frames that arrive most often were the ones that re-measured the longest
+    /// transcript. That is the scaling term the render counter cannot see: it was flat in the delta
+    /// rate while staying linear in the conversation length. Reuse the proven-good prefix and this
+    /// burst re-wraps a handful of rows instead of the whole pane; make every bump a full
+    /// invalidation again and it re-wraps all of them.
+    #[tokio::test]
+    async fn a_streamed_delta_burst_re_wraps_only_the_changed_tail() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        for i in 0..60 {
+            ui.push_line(format!("prior line {i}"));
+        }
+        ui.draw();
+        let history = ui.transcript.lock().unwrap().len();
+        assert_eq!(history, 60);
+        assert!(
+            ui.heights_measured() >= 60,
+            "the first frame must measure the history once, measured {}",
+            ui.heights_measured()
+        );
+
+        // NO frame budget here: every delta paints, so every frame runs `heights()`. That is what
+        // makes this a gate on the CACHE rather than on the paint — the version bumps on every
+        // delta, so on the old code each of these frames re-wrapped the whole 60-line history.
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.heights_measured();
+        let deltas = 20;
+        for _ in 0..deltas {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let re_wrapped = ui.heights_measured() - before;
+        assert!(
+            ui.frames_painted() > 0,
+            "the deltas must have painted, or this is not testing the cache"
+        );
+        // A full rebuild every frame would be at least `deltas * history`; reusing the proven
+        // prefix makes it the size of the in-flight block (a row or two per frame). Half the
+        // full-rebuild cost is a wide margin that still fails loudly if the reuse is removed.
+        let full_rebuild_cost = (deltas as u64) * (history as u64);
+        assert!(
+            re_wrapped < full_rebuild_cost / 2,
+            "streaming frames must re-measure the changed tail, not the whole history: \
+             re-wrapped {re_wrapped} rows over {deltas} frames against a {history}-row history \
+             (a full rebuild would be {full_rebuild_cost})"
+        );
+        // ...and the cache must still be RIGHT: it agrees with a from-scratch measurement AT THE
+        // SAME WIDTH, so the reuse path (the one this test just drove) is what produced it. The
+        // first call establishes the width-80 table; the append then forces a reuse, and the second
+        // call must match a full rebuild rather than merely repeat a full rebuild.
+        let width = 80;
+        ui.heights(width);
+        ui.push_line("one more row after the burst");
+        let cached = ui.heights(width);
+        let fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            cached.len(),
+            ui.transcript.lock().unwrap().len(),
+            "the cached table must cover the whole transcript"
+        );
+        assert_eq!(
+            cached, fresh,
+            "the reused prefix plus the re-wrapped tail must equal a full rebuild"
+        );
+    }
+
+    /// #478: reusing the cached prefix must never change the answer, across appends, an in-place
+    /// block rewrite and a resize — the three ways the table is invalidated.
+    #[tokio::test]
+    async fn the_incremental_height_cache_equals_a_full_rebuild() {
+        let ui = TuiUi::new(TestBackend::new(40, 24));
+        for i in 0..30 {
+            ui.push_line(format!("line {i} {}", "word ".repeat(i % 7)));
+        }
+        let width = 40u16;
+        let first = ui.heights(width);
+        assert_eq!(first.len(), 30);
+
+        // Appends extend a populated cache rather than corrupting it — and the extended table must
+        // still equal a full rebuild, which is the property the reuse path has to preserve.
+        for i in 0..10 {
+            ui.push_line(format!("more {i} {}", "wrap ".repeat(i)));
+        }
+        let grown = ui.heights(width);
+        assert_eq!(grown.len(), ui.transcript.lock().unwrap().len());
+        let grown_fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            grown, grown_fresh,
+            "reusing the appended-to prefix must equal a full rebuild"
+        );
+
+        // A middle block rewritten in place (what `toggle_run`/`toggle_think` do).
+        ui.splice_block(5, 2, &[Line::from("rewritten a lot a lot a lot a lot a lot")]);
+        let rewritten = ui.heights(width);
+        let fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            rewritten, fresh,
+            "the incremental cache must equal a full rebuild after an in-place rewrite"
+        );
+
+        // A resize must not reuse heights measured at the old width.
+        let narrow = ui.heights(20);
+        let fresh_narrow: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, 20))
+            .collect();
+        assert_eq!(
+            narrow, fresh_narrow,
+            "a narrower pane must re-measure every row"
         );
     }
 
