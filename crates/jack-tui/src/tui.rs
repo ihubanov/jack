@@ -5081,10 +5081,9 @@ fn folded_history_label(older: usize) -> String {
     if older == 0 {
         return String::new();
     }
-    // The observed wording (claude-local `wB:p1` header): `10771 earlier messages — kept on disk,
-    // folded on the wire`. The em dash separates the count from where the messages went, and both
-    // halves matter — "kept on disk" says nothing was lost, "folded on the wire" says the model is
-    // not seeing it.
+    // Observed wording: `10771 earlier messages — kept on disk, folded on the wire`. The em dash
+    // separates the count from where the messages went, and both halves matter — "kept on disk"
+    // says nothing was lost, "folded on the wire" says the model is not seeing it.
     format!(" \u{b7} {older} earlier messages \u{2014} kept on disk, folded on the wire")
 }
 
