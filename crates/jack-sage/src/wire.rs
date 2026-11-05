@@ -1822,12 +1822,11 @@ impl HttpSageTransport {
                 ),
             });
         }
-        let body = serde_json::to_vec(&json!({ "evidence": text })).map_err(|e| {
-            SageError::Malformed {
+        let body =
+            serde_json::to_vec(&json!({ "evidence": text })).map_err(|e| SageError::Malformed {
                 tool: "sage_remember".into(),
                 detail: format!("#457: serialize evidence upload: {e}"),
-            }
-        })?;
+            })?;
         let url = format!("{}{EVIDENCE_PATH}", self.config.endpoint);
         // #344: sign the path the request line actually carries (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
@@ -4610,7 +4609,10 @@ mod egress_tests {
             assert!(evidence_enabled_from(Some(on)), "{on:?} should enable");
         }
         for off in ["", "0", "false", "no", "on"] {
-            assert!(!evidence_enabled_from(Some(off)), "{off:?} should not enable");
+            assert!(
+                !evidence_enabled_from(Some(off)),
+                "{off:?} should not enable"
+            );
         }
     }
 
@@ -4623,7 +4625,10 @@ mod egress_tests {
         let err = t.upload_evidence(&huge).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("refusing"), "{message}");
-        assert!(message.contains(&MAX_EVIDENCE_BYTES.to_string()), "{message}");
+        assert!(
+            message.contains(&MAX_EVIDENCE_BYTES.to_string()),
+            "{message}"
+        );
     }
 
     /// #457: a blank source is a caller error, not a silent no-op write.

@@ -2946,8 +2946,14 @@ mod tests {
             "source": path.to_string_lossy(),
         });
         let body = evidence_body(&input, true).unwrap().expect("a body");
-        assert!(body.contains("How established: the gate run was green"), "{body}");
-        assert!(body.contains("rated 40 kW"), "the source text rides along: {body}");
+        assert!(
+            body.contains("How established: the gate run was green"),
+            "{body}"
+        );
+        assert!(
+            body.contains("rated 40 kW"),
+            "the source text rides along: {body}"
+        );
 
         let missing = json!({
             "fact": "a fact",
