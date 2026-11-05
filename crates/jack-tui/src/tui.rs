@@ -10264,7 +10264,8 @@ mod tests {
         );
         let agents = ui.agent_rows.lock().unwrap();
         assert_eq!(
-            (*agents)[0].tools, 16,
+            (*agents)[0].tools,
+            16,
             "every child tool call must reach the row's count"
         );
         assert_eq!(
