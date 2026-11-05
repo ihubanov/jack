@@ -8709,6 +8709,12 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         !failed.contains("BOOM_ERR_LINE_3"),
         "only the first error lines stay visible; the remainder is behind the hint (#336):\n{failed}"
     );
+    // #360: what the preview hides is now NAMED, in the collapsed shape itself. The visible
+    // preview is two lines and one is hidden, so the row must read `… +1 lines below`.
+    assert!(
+        failed.contains("\u{2026} +1 lines below"),
+        "a failed block must say how many lines it still hides (#360):\n{failed}"
+    );
     // #358: the failed block no longer carries its own hint — the footer expand key is the one
     // place, and the block's preview lines are the visible evidence.
     assert!(

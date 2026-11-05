@@ -953,6 +953,19 @@ pub fn card_hint(hidden: usize, key: &str) -> String {
     format!("\u{2026} +{hidden} lines ({key} to expand)")
 }
 
+/// The remainder row under a **failed** card's preview (#360): how many output lines sit *below*
+/// the first [`card_error_preview`] lines that stay visible.
+///
+/// Deliberately not [`card_hint`]: that one names the whole output (`… +40 lines`), whereas a
+/// failure already shows its first lines, so its remainder is what is left *under* them. The
+/// distinction is what makes the number true — see #360 for the two-source mismatch this row
+/// replaces. Nor does it repeat the expand key: #358 advertises that once, in the footer, and a
+/// column of failed blocks must not bring back a per-row copy.
+#[must_use]
+pub fn card_remainder(hidden: usize) -> String {
+    format!("\u{2026} +{hidden} lines below")
+}
+
 /// The verb a run summary counts a tool under (#358): `read`, `search`, `edit`, … — the operator's
 /// own vocabulary, not the wire name. Unknown tools say `tool`, so nothing is mislabelled
 /// (the same rule [`card_summary`] follows for an unclassified call).
@@ -1577,6 +1590,30 @@ mod tests {
         );
         assert_eq!(failed, "$ false  \u{2718} exit 7 \u{b7} 1 lines");
         assert_eq!(failed_tone, Tone::Error);
+    }
+
+    /// #360: a failed block's remainder row names the lines UNDER the visible preview, and must
+    /// not bring back a per-row copy of the expand key that #358 moved to the footer.
+    #[test]
+    fn a_failed_card_remainder_names_what_the_preview_hides() {
+        assert_eq!(card_remainder(1), "\u{2026} +1 lines below");
+        assert_eq!(card_remainder(28), "\u{2026} +28 lines below");
+        assert!(
+            !card_remainder(3).contains("to expand"),
+            "#358: the expand key is advertised once, in the footer — not on a collapsed row"
+        );
+        // The header's tail and the remainder are different numbers on purpose: the header counts
+        // the outcome message, the remainder counts the truncated body. Here the header would say
+        // `1 lines` while four body lines exist and two are hidden — the #360 mismatch.
+        let hidden = card_error_preview("Exit code 7", "FIRST\nSECOND\nthird\nfourth\n", 2);
+        assert_eq!(hidden.len(), 2, "two preview lines stay visible");
+        assert_eq!(
+            card_line_count(&ToolOutcome::Error {
+                message: "Exit code 7".into(),
+            }),
+            1,
+            "the header tail counts the MESSAGE, so it cannot name the remainder"
+        );
     }
 
     /// #358: a result phrase rides BETWEEN the verdict and the pinned `· N lines` volume, so the
