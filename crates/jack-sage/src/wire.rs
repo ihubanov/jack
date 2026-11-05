@@ -2176,6 +2176,11 @@ impl HttpSageTransport {
 
     /// [`Self::submit`] with an explicit retry schedule (the unit tests pass `&[]` or zero-length
     /// delays so the fence logic is exercised without a real 2/4/6 s wait).
+    ///
+    /// Test-only since #487: every production write goes through [`Self::submit_audited`], which
+    /// reads the record back, so a production caller here would be a write that skips the
+    /// confirmation. Gated to the test build rather than left dead in the lib (`-D dead-code`).
+    #[cfg(test)]
     fn submit_with_schedule(
         &self,
         request: &RememberRequest,
