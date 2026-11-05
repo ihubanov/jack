@@ -1356,9 +1356,47 @@ impl Session {
             if pred(self) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(POLL_MS));
         }
         pred(self)
+    }
+
+    /// #442: wait for `pred` on a frame that has **stopped arriving**, then return its grid.
+    ///
+    /// [`wait_until`] answers a question about *part* of the screen and returns the instant that
+    /// part appears, which is sound for a gate grading one row and unsound for a gate that then
+    /// reads the REST of the same frame. ratatui diffs frame to frame (`Terminal::try_draw` →
+    /// `flush` → `swap_buffers`), so one logical paint reaches the pty as many small writes: a
+    /// table's top border and header row are flushed before the cells below them exist. A reader
+    /// that samples between two of those writes sees a frame that no single render ever produced.
+    ///
+    /// That is the #442 engine, and it explains the shape of the field evidence better than a
+    /// per-gate defect does: gate13 awaited `┌` (the table's FIRST glyph) and then asserted on the
+    /// body rows, and its failure grid is exactly the torn state — border and header painted,
+    /// `├────────` cut mid-row, the cells missing. gate70 computed click coordinates from a
+    /// snapshot taken while the pane was still moving, so the press addressed a row that the next
+    /// frame had shifted. Both were green on main and red only under concurrent-MR load, where the
+    /// writes arrive further apart: the flake rotates because WHICH gate samples a torn frame
+    /// depends on scheduling, not on which gate is broken.
+    ///
+    /// This waits for the caller's condition on the grid, and then for the grid to be byte-identical
+    /// across `FRAME_QUIET_MS`. The predicate and the returned bytes are the SAME sample: a
+    /// predicate that re-read the session would grade one frame and the caller would receive
+    /// another, so a write landing between the two would hand back the very pre-write frame this
+    /// helper exists to deny. Every call site grades grid text only, which is why the predicate
+    /// takes the snapshot rather than the session.
+    ///
+    /// On expiry it returns `None`, so a caller feeding `await_or_block!` keeps #244's ruling
+    /// unchanged: no assertion relaxed, no deadline widened, no `#[ignore]`, no retry. A frame that
+    /// legitimately never stops painting expires exactly as it does today instead of acquiring a
+    /// new red.
+    fn wait_settled<F: FnMut(&str) -> bool>(&self, pred: F) -> Option<String> {
+        wait_for_a_settled_frame(
+            PTY_DEADLINE_SECS,
+            Duration::from_millis(FRAME_QUIET_MS),
+            || self.grid_text(),
+            pred,
+        )
     }
 
     /// THE shared deadline for **every** wait in this suite (#209). A fixed tick count measures the
@@ -1375,7 +1413,6 @@ impl Session {
     /// a timeout must say so with an explicit `assert!` on the bool, as
     /// `wait_until_meets_or_expires` does.
     fn wait_until<F: FnMut(&Self) -> bool>(&self, pred: F) -> bool {
-        const PTY_DEADLINE_SECS: u64 = 60;
         self.wait_for(PTY_DEADLINE_SECS, pred)
     }
 
@@ -1405,6 +1442,62 @@ impl Drop for Session {
             libc::kill(self.pid, libc::SIGKILL);
             libc::close(self.master);
         }
+    }
+}
+
+/// The shared wait budget, in seconds, for EVERY wait in this suite (#209 / #442).
+///
+/// Wall-clock, sized against the slowest observed case on a contended runner — not the median. It
+/// is named rather than inlined so [`wait_until`] and [`Session::wait_settled`] cannot drift apart:
+/// a gate that awaits a settled frame is waiting on the same subject under the same budget.
+const PTY_DEADLINE_SECS: u64 = 60;
+
+/// The poll interval every wait in this suite uses.
+const POLL_MS: u64 = 25;
+
+/// How long the grid must stay **byte-identical** before a frame counts as settled (#442).
+///
+/// Sized against the write cadence, not against the machine: ratatui flushes a frame's diff and
+/// then the renderer's next write follows within milliseconds, so 200 ms of silence means the frame
+/// stopped arriving. It sits well inside [`PTY_DEADLINE_SECS`], so an unsettled frame costs a gate
+/// 200 ms, never a deadline.
+const FRAME_QUIET_MS: u64 = 200;
+
+/// Wait until `pred` holds of a frame that has stopped arriving, then yield that frame's bytes.
+///
+/// Pure — the clock and the snapshot source are parameters — so the settle logic is graded without
+/// a pty or a running binary. Returns `Some(frame)` on success and `None` on expiry, so a caller
+/// feeding [`await_or_block!`] keeps #244's "a blocked wait FAILS" ruling.
+///
+/// A frame counts as settled when the predicate holds AND the rendered bytes have been identical
+/// for `quiet`. The quiet timer is **reset by any change**, so a burst of frames cannot satisfy it
+/// by being sampled twice inside one gap between writes.
+fn wait_for_a_settled_frame<S, P>(
+    secs: u64,
+    quiet: Duration,
+    mut snapshot: S,
+    mut pred: P,
+) -> Option<String>
+where
+    S: FnMut() -> String,
+    P: FnMut(&str) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut last: Option<String> = None;
+    let mut unchanged_since = Instant::now();
+    loop {
+        let frame = snapshot();
+        if last.as_deref() != Some(frame.as_str()) {
+            last = Some(frame.clone());
+            unchanged_since = Instant::now();
+        }
+        if pred(&frame) && unchanged_since.elapsed() >= quiet {
+            return Some(frame);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
     }
 }
 
@@ -2211,13 +2304,23 @@ fn gate13_assistant_markdown_renders_a_table_as_aligned_columns() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    // The table's top-left corner must be drawn — the visible signal of a rendered table.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains('\u{250c}')), // ┌
-        "the markdown table was not rendered as a bordered table (#189); grid:\n{}",
-        sess.grid_text()
-    );
-    let grid = sess.grid_text();
+    // The table's top-left corner must be drawn — the visible signal of a rendered table. #442:
+    // this waits for the frame to SETTLE, not merely for `┌`. The corner is the first glyph of the
+    // table and the assertions below read the body rows and cells, which ratatui flushes in LATER
+    // writes of the same logical paint — awaiting only the corner is how this gate read a torn
+    // frame (top border and header present, `├────────` cut mid-row, no README.md) on a loaded
+    // runner while main stayed green. The assertions grade the SETTLED BYTES this wait returned,
+    // not a fresh read: a re-read would be a new sample of a frame that has moved on, which is the
+    // very race this gate is being fixed for.
+    let grid = match sess.wait_settled(|grid| grid.contains('\u{250c}')) {
+        Some(frame) => frame, // ┌
+        None => {
+            let torn = sess.grid_text();
+            fail_blocked(&format!(
+                "the markdown table was not rendered as a bordered table (#189); grid:\n{torn}"
+            ))
+        }
+    };
     // The RAW markdown source must not survive — an unrendered pipe row is the defect.
     assert!(
         !grid.contains("| File | Description |"),
@@ -3359,6 +3462,124 @@ fn wait_until_meets_or_expires() {
         "a blocked wait must FAIL the gate — returning from it reports green without measuring \
          anything, which is the defect #319 exists to stop"
     );
+}
+
+/// #442: a settled-frame wait must NOT accept a frame that is still arriving, and must not wait a
+/// millisecond longer than the silence requires.
+///
+/// The flake this gate exists for is invisible to a single sample: gate13 awaited the table's first
+/// glyph and then read the rows below it, which were still being written. So the arm that matters
+/// here is the TORN one — a frame whose predicate is already true while its bytes are still
+/// changing. A settle helper that returned on the first sample would pass every other assertion
+/// here and reproduce exactly the defect, which is why the torn arm is asserted on the CONTENT it
+/// returned, not merely on the elapsed time.
+///
+/// The gap between a frame's two writes must be SHORTER than the quiet window, and that is the
+/// helper's real precondition rather than a detail of this test: quiescence is detected by silence,
+/// so a frame whose next write is further away than `quiet` is indistinguishable from a finished
+/// one. `FRAME_QUIET_MS` is sized for the renderer's write cadence (milliseconds) with a wide
+/// margin; the arm below flips to the finished frame after a fixed number of SAMPLES, so the torn
+/// path is exercised on every machine rather than only on a fast one.
+///
+/// Deterministic: the byte source and the clock are both parameters of the helper, so no pty, no
+/// child process and no runner load are involved — revert the quiet requirement and this reds on
+/// the first assertion, whatever the machine is doing.
+#[test]
+fn a_settled_frame_wait_never_returns_a_frame_still_arriving() {
+    // The quiet window is a parameter of the helper, so this gate measures the LOGIC without
+    // spending the production window's wall-clock. The production value is asserted separately.
+    const TEST_QUIET_MS: u64 = 40;
+    /// Samples served as the TORN frame before the body rows appear. One is the minimum that
+    /// exercises the race; two leaves room for a poll iteration that lands twice inside one gap.
+    const TORN_SAMPLES: usize = 2;
+    const EXPIRY_PROBE_SECS: u64 = 2;
+
+    // TORN: the predicate is satisfied by the FIRST sample (the top border is up), and the body
+    // arrives after `TORN_SAMPLES` — inside the quiet window, so it is a frame still arriving and
+    // not yet a finished one. This is the gate13 shape.
+    //
+    // The switch happens on the SNAPSHOT COUNT, not on the clock: with a time-based switch a gate
+    // running on a stalled runner could take its first sample after the deadline and still pass,
+    // never exercising the torn path it exists to grade. Counting samples makes the first read torn
+    // on every machine.
+    let mut samples = 0usize;
+    let started = Instant::now();
+    let torn = wait_for_a_settled_frame(
+        EXPIRY_PROBE_SECS,
+        Duration::from_millis(TEST_QUIET_MS),
+        || {
+            samples += 1;
+            if samples > TORN_SAMPLES {
+                "┌───┐\n│ a │\n└───┘".to_string()
+            } else {
+                "┌───┐".to_string()
+            }
+        },
+        |frame| frame.contains('┌'),
+    )
+    .expect("the frame does settle, so the wait must find it");
+    assert!(
+        samples > TORN_SAMPLES,
+        "the torn path was never exercised — the first sample was already the finished frame"
+    );
+    assert_eq!(
+        torn, "┌───┐\n│ a │\n└───┘",
+        "the settled wait returned the TORN frame — the predicate was true on an early sample, \
+         which is exactly how gate13 read a table whose body rows had not been written yet (#442)"
+    );
+
+    // The quiet window is a floor, not a target: the call must take at least `quiet` (it cannot
+    // know the frame has stopped arriving sooner) and must not linger materially past it. The
+    // upper bound is generous on purpose — it catches a wait that polls to the deadline, and must
+    // not itself be a timing assertion that a loaded runner can trip.
+    assert!(
+        started.elapsed() >= Duration::from_millis(TEST_QUIET_MS),
+        "the wait returned before its quiet window had elapsed, so it never proved quiescence"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the wait lingered well past the frame settling: {:?}",
+        started.elapsed()
+    );
+
+    // STILL/EXPIRY: a frame that never satisfies the predicate expires to None, exactly as
+    // `wait_for` returns false — the caller keeps #244's "a blocked wait FAILS" ruling.
+    assert!(
+        wait_for_a_settled_frame(
+            EXPIRY_PROBE_SECS,
+            Duration::from_millis(TEST_QUIET_MS),
+            || "settled".to_string(),
+            |_| false,
+        )
+        .is_none(),
+        "a predicate that never holds must expire to None, never fabricate a frame"
+    );
+
+    // ALREADY SETTLED: a frame that is both matching and unchanging still costs the quiet window
+    // and then returns — no busy-wait to the deadline.
+    let started = Instant::now();
+    assert_eq!(
+        wait_for_a_settled_frame(
+            EXPIRY_PROBE_SECS,
+            Duration::from_millis(TEST_QUIET_MS),
+            || "settled".to_string(),
+            |frame| frame == "settled",
+        )
+        .as_deref(),
+        Some("settled")
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a settled frame must return on its quiet window, not the deadline: {:?}",
+        started.elapsed()
+    );
+
+    // The PRODUCTION quiet window must sit inside the shared deadline with room to spare: a settle
+    // that could consume the whole budget would turn a slow-but-correct frame into a red. Both
+    // operands are constants, so this is a `const` block — a plain `assert!` on constants trips
+    // `clippy::assertions_on_constants` under the `-D warnings` build, and a compile-time check
+    // makes the relationship a hard one rather than a test that has to run to notice.
+    const { assert!(FRAME_QUIET_MS * 4 <= PTY_DEADLINE_SECS * 1000) };
 }
 
 /// GATE 19 (#213) — an unknown slash command is answered by JACK and **never reaches the provider**.
@@ -8739,12 +8960,16 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     sess.send(b"again");
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("G70_ANSWER")),
-        "the second turn never completed (#358):\n{}",
-        sess.grid_text()
-    );
-    let collapsed = sess.grid_text();
+    // #442: ONE settled read serves both the fold assertions and the click geometry below. Reading
+    // the grid again for the click would sample a frame that can have moved since, and these
+    // assertions grade the same screen the press is aimed at — so they must be the same frame.
+    let collapsed = match sess.wait_settled(|grid| grid.contains("G70_ANSWER")) {
+        Some(frame) => frame,
+        None => {
+            let grid = sess.grid_text();
+            fail_blocked(&format!("the second turn never completed (#358):\n{grid}"))
+        }
+    };
     // The aggregate pill hides per-call headers, so `G70_ALPHA` can only be its RESULT row; the
     // solo call is a ONE-member run and its collapsed row IS its `$` header, so the command is
     // visible by design — only its result row is hidden.
@@ -8761,21 +8986,32 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
 
     // CLICK the aggregate pill: only that run opens. The reasoning pill and the solo call stay
     // folded, which is what makes this a per-row gate rather than a second Ctrl+O gate.
-    let pill_row = sess
-        .grid_rows()
+    //
+    // #442: `collapsed` is the SETTLED frame, and the row index below is read from it. These
+    // coordinates are absolute and the product resolves a press against the frame it has CURRENTLY
+    // painted — so a row index taken from a frame in which the transcript was still bottom-scrolling
+    // addresses whatever moved under it, and the click lands on nothing. That is why this gate's
+    // failure showed a complete, correct frame: the render was fine and the PRESS was aimed at a
+    // stale row.
+    let frame_rows: Vec<&str> = collapsed.lines().collect();
+    let pill_row = frame_rows
         .iter()
         .position(|line| line.contains("2 commands"))
-        .expect("the aggregate pill row");
-    let col = char_col(&sess.grid_rows()[pill_row], "2 commands").expect("the pill's column");
+        .expect("the aggregate pill row, in the settled frame");
+    let col = char_col(frame_rows[pill_row], "2 commands").expect("the pill's column");
     send_mouse(&sess, 0, col, pill_row as u16, true);
     std::thread::sleep(Duration::from_millis(120));
     send_mouse(&sess, 0, col, pill_row as u16, false);
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("G70_ALPHA")),
-        "a click on the pill did not expand that run (#358):\n{}",
-        sess.grid_text()
-    );
-    let clicked = sess.grid_text();
+    // The expansion must land AND the frame must settle before the "only this run opened" checks
+    // below: they assert ABSENCE for the runs the click did not name, and a torn frame could hide
+    // an expanded header that a later write of the same paint would have drawn (#442).
+    let clicked = match sess.wait_settled(|grid| grid.contains("G70_ALPHA")) {
+        Some(frame) => frame,
+        None => {
+            let grid = sess.grid_text();
+            fail_blocked(&format!("a click on the pill did not expand that run (#358):\n{grid}"))
+        }
+    };
     assert!(
         !clicked.contains("echo G70_ALPHA"),
         "the inline form must not bring back per-call headers (#358):\n{clicked}"
@@ -8791,14 +9027,30 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
         "the click expanded the solo run it did not name (#358):\n{clicked}"
     );
 
-    // A second click on the same row collapses it again. The row is re-found rather than reused:
-    // the expansion spliced rows in BELOW the pill, so the pane may have shifted it.
-    let again = sess
-        .grid_rows()
+    // A second click on the same row collapses it again. The row is re-found in a SETTLED frame
+    // rather than reused: the expansion spliced rows in BELOW the pill, so the pane shifted it, and
+    // a row index read from a still-arriving frame aims the press at a row that has already moved
+    // (#442) — the same defect as the first click, one frame later. The condition is the expansion
+    // having LANDED plus the pill still being on screen: `clicked` already proves the former, but a
+    // predicate that merely re-tested `2 commands` would already hold before the wait started and so
+    // would prove nothing about the frame it returned.
+    let expanded = match sess.wait_settled(|grid| {
+        grid.contains("G70_ALPHA") && grid.contains("2 commands")
+    }) {
+        Some(frame) => frame,
+        None => {
+            let grid = sess.grid_text();
+            fail_blocked(&format!(
+                "the expanded run's summary row never settled (#358):\n{grid}"
+            ))
+        }
+    };
+    let rows: Vec<&str> = expanded.lines().collect();
+    let again = rows
         .iter()
         .position(|line| line.contains("2 commands"))
-        .expect("the expanded run's summary row");
-    let col = char_col(&sess.grid_rows()[again], "2 commands").expect("the pill's column");
+        .expect("the expanded run's summary row, in the settled frame");
+    let col = char_col(rows[again], "2 commands").expect("the pill's column");
     send_mouse(&sess, 0, col, again as u16, true);
     std::thread::sleep(Duration::from_millis(120));
     send_mouse(&sess, 0, col, again as u16, false);
