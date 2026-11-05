@@ -512,6 +512,15 @@ struct ToolMember {
     body: Vec<Line<'static>>,
     /// The first error lines that stay visible while the run is collapsed (#336).
     error_preview: Vec<Line<'static>>,
+    /// The failed call's remainder row — `… +N lines below`, `N` being the output lines under the
+    /// preview (#360). `None` for a success and for a failure whose whole output fits in the
+    /// preview: there is no remainder to name.
+    ///
+    /// It lives on the member rather than in the header because the truncation happens *here*, in
+    /// the collapsed shape — and because the header's `· N lines` tail is a different number
+    /// (`card_line_count` of the outcome), which #360 measured at 1 against a real remainder of 3.
+    /// The expand key is not repeated here: #358 advertises it once, in the footer.
+    remainder: Option<Line<'static>>,
     /// The tool's name (`Read`, `Bash`, …) — the run summary counts verbs by it.
     name: String,
     /// Whether the call failed — the summary's `· 1 failed`.
@@ -2988,6 +2997,29 @@ impl<B: Backend> TuiUi<B> {
         // advertised ONCE in the footer ([`Keymap::composer_hints`]), so a column of collapsed
         // blocks no longer repeats it. The hidden count still rides the header's `· N lines` tail
         // (the #319 contract the `tui-parity` U6 arm measures).
+        //
+        // #360: for a FAILURE that tail is the wrong number — it counts the outcome message
+        // (`Exit code 7` = 1), not the live stderr the block actually truncates — so the remainder
+        // is named here instead, in the collapsed shape where the truncation happens.
+        //
+        // `error_preview.is_empty()` is the guard that keeps a success unchanged: only a failure
+        // fills it, so a success keeps its own `· N lines` tail and gains no remainder row (the
+        // #319 shape the `tui-parity` U6 arm measures).
+        let remainder = if error_preview.is_empty() {
+            None
+        } else {
+            let hidden = body.len().saturating_sub(error_preview.len());
+            (hidden > 0).then(|| {
+                Line::from(Span::styled(
+                    format!(
+                        "{}{}",
+                        tool_render::TOOL_RESULT,
+                        tool_render::card_remainder(hidden)
+                    ),
+                    style(Tone::Dim),
+                ))
+            })
+        };
         let mut preview_rows: Vec<Line<'static>> = Vec::new();
         for line in &error_preview {
             preview_rows.push(Line::from(Span::styled(
@@ -3006,6 +3038,7 @@ impl<B: Backend> TuiUi<B> {
             header,
             body: body_rows,
             error_preview: preview_rows,
+            remainder,
             name: tool.clone().unwrap_or_default(),
             failed: matches!(outcome, crate::ToolOutcome::Error { .. }),
             elapsed,
@@ -5162,7 +5195,8 @@ fn thinking_covering(blocks: &[ThinkingBlock], gap: std::ops::Range<usize>) -> O
 }
 
 /// The **collapsed** rows of a tool run (#358): a single summary row, plus the first error lines
-/// of every failed member — the #336 rule that a failure explains itself without expanding.
+/// of every failed member — the #336 rule that a failure explains itself without expanding — and,
+/// under those lines, the row naming how much of the failure's output they still hide (#360).
 fn run_collapsed(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let summary = if members.len() == 1 {
         members[0].header.clone()
@@ -5177,6 +5211,9 @@ fn run_collapsed(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![summary];
     for member in members.iter().filter(|m| m.failed) {
         out.extend(member.error_preview.iter().cloned());
+        // #360: the failed block names what its preview still hides, directly under the preview
+        // and above the next row — the count belongs to the truncation, not to the call row.
+        out.extend(member.remainder.iter().cloned());
     }
     out
 }
@@ -6768,17 +6805,15 @@ mod tests {
             !text.contains("hidden_third"),
             "only the first error lines stay visible; the rest is behind the hint: \n{text}"
         );
-        // KNOWN GAP (issue #360): #358 retired the per-row `… +1 lines (^O to expand)` hint, and
-        // the header's `· N lines` tail is NOT a replacement. For a failed call the two numbers
-        // come from different sources at main 25ee401b: the header counts the outcome MESSAGE
-        // (`card_line_count` -> `card_output` returns `message` for `Error`), while the collapsed
-        // block's `hidden` counts `body.len() - error_preview.len()`, i.e. live stderr. Here that
-        // renders 1 (`Exit code 7`) against an actual remainder of 3, so the hidden lines are
-        // named nowhere. Declared, not asserted: the visibility rule above is what #336 requires,
-        // and a count that happens to match in some fixture would be a coincidence, not a
-        // contract. The fix belongs in #358's replacement collapsed shape (that is where the
-        // truncation now happens); re-sourcing the call row's count would change a `tui-parity`
-        // U6 pinned shape. See #360 and !816.
+        // #360: the remainder is now NAMED, under the preview, in the collapsed shape where the
+        // truncation happens. One line stays visible and one is hidden, so the row must read
+        // `… +1 lines below`. Read from `body.len() - error_preview.len()` — never from the
+        // header's tail, which counts the outcome MESSAGE (`Exit code 7` = 1).
+        assert!(
+            text.contains("\u{2026} +1 lines below"),
+            "a failed block must name how many lines it still hides (#360): \n{text}"
+        );
+        // #358 still holds: the expand key is advertised once, in the footer, not per row.
         assert!(
             !text.contains("to expand"),
             "a collapsed block no longer repeats the expand key (#358): \n{text}"
