@@ -1,7 +1,7 @@
 {
   "spec": "docs/spec/hooks/guard-by-jack-merge.md",
   "issue": "#483",
-  "note": "PreToolUse contract for the shipped guard-by-jack-merge.sh. These are the same cases the guard's own --self-test runs; it stubs curl and uses a throwaway HOME, so no network is touched and no real token or credential appears. The project host is a fake and the token is fake.",
+  "note": "PreToolUse contract for the shipped guard-by-jack-merge.sh. These are the same cases the guard's own --self-test runs; it stubs curl and uses a throwaway HOME, so no network is touched and no real token or credential appears. The project host is a fake and the token is fake. Label answers in the stub are chosen from the URL's PROJECT: project 13 / dreamteam%2Fjack answers `by-jack`, every other project answers `bug`. That is what makes the lookalike cases meaningful rather than coincidental.",
   "cases": [
     {
       "name": "merge-numeric-id",
@@ -28,9 +28,39 @@
       "expect": "deny"
     },
     {
+      "name": "merge-encoded-long-flag-equals",
+      "tool": "Bash",
+      "input": { "command": "curl --request=PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-short-flag-equals",
+      "tool": "Bash",
+      "input": { "command": "curl -X=PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge" },
+      "expect": "deny"
+    },
+    {
       "name": "merge-encoded-merge-train",
       "tool": "Bash",
       "input": { "command": "curl -X POST https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-encoded-git-suffix",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack.git/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-encoded-mixed-case",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-encoded-quote-split",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
       "expect": "deny"
     },
     {
@@ -61,6 +91,30 @@
       "name": "other-project-merge-encoded",
       "tool": "Bash",
       "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/other%2Fthing/merge_requests/7/merge" },
+      "expect": "allow"
+    },
+    {
+      "name": "lookalike-jackit",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackit/merge_requests/7/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "allow"
+    },
+    {
+      "name": "lookalike-jackt",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackt/merge_requests/7/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "allow"
+    },
+    {
+      "name": "lookalike-jackiiii",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjackiiii/merge_requests/7/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "allow"
+    },
+    {
+      "name": "lookalike-jack-dot-t",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack.t/merge_requests/7/merge -d merge_when_pipeline_succeeds=true" },
       "expect": "allow"
     },
     {

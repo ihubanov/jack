@@ -49,27 +49,60 @@ MR rather than a project the API would reject.
 Normalisation happens *before* every decision that depends on the project — the fail-closed arms
 included. A guard normalising in one branch and not another would just move the hole.
 
+### 3.1 Two defects the first draft shipped, found by adversarial review
+
+The first version of this fix passed its own self-test and was still wrong. Both defects are
+recorded here because they are the failure modes of "normalise the ref", not incidental slips.
+
+**`rstrip('.git')` widens the guard to other projects.** `rstrip` takes a character *set*, not a
+suffix, so it strips any trailing run of `{., g, i, t}`: `dreamteam/jackit` → `dreamteam/jack`,
+and likewise `jackt`, `jackiiii`, `jack.t`. The guard then treated an unrelated project as Jack and
+read **project 13's MR of the same number** — a false deny on another team's MR, which is exactly
+the widening this issue was told not to introduce. The fix is an explicit `endswith('.git')` check
+so only that suffix is removed.
+
+**`--request=PUT` walked around the mutation detector.** The write-verb test required whitespace
+after `--request`, so the `=` form matched nothing and the guard exited before parsing. Same class
+as #483 itself: one spelling of the same call, outside the guard. `-X=PUT`, `--request=PUT` and
+the space forms are all matched now.
+
+**Quoting inside the ref** (`projects/dreamteam%2F"jack"/…`) also slipped through, because the
+guard matched the literal characters while the shell removes the quotes and requests the Jack
+project. Quote characters are stripped from the ref before decoding.
+
 ## 4. What is allowed, and what is deliberately not widened
 
 Read-only GETs remain allowed in every spelling (`curl …/projects/dreamteam%2Fjack/merge_requests/1152`),
 because the guard's purpose is to stop a MUTATION, not to stop information. A merge call against a
 different project is also allowed: this guard protects the Jack project, and widening it to every
-project would break unrelated work for no security gain. #483 notes that the guard denies *every*
-MR PUT/POST (undraft, pipeline run) rather than only merges; that breadth is unchanged here, by the
+project would break unrelated work for no security gain. A project whose name merely *shares a
+prefix* with the Jack project (`jackit`, `jackt`, `jackiiii`, `jack.t`) is a different project and is
+allowed — §3.1 is how that was got wrong. #483 notes that the guard denies *every* MR PUT/POST
+(undraft, pipeline run) rather than only merges; that breadth is unchanged here, by the
 supervisor's instruction not to widen what the guard blocks.
 
-## 5. The self-test, and the two failures it must catch
+## 5. The self-test, and the failures it must catch
 
 `--self-test` runs the **real script** with a stubbed `curl` and a throwaway `HOME`, so no network
-and no real token are used. Eleven cases: 5 deny, 6 allow.
+and no real token are used. Twenty cases: 10 deny, 10 allow.
+
+The stub answers labels from the URL's **project** (project 13 / `dreamteam%2Fjack` answers
+`by-jack`, every other project answers `bug`), not from the MR number. That detail is what makes
+the lookalike cases load-bearing: an earlier stub returned the same labels for every URL, so the
+`jackit` case passed even when normalisation collapsed it onto `jack` — the test was green and the
+widening was live.
 
 A check that has only ever been seen to pass is a claim, not a gate, so the cases were
 negative-controlled by mutating the guard in place:
 
 | mutant | expected | observed |
 |---|---|---|
-| restore the numeric-only regex (the live defect) | the 3 encoded-deny cases fail | 3 FAIL — encoded, `--request`, merge-trains all `allow` |
-| make the label test unconditional (over-broad) | the 2 other-project allow cases fail | 2 FAIL — `projects/99` and `projects/other%2Fthing` denied |
+| restore the numeric-only regex (the live #483 defect) | the encoded-deny cases fail | 3 FAIL — encoded, `--request`, merge-trains all `allow` |
+| restore `rstrip('.git')` (the widening) | the lookalike allow cases fail | 4 FAIL — `jackit`/`jackt`/`jackiiii`/`jack.t` denied, each naming project 13 as the label-read URL |
+| drop the quote-stripping | the quote-split deny case fails | 1 FAIL — allowed, reading `dreamteam%2F%22jack%22` |
+| make the label test unconditional (over-broad) | the other-project allow cases fail | 2 FAIL — `projects/99` and `projects/other%2Fthing` denied |
+| make the label test `false` (inert guard) | every deny case fails | 10 FAIL |
 
-The first mutant is the #483 bug reproduced through the test; the second proves the test also
-forbids *widening*, which is the failure mode a careless "fix" for this issue would introduce.
+The first mutant is the #483 bug reproduced through the test; the second is the widening a careless
+"normalise it" introduces; the last proves the test cannot pass with the guard doing nothing.
+

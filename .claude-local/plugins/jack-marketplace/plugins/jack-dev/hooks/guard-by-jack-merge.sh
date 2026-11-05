@@ -55,7 +55,18 @@ m = re.search(r'/projects/(.+?)/(?:merge_trains/)?merge_requests/(\d+)', cmd)
 if not m:
     sys.exit(0)
 raw = m.group(1).strip('/')
-decoded = urllib.parse.unquote(raw).strip('/').rstrip('.git').lower()
+# Drop shell quote characters first: the shell removes them, so `dreamteam%2F"jack"`
+# requests `dreamteam%2Fjack`. Matching the literal quoted form would let a caller
+# walk a leading `deny` by quoting one character of the ref.
+raw = raw.replace('"', '').replace("'", '')
+decoded = urllib.parse.unquote(raw).strip('/').lower()
+# A `.git` suffix is tolerated — but ONLY that exact suffix. `rstrip('.git')` strips any
+# trailing run of the characters {.,g,i,t}, which turns `dreamteam/jackit` into
+# `dreamteam/jack`: the guard would then read project 13's MR of that number and decide
+# on the wrong MR's labels (a false deny for an unrelated project, which is the widening
+# this issue must not introduce). removesuffix removes the suffix or nothing.
+if decoded.endswith('.git'):
+    decoded = decoded[:-4]
 enc = urllib.parse.quote(decoded, safe='')
 print("%s\t%s\t%s" % (m.group(2), decoded, enc))
 PY
@@ -81,13 +92,25 @@ if [ "${1:-}" = "--self-test" ]; then
   # host is a placeholder, because `curl` below is a stub that never leaves the box.
   printf 'https://lane:%s@%s\n' "faketoken" "gl-dcnf-rwn.example" > "$TMP/home/.git-credentials"
   chmod 600 "$TMP/home/.git-credentials"
-  # Stub curl: serves the MR-label GET from a fixture file, refuses anything else.
+  # Stub curl: serves the MR-label GET from a fixture file, and records the URL it was
+  # asked for. Label answers are chosen from the URL's PROJECT, not from the MR number:
+  # project 13 / dreamteam%2Fjack is the `by-jack` MR, every other project is not. That
+  # makes the lookalike cases load-bearing — if normalisation collapses `jackit` onto
+  # `jack`, the guard reads project 13 and sees `by-jack`, so the case goes red instead
+  # of passing on a coincidence.
   cat > "$TMP/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 url=""
 for a in "$@"; do case "$a" in http://*|https://*) url="$a" ;; esac; done
+printf '%s\n' "$url" >> "$STUB_LOG"
 case "$url" in
-  */api/v4/projects/*/merge_requests/*) cat "$STUB_MR_JSON"; exit 0 ;;
+  */api/v4/projects/*/merge_requests/*)
+    case "$url" in
+      */projects/13/*|*/projects/dreamteam%2Fjack/*|*/projects/dreamteam/jack/*)
+        echo '{"iid":1152,"labels":["by-jack"],"state":"opened"}'; exit 0 ;;
+      *)
+        echo '{"iid":7,"labels":["bug"],"state":"opened"}'; exit 0 ;;
+    esac ;;
 esac
 echo '{"message":"stub curl: unexpected call"}' >&2; exit 1
 STUB
@@ -96,13 +119,15 @@ STUB
   check() { # name expect mr_json command
     local name="$1" expect="$2" mrjson="$3" cmd="$4" out got
     printf '%s' "$mrjson" > "$TMP/mr.json"
+    : > "$TMP/curl.log"
     out="$( printf '%s' "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$cmd")}}" \
-            | HOME="$TMP/home" PATH="$TMP/bin:$PATH" STUB_MR_JSON="$TMP/mr.json" bash "$HERE/guard-by-jack-merge.sh" 2>/dev/null || true )"
+            | HOME="$TMP/home" PATH="$TMP/bin:$PATH" STUB_MR_JSON="$TMP/mr.json" STUB_LOG="$TMP/curl.log" \
+              bash "$HERE/guard-by-jack-merge.sh" 2>/dev/null || true )"
     if printf '%s' "$out" | grep -q '"permissionDecision": "deny"'; then got=deny; else got=allow; fi
     if [ "$got" = "$expect" ]; then
       echo "ok:   $name -> $got"
     else
-      echo "FAIL: $name -> $got (expected $expect); output: ${out:-<empty>}" >&2
+      echo "FAIL: $name -> $got (expected $expect); output: ${out:-<empty>}; label-read URL: $(cat "$TMP/curl.log" 2>/dev/null | tr '\n' ' ')" >&2
       fails=$((fails+1))
     fi
   }
@@ -115,7 +140,13 @@ STUB
   check "URL-encoded path"      deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
   check "unencoded path"        deny "$BYJACK" "curl -X PUT $API/projects/dreamteam/jack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
   check "encoded, --request"    deny "$BYJACK" "curl --request POST $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  check "encoded, --request="   deny "$BYJACK" "curl --request=PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  check "encoded, -X=PUT"       deny "$BYJACK" "curl -X=PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
   check "encoded, merge-trains" deny "$BYJACK" "curl -X POST $API/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge"
+  check "encoded, .git suffix"  deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack.git/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "encoded, mixed case"   deny "$BYJACK" "curl -X PUT $API/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  # The shell removes these quotes, so this requests the Jack MR and must be denied.
+  check "encoded, quote-split"  deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
 
   # --- read-only GETs are allowed, in every spelling -------------------------
   check "GET numeric"           allow "$BYJACK" "curl $API/projects/13/merge_requests/1152"
@@ -125,6 +156,12 @@ STUB
   # --- nothing else is widened ----------------------------------------------
   check "other project, merge"  allow "$PLAIN"  "curl -X PUT $API/projects/99/merge_requests/7/merge"
   check "other project, enc"    allow "$PLAIN"  "curl -X PUT $API/projects/other%2Fthing/merge_requests/7/merge"
+  # A project whose name merely SHARES a prefix with the Jack project is not the Jack
+  # project. `rstrip('.git')` used to collapse all of these onto `dreamteam/jack` and then
+  # read project 13's MR of the same number — a false deny for an unrelated project.
+  for lookalike in jackit jackt jackiiii jack.t; do
+    check "lookalike: $lookalike" allow "$PLAIN" "curl -X PUT $API/projects/dreamteam%2F$lookalike/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+  done
   check "unrelated command"     allow "$BYJACK" "git status --short"
 
   if [ "$fails" -ne 0 ]; then
@@ -151,7 +188,12 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 
-if ! printf '%s' "$cmd" | grep -Eq '(-X|--request)[[:space:]]*-?(PUT|POST)|-X(PUT|POST)|merge_when_pipeline_succeeds'; then
+# A mutation is a write verb in ANY spelling curl accepts. `--request=PUT` (the `=` form)
+# slipped through an earlier pattern that required whitespace after `--request`, which is the
+# same class of hole as #483: one spelling of the same call walking around the guard. The
+# alternatives cover `-X PUT`, `-XPUT`, `-X=PUT`, `--request PUT`, `--request=PUT`, and the
+# auto-merge arming form that needs no verb at all.
+if ! printf '%s' "$cmd" | grep -Eqi '(-X|--request)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH)|-X=?(PUT|POST|PATCH)|merge_when_pipeline_succeeds'; then
   exit 0
 fi
 
