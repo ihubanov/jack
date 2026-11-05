@@ -550,6 +550,55 @@ impl ChildAgentFactory for ChildFactory {
     }
 }
 
+/// Every checkout of the git repository `root` belongs to, including its primary checkout (#492).
+///
+/// One worktree per task is the lane workflow, and a task worktree is usually a *sibling* of the
+/// launch directory (`jack-wt/490-wake` beside `jack-wt/jack-trial`). The read-side scope gate
+/// ([`jack_tools::ToolContext::permits_read`]) refuses those siblings, yet `Bash` reaches them
+/// unguarded — so the refusal only pushed edits onto a path with no diff preview and no edit
+/// tracking. The repository's own worktree family is the defensible widening: `git worktree list`
+/// names the checkouts of *this* repository, not an arbitrary path, so scope stays a boundary
+/// around one project rather than around the filesystem.
+///
+/// Fails **closed**: a directory that is not a repository, a missing `git`, or any non-zero exit
+/// yields an empty vec. A failed probe must never widen scope.
+pub(crate) fn worktree_family(root: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        // A stale registration (a checkout whose directory is gone) is not a place to read, and
+        // a path already in the set is the same root reached through a symlink or a relative
+        // spelling — canonicalise before comparing so the cell holds one entry per checkout.
+        if !path.exists() || roots.iter().any(|seen| same_location(seen, &path)) {
+            continue;
+        }
+        roots.push(path);
+    }
+    roots
+}
+
+/// Whether two paths name the same location: canonicalised where possible, so a symlinked temp
+/// directory dedups against its target; falls back to the raw comparison when the path is gone.
+fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
 /// A git worktree owned by one spawned child (#397), or by the interactive session itself (#431).
 ///
 /// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
@@ -1666,6 +1715,65 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #492: the scope widening is the repository's worktree family — every checkout
+    /// `git worktree list` names, primary and siblings — and it fails CLOSED outside a
+    /// repository, so a failed probe can never widen scope.
+    #[test]
+    fn worktree_family_is_the_repository_checkouts_and_fails_closed() {
+        let repo = git_repo("family");
+        let sibling =
+            std::env::temp_dir().join(format!("jack-492-family-sibling-{}", std::process::id()));
+        let plain =
+            std::env::temp_dir().join(format!("jack-492-family-plain-{}", std::process::id()));
+        for d in [&sibling, &plain] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        git(
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "family-b",
+                sibling.to_str().expect("utf-8 temp path"),
+            ],
+            &repo,
+        );
+        std::fs::create_dir_all(&plain).expect("plain dir");
+
+        let family = super::worktree_family(&repo);
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).expect("path exists");
+        assert!(
+            family.iter().any(|p| canon(p) == canon(&repo)),
+            "the primary checkout is in the family: {family:?}"
+        );
+        assert!(
+            family.iter().any(|p| canon(p) == canon(&sibling)),
+            "a sibling worktree is in the family: {family:?}"
+        );
+        assert!(
+            !family.iter().any(|p| canon(p) == canon(&plain)),
+            "a plain sibling directory is not a checkout: {family:?}"
+        );
+        assert_eq!(
+            family.len(),
+            2,
+            "one entry per checkout, deduplicated: {family:?}"
+        );
+
+        let nowhere =
+            std::env::temp_dir().join(format!("jack-492-family-norepo-{}", std::process::id()));
+        std::fs::create_dir_all(&nowhere).expect("non-repo dir");
+        assert!(
+            super::worktree_family(&nowhere).is_empty(),
+            "a non-repository fails closed rather than widening"
+        );
+
+        for d in [&repo, &sibling, &plain, &nowhere] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// Build and run one `isolation: "worktree"` child of a session rooted at `repo`, asking it

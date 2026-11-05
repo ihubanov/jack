@@ -125,6 +125,10 @@ pub struct EnterWorktreeTool {
     /// Called with the new root and a one-line message after the switch, so the operator SEES
     /// where the session went (the `-w, --worktree` rule). Display-only: never a decision.
     announce: Option<Announce>,
+    /// #492: the session's readable-scope cell. A checkout this session entered is its own, so
+    /// the tool widens the read gate to it (and to the origin it came from) on success. `None`
+    /// in a host that owns no scope cell; the checkout is still grown and re-rooted.
+    scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 impl EnterWorktreeTool {
@@ -135,6 +139,7 @@ impl EnterWorktreeTool {
             session,
             cwd: None,
             announce: None,
+            scope: None,
         }
     }
 
@@ -143,6 +148,13 @@ impl EnterWorktreeTool {
     pub fn with_cwd(mut self, cwd: Arc<Mutex<PathBuf>>, announce: Option<Announce>) -> Self {
         self.cwd = Some(cwd);
         self.announce = announce;
+        self
+    }
+
+    /// Widen the session's readable scope to a successful entry's root (#492).
+    #[must_use]
+    pub fn with_scope(mut self, scope: Arc<Mutex<Vec<PathBuf>>>) -> Self {
+        self.scope = Some(scope);
         self
     }
 }
@@ -239,6 +251,13 @@ impl Tool for EnterWorktreeTool {
         }
         *self.session.origin() = Some(origin.clone());
 
+        // #492: the checkout just grown is this session's, so later `Read`/`Grep`/`Glob` — and
+        // the `Edit`/`Write` that only need a read the ledger accepted — reach it without
+        // `--add-dir`. The origin joins as well: a session launched in a worktree must keep
+        // reading the tree it came from for the rest of the session.
+        widen_scope(&self.scope, &path);
+        widen_scope(&self.scope, &origin);
+
         // Re-root the live session: the runner reads this cell for every later tool call, so the
         // switch is one write rather than a second wiring. A host with no cell (tests) still gets
         // the checkout in the state and the result below.
@@ -266,6 +285,9 @@ pub struct ExitWorktreeTool {
     session: Arc<WorktreeSession>,
     cwd: Option<Arc<Mutex<PathBuf>>>,
     announce: Option<Announce>,
+    /// #492: the session's readable-scope cell. Leaving a checkout always restores the origin,
+    /// which must stay readable even when the session's own checkout is removed.
+    scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 impl ExitWorktreeTool {
@@ -276,6 +298,7 @@ impl ExitWorktreeTool {
             session,
             cwd: None,
             announce: None,
+            scope: None,
         }
     }
 
@@ -287,8 +310,18 @@ impl ExitWorktreeTool {
         self
     }
 
+    /// Widen the session's readable scope to the restored origin (#492).
+    #[must_use]
+    pub fn with_scope(mut self, scope: Arc<Mutex<Vec<PathBuf>>>) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     /// Point the live session back at `root` and say so, if this host has a cwd cell.
     fn restore(&self, root: &Path) {
+        // #492: the restored origin is where the session now runs, so it must stay in scope
+        // regardless of what happened to the checkout it just left.
+        widen_scope(&self.scope, root);
         if let Some(cell) = &self.cwd {
             *cell.lock().unwrap_or_else(PoisonError::into_inner) = root.to_path_buf();
         }
@@ -458,6 +491,22 @@ impl Tool for ExitWorktreeTool {
              again to create a fresh worktree.",
             origin.display()
         ))
+    }
+}
+
+/// Add `root` to the session's readable-scope cell, deduplicated by canonical path (#492).
+///
+/// A host with no cell (tests, a `--dump-tools` style host) still grows and re-roots the
+/// checkout; only the widening is skipped, because there is no scope to widen.
+fn widen_scope(scope: &Option<Arc<Mutex<Vec<PathBuf>>>>, root: &Path) {
+    let Some(cell) = scope else {
+        return;
+    };
+    let mut roots = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !roots.iter().any(|seen| canonical(seen) == canonical(root)) {
+        roots.push(root.to_path_buf());
     }
 }
 
@@ -786,6 +835,84 @@ mod tests {
             matches!(again, Outcome::Error { .. }),
             "a second entry must be refused: {again:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #492: the mid-session widening. A successful entry adds BOTH the checkout and the origin
+    /// it came from; a successful exit adds the restored origin. Roots are deduplicated by
+    /// canonical path, so re-adding one already present leaves a single entry. A tool built
+    /// without `.with_scope` (a test or `--dump-tools` host) still enters — the widening is
+    /// skipped, never the operation.
+    #[tokio::test]
+    async fn enter_and_exit_widen_the_read_scope_once() {
+        let Some(dir) = repo("scope") else {
+            eprintln!("skipping: no usable git on this machine");
+            return;
+        };
+        let canon = |p: &Path| std::fs::canonicalize(p).expect("path exists");
+        let count = |roots: &[PathBuf], p: &Path| {
+            roots.iter().filter(|seen| canon(seen) == canon(p)).count()
+        };
+        let cell = Arc::new(Mutex::new(dir.clone()));
+        // Seeded the way the interactive host seeds it: the origin is already in scope.
+        let scope: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![dir.clone()]));
+        let session = Arc::new(WorktreeSession::new());
+        let enter = EnterWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let outcome = enter.call(json!({"name": "scope"}), &ctx(&dir)).await;
+        assert!(
+            matches!(outcome, Outcome::Ok { .. }),
+            "entering must succeed: {outcome:?}"
+        );
+        let checkout = dir.join(".jack").join("worktrees").join("scope");
+        {
+            let roots = scope.lock().unwrap();
+            assert_eq!(
+                count(&roots, &checkout),
+                1,
+                "the new checkout joins the scope once: {roots:?}"
+            );
+            assert_eq!(
+                count(&roots, &dir),
+                1,
+                "the origin was already present and must not be duplicated: {roots:?}"
+            );
+        }
+        // Canonical dedup is idempotent, not additive.
+        widen_scope(&Some(Arc::clone(&scope)), &checkout);
+        widen_scope(&Some(Arc::clone(&scope)), &checkout);
+        assert_eq!(
+            count(&scope.lock().unwrap(), &checkout),
+            1,
+            "re-adding a root must not add a second entry"
+        );
+
+        // Leaving restores the origin, which stays in scope exactly once.
+        let exit = ExitWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let left = exit.call(json!({"action": "keep"}), &ctx(&checkout)).await;
+        assert!(
+            matches!(left, Outcome::Ok { .. }),
+            "leaving must succeed: {left:?}"
+        );
+        assert_eq!(*cell.lock().unwrap(), dir, "the cwd is restored");
+        assert_eq!(
+            count(&scope.lock().unwrap(), &dir),
+            1,
+            "the restored origin is in scope once"
+        );
+
+        // No scope cell wired: the tool still enters (there is simply nothing to widen).
+        let unscoped = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()))
+            .with_cwd(Arc::clone(&cell), None);
+        let ok = unscoped.call(json!({"name": "plain"}), &ctx(&dir)).await;
+        assert!(
+            matches!(ok, Outcome::Ok { .. }),
+            "a host with no scope cell still enters: {ok:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

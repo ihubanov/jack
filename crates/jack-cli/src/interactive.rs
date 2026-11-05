@@ -700,6 +700,24 @@ pub async fn run_interactive(
     // tools can re-root the very value the runner reads, rather than a second copy that would
     // disagree with this one.
     let session_cwd = Arc::new(std::sync::Mutex::new(cwd.clone()));
+    // #492: the session's READABLE scope, in a cell for the same reason `cwd` is one — an
+    // `EnterWorktree`/`ExitWorktree` decides mid-session where later reads may reach, so the
+    // runner must read this per call instead of capturing a snapshot at build time.
+    //
+    // The read gate is the ONLY path gate: `ToolContext::permits_read` (jack-tools `lib.rs`) is
+    // consulted by `Read`/`Grep`/`Glob`; `Write`/`Edit` have no gate of their own and refuse only
+    // because the read-before-write ledger demands a `Read` that was itself refused; and `Bash`
+    // has no in-process path check at all (its roots are the OS sandbox spec, applied only under
+    // `JACK_SANDBOX=1`). So widening THIS cell is what makes the file tools usable on the sibling
+    // task worktrees a lane actually edits — paths `Bash` already reached unguarded.
+    //
+    // Seeded with `--add-dir` plus the worktrees of the repository this session launched in; a
+    // path the session neither launched in, added, nor entered stays refused (`#406`).
+    let allowed_roots = {
+        let mut roots = add_dir.to_vec();
+        roots.extend(crate::subagents::worktree_family(&cwd));
+        Arc::new(std::sync::Mutex::new(roots))
+    };
     // #431: the worktree pair, registered HERE — before the `--disallowed-tools` removal below,
     // for the reason the `Monitor` registration gives: a register after the removal would put a
     // removed tool straight back (#348). This host is the only path with a cwd cell to re-root,
@@ -725,11 +743,14 @@ pub async fn run_interactive(
     };
     set.register(Arc::new(
         crate::worktree_tools::EnterWorktreeTool::new(Arc::clone(&worktree_session))
-            .with_cwd(Arc::clone(&session_cwd), announce.clone()),
+            .with_cwd(Arc::clone(&session_cwd), announce.clone())
+            // #492: a checkout the session enters is its own, so it joins the readable scope.
+            .with_scope(Arc::clone(&allowed_roots)),
     ));
     set.register(Arc::new(
         crate::worktree_tools::ExitWorktreeTool::new(Arc::clone(&worktree_session))
-            .with_cwd(Arc::clone(&session_cwd), announce),
+            .with_cwd(Arc::clone(&session_cwd), announce)
+            .with_scope(Arc::clone(&allowed_roots)),
     ));
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
@@ -1087,7 +1108,10 @@ pub async fn run_interactive(
             // The SAME cell the worktree tools write (#431): one cwd for the session, so a switch
             // made inside a turn is what every later tool call is scoped to.
             cwd: Arc::clone(&session_cwd),
-            allowed_roots: add_dir.to_vec(),
+            // #492: the SAME cell the worktree pair widens — read per call, so a checkout the
+            // session entered is scoped for every later tool call, not only the ones after a
+            // restart with `--add-dir`.
+            allowed_roots: Arc::clone(&allowed_roots),
             live_output: Arc::clone(&live_output),
             // #431: the same registry + INBOX channel a background subagent reports through, so a
             // finished shell job wakes this lead exactly like a finished teammate.
@@ -3658,8 +3682,14 @@ struct SessionRunner {
     /// captured at build time: a worktree entry re-roots the session, and every following tool
     /// must see that root — a frozen copy here would keep writing to the tree the operator left.
     cwd: Arc<std::sync::Mutex<PathBuf>>,
-    /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
-    allowed_roots: Vec<PathBuf>,
+    /// Additional readable roots (`--add-dir`, #142), plus the worktrees of the session's own
+    /// repository (#492), carried into every tool call's scope.
+    ///
+    /// A cell, read per call for the reason `cwd` is one: `EnterWorktree`/`ExitWorktree` widen
+    /// the scope mid-session, and a copy frozen here would keep refusing the checkout the
+    /// session just entered. See the seeding site for why the read gate is the only one that
+    /// needs widening.
+    allowed_roots: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
     /// live card can draw a tail. `None` between turns (and on a cancelled turn).
     live_output: LiveOutputSlot,
@@ -3695,7 +3725,11 @@ impl ToolRunner for SessionRunner {
             workspace_root: cwd.clone(),
             cwd,
             call_id: call_id.to_string(),
-            allowed_roots: self.allowed_roots.clone(),
+            allowed_roots: self
+                .allowed_roots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             output,
             background: self.background.clone(),
             interviewer: self.interviewer.clone(),
@@ -3891,7 +3925,7 @@ mod tests {
                 // never through the on-demand MCP server, so no built-in is wired here.
                 builtin: None,
                 cwd: Arc::new(std::sync::Mutex::new(std::env::temp_dir())),
-                allowed_roots: Vec::new(),
+                allowed_roots: Arc::new(std::sync::Mutex::new(Vec::new())),
                 live_output: Arc::new(std::sync::Mutex::new(None)),
                 // The dialog test runs in a turn with no shell supervisor wired.
                 background: None,
@@ -3994,7 +4028,7 @@ mod tests {
                 // server, so it names the field absent exactly as the dialog runner does.
                 builtin: None,
                 cwd: Arc::new(std::sync::Mutex::new(std::env::temp_dir())),
-                allowed_roots: Vec::new(),
+                allowed_roots: Arc::new(std::sync::Mutex::new(Vec::new())),
                 live_output: slot,
                 // This witness drives the sink directly; no shell supervisor is involved.
                 background: None,
