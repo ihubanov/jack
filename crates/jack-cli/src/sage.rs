@@ -3218,7 +3218,11 @@ mod tests {
         // records must still produce NO submit at all.
         let (endpoint, seen) = serve_by_route(
             http_json(r#"{"memory_id":"m1","status":"committed","committed":true}"#),
-            Some(("m1", "A genuine observation about the build", jack_sage::OBSERVED_STATUS_FILTER)),
+            Some((
+                "m1",
+                "A genuine observation about the build",
+                jack_sage::OBSERVED_STATUS_FILTER,
+            )),
             http_json(r#"{"gate":{"enabled":true},"items":[],"count":0}"#),
         );
         let live = HttpSageTransport::new(observed_wire_config(&endpoint)).unwrap();
