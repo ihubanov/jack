@@ -2184,6 +2184,8 @@ impl HttpSageTransport {
                 tags: None,
                 replaces_memory_id: None,
                 replacement_reason: None,
+                evidence_id: None,
+                evidence_source: None,
             };
             match self.pre_validate(&remember, memory_type)? {
                 PreVerdict::Accepted => {}
