@@ -8581,29 +8581,34 @@ mod tests {
     /// The pre-fix row named only `↓ N tokens`; the metrics already carried `input_tokens` and
     /// nothing drew it. This gate pins the rendered line at the two shapes that matter: both
     /// sides known, and the prompt side alone (a turn whose completion count has not arrived
-    /// must not invent a `↓ 0`). `elapsed_ms` is pushed past the reveal threshold because the
-    /// numbers are deliberately hidden under 30 s.
+    /// must not invent a `↓ 0`).
+    ///
+    /// The reveal threshold is driven through the renderer's OWN clock pin (`elapsed_pin`),
+    /// not by pushing `elapsed_ms`: `draw` recomputes that field from `turn_started` on every
+    /// frame (#437), so a pushed figure is discarded and the row would stay under 30 s. Using
+    /// the per-instance pin (rather than the process-global [`ELAPSED_ENV`]) keeps a parallel
+    /// test's frame from showing this test's number.
     #[tokio::test]
     async fn the_live_row_names_prompt_tokens_beside_completion_tokens() {
         let ui = TuiUi::new(TestBackend::new(90, 8));
         ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        *ui.elapsed_pin.lock().unwrap() = Some(31_000);
         let metrics = |input: u64, output: u64| {
             (
                 0,
                 TurnMetrics {
-                    elapsed_ms: 31_000,
                     input_tokens: input,
                     output_tokens: output,
                     time_to_first_token_ms: Some(300),
                     last_token_at_ms: Some(30_900),
-                    context_used_pct: None,
+                    ..TurnMetrics::default()
                 },
             )
         };
 
         // Both sides reported: the pair, prompt first.
         ui.set_working(Some(metrics(12_100, 26_850)));
-        let both = frame(&ui);
+        let both = painted(&ui);
         let row = both
             .lines()
             .find(|line| line.contains("Working\u{2026}"))
@@ -8616,7 +8621,7 @@ mod tests {
 
         // Only the prompt count is known: still named, with no invented completion figure.
         ui.set_working(Some(metrics(8_200, 0)));
-        let only_in = frame(&ui);
+        let only_in = painted(&ui);
         let row = only_in
             .lines()
             .find(|line| line.contains("Working\u{2026}"))
