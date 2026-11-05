@@ -133,9 +133,9 @@ pub use tasks::{
     TaskStatus, TaskStopRunner,
 };
 pub use team::{
-    render_inbox_for_turn, send_message_tool_definition, Address, Clock, FixedClock,
-    SendMessageRunner, SystemClock, TeamInbox, TeamMessage, TeammateBus, UdsTransport,
-    DEFAULT_SENDER, DEFAULT_TEAM, MAX_INBOX_ENTRIES,
+    render_inbox_for_turn, send_message_tool_definition, Address, ChildMessageRunner, Clock,
+    FixedClock, SendMessageRunner, SystemClock, TeamInbox, TeamMessage, TeammateBus, UdsTransport,
+    DEFAULT_SENDER, DEFAULT_TEAM, MAX_INBOX_ENTRIES, SEND_MESSAGE_TOOL_NAME,
 };
 pub use team_tools::{
     team_create_tool_definition, team_delete_tool_definition, DeleteOutcome, TeamMember, TeamStore,
