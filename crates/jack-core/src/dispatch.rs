@@ -986,9 +986,8 @@ impl DispatchState {
     ///   refusal can occur, so this is the honest reading of a directive that did not hold.
     #[must_use]
     pub fn outcome(&self) -> Option<&'static str> {
-        if self.mode().is_none() {
-            return None;
-        }
+        // A turn that never armed has no mode: `?` returns `None`, adding no line.
+        self.mode()?;
         if self.handed_off() {
             return Some("handed-off");
         }
