@@ -1047,6 +1047,17 @@ impl SageSurface {
         self.sage.client().commit_remember(request)
     }
 
+    /// #488: **stage** a harness-derived fact on the same buffer `remember_fact` uses; the
+    /// verified end-of-turn commit drains it with the model's own staged facts.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] when the node is unreachable or refuses the staging call.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn stage_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.sage.client().remember(request).map(|_| ())
+    }
+
     /// §13.8: commit every fact the model staged this turn, returning how many landed.
     ///
     /// # Errors
@@ -1593,9 +1604,18 @@ impl MemorySink for SageMemorySink {
             return Ok(());
         }
         let mut request = RememberRequest::new(record.content.clone());
-        // The Task arm returned above; every remaining record is an observation.
-        request.memory_type = Some(jack_sage::MemoryType::Observation);
-        request.domain = Some(record.domain.clone());
+        // The Task arm returned above; a Fact is a durable knowledge record, everything else an
+        // observation.
+        request.memory_type = Some(match record.kind {
+            MemoryKind::Fact => jack_sage::MemoryType::Fact,
+            _ => jack_sage::MemoryType::Observation,
+        });
+        request.domain = Some(match record.kind {
+            // #436 S3: facts live in the ONE domain the memory gate judges — same rule as the
+            // model's `remember_fact`.
+            MemoryKind::Fact => jack_sage::facts_domain(),
+            _ => record.domain.clone(),
+        });
         request.confidence = Some(record.confidence);
         request.tags = Some(record.tags.clone());
         // §13.8: this path IS the verified turn end, so it commits directly — it must never go
@@ -1603,6 +1623,21 @@ impl MemorySink for SageMemorySink {
         // would ever flush.
         self.surface
             .commit_remember(&request)
+            .map_err(|err| err.to_string())
+    }
+
+    fn stage(&self, record: &MemoryRecord) -> Result<(), String> {
+        // #488: the harness-derived fact joins the SAME staging buffer the model's
+        // `remember_fact` writes to, so `finish_turn` commits it through the one verified path.
+        // A Fact must be committed as `fact` in the facts domain (the gate's scope), exactly as
+        // `remember()` does for a model-staged fact.
+        let mut request = RememberRequest::new(record.content.clone());
+        request.memory_type = Some(jack_sage::MemoryType::Fact);
+        request.domain = Some(jack_sage::facts_domain());
+        request.confidence = Some(record.confidence);
+        request.tags = Some(record.tags.clone());
+        self.surface
+            .stage_remember(&request)
             .map_err(|err| err.to_string())
     }
 
