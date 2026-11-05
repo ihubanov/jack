@@ -226,19 +226,22 @@ _TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳�
 _BANNER_REF_START = re.compile(r"^\s*╭")
 _BANNER_REF_END = re.compile(r"^\s*╰")
 _BANNER_JACK = re.compile(r"^jack · |^jack─+\s*$")
-# The #319 launch WORDMARK is brand art, not UI: three block-glyph rows above the header (a
-# one-line ` ░ JACK ░` below 46 columns), drawn only while the transcript is EMPTY — i.e. on the
-# `paint`/`type` steps, which ARE grid-compared (`crates/jack-tui/src/tui.rs:1748 banner_lines`,
-# drawn at `:1274`). The reference draws its own framed banner in the same place, so comparing the
-# marks compares two deliberately different brands.
+# The #319 launch WORDMARK is brand art, not UI: six block-glyph rows above the header (a
+# one-line ` ░ JACK ░` at or below 60 columns), drawn only while the transcript is EMPTY — i.e. on
+# the `paint`/`type` steps, which ARE grid-compared (`banner_lines` in
+# `crates/jack-tui/src/tui.rs`, drawn from `TuiUi::draw`). The reference draws its own framed
+# banner in the same place, so comparing the marks compares two deliberately different brands.
 #
 # Match the WORDMARK'S OWN glyph run — never a general box-drawing class. The composer rule
 # (`─` U+2500), Jack's gutter (`│` U+2502) and the composer chevron (`❯`) appear in almost every
 # row and must stay comparable; a class spanning box-drawing would silently eat the two rule rows
-# that `conformance/fixtures/tui/parity/paint.txt` records. The measured forms are the 3-row mark
-# (rows lead ` ██╗`, ` ██║`, `██╔╝`) and the narrow ` ░ JACK ░`.
+# that `conformance/fixtures/tui/parity/paint.txt` records. The measured forms are the 6-row mark
+# (rows lead `    ██╗`, `    ██║`, `    ██║`, `██  ██║`, `╚████╔╝`, ` ╚═══╝`) and the narrow
+# ` ░ JACK ░`. `═` U+2550 is in the class ONLY because the closing shadow row leads `╚═══╝`: the
+# rule rows use `─` U+2500, which is NOT here, so they stay comparable. (#493 grew the mark from
+# its first three rows, so the bottom row is now the one that leads with a shadow run.)
 _ART = re.compile(
-    r"^[ \t]*(?:[\u2588\u2554\u2557\u255a\u255d\u2551]{2,}|\u2591 JACK \u2591[ \t]*$)"
+    r"^[ \t]*(?:[\u2588\u2554\u2557\u255a\u255d\u2551\u2550]{2,}|\u2591 JACK \u2591[ \t]*$)"
 )
 # The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
 # non-comparison, same class as the banner. Both sides render exactly one such row; collapsing it
@@ -1107,7 +1110,7 @@ def project_post_turn(lines, typed):
 # Dropping the marker keeps the rows below it aligned, which is what the grid comparison is about.
 #
 # `<ART>` is dropped for the same reason, and the row arithmetic is deliberately ASYMMETRIC: the
-# Jack side collapses three raw wordmark rows (or one, below 46 columns) to one marker, the
+# Jack side collapses six raw wordmark rows (or one, at or below 60 columns) to one marker, the
 # reference collapses its framed welcome box (many rows) to one `<BANNER>`. Both markers are then
 # dropped, so the divergence this declares is the BANNER REGION as a whole — `paint`/`type` no
 # longer compare it. `diff_steps` prints the consumed rows and the raw/normalised counts per step
@@ -1129,7 +1132,7 @@ def _trace_rows(label: str, text: str, norm: list[str]) -> None:
 
     A mask that folds rows is a coverage change, so it must be READABLE in the trace: name every
     row `<ART>` consumed and give the raw -> normalised -> compared counts for each side. The
-    counts are deliberately ASYMMETRIC between the sides (three Jack wordmark rows against the
+    counts are deliberately ASYMMETRIC between the sides (six Jack wordmark rows against the
     reference's framed welcome box) and are printed rather than silently balanced.
     """
     art = _art_rows(text)
@@ -1320,16 +1323,22 @@ def self_test():
     # to ONE marker, drop that marker, and prove the mask is LEAD-ANCHORED on the wordmark's own
     # glyphs so it can never eat the composer rule (`─`), the hints row, or a reply that quotes
     # block glyphs. Row arithmetic is asymmetric by design and is printed by `diff_steps --trace`.
-    art3 = (" ██╗  █████╗  ██████╗██╗  ██╗\n"
-            " ██║ ██╔══██╗██╔════╝██║ ██╔╝\n"
-            "██╔╝ ███████║██████╗ █████╔╝\n"
+    # #493: the mark is six rows; its bottom row leads with the closing shadow `╚═══╝`, which is
+    # why `═` U+2550 (and ONLY that rule glyph) is in the class. If that row stopped matching it
+    # would leak into the compared grid and tui-parity would red for a brand-art row.
+    art6 = ("    ██╗ █████╗  ██████╗██╗  ██╗\n"
+            "    ██║██╔══██╗██╔════╝██║ ██╔╝\n"
+            "    ██║███████║██║     █████╔╝ \n"
+            "██  ██║██╔══██║██║     ██╔═██╗ \n"
+            "╚████╔╝██║  ██║╚██████╗██║  ██╗\n"
+            " ╚═══╝ ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝\n"
             "jack · m · /x · main\n❯")
     art1 = " ░ JACK ░\njack · m · /x · main\n❯"
-    if (_drop_declared(normalise(art3)) == _drop_declared(normalise(art1)) == ["❯"]
-            and len(_art_rows(art3)) == 3 and len(_art_rows(art1)) == 1):
-        ok("the #319 wordmark collapses to one dropped <ART> (3-row and 1-row forms agree)")
+    if (_drop_declared(normalise(art6)) == _drop_declared(normalise(art1)) == ["❯"]
+            and len(_art_rows(art6)) == 6 and len(_art_rows(art1)) == 1):
+        ok("the #319 wordmark collapses to one dropped <ART> (6-row and 1-row forms agree)")
     else:
-        bad(f"wordmark mask: {_drop_declared(normalise(art3))} / "
+        bad(f"wordmark mask: {_drop_declared(normalise(art6))} / "
             f"{_drop_declared(normalise(art1))}")
     rule_frame = "────────\n  ? for shortcuts\n❯"
     if _drop_declared(normalise(rule_frame)) == ["────────", "<HINTS>", "❯"]:
