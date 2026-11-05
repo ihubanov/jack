@@ -653,6 +653,10 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
+          "name": "JACK_SSH_ALLOW_HOSTS",
+          "path": "crates/jack-perm/src/ssh_guard.rs"
+        },
+        {
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },

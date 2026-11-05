@@ -36,6 +36,7 @@ use serde_json::Value;
 mod credentials;
 mod readonly;
 mod rules;
+mod ssh_guard;
 mod verification;
 pub use credentials::{
     CredentialStoreEngine, CREDENTIAL_STORE_DENIAL_PREFIX, CREDENTIAL_STORE_DENIAL_REASON,
@@ -44,6 +45,7 @@ pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,
 };
+pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;
 
 pub use rules::RulesEngine;
