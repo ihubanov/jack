@@ -8478,6 +8478,7 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
 /// the geometry — one pill, no per-call headers.
 #[test]
 fn gate67_prompt_runs_collapse_to_one_pill() {
+    let _serial = pty_lock();
     // Three consecutive Bash calls with no prose between them: one run. Each carries its own
     // call id — the renderer keys cards by call id, so reusing one would merge the calls.
     let body = |id: &str, cmd: &str| {
@@ -8563,6 +8564,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
 /// answer ends and the answer above it.
 #[test]
 fn gate68_prompt_fold_is_reading_ordered() {
+    let _serial = pty_lock();
     let a = "GREASON_A";
     let b = "GREASON_B";
     let base = serve_seq(vec![
@@ -8620,6 +8622,7 @@ fn gate68_prompt_fold_is_reading_ordered() {
 /// convention: the prompt fold is opt-in per run.
 #[test]
 fn gate69_ctrl_o_expands_everything_once() {
+    let _serial = pty_lock();
     let a = "GREASON_GLOBAL";
     // TWO calls, so the collapsed form is the aggregate pill and the expanded form is the per-call
     // headers: with one call those two forms are identical and the gate would be vacuous.
@@ -8701,6 +8704,7 @@ fn gate69_ctrl_o_expands_everything_once() {
 /// `mark_focus_row` used to miss, so a focused single-call row showed no visible change.
 #[test]
 fn gate70_a_click_and_tab_enter_toggle_one_row() {
+    let _serial = pty_lock();
     let tool_a = tool_use_turn_body("g70_a", "Bash", "{\"command\":\"echo G70_ALPHA\"}");
     let tool_b = tool_use_turn_body("g70_b", "Bash", "{\"command\":\"echo G70_BETA\"}");
     let prose = text_turn_body("G70_PROSE");
@@ -8859,6 +8863,7 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
 /// back into the place it came from.
 #[test]
 fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
+    let _serial = pty_lock();
     let mut seq: Vec<String> = Vec::new();
     for n in 1..=8 {
         seq.push(thinking_tool_turn_body(
