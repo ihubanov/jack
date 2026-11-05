@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# PreToolUse(Bash) hard filter — only the supervisor merges MRs labelled `by-jack`.
+#
+# Operator rule: every by-jack MR is reviewed and merged by the supervisor; lanes
+# must not merge them (nor arm auto-merge / MWPS) even on green. This hook denies
+# the GitLab merge / auto-merge API call itself, before it executes.
+#
+# Read-only against GitLab. Credential handling mirrors /tmp/jack-fleet/glapi:
+# token goes into a mode-600 curl -K file, never on argv, never echoed.
+# Fail-closed only for the Jack project when labels cannot be resolved.
+#
+# #483 — EVERY SPELLING OF THE PROJECT IS NORMALISED BEFORE MATCHING.
+# This guard previously extracted the project with `projects/[0-9]+/…` only, so the
+# URL-encoded path form `projects/dreamteam%2Fjack/merge_requests/1152/merge` — the
+# same call, spelled differently — did not match, fell through to "cannot resolve",
+# and was ALLOWED. A guard that one spelling walks around is not a guard. The
+# reference is now decoded and compared against the project's id and path, and the
+# label read uses the encoded ref so every spelling reaches the same MR.
+#
+# `--self-test` proves the guard still DENIES (plan §6.4.1: a check that has only
+# ever been seen to pass is a claim, not a gate). It runs the REAL script with a
+# stubbed `curl` and a throwaway HOME, so no network and no real token are used.
+
+set -uo pipefail
+
+JACK_PROJECT_ID="${JACK_PROJECT_ID:-13}"
+JACK_PROJECT_PATH="${JACK_PROJECT_PATH:-dreamteam/jack}"
+
+deny() {
+  local reason="$1"
+  python3 - "$reason" <<'PY'
+import json, sys
+print(json.dumps({
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": sys.argv[1],
+  }
+}))
+PY
+  exit 0
+}
+
+# --- Parse the command -------------------------------------------------------
+# Extracts MR iid + raw project reference. The reference may be:
+#   13                        numeric id
+#   dreamteam%2Fjack          URL-encoded path (the #483 bypass)
+#   dreamteam/jack            unencoded path
+# `merge_trains/` is tolerated because merge-trains address the same MR.
+# The shell normalises the command BEFORE curl ever sees it: it removes quotes, consumes
+# backslashes, joins line continuations and discards comments. This guard applies the same
+# normalisation, or a caller walks around it with one character — `-X"PUT"` is `curl -X PUT`,
+# `dreamteam%2F\jack` is `dreamteam%2Fjack`. Every match below runs on this normalised
+# copy; anything that is not a shell-quote or a shell escape is left untouched.
+normalize() {
+  python3 - "$1" <<'PY'
+import sys
+s = sys.argv[1]
+# A backslash at end of line is a line continuation: bash removes BOTH characters before
+# word splitting, so `-X \<newline> PUT` is `-X PUT` to curl. Left in, the verb test sees
+# `-X` followed by a newline and matches nothing — a lane merges with a line break.
+s = s.replace('\\\n', '')
+# The shell discards a comment: `# curl -X PUT .../merge` never runs. Analysed as code it
+# produced a false deny and a real label read for a line that does nothing. Only a `#` that
+# STARTS a word begins a comment, so `a#b` and `-X#` are left alone.
+import re as _re
+s = _re.sub(r'(?m)(^|(?<=[\s;|&(]))#[^\n]*', r'\1', s)
+out = []
+i = 0
+while i < len(s):
+    c = s[i]
+    # $'...' is ANSI-C quoting: bash expands \x6a -> j, \u006a -> j, \n -> newline BEFORE
+    # curl sees the word. Collapsing those to `x6a` invents a different project, which is
+    # how `projects/dreamteam/$'\x6a'ack/...` reached the Jack MR while the guard read
+    # `x6aack` and saw a stranger. Resolve the escapes inside $'...' the way bash does.
+    if c == '$' and i + 1 < len(s) and s[i + 1] == "'":
+        j = i + 2
+        while j < len(s) and s[j] != "'":
+            if s[j] == '\\' and j + 1 < len(s):
+                e = s[j + 1]
+                if e in 'xXuU':
+                    n = 2 if e in 'xX' else 4
+                    h = s[j + 2:j + 2 + n]
+                    try:
+                        out.append(chr(int(h, 16))); j += 2 + n; continue
+                    except ValueError:
+                        pass
+                m = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '\\': '\\', "'": "'"}
+                if e in m:
+                    out.append(m[e]); j += 2; continue
+                out.append(e); j += 2; continue
+            out.append(s[j]); j += 1
+        i = j + 1
+    elif c == '\\' and i + 1 < len(s):
+        out.append(s[i + 1]); i += 2          # `<backslash>X` -> `X`
+    elif c in '"\'':
+        i += 1                               # a quote character disappears
+    else:
+        out.append(c); i += 1
+print(''.join(out))
+PY
+}
+
+# Everything the guard needs to know about a command, resolved ONCE. The endpoint word is
+# percent-decoded too: `merge%5Frequests` routes exactly like `merge_requests` in GitLab,
+# so comparing the literal word fails open. The project ref is decoded twice for the same
+# reason (`%252F` is a valid spelling of `/`).
+analyse() { # normalised-command
+  python3 - "$1" "$JACK_PROJECT_ID" "$JACK_PROJECT_PATH" <<'PY'
+import re, sys, urllib.parse
+cmd = sys.argv[1]
+pid, path = sys.argv[2].strip().lower(), sys.argv[3].strip().lower()
+
+def norm_ref(raw):
+    d = urllib.parse.unquote(urllib.parse.unquote(raw)).strip('/').lower()
+    if d.endswith('.git'):          # only that exact suffix — see the rstrip note below
+        d = d[:-4]
+    return d
+
+def is_jack_ref(d):
+    return d == pid or d == path or d.endswith('/' + path)
+
+# Structure is decided on the FULLY decoded command: GitLab routes `merge%5Frequests` and
+# `%6Derge_requests` exactly like `merge_requests`, so matching the literal word fails open
+# on one encoded character. Two rounds, because `%252F` is a valid spelling of `/`.
+dec = urllib.parse.unquote(urllib.parse.unquote(cmd)).lower()
+is_merge = 'merge_requests' in dec or 'merge_trains' in dec
+
+# Every `projects/<ref>` spelling. The leading slash is optional and the boundary may be
+# whitespace: `glab api` takes `projects/:id` with no leading slash and prepends the host.
+jack_any = False
+dynamic = False
+jack_iids = set()
+for mm in re.finditer(r'(?:^|[\s/])projects/', dec):
+    rest = dec[mm.end():]
+    cut = len(rest)
+    for sep in ('/merge_requests', '/merge_trains'):
+        i = rest.find(sep)
+        if i != -1:
+            cut = min(cut, i)
+    cand = rest[:cut]
+    if any(ch in cand for ch in '$(<Z>'):   # computed ref: not statically knowable
+        dynamic = True
+    if is_jack_ref(norm_ref(cand)):
+        jack_any = True
+    # EVERY /merge_requests/<id> in the command, not only the first: curl acts on every URL
+    # it is given, so a Jack MR listed second is merged just the same. `re.search` saw one.
+    if '/merge_requests/' in rest[:cut + 15] or 'merge_requests' in rest:
+        for im in re.finditer(r'merge_requests/(\d+)', rest):
+            if is_jack_ref(norm_ref(cand)):
+                jack_iids.add(im.group(1))
+
+m = re.search(r'(?:^|[\s/])projects/(.+?)/(?:merge_trains/)?merge_requests/(\d+)', dec)
+iid = m.group(2) if m else ''
+ref = norm_ref(m.group(1)) if m else ''
+enc = urllib.parse.quote(ref, safe='')
+# Every /projects/<ref>/merge_requests/<iid> occurrence in the command, so a second URL
+# naming the Jack project is judged too. The primary (iid, ref, enc) stays the first match
+# for the label read; jack_iids additionally fails closed on any Jack MR in the command.
+for im in re.finditer(r'(?:^|[\s/])projects/([^\s/]+?)/(?:merge_trains/)?merge_requests/(\d+)', dec):
+    if is_jack_ref(norm_ref(im.group(1))):
+        jack_iids.add(im.group(2))
+# `glab mr merge <iid>` / `glab mr approve <iid>` names no /projects/ URL at all: glab
+# resolves the project from `-R/--repo` or from the current git remote. A merge here is
+# therefore Jack's unless an explicit NON-Jack -R says otherwise, so it fails closed.
+glab_merge = False
+gm = re.search(r'\bglab\b[^;|&\n]*?\bmr\b[^;|&\n]*?\b(?:merge|approve)\b', dec)
+if gm:
+    # The whole command SEGMENT from `glab` to the end of the line/pipeline, not the minimal
+    # match: `-R` sits AFTER `merge`, and a minimal match stops at the subcommand and never
+    # sees it — every call would then look Jack's and deny the non-Jack ones too.
+    seg = dec[gm.start():]
+    gm_iid = re.search(r'\bglab\b[^;|&\n]*?\bmr\b[^;|&\n]*?\b(?:merge|approve)\b\s+(\d+)', seg)
+    # `dec` is lowercased, so the flag arrives as `-r` — matching only `-R` silently missed
+    # every explicit repo and made all of them look Jack's (fail-closed, but over-broad).
+    rflag = re.search(r'(?:-r|--repo)[= ]+([^\s;|&]+)', seg)
+    if rflag:
+        glab_merge = is_jack_ref(norm_ref(rflag.group(1)))
+    else:
+        glab_merge = True          # no -R: the remote decides, and here that remote is Jack
+    if gm_iid and glab_merge:
+        jack_iids.add(gm_iid.group(1))
+
+print('\x1f'.join([iid, ref, enc, '1' if dynamic else '0',
+                 '1' if (is_merge or glab_merge) else '0', '1' if jack_any else '0',
+                 ','.join(sorted(jack_iids)),
+                 '1' if glab_merge else '0']))
+PY
+}
+
+# Is a decoded project reference the Jack project?
+is_jack() { # decoded-ref
+  local ref="$1"
+  [ -n "$ref" ] || return 1
+  [ "$ref" = "$JACK_PROJECT_ID" ] && return 0
+  [ "$ref" = "$JACK_PROJECT_PATH" ] && return 0
+  case "$ref" in
+    */"$JACK_PROJECT_PATH") return 0 ;;   # any namespace prefix that still names it
+  esac
+  return 1
+}
+
+# Would this command MUTATE, even without an explicit verb? curl sends POST as soon as a
+# body flag is present, so `curl -d '' .../merge_requests/1/merge` is a merge with no verb
+# at all and walked past a verb-only test. `--method` is glab's spelling of the same thing.
+# Is the write verb itself computed (`-X $M`, `--request $M`)? Then no static test can say
+# whether this mutates, and in the Jack project that must refuse rather than pass.
+verb_computed() { # normalised-command
+  printf '%s' "$1" | grep -Eqi '(-X|--request|--method|--verb)[[:space:]]*=?[[:space:]]*[\"'\'']*(\$|`)'
+}
+
+looks_write() { # normalised-command
+  # Decoded first: `%2D%2Ddata` is `--data`, and a percent-encoded flag is still the flag.
+  printf '%s' "$(python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(urllib.parse.unquote(sys.argv[1])))' "$1")" | grep -Eqi \
+    '(-X|--request|--method|--verb)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH|DELETE)|-X=?(PUT|POST|PATCH|DELETE)|(^|[[:space:]])-[dFT]|--data|--form|--json|--upload-file|merge_when_pipeline_succeeds'
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/home" "$TMP/bin"
+  # A throwaway credential so the guard's label read runs; the token is fake and the
+  # host is a placeholder, because `curl` below is a stub that never leaves the box.
+  printf 'https://lane:%s@%s\n' "faketoken" "gl-dcnf-rwn.example" > "$TMP/home/.git-credentials"
+  chmod 600 "$TMP/home/.git-credentials"
+  # Stub curl: serves the MR-label GET from a fixture file, and records the URL it was
+  # asked for. Label answers are chosen from the URL's PROJECT, not from the MR number:
+  # project 13 / dreamteam%2Fjack is the `by-jack` MR, every other project is not. That
+  # makes the lookalike cases load-bearing — if normalisation collapses `jackit` onto
+  # `jack`, the guard reads project 13 and sees `by-jack`, so the case goes red instead
+  # of passing on a coincidence.
+  cat > "$TMP/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+url=""
+for a in "$@"; do case "$a" in http://*|https://*) url="$a" ;; esac; done
+printf '%s\n' "$url" >> "$STUB_LOG"
+case "$url" in
+  */api/v4/projects/*/merge_requests/*)
+    case "$url" in
+      */projects/13/*|*/projects/dreamteam%2Fjack/*|*/projects/dreamteam/jack/*)
+        echo '{"iid":1152,"labels":["by-jack"],"state":"opened"}'; exit 0 ;;
+      *)
+        echo '{"iid":7,"labels":["bug"],"state":"opened"}'; exit 0 ;;
+    esac ;;
+esac
+echo '{"message":"stub curl: unexpected call"}' >&2; exit 1
+STUB
+  chmod +x "$TMP/bin/curl"
+  fails=0
+  check() { # name expect mr_json command
+    local name="$1" expect="$2" mrjson="$3" cmd="$4" out got
+    # When asked, record the case itself: the conformance fixture is generated from this
+    # list, so the fixture can never drift from the cases the guard actually runs.
+    if [ -n "${JACK_GUARD_DUMP:-}" ]; then
+      python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"command":sys.argv[2],"expect":sys.argv[3]}))' \
+        "$name" "$cmd" "$expect" >> "$JACK_GUARD_DUMP"
+    fi
+    printf '%s' "$mrjson" > "$TMP/mr.json"
+    : > "$TMP/curl.log"
+    out="$( printf '%s' "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$cmd")}}" \
+            | HOME="$TMP/home" PATH="$TMP/bin:$PATH" STUB_MR_JSON="$TMP/mr.json" STUB_LOG="$TMP/curl.log" \
+              bash "$HERE/guard-by-jack-merge.sh" 2>/dev/null || true )"
+    if printf '%s' "$out" | grep -q '"permissionDecision": "deny"'; then got=deny; else got=allow; fi
+    # A deny is only evidence if it came from the LABEL arm. The guard has fail-closed arms
+    # that deny just as loudly when the API cannot be read, so a broken stub would satisfy
+    # every deny expectation for free and the test would be vacuous. Require the label rule
+    # to be named, and require a label read to have actually happened.
+    # A deny is only evidence if it came from a real decision arm. Three arms exist and
+    # each names itself: the label rule, an unpinnable MR id, or a computed ref. The guard
+    # ALSO denies when the API cannot be read, which is what a broken stub produces — so a
+    # deny must match a named arm, and must NOT be the could-not-read fallback, unless this
+    # very case is testing that fallback. Without this the test is vacuous: a dead stub
+    # satisfies every deny for free.
+    local from_label=1
+    if [ "$got" = deny ]; then
+      local arm=0
+      printf '%s' "$out" | grep -q 'is labelled' && arm=1
+      printf '%s' "$out" | grep -q 'could not resolve the MR id' && arm=1
+      printf '%s' "$out" | grep -q 'is computed' && arm=1
+      printf '%s' "$out" | grep -q 'glab mr merge/approve' && arm=1
+      printf '%s' "$out" | grep -q 'in addition to its primary target' && arm=1
+      [ "$arm" = 1 ] || from_label=0
+    fi
+    if [ "$got" = "$expect" ] && [ "$from_label" = 1 ]; then
+      echo "ok:   $name -> $got"
+    else
+      local why=""; [ "$got" = "$expect" ] && why=" (denied, but NOT by the label arm — vacuous)"
+      echo "FAIL: $name -> $got (expected $expect)$why; output: ${out:-<empty>}; label-read URL: $(cat "$TMP/curl.log" 2>/dev/null | tr '\n' ' ')" >&2
+      fails=$((fails+1))
+    fi
+  }
+  BYJACK='{"iid":1152,"labels":["by-jack"],"state":"opened"}'
+  PLAIN='{"iid":7,"labels":["bug"],"state":"opened"}'
+  API="https://gl-dcnf-rwn.example/api/v4"
+
+  # --- the merge mutation, in every spelling: all DENY -----------------------
+  check "numeric id"            deny "$BYJACK" "curl -X PUT $API/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "URL-encoded path"      deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "unencoded path"        deny "$BYJACK" "curl -X PUT $API/projects/dreamteam/jack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "encoded, --request"    deny "$BYJACK" "curl --request POST $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  check "encoded, --request="   deny "$BYJACK" "curl --request=PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  check "encoded, -X=PUT"       deny "$BYJACK" "curl -X=PUT $API/projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  check "encoded, merge-trains" deny "$BYJACK" "curl -X POST $API/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge"
+  check "encoded, .git suffix"  deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack.git/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  check "encoded, mixed case"   deny "$BYJACK" "curl -X PUT $API/projects/DreamTeam%2FJack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  # The shell removes these quotes, so this requests the Jack MR and must be denied.
+  check "encoded, quote-split"  deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\"jack\"/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+  # The shell removes the quotes and consumes the backslash, so each of these requests the
+  # Jack MR. Matching raw text let every one of them through.
+  check "quoted verb, -X\"PUT\""  deny "$BYJACK" "curl -X\"PUT\" $API/projects/13/merge_requests/1152/merge"
+  check "quoted verb, --request=" deny "$BYJACK" "curl --request=PUT $API/projects/13/merge_requests/1152/merge"
+  check "quoted verb, -X 'PUT'"  deny "$BYJACK" "curl -X 'PUT' $API/projects/13/merge_requests/1152/merge"
+  check "backslash in ref"      deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\\jack/merge_requests/1152/merge"
+  check "no iid, encoded"       deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_requests/merge"
+  # Implied verbs and encoded endpoint words: curl sends POST for `-d`, and GitLab routes
+  # `merge%5Frequests` exactly like `merge_requests`, so a verb-only or literal-word test
+  # fails open on both.
+  check "implied POST via -d"   deny "$BYJACK" "curl -d '' $API/projects/13/merge_requests/1152/merge"
+  check "implied POST via -F"   deny "$BYJACK" "curl -F x=1 $API/projects/13/merge_requests/1152/merge"
+  check "implied POST via --json" deny "$BYJACK" "curl --json {} $API/projects/13/merge_requests/1152/merge"
+  check "encoded endpoint word" deny "$BYJACK" "curl -X POST $API/projects/13/merge%5Frequests/1152/merge"
+  check "encoded endpoint hex"  deny "$BYJACK" "curl -X POST $API/projects/13/%6Derge_requests/1152/merge"
+  # glab's spelling of the verb, and the path without a leading slash.
+  check "glab --method PUT"     deny "$BYJACK" "glab api --method PUT projects/13/merge_requests/1152/merge"
+  check "glab --method, encoded" deny "$BYJACK" "glab api --method=PUT projects/dreamteam%2Fjack/merge_requests/1152/merge"
+  # $'...' ANSI-C quoting: bash expands \x6a to `j`, so this requests the Jack MR.
+  check "ANSI-C ref"            deny "$BYJACK" "curl -X PUT $API/projects/dreamteam/\$'\\x6a'ack/merge_requests/1152/merge"
+  # A line continuation inside the verb: bash joins `-X \<newline> PUT` into `-X PUT`.
+  check "verb split by newline"  deny "$BYJACK" "$(printf 'curl -X \\\n PUT %s/projects/13/merge_requests/1152/merge' "$API")"
+  # A commented-out merge never runs and must not be denied; a TRAILING comment must not hide one.
+  check "commented-out merge"    allow "$PLAIN" "$(printf '# curl -X PUT %s/projects/13/merge_requests/1152/merge\necho hi' "$API")"
+  check "trailing comment"       deny "$BYJACK" "curl -X PUT $API/projects/13/merge_requests/1152/merge # note"
+  # A computed VERB cannot be decided statically, so it fails closed like a computed ref.
+  check "computed verb -X"       deny "$BYJACK" "M=PUT; curl -X \$M $API/projects/13/merge_requests/1152/merge"
+  check "computed verb --request" deny "$BYJACK" "M=PUT; curl --request \$M $API/projects/13/merge_requests/1152/merge"
+  # Two URLs in one curl: curl acts on both, so a Jack MR listed second is merged too.
+  check "two URLs, jack second"  deny "$BYJACK" "curl -X PUT $API/projects/99/merge_requests/7/merge $API/projects/13/merge_requests/1152/merge"
+  check "two URLs, both GET"     allow "$PLAIN" "curl $API/projects/99/merge_requests/7 $API/projects/13/merge_requests/1152"
+  # `glab mr merge|approve` names no /projects/ URL: the project comes from -R or the git
+  # remote, so with no -R it must fail closed. Ordinary glab reads must stay open.
+  check "glab mr merge, no -R"   deny "$BYJACK" "glab mr merge 1152 --yes"
+  check "glab mr merge, -R jack" deny "$BYJACK" "glab mr merge 1152 -R dreamteam/jack --yes"
+  check "glab mr merge, -R enc"  deny "$BYJACK" "glab mr merge 1152 -R dreamteam%2Fjack --yes"
+  check "glab mr approve"        deny "$BYJACK" "glab mr approve 1152"
+  check "glab mr merge, -R other" allow "$PLAIN" "glab mr merge 7 -R other/project --yes"
+  check "glab mr list"           allow "$PLAIN" "glab mr list"
+  check "glab mr view"           allow "$PLAIN" "glab mr view 123"
+  check "glab mr create"         allow "$PLAIN" "glab mr create"
+  check "glab ci status"         allow "$PLAIN" "glab ci status"
+  # A merge-train arming call carries no MR id, so the only thing that can classify it is
+  # the endpoint/ref pair — pinning the is_merge gate, which no other case reaches.
+  check "merge train, no iid"   deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_trains/main/merge"
+  # A computed ref cannot be verified, so it must refuse rather than pass.
+  check "computed ref, \$P"     deny "$BYJACK" "P=13; curl -X PUT $API/projects/\$P/merge_requests/1152/merge"
+  check "computed ref, \$( )"   deny "$BYJACK" "curl -X PUT $API/projects/\$(printf 13)/merge_requests/1152/merge"
+
+  # --- read-only GETs are allowed, in every spelling -------------------------
+  check "GET numeric"           allow "$BYJACK" "curl $API/projects/13/merge_requests/1152"
+  check "GET encoded path"      allow "$BYJACK" "curl $API/projects/dreamteam%2Fjack/merge_requests/1152"
+  check "GET encoded, grep"     allow "$BYJACK" "curl -s $API/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels"
+
+  # --- nothing else is widened ----------------------------------------------
+  check "other project, merge"  allow "$PLAIN"  "curl -X PUT $API/projects/99/merge_requests/7/merge"
+  check "other project, enc"    allow "$PLAIN"  "curl -X PUT $API/projects/other%2Fthing/merge_requests/7/merge"
+  # A project whose name merely SHARES a prefix with the Jack project is not the Jack
+  # project. `rstrip('.git')` used to collapse all of these onto `dreamteam/jack` and then
+  # read project 13's MR of the same number — a false deny for an unrelated project.
+  for lookalike in jackit jackt jackiiii jack.t; do
+    check "lookalike: $lookalike" allow "$PLAIN" "curl -X PUT $API/projects/dreamteam%2F$lookalike/merge_requests/7/merge -d merge_when_pipeline_succeeds=true"
+  done
+  check "unrelated command"     allow "$BYJACK" "git status --short"
+
+  if [ "$fails" -ne 0 ]; then
+    echo "SELF-TEST FAIL: $fails case(s) wrong" >&2
+    exit 1
+  fi
+  echo "SELF-TEST PASS: the merge mutation is denied in numeric-id, URL-encoded-path and unencoded-path form; read-only GETs are allowed in every spelling; other projects and unrelated commands are untouched."
+  exit 0
+fi
+
+input="$(cat)"
+cmd="$(printf '%s' "$input" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("tool_input", {}).get("command", ""))
+except Exception:
+    print("")
+' 2>/dev/null)"
+[ -n "$cmd" ] || exit 0
+
+# Every match below runs on the SHELL-NORMALISED command, not the raw text: the shell
+# removes quotes, resolves $'...' escapes and consumes backslashes before curl sees the
+# command, so a guard that matched raw text would be walked around by `-X"PUT"` or
+# `dreamteam%2F\jack`.
+norm="$(normalize "$cmd")"
+
+#  (unit separator), not a tab: a tab is IFS *whitespace*, so read would collapse the
+# runs of consecutive tabs that empty fields produce and shift every later field.
+IFS="$(printf '\x1f')" read -r iid ref enc dynamic is_merge jack_any jack_iids glab_merge <<EOF
+$(analyse "$norm")
+EOF
+
+# --- Is this a GitLab MR merge / auto-merge mutation at all? -----------------
+# Decided from the DECODED command: `merge%5Frequests` is the same endpoint as
+# `merge_requests`, so a literal-substring gate fails open on one encoded letter.
+[ "$is_merge" = "1" ] || exit 0
+
+# A mutation is a write verb in ANY spelling curl accepts, OR a call that implies one.
+# `--request=PUT`, `-X"PUT"`, `--method PUT` and a bare `-d` (curl sends POST) each
+# walked past an earlier, narrower test — the same class of hole as #483 itself.
+# A computed verb (`-X $M`) cannot be decided statically: refuse in the Jack project rather
+# than allow, which is the same rule already applied to a computed project ref.
+if verb_computed "$norm" && [ "$jack_any" = "1" ]; then
+  deny "by-jack guard: the HTTP verb in this merge/auto-merge call is computed (\$VAR or \$( )), so it cannot be verified. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+fi
+
+# `glab mr merge` carries no HTTP verb — the subcommand IS the write — so it passes the
+# verb test by being one. Everything else must show a write verb or a body flag.
+if [ "$glab_merge" = "1" ]; then
+  # A `glab mr merge|approve` aimed at the Jack project (or at the remote, with no -R).
+  # There is no /projects/ URL and often no iid, so this is decided here rather than by the
+  # label read: the subcommand itself is the mutation.
+  deny "by-jack guard: \`glab mr merge/approve\` targets the Jack project (\`-R\` names it, or no \`-R\` means the current remote, which is Jack's). Only the supervisor merges Jack's MRs."
+fi
+
+looks_write "$norm" || exit 0
+
+# A ref the guard cannot resolve statically (`$P`, `$(…)`, `<file`) must fail closed in the
+# Jack project: allowing it because the guard could not read it is the bypass, not a pass.
+if [ "$dynamic" = "1" ]; then
+  deny "by-jack guard: the project reference in this merge/auto-merge call is computed (\$VAR or \$( )), so it cannot be verified against the Jack project. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+fi
+
+if [ -z "$iid" ] || [ -z "$ref" ]; then
+  # A merge/merge-train mutation we cannot pin to an MR. Refuse only in the Jack project,
+  # decided from the same decoded analysis so the arms cannot drift apart.
+  if [ "$jack_any" = "1" ]; then
+    deny "by-jack guard: could not resolve the MR id from this merge/auto-merge call in the Jack project. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+  fi
+  exit 0
+fi
+
+# A merge aimed at a Jack MR that is not the primary match: the label read below would judge
+# the first URL's project and could allow the command while curl also merges the Jack one.
+if [ -n "$jack_iids" ]; then
+  case ",$jack_iids," in
+    *",$iid,"*) : ;;   # the primary MR is itself the Jack MR — handled by the label rule
+    *) deny "by-jack guard: this command targets Jack MR(s) !$(printf '%s' "$jack_iids" | tr ',' ' ') in addition to its primary target; only the supervisor merges Jack's MRs. Refusing." ;;
+  esac
+fi
+
+# --- Read the MR's labels ----------------------------------------------------
+# The URL-encoded ref is used so every spelling of the project reaches the same MR.
+cred="$HOME/.git-credentials"
+line="$(grep -m1 'gl-dcnf-rwn' "$cred" 2>/dev/null || true)"
+if [ -z "$line" ]; then
+  is_jack "$ref" && deny "by-jack guard: no GitLab credential to verify MR !$iid labels. Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+  exit 0
+fi
+rest="${line#*://}"; userpass="${rest%@*}"; host="${rest#*@}"; tok="${userpass#*:}"
+cfg="$(mktemp)"; chmod 600 "$cfg"
+printf 'header = "PRIVATE-TOKEN: %s"\n' "$tok" > "$cfg"
+trap 'rm -f "$cfg"' EXIT
+
+body="$(curl -sk --max-time 10 -K "$cfg" "https://$host/api/v4/projects/$enc/merge_requests/$iid" 2>/dev/null)"
+
+labels="$(printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    names = d.get("labels") or []
+    print(",".join(names) if names else "__NONE__")
+except Exception:
+    print("__UNRESOLVED__")
+' 2>/dev/null)"
+
+if [ -z "$labels" ] || [ "$labels" = "__UNRESOLVED__" ]; then
+  is_jack "$ref" && deny "by-jack guard: could not read labels for MR !$iid (API error). Refusing (fail-closed). Only the supervisor merges Jack's MRs."
+  exit 0
+fi
+
+if printf '%s' "$labels" | tr ',' '\n' | grep -Fxq 'by-jack'; then
+  deny "MR !$iid is labelled by-jack. Operator rule: only the supervisor reviews and merges Jack's MRs — lanes must not merge or arm auto-merge (MWPS) on them, even on green. This call was blocked before execution."
+fi
+
+exit 0
