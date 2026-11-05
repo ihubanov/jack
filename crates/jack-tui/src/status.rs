@@ -487,11 +487,28 @@ impl Row {
                         text: format!(" {}", fmt_elapsed(metrics.elapsed_ms)),
                         token: Token::StatusText,
                     });
-                    if metrics.output_tokens > 0 {
-                        segs.push(Segment {
+                    // #295 U2: the prompt count is drawn too, so the row carries the in/out pair
+                    // the U2 done-when asks for. A side the provider has not reported yet stays
+                    // absent — `↑ 0` before the first usage frame would be a fabricated number,
+                    // the same rule that already keeps a `↓ 0` off the row.
+                    match (metrics.input_tokens > 0, metrics.output_tokens > 0) {
+                        (true, true) => segs.push(Segment {
+                            text: format!(
+                                " · ↑ {} / ↓ {} tokens",
+                                fmt_tokens(metrics.input_tokens),
+                                fmt_tokens(metrics.output_tokens)
+                            ),
+                            token: Token::StatusText,
+                        }),
+                        (true, false) => segs.push(Segment {
+                            text: format!(" · ↑ {} tokens", fmt_tokens(metrics.input_tokens)),
+                            token: Token::StatusText,
+                        }),
+                        (false, true) => segs.push(Segment {
                             text: format!(" · ↓ {} tokens", fmt_tokens(metrics.output_tokens)),
                             token: Token::StatusText,
-                        });
+                        }),
+                        (false, false) => {}
                     }
                 }
                 // T2-5 (#431): the context-window used percentage the statusline payload defines
@@ -756,8 +773,9 @@ mod tests {
         );
     }
 
-    /// T-32 / #295-U2: under 30 s the row is the verb ALONE — elapsed and the token estimate are
-    /// added only after `ELAPSED_REVEAL_MS`, so a quick turn never flickers numbers.
+    /// T-32 / #295-U2: under 30 s the row is the verb ALONE — elapsed and the `↑ in / ↓ out`
+    /// token pair are added only after `ELAPSED_REVEAL_MS`, so a quick turn never flickers
+    /// numbers.
     #[test]
     fn working_row_is_the_verb_alone_before_thirty_seconds() {
         let segs = Row::working(
@@ -780,8 +798,8 @@ mod tests {
         );
     }
 
-    /// #295-U2: after 30 s the row adds the elapsed clock, then `↓ N tokens` — the completion
-    /// estimate, shown when there is room. A side never reported stays absent.
+    /// #295-U2: after 30 s the row adds the elapsed clock, then the token pair `↑ in / ↓ out`.
+    /// A side never reported stays absent.
     #[test]
     fn working_row_adds_elapsed_and_tokens_after_thirty_seconds() {
         let segs = Row::working(
@@ -799,8 +817,27 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "jack \u{25b8} \u{259d} Working… 31.0s · ↓ 26.9k tokens",
+            joined, "jack \u{25b8} \u{259d} Working… 31.0s · ↑ 12.1k / ↓ 26.9k tokens",
             "revealed row: {joined}"
+        );
+        // #295 U2: the prompt side alone — a turn whose completion count has not arrived still
+        // names its input, never a fabricated `↓ 0`.
+        let input_only: String = Row::working(
+            0,
+            TurnMetrics {
+                elapsed_ms: 31_000,
+                input_tokens: 8_200,
+                ..TurnMetrics::default()
+            },
+            None,
+        )
+        .segments()
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+        assert_eq!(
+            input_only, "jack \u{25b8} \u{259d} Working… 31.0s · ↑ 8.2k tokens",
+            "input-only row: {input_only}"
         );
         // No completion count reported yet ⇒ no estimate, never a fabricated `↓ 0`.
         let none: String = Row::working(

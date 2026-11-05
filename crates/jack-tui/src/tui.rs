@@ -4210,7 +4210,7 @@ impl<B: Backend> TuiUi<B> {
             // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
             //   1. a set `status` — the app's stop label after a turn, or an error — wins;
             //   2. a turn is in flight → the live spinner row — the verb always, red once it has
-            //      been silent for ~3 s; the elapsed clock and `↓ N tokens` only after 30 s; the
+            //      been silent for ~3 s; the elapsed clock and `↑ N / ↓ N tokens` only after 30 s; the
             //      interrupt key on this line — #295-U2/U4. The verb is fixed for the life of the
             //      turn;
             //   3. otherwise idle → the KEY HINTS from the keymap table (`composer_hints`), or a
@@ -8573,6 +8573,65 @@ mod tests {
         witness(&format!(
             "WITNESS #295-U2 usage=in:26850,out:3 stored=true; row={row:?}"
         ));
+    }
+
+    /// #295-U2 (step 2): the live row carries the **prompt** count as well as the completion
+    /// count, so the operator can see the in/out pair without leaving the pane.
+    ///
+    /// The pre-fix row named only `↓ N tokens`; the metrics already carried `input_tokens` and
+    /// nothing drew it. This gate pins the rendered line at the two shapes that matter: both
+    /// sides known, and the prompt side alone (a turn whose completion count has not arrived
+    /// must not invent a `↓ 0`). `elapsed_ms` is pushed past the reveal threshold because the
+    /// numbers are deliberately hidden under 30 s.
+    #[tokio::test]
+    async fn the_live_row_names_prompt_tokens_beside_completion_tokens() {
+        let ui = TuiUi::new(TestBackend::new(90, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        let metrics = |input: u64, output: u64| {
+            (
+                0,
+                TurnMetrics {
+                    elapsed_ms: 31_000,
+                    input_tokens: input,
+                    output_tokens: output,
+                    time_to_first_token_ms: Some(300),
+                    last_token_at_ms: Some(30_900),
+                    context_used_pct: None,
+                },
+            )
+        };
+
+        // Both sides reported: the pair, prompt first.
+        ui.set_working(Some(metrics(12_100, 26_850)));
+        let both = frame(&ui);
+        let row = both
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{both}"));
+        assert!(
+            row.contains("\u{2191} 12.1k / \u{2193} 26.9k tokens"),
+            "the live row must name the prompt count beside the completion count (#295 U2):\
+             \n{row:?}"
+        );
+
+        // Only the prompt count is known: still named, with no invented completion figure.
+        ui.set_working(Some(metrics(8_200, 0)));
+        let only_in = frame(&ui);
+        let row = only_in
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{only_in}"));
+        assert!(
+            row.contains("\u{2191} 8.2k tokens"),
+            "a prompt-only row must still name its input (#295 U2):\n{row:?}"
+        );
+        assert!(
+            !row.contains("\u{2193}"),
+            "no invented completion count (#295 U2):\n{row:?}"
+        );
+
+        // Witness for the CI trace (libtest hides prints for a PASSING test).
+        witness(&format!("WITNESS #295-U2-pair: row_in_only={row:?}"));
     }
 
     /// #431 (T2-5): the live row paints the context **used percentage** the statusline payload
