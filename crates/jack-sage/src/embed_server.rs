@@ -67,6 +67,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+// #489 rule 2: `pre_exec` is how the child is armed with `PR_SET_PDEATHSIG` before `exec`.
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 
 /// The model name sent in the OpenAI `/v1/embeddings` request body. Every tier serves the
 /// same model so stored vectors stay comparable (issue note 18510).
@@ -610,21 +613,63 @@ fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
 }
 
 /// Spawn `llama-server` on one loopback port, with output discarded like the node child's.
+///
+/// #489 rule 2: the child is armed with `PR_SET_PDEATHSIG` on Linux, so the kernel kills it when
+/// its parent dies. Nothing else ties its life to an owner: `stdin/stdout/stderr` are `/dev/null`
+/// and there is no controlling terminal, so a Jack that is **SIGKILLed** — which runs no exit hook
+/// and therefore no [`LocalServer::drop`] — used to leave the server re-parented to
+/// `systemd --user` until the next Jack happened to reap it. One such orphan held 8.7 GB over 27 h
+/// (issue #489). The signal is `SIGKILL` rather than `SIGTERM` on purpose: a `llama-server`
+/// mid-request must not be given time to finish, and the vectors it would have produced are
+/// already lost with its owner.
+///
+/// The `kill_on_drop`/`stop` paths and the node teardown (`stop_embed_locked`) remain: they are
+/// the graceful route, and this is the backstop for the one path they cannot cover.
+///
+/// The parent the kernel watches is the **thread** that called `spawn`, not the process — so this
+/// must be called from a thread that lives as long as the session. Today it is: the callers are
+/// `-p`/`--dump-*` (the main thread under `block_on`) and the interactive start (a tokio worker,
+/// which is pooled for the runtime's lifetime, not per task). A `spawn_blocking` caller would be a
+/// bug — the blocking pool retires idle threads and the kernel would then kill a healthy embedder.
+/// The node child deliberately does NOT carry this signal (#260 — the node's lifetime is the
+/// attacher LEASE), but the embedder is not shared that way: it belongs to the process that spawned
+/// it.
 fn spawn(loc: &ServerLocation, tier: EmbedTier, port: u16) -> Result<Child, String> {
     let bin = loc.bin_for(tier);
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(launch_args(&loc.gguf, tier, port))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "could not start {} ({} tier): {e}",
-                bin.display(),
-                tier.as_str()
-            )
-        })
+        .stderr(Stdio::null());
+    // SAFETY: the hook runs between `fork` and `exec`, where only async-signal-safe calls are
+    // allowed. `prctl`/`getppid` are single syscalls with no allocation and no lock, and
+    // `libc::_exit` is async-signal-safe too — the correct way to report a failure from here,
+    // because returning an `io::Error` would unwind a freshly forked child.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                libc::_exit(127);
+            }
+            // The classic `PR_SET_PDEATHSIG` race: the signal is armed by THIS child, so a parent
+            // that died between `fork` and this call leaves a child the kernel will never signal.
+            // Re-reading the parent closes it — `1` means we were already re-parented to init, so
+            // no owner exists to die and the backstop could never fire. Exit rather than serve an
+            // embedder nothing owns (the exact #489 orphan, only sooner).
+            if libc::getppid() == 1 {
+                libc::_exit(126);
+            }
+            Ok(())
+        });
+    }
+    command.spawn().map_err(|e| {
+        format!(
+            "could not start {} ({} tier): {e}",
+            bin.display(),
+            tier.as_str()
+        )
+    })
 }
 
 /// Poll `probe` until the candidate answers a [`EMBED_DIM`]-wide vector, the child exits, or

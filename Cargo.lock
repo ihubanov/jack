@@ -1043,6 +1043,7 @@ dependencies = [
  "jack-config",
  "jack-hooks",
  "jack-sandbox",
+ "libc",
  "ring",
  "serde",
  "serde_json",
