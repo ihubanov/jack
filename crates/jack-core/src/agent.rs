@@ -3579,11 +3579,37 @@ impl Agent {
     /// after-a-tool-round move and the evicted-ask restore. The turn's opening request (#416) is the
     /// *first* delivery and is left unmarked.
     ///
-    /// We chose the marker over "reseat only when the fold dropped the ask": the fold re-inserts the
-    /// live ask into its tail by construction (#337), so a dropped ask is the rare restore arm, and
-    /// skipping the move when the ask survives would end the request on a bare tool result or a
-    /// synthesized block — the exact #434 defect this re-seat exists to remove. Marking removes the
-    /// ambiguity without giving up the salience.
+    /// #470 follow-up (note 25399): the 2026-11-04 ~21:45Z J1 lane on a build carrying !1123 did
+    /// **not** redo the work, but still counted the re-shows as separate user asks — it told the
+    /// supervisor "you have asked three times for the outcome" after **one** brief. Two refinements
+    /// follow, and this function is where they are separated:
+    ///
+    /// * **A request that already ENDS on the ask is never re-seated.** The ask then sits exactly
+    ///   where this function would put it, so `remove`+`push` would be a byte-identical no-op and
+    ///   the frame would claim a re-delivery that did not happen. That arm now returns early and
+    ///   names itself (`#434 ask-kept … reason=carried dropped=false`) instead of falling through
+    ///   silently. This is the only shape in which a re-seat can be *skipped* without giving up
+    ///   #434 — see the next paragraph for why the general "only when the fold dropped the ask"
+    ///   rule is not implementable.
+    /// * **Every re-seat/restore arm prints `dropped=true|false`**, so `--debug` can measure how
+    ///   often a fold actually drops the ask. Measured on the gates below, `dropped=false` is the
+    ///   answer on essentially every folded round: the fold re-inserts the live ask into its tail by
+    ///   construction (`jack_dynmem::fold_history`'s `pin_live_ask`), and a fold that cannot
+    ///   replace `older` returns the history unchanged. So the re-seat is nearly always a pure
+    ///   re-delivery, and the wording of the frame — not the frequency of the move — is what has to
+    ///   stop the model blaming the user (see [`RESEAT_ALREADY_DELIVERED_FRAME`]).
+    ///
+    /// **Why not "never move while the ask is still in the shaped request":** #434 requires the
+    /// request's final user-role **text** block to carry the ask, and after a fold the request ends
+    /// on the newest `tool_result` (a user-role message with no text). Every synthesized block is
+    /// appended after the shaped request and `lift_synthetic_blocks` splices that run directly
+    /// *under* the fold-pinned head ask, so with the move skipped the request would again print
+    /// `request final_user chars=0` — the exact #434 defect this re-seat exists to remove, and the
+    /// reason `bcea11b2` chose the marker over frequency in the first place. `#337` forbids the
+    /// alternative (leave the ask at the tail's head and fold everything else away): the recalled
+    /// block must ride **above** the final-block ask. The move is therefore required on every
+    /// non-opening request; what #470's follow-up removes is the *unnecessary* one, and what it
+    /// fixes is the blame.
     ///
     /// #417: a **results-bearing** ask (the queued-prompt seam appends the new prompt to the newest
     /// user message, which in a tool loop carries the last round's `tool_result` blocks) is never
@@ -3613,10 +3639,29 @@ impl Agent {
                 && newest.tool_result_ids().is_empty()
                 && !newest.user_text().trim().is_empty()
         });
+        // #470 follow-up (note 25399): the shaped request already ENDS on the ask, so this is the
+        // one shape where no re-seat is owed — the ask is exactly where the move would put it, and
+        // `remove`+`push` of a message that is already last is a byte-identical no-op. It used to
+        // `return` here **silently**, which made "the fold kept the ask in place" and "nothing ran
+        // at all" identical in `--debug`; it now names itself as the *kept* arm.
+        //
+        // The position is main's existing order (the #470 marker commit left this check ahead of
+        // the two skip arms), deliberately NOT reordered: reordering would change nothing on the
+        // wire but would move the #417 and unfolded-midturn tags around, and this branch exists to
+        // change one thing. `results_bearing` is carried on this line instead, so a queued prompt
+        // riding a `tool_result` that the fold already left last is still visible in `--debug` as
+        // the #417 shape rather than being mistaken for a plain carried ask. The ask is never
+        // moved on this arm, which is exactly what #417 requires.
         if out
             .last()
             .is_some_and(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask)
         {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #434 ask-kept sid={sess} reason=carried dropped=false \
+                 already_delivered=false results_bearing={} blocks_above={}",
+                !newest.tool_result_ids().is_empty(),
+                out.len() - 1
+            ));
             return;
         }
         if !newest.tool_result_ids().is_empty() {
@@ -3675,7 +3720,7 @@ impl Agent {
                     out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
-                         already_delivered=true blocks_above={}",
+                         already_delivered=true dropped=false blocks_above={}",
                         out.len() - 1
                     ));
                 }
@@ -3690,7 +3735,7 @@ impl Agent {
                 }
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
-                    "jack-fold: #434 ask-restored sid={sess} already_delivered={} \
+                    "jack-fold: #434 ask-restored sid={sess} already_delivered={} dropped=true \
                      (the shaped request did not carry it)",
                     !opening
                 ));
@@ -5828,9 +5873,30 @@ fn message_text(message: &Message) -> String {
 /// actioned. This frame is meta harness text, not the user's words, and it lets the model read the
 /// ask below as a re-show rather than as the Nth delivery of the same instruction. The ask message
 /// itself is untouched, so the "verbatim, exactly once" contract (#337) still holds.
-const RESEAT_ALREADY_DELIVERED_FRAME: &str = "[harness] The message directly below is the same \
-instruction you received earlier in this turn. It is already delivered and still in effect: keep \
-carrying it out, and do not re-acknowledge it as a new message.";
+///
+/// **#470 follow-up (note 25399).** The first wording ("the same instruction you received earlier
+/// in this turn … do not re-acknowledge it") stopped the repeated *work* but not the repeated
+/// *perception*: on the 2026-11-04 ~21:45Z J1 lane (build containing !1123) the model told the
+/// supervisor **"you have asked three times for the outcome" after one brief**. It had read each
+/// re-seat as a fresh user ask and attributed the repetition to the user. The frame now states four
+/// things, each load-bearing and each pinned by
+/// `the_reseat_frame_never_blames_the_user_for_the_repetition`:
+///
+/// 1. the block below is the turn's standing instruction **re-seated by the harness** — the cause
+///    is named as the harness, not the user;
+/// 2. the user has **not** repeated it and nothing below is asking again — the repetition is
+///    explicitly disowned;
+/// 3. do **not** count how many times an instruction appears, and do not report a re-seat back as
+///    a repeated ask — the very report the field measurement caught;
+/// 4. keep carrying the instruction out and report only what has **actually changed**.
+///
+/// It stays meta harness text (never the user's voice) so the dynmem tier still cannot mistake it
+/// for the ask.
+const RESEAT_ALREADY_DELIVERED_FRAME: &str = "[harness] The message directly below is this turn's \
+standing instruction, re-seated by the harness so it stays in view. It is not a new message: the \
+user has not repeated it, and nothing below is asking again. Do not count how many times an \
+instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
+Keep carrying the instruction out, and report only what has actually changed.";
 
 /// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
 /// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
@@ -6949,6 +7015,311 @@ mod tests {
              marked already-delivered (#470) — got {out:#?}"
         );
         witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
+    }
+
+    /// #470 follow-up (note 25399) — the **frequency + observability** gate. A shaped request that
+    /// already CARRIES the ask must not be re-delivered: the ask is not moved and the
+    /// already-delivered frame appears **zero** times, because nothing was re-shown. The dropped
+    /// shape (the restore arm of [`Self::reseat_live_ask`]) is the contrast: there the ask really is
+    /// re-seated, so the frame appears exactly once. Both arms are asserted here so the pair is one
+    /// decision, not two tests that can drift.
+    ///
+    /// **What is actually new, and what makes this red before the change.** The *wire* behaviour of
+    /// the carried arm is **not** new: main already `return`ed early when the shaped request ended
+    /// on the ask (that is why `frames == 0` holds there too), so a gate asserting only the frame
+    /// count would be green on the pre-fix tree and would prove nothing. What was missing is that
+    /// the arm returned **silently**, which left "the fold kept the ask in place" and "nothing ran
+    /// at all" identical in `--debug` — the field number the note asks for (how often a fold drops
+    /// the ask) could not be read from the log at all. The genuinely fail-capable assertions are
+    /// therefore the **log lines**: on the pre-fix tree the carried arm prints nothing and the
+    /// restore arm prints no `dropped=`, so `ask-kept … reason=carried dropped=false` and
+    /// `ask-restored … dropped=true` are both absent and this test goes RED on them. The frame and
+    /// copy counts are kept beside them as the #434/#337 invariants they must not break.
+    ///
+    /// The carried arm is hand-built rather than taken from a fold: a folded request puts the
+    /// recalled block above the tool round (#337) and ends on the tool result, so the ask is *not*
+    /// last and the move is still owed there. "Carried" is the shape where the ask is already the
+    /// request's final user-role text — which is what `lift_synthetic_blocks` produces when the ask
+    /// is the transcript's newest row and the synthesized run sits under it.
+    #[test]
+    fn a_request_that_already_carries_the_ask_is_not_re_delivered() {
+        // Installed before the calls: the assertions below read the lines back off disk, so this
+        // arm cannot pass on an in-memory view (same discipline as `install_debug_sink`'s users).
+        let debug_path = install_debug_sink();
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-470-followup".into()),
+                ..Default::default()
+            },
+        );
+
+        let live = "carry out the original ask from the turn's start";
+        // The turn in flight: the ask, then a tool round whose result is the newest transcript row.
+        let transcript = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        let count_frames = |out: &[Message]| {
+            out.iter()
+                .filter(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+                .count()
+        };
+        let count_copies = |out: &[Message]| {
+            out.iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live)
+                .count()
+        };
+
+        // ---- arm 1: the shaped request ALREADY ends on the ask (the fold carried it) ----
+        let mut carried = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "<recalled-memory>older context</recalled-memory>".into(),
+                }],
+                is_meta: true,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+        ];
+        assert!(
+            carried.last().is_some_and(|m| text_of(m) == live),
+            "precondition: the shaped request already ends on the ask"
+        );
+        agent.reseat_live_ask(&transcript, "sess-470-followup", true, &mut carried);
+
+        assert!(
+            carried
+                .last()
+                .is_some_and(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "the carried arm must still END on the ask (#434) — got {carried:#?}"
+        );
+        assert_eq!(
+            count_frames(&carried),
+            0,
+            "the ask was already in place, so it was never re-delivered: the frame would claim a \
+             repetition that did not happen (#470 follow-up, note 25399)"
+        );
+        assert_eq!(
+            count_copies(&carried),
+            1,
+            "the ask stays verbatim and exactly once (#337)"
+        );
+
+        // ---- arm 2: the fold DROPPED the ask — the restore arm really does re-show it ----
+        let mut dropped = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "<recalled-memory>older context</recalled-memory>".into(),
+                }],
+                is_meta: true,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        assert!(
+            !dropped.iter().any(|m| text_of(m) == live),
+            "precondition: the shaped request dropped the ask"
+        );
+        agent.reseat_live_ask(&transcript, "sess-470-followup", true, &mut dropped);
+
+        assert!(
+            dropped
+                .last()
+                .is_some_and(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "the dropped ask is restored as the request's final user text (#434) — got {dropped:#?}"
+        );
+        assert_eq!(
+            count_frames(&dropped),
+            1,
+            "a restored ask IS a re-show, so it carries the harness frame exactly once (#470)"
+        );
+        assert_eq!(
+            count_copies(&dropped),
+            1,
+            "the restored ask is the transcript's own copy, once (#337)"
+        );
+
+        witness(
+            "WITNESS #470-followup carried=frames_0 dropped=frames_1 reason=carried ask=last_verbatim",
+        );
+
+        // The **fail-capable** half: the two arms must be distinguishable in `--debug`, which is
+        // what the note's "how often does a fold actually drop the ask" number is read from. On the
+        // pre-fix tree the carried arm logged nothing at all and the restore arm logged no
+        // `dropped=`, so both assertions below are RED there. Scoped by session id because the sink
+        // is process-wide and other tests share the file.
+        let logged = std::fs::read_to_string(&debug_path).unwrap_or_default();
+        let mine: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("sid=sess-470-followup"))
+            .collect();
+        let kept = mine
+            .iter()
+            .find(|line| line.contains("ask-kept"))
+            .unwrap_or_else(|| panic!("the carried arm must name itself in --debug: {mine:#?}"));
+        assert!(
+            kept.contains("reason=carried") && kept.contains("dropped=false"),
+            "the carried arm's line must carry the reason and the drop measurement: {kept:?}"
+        );
+        assert!(
+            kept.contains("already_delivered=false"),
+            "a carried ask was never re-delivered, so the line must not claim it was: {kept:?}"
+        );
+        let restored = mine
+            .iter()
+            .find(|line| line.contains("ask-restored"))
+            .unwrap_or_else(|| panic!("the restore arm must name itself in --debug: {mine:#?}"));
+        assert!(
+            restored.contains("dropped=true"),
+            "the restore arm is the shape where the fold DID drop the ask and must say so: \
+             {restored:?}"
+        );
+        assert!(
+            mine.iter().any(|line| line.contains("dropped=false"))
+                && mine.iter().any(|line| line.contains("dropped=true")),
+            "the field must be able to count both outcomes from --debug: {mine:#?}"
+        );
+
+        witness(&format!(
+            "WITNESS #470-followup observed kept={kept} restored={restored}"
+        ));
+    }
+
+    /// #470 follow-up (note 25399) — the **wording** gate. The first #470 frame stopped the model
+    /// from redoing the work but not from re-reading the re-show as a fresh user ask: on the
+    /// 2026-11-04 ~21:45Z J1 lane (build carrying !1123) it told the supervisor "you have asked
+    /// three times for the outcome" after **one** brief. The frame must therefore name the
+    /// **harness** as the source of the repetition, state that the user did **not** repeat the
+    /// instruction, and forbid reporting the re-seat back as a repeated ask.
+    ///
+    /// Asserted on **phrases**, not the whole string, so a future reword keeps the four claims
+    /// without having to match this constant byte-for-byte — and goes red if it reintroduces blame.
+    /// The claims are also checked for absence of the old frame's blame-free phrasing ("the same
+    /// instruction you received earlier"), which named no cause at all.
+    #[test]
+    fn the_reseat_frame_never_blames_the_user_for_the_repetition() {
+        let frame = RESEAT_ALREADY_DELIVERED_FRAME;
+
+        // Claim 1: the harness is named as what re-seats (and so as the cause of the repetition).
+        assert!(
+            frame.contains("harness"),
+            "the frame must name the harness as the cause of the repetition: {frame:?}"
+        );
+        assert!(
+            frame.contains("re-seated by the harness"),
+            "the frame must say the harness re-seated the block: {frame:?}"
+        );
+
+        // Claim 2: the user did NOT repeat it, and nothing is asking again.
+        assert!(
+            frame.contains("user has not repeated"),
+            "the frame must state the user did not repeat the instruction: {frame:?}"
+        );
+        assert!(
+            frame.contains("nothing below is asking again"),
+            "the frame must state nothing is asking again: {frame:?}"
+        );
+
+        // Claim 3: do not count appearances, and do not report a re-seat as a repeated ask.
+        assert!(
+            frame.contains("Do not count how many times"),
+            "the frame must forbid counting how many times the instruction appears: {frame:?}"
+        );
+        assert!(
+            frame.contains("do not report a re-seat back to the user as a repeated ask"),
+            "the frame must forbid reporting a re-seat as a repeated ask: {frame:?}"
+        );
+
+        // Claim 4: keep carrying it out; report only what actually changed.
+        assert!(
+            frame.contains("Keep carrying the instruction out"),
+            "the frame must keep the instruction in force: {frame:?}"
+        );
+        assert!(
+            frame.contains("report only what has actually changed"),
+            "the frame must ask for a report of what changed, not an acknowledgement: {frame:?}"
+        );
+
+        // Still meta harness text, never the user's voice, and never an AI-ism.
+        assert!(
+            frame.starts_with("[harness]"),
+            "the frame stays marked as harness text: {frame:?}"
+        );
+        assert!(
+            !frame.contains("Let's") && !frame.contains("Let us"),
+            "the frame stays harness copy, not conversational filler: {frame:?}"
+        );
+
+        witness(&format!(
+            "WITNESS #470-followup frame=reworded cause=harness user_repeated=false \
+             reporting_forbidden=true chars={}",
+            frame.chars().count()
+        ));
     }
 
     /// #417: the queued-prompt seam appends the operator's prompt to the newest **user** message
