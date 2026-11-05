@@ -272,6 +272,16 @@ pub trait TurnObserver: Send + Sync {
     /// Defaulted to a no-op so existing observers (and `-p`, which does not journal per round)
     /// compile and behave unchanged.
     fn tool_round_complete(&self, _messages: &[Message]) {}
+    /// #277 R2: may the loop release old tool payloads **mid-run**?
+    ///
+    /// `true` only when this observer has written every completed tool round to durable storage
+    /// (the interactive session's journal), so stubbing an old message in the live `Vec` cannot
+    /// lose anything: the full content is already on disk and resume restores it. `-p` persists
+    /// the transcript only after the run returns, so a mid-run stub there would reach the disk —
+    /// its default stays `false`. See [`crate::dynmem::release_resident`] for the byte budget.
+    fn tool_rounds_are_journaled(&self) -> bool {
+        false
+    }
     /// A transient model-call failure is about to be retried (#290): `detail` names the status
     /// (or `transport reset`), `attempt` is the attempt about to start, `max` the total allowed.
     /// Defaulted to a no-op.
@@ -2769,6 +2779,22 @@ impl Agent {
                 // already saw.
                 if let Some(obs) = observer {
                     obs.tool_round_complete(&messages);
+                    // #277 R2: this round is on disk, so the payloads of rounds the fold keeps
+                    // only on the wire no longer need to be retained in memory for the rest of a
+                    // long turn. Same byte budget and same oldest-first pass as the run-entry
+                    // release; `keep_recent` protects the working set the model is using now.
+                    if obs.tool_rounds_are_journaled() {
+                        let stats = crate::dynmem::release_resident_with(&mut messages, limits);
+                        if stats.evicted_bytes > 0 {
+                            jack_provider::debug::log(&format!(
+                                "jack-resident: mid-run evicted={} messages={} after={} turn={}",
+                                stats.evicted_bytes,
+                                stats.evicted_messages,
+                                stats.after_bytes,
+                                turns
+                            ));
+                        }
+                    }
                 }
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
@@ -13918,6 +13944,158 @@ mod tests {
             !body_text(last).contains("REPORT-1 "),
             "the first report's body must be folded — otherwise the ledger is not what preserves \
              the read"
+        );
+    }
+
+    /// #277 R2 — the release used to run only at a run boundary, so one long agentic turn retained
+    /// every tool payload until it returned (`max_turns: None` in production). When the observer
+    /// has journaled each completed round to durable storage, the loop now releases old payloads
+    /// mid-run; without that guarantee it must keep them, because `-p` writes the transcript only
+    /// after the run returns and a mid-run stub there would reach the disk.
+    ///
+    /// The paired arms are the measurement: the journaled run's first result is stubbed while the
+    /// observer saw its full text at journal time; the un-journaled run keeps it verbatim.
+    #[tokio::test]
+    async fn a_journaled_loop_releases_old_payloads_mid_run() {
+        const ROUNDS: u64 = 14;
+        const PAYLOAD: usize = 8 * 1024;
+
+        struct BigRunner;
+        #[async_trait]
+        impl ToolRunner for BigRunner {
+            async fn run(&self, _call_id: &str, _tool: &str, input: &Value) -> ToolOutput {
+                let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
+                ToolOutput {
+                    content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        /// Journals like the interactive session: records the first result's length at each call,
+        /// and tells the loop whether that journal exists.
+        struct Journal {
+            journaled: bool,
+            first_result_len: Mutex<Vec<usize>>,
+        }
+        impl TurnObserver for Journal {
+            fn text_delta(&self, _text: &str) {}
+            fn text_done(&self) {}
+            fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+            fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+            fn tool_round_complete(&self, messages: &[Message]) {
+                for message in messages {
+                    for block in &message.content {
+                        if let ContentBlock::ToolResult { content, .. } = block {
+                            let text = content.as_str().unwrap_or_default();
+                            if text.starts_with("RESULT-0 ") {
+                                self.first_result_len.lock_ok().push(text.len());
+                            }
+                        }
+                    }
+                }
+            }
+            fn tool_rounds_are_journaled(&self) -> bool {
+                self.journaled
+            }
+        }
+
+        async fn drive(journaled: bool) -> (Vec<Message>, Vec<usize>) {
+            let mut provider = StubProvider::new(Quirks::VANILLA);
+            for n in 0..ROUNDS {
+                provider = provider.with_script(vec![
+                    Event::ToolCallDelta {
+                        id: format!("c{n}"),
+                        name: Some("probe".into()),
+                        arguments_json: format!("{{\"n\":{n}}}"),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ]);
+            }
+            provider = provider.with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+            let provider = SharedStub::new(provider);
+            let observer = Journal {
+                journaled,
+                first_result_len: Mutex::new(Vec::new()),
+            };
+            let agent = Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    max_turns: Some(ROUNDS as u32 + 2),
+                    // 64 KiB: the shipped default (64 MiB) is unreachable in a unit test; the
+                    // same lever the --resident-stats witness uses lowers it.
+                    resident_stats_kib: Some(64),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![ToolDefinition {
+                    name: "probe".into(),
+                    description: "Return a large payload".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                }],
+                Box::new(BigRunner),
+            );
+            let result = agent
+                .run_with(
+                    vec![Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: "run the probes".into(),
+                        }],
+                        is_meta: false,
+                    }],
+                    Some(&observer),
+                )
+                .await
+                .expect("stub turn runs");
+            assert_eq!(result.outcome, TurnOutcome::EndTurn);
+            let seen = observer.first_result_len.lock_ok().clone();
+            (result.messages, seen)
+        }
+
+        let first_result = |messages: &[Message]| -> String {
+            messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(content.to_string()),
+                    _ => None,
+                })
+                .expect("the turn produced a tool result")
+        };
+
+        let (journaled, seen) = drive(true).await;
+        assert!(
+            seen.first().is_some_and(|len| *len > PAYLOAD),
+            "the journal must have written the FULL payload before any release: {seen:?}"
+        );
+        let stubbed = first_result(&journaled);
+        assert!(
+            stubbed.contains("RESULT-0"),
+            "the stub keeps a locator head, got {stubbed:.120}"
+        );
+        assert!(
+            !stubbed.contains(&"p".repeat(1024)),
+            "a journaled long run must release the folded-away payload from memory"
+        );
+
+        let (kept, _) = drive(false).await;
+        assert!(
+            first_result(&kept).contains(&"p".repeat(1024)),
+            "without a journal the payload MUST be retained: -p writes it to disk after the run"
         );
     }
 
