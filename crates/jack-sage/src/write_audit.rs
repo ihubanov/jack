@@ -20,7 +20,10 @@
 //! * `replacement_forwarded` — whether the submit body carried `replaces_memory_id` at all.
 //! * `replaces_old_id` / `new_id` — the replacement pair as sent/returned.
 //! * `readback` — the result of the post-write read-back. `null` fields mean **not measured**
-//!   (the query did not run or failed), never `false`.
+//!   (the query did not run or failed), never `false`. Since #487 the read-back runs for **every**
+//!   write, not only a replacement: `new_present` says whether the accepted record came back
+//!   `committed`, `new_held` says whether it came back accepted-but-`proposed` (held by the memory
+//!   gate), and `ran` says whether the queries completed at all.
 //! * `applied` — **derived only from `readback`**: `true` iff the old id was observed
 //!   `deprecated` AND the new content/id was observed present. `null` when no replacement was
 //!   forwarded. A 2xx submit can never set this true.
@@ -65,10 +68,13 @@ pub const MAX_AUDIT_BYTES: u64 = 5 * 1024 * 1024;
 /// interleave a line.
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
 
-/// The post-write read-back observation for a replacement.
+/// The post-write read-back observation.
 ///
 /// Every field is deliberately `Option`-bearing: `ran=false` and `None` mean **not measured**,
 /// which is distinct from a measured `false`.
+///
+/// #487: the read-back is **not** replacement-only. Every write is read back, so `new_present`
+/// (and `new_held`) describe a plain write just as much as a replacement's new half.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Readback {
     /// Whether the read-back queries completed at all.
@@ -77,6 +83,26 @@ pub struct Readback {
     pub old_deprecated: Option<bool>,
     /// Whether the new content (or its id) was observed committed.
     pub new_present: Option<bool>,
+    /// Whether the new content (or its id) was observed **held for review** (`proposed`): the
+    /// node accepted the write but the memory gate has not committed it to durable knowledge.
+    pub new_held: Option<bool>,
+}
+
+/// What the read-back says about the write itself (#487), independent of any replacement arm.
+///
+/// This is the value the model-visible verdict is derived from: a submit's 2xx is never an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    /// The record came back from the read-back with status `committed`.
+    Committed,
+    /// The record came back, but the memory gate is holding it `proposed`. It is in the store
+    /// (recallable) yet not durable knowledge — confirmed, not settled.
+    Held,
+    /// The read-back ran and found the write nowhere: the write is **NOT** confirmed.
+    Missing,
+    /// The read-back could not run, so the write is **NOT** confirmed either — an unmeasured
+    /// write is never reported as written.
+    Unconfirmed,
 }
 
 impl Readback {
@@ -85,6 +111,46 @@ impl Readback {
     #[must_use]
     pub fn is_applied(&self) -> bool {
         self.ran && self.old_deprecated == Some(true) && self.new_present == Some(true)
+    }
+
+    /// What this read-back says about the write, as a [`Confirmation`].
+    #[must_use]
+    pub fn confirmation(&self) -> Confirmation {
+        if self.new_present == Some(true) {
+            return Confirmation::Committed;
+        }
+        if self.new_held == Some(true) {
+            return Confirmation::Held;
+        }
+        if self.ran {
+            Confirmation::Missing
+        } else {
+            Confirmation::Unconfirmed
+        }
+    }
+
+    /// The model-facing reason this write is **not confirmed**, or `None` when it is (#487).
+    ///
+    /// The audit JSONL is debug-only and off by default, so this string is the signal the model
+    /// actually sees: an unconfirmed write is a failed write (#185), never a success-shaped
+    /// result with a quiet note.
+    #[must_use]
+    pub fn unconfirmed_reason(&self) -> Option<String> {
+        match self.confirmation() {
+            Confirmation::Committed | Confirmation::Held => None,
+            Confirmation::Missing => Some(
+                "the write was NOT confirmed: the node accepted the submit, but the read-back \
+                 queried the store and did not find the record (neither `committed` nor held \
+                 `proposed`). Treat it as not stored and re-send it if it matters."
+                    .into(),
+            ),
+            Confirmation::Unconfirmed => Some(
+                "the write was NOT confirmed: the node accepted the submit, but the read-back \
+                 query could not run, so nothing proves the record landed. Treat it as not stored \
+                 and re-send it if it matters."
+                    .into(),
+            ),
+        }
     }
 }
 
@@ -153,6 +219,13 @@ pub fn write_record(
             "ran": readback.ran,
             "old_deprecated": readback.old_deprecated,
             "new_present": readback.new_present,
+            "new_held": readback.new_held,
+            "confirmation": match readback.confirmation() {
+                Confirmation::Committed => "committed",
+                Confirmation::Held => "held",
+                Confirmation::Missing => "missing",
+                Confirmation::Unconfirmed => "unconfirmed",
+            },
         },
         "applied": if forwarded { Some(readback.is_applied()) } else { None },
     })
@@ -288,6 +361,7 @@ mod tests {
             ran: true,
             old_deprecated: Some(true),
             new_present: None,
+            new_held: None,
         };
         assert_eq!(
             write_record(Some("n"), Some("o"), &partial)["applied"],
@@ -298,6 +372,7 @@ mod tests {
             ran: true,
             old_deprecated: Some(true),
             new_present: Some(true),
+            new_held: None,
         };
         assert_eq!(write_record(Some("n"), Some("o"), &full)["applied"], true);
     }
