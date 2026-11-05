@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures_util::task::AtomicWaker;
 use futures_util::StreamExt;
 use jack_provider::{
     ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
@@ -3307,10 +3308,12 @@ impl Agent {
     /// one stop is the **action boundary**: once a tool call has started streaming the abort stands
     /// and the caller renders the one error line, because an action is not replayed.
     ///
-    /// The sleep is a plain thread sleep deliberately: jack-core is runtime-agnostic (the crate
-    /// carries no `tokio` dependency). It runs on the turn's own thread, on an error path, and
-    /// only between attempts — the waits are what let a multi-minute outage pass (the #297
-    /// defect was a 0.75 s ceiling on that same thread, not the sleep itself).
+    /// The sleep is runtime-agnostic deliberately: jack-core carries no `tokio` dependency. On the
+    /// turn's own thread, on an error path, and only between attempts, a run with no cancel token
+    /// takes the plain thread sleep; a cancellable run awaits [`Self::backoff_sleep`] instead, so
+    /// the caller's cancel race can win mid-wait (#433). Either way the waits are what let a
+    /// multi-minute outage pass (the #297 defect was a 0.75 s ceiling on that same thread, not
+    /// the sleep itself).
     // #480 added the per-run cancel token (8th argument); it mirrors `stream_turn`'s own allow.
     #[allow(clippy::too_many_arguments)]
     async fn stream_turn_with_retry(
@@ -3321,6 +3324,8 @@ impl Agent {
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
+        // #433: present exactly when the caller wrapped this call in `model_call_or_cancel`. Its
+        // presence selects the YIELDING backoff, so the caller's token race can win mid-wait.
         cancel: Option<&CancelToken>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let mut attempt = 0u32;
@@ -3406,11 +3411,70 @@ impl Agent {
                             "model call failed: {detail} after {attempt} attempts",
                         )));
                     };
-                    (self.retry_sleep)(wait);
+                    // #433: a cancellable run YIELDS during the backoff, so the
+                    // `model_call_or_cancel` race the caller already holds can end the turn while
+                    // it waits — instead of the cancel being observed only after the sleep. A run
+                    // with no token keeps the plain blocking sleep (and unit tests keep their
+                    // injected no-op sleeper).
+                    if cancel.is_some() {
+                        self.backoff_sleep(wait).await;
+                    } else {
+                        (self.retry_sleep)(wait);
+                    }
                     spent_ms = spent_ms.saturating_add(wait);
                 }
             }
         }
+    }
+
+    /// #433: an **interruptible** between-attempt wait.
+    ///
+    /// jack-core carries no runtime, so there is no timer: a short-lived monitor thread runs the
+    /// injected sleeper and wakes this future through an [`AtomicWaker`]. The point is not the
+    /// wake — it is that the await **YIELDS**. The caller wraps this whole call in
+    /// `model_call_or_cancel`, so while the backoff is pending that race can poll the turn's
+    /// `CancelToken`; before this, `(self.retry_sleep)(wait)` blocked the loop thread for the
+    /// whole sleep and a cancel issued during it was not observed until the ladder finished.
+    ///
+    /// Called only on a cancellable run ([`Option::is_some`] at the call site); a run with no
+    /// token keeps the plain blocking sleep, and unit tests keep their injected no-op sleeper.
+    async fn backoff_sleep(&self, ms: u64) {
+        struct Wait {
+            done: AtomicBool,
+            waker: AtomicWaker,
+            started: AtomicBool,
+        }
+        let wait = Arc::new(Wait {
+            done: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+            started: AtomicBool::new(false),
+        });
+        let sleep = self.retry_sleep;
+        futures_util::future::poll_fn({
+            let wait = Arc::clone(&wait);
+            move |cx: &mut std::task::Context<'_>| {
+                wait.waker.register(cx.waker());
+                if wait.done.load(Ordering::SeqCst) {
+                    return std::task::Poll::Ready(());
+                }
+                if !wait.started.swap(true, Ordering::SeqCst) {
+                    let wait = Arc::clone(&wait);
+                    std::thread::spawn(move || {
+                        sleep(ms);
+                        wait.done.store(true, Ordering::SeqCst);
+                        wait.waker.wake();
+                    });
+                }
+                // Re-check after starting the monitor: the thread may already have finished
+                // between the check above and the registration.
+                if wait.done.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        })
+        .await;
     }
 
     /// #297: the next transient wait, or `None` when taking it would spend PAST the stated
