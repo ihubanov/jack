@@ -1885,7 +1885,14 @@ impl HttpSageTransport {
     /// #487: the submit goes through [`Self::submit_audited`], so the record is **read back** and
     /// an unconfirmed write is a loud [`SageError::Rejected`] — never an `Ok` that says "written"
     /// over a store that does not have it.
-    fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
+    ///
+    /// #494: the read-back is **returned**, not discarded. The verified turn end has to tell a
+    /// record the store committed from one its memory gate is only holding `proposed`, and the
+    /// read-back is the only surface that knows the difference.
+    fn commit_now(
+        &self,
+        request: &RememberRequest,
+    ) -> Result<crate::write_audit::Readback, SageError> {
         // #457: upload the record's evidence at COMMIT time and carry the returned id onto the
         // submit. Off (or no source supplied) leaves the request untouched.
         let armed = if self.config.evidence {
@@ -1895,10 +1902,10 @@ impl HttpSageTransport {
         };
         // #487: through the audited submit, so a 2xx the store did not keep is an error.
         // #456: the accepted id still feeds the recall-side collapse, and only on success.
-        let (accepted, _readback) =
+        let (accepted, readback) =
             self.submit_audited("sage_remember", &armed, &self.held_schedule())?;
         self.note_applied_replacement(&armed, &accepted);
-        Ok(())
+        Ok(readback)
     }
 
     /// Record one accepted REPLACES pair for the recall-side client defence (#456).
@@ -2692,7 +2699,7 @@ impl SageTransport for HttpSageTransport {
                     // and "the write was refused" produce byte-identical results. The failure and
                     // the opt-in read-back both go to stderr, where the session log keeps them.
                     match self.commit_now(&request) {
-                        Ok(()) => {
+                        Ok(_readback) => {
                             if self.config.verify_write {
                                 match self.write_is_visible(&request) {
                                     Ok(true) => {}
@@ -2771,19 +2778,30 @@ impl SageTransport for HttpSageTransport {
     }
 
     fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
-        self.commit_now(request)
+        self.commit_now(request).map(|_| ())
     }
 
-    fn commit_staged(&self) -> Result<usize, SageError> {
+    /// #494: the counts come from each record's **read-back**, never from the submit's status.
+    /// A record the node accepted but its memory gate is holding `proposed` is counted `held`,
+    /// not `committed` — the submit 2xx says only that the node took the request.
+    fn commit_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
         // Drained up front: a failure must not leave landed records in the buffer to be written
         // again. The first error is returned; whatever landed stays landed.
         let pending = self.take_staged();
-        let mut landed = 0usize;
+        let mut counts = crate::client::StagedCommit::default();
         for request in &pending {
-            self.commit_now(request)?;
-            landed += 1;
+            let readback = self.commit_now(request)?;
+            match readback.confirmation() {
+                crate::write_audit::Confirmation::Held => counts.held += 1,
+                // #487 refuses a write it could not confirm, so these arms are unreachable from a
+                // successful `commit_now`. Counting them as committed is still the honest default
+                // for a store that reported the record present.
+                crate::write_audit::Confirmation::Committed
+                | crate::write_audit::Confirmation::Missing
+                | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
+            }
         }
-        Ok(landed)
+        Ok(counts)
     }
 
     fn drop_staged(&self) -> usize {
@@ -3655,7 +3673,10 @@ mod egress_tests {
             "staging a record must make no request"
         );
 
-        assert_eq!(t.commit_staged().unwrap(), 2);
+        // #494: the count is the read-back's — this node reports the record `committed`.
+        let counts = t.commit_staged().unwrap();
+        assert_eq!(counts.committed, 2, "{counts:?}");
+        assert_eq!(counts.held, 0, "{counts:?}");
 
         let seen = seen.lock().unwrap();
         // #487 makes a write submit + read back (embed + query), so count the submits by route
@@ -3687,7 +3708,8 @@ mod egress_tests {
         t.call("sage_remember", &json!({"content": "unverified"}))
             .unwrap();
         assert_eq!(t.drop_staged(), 1);
-        assert_eq!(t.commit_staged().unwrap(), 0, "nothing is left to commit");
+        let counts = t.commit_staged().unwrap();
+        assert_eq!(counts.landed(), 0, "nothing is left to commit: {counts:?}");
     }
 
     // ---- #238: the signing-key fence on the write path -----------------------------------------

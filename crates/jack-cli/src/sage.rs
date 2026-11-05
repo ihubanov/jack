@@ -610,11 +610,13 @@ impl SageTransport for CliTransport {
         }
     }
 
-    fn commit_staged(&self) -> Result<usize, SageError> {
+    fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
         match &self.mode {
             TransportMode::Live(t) => t.commit_staged(),
+            // #364/#494: off the live wire nothing is submitted, so nothing landed — and the
+            // caller must not read a zero as "stored". `finish_tool_run` refuses this case.
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
-                Ok(0)
+                Ok(jack_sage::StagedCommit::default())
             }
         }
     }
@@ -1134,7 +1136,7 @@ impl SageSurface {
     ///
     /// The first submit failure (the buffer is drained either way).
     #[cfg(feature = "live-transport")]
-    pub(crate) fn commit_staged(&self) -> Result<usize, SageError> {
+    pub(crate) fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
         self.sage.client().commit_staged()
     }
 
@@ -1731,18 +1733,25 @@ impl SageMemorySink {
             let submitted = self.surface.staged_contents();
             self.surface
                 .commit_staged()
-                .map(|committed| {
-                    // #448: a hold is the node's own per-write verdict, not the startup probe
-                    // alone. When the managed judge could not load at startup, every accepted
-                    // submit is held for review; otherwise ask the node which of these writes
-                    // its gate held, and why (the queue carries the judge's reason and p).
-                    let held_verdicts = match crate::sage_node::judge_unavailable() {
-                        Some(reason) => vec![format!("judge unavailable: {reason}"); committed],
+                .map(|counts| {
+                    // #494: the COUNTS are the read-back's, never the review queue's. A record
+                    // the store committed must not be reported held because the queue happened
+                    // to list something, and a record the gate is holding must not be reported
+                    // durable because the submit returned 2xx.
+                    let held = counts.held;
+                    // #448: the verdict TEXT still comes from the node — its judge's reason and
+                    // probability. When the managed judge could not load at startup every
+                    // accepted submit is held for review, so the reason is uniform; otherwise
+                    // ask the node which of these writes its gate held, and why.
+                    let mut held_verdicts = match crate::sage_node::judge_unavailable() {
+                        Some(reason) => vec![format!("judge unavailable: {reason}"); held],
                         None => self.surface.held_verdicts(&submitted, gate_active),
                     };
-                    let held = held_verdicts.len().min(committed);
+                    // Never carry more verdicts than the read-back says are held: each verdict
+                    // is a claim about one held record.
+                    held_verdicts.truncate(held);
                     TurnCommit {
-                        committed: committed - held,
+                        committed: counts.committed,
                         dropped: 0,
                         held,
                         held_verdicts,
@@ -1779,7 +1788,7 @@ impl SageMemorySink {
 ///
 /// [`String`] when the run has no live node (nothing can be committed from a process buffer) or
 /// when the node refuses the write — both named in words that say the facts were NOT stored.
-pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<usize, String> {
+pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<jack_sage::StagedCommit, String> {
     #[cfg(feature = "live-transport")]
     {
         if !surface.is_live() {
@@ -2685,11 +2694,14 @@ mod tests {
             ),
             "the record must stage"
         );
+        // #494: the counts are the read-back's — this node answers `committed`, so the staged
+        // record is durable, not held.
+        let counts = surface.commit_staged().expect("the submit must land");
         assert_eq!(
-            surface.commit_staged().expect("the submit must land"),
-            1,
-            "exactly the staged record is submitted"
+            counts.committed, 1,
+            "exactly the staged record is committed: {counts:?}"
         );
+        assert_eq!(counts.held, 0, "nothing was held: {counts:?}");
 
         let mut set = ToolSet::new();
         register_with(&mut set, surface);
@@ -2847,6 +2859,68 @@ mod tests {
         assert!(
             commit.held_verdicts.is_empty(),
             "a committed write has no held verdict: {commit:?}"
+        );
+    }
+
+    /// #494: the counts must come from the **read-back**, not from the review queue.
+    ///
+    /// This is the measured failure exactly: `sage-write-audit.jsonl` recorded
+    /// `readback.confirmation:"held", new_held:true, ran:true` for both writes while the receipt
+    /// said `committed=2 held=0` and told the model the facts were durable. The old sink derived
+    /// `held` from `held_verdicts.len()` — a bounded, content-matched queue read — so a hold the
+    /// queue did not list was counted as a commit. Here the queue answers with **no items** while
+    /// the read-back sees the record `proposed`: the write must still be reported held.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn a_readback_hold_is_held_even_when_the_review_queue_is_silent() {
+        let fact = "a fact the gate held but the queue did not list";
+        // The record is visible ONLY in the held lane (`proposed`), and the operator queue is
+        // empty — the reviewer never saw it, or the content match missed it.
+        let (base, _seen) = serve_by_route(
+            http_json(r#"{"status":"proposed","memory_id":"mem-quiet"}"#),
+            Some(("mem-quiet", fact, jack_sage::HELD_STATUS_FILTER)),
+            http_json(r#"{"gate":{"enabled":true},"items":[],"count":0}"#),
+        );
+
+        let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let sink = SageMemorySink {
+            surface: surface.clone(),
+        };
+        assert!(
+            matches!(
+                surface.remember(&json!({ "fact": fact })),
+                Outcome::Ok { .. }
+            ),
+            "the record must stage"
+        );
+
+        let commit = sink
+            .finish_turn_with_gate(true, true)
+            .expect("a held write is confirmed, so the commit must land");
+        assert_eq!(
+            commit.held, 1,
+            "the read-back saw `proposed`, so the write is held: {commit:?}"
+        );
+        assert_eq!(
+            commit.committed, 0,
+            "a held write is NOT durable: {commit:?}"
+        );
+        assert!(
+            commit.held_verdicts.is_empty(),
+            "the queue listed nothing, so no verdict may be invented: {commit:?}"
+        );
+        // The model-visible line is the whole point: it must say held, never stored.
+        let receipt = commit
+            .receipt(true, None)
+            .expect("a held write must leave a receipt");
+        assert!(
+            receipt.contains("HELD FOR REVIEW"),
+            "the receipt must say held for review: {receipt}"
+        );
+        assert!(
+            !receipt.contains("stored"),
+            "a held fact must never be reported as durable: {receipt}"
         );
     }
 
@@ -3751,8 +3825,9 @@ mod tests {
     }
 
     /// #364: an offline surface must NOT report a successful turn end. `CliTransport::commit_staged`
-    /// answers `Ok(0)` off the live wire, so a caller that read that as "stored" would certify a
-    /// staged record that dies with its process — the vacuous green the store arm exists to prevent.
+    /// answers an all-zero count off the live wire, so a caller that read that as "stored" would
+    /// certify a staged record that dies with its process — the vacuous green the store arm exists
+    /// to prevent.
     #[test]
     fn finish_tool_run_refuses_an_offline_surface() {
         let surface = SageSurface::new(None);
@@ -3761,9 +3836,10 @@ mod tests {
                 reason.contains("committed"),
                 "the refusal must say what was NOT committed: {reason}"
             ),
-            Ok(n) => panic!(
-                "an offline surface reported {n} committed record(s) — a stage that dies with its \
-                 process is not a store"
+            Ok(counts) => panic!(
+                "an offline surface reported {} committed record(s) — a stage that dies with its \
+                 process is not a store",
+                counts.landed()
             ),
         }
     }
