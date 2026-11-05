@@ -9,7 +9,7 @@ Subcommands:
 Grading rule: progress counts only when an ARTIFACT proves it — a commit, an MR, a green
 pipeline, a closed issue. An agent saying "done" is not evidence.
 """
-import atexit, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.parse, ssl
+import json, os, subprocess, sys, time, urllib.request, urllib.parse, ssl
 
 WS = "wB"
 PROJECT = "13"
@@ -83,43 +83,30 @@ def token():
     return os.environ.get("GITLAB_TOKEN") or _CRED_TOKEN
 
 
-_CFGS = {}
+def curl_config(tok=None):
+    """The curl -K config TEXT carrying the PRIVATE-TOKEN header.
+
+    It is fed to curl on STDIN (`-K -`), so the token never touches disk and never appears on a
+    command line where the process list exposes it to every local user (#486). The previous shape
+    wrote a mode-600 temp file and removed it at exit; a file can still outlive a killed process,
+    and an agent that hand-rolls the same idea tends to leave the secret under /tmp.
+    """
+    return 'header = "PRIVATE-TOKEN: %s"\n' % (tok or token())
 
 
-def _discard(path):
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-def curl_cfg(tok=None):
-    """Mode-600 curl -K config carrying the PRIVATE-TOKEN header, so the token never appears
-    on a command line where the process list exposes it to every local user (fleet rule; same
-    shape as /tmp/jack-fleet/glapi). Cached per token value, removed at process exit."""
-    tok = tok or token()
-    path = _CFGS.get(tok)
-    if path and os.path.exists(path):
-        return path
-    fd, path = tempfile.mkstemp(prefix="jack-gl-", suffix=".cfg")
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, ('header = "PRIVATE-TOKEN: %s"\n' % tok).encode())
-    finally:
-        os.close(fd)
-    atexit.register(_discard, path)
-    _CFGS[tok] = path
-    return path
+def curl(args, tok=None, timeout=30):
+    """Run curl with the credential config on STDIN — no temp file, no secret in argv (#486)."""
+    return subprocess.run(
+        ["curl", "-sk", "-K", "-", *args],
+        input=curl_config(tok), capture_output=True, text=True, timeout=timeout)
 
 
 def gl(path):
     # NOTE: curl, not urllib — the Cloudflare edge in front of this GitLab answers urllib
-    # with 403 "error code: 1010" while curl passes. Verified 2026-09-30.
+    # with 403 "error code: 1010" while curl passes. Verified 2026-09-30. (The 1010 was a
+    # missing User-Agent, but the curl path is also what carries the header on stdin.)
     try:
-        out = subprocess.run(
-            ["curl", "-sk", "-m", "25", "-K", curl_cfg(),
-             f"{API}/projects/{PROJECT}{path}"],
-            capture_output=True, text=True, timeout=30)
+        out = curl(["-m", "25", f"{API}/projects/{PROJECT}{path}"])
         if out.returncode != 0 or not out.stdout.strip():
             return None
         return json.loads(out.stdout)

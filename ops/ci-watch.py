@@ -75,9 +75,9 @@ quiet on a broken fetch is a watcher that certifies a colour it never read.
 
 The API base is `GITLAB_API`, then `CI_API_V4_URL`. If neither is set, or either still carries the
 `example.com` placeholder (#106 redaction), the tool REFUSES at startup rather than guessing — see
-`require_api()` in ops/jack_ops.py. The token is never placed on a command line: it is written to a
-mode-600 curl `-K` config (chmod 0600) that is removed at process exit, the same shape as
-`ops/jack_ops.py:curl_cfg` and the plugin's scheduled task.
+`require_api()` in ops/jack_ops.py. The token is never placed on a command line and never written to
+a file: the curl `-K` config is fed on STDIN (`-K -`). For a local run with no `GITLAB_TOKEN`, the
+GitLab line is read from `~/.git-credentials` in-process, so no `/tmp` env file is needed (#486).
 
 ## Declared limits
 
@@ -91,11 +91,9 @@ mode-600 curl `-K` config (chmod 0600) that is removed at process exit, the same
 """
 
 import argparse
-import atexit
 import json
 import os
 import sys
-import tempfile
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -217,17 +215,8 @@ def not_run_count(events):
 
 
 # --------------------------------------------------------------------------------------------------
-# API access — token in a mode-600 -K config, never on a command line
+# API access — token in a -K config fed on STDIN, never on a command line and never on disk
 # --------------------------------------------------------------------------------------------------
-
-_API_CFG = None
-
-
-def _discard(path):
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
 
 
 def require_api(environ=None):
@@ -248,31 +237,56 @@ def require_api(environ=None):
         "Export GITLAB_API=<https://host/api/v4>.")
 
 
-def credential(environ=None):
-    """(header, token). An explicit GITLAB_TOKEN wins over CI_JOB_TOKEN (same as gate-verdict)."""
+def _credential_from_lines(lines):
+    """(host, token) from credential-line text — `https://user:token@host` or `https://token@host`.
+
+    Kept as a pure function so the self-test can prove both shapes without a file. The host is
+    never baked into the source (#106): it is read at runtime from the operator's own file.
+    """
+    for line in lines:
+        line = line.strip()
+        if "://" not in line or "@" not in line:
+            continue
+        host = line.split("@", 1)[1].split("/", 1)[0]
+        if "gitlab" in host or host.startswith("gl-"):
+            cred = line.split("://", 1)[1].split("@", 1)[0]
+            return host, (cred.split(":", 1)[1] if ":" in cred else cred).strip()
+    return "", ""
+
+
+def _local_credential(path=None):
+    """Read the operator's GitLab line in-process (#486). Missing/unreadable -> ("", "")."""
+    try:
+        with open(path or os.path.expanduser("~/.git-credentials")) as fh:
+            return _credential_from_lines(fh)
+    except OSError:
+        return "", ""
+
+
+def credential(environ=None, local_path=None):
+    """(header, token). An explicit GITLAB_TOKEN wins over CI_JOB_TOKEN (same as gate-verdict).
+
+    With neither set, a local run falls back to `~/.git-credentials` read in-process — that is
+    what makes a `/tmp` env file unnecessary (#486).
+    """
     env = os.environ if environ is None else environ
     if env.get("GITLAB_TOKEN"):
         return "PRIVATE-TOKEN", env["GITLAB_TOKEN"]
     if env.get("CI_JOB_TOKEN"):
         return "JOB-TOKEN", env["CI_JOB_TOKEN"]
+    tok = _local_credential(local_path)[1]
+    if tok:
+        return "PRIVATE-TOKEN", tok
     return None, None
 
 
-def curl_cfg(environ=None):
-    """Mode-600 curl -K config carrying the token header; removed at process exit."""
-    global _API_CFG
-    header, tok = credential(environ)
+def curl_config(environ=None, local_path=None):
+    """The curl -K config TEXT, fed to curl on STDIN (`-K -`): no temp file, no argv secret (#486)."""
+    header, tok = credential(environ, local_path)
     if not tok:
-        raise SystemExit("ci-watch: no credential — set GITLAB_TOKEN (read_api) or CI_JOB_TOKEN.")
-    fd, path = tempfile.mkstemp(prefix="jack-ci-watch-", suffix=".cfg")
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, ('header = "%s: %s"\n' % (header, tok)).encode())
-    finally:
-        os.close(fd)
-    atexit.register(_discard, path)
-    _API_CFG = path
-    return path
+        raise SystemExit("ci-watch: no credential — set GITLAB_TOKEN (read_api), CI_JOB_TOKEN, "
+                         "or a GitLab line in ~/.git-credentials.")
+    return 'header = "%s: %s"\n' % (header, tok)
 
 
 _FETCH = None   # installed by --self-test: path -> parsed JSON. None means "go to the network".
@@ -285,8 +299,8 @@ def api_get(path):
     import subprocess
     url = require_api() + path
     try:
-        out = subprocess.run(["curl", "-sk", "-m", "60", "-K", curl_cfg(), url],
-                             capture_output=True, text=True, timeout=90)
+        out = subprocess.run(["curl", "-sk", "-m", "60", "-K", "-", url],
+                             input=curl_config(), capture_output=True, text=True, timeout=90)
     except OSError as exc:
         raise FetchFailure("cannot run curl: %s" % exc)
     if out.returncode != 0:
@@ -603,6 +617,25 @@ def self_test(argv):
           credential({"GITLAB_TOKEN": "pt", "CI_JOB_TOKEN": "jt"}) == ("PRIVATE-TOKEN", "pt"))
     check("credential: CI_JOB_TOKEN alone is JOB-TOKEN",
           credential({"CI_JOB_TOKEN": "jt"}) == ("JOB-TOKEN", "jt"))
+    # #486: the token is read in-process and fed to curl on STDIN — no temp file, no argv.
+    check("#486: both credential-file shapes parse",
+          _credential_from_lines(["https://user:tok-secret@gl-ci.invalid"]) ==
+          ("gl-ci.invalid", "tok-secret") and
+          _credential_from_lines(["https://tok2@gl-ci.invalid"]) == ("gl-ci.invalid", "tok2"))
+    check("#486: a non-GitLab host is ignored",
+          _credential_from_lines(["https://user:tok@github.invalid"]) == ("", ""))
+    check("#486: an empty env with no readable credential file yields no token",
+          credential({}, local_path="/nonexistent/ci-watch-cred") == (None, None))
+    _orig_local = _local_credential
+    globals()["_local_credential"] = lambda _path=None: ("gl-x.invalid", "tok-file")
+    try:
+        check("#486: an empty env falls back to the credential file read in-process",
+              credential({}) == ("PRIVATE-TOKEN", "tok-file"))
+    finally:
+        globals()["_local_credential"] = _orig_local
+    _cfg = curl_config({"GITLAB_TOKEN": "pt"})
+    check("#486: the -K config is TEXT, not a path",
+          _cfg == 'header = "PRIVATE-TOKEN: pt"\n' and not os.path.exists(_cfg))
     check("require_api: GITLAB_API wins", require_api({"GITLAB_API": "https://h/api/v4",
                                                        "CI_API_V4_URL": "https://z/api/v4"})
           == "https://h/api/v4")

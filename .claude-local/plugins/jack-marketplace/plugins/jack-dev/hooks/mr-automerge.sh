@@ -12,29 +12,36 @@
 # does nothing is the defect (it declined four creation shapes for a whole sweep, invisibly).
 set -euo pipefail
 input="$(cat)"
-# The GitLab token must NEVER appear on a command line: `-H 'PRIVATE-TOKEN: …'` is visible in
-# the process list to every local user. Build a mode-600 curl -K config from the credential
-# file and delete it on exit (fleet rule; same shape as /tmp/jack-fleet/glapi). The python
-# body receives the config's PATH only. No `exec` here — it would replace the shell and skip
-# the trap, leaving the credential file on disk.
-cfg=""
-cleanup() { [ -n "$cfg" ] && rm -f "$cfg"; }
-trap cleanup EXIT
-tokline="$(grep -m1 'gl-dcnf-rwn' "$HOME/.git-credentials" 2>/dev/null || true)"
-if [ -n "$tokline" ]; then
-  rest="${tokline#*://}"
-  userpass="${rest%@*}"
-  cfg="$(mktemp)"
-  chmod 600 "$cfg"
-  printf 'header = "PRIVATE-TOKEN: %s"\n' "${userpass#*:}" > "$cfg"
-fi
-python3 - "$input" "$cfg" <<'PY'
+# The GitLab token must NEVER appear on a command line (visible in the process list) and is
+# NEVER written to a temp file (#486). The python body reads ~/.git-credentials in-process and
+# feeds curl its -K config on STDIN.
+python3 - "$input" <<'PY'
 import sys, json, re, subprocess, time, os
+
+def _credential():
+    """(host, token) from ~/.git-credentials — read in-process, never printed or echoed."""
+    try:
+        for line in open(os.path.expanduser("~/.git-credentials")):
+            line = line.strip()
+            if "://" not in line or "@" not in line:
+                continue
+            host = line.split("@", 1)[1].split("/", 1)[0]
+            if "gitlab" in host or host.startswith("gl-"):
+                cred = line.split("://", 1)[1].split("@", 1)[0]
+                return host, (cred.split(":", 1)[1] if ":" in cred else cred).strip()
+    except OSError:
+        pass
+    return "", ""
+
+def _curl(args, cfg, timeout=30):
+    """curl with the credential config on STDIN (-K -): no temp file, no token on argv (#486)."""
+    return subprocess.run(["curl", "-sk", "-K", "-", *args], input=cfg,
+                          capture_output=True, text=True, timeout=timeout)
+
 try:
     data = json.loads(sys.argv[1])
 except Exception:
     sys.exit(0)
-cfg = sys.argv[2] if len(sys.argv) > 2 else ''
 if data.get('tool_name') != 'Bash':
     sys.exit(0)
 cmd = str((data.get('tool_input') or {}).get('command', ''))
@@ -61,18 +68,19 @@ if not m:
           file=sys.stderr)
     sys.exit(0)
 iid = m.group(1)
-if not cfg:
+host, tok = _credential()
+if not tok:
     print(f"mr-automerge: MR !{iid} detected, but no API token in ~/.git-credentials — the reconciler will arm it.",
           file=sys.stderr)
     sys.exit(0)
-API = 'https://gl-dcnf-rwn.infosec-consult.com/api/v4/projects/13'
+API = f'https://{host}/api/v4/projects/13'
+cfg = 'header = "PRIVATE-TOKEN: %s"\n' % tok
 # HARD FILTER, not a reminder (supervisor ruling 2026-10-24): an MR labeled `by-jack` is
 # reviewed and merged by the supervisor ONLY — never by this hook, never by the reconciler,
 # whatever its pipeline says. This hook is the path that armed !681 and !698 at creation.
 # Fail CLOSED: if the label cannot be read, do not arm. A missed arm is recoverable (the
 # reconciler retries); an unwanted merge is not.
-r = subprocess.run(['curl', '-sk', '-K', cfg, f'{API}/merge_requests/{iid}'],
-                   capture_output=True, text=True)
+r = _curl([f'{API}/merge_requests/{iid}'], cfg)
 try:
     mr = json.loads(r.stdout or '{}')
 except Exception:
@@ -87,9 +95,8 @@ if 'by-jack' in (mr.get('labels') or []):
     sys.exit(0)
 armed, msg = False, ''
 for _ in range(3):
-    r = subprocess.run(['curl', '-sk', '-K', cfg, '-X', 'PUT',
-                        '--data', 'merge_when_pipeline_succeeds=true',
-                        f'{API}/merge_requests/{iid}/merge'], capture_output=True, text=True)
+    r = _curl(['-X', 'PUT', '--data', 'merge_when_pipeline_succeeds=true',
+               f'{API}/merge_requests/{iid}/merge'], cfg)
     if '"merge_when_pipeline_succeeds":true' in r.stdout:
         armed = True
         break
