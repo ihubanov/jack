@@ -971,9 +971,12 @@ mod tests {
     }
 
     /// #492: `EnterWorktree` makes a file inside the NEW checkout readable through the real
-    /// `Read` tool, and `ExitWorktree keep` restores the origin as readable while a path outside
-    /// the repository family stays refused. `keep` leaves the checkout on disk by contract, so
-    /// the test removes the temp repository (never the real one) at the end.
+    /// `Read` tool, and — the load-bearing half — keeps the ORIGIN readable while
+    /// `workspace_root` is the checkout. The negative control uses the same context with an
+    /// empty `allowed_roots` and must refuse the origin, so the row cannot pass on the workspace
+    /// root alone. `ExitWorktree keep` restores the origin as readable, a path outside the
+    /// repository family stays refused throughout, and `keep` leaves the checkout on disk by
+    /// contract, so the test removes the temp repository (never the real one) at the end.
     ///
     /// Isolation: the worktree tools mutate the shared cwd/scope CELLS only — nothing in this
     /// tree calls `set_current_dir` or a process-wide cache reset — so these rows are
@@ -1006,6 +1009,22 @@ mod tests {
             Outcome::Ok { content, .. } => assert_eq!(content, "1\tinside\n2\t"),
             other => panic!("the entered checkout must be readable: {other:?}"),
         }
+
+        // The load-bearing assertion: `workspace_root` is now the CHECKOUT, so the ORIGIN is
+        // reachable only because `widen_scope` added it. A snapshot without the widening must
+        // refuse the same file — the negative control that stops this row passing vacuously on
+        // the workspace root alone.
+        match read_through_tool(&in_ctx, &dir.join("origin.md")).await {
+            Outcome::Ok { content, .. } => assert_eq!(content, "1\torigin\n2\t"),
+            other => panic!("the origin must stay readable from the checkout: {other:?}"),
+        }
+        let pre_widen = ToolContext {
+            allowed_roots: Vec::new(),
+            ..in_ctx.clone()
+        };
+        assert_scope_refusal(&read_through_tool(&pre_widen, &dir.join("origin.md")).await);
+        // A path outside the repository family is refused from the checkout too.
+        assert_scope_refusal(&read_through_tool(&in_ctx, &outside_file).await);
 
         let exit = ExitWorktreeTool::new(session)
             .with_cwd(Arc::clone(&cell), None)
