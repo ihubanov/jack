@@ -112,6 +112,20 @@ pub struct RememberRequest {
     /// Audit note recorded on a replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_reason: Option<String>,
+    /// The source text backing this record (#457), carried **client-side only**.
+    ///
+    /// It must survive serialisation through `call_typed` to reach the staged buffer, so it is not
+    /// `skip_serializing`. It still never reaches the node: the submit body is built field by
+    /// field and never includes it, so the source cannot be smuggled into the memory itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_source: Option<String>,
+    /// The node-assigned evidence id (#457), carried onto `POST /v1/memory/submit`.
+    ///
+    /// Unlike #456's replacement fields, this one **exists** on the node's `SubmitMemoryRequest`
+    /// and is consumed by the handler: an unknown or expired id is a `400` that aborts the submit
+    /// ("evidence is refused, never silently dropped"). With the arm off it is never forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
 }
 
 impl RememberRequest {
@@ -126,6 +140,8 @@ impl RememberRequest {
             tags: None,
             replaces_memory_id: None,
             replacement_reason: None,
+            evidence_source: None,
+            evidence_id: None,
         }
     }
 }

@@ -315,6 +315,36 @@ pub fn replaces_enabled() -> bool {
     replaces_enabled_from(std::env::var(REPLACES_ENV).ok().as_deref())
 }
 
+/// The node **evidence** arm (#457), **default OFF**. When off, `remember_fact` uploads
+/// nothing, forwards no `evidence_id`, and makes the same single request it makes today. When on,
+/// a supplied `source`/`evidence` is uploaded with `POST /v1/memory/evidence` and the returned id
+/// is carried on `POST /v1/memory/submit`, so the node's own support judge
+/// (`voter.Gate.SupportJudges`) has something to read.
+pub const EVIDENCE_ENV: &str = "JACK_SAGE_EVIDENCE";
+
+/// The evidence upload RPC (`POST /v1/memory/evidence`). Answers
+/// `{"evidence_id":…,"expires_in_seconds":…}` with `201`.
+pub const EVIDENCE_PATH: &str = "/v1/memory/evidence";
+
+/// The node's per-upload evidence cap (`store.MaxEvidenceBytes`, 32 KiB).
+///
+/// Not a truncation target: a shortened source can make a *true* fact look unsupported, so an
+/// over-long evidence body is refused loudly instead of being cut down and uploaded.
+pub const MAX_EVIDENCE_BYTES: usize = 32 * 1024;
+
+/// The evidence arm as a pure function of an env value, split out so it is testable without
+/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+#[must_use]
+pub fn evidence_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Whether the evidence arm is enabled (`JACK_SAGE_EVIDENCE`), default OFF.
+#[must_use]
+pub fn evidence_enabled() -> bool {
+    evidence_enabled_from(std::env::var(EVIDENCE_ENV).ok().as_deref())
+}
+
 /// Build the exact bytes signed for one request (the **observed** canonicalisation).
 ///
 /// `SHA-256(METHOD || " " || path || "\n" || body) || BigEndian(timestamp) || nonce`. Covered
@@ -700,6 +730,13 @@ pub struct HttpSageConfig {
     /// post-write read-back is taken for the audit. Turning this on does not change any other
     /// default.
     pub replaces: bool,
+    /// The node **evidence** arm (`JACK_SAGE_EVIDENCE`, #457), **default OFF**.
+    ///
+    /// Off: no evidence is uploaded, no `evidence_id` is forwarded, and the write makes exactly
+    /// the requests it makes today. On: a supplied `source`/`evidence` is uploaded with
+    /// `POST /v1/memory/evidence` and its id is carried on the submit, so the node's support
+    /// judge can read it.
+    pub evidence: bool,
     /// Where to append the REPLACES write-audit JSONL (#456), or `None` for no audit I/O.
     ///
     /// [`write_audit::audit_path`] resolves `JACK_SAGE_WRITE_AUDIT` first and falls back to the
@@ -806,6 +843,7 @@ impl HttpSageConfig {
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
             replaces: replaces_enabled(),
+            evidence: evidence_enabled(),
             // The env path only; the `--debug` default is filled by
             // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
             write_audit_path: crate::write_audit::audit_path(false),
@@ -1739,10 +1777,106 @@ impl HttpSageTransport {
                 }
             }
         }
+        // #457: the evidence id is a field the node actually reads, so it is forwarded whenever
+        // the arm is on. Off leaves the body byte-identical to today's.
+        let evidence_id = if self.config.evidence {
+            request
+                .evidence_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        };
+        if let Some(id) = evidence_id {
+            body["evidence_id"] = json!(id);
+        }
         serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
             tool: "sage_remember".into(),
             detail: format!("serialize submit request: {e}"),
         })
+    }
+
+    /// Upload one evidence body (#457) and return the node-assigned id.
+    ///
+    /// The node keeps the text out of band and hands back an opaque id; the support judge reads it
+    /// only once a submit claims it. Archives fail **loudly** rather than degrading: an over-long
+    /// body is refused instead of truncated (a shortened source can make a true fact look
+    /// unsupported), and a 429 is surfaced with its reason rather than retried into a silent
+    /// fallback that would report a guarantee it did not deliver.
+    fn upload_evidence(&self, text: &str) -> Result<String, SageError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: "#457: evidence is empty after trimming; nothing to upload".into(),
+            });
+        }
+        if text.len() > MAX_EVIDENCE_BYTES {
+            return Err(SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: format!(
+                    "#457: evidence is {} bytes, over the node's {MAX_EVIDENCE_BYTES}-byte cap; \
+                     refusing rather than uploading a truncated source",
+                    text.len()
+                ),
+            });
+        }
+        let body = serde_json::to_vec(&json!({ "evidence": text })).map_err(|e| {
+            SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: format!("#457: serialize evidence upload: {e}"),
+            }
+        })?;
+        let url = format!("{}{EVIDENCE_PATH}", self.config.endpoint);
+        // #344: sign the path the request line actually carries (endpoint prefix included).
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        if !(200..300).contains(&response.status) {
+            return Err(SageError::Rejected {
+                tool: "sage_remember".into(),
+                detail: format!(
+                    "#457: evidence upload refused — HTTP {}: {}",
+                    response.status,
+                    response.body_text()
+                ),
+            });
+        }
+        let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        parsed
+            .get("evidence_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: format!(
+                    "#457: the node accepted the evidence upload but returned no evidence_id: \
+                     {parsed}"
+                ),
+            })
+    }
+
+    /// Attach an uploaded evidence id to the record about to be submitted (#457).
+    ///
+    /// The upload happens **at commit time**, not at stage time: a turn that is dropped commits
+    /// nothing and therefore claims no evidence, and the id's 1 h TTL is spent only by a write
+    /// that is actually being made.
+    fn with_evidence(&self, request: &RememberRequest) -> Result<RememberRequest, SageError> {
+        let Some(source) = request.evidence_source.as_deref() else {
+            return Ok(request.clone());
+        };
+        let id = self.upload_evidence(source)?;
+        let mut armed = request.clone();
+        armed.evidence_id = Some(id);
+        Ok(armed)
     }
 
     /// §13.8: commit one record **now** — the harness path, at verified turn end. This is the
@@ -1753,11 +1887,18 @@ impl HttpSageTransport {
     /// an unconfirmed write is a loud [`SageError::Rejected`] — never an `Ok` that says "written"
     /// over a store that does not have it.
     fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
+        // #457: upload the record's evidence at COMMIT time and carry the returned id onto the
+        // submit. Off (or no source supplied) leaves the request untouched.
+        let armed = if self.config.evidence {
+            self.with_evidence(request)?
+        } else {
+            request.clone()
+        };
         // #487: through the audited submit, so a 2xx the store did not keep is an error.
         // #456: the accepted id still feeds the recall-side collapse, and only on success.
         let (accepted, _readback) =
-            self.submit_audited("sage_remember", request, &self.held_schedule())?;
-        self.note_applied_replacement(request, &accepted);
+            self.submit_audited("sage_remember", &armed, &self.held_schedule())?;
+        self.note_applied_replacement(&armed, &accepted);
         Ok(())
     }
 
@@ -3154,6 +3295,7 @@ mod egress_tests {
             commit_on_remember: false,
             verify_write: false,
             replaces: false,
+            evidence: false,
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
@@ -3177,6 +3319,7 @@ mod egress_tests {
             commit_on_remember: false,
             verify_write: false,
             replaces: false,
+            evidence: false,
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
@@ -4399,6 +4542,96 @@ mod egress_tests {
         let mut config = transport("http://127.0.0.1:1").config.clone();
         config.replaces = with_replaces;
         config
+    }
+
+    fn evidence_config(with_evidence: bool) -> HttpSageConfig {
+        let mut config = transport("http://127.0.0.1:1").config.clone();
+        config.evidence = with_evidence;
+        config
+    }
+
+    /// #457 flag OFF: a caller may carry a source and an id, but the submit body is
+    /// **byte-identical** to the pre-flag wire — neither reaches the node.
+    #[test]
+    fn the_evidence_flag_off_leaves_the_submit_body_byte_identical() {
+        let t = HttpSageTransport::new(evidence_config(false)).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.memory_type = Some(MemoryType::Fact);
+        request.domain = Some("facts".into());
+        request.evidence_source = Some("datasheet rev B: rated 40 kW".into());
+        request.evidence_id = Some("ev-1".into());
+
+        let bytes = t.submit_body(&request).unwrap();
+        let expected = json!({
+            "confidence_score": DEFAULT_UNGROUNDED_CONFIDENCE,
+            "content": "a fact",
+            "domain_tag": "facts",
+            "embedding": Value::Null,
+            "memory_type": "fact",
+            "provider": "test",
+        });
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&expected).unwrap(),
+            "flag off must produce today's bytes exactly"
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("evidence_id").is_none(), "{body}");
+        assert!(
+            body.get("evidence_source").is_none(),
+            "the source text must never ride on the submit body: {body}"
+        );
+    }
+
+    /// #457 flag ON: the node-assigned id reaches the wire body under SAGE's own field name,
+    /// while the raw source text stays client-side.
+    #[test]
+    fn the_evidence_flag_on_carries_only_the_id_never_the_source() {
+        let t = HttpSageTransport::new(evidence_config(true)).unwrap();
+        let mut request = RememberRequest::new("a fact");
+        request.memory_type = Some(MemoryType::Fact);
+        request.domain = Some("facts".into());
+        request.evidence_source = Some("datasheet rev B: rated 40 kW".into());
+        request.evidence_id = Some("ev-1".into());
+
+        let body: Value = serde_json::from_slice(&t.submit_body(&request).unwrap()).unwrap();
+        assert_eq!(body["evidence_id"], json!("ev-1"));
+        assert!(
+            body.get("evidence_source").is_none(),
+            "the source is uploaded out of band, never submitted: {body}"
+        );
+    }
+
+    /// #457: the arm is a pure function of the env value, default OFF.
+    #[test]
+    fn the_evidence_flag_parses_like_the_other_arms() {
+        assert!(!evidence_enabled_from(None));
+        for on in ["1", "true", "TRUE", "yes", " true "] {
+            assert!(evidence_enabled_from(Some(on)), "{on:?} should enable");
+        }
+        for off in ["", "0", "false", "no", "on"] {
+            assert!(!evidence_enabled_from(Some(off)), "{off:?} should not enable");
+        }
+    }
+
+    /// #457: an over-long source is REFUSED, never truncated — a shortened source can make a true
+    /// fact look unsupported.
+    #[test]
+    fn an_over_long_evidence_body_is_refused_not_truncated() {
+        let t = HttpSageTransport::new(evidence_config(true)).unwrap();
+        let huge = "e".repeat(MAX_EVIDENCE_BYTES + 1);
+        let err = t.upload_evidence(&huge).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("refusing"), "{message}");
+        assert!(message.contains(&MAX_EVIDENCE_BYTES.to_string()), "{message}");
+    }
+
+    /// #457: a blank source is a caller error, not a silent no-op write.
+    #[test]
+    fn blank_evidence_is_refused() {
+        let t = HttpSageTransport::new(evidence_config(true)).unwrap();
+        let err = t.upload_evidence("   ").unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
     }
 
     /// #456 flag OFF: a caller may set replacement fields, but the serialized body is
