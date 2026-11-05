@@ -779,6 +779,11 @@ pub struct TuiUi<B: Backend> {
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
     monitors: Mutex<usize>,
+    /// #295 gap 2: detached children (a `run_in_background` shell or subagent) still live in this
+    /// session, pushed by the runner's `BackgroundTasksChanged`. `0` draws nothing. The count is the
+    /// task registry's — the renderer sees a background child's start event and then nothing until
+    /// it reports, so it could not derive a live count from its own rows.
+    background_tasks: Mutex<usize>,
     /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
     /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
     /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
@@ -1052,6 +1057,7 @@ impl<B: Backend> TuiUi<B> {
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
+            background_tasks: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
@@ -4279,7 +4285,14 @@ impl<B: Backend> TuiUi<B> {
                 // monitor is not a registry row), so the runner pushes it as `MonitorsChanged`;
                 // `0` draws nothing, leaving an ordinary frame byte-identical.
                 let monitors = *self.monitors.lock().unwrap();
-                row_spans(&row.with_monitors(monitors), &theme)
+                // #295 gap 2: the live detached-children count, on either row, from the registry.
+                // `0` draws nothing, so the parity fixture's frames are unchanged.
+                let background_tasks = *self.background_tasks.lock().unwrap();
+                row_spans(
+                    &row.with_monitors(monitors)
+                        .with_background_tasks(background_tasks),
+                    &theme,
+                )
             };
             f.render_widget(Paragraph::new(Line::from(spans)), chunks[7]);
             if let Some(dialog) = &dialog {
@@ -5930,6 +5943,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // count itself is the sink's, so this arm only stores what the runner pushed.
             UiEvent::MonitorsChanged { count } => {
                 *self.monitors.lock().unwrap() = count;
+            }
+            // #295 gap 2: the session's live detached-children count. Same shape as the monitors
+            // arm above — the registry owns the number, this only stores what the runner pushed.
+            UiEvent::BackgroundTasksChanged { count } => {
+                *self.background_tasks.lock().unwrap() = count;
             }
             UiEvent::RunResult { .. } => {}
         }
@@ -8637,6 +8655,83 @@ mod tests {
 
         // Witness for the CI trace (libtest hides prints for a PASSING test).
         witness(&format!("WITNESS #295-U2-pair: row_in_only={row:?}"));
+    }
+
+    /// #295 gap 2: the live status row names how many **detached** children are still running, and
+    /// an ordinary session's frame stays byte-identical at `0`.
+    ///
+    /// The figure is the task registry's, pushed by the runner as `BackgroundTasksChanged`. Before
+    /// this, a background shell or subagent drew its start event and then nothing until it
+    /// reported, so the operator could not tell whether anything was still running off the turn.
+    /// The silence arm is the load-bearing half: every existing frame must stay unchanged.
+    #[tokio::test]
+    async fn the_live_row_names_live_background_tasks() {
+        let ui = TuiUi::new(TestBackend::new(90, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        *ui.elapsed_pin.lock().unwrap() = Some(31_000);
+        ui.set_working(Some((
+            0,
+            TurnMetrics {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                ..TurnMetrics::default()
+            },
+        )));
+
+        // Silence at 0: no count, no stray separator for a session with nothing detached.
+        let none = painted(&ui);
+        let row = none
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{none}"));
+        assert!(
+            !row.contains("background"),
+            "a session with no detached children draws no count (#295 gap 2):\n{row:?}"
+        );
+
+        // Two live detached children: the count is named on the working row.
+        ui.emit(UiEvent::BackgroundTasksChanged { count: 2 }).await;
+        let two = painted(&ui);
+        let row = two
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{two}"));
+        assert!(
+            row.contains("2 background tasks"),
+            "the live row must name live background tasks (#295 gap 2):\n{row:?}"
+        );
+        let row_two = row.to_string();
+
+        // One reads singular, not `1 background tasks`.
+        ui.emit(UiEvent::BackgroundTasksChanged { count: 1 }).await;
+        let one = painted(&ui);
+        let row = one
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{one}"));
+        assert!(
+            row.contains("1 background task"),
+            "one reads singular (#295 gap 2):\n{row:?}"
+        );
+        assert!(
+            !row.contains("1 background tasks"),
+            "no plural for one (#295 gap 2):\n{row:?}"
+        );
+
+        // The last child finishing clears the figure — the row must go back to how it was.
+        ui.emit(UiEvent::BackgroundTasksChanged { count: 0 }).await;
+        let cleared = painted(&ui);
+        let row = cleared
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{cleared}"));
+        assert!(
+            !row.contains("background"),
+            "a cleared count disappears (#295 gap 2):\n{row:?}"
+        );
+
+        // Witness for the CI trace (libtest hides prints for a PASSING test).
+        witness(&format!("WITNESS #295-gap2: row_two={row_two:?}"));
     }
 
     /// #431 (T2-5): the live row paints the context **used percentage** the statusline payload
