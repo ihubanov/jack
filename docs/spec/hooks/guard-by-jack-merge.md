@@ -1,6 +1,6 @@
 # Spec: by-jack merge guard — normalise the project reference before matching (#483)
 
-**Area:** `area::hooks` · **Issue:** #483 · **Status:** in-tree guard (not a reference execution)
+**Area:** `area::hooks` · **Issue:** #483, #486 · **Status:** in-tree guard (not a reference execution)
 **Seam:** shipped `PreToolUse(Bash)` hook, `.claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh`
 **Fixture:** `conformance/fixtures/hooks/guard-by-jack-merge.json`
 **Self-test:** `bash guard-by-jack-merge.sh --self-test` — run by the `clean-room-guard-selftest` CI job
@@ -321,10 +321,55 @@ Live: `GET /%70rojects/13/merge_requests/1152` returns MR 1152's real labels, so
 segment is a **real** route and not a curiosity. The degenerate spellings `/%252570rojects/…` and
 `/projects/%70/…` both answer **404** live, so they are not routes and no case is built on them.
 
-The self-test is 84 cases (51 deny, 33 allow), all `ok`, exit 0; the fixture is regenerated from the
-guard's own dump and replayed against it with 0 mismatches. Mutation testing is **incomplete**: only
+The self-test was 84 cases (51 deny, 33 allow), all `ok`, exit 0, at #485; §8 records the count after
+#486. The fixture is regenerated from the guard's own dump and replayed against it with 0
+mismatches. Mutation testing is **incomplete**: only
 M1 (disable the GraphQL arm → 5 FAIL) finished. M2 (disable the `-K` arm) timed out and M3/M4 never
 ran, so **the `-K` arm's load-bearing-ness is established by its allow/deny case pairs and the
 pre-change probe above, not by a completed mutant.** The final on-disk file was re-tested after that
 interrupted run (84 green) rather than assumed to have been restored correctly.
+
+## 8. #486: creating an MR was refused — a create is a write, not a merge
+
+**The defect.** A lane became unable to open an MR at all. `POST …/projects/13/merge_requests` (no
+id after the word) is a **create**: it names no existing MR and can merge nothing. The guard's
+pinning step resolves an MR id before it can look at that MR's labels, so a collection POST resolved
+**no id** and every arm that needs one fell into the fail-closed `could not resolve the MR id` branch.
+Fail-closed was correct for a merge it could not attribute; it was wrong for a call that is not a
+merge. Measured on the tracked copy at `97a1c33f`: `curl -X POST …/projects/13/merge_requests -d
+'{"source_branch":"x","target_branch":"main"}'` → **deny**, message `could not resolve the MR id`.
+
+**The split.** `merge_requests` appears in the command in exactly two shapes, and the shape decides
+the path:
+
+| shape | example | judged by |
+|---|---|---|
+| **collection** — nothing after the word but a query string or the end | `…/merge_requests`, `…/merge_requests?per_page=1` | the create arm |
+| **member** — an id, `/merge`, `/merge_trains` or a computed segment follows | `…/merge_requests/1152`, `…/merge_requests/merge`, `…/merge_requests/$IID` | every arm above, unchanged |
+
+A command is a create **only when every** `merge_requests` occurrence in it is collection-shaped:
+one member occurrence anywhere keeps the whole command on the merge path, so
+`POST …/merge_requests -d … …/merge_requests/1152/merge` is still a merge attempt and is denied.
+`merge_trains` is excluded outright — an arming call there is never a create.
+
+**What a create may not carry.** Creating is allowed because it merges nothing; *arming auto-merge
+on the MR it creates* is the supervisor's act alone, and the guard keeps it that way. A collection
+write is denied when it carries the auto-merge field in **any** spelling — `merge_when_pipeline_succeeds`,
+`mergeWhenPipelineSucceeds`, `merge%5Fwhen_pipeline_succeeds` (the command text is decoded twice and
+lowercased before matching), or in a query string — or when its body comes from a **file**
+(`-d @f`, `--json @f`, `-F x=@f`), whose contents cannot be checked. `-d @f` is not hypothetical:
+`ops/` and every lane's own tooling pass JSON bodies that way.
+
+**What must stay allowed.** Creating on the Jack project (inline body, implied POST via `-d`, `--json`,
+query string), creating on another project, and *reads* that merely name the field
+(`GET …?with_merge_when_pipeline_succeeds=true`, `grep -rn merge_when_pipeline_succeeds ops/`) are
+self-test **allow** cases. The `mwps` match is therefore only ever consulted on the create path —
+never as a bare word match over the command — which is why the `grep` case is not a false deny.
+
+**Verification.** Self-test is now **99 cases — 59 deny, 40 allow** — all `ok`, exit 0 (measured
+`97a1c33f` + this diff). The fixture is regenerated from the guard's own `JACK_GUARD_DUMP` case list
+(so fixture and test cannot drift) and the existing case names are preserved by command, leaving a
+121-line insertion and only the `note` line rewritten. Mutation testing is again **not done** for
+this arm: its load-bearing-ness rests on the paired allow/deny cases above — remove the create arm
+and 7 allow cases flip to deny; remove the mwps/body-file vetoes and 8 deny cases flip to allow.
 
