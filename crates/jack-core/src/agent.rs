@@ -1319,6 +1319,11 @@ pub struct Agent {
     /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
     /// being waited out in CI.
     retry_sleep: fn(u64),
+    /// #297: the **stated total retry budget** — the accumulated between-attempt waits one logical
+    /// model call may spend before it abandons with [`ProviderError::RetriesExhausted`]. The
+    /// shipped value is [`TRANSIENT_RETRY_BUDGET_MS`]; a test may lower it to prove the loop stops
+    /// AT the budget without sleeping through the real two-minute ladder.
+    retry_budget_ms: u64,
     /// §11.5 auto-dispatch (#303 S1): this turn's armed directive and gate counters. Interior
     /// mutable because the turn path borrows the agent, and because a hand-off must stand the
     /// directive down mid-turn.
@@ -1423,6 +1428,7 @@ impl Agent {
             dynmem_debug: None,
             dynmem_judge: None,
             retry_sleep: retry_sleep_default,
+            retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
@@ -3211,10 +3217,11 @@ impl Agent {
     /// widened by #297).
     ///
     /// 502/503/504 responses, status-less gateway error pages on the parse path, and
-    /// connection-level resets are transient: the same request usually succeeds on a retry. At
-    /// most [`TRANSIENT_ATTEMPTS`] attempts are made, separated by an exponential,
-    /// `30 s`-capped wait ([`transient_backoff_ms`]) plus jitter — a floor of 121.5 s in total.
-    /// A still-failing transient error becomes [`ProviderError::RetriesExhausted`], whose sentence
+    /// connection-level resets are transient: the same request usually succeeds on a retry. Waits
+    /// are exponential, `30 s`-capped ([`transient_backoff_ms`]) plus jitter, and the whole ladder
+    /// is bounded by the stated [`TRANSIENT_RETRY_BUDGET_MS`] (123 s): no wait that would push the
+    /// accumulated sleep past that budget is taken, and at most [`TRANSIENT_ATTEMPTS`] attempts
+    /// are made. A still-failing transient error becomes [`ProviderError::RetriesExhausted`], whose sentence
     /// names the status (or `transport reset`), the attempt count, and that retries happened —
     /// `model call failed: HTTP 504 after 10 attempts`.
     ///
@@ -3244,6 +3251,11 @@ impl Agent {
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
         // must not spew a notice for every attempt.
         let mut idle_noticed = false;
+        // #297: the logical clock for the retry budget — the time this call has spent WAITING
+        // between attempts. The sleep is the only unbounded cost on this path, so accumulating it
+        // is exactly the budget the loop abandons at. The sleeper is injectable, so a unit test
+        // uses a fake clock and never waits the real ladder.
+        let mut spent_ms = 0u64;
         loop {
             attempt += 1;
             match self
@@ -3283,7 +3295,13 @@ impl Agent {
                             ));
                         }
                         // `attempt` is the count of failures so far, so the first wait is the base.
-                        (self.retry_sleep)(transient_backoff_ms(attempt) + jitter_ms());
+                        let Some(wait) = self.retry_wait(spent_ms, attempt) else {
+                            return Err(ProviderError::RetriesExhausted(format!(
+                                "model call failed: {IDLE_LABEL} after {attempt} attempts",
+                            )));
+                        };
+                        (self.retry_sleep)(wait);
+                        spent_ms = spent_ms.saturating_add(wait);
                         continue;
                     }
                     if !is_transient_error(&err) {
@@ -3307,10 +3325,27 @@ impl Agent {
                         TRANSIENT_ATTEMPTS
                     ));
                     // `attempt` is the count of failures so far, so the first wait is the base.
-                    (self.retry_sleep)(transient_backoff_ms(attempt) + jitter_ms());
+                    let Some(wait) = self.retry_wait(spent_ms, attempt) else {
+                        return Err(ProviderError::RetriesExhausted(format!(
+                            "model call failed: {detail} after {attempt} attempts",
+                        )));
+                    };
+                    (self.retry_sleep)(wait);
+                    spent_ms = spent_ms.saturating_add(wait);
                 }
             }
         }
+    }
+
+    /// #297: the next transient wait, or `None` when taking it would spend PAST the stated
+    /// [`TRANSIENT_RETRY_BUDGET_MS`] budget — the loop gives up instead of sleeping over it.
+    ///
+    /// `spent_ms` is the accumulated between-attempt sleep for this logical call (the logical
+    /// clock), so this is a pure comparison and a unit test drives the whole ladder with a fake
+    /// sleeper.
+    fn retry_wait(&self, spent_ms: u64, failures: u32) -> Option<u64> {
+        let wait = transient_backoff_ms(failures).saturating_add(jitter_ms());
+        (spent_ms.saturating_add(wait) <= self.retry_budget_ms).then_some(wait)
     }
 
     /// The thread this agent's fold is keyed to (#220), or `None` when no session id is configured
@@ -5165,6 +5200,15 @@ const TRANSIENT_BACKOFF_BASE_MS: u64 = 500;
 
 /// The per-wait ceiling (#297): no single sleep may block longer than 30 s.
 const TRANSIENT_BACKOFF_CAP_MS: u64 = 30_000;
+
+/// **Total retry budget: 123 s** — the stated time bound for one logical model call's transient
+/// retries (#297). The ladder below sums to 121.5 s of waits at its floor; up to 99 ms of jitter
+/// per wait adds at most ~0.9 s, so 123 s always admits every wait the ladder can produce. The
+/// loop checks this budget BEFORE each wait: a wait that would push the accumulated sleep past it
+/// is not taken, and the call stops with [`ProviderError::RetriesExhausted`] naming the attempts
+/// it did make. The bound is a time budget, not an attempt count — the count is what the ladder
+/// happens to buy inside it.
+const TRANSIENT_RETRY_BUDGET_MS: u64 = 123_000;
 
 /// The wait after `failures` consecutive transient failures (1-based), before jitter:
 /// `min(500 ms * 2^(failures - 1), 30 s)`.
@@ -9444,6 +9488,214 @@ mod tests {
         witness(&format!(
             "WITNESS #297 B: status-less page -> err=\"{err}\" requests={}",
             stub.requests().len()
+        ));
+    }
+
+    // #297 regression (a): a stub gateway that ACCEPTS each request and then DROPS the stream,
+    // staying down for a couple of logical seconds. The retry must ride it out, and a gateway that
+    // never recovers must stop AT the stated budget rather than sleeping past it.
+    //
+    // The logical clock and recorded waits are process-wide because the sleeper is a fn pointer
+    // (it must not capture); only this test touches them, so the harness's parallel threads do not
+    // interleave on them.
+    static OUTAGE_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OUTAGE_SLEEPS_MS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+    fn outage_clock_sleep(ms: u64) {
+        OUTAGE_CLOCK_MS.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        OUTAGE_SLEEPS_MS.lock().unwrap().push(ms);
+    }
+
+    /// A gateway that streams a healthy turn once the logical clock reaches `down_until_ms`, and
+    /// otherwise accepts the request and drops the stream (a connection reset, no HTTP status).
+    #[derive(Clone)]
+    struct DroppingGateway {
+        state: std::sync::Arc<DropState>,
+    }
+
+    struct DropState {
+        down_until_ms: u64,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DroppingGateway {
+        fn new(down_until_ms: u64) -> Self {
+            Self {
+                state: std::sync::Arc::new(DropState {
+                    down_until_ms,
+                    requests: std::sync::atomic::AtomicUsize::new(0),
+                }),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.state
+                .requests
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Provider for DroppingGateway {
+        fn name(&self) -> &str {
+            "dropping-gateway"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            self.state
+                .requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let down = OUTAGE_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst)
+                < self.state.down_until_ms;
+            let frames: Vec<Result<Event, ProviderError>> = if down {
+                // ACCEPTED, then the stream is cut before any body: connection-level, no status.
+                vec![Err(ProviderError::Transport(
+                    "connection reset by peer: gateway dropped the stream".into(),
+                ))]
+            } else {
+                end_turn_script("recovered after the blip")
+                    .into_iter()
+                    .map(Ok)
+                    .collect()
+            };
+            Ok(Box::pin(futures_util::stream::iter(frames)))
+        }
+    }
+
+    fn reset_outage_clock() {
+        OUTAGE_CLOCK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        OUTAGE_SLEEPS_MS.lock().unwrap().clear();
+    }
+
+    fn outage_slept_ms() -> u64 {
+        OUTAGE_SLEEPS_MS.lock().unwrap().iter().sum()
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_accepts_then_drops_for_two_seconds_is_ridden_out_within_budget() {
+        // Phase 1 — a ~2 s blip: wait 0.5 s, 1 s, then 2 s lands after the gateway is healthy
+        // (jitter < 100 ms never moves the third attempt before the 2 s mark), so the fourth
+        // attempt succeeds. The turn completes and the logical time spent is inside the budget.
+        reset_outage_clock();
+        let gateway = DroppingGateway::new(2_000);
+        let mut agent = Agent::new(Box::new(gateway.clone()), AgentConfig::default());
+        agent.retry_sleep = outage_clock_sleep;
+
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the retry outlasts a two-second blip");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        let attempts = gateway.requests();
+        let slept = outage_slept_ms();
+        assert_eq!(
+            attempts, 4,
+            "three dropped attempts, then the healthy one (2 s of outage)"
+        );
+        assert!(
+            attempts <= TRANSIENT_ATTEMPTS as usize,
+            "attempts are bounded: {attempts}"
+        );
+        assert!(
+            slept <= TRANSIENT_RETRY_BUDGET_MS,
+            "the logical elapsed {slept} ms must stay within the {TRANSIENT_RETRY_BUDGET_MS} ms budget"
+        );
+        assert_eq!(
+            slept,
+            OUTAGE_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst),
+            "the recorded sleeps are the logical clock"
+        );
+
+        // Phase 2 — a gateway that never recovers, under a budget shorter than the ladder: the
+        // loop must abandon AT the budget, not spend the shipped 123 s. Waits of 0.5 s and 1 s
+        // fit 2 s; the next (2 s) does not, so three attempts happen and the error names them.
+        reset_outage_clock();
+        let stuck = DroppingGateway::new(u64::MAX);
+        let mut tight = Agent::new(Box::new(stuck.clone()), AgentConfig::default());
+        tight.retry_sleep = outage_clock_sleep;
+        tight.retry_budget_ms = 2_000;
+
+        let err = tight
+            .run(vec![])
+            .await
+            .expect_err("the outage outlasts the budget");
+        assert_eq!(
+            err.to_string(),
+            "model call failed: transport reset after 3 attempts"
+        );
+        assert_eq!(stuck.requests(), 3, "the loop stops at the budget");
+        assert!(
+            outage_slept_ms() <= 2_000,
+            "no wait past the budget is taken: {} ms",
+            outage_slept_ms()
+        );
+        witness(&format!(
+            "WITNESS #297 retry(a): blip attempts={attempts} slept={slept}ms; \
+             budget-abandon err=\"{err}\" slept={}ms",
+            outage_slept_ms()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_healthy_stream_that_swaps_to_a_status_less_html_504_mid_stream_is_retried() {
+        // #297 regression (b): the gateway commits `200` and streams a HEALTHY chunk, then swaps
+        // to the proxy's HTML 504 page with no status line. The SHIPPED OpenAI decoder is the
+        // producer here, so the error under test is the real mid-stream shape — pre-fix it dropped
+        // the page and ended the turn on the partial chunk, so no Err frame existed to retry.
+        let chunk = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"par"}}]}"#;
+        let page = "<title>504 Gateway Time-out</title>\n<h1>504 Gateway Time-out</h1>";
+        let body = format!("data: {chunk}\n\n{page}\n");
+        let frames: Vec<Result<Event, ProviderError>> =
+            jack_provider::OpenAiDecoder::new(std::io::Cursor::new(body.as_bytes())).collect();
+        let page_index = frames
+            .iter()
+            .position(|frame| frame.is_err())
+            .expect("the mid-stream page must surface as an error, not a silent truncation");
+        assert!(
+            page_index > 0,
+            "the page must arrive AFTER a healthy stream start: {frames:?}"
+        );
+        let protocol_page = matches!(
+            &frames[page_index],
+            Err(ProviderError::Protocol(msg))
+                if msg.contains(jack_provider::STATUS_LESS_GATEWAY_PAGE)
+        );
+        assert!(
+            protocol_page,
+            "the page is a status-less gateway page: {:?}",
+            frames[page_index]
+        );
+
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(frames)
+                .with_script(end_turn_script("recovered on a healthy attempt")),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the page is retried and the next attempt is healthy");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "the mid-stream 504 is retried once"
+        );
+        assert!(
+            assistant_text(&result.messages).contains("recovered on a healthy attempt"),
+            "the completed turn is the healthy attempt's answer"
+        );
+        witness(&format!(
+            "WITNESS #297 retry(b): mid-stream page frame={page_index} requests={} outcome={:?}",
+            stub.requests().len(),
+            result.outcome
         ));
     }
 
