@@ -938,10 +938,14 @@ pub async fn run_interactive(
     // a fold assumption, not a measurement (provenance #385), so the row paints no percentage
     // rather than one derived from an unmeasured window.
     ui.set_context_window(agent_config.context_window.map(|window| window as u64));
-    // §11.5 auto-dispatch (#303 S1): the directive switch and the enforcement gate resolve from
-    // the environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`). The interactive session is
-    // not headless; `--permission-mode plan` is read-only reasoning and never dispatches.
-    let mut dispatch_settings = jack_core::DispatchSettings::from_env();
+    // §11.5 auto-dispatch (#303 S1/#390): the trial settings file can pin the enforcement gate
+    // (`autoDispatchGate`), explicit settings outranking the environment; the directive switch and
+    // the cap keep the env/default resolution. The interactive session is not headless;
+    // `--permission-mode plan` is read-only reasoning and never dispatches.
+    let mut dispatch_settings = jack_core::DispatchSettings::resolve(
+        crate::session_facts::auto_dispatch_gate(&settings_layers),
+        |key| std::env::var(key).ok(),
+    );
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
     // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
