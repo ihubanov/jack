@@ -1837,7 +1837,9 @@ mod tests {
         std::fs::write(&lane_file, "bravo\n").unwrap();
 
         let ctx = read_scope_ctx(&repo);
-        for (path, expected) in [(&own_file, "1\talpha\n"), (&lane_file, "1\tbravo\n")] {
+        // `Read` reproduces the observed phantom line after a trailing newline (read.rs docs),
+        // so a one-line file reports a second, empty numbered line.
+        for (path, expected) in [(&own_file, "1\talpha\n2\t"), (&lane_file, "1\tbravo\n2\t")] {
             match Read::new(new_ledger())
                 .call(json!({ "file_path": path.to_str().unwrap() }), &ctx)
                 .await
