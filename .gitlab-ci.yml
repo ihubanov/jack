@@ -325,6 +325,31 @@ task-board-gate:
     - bash conformance/gates/task-board/run.sh --self-test
     - bash conformance/gates/task-board/run.sh --no-delete crates/jack-tasks/src/lib.rs
 
+# Turn-end memory receipt gate (#494). The receipt once reported `committed=2 held=0` while the
+# read-back recorded `confirmation:"held"` for both writes, so the model was told its facts were
+# durable while the node held them `proposed`. `--self-test` proves each check goes RED when it
+# should; the live run then pins the structure against the real sources.
+memory-receipt-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache.
+  cache: { key: "memory-receipt-gate", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    # The Rust paths are listed because this gate reads them; `.gitlab-ci.yml` so the MR that
+    # introduces the job runs it, rather than first executing on main after review.
+    - changes:
+        - "crates/jack-sage/src/wire.rs"
+        - "crates/jack-sage/src/write_audit.rs"
+        - "crates/jack-cli/src/sage.rs"
+        - "crates/jack-core/src/memory.rs"
+        - "crates/jack-core/src/agent.rs"
+        - "conformance/gates/memory-receipt/**/*"
+        - ".gitlab-ci.yml"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - bash conformance/gates/memory-receipt/run.sh --self-test
+    - bash conformance/gates/memory-receipt/run.sh
+
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description (and it is evaluated against the MERGE COMMIT GitLab generates
 # from the MR), so a closing keyword next to an issue reference auto-closes that issue on merge,
