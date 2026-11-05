@@ -36,6 +36,7 @@
 //! [`crate::Provider`] and the agent configuration, so no adapter or caller has to thread it
 //! through. Installation is once, at startup, before any turn runs.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A sink for Jack's `[DEBUG]` lines ([`log`]).
@@ -49,6 +50,15 @@ pub trait DebugSink: Send + Sync {
     /// Append one diagnostic message. The sink owns the line prefix (timestamp + level) and the
     /// per-record flush; it must not panic and must swallow its own I/O errors.
     fn log(&self, message: &str);
+
+    /// The destination this sink appends to, when it has a named one (#473).
+    ///
+    /// The turn-start witness names it so a log that stops being written can be told apart from a
+    /// sink that was never installed, or one writing somewhere else. Defaults to `None` for sinks
+    /// that are not a file (test recorders, in-memory capture).
+    fn target(&self) -> Option<&Path> {
+        None
+    }
 }
 
 static SINK: OnceLock<Arc<dyn DebugSink>> = OnceLock::new();
@@ -103,6 +113,18 @@ pub fn take_write_failure() -> Option<String> {
 /// replaces the installed sink. Returns `true` when this call installed the sink.
 pub fn install(sink: Arc<dyn DebugSink>) -> bool {
     SINK.set(sink).is_ok()
+}
+
+/// The installed sink's destination, or `None` when debug mode is off (or the sink is not a file).
+///
+/// This is the `sink=` half of the turn-start witness (#473): with the path printed at every turn
+/// start, a log that has gone silent can be read as "the next turn never started" versus "the turn
+/// started and its sink now points somewhere else" without guessing.
+#[must_use]
+pub fn target() -> Option<String> {
+    SINK.get()
+        .and_then(|sink| sink.target())
+        .map(|path| path.display().to_string())
 }
 
 /// Whether a debug sink is installed — i.e. whether [`log`] would write anything.

@@ -97,6 +97,10 @@ impl FileSink {
 }
 
 impl jack_provider::debug::DebugSink for FileSink {
+    fn target(&self) -> Option<&Path> {
+        Some(&self.0)
+    }
+
     fn log(&self, message: &str) {
         if let Err(err) = line(&self.0, message) {
             // The turn is never failed and the line is still dropped, but the reason is kept for

@@ -1952,6 +1952,14 @@ impl Agent {
         self.run_with_impl(messages, observer, cancel).await
     }
 
+    /// The body shared by every run entry point (`run`, `run_with`, `run_with_cancel`).
+    ///
+    /// Its **first sink write is the turn-start witness** (#473): when a `--debug` log goes silent
+    /// mid-session, a missing `jack-turn: start` line for the next prompt says the turn never
+    /// started (or its thread died before the first model call), while a present one says the turn
+    /// did start and the silence is downstream of it. The line carries the process id and the
+    /// installed sink path so a child/re-exec, or a replaced log target, reads differently from a
+    /// blocked turn thread.
     async fn run_with_impl(
         &self,
         messages: Vec<Message>,
@@ -1964,6 +1972,16 @@ impl Agent {
         // reads — it is where this turn's appended messages begin.
         let spawned_before = self.tasks.len();
         let history_len = messages.len();
+        // #473: the guaranteed turn-start line. It is emitted before the shadow gate, the judge,
+        // the selector and any memory work, so it is the first sink write attempted for the turn
+        // and it runs on the stop-gate path too. A log whose last lines are a turn end followed by
+        // nothing is otherwise indistinguishable from a turn that never started.
+        jack_provider::debug::log(&format!(
+            "jack-turn: start messages={history_len} pid={} session={} sink={}",
+            std::process::id(),
+            self.config.session_id.as_deref().unwrap_or("-"),
+            jack_provider::debug::target().unwrap_or_else(|| "none".to_string()),
+        ));
         // #303 S2b: this run is one turn's phase. Open the shadow gate before the turn's first
         // request; the tier's fire-and-forget writer performs the `per_turn` capture under it.
         if let Some(phase) = &self.shadow_phase {
@@ -2063,6 +2081,12 @@ impl Agent {
                         });
                     }
                     if verified {
+                        // #473: the synchronous SAGE write is the last thing this turn thread does
+                        // before the driver can report the turn finished. Bracket it so a thread
+                        // blocked or dead INSIDE `record_turn` is a missing `record done` line,
+                        // not the total silence the 2026-11-04 dogfood incident left behind. This
+                        // is observability only: the commit semantics and deadlines are unchanged.
+                        jack_provider::debug::log("jack-memory: record start");
                         capture.record_turn(
                             &run.messages,
                             history_len,
@@ -2072,6 +2096,7 @@ impl Agent {
                             self.config.session_id.as_deref(),
                             observer,
                         );
+                        jack_provider::debug::log("jack-memory: record done");
                     }
                 }
                 Err(_) => {
