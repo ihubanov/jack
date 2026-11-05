@@ -231,6 +231,9 @@ impl HeadlessUi {
             // #471: the monitor count is a live-row figure; the stream-json vocabulary has no
             // frame for it, so a `-p` run invents none.
             | UiEvent::MonitorsChanged { .. }
+            // #295 gap 2: the background-task count is a live-row figure too; the stream-json
+            // vocabulary has no frame for it, so a `-p` run invents none.
+            | UiEvent::BackgroundTasksChanged { .. }
             | UiEvent::Error { .. } => {}
         }
     }
@@ -301,6 +304,8 @@ impl HeadlessUi {
             | UiEvent::AgentSettled { .. }
             // #471: no live row in the plain-text sink, so there is no count to draw.
             | UiEvent::MonitorsChanged { .. }
+            // #295 gap 2: no live row in the plain-text sink, so there is no count to draw.
+            | UiEvent::BackgroundTasksChanged { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()

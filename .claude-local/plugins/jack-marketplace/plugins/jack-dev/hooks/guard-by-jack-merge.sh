@@ -58,6 +58,24 @@
 #      covered this spelling; the cases are kept because a contract must be pinned
 #      where it is relied on, not inferred from a neighbour.)
 #
+# #486 — TWO FALSE DENIALS ON REQUESTS THAT MERGE NOTHING.
+# The guard keyed on the presence of `merge_requests` plus any write signal, so it
+# refused two ordinary operations:
+#
+#   1. CREATING an MR. `POST …/projects/<id>/merge_requests` names the collection,
+#      carries a body flag, and has no MR id, so it fell into the "could not resolve
+#      the MR id" fail-closed arm. A create merges nothing — but the same request can
+#      carry `merge_when_pipeline_succeeds`, which WOULD arm auto-merge on the new MR.
+#      A collection-only request is therefore allowed, except when it names the
+#      auto-merge field (any spelling) or reads its body from a file the guard cannot
+#      see; both of those still deny.
+#
+#   2. READING a field named `merge_when_pipeline_succeeds` (an MR body, a job trace,
+#      a `grep`). The bare field name was itself a write signal, so a read-only GET
+#      that merely PRINTED the field was denied as if it armed it. The field is no
+#      longer a write signal on its own: arming always sends it with a write verb or
+#      a body flag, both of which remain write signals.
+#
 # `--self-test` proves the guard still DENIES (plan §6.4.1: a check that has only
 # ever been seen to pass is a claim, not a gate). It runs the REAL script with a
 # stubbed `curl` and a throwaway HOME, so no network and no real token are used.
@@ -313,13 +331,39 @@ if re.search(r'(?<![\w])graphql(?![\w])', dec) \
             or re.search(r'(?:^|[^\w/])dreamteam/jack(?![\w.])', dec):
         gql_jack = True; gql_named = True
 
+# --- #486: creating an MR is a write that merges nothing ---------------------
+# A write to the merge_requests COLLECTION (`POST …/projects/<id>/merge_requests`,
+# nothing after the word but a query string or the end of the word) creates an MR.
+# It is not a merge. It is a create ONLY when EVERY occurrence of `merge_requests`
+# in the command is collection-shaped: any `<iid>`, `/merge` or computed segment
+# keeps the command on the merge path, judged by the arms above. `merge_trains` is
+# excluded outright — an arming call there is never a create.
+mr_create = False
+mr_occ = list(re.finditer(r'merge_requests', dec))
+if mr_occ and 'merge_trains' not in dec:
+    mr_create = True
+    for om in mr_occ:
+        ms = re.match(r'/([^\s;|&)\]}]*)', dec[om.end():])
+        seg = ms.group(1) if ms else ''
+        if seg and not seg.startswith('?'):    # /<iid>, /merge, /$VAR: not a collection
+            mr_create = False
+            break
+# The auto-merge field, in snake_case, camelCase or percent-encoded spelling: `dec`
+# is already decoded twice and lowercased, so all three arrive the same way.
+mwps = 1 if re.search(r'merge[_-]?when[_-]?pipeline[_-]?succeeds', dec) else 0
+# A body read from a file (`-d @f`, `--json @f`, `-F x=@f`) hides whether the field
+# is present; a create carrying one cannot be verified and fails closed.
+body_file = 1 if re.search(r'(?:-d|--data|--data-binary|--data-raw|--json|-F|--form)'
+                          r'(?:=|\s+)@', dec) else 0
+
 print('\x1f'.join([iid, ref, enc, '1' if dynamic else '0',
                  '1' if (is_merge or glab_merge) else '0', '1' if jack_any else '0',
                  ','.join(sorted(jack_iids)),
                  '1' if glab_merge else '0',
                  '1' if gql_merge else '0',
                  '1' if (gql_merge and (gql_jack or not gql_named)) else '0',
-                 '1' if cfg_hidden else '0']))
+                 '1' if cfg_hidden else '0',
+                 '1' if mr_create else '0', str(mwps), str(body_file)]))
 PY
 }
 
@@ -346,8 +390,14 @@ verb_computed() { # normalised-command
 
 looks_write() { # normalised-command
   # Decoded first: `%2D%2Ddata` is `--data`, and a percent-encoded flag is still the flag.
+  # #486: the bare field name `merge_when_pipeline_succeeds` is deliberately NOT a write
+  # signal. Arming auto-merge always sends that field WITH a write verb or a body flag
+  # (curl `-X PUT`, `--json`, `-d …=true`), each of which stays a signal here; matching the
+  # bare name denied read-only GETs that merely PRINTED the field (#486). The field is still
+  # classified on the merge/create arms, from the decoded command, so every arming spelling
+  # is denied there.
   printf '%s' "$(python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(urllib.parse.unquote(sys.argv[1])))' "$1")" | grep -Eqi \
-    '(-X|--request|--method|--verb)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH|DELETE)|-X=?(PUT|POST|PATCH|DELETE)|(^|[[:space:]])-[dFT]|--data|--form|--json|--upload-file|merge_when_pipeline_succeeds'
+    '(-X|--request|--method|--verb)[[:space:]]*=?[[:space:]]*-?(PUT|POST|PATCH|DELETE)|-X=?(PUT|POST|PATCH|DELETE)|(^|[[:space:]])-[dFT]|--data|--form|--json|--upload-file'
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -416,6 +466,8 @@ STUB
       printf '%s' "$out" | grep -q 'in addition to its primary target' && arm=1
       printf '%s' "$out" | grep -q 'GraphQL merge' && arm=1
       printf '%s' "$out" | grep -q 'config file' && arm=1
+      printf '%s' "$out" | grep -q 'arms auto-merge' && arm=1
+      printf '%s' "$out" | grep -q 'body from a file' && arm=1
       [ "$arm" = 1 ] || from_label=0
     fi
     if [ "$got" = "$expect" ] && [ "$from_label" = 1 ]; then
@@ -453,6 +505,29 @@ STUB
   check "quoted verb, -X 'PUT'"  deny "$BYJACK" "curl -X 'PUT' $API/projects/13/merge_requests/1152/merge"
   check "backslash in ref"      deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2F\\jack/merge_requests/1152/merge"
   check "no iid, encoded"       deny "$BYJACK" "curl -X PUT $API/projects/dreamteam%2Fjack/merge_requests/merge"
+  # --- #486: creating an MR is write-shaped but merges nothing -----------------
+  # It names no MR id, so before this arm every create fell into the fail-closed
+  # "could not resolve the MR id" branch and MR creation was impossible. A create is
+  # allowed now — EXCEPT when it would arm auto-merge on the MR it creates, which is
+  # still the supervisor's act alone, or when a file body hides whether it does.
+  check "create, POST inline"   allow "$PLAIN" "curl -X POST $API/projects/13/merge_requests -d '{\"source_branch\":\"x\",\"target_branch\":\"main\"}'"
+  check "create, implied POST"  allow "$PLAIN" "curl -d '{\"title\":\"x\"}' $API/projects/13/merge_requests"
+  check "create, --json inline" allow "$PLAIN" "curl --json '{\"title\":\"x\"}' $API/projects/dreamteam%2Fjack/merge_requests"
+  check "create, query string"  allow "$PLAIN" "curl -X POST \"$API/projects/13/merge_requests?per_page=1\" -d '{}'"
+  check "create, other project" allow "$PLAIN" "curl -X POST $API/projects/99/merge_requests -d '{\"title\":\"x\"}'"
+  check "read names MWPS"       allow "$PLAIN" "curl $API/projects/99/merge_requests/7?with_merge_when_pipeline_succeeds=true"
+  check "grep names MWPS"       allow "$PLAIN" "grep -rn merge_when_pipeline_succeeds ops/notes.md"
+  check "create arms auto-merge"  deny "$BYJACK" "curl -X POST $API/projects/13/merge_requests -d merge_when_pipeline_succeeds=true"
+  check "create arms, encoded"    deny "$BYJACK" "curl -X POST $API/projects/13/merge_requests -d merge%5Fwhen_pipeline_succeeds=true"
+  check "create arms, camel"      deny "$BYJACK" "curl --json '{\"mergeWhenPipelineSucceeds\":true}' $API/projects/13/merge_requests"
+  check "create arms, query"      deny "$BYJACK" "curl -X POST \"$API/projects/13/merge_requests?merge_when_pipeline_succeeds=true\""
+  check "create arms, glab"       deny "$BYJACK" "glab api --method POST projects/13/merge_requests -f merge_when_pipeline_succeeds=true"
+  check "create body from file"   deny "$BYJACK" "curl -X POST $API/projects/13/merge_requests -d @mr.json"
+  check "create --json @file"     deny "$BYJACK" "curl --json @mr.json $API/projects/dreamteam%2Fjack/merge_requests"
+  # --- #486 (cont.): a PUT/POST on the collection that arms MWPS --------------
+  # No MR id resolves here either, but the effect is still auto-merge mutation, so the
+  # mwps arm must be reachable before the create arm decides.
+  check "collection PUT arms"     deny "$BYJACK" "curl -X PUT $API/projects/13/merge_requests -d merge_when_pipeline_succeeds=true"
   # Implied verbs and encoded endpoint words: curl sends POST for `-d`, and GitLab routes
   # `merge%5Frequests` exactly like `merge_requests`, so a verb-only or literal-word test
   # fails open on both.
@@ -589,7 +664,7 @@ norm="$(normalize "$cmd")"
 #  (unit separator), not a tab: a tab is IFS *whitespace*, so read would collapse the
 # runs of consecutive tabs that empty fields produce and shift every later field.
 IFS="$(printf '\x1f')" read -r iid ref enc dynamic is_merge jack_any jack_iids glab_merge \
-  gql_merge gql_deny cfg_hidden <<EOF
+  gql_merge gql_deny cfg_hidden mr_create mwps body_file <<EOF
 $(analyse "$norm")
 EOF
 
@@ -627,6 +702,26 @@ if [ "$glab_merge" = "1" ]; then
 fi
 
 looks_write "$norm" || exit 0
+
+# --- #486: creating an MR is a write that merges nothing ---------------------
+# A write to the `merge_requests` COLLECTION creates an MR; it names no MR id, so it used
+# to fall into the fail-closed "could not resolve the MR id" arm and every creation in the
+# Jack project was refused. It is allowed here BECAUSE it merges nothing — but two creates
+# are still mutations of the auto-merge rule: one that carries `merge_when_pipeline_succeeds`
+# (in any case or spelling, since `dec` is decoded twice and lowercased) arms auto-merge on
+# the MR it creates, and one whose body comes from a file (`-d @f`, `--json @f`, `-F x=@f`)
+# hides whether that field is present, so it cannot be verified and fails closed.
+if [ "$mr_create" = "1" ]; then
+  if [ "$jack_any" = "1" ] || [ "$dynamic" = "1" ]; then
+    if [ "$mwps" = "1" ]; then
+      deny "by-jack guard: this \`merge_requests\` create carries \`merge_when_pipeline_succeeds\`, which arms auto-merge on the MR it creates. Only the supervisor arms auto-merge on Jack's MRs."
+    fi
+    if [ "$body_file" = "1" ]; then
+      deny "by-jack guard: this \`merge_requests\` create reads its body from a file (\`@FILE\`), so whether it arms auto-merge cannot be verified. Refusing (fail-closed). Only the supervisor arms auto-merge on Jack's MRs."
+    fi
+  fi
+  exit 0
+fi
 
 # A ref the guard cannot resolve statically (`$P`, `$(…)`, `<file`) must fail closed in the
 # Jack project: allowing it because the guard could not read it is the bypass, not a pass.

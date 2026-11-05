@@ -424,6 +424,17 @@ pub enum UiEvent {
         /// Live watches, session-wide.
         count: usize,
     },
+    /// #295 gap 2: how many **detached** children this session still has live — the background-task
+    /// count the status row draws.
+    ///
+    /// Pushed by the runner from the task registry, which is the one place that knows a child runs
+    /// off the lead's turn (`TaskEntry::background`). The renderer cannot derive it from its own
+    /// rows: a background shell or subagent draws a start event and then nothing until it reports.
+    /// `0` clears the figure, so an ordinary session's row is byte-identical.
+    BackgroundTasksChanged {
+        /// Live detached children, session-wide.
+        count: usize,
+    },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
     /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
     /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits
