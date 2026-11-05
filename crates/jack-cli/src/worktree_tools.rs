@@ -838,6 +838,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #492: the mid-session widening. A successful entry adds BOTH the checkout and the origin
+    /// it came from; a successful exit adds the restored origin. Roots are deduplicated by
+    /// canonical path, so re-adding one already present leaves a single entry. A tool built
+    /// without `.with_scope` (a test or `--dump-tools` host) still enters — the widening is
+    /// skipped, never the operation.
+    #[tokio::test]
+    async fn enter_and_exit_widen_the_read_scope_once() {
+        let Some(dir) = repo("scope") else {
+            eprintln!("skipping: no usable git on this machine");
+            return;
+        };
+        let canon = |p: &Path| std::fs::canonicalize(p).expect("path exists");
+        let count = |roots: &[PathBuf], p: &Path| {
+            roots.iter().filter(|seen| canon(seen) == canon(p)).count()
+        };
+        let cell = Arc::new(Mutex::new(dir.clone()));
+        // Seeded the way the interactive host seeds it: the origin is already in scope.
+        let scope: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![dir.clone()]));
+        let session = Arc::new(WorktreeSession::new());
+        let enter = EnterWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let outcome = enter.call(json!({"name": "scope"}), &ctx(&dir)).await;
+        assert!(
+            matches!(outcome, Outcome::Ok { .. }),
+            "entering must succeed: {outcome:?}"
+        );
+        let checkout = dir.join(".jack").join("worktrees").join("scope");
+        {
+            let roots = scope.lock().unwrap();
+            assert_eq!(
+                count(&roots, &checkout),
+                1,
+                "the new checkout joins the scope once: {roots:?}"
+            );
+            assert_eq!(
+                count(&roots, &dir),
+                1,
+                "the origin was already present and must not be duplicated: {roots:?}"
+            );
+        }
+        // Canonical dedup is idempotent, not additive.
+        widen_scope(&Some(Arc::clone(&scope)), &checkout);
+        widen_scope(&Some(Arc::clone(&scope)), &checkout);
+        assert_eq!(
+            count(&scope.lock().unwrap(), &checkout),
+            1,
+            "re-adding a root must not add a second entry"
+        );
+
+        // Leaving restores the origin, which stays in scope exactly once.
+        let exit = ExitWorktreeTool::new(Arc::clone(&session))
+            .with_cwd(Arc::clone(&cell), None)
+            .with_scope(Arc::clone(&scope));
+        let left = exit.call(json!({"action": "keep"}), &ctx(&checkout)).await;
+        assert!(
+            matches!(left, Outcome::Ok { .. }),
+            "leaving must succeed: {left:?}"
+        );
+        assert_eq!(*cell.lock().unwrap(), dir, "the cwd is restored");
+        assert_eq!(
+            count(&scope.lock().unwrap(), &dir),
+            1,
+            "the restored origin is in scope once"
+        );
+
+        // No scope cell wired: the tool still enters (there is simply nothing to widen).
+        let unscoped = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()))
+            .with_cwd(Arc::clone(&cell), None);
+        let ok = unscoped.call(json!({"name": "plain"}), &ctx(&dir)).await;
+        assert!(
+            matches!(ok, Outcome::Ok { .. }),
+            "a host with no scope cell still enters: {ok:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn entering_outside_a_repository_is_refused_not_silently_shared() {
         let dir = scratch("norepo");
