@@ -100,29 +100,30 @@ def now():
 
 # --------------------------------------------------------------------------- env / secrets
 
-def read_embed_key():
-    """Read the vLLM Bearer key out of the embedder process's environment.
+def resolve_embed_key(path):
+    """Take the vLLM Bearer key from AB456_EMBED_KEY or a mode-600 file given on the command line.
 
-    Never printed, never placed on a command line: it only ever goes into a child's environment.
+    Never harvested from another process (no /proc), never printed, and never placed on a
+    command line; it only goes into a child's environment. Fails loudly when absent.
     """
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\0", b" ")
-        except OSError:
-            continue
-        if b"vllm" in cmd and b"gte-Qwen2" in cmd:
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as f:
-                    env = f.read().split(b"\0")
-            except OSError:
-                continue
-            for item in env:
-                if item.startswith(b"VLLM_API_KEY="):
-                    return item.split(b"=", 1)[1].decode()
-    return ""
+    key = os.environ.get("AB456_EMBED_KEY", "").strip()
+    if key:
+        return key
+    if not path:
+        raise SystemExit(
+            "no embedder key: set AB456_EMBED_KEY or pass --embed-key-file <mode-600 path>")
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077:
+            raise SystemExit(
+                f"embed key file {path} must be mode 600 (found {oct(st.st_mode & 0o777)})")
+        with open(path, "rb") as f:
+            key = f.read().decode().strip()
+    except OSError as exc:
+        raise SystemExit(f"cannot read embed key file {path}: {exc}") from exc
+    if not key:
+        raise SystemExit(f"embed key file {path} is empty")
+    return key
 
 
 def base_env(jack_bin, saga_bin, config_dir, home, embed_key):
@@ -744,9 +745,7 @@ def cmd_run(args):
         logf.write(line + "\n")
         logf.flush()
 
-    embed_key = read_embed_key()
-    if not embed_key:
-        raise RuntimeError("no embedder key found in /proc/*/environ (VLLM_API_KEY)")
+    embed_key = resolve_embed_key(args.embed_key_file)
     env = base_env(jack_bin, sage_bin, config_dir, home, embed_key)
     if args.arm == "B":
         env["JACK_SAGE_REPLACES"] = "1"
@@ -932,9 +931,7 @@ def cmd_pilot(args):
         logf.write(line + "\n")
         logf.flush()
 
-    embed_key = read_embed_key()
-    if not embed_key:
-        raise RuntimeError("no embedder key found")
+    embed_key = resolve_embed_key(args.embed_key_file)
     env = base_env(os.environ["AB456_JACK"], os.environ["AB456_SAGE_GUI"], config_dir,
                    os.path.join(run_dir, "home"), embed_key)
     if os.environ.get("AB456_PILOT_ARM", "B") == "B":
@@ -1410,10 +1407,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     p_pilot = sub.add_parser("pilot")
+    p_pilot.add_argument("--embed-key-file", default=None,
+                         help="mode-600 file holding the embedder Bearer key "
+                              "(or set AB456_EMBED_KEY)")
     p_pilot.set_defaults(func=cmd_pilot)
     p_run = sub.add_parser("run")
     p_run.add_argument("--arm", choices=["A", "B"], required=True)
     p_run.add_argument("--run", type=int, choices=[1, 2, 3], required=True)
+    p_run.add_argument("--embed-key-file", default=None,
+                       help="mode-600 file holding the embedder Bearer key "
+                            "(or set AB456_EMBED_KEY)")
     p_run.set_defaults(func=cmd_run)
     p_score = sub.add_parser("score")
     p_score.set_defaults(func=cmd_score)
