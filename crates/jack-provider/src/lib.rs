@@ -40,7 +40,9 @@ pub use live::{RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS, MO
 // The `openai` module is NOT feature-gated (`mod openai;` above), and `build_provider` — which is
 // also ungated — constructs `OpenAiCompat`, so this re-export must be ungated too. Gating it is
 // exactly what produced `E0433: cannot find type OpenAiCompat` on the default build (#206 MR2).
-pub use openai::{finish_reason, OpenAiCompat, CHAT_COMPLETIONS_PATH, TOKEN_CEILING_FIELD};
+pub use openai::{
+    finish_reason, OpenAiCompat, OpenAiDecoder, CHAT_COMPLETIONS_PATH, TOKEN_CEILING_FIELD,
+};
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{

@@ -308,6 +308,10 @@ pub fn finish_reason(stop: &StopReason) -> &'static str {
 // Decoding: SSE (`choices[].delta`) OR a single JSON body -> Event frames
 // ---------------------------------------------------------------------------------------------
 
+/// #297: the most bytes of a non-SSE (HTML) line kept for the error preview. Long enough to carry a
+/// proxy page's `<title>`, bounded so a large garbage body cannot bloat an error.
+const RAW_PREFIX_LIMIT: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// Nothing read yet — the first content line decides SSE vs single JSON.
@@ -333,6 +337,14 @@ pub struct OpenAiDecoder<R> {
     pending: VecDeque<Result<Event, ProviderError>>,
     single: String,
     done: bool,
+    /// #297: non-SSE (non-`data:`) lines seen after the SSE stream began, bounded. A gateway that
+    /// committed `200` and then swapped to an HTML error page mid-stream leaves no parseable
+    /// status; this text is the only evidence of what happened, so it is preserved for the retry
+    /// classifier instead of being silently dropped into a truncated turn.
+    raw_prefix: String,
+    /// #297: whether any preserved line opened an HTML tag. Only a page body sets this; a valid
+    /// SSE stream's `id:`/keep-alive lines never do, so they cannot be mistaken for one.
+    raw_looks_html: bool,
 }
 
 impl<R: BufRead> OpenAiDecoder<R> {
@@ -346,6 +358,8 @@ impl<R: BufRead> OpenAiDecoder<R> {
             pending: VecDeque::new(),
             single: String::new(),
             done: false,
+            raw_prefix: String::new(),
+            raw_looks_html: false,
         }
     }
 
@@ -453,6 +467,7 @@ impl<R: BufRead> OpenAiDecoder<R> {
                     if !data.is_empty() {
                         self.dispatch_sse(&data);
                     }
+                    self.report_status_less_page();
                     return;
                 }
                 Ok(_) => {}
@@ -472,9 +487,45 @@ impl<R: BufRead> OpenAiDecoder<R> {
             }
             if let Some(rest) = line.strip_prefix("data:") {
                 push(&mut data, rest);
+            } else if !line.starts_with(':') {
+                // #297: a proxy error page injected after a healthy stream start is made of these
+                // non-`data:` lines. Keep them (bounded) so the page is recognised at EOF; a SSE
+                // comment (`:`) stays ignored as the keep-alive it is.
+                self.preserve_raw_line(line);
             }
-            // Other SSE fields (`:`, `event:`, `id:`) are ignored.
+            // Other SSE fields (`event:`, `id:`) are ignored.
         }
+    }
+
+    /// #297: preserve one non-SSE line for the status-less-page check, bounded. Tag-opening lines
+    /// (an HTML page's `<title>` and friends) set [`Self::raw_looks_html`].
+    fn preserve_raw_line(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if line.trim_start().starts_with('<') {
+            self.raw_looks_html = true;
+        }
+        if self.raw_prefix.len() < RAW_PREFIX_LIMIT {
+            if !self.raw_prefix.is_empty() {
+                self.raw_prefix.push('\n');
+            }
+            self.raw_prefix.push_str(line);
+        }
+    }
+
+    /// #297: raise the status-less gateway page once the body has ended. Called only at EOF and
+    /// only when a preserved line opened an HTML tag, so a body that simply ends (or carries only
+    /// `id:`/keep-alive lines) is unaffected.
+    fn report_status_less_page(&mut self) {
+        if !self.raw_looks_html {
+            return;
+        }
+        self.pending.push_back(Err(ProviderError::Protocol(format!(
+            "invalid OpenAI SSE body: {} {}",
+            crate::STATUS_LESS_GATEWAY_PAGE,
+            crate::body_preview(&self.raw_prefix),
+        ))));
     }
 
     /// Dispatch one SSE `data:` payload. `[DONE]` terminates the stream.
@@ -800,6 +851,37 @@ mod tests {
         );
         assert!(
             msg.contains("502 Bad Gateway"),
+            "the canonical status line must survive into the error: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_status_less_html_page_injected_after_a_stream_start_is_surfaced() {
+        // #297 arm 2, MID-STREAM: the gateway committed `200`, streamed a healthy chunk, then
+        // swapped to the HTML 504 page. A decoder that ignored the non-`data:` tail would end the
+        // turn on the partial chunk with no error — a silent truncation the retry never sees. The
+        // page must become one `Protocol` error AFTER the healthy frames, carrying the shared
+        // marker so `jack-core` classifies (and retries) it.
+        let body =
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n\
+                    <title>504 Gateway Time-out</title>\n<h1>504 Gateway Time-out</h1>\n";
+        let frames: Vec<_> = OpenAiDecoder::new(Cursor::new(body.as_bytes())).collect();
+        assert!(
+            frames.iter().any(Result::is_ok),
+            "the healthy stream start must decode: {frames:?}"
+        );
+        let err = frames
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the mid-stream page must surface, not be silently dropped");
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(
+            msg.contains(crate::STATUS_LESS_GATEWAY_PAGE),
+            "the error must carry the shared marker: {msg}"
+        );
+        assert!(
+            msg.contains("504 Gateway Time-out"),
             "the canonical status line must survive into the error: {msg}"
         );
     }
