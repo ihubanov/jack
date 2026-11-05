@@ -9009,7 +9009,9 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
         Some(frame) => frame,
         None => {
             let grid = sess.grid_text();
-            fail_blocked(&format!("a click on the pill did not expand that run (#358):\n{grid}"))
+            fail_blocked(&format!(
+                "a click on the pill did not expand that run (#358):\n{grid}"
+            ))
         }
     };
     assert!(
@@ -9034,17 +9036,16 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     // having LANDED plus the pill still being on screen: `clicked` already proves the former, but a
     // predicate that merely re-tested `2 commands` would already hold before the wait started and so
     // would prove nothing about the frame it returned.
-    let expanded = match sess.wait_settled(|grid| {
-        grid.contains("G70_ALPHA") && grid.contains("2 commands")
-    }) {
-        Some(frame) => frame,
-        None => {
-            let grid = sess.grid_text();
-            fail_blocked(&format!(
-                "the expanded run's summary row never settled (#358):\n{grid}"
-            ))
-        }
-    };
+    let expanded =
+        match sess.wait_settled(|grid| grid.contains("G70_ALPHA") && grid.contains("2 commands")) {
+            Some(frame) => frame,
+            None => {
+                let grid = sess.grid_text();
+                fail_blocked(&format!(
+                    "the expanded run's summary row never settled (#358):\n{grid}"
+                ))
+            }
+        };
     let rows: Vec<&str> = expanded.lines().collect();
     let again = rows
         .iter()
