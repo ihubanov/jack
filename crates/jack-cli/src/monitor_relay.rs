@@ -47,10 +47,25 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
-use jack_tools::{MonitorEvent, MonitorJob, MonitorSink};
+use jack_tools::{LiveWatch, MonitorEvent, MonitorJob, MonitorSink};
+
+/// One watch this session is still running (#471), as the sink holds it.
+///
+/// Not a registry entry (see the module docs): it carries the watch's own process group, which is
+/// what a stop signals, and the instant it was armed, which is what the model-facing live set
+/// reports as an age. The registry lives here in the sink so the tool, the TUI count and the stop
+/// path all read ONE set.
+struct LiveEntry {
+    id: String,
+    description: String,
+    command: String,
+    process_group: Option<u32>,
+    armed: Instant,
+}
 
 /// How many monitors this session is still watching (#467).
 ///
@@ -122,6 +137,12 @@ pub struct MonitorRelay {
     /// #467: what this session is still watching, so a driver whose predicate is otherwise "nothing
     /// is running" can see a live monitor. Counted here, not registered on `TaskRegistry`.
     pending: PendingMonitors,
+    /// #471: the watches themselves, so the model can be told what is live, a duplicate can be
+    /// replaced instead of doubled, and the session (Ctrl-K) can stop them by process group.
+    live: Arc<Mutex<Vec<LiveEntry>>>,
+    /// #471: fired with the live count whenever it changes, so the TUI's status row can show it
+    /// without polling. `None` where the driver has no renderer to tell (`-p`).
+    on_change: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for MonitorRelay {
@@ -130,6 +151,10 @@ impl std::fmt::Debug for MonitorRelay {
             .field("dir", &self.dir)
             .field("wakes", &self.wake.is_some())
             .field("pending", &self.pending.count())
+            .field(
+                "live",
+                &self.live.lock().map(|live| live.len()).unwrap_or(0),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -174,6 +199,53 @@ impl MonitorRelay {
             reports,
             wake,
             pending,
+            live: Arc::new(Mutex::new(Vec::new())),
+            on_change: None,
+        }
+    }
+
+    /// #471: tell `on_change` how many watches are live whenever that changes.
+    ///
+    /// The interactive driver wires this to a `UiEvent::MonitorsChanged`, so the status row can
+    /// draw the count from the session's own registry rather than from a number it invented.
+    #[must_use]
+    pub fn with_on_change(mut self, on_change: Arc<dyn Fn(usize) + Send + Sync>) -> Self {
+        self.on_change = Some(on_change);
+        self
+    }
+
+    /// How many watches this session is still running (#471).
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.live.lock().map(|live| live.len()).unwrap_or(0)
+    }
+
+    /// Stop every live watch (#471) and return how many were running.
+    ///
+    /// Ctrl-K reaches this: the key already stops every live child of the session, and a monitor is
+    /// one. The process group is signalled rather than a token flipped, because a monitor is a
+    /// detached shell that never polls one; the terminal event that follows clears the entry.
+    pub fn stop_all(&self) -> usize {
+        let entries: Vec<LiveEntry> = match self.live.lock() {
+            Ok(mut live) => std::mem::take(&mut *live),
+            Err(_) => return 0,
+        };
+        let count = entries.len();
+        for entry in entries {
+            if let Some(group) = entry.process_group {
+                jack_tools::stop_shell_group(group);
+            }
+        }
+        if count > 0 {
+            self.notify_change();
+        }
+        count
+    }
+
+    /// Fire the count callback, if the driver asked for one.
+    fn notify_change(&self) {
+        if let Some(on_change) = &self.on_change {
+            on_change(self.live_count());
         }
     }
 }
@@ -183,11 +255,59 @@ impl MonitorSink for MonitorRelay {
         self.dir.clone()
     }
 
-    fn started(&self, _job: MonitorJob) {
+    fn started(&self, job: MonitorJob) {
         // Nothing to wake: nothing has printed yet, and the tool result already tells the lead the
         // job started (with its id and log path). But this IS the moment a watch becomes live, and
         // a driver that would otherwise exit now has something to hold for (#467).
         self.pending.started();
+        // #471: the same moment is when the live set — what the model is told about and what a
+        // duplicate check and a stop read — gains this watch.
+        if let Ok(mut live) = self.live.lock() {
+            live.push(LiveEntry {
+                id: job.id,
+                description: job.description,
+                command: job.command,
+                process_group: job.process_group,
+                armed: Instant::now(),
+            });
+        }
+        self.notify_change();
+    }
+
+    fn live(&self) -> Vec<LiveWatch> {
+        self.live
+            .lock()
+            .map(|live| {
+                live.iter()
+                    .map(|entry| LiveWatch {
+                        id: entry.id.clone(),
+                        description: entry.description.clone(),
+                        command: entry.command.clone(),
+                        age_secs: entry.armed.elapsed().as_secs(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn stop(&self, id: &str) -> bool {
+        let Ok(mut live) = self.live.lock() else {
+            return false;
+        };
+        let Some(at) = live.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        // A watch with no process group cannot be signalled on this platform: no stop is issued,
+        // and the entry stays so the duplicate check still sees it. The tool then refuses rather
+        // than pretending it replaced the poller.
+        let Some(group) = live[at].process_group else {
+            return false;
+        };
+        live.remove(at);
+        drop(live);
+        jack_tools::stop_shell_group(group);
+        self.notify_change();
+        true
     }
 
     fn event(&self, event: MonitorEvent) {
@@ -204,6 +324,11 @@ impl MonitorSink for MonitorRelay {
         // wake so a driver woken here re-checks its predicate and correctly sees nothing left.
         if event.exit.is_some() {
             self.pending.finished();
+            // #471: the watch is no longer live, whether it exited on its own or was stopped.
+            if let Ok(mut live) = self.live.lock() {
+                live.retain(|entry| entry.id != event.id);
+            }
+            self.notify_change();
         }
         // Deposited FIRST, woken SECOND: the driver's wake must observe a non-empty queue, or the
         // relay turn it starts would find nothing to narrate.
@@ -399,6 +524,7 @@ mod tests {
             command: "until false; do sleep 1; done".to_string(),
             output_path: PathBuf::from("/tmp/jobs/monitor-1.log"),
             timeout_secs: 60,
+            process_group: None,
         });
         assert_eq!(pending.count(), 1, "a started watch holds the driver");
 
@@ -436,6 +562,7 @@ mod tests {
                 command: "sleep 1".to_string(),
                 output_path: PathBuf::from("/tmp/jobs/log"),
                 timeout_secs: 60,
+                process_group: None,
             });
         }
         assert_eq!(pending.count(), 2);
@@ -466,5 +593,176 @@ mod tests {
             Some(jack_tools::MonitorExit::Exited(Some(0))),
         ));
         assert_eq!(pending.count(), 0, "the count saturates, it never wraps");
+    }
+
+    fn job(id: &str, command: &str, process_group: Option<u32>) -> MonitorJob {
+        MonitorJob {
+            id: id.to_string(),
+            description: format!("watch {id}"),
+            command: command.to_string(),
+            output_path: PathBuf::from(format!("/tmp/jobs/{id}.log")),
+            timeout_secs: 60,
+            process_group,
+        }
+    }
+
+    /// #471 point 1: the sink — not the renderer — is the session's live set. A started watch is
+    /// reported with its id, label and command; the terminal event is what removes it.
+    #[test]
+    fn a_started_watch_is_live_until_its_terminal_event() {
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        );
+        assert!(relay.live().is_empty(), "a fresh session watches nothing");
+
+        // The `event` helper pins the id to `monitor-1`, so the job must carry that id too — an
+        // entry stored under one id is never cleared by an event naming another.
+        relay.started(job("monitor-1", "until ready; do sleep 1; done", None));
+        let live = relay.live();
+        assert_eq!(live.len(), 1, "the started watch is live: {live:?}");
+        assert_eq!(live[0].id, "monitor-1");
+        assert_eq!(live[0].command, "until ready; do sleep 1; done");
+        assert_eq!(live[0].description, "watch monitor-1");
+
+        // A mid-stream window does not close the watch (#463's rule, reused here).
+        relay.event(event("watch monitor-1", "still waiting\n", None));
+        assert_eq!(relay.live().len(), 1, "a window is not an exit");
+
+        relay.event(event(
+            "watch monitor-1",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        assert!(relay.live().is_empty(), "the exit clears the live set");
+    }
+
+    /// #471 point 4's producer: the count the TUI draws is pushed on every change, so the renderer
+    /// never invents it. A start reports 1; the exit reports 0.
+    #[test]
+    fn the_live_count_is_pushed_on_every_change() {
+        let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&counts);
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        )
+        .with_on_change(Arc::new(move |count| {
+            if let Ok(mut sink) = sink.lock() {
+                sink.push(count);
+            }
+        }));
+        relay.started(job("monitor-1", "sleep 5", None));
+        relay.event(event(
+            "watch monitor-1",
+            "",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        let seen = counts.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(seen, vec![1, 0], "one push per transition: {seen:?}");
+    }
+
+    /// A watch with no process group cannot be signalled, so the stop path reports failure and
+    /// keeps the entry — the tool then refuses a duplicate instead of doubling the poller.
+    #[test]
+    fn a_watch_with_no_process_group_cannot_be_stopped() {
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        );
+        relay.started(job("m-1", "sleep 5", None));
+        assert!(!relay.stop("m-1"), "nothing to signal on this platform");
+        assert_eq!(relay.live().len(), 1, "the watch is still live");
+    }
+
+    /// #471 point 2's stop half: stopping the watch on a resource signals ITS process group (not
+    /// the session's) and removes it from the live set. The child is real, so the signal is the
+    /// evidence — a stub that only deleted an entry would leave it running.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_watch_signals_its_own_process_group() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn the watched process");
+        let pid = child.id();
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        );
+        relay.started(job("m-1", "sleep 30", Some(pid)));
+        relay.started(job("m-2", "sleep 30", None));
+
+        assert!(relay.stop("m-1"), "the watch had a process group to signal");
+        let ids: Vec<String> = relay.live().into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec!["m-2"], "only the stopped watch left the set");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let gone = loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let _ = child.kill();
+        assert!(gone, "the stopped watch's process group was signalled");
+    }
+
+    /// Ctrl-K's primitive: every live watch is stopped and the count is reported, so the notice can
+    /// say what it stopped rather than leaving the user to guess.
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_stops_every_live_watch() {
+        use std::os::unix::process::CommandExt as _;
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn the watched process")
+        };
+        let mut one = spawn();
+        let mut two = spawn();
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        );
+        relay.started(job("m-1", "sleep 30", Some(one.id())));
+        relay.started(job("m-2", "sleep 30", Some(two.id())));
+
+        assert_eq!(relay.stop_all(), 2, "both live watches were stopped");
+        assert!(relay.live().is_empty(), "nothing is left live");
+        assert_eq!(relay.stop_all(), 0, "a second press has nothing to stop");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let gone = loop {
+            let a = matches!(one.try_wait(), Ok(Some(_)));
+            let b = matches!(two.try_wait(), Ok(Some(_)));
+            if a && b {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let _ = one.kill();
+        let _ = two.kill();
+        assert!(gone, "both watched process groups were signalled");
     }
 }

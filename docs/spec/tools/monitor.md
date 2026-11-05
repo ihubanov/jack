@@ -91,6 +91,34 @@ wait (`relay_background`, which loops while `TaskRegistry::running() > 0` under 
 default deadline) hold the process open for the script's whole life. The documented control on a
 monitor is its own `timeoutSeconds`.
 
+### 5.1 Watch hygiene (#471)
+
+Because a monitor is not a registry row, nothing else in the session could see it, and watchers
+piled up: five live pipeline pollers in one lane, two on the same dead pipeline, and a `while :`
+scanner that outlived its work by 40+ minutes. The sink therefore keeps its **own** live set, and
+the tool and the TUI read that one set:
+
+- `MonitorSink::live()` returns the watches still running (`id`, `description`, `command`,
+  `age_secs`). `started` inserts; the event carrying an `exit` removes. A mid-stream window is not
+  an exit (the #463 rule).
+- Every arm result names the whole live set (and carries `liveWatchCount` / `liveWatches` in its
+  data payload), so the lead can see what it already has running rather than arming blind.
+- Arming a watch on the **same command** (whitespace-normalised) is not a second poller: the sink
+  stops the old watch's process group and the result says `Replaced the previous watch…`. A sink
+  that cannot stop (no process group on this platform) refuses the duplicate by name instead.
+- The arm result states the bound whenever it could be mistaken for unbounded: when
+  `timeoutSeconds` was omitted (the 1200 s default applies) and when the command looks like a loop
+  with no exit condition (`while :`, `while true`, `until false`, `tail -f`, …). The cap is
+  unchanged — this is a warning, not a second limit.
+- `stop_all()` stops every live watch by signalling its own process group; the interactive
+  `Ctrl-K` (`InputEvent::StopAgents`) calls it and reports `N live monitor(s) stopped` in the same
+  notice that reports agents and shell groups. The status row draws the live count
+  (`1 monitor` / `N monitors`, nothing at `0`) from `UiEvent::MonitorsChanged`, which the runner
+  pushes from this registry on every start/stop/exit.
+
+The model-facing description stays the captured 1,986-char text: this knowledge is delivered in the
+tool **result** and the status row, not by paraphrasing the capture.
+
 Job logs live at `<config-home>/monitor/<session-id>/<job-id>.log`
 (`jack_tools::session_output_dir`), so two sessions never share a file and a resumed session can
 find the path its tool result named.
@@ -119,7 +147,7 @@ an extra turn to reach a tool the guidance already told it to call.
   "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
   the label appears in the folded report and, from the tool result, in the transcript — not in the
   live activity pane. This is a known divergence, recorded rather than claimed.
-- **No Ctrl-C path.** A monitor is bounded only by its `timeoutSeconds`, or by the CLI exit path's
-  `kill_live_children` taking its process group. There is no per-session "stop my monitors" call
-  yet: the sink carries no interrupt surface, because an accessor nothing calls is dead code in
-  this binary crate. Adding one is a small change once a caller exists.
+- **No per-watch stop from the TUI.** #471 added the session-wide stop (Ctrl-K → `stop_all`) and
+  the live count on the status row; there is still no picker for stopping one named watch from the
+  keyboard. The model-facing per-watch path is the duplicate rule (re-arming the same command
+  replaces it).

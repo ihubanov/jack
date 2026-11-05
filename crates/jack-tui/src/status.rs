@@ -333,6 +333,9 @@ pub enum Row {
     Idle {
         /// Key hints, **derived from the keymap**, not written here.
         hints: Vec<Segment>,
+        /// #471: how many background monitors are live. `0` draws nothing, so a session with no
+        /// monitors renders exactly as before.
+        monitors: usize,
     },
     /// T-09 / T-32 — a turn is in flight.
     Working {
@@ -353,6 +356,9 @@ pub enum Row {
         /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
         /// tool count, both observed by the renderer (never fabricated).
         waiting: Option<WaitingOn>,
+        /// #471: how many background monitors are live. The count is the session's (the registry
+        /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
+        monitors: usize,
     },
 }
 
@@ -369,13 +375,17 @@ impl Row {
     #[must_use]
     pub fn idle(hints: &str) -> Self {
         if hints.is_empty() {
-            return Row::Idle { hints: Vec::new() };
+            return Row::Idle {
+                hints: Vec::new(),
+                monitors: 0,
+            };
         }
         Row::Idle {
             hints: vec![Segment {
                 text: hints.to_string(),
                 token: Token::Hint,
             }],
+            monitors: 0,
         }
     }
 
@@ -389,6 +399,7 @@ impl Row {
             tool_running: false,
             interrupt: interrupt.map(str::to_string),
             waiting: None,
+            monitors: 0,
         }
     }
 
@@ -421,17 +432,33 @@ impl Row {
         self
     }
 
+    /// #471: how many background monitors are live, drawn on either row. `0` draws nothing.
+    #[must_use]
+    pub fn with_monitors(mut self, monitors: usize) -> Self {
+        match &mut self {
+            Row::Idle { monitors: slot, .. } | Row::Working { monitors: slot, .. } => {
+                *slot = monitors;
+            }
+        }
+        self
+    }
+
     /// Render to segments. Pure — the caller draws, resolving each [`Token`] through the theme.
     #[must_use]
     pub fn segments(&self) -> Vec<Segment> {
         match self {
-            Row::Idle { hints } => hints.clone(),
+            Row::Idle { hints, monitors } => {
+                let mut segs = hints.clone();
+                push_monitors(&mut segs, *monitors);
+                segs
+            }
             Row::Working {
                 verb,
                 metrics,
                 tool_running,
                 interrupt,
                 waiting,
+                monitors,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
@@ -489,6 +516,7 @@ impl Row {
                         token: Token::StatusText,
                     });
                 }
+                push_monitors(&mut segs, *monitors);
                 if let Some(hint) = interrupt {
                     segs.push(Segment {
                         text: format!(" · {hint}"),
@@ -499,6 +527,19 @@ impl Row {
             }
         }
     }
+}
+
+/// #471: append the live-monitor count to a row. `0` draws nothing, so an ordinary session's row
+/// is byte-identical; one live watch reads `1 monitor`, several read `N monitors`.
+fn push_monitors(segs: &mut Vec<Segment>, monitors: usize) {
+    if monitors == 0 {
+        return;
+    }
+    let noun = if monitors == 1 { "monitor" } else { "monitors" };
+    segs.push(Segment {
+        text: format!(" · {monitors} {noun}"),
+        token: Token::StatusText,
+    });
 }
 
 /// `950` / `1.2k` / `26.9k` — a compact token count, so a five-digit prompt size does not push the
@@ -686,6 +727,33 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "enter submits · ^C interrupt");
         assert_eq!(segs[0].token, Token::Hint);
+    }
+
+    /// #471: the live-monitor count is drawn on either row, and `0` draws nothing — the ordinary
+    /// frame must stay exactly what it was, which is the whole point of the zero arm.
+    #[test]
+    fn the_monitor_count_is_drawn_only_when_one_is_live() {
+        let joined =
+            |row: Row| -> String { row.segments().iter().map(|s| s.text.as_str()).collect() };
+        assert_eq!(
+            joined(Row::idle("enter submits").with_monitors(0)),
+            "enter submits",
+            "no live monitor leaves the idle row untouched"
+        );
+        let one = joined(Row::idle("enter submits").with_monitors(1));
+        assert!(one.contains("1 monitor"), "one reads singular: {one}");
+        assert!(!one.contains("1 monitors"), "no plural for one: {one}");
+
+        let two = joined(Row::working(0, TurnMetrics::default(), None).with_monitors(2));
+        assert!(
+            two.contains("2 monitors"),
+            "the working row carries it: {two}"
+        );
+        let cleared = joined(Row::working(0, TurnMetrics::default(), None).with_monitors(0));
+        assert!(
+            !cleared.contains("monitor"),
+            "a cleared count disappears: {cleared}"
+        );
     }
 
     /// T-32 / #295-U2: under 30 s the row is the verb ALONE — elapsed and the token estimate are

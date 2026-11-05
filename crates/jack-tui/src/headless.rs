@@ -228,6 +228,9 @@ impl HeadlessUi {
             // #433: `TurnSettled` is the interactive working-row seam; the stream-json
             // vocabulary has no per-turn settle frame, so a `-p` run invents none.
             | UiEvent::TurnSettled { .. }
+            // #471: the monitor count is a live-row figure; the stream-json vocabulary has no
+            // frame for it, so a `-p` run invents none.
+            | UiEvent::MonitorsChanged { .. }
             | UiEvent::Error { .. } => {}
         }
     }
@@ -296,6 +299,8 @@ impl HeadlessUi {
             // #433: no live row and no per-agent tree in either headless sink; the child's
             // outcome still arrives as `AgentFinished`.
             | UiEvent::AgentSettled { .. }
+            // #471: no live row in the plain-text sink, so there is no count to draw.
+            | UiEvent::MonitorsChanged { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()

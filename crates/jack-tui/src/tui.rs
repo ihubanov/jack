@@ -737,6 +737,10 @@ pub struct TuiUi<B: Backend> {
     /// deltas is bounded by the frame budget rather than by the number of deltas.
     #[cfg(test)]
     frames_painted: AtomicU64,
+    /// #471: background monitors still live in this session, pushed by the runner's
+    /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
+    /// registry), not a number the renderer could derive from its own rows.
+    monitors: Mutex<usize>,
     /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
     /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
     /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
@@ -965,6 +969,7 @@ impl<B: Backend> TuiUi<B> {
             stream_pending: AtomicBool::new(false),
             #[cfg(test)]
             frames_painted: AtomicU64::new(0),
+            monitors: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
@@ -4021,10 +4026,10 @@ impl<B: Backend> TuiUi<B> {
                                 .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         }
                         // #295 U4: the interrupt key comes from the live keymap, like the idle
-                        // hints. No background-work COUNT is drawn on the status row: the count is
-                        // a separate item (#373 owns the waiting-on-agent status), and a number
-                        // the renderer cannot derive from its own rows would be fabricated. The
-                        // activity tree (#371) is the observable listing today.
+                        // hints. No AGENT count is drawn on the status row: #373 owns the
+                        // waiting-on-agent status. The activity tree (#371) is the observable
+                        // listing for agents. Monitors are different — they are not rows at all,
+                        // so their count is pushed by `MonitorsChanged` (#471) and drawn below.
                         let interrupt = self.keymap.lock().unwrap().interrupt_hint();
                         // #373: a sub-agent running for this turn IS observable — its spawn and
                         // every tool call arrive as `AgentStarted`/`AgentToolCall` — so the row
@@ -4038,7 +4043,11 @@ impl<B: Backend> TuiUi<B> {
                     }
                     None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
                 };
-                row_spans(&row, &theme)
+                // #471: the live monitor count, on either row. The renderer cannot derive it (a
+                // monitor is not a registry row), so the runner pushes it as `MonitorsChanged`;
+                // `0` draws nothing, leaving an ordinary frame byte-identical.
+                let monitors = *self.monitors.lock().unwrap();
+                row_spans(&row.with_monitors(monitors), &theme)
             };
             f.render_widget(Paragraph::new(Line::from(spans)), chunks[7]);
             if let Some(dialog) = &dialog {
@@ -5656,6 +5665,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     // #437: the settle closes this turn's call counters too — see `TurnFinished`.
                     *self.tools_in_flight.lock().unwrap() = 0;
                 }
+            }
+            // #471: the session's live monitor count. The row reads it on the next paint; the
+            // count itself is the sink's, so this arm only stores what the runner pushed.
+            UiEvent::MonitorsChanged { count } => {
+                *self.monitors.lock().unwrap() = count;
             }
             UiEvent::RunResult { .. } => {}
         }
