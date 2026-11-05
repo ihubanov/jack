@@ -190,6 +190,65 @@ pub(crate) fn replacement_fields(
     Ok((old_id, reason))
 }
 
+/// Compose the evidence body for a `remember_fact` call (#457).
+///
+/// Returns `None` when the arm is off — the model-facing `evidence`/`source` fields then stay
+/// **held** (advertised, never forwarded), which is the pre-#457 wire. With the arm on, `evidence`
+/// and the text at `source` are combined into one body for `POST /v1/memory/evidence`; the
+/// node-assigned id is carried on the submit it backs.
+///
+/// A `source` that cannot be read is a **caller error**, not a silent omission: writing the fact
+/// with no evidence would report a grounding guarantee the write did not have.
+///
+/// # Errors
+///
+/// The reason as a `String` when `source` names a path that cannot be read.
+pub(crate) fn evidence_body(input: &Value, enabled: bool) -> Result<Option<String>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    if let Some(text) = input
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(format!("How established: {text}"));
+    }
+    if let Some(path) = input
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        // Check the size BEFORE reading: a `source` naming a huge file (or a device) would
+        // otherwise be read into memory in full before the node's cap could refuse it.
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("`source` could not be read ({path}): {e}"))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "`source` ({path}) is not a regular file; refusing to read it as evidence"
+            ));
+        }
+        if meta.len() > jack_sage::MAX_EVIDENCE_BYTES as u64 {
+            return Err(format!(
+                "`source` ({path}) is {} bytes, over the {}-byte evidence cap; refusing rather \
+                 than uploading a truncated source",
+                meta.len(),
+                jack_sage::MAX_EVIDENCE_BYTES
+            ));
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("`source` could not be read ({path}): {e}"))?;
+        parts.push(format!("Source ({path}):\n{text}"));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parts.join("\n\n")))
+}
+
 /// The `sage_backlog` description (#415: an authored usage guide).
 ///
 /// This tool has no entry in `conformance/fixtures/tools/tools.json`, so the capture arm of
@@ -926,10 +985,10 @@ impl SageSurface {
 
     /// Record a fact through `jack-sage`, returning the observed staging result.
     ///
-    /// Only the `fact` field maps onto the client request: `docs/spec/sage/sage-client.md`
-    /// §3.1 pins `sage_remember` as `content`/`type`/`confidence`/…, with no `evidence`/`source`
-    /// — those model-facing fields are **held** (advertised, not forwarded) rather than guessed
-    /// onto the client request.
+    /// `fact` maps onto `content`. With the evidence arm off (`JACK_SAGE_EVIDENCE`, default) the
+    /// model-facing `evidence`/`source` fields stay **held** — advertised, not forwarded — and the
+    /// request is exactly the one `docs/spec/sage/sage-client.md` §3.1 pins. With it on they are
+    /// composed into the evidence body uploaded for this write (#457).
     pub(crate) fn remember(&self, input: &Value) -> Outcome {
         let Some(fact) = input.get("fact").and_then(Value::as_str) else {
             return Outcome::error(
@@ -945,6 +1004,14 @@ impl SageSurface {
                     return Outcome::error(format!("<tool_use_error>{message}</tool_use_error>"))
                 }
             };
+        // #457: compose the evidence body only when the arm is on. Off leaves the staged record
+        // exactly as today — no source read, no upload, no `evidence_id`.
+        let evidence = match evidence_body(input, jack_sage::evidence_enabled()) {
+            Ok(body) => body,
+            Err(message) => {
+                return Outcome::error(format!("<tool_use_error>{message}</tool_use_error>"))
+            }
+        };
         // #436 S3: facts go to the ONE domain the memory gate judges. The gate scopes by domain
         // prefix, so a fact filed anywhere else would be stored without a verdict; a task or
         // observation filed HERE would be judged and could be rejected irreversibly.
@@ -953,6 +1020,9 @@ impl SageSurface {
         request.domain = Some(jack_sage::facts_domain());
         request.replaces_memory_id = replaces_memory_id;
         request.replacement_reason = replacement_reason;
+        // The upload happens at commit time (verified turn end), not here: a dropped turn claims
+        // no evidence, and the id's 1 h TTL is spent only by a write actually being made.
+        request.evidence_source = evidence;
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
@@ -2439,6 +2509,7 @@ mod tests {
             commit_on_remember: false,
             verify_write: false,
             replaces: false,
+            evidence: false,
             write_audit_path: None,
             // #475: no embedder key in the fixture.
             embed_api_key: None,
@@ -2845,6 +2916,62 @@ mod tests {
         );
     }
 
+    /// #457 flag OFF: the model-facing `evidence`/`source` fields stay **held** — advertised by
+    /// the captured schema, never composed into a body and never forwarded.
+    #[test]
+    fn the_evidence_flag_off_holds_the_fields() {
+        let input = json!({
+            "fact": "a fact",
+            "evidence": "the gate run was green",
+            "source": "/definitely/not/a/real/path",
+        });
+        assert_eq!(evidence_body(&input, false).unwrap(), None);
+        // The schema still advertises both, because that is the captured shape.
+        let schema = remember_fact_schema(false);
+        assert_eq!(schema["properties"]["evidence"]["type"], "string");
+        assert_eq!(schema["properties"]["source"]["type"], "string");
+    }
+
+    /// #457 flag ON: `evidence` and the text at `source` compose into ONE uploaded body, and a
+    /// `source` that cannot be read is a caller error rather than a silent omission.
+    #[test]
+    fn the_evidence_flag_on_composes_the_body_and_refuses_an_unreadable_source() {
+        let dir = scratch_dir("evidence-body");
+        let path = dir.join("datasheet.txt");
+        std::fs::write(&path, "rated 40 kW").unwrap();
+
+        let input = json!({
+            "fact": "a fact",
+            "evidence": "  the gate run was green  ",
+            "source": path.to_string_lossy(),
+        });
+        let body = evidence_body(&input, true).unwrap().expect("a body");
+        assert!(
+            body.contains("How established: the gate run was green"),
+            "{body}"
+        );
+        assert!(
+            body.contains("rated 40 kW"),
+            "the source text rides along: {body}"
+        );
+
+        let missing = json!({
+            "fact": "a fact",
+            "source": dir.join("nope.txt").to_string_lossy(),
+        });
+        let err = evidence_body(&missing, true).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
+    }
+
+    /// #457 flag ON with neither field supplied uploads nothing — the write is unchanged.
+    #[test]
+    fn the_evidence_flag_on_with_no_fields_uploads_nothing() {
+        let input = json!({"fact": "a fact"});
+        assert_eq!(evidence_body(&input, true).unwrap(), None);
+        let blank = json!({"fact": "a fact", "evidence": "   "});
+        assert_eq!(evidence_body(&blank, true).unwrap(), None);
+    }
+
     /// `/review`'s grammar is parsed without a node: the default page, the two decisions, a
     /// free-text note, and the refusals (#436 S2).
     #[test]
@@ -3156,6 +3283,7 @@ mod tests {
             commit_on_remember: false,
             verify_write: false,
             replaces: false,
+            evidence: false,
             write_audit_path: None,
             // #475: the mock endpoint needs no key.
             embed_api_key: None,

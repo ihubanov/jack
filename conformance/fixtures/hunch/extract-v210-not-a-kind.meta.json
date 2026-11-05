@@ -1,0 +1,11 @@
+{
+  "name": "hunch-extract-not-on-the-config-child",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "ebf197407efbc2a1b405366d36ae00b3f98d1f56",
+  "payload": "extract-v210-not-a-kind.txt",
+  "spec": "docs/spec/sage/sage-client.md; #457",
+  "reason": "This is a WIRE OBSERVATION of the pinned Hunch, not a Jack-surface case: the manifest keeps the capture in the suite's discovery path without pretending a `jack` invocation reproduces it. The capture is evidence for the #457 spec (Hunch v2.1.0 refuses `extract` on the `--config` stdio child Jack speaks) and is quoted by that note.",
+  "notes": "Observed 2026-11-05. Produced by conformance/fixtures/hunch/capture-extract.py against the real pinned zipapp (hunch v2.1.0+ebf197407efbc2a1b405366d36ae00b3f98d1f56, built by CI job `hunch-zipapp` from bundle.lock). Pass A asks for `extract` as a top-level method under EVERY plausible spelling (`extract`, `hunch.extract`, `Extract`, `extract_fields`, `fields`, `ground`, `tools/list`, `tools/call`): all are refused with `-32601 method not found`. As a `judge` check kind, in three param shapes, it is refused with `invalid_request: check '<id>': kind must be one of yesno, pick, scale, tags, sort`; a `fields` block alongside `checks` is ignored, and an `extract` block beside `checks` does not create a second surface. Pass B drives the five kinds the child DOES accept, so the refusal is demonstrably the child's real kind list and not a broken stub. Its sibling `extract-over-mcp-v210.meta.json` carries the same archive's `mcp` wire, where `extract` DOES answer."
+}
