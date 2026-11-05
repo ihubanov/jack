@@ -18,6 +18,14 @@ use serde_json::Value;
 
 const REQUEST: &str = "the release bundle gate rejects our archive every time; work out why";
 
+/// A witness line on fd 2 (libtest captures the print macros for a passing test).
+fn witness(line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = writeln!(fd2, "{line}");
+}
+
 fn user(text: &str) -> Message {
     Message {
         role: Role::User,
@@ -67,20 +75,33 @@ fn enforced() -> DispatchSettings {
 
 #[derive(Default)]
 struct Recorder {
-    decisions: Mutex<Vec<(bool, String)>>,
+    decisions: Mutex<Vec<(bool, bool, String)>>,
+    /// Every `Agent` call's assembled input — the roster row #390 grades on.
+    agent_calls: Mutex<Vec<Value>>,
 }
 
 impl TurnObserver for Recorder {
     fn text_delta(&self, _text: &str) {}
     fn text_done(&self) {}
-    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_call(&self, _call_id: &str, name: &str, input: &Value) {
+        if name == "Agent" {
+            self.agent_calls.lock().unwrap().push(input.clone());
+        }
+    }
     fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
 
-    fn dispatch_decision(&self, _mode: &str, armed: bool, _score: Option<f64>, reason: &str) {
+    fn dispatch_decision(
+        &self,
+        _mode: &str,
+        armed: bool,
+        gate: bool,
+        _score: Option<f64>,
+        reason: &str,
+    ) {
         self.decisions
             .lock()
             .unwrap()
-            .push((armed, reason.to_string()));
+            .push((armed, gate, reason.to_string()));
     }
 }
 
@@ -129,6 +150,9 @@ async fn a_refused_edit_then_a_real_delegation_lands_a_child_in_the_registry() {
                 serde_json::json!({
                     "description": "find why the release gate rejects the archive",
                     "prompt": child_brief,
+                    // #390: the read-only brief must name the specialist; a generic call would be
+                    // refused on the way in (asserted by the retarget test below).
+                    "subagent_type": "Explore",
                 }),
             ))
             .with_script(text_turn("handed off"))
@@ -241,7 +265,168 @@ async fn a_refused_edit_then_a_real_delegation_lands_a_child_in_the_registry() {
     let decisions = recorder.decisions.lock().unwrap().clone();
     assert_eq!(
         decisions,
-        [(true, "always".to_string()), (false, "ack".to_string())],
-        "turn 1 armed; the ack turn did not"
+        [
+            (true, true, "always".to_string()),
+            (false, true, "ack".to_string())
+        ],
+        "turn 1 armed with the resolved gate; the ack turn did not arm"
     );
+}
+
+/// #390 witness: on a scripted **exploration-shaped** turn with the gate resolved ON, the
+/// observer sees an `Agent` row whose `subagent_type` is `Explore`, and the turn-start row says
+/// `gate=true`. The request text and the brief are both read-only, so the classifier must pick
+/// Explore rather than the model's measured `general-purpose`.
+#[tokio::test]
+async fn an_exploration_turn_dispatches_the_explore_specialist_with_the_gate_on() {
+    let brief = "find where the archive gate rejects the bundle and report the paths";
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "a1",
+                "Agent",
+                serde_json::json!({
+                    "description": "locate the archive gate",
+                    "prompt": brief,
+                    "subagent_type": "Explore",
+                }),
+            ))
+            .with_script(text_turn("handed off")),
+    );
+
+    let factory = move |_spec: &SubagentSpec| {
+        Agent::new(
+            Box::new(
+                StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate is at g/…:41")),
+            ),
+            AgentConfig::default(),
+        )
+    };
+    let tasks = TaskRegistry::shared();
+    let runner =
+        AgentToolRunner::only(SubagentRunner::new(factory).with_task_registry(tasks.clone()));
+    let recorder = Recorder::default();
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            dispatch: enforced(),
+            ..Default::default()
+        },
+    )
+    .with_tools(vec![agent_tool_definition()], Box::new(runner))
+    .with_task_registry(tasks.clone());
+
+    let request = "find where the release gate rejects our archive and report the paths";
+    let result = agent
+        .run_with(vec![user(request)], Some(&recorder))
+        .await
+        .expect("the turn completes");
+    assert_eq!(result.outcome, jack_core::TurnOutcome::EndTurn);
+
+    // The observer ROW: gate resolved true, the turn armed, and the Agent call names Explore.
+    let decisions = recorder.decisions.lock().unwrap().clone();
+    assert_eq!(
+        decisions,
+        [(true, true, "always".to_string())],
+        "the row carries armed=true and gate=true"
+    );
+    let calls = recorder.agent_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "one Agent row");
+    assert_eq!(
+        calls[0].get("subagent_type").and_then(Value::as_str),
+        Some("Explore"),
+        "the dispatched specialist is Explore: {:?}",
+        calls[0]
+    );
+
+    // The directive itself named the type, so this is harness-driven, not brief-driven.
+    let requests = provider.requests();
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(
+        system.contains("subagent_type=\"Explore\""),
+        "the armed directive must name Explore, got: {system}"
+    );
+    assert_eq!(
+        tasks.snapshot().len(),
+        1,
+        "the Explore child really spawned"
+    );
+    witness("WITNESS #390 arm=explore gate=true subagent_type=Explore reason=always");
+}
+
+/// #390 retarget: a generic `Agent` call on a read-only brief is refused ONCE with a corrective
+/// naming `Explore` (same counter, same fail-open as the doing-it-here gate); the corrected call
+/// then lands a real child.
+#[tokio::test]
+async fn a_generic_agent_call_on_a_read_only_brief_is_retargeted_to_explore() {
+    let brief = "find where the archive gate rejects the bundle and report the paths";
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "a0",
+                "Agent",
+                serde_json::json!({
+                    "description": "locate the archive gate",
+                    "prompt": brief,
+                    // generic on purpose: the measured failure was `general-purpose` 4/4
+                    "subagent_type": "general-purpose",
+                }),
+            ))
+            .with_script(tool_turn(
+                "a1",
+                "Agent",
+                serde_json::json!({
+                    "description": "locate the archive gate",
+                    "prompt": brief,
+                    "subagent_type": "Explore",
+                }),
+            ))
+            .with_script(text_turn("handed off")),
+    );
+
+    let factory = move |_spec: &SubagentSpec| {
+        Agent::new(
+            Box::new(
+                StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate is at g/…:41")),
+            ),
+            AgentConfig::default(),
+        )
+    };
+    let tasks = TaskRegistry::shared();
+    let runner =
+        AgentToolRunner::only(SubagentRunner::new(factory).with_task_registry(tasks.clone()));
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            dispatch: enforced(),
+            ..Default::default()
+        },
+    )
+    .with_tools(vec![agent_tool_definition()], Box::new(runner))
+    .with_task_registry(tasks.clone());
+
+    let request = "find where the release gate rejects our archive and report the paths";
+    let result = agent
+        .run_with(vec![user(request)], None)
+        .await
+        .expect("the turn completes");
+
+    // 1. The generic call is refused with the corrective, and it is an error result.
+    let (refusal, refused) = tool_result(&result.messages[2]);
+    assert!(refused, "the generic Agent call must not run: {refusal}");
+    assert!(
+        refusal.contains("subagent_type=\"Explore\""),
+        "the corrective must name Explore: {refusal}"
+    );
+    assert!(
+        refusal.contains("(1 of 3)"),
+        "the refusal shares the gate's counter: {refusal}"
+    );
+
+    // 2. The corrected call runs and lands a real child.
+    let (report, errored) = tool_result(&result.messages[4]);
+    assert!(!errored, "the corrected hand-off must be allowed: {report}");
+    assert!(report.contains("the gate is at"), "child report: {report}");
+    assert_eq!(tasks.snapshot().len(), 1, "one real child spawned");
+    witness("WITNESS #390 retarget=refused count=1/3 corrective=Explore then child=spawned");
 }

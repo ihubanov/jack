@@ -299,11 +299,20 @@ pub trait TurnObserver: Send + Sync {
     fn turn_settled(&self, _ok: bool) {}
     /// §11.5 auto-dispatch (#303 S1): the turn-start decision, emitted before the first model
     /// call. `mode` is `off`/`always`/`judged`, `armed` says whether the directive is in this
-    /// turn's system prompt, `score` is the judge's `p_yes` when one was asked, and `reason` is
-    /// the decision's trace spelling (`always`, `machine-turn`, `short`, …).
+    /// turn's system prompt, `gate` is the **resolved** enforcement switch (#390), `score` is the
+    /// judge's `p_yes` when one was asked, and `reason` is the decision's trace spelling
+    /// (`always`, `machine-turn`, `short`, …).
     ///
     /// Defaulted to a no-op so existing observers compile unchanged.
-    fn dispatch_decision(&self, _mode: &str, _armed: bool, _score: Option<f64>, _reason: &str) {}
+    fn dispatch_decision(
+        &self,
+        _mode: &str,
+        _armed: bool,
+        _gate: bool,
+        _score: Option<f64>,
+        _reason: &str,
+    ) {
+    }
     /// §10.2 turn-end verification gate (#303 S3): one record per decision. `axis` is `A`/`B`/`C`
     /// (or `-` when no axis fired), `decision` is `ok`, `block`, `overturned`, `confirmed`,
     /// `prevented`, `skipped` or `unjudged`, `score` is the judge's `p_yes` for the deciding axis
@@ -2970,10 +2979,11 @@ impl Agent {
                 .arm(decision.mode.as_str(), decision.score, directive);
         }
         jack_provider::debug::log(&format!(
-            "auto-dispatch mode={} armed={} gate={} judge={} reason={}",
+            "auto-dispatch mode={} armed={} gate={} specialist={} judge={} reason={}",
             decision.mode.as_str(),
             decision.dispatch,
             settings.gate,
+            decision.specialist.as_str(),
             decision
                 .score
                 .map_or_else(|| "-".to_string(), |score| format!("{score:.2}")),
@@ -2983,6 +2993,7 @@ impl Agent {
             obs.dispatch_decision(
                 decision.mode.as_str(),
                 decision.dispatch,
+                settings.gate,
                 decision.score,
                 decision.reason.as_str(),
             );
@@ -3028,6 +3039,36 @@ impl Agent {
                     is_error: true,
                 };
             }
+        }
+        // #390: a hand-off to a generic agent on a read-only brief is the measured failure
+        // (`general-purpose` 4 of 4). Refuse it ONCE with the corrective, on the SAME counter and
+        // fail-open path as the doing-it-here gate below — not a second policy engine. A named
+        // specialist, or an implementation brief, is never touched.
+        if dispatch::agent_is_misrouted(
+            &self.dispatch_state,
+            self.config.dispatch.gate,
+            name,
+            input,
+        ) {
+            let count = self.dispatch_state.note_refusal();
+            if count >= dispatch::MAX_REFUSALS {
+                self.dispatch_state.fail_open();
+                let notice = dispatch::fail_open_notice();
+                jack_provider::debug::log(&format!("auto-dispatch: {notice}"));
+                if let Some(obs) = observer {
+                    obs.notice(&notice);
+                }
+            }
+            jack_provider::debug::log(&format!(
+                "auto-dispatch: retarget Agent -> Explore refused={count}/{}",
+                dispatch::MAX_REFUSALS
+            ));
+            return ToolOutput {
+                content: dispatch::retarget_reason(count),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
         }
         if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
             .is_some()

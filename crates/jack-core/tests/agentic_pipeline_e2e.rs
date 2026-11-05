@@ -182,7 +182,14 @@ impl TurnObserver for Recorder {
     fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
     fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
 
-    fn dispatch_decision(&self, _mode: &str, armed: bool, _score: Option<f64>, reason: &str) {
+    fn dispatch_decision(
+        &self,
+        _mode: &str,
+        armed: bool,
+        _gate: bool,
+        _score: Option<f64>,
+        reason: &str,
+    ) {
         self.decisions
             .lock()
             .unwrap()

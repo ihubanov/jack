@@ -78,6 +78,27 @@ fn resolved_setting(layers: &SettingsLayers, key: &str) -> Option<Value> {
     None
 }
 
+/// #390: the trial config's enforcement-gate switch (`autoDispatchGate`), resolved through the
+/// established settings precedence (local > project > user). `None` when no layer names it, so the
+/// environment and then the library default (`false`) apply. This is the seam the measured run
+/// lacked: `DispatchSettings` used to resolve the gate from the env var alone.
+// Its two call sites live in the `turn` and `interactive` modules, which are feature-gated
+// (`live-transport` / `tui`). Gate the helper with them, or a default-feature build sees a
+// genuinely unreachable function and `-D warnings` fails on dead code; `cfg(test)` keeps the
+// unit test below compiling on the default set.
+#[cfg(any(test, feature = "tui", feature = "live-transport"))]
+pub(crate) fn auto_dispatch_gate(layers: &SettingsLayers) -> Option<bool> {
+    match resolved_setting(layers, "autoDispatchGate")? {
+        Value::Bool(enabled) => Some(enabled),
+        // A settings file written by hand may carry the string form; parse it like the env switch.
+        Value::String(raw) => Some(!matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off" | "disabled"
+        )),
+        _ => None,
+    }
+}
+
 /// A non-empty trimmed string from a JSON value, or `None`.
 fn value_str(value: &Value) -> Option<String> {
     value
@@ -362,6 +383,47 @@ mod tests {
         assert_eq!(facts.output_style, "Explanatory");
         assert!(facts.scratchpad.ends_with("scratchpad"));
         assert_eq!(facts.clearing_kept, Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #390: the trial config turns the enforcement gate on without any environment variable —
+    /// the exact seam the measured run lacked. Project outranks user through the established
+    /// precedence, and the resolved value really reaches `DispatchSettings::resolve`.
+    #[test]
+    fn the_trial_config_resolves_the_dispatch_gate_on() {
+        let dir = std::env::temp_dir().join(format!("jack-dispatch-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = dir.join("settings.json");
+        std::fs::write(&user, r#"{"autoDispatchGate":true}"#).unwrap();
+        let user_layers = SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user: user.clone(),
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+        assert_eq!(
+            auto_dispatch_gate(&user_layers),
+            Some(true),
+            "the trial config's switch is read"
+        );
+        // The same resolved value pins the gate even when the ambient env says otherwise.
+        let settings =
+            jack_core::DispatchSettings::resolve(auto_dispatch_gate(&user_layers), |key| {
+                (key == "JACK_AUTODISPATCH_GATE").then(|| "0".to_string())
+            });
+        assert!(settings.gate, "explicit settings outrank the environment");
+
+        // Precedence: a project/local layer overrides the user layer.
+        let project = dir.join("project.json");
+        std::fs::write(&project, r#"{"autoDispatchGate":false}"#).unwrap();
+        let project_layers = SettingsLayers {
+            project,
+            ..user_layers.clone()
+        };
+        assert_eq!(auto_dispatch_gate(&project_layers), Some(false));
+        // Absent everywhere: no explicit value, so env/default apply.
+        assert_eq!(auto_dispatch_gate(&layers()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
