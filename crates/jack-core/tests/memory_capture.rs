@@ -807,8 +807,18 @@ async fn the_harness_stages_a_durable_fact_without_any_remember_fact_call() {
         commit_line.contains("committed=0"),
         "the honest zero is still reported: {commit_line}"
     );
-    eprintln!(
+    // Written to fd 2 directly: libtest captures `eprintln!` for a PASSING test, so a witness
+    // printed with the macros never reaches the CI trace (the other witness helpers do the same).
+    witness(
         "WITNESS #488 remember_fact_calls=0 staged=1 committed=1 read_back=1 \
-         ungrounded_staged=0 line=no-durable-fact wrote=false"
+         ungrounded_staged=0 line=no-durable-fact wrote=false",
     );
+}
+
+/// A witness line on fd 2 (libtest captures the print macros for a passing test).
+fn witness(line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = writeln!(fd2, "{line}");
 }
