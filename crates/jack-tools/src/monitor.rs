@@ -30,6 +30,13 @@
 //! output nobody can be woken by — the #431 failure shape, where the call blocked, the run exited
 //! and no notification ever fired. That refusal writes one `jack_provider::debug` line naming the
 //! tool and the call context (#491): it used to be silent, so "no sink" was invisible in `--debug`.
+//!
+//! Since #491 the whole lifecycle is logged, not just the refusal: `armed=` at spawn, one
+//! `window=` per delivered window, and `exit=` with the ending, alongside `refused=`. They are
+//! written where the event is **produced** (the tool's own sampler), so they prove the tool
+//! emitted a window with that content — not that a lead was woken by it:
+//! [`MonitorSink::event`] returns `()`, and so does the report channel's `notify`, so a sink that
+//! drops an event is unobservable from either side. What is measured is the producer.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -465,6 +472,13 @@ impl Tool for MonitorTool {
             timeout_secs,
             process_group,
         });
+        // #491: `armed=` — the first lifecycle line, emitted AFTER the spawn so it names a job that
+        // really started and an id that really exists. Logging it before `spawn` could report a
+        // watch for a script that failed to start.
+        jack_provider::debug::log(&format!(
+            "tool=Monitor armed={id} command={} timeout={timeout_secs}s",
+            one_line(&command)
+        ));
 
         // Both pipes are drained on their own threads into ONE buffer, so the sampler sees a
         // single merged stream and a full pipe buffer can never wedge the script.
@@ -548,6 +562,18 @@ impl Tool for MonitorTool {
                 // printed is never swallowed by the notification that it ended.
                 let window = take(&pending);
                 if !window.is_empty() {
+                    // #491: `window=` — the sampler's own record that it EMITTED this window. It is
+                    // logged immediately before the event is handed over, so "the tool had output"
+                    // and "the tool told its sink" are the same instant; what the sink did with it
+                    // is not observable here (see the module note on the producer boundary).
+                    jack_provider::debug::log(&format!(
+                        "tool=Monitor window={job_id} bytes={} lines={} first={} \
+                         sample_interval_ms={}",
+                        window.len(),
+                        window.lines().count(),
+                        one_line(&window),
+                        interval.as_millis()
+                    ));
                     sampler_sink.event(MonitorEvent {
                         id: job_id.clone(),
                         description: label.clone(),
@@ -590,6 +616,26 @@ impl Tool for MonitorTool {
             let window = take(&pending);
             #[cfg(unix)]
             crate::bash::untrack_group_of(child.id());
+            // #491: the terminal residue is a window like any other, so it gets the same line —
+            // otherwise the closing output would be missing from `--debug` while the mid-stream
+            // windows were all there, and a tail lost to the #431 race would look like one.
+            if !window.is_empty() {
+                jack_provider::debug::log(&format!(
+                    "tool=Monitor window={job_id} bytes={} lines={} first={} \
+                     sample_interval_ms={}",
+                    window.len(),
+                    window.lines().count(),
+                    one_line(&window),
+                    interval.as_millis()
+                ));
+            }
+            // #491: `exit=` — the last lifecycle line. `job_id` is borrowed here and moved into the
+            // event below, so the log must be written first. `ending`/`code` are separate fields
+            // because `MonitorExit::describe` is prose (`code=none` covers a signal and a timeout).
+            let (ending, code) = debug_ending(exit);
+            jack_provider::debug::log(&format!(
+                "tool=Monitor exit={job_id} ending={ending} code={code} timeout={timeout_secs}s"
+            ));
             sampler_sink.event(MonitorEvent {
                 id: job_id,
                 description: label,
@@ -673,6 +719,26 @@ fn command_summary(command: &str) -> String {
     } else {
         let head: String = collapsed.chars().take(MAX).collect();
         format!("{head}…")
+    }
+}
+
+/// The one-line form of a script or a window for a `--debug` lifecycle record (#491).
+///
+/// Deliberately [`command_summary`] rather than a second truncator: a `--debug` line that cut text
+/// differently from the live set would make two views of the same job disagree about what it ran.
+/// A window is collapsed the same way, so its first line is one `key=value` field and a multi-line
+/// batch cannot break the record into several lines.
+fn one_line(text: &str) -> String {
+    command_summary(text)
+}
+
+/// The `--debug` spelling of how a job ended (#491): separate key=value fields, because
+/// [`MonitorExit::describe`] is prose. `code=none` covers both a signal and a timeout kill.
+fn debug_ending(exit: MonitorExit) -> (&'static str, String) {
+    match exit {
+        MonitorExit::Exited(Some(code)) => ("exited", code.to_string()),
+        MonitorExit::Exited(None) => ("signal", "none".to_string()),
+        MonitorExit::TimedOut(_) => ("timed_out", "none".to_string()),
     }
 }
 
@@ -796,6 +862,69 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// The `--debug` capture shared by every row in this test binary (#491).
+    ///
+    /// `jack_provider::debug::install` is process-wide and **first-wins**, so two rows that each
+    /// installed a sink would race: the first to run would own the log and the other's assertion
+    /// would read an empty capture. So one sink, installed once behind a `OnceLock`, shared by
+    /// every row that reads the log — and each row selects its OWN lines (by job id, or by its own
+    /// call context), because the capture is cumulative.
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<String>>);
+
+    impl Capture {
+        /// A snapshot of everything logged so far.
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().map(|lines| lines.clone()).unwrap_or_default()
+        }
+    }
+
+    impl jack_provider::debug::DebugSink for Capture {
+        fn log(&self, message: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.to_string());
+        }
+    }
+
+    /// The one debug sink this test binary installs, installed on first use.
+    fn debug_capture() -> Arc<Capture> {
+        static CAPTURE: std::sync::OnceLock<Arc<Capture>> = std::sync::OnceLock::new();
+        CAPTURE
+            .get_or_init(|| {
+                let capture = Arc::new(Capture::default());
+                assert!(
+                    jack_provider::debug::install(capture.clone()),
+                    "the jack-tools test binary installs the debug sink exactly once"
+                );
+                capture
+            })
+            .clone()
+    }
+
+    /// Wait until the capture holds a line carrying every needle, or the bound expires.
+    ///
+    /// The lifecycle lines are written from the sampler thread, so a reader waits rather than
+    /// assuming the log has caught up. Returns whether a line was seen, so a caller asserts on
+    /// that instead of on a snapshot that may still be short.
+    fn wait_for_line(capture: &Capture, needles: &[String], bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        loop {
+            if capture
+                .lines()
+                .iter()
+                .any(|line| needles.iter().all(|needle| line.contains(needle.as_str())))
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The capture's whole point: output while the script is STILL RUNNING reaches the sink, and
@@ -1107,25 +1236,9 @@ mod tests {
     /// no sink rather than only that one did.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unwired_refusal_is_logged_with_its_context() {
-        #[derive(Default)]
-        struct Capture(Mutex<Vec<String>>);
-
-        impl jack_provider::debug::DebugSink for Capture {
-            fn log(&self, message: &str) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(message.to_string());
-            }
-        }
-
-        // `debug::install` is process-wide and first-wins; this is the one sink this test binary
-        // installs. The row selects its own line by shape, as the deferred-tools witness does.
-        let sink = Arc::new(Capture::default());
-        assert!(
-            jack_provider::debug::install(sink.clone()),
-            "the jack-tools test binary installs the debug sink once"
-        );
+        // `debug::install` is process-wide and first-wins, so this binary has ONE capture and every
+        // row selects its own line by shape (below) rather than owning a sink of its own.
+        let capture = debug_capture();
         let dir = temp_dir("unwired-log");
         let tool = MonitorTool::unwired();
         let outcome = tool
@@ -1138,7 +1251,7 @@ mod tests {
             !outcome.is_ok(),
             "an unwired Monitor must still refuse: {outcome:?}"
         );
-        let lines = sink.0.lock().map(|lines| lines.clone()).unwrap_or_default();
+        let lines = capture.lines();
         assert!(
             lines.iter().any(|line| line.contains("tool=Monitor")
                 && line.contains("refused=no-background-report-sink")
@@ -1146,6 +1259,169 @@ mod tests {
                 && line.contains("call_id=")),
             "the refusal must be logged with the tool and the call context: {lines:?}"
         );
+    }
+
+    /// #491: a Monitor's WHOLE lifecycle is observable in `--debug`, not only the refusal — armed
+    /// with the spawned id and its command, one line per emitted window, and the exit with its
+    /// code. All four shapes in ONE row, because the rows are one report:
+    /// `armed=`/`window=`/`exit=` plus the already-existing `refused=`.
+    ///
+    /// This row lives here, NOT behind `jack-cli/live-transport`: CI's `test` job runs
+    /// `cargo test --workspace --features jack-tui/tui` and enables no such feature, so a witness
+    /// written behind it would compile out and a green job would prove nothing.
+    ///
+    /// The mid-stream window is made unambiguous rather than likely. The script prints
+    /// `LIFECYCLE-491`, then blocks on a gate file only this test can create, then prints
+    /// `DONE-491`. The `LIFECYCLE-491` window is therefore mid-stream by control flow: it is
+    /// asserted while the gate is still ABSENT, so nothing had released the script. Removing the
+    /// mid-stream `window=` line then leaves at most the closing window, and the `>= 2` count below
+    /// reds; a bare `echo` could have arrived entirely as the closing residue and hidden that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_monitors_whole_lifecycle_is_logged_in_debug() {
+        let capture = debug_capture();
+        let dir = temp_dir("lifecycle");
+
+        // --- refused -------------------------------------------------------------------------
+        // Its own call id, so the assertion selects THIS row's refusal rather than any other row's.
+        let refused_ctx = ToolContext {
+            call_id: "m-lifecycle-491".into(),
+            ..ctx(&dir)
+        };
+        let refused = MonitorTool::unwired()
+            .call(
+                json!({"command": "echo hi", "description": "no sink"}),
+                &refused_ctx,
+            )
+            .await;
+        assert!(
+            !refused.is_ok(),
+            "an unwired Monitor must refuse: {refused:?}"
+        );
+        let refused_lines = capture.lines();
+        assert!(
+            refused_lines
+                .iter()
+                .any(|line| line.contains("tool=Monitor")
+                    && line.contains("refused=no-background-report-sink")
+                    && line.contains("call_id=m-lifecycle-491")
+                    && line.contains("cwd=")),
+            "the refusal must name its sink and its own call: {refused_lines:?}"
+        );
+
+        // --- armed, and mid-stream while the script is still gated ---------------------------
+        let (sink, events) = Recorder::new(dir.join("jobs"));
+        let gate = dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let tool = MonitorTool::new(Arc::new(sink))
+            .with_sample_interval(Duration::from_millis(20))
+            .with_confinement(false);
+        let outcome = tool
+            .call(
+                json!({
+                    "command": format!(
+                        "echo LIFECYCLE-491; while [ ! -e '{}' ]; do sleep 0.02; done; \
+                         echo DONE-491",
+                        gate.display()
+                    ),
+                    "description": "lifecycle",
+                    "timeoutSeconds": 5,
+                }),
+                &ctx(&dir),
+            )
+            .await;
+        let Outcome::Ok { data, .. } = outcome else {
+            panic!("the watch arms: {outcome:?}");
+        };
+        let id = data.expect("structured payload")["id"]
+            .as_str()
+            .expect("an id on the arm result")
+            .to_string();
+
+        // armed: names the id the payload returned, the script's first line, and the cap.
+        assert!(
+            wait_for_line(
+                &capture,
+                &[
+                    format!("tool=Monitor armed={id}"),
+                    "command=echo LIFECYCLE-491;".to_string(),
+                    "timeout=5s".to_string(),
+                ],
+                Duration::from_secs(10),
+            ),
+            "the arm must be logged with its id, command and timeout: {:?}",
+            capture.lines()
+        );
+
+        // The gate is still absent, so the script cannot have printed DONE-491 yet: a
+        // `first=LIFECYCLE-491` window observed now is mid-stream by construction.
+        assert!(
+            !gate.exists(),
+            "the script must still be gated when the first window is asserted"
+        );
+        assert!(
+            wait_for_line(
+                &capture,
+                &[
+                    format!("tool=Monitor window={id}"),
+                    "first=LIFECYCLE-491 sample_interval_ms=".to_string(),
+                ],
+                Duration::from_secs(10),
+            ),
+            "the mid-stream window must be logged for {id}: {:?}",
+            capture.lines()
+        );
+
+        // Release the script; its last line can now only be the terminal residue.
+        std::fs::write(&gate, b"go").expect("release the script");
+        assert!(
+            Recorder::new(dir.clone())
+                .0
+                .wait_for_exit(&events, Duration::from_secs(10)),
+            "no terminal event within 10s"
+        );
+
+        // --- the residue window, and the exit ------------------------------------------------
+        assert!(
+            wait_for_line(
+                &capture,
+                &[
+                    format!("tool=Monitor window={id}"),
+                    "first=DONE-491 sample_interval_ms=".to_string(),
+                ],
+                Duration::from_secs(10),
+            ),
+            "the terminal residue must be logged for {id}: {:?}",
+            capture.lines()
+        );
+        assert!(
+            wait_for_line(
+                &capture,
+                &[
+                    format!("tool=Monitor exit={id}"),
+                    "ending=exited".to_string(),
+                    "code=0".to_string(),
+                    "timeout=5s".to_string(),
+                ],
+                Duration::from_secs(10),
+            ),
+            "the exit must be logged with its ending and code: {:?}",
+            capture.lines()
+        );
+
+        // At least TWO window lines for THIS id — one per emission, selected on the id so no other
+        // row's `window=` (nor this row's `armed=`) can satisfy the count. This is the assertion
+        // that a removed mid-stream line reds: the residue alone is exactly one.
+        let windows = capture
+            .lines()
+            .iter()
+            .filter(|line| line.contains(&format!("tool=Monitor window={id} ")))
+            .count();
+        assert!(
+            windows >= 2,
+            "the mid-stream window and the residue are two lines for {id}, got {windows}: {:?}",
+            capture.lines()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The advertised description is the capture's, byte for byte — the gate and the drift test
