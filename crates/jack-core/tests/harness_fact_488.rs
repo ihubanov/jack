@@ -178,7 +178,9 @@ async fn the_harness_stages_a_durable_fact_without_any_remember_fact_call() {
         .messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "remember_fact"))
+        .filter(
+            |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "remember_fact"),
+        )
         .count();
     assert_eq!(
         remember_calls, 0,
