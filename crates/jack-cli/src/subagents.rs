@@ -338,6 +338,14 @@ impl ChildAgentFactory for ChildFactory {
                 input_schema: tool.schema(),
             })
             .collect();
+        // #466: offer `SendMessage` on the child's own surface. It is appended AFTER the set-derived
+        // list because it is not a `jack_tools` tool. It must be present in the catalogue the
+        // selector is ARMED with, not only in the final list: `DeferredState::new` keeps an eager
+        // name in `loaded` only when the catalogue it is handed names it, and `sync_catalogue` can
+        // only retain — so a name missing at arm time can never be re-added later.
+        if can_report {
+            definitions.push(jack_core::send_message_tool_definition());
+        }
         // §7 (#305): a spawned child gets its OWN loaded set, keyed by its own state — never the
         // lead's warmed one, and never "send every schema". Without this a sub-agent advertised
         // the whole built-in catalogue on every request, which is exactly the cost the deferral
@@ -373,17 +381,13 @@ impl ChildAgentFactory for ChildFactory {
                     input_schema: tool.schema(),
                 })
                 .collect();
-            crate::deferred::sync_catalogue(selector, &definitions);
-        }
-        // #466: offer `SendMessage` on the child's own surface. It is appended AFTER the
-        // selector's re-snapshot because it is not a `jack_tools` tool; `SendMessage` is in the
-        // eager core (#341), so a selector already advertises it and the re-sync only keeps the
-        // catalogue honest about the definition bytes the child can call.
-        if can_report {
-            definitions.push(jack_core::send_message_tool_definition());
-            if let Some(selector) = &selector {
-                crate::deferred::sync_catalogue(selector, &definitions);
+            // #466: the re-snapshot rebuilds from `set` alone, so the launcher-level
+            // `SendMessage` must be appended again before the final sync — this is the list the
+            // request carries, and `loaded` is measured against it.
+            if can_report {
+                definitions.push(jack_core::send_message_tool_definition());
             }
+            crate::deferred::sync_catalogue(selector, &definitions);
         }
         // #219: a read-only type keeps `Bash` (its prompt documents read-only shell like `ls` /
         // `find`), and a redirection is a complete write path. Constrain that `Bash` — through the
