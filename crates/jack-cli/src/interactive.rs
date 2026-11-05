@@ -2788,6 +2788,12 @@ impl jack_core::TurnObserver for LiveObserver {
             output_tokens: u64::from(output_tokens),
         });
     }
+
+    fn history_folded(&self, older: usize) {
+        // #295 gap 5: the request just dispatched left `older` messages on disk. Pushed before the
+        // first byte, so the header names the fold the moment it happens rather than a turn later.
+        self.send(UiEvent::HistoryFolded { older });
+    }
 }
 
 /// Replay the turn's newly-produced messages to the renderer as [`UiEvent`]s.

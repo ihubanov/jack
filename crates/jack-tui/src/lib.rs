@@ -435,6 +435,17 @@ pub enum UiEvent {
         /// Live detached children, session-wide.
         count: usize,
     },
+    /// #295 gap 5: how many messages the request just dispatched **folded away** — still on disk,
+    /// no longer on the wire. `0` means the request carried the full history and draws nothing.
+    ///
+    /// Pushed by the core's `TurnObserver::history_folded` once per model call, after the request
+    /// was shaped. The renderer cannot derive it: the transcript it holds is the whole
+    /// conversation, so a folded session and a short one paint identically without this figure —
+    /// which is the defect, because the model is no longer being shown what the operator sees.
+    HistoryFolded {
+        /// Messages the request left out.
+        older: usize,
+    },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
     /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
     /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits

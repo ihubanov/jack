@@ -234,6 +234,8 @@ impl HeadlessUi {
             // #295 gap 2: the background-task count is a live-row figure too; the stream-json
             // vocabulary has no frame for it, so a `-p` run invents none.
             | UiEvent::BackgroundTasksChanged { .. }
+            // #295 gap 5: equally a live-header figure with no stream-json frame.
+            | UiEvent::HistoryFolded { .. }
             | UiEvent::Error { .. } => {}
         }
     }
@@ -306,6 +308,8 @@ impl HeadlessUi {
             | UiEvent::MonitorsChanged { .. }
             // #295 gap 2: no live row in the plain-text sink, so there is no count to draw.
             | UiEvent::BackgroundTasksChanged { .. }
+            // #295 gap 5: no header in the plain-text sink either.
+            | UiEvent::HistoryFolded { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()

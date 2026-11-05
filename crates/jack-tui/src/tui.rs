@@ -804,6 +804,12 @@ pub struct TuiUi<B: Backend> {
     /// task registry's — the renderer sees a background child's start event and then nothing until
     /// it reports, so it could not derive a live count from its own rows.
     background_tasks: Mutex<usize>,
+    /// #295 gap 5: how many earlier messages the last **request** folded away — on disk, off the
+    /// wire — pushed by the core's `TurnObserver::history_folded` as `HistoryFolded`. `0` draws
+    /// nothing, so a session that never folded renders exactly as before. The renderer cannot
+    /// derive this from its own transcript: it holds the whole conversation, so a folded session
+    /// and a short one paint identically without the figure.
+    folded_history: Mutex<usize>,
     /// The model's **context window** in tokens (#431, T2-5), so the live row can paint the used
     /// percentage the statusline payload defines (`used_percentage`). Set once by the runner
     /// ([`TuiUi::set_context_window`]); `None` means the window is not declared — the row then
@@ -1088,6 +1094,7 @@ impl<B: Backend> TuiUi<B> {
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
             background_tasks: Mutex::new(0),
+            folded_history: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             tool_cards: Mutex::new(Vec::new()),
@@ -4049,13 +4056,30 @@ impl<B: Backend> TuiUi<B> {
                 View::Agent(id) => self.agent_header(id),
                 View::Main => self.header.lock().unwrap().clone(),
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    header,
+            // #295 gap 5: name the history the model is no longer shown. The transcript pane keeps
+            // every row (it is the whole conversation), so without this line a folded session
+            // paints exactly like a short one and the operator cannot tell that the oldest turns
+            // stopped riding the request. `0` appends nothing, leaving an ordinary header
+            // byte-identical.
+            //
+            // Main view only: the figure describes the **lead's** request, and a sub-agent folds
+            // under its own key (#346). An agent view already draws its own header, so appending
+            // the lead's count there would attribute one thread's fold to another.
+            let folded = match &view {
+                View::Main => *self.folded_history.lock().unwrap(),
+                View::Agent(_) => 0,
+            };
+            let mut header_spans = vec![Span::styled(
+                header,
+                Style::default().fg(theme.resolve(Token::Hint)),
+            )];
+            if folded > 0 {
+                header_spans.push(Span::styled(
+                    folded_history_label(folded),
                     Style::default().fg(theme.resolve(Token::Hint)),
-                )),
-                chunks[1],
-            );
+                ));
+            }
+            f.render_widget(Paragraph::new(Line::from(header_spans)), chunks[1]);
             // The transcript is **frameless** (#173 "never a box", extended by #295/U5). #173 banned
             // the four-sided `Block::bordered()` that flanked every row with `│` cells — a
             // terminal-native drag to select a line copied the frame, and the side columns cost two
@@ -5046,6 +5070,21 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
 #[must_use]
 fn pinned_elapsed(pinned: Option<&str>) -> Option<u64> {
     pinned.and_then(|p| p.trim().parse::<u64>().ok())
+}
+
+/// #295 gap 5: the header suffix naming history the model is no longer shown. The oldest turns are
+/// still on disk and still in the transcript pane, so the figure is stated as what it is — the
+/// request folded them away, nothing was lost. `0` renders an empty string, which is what keeps an
+/// unfolded session's header byte-identical.
+#[must_use]
+fn folded_history_label(older: usize) -> String {
+    if older == 0 {
+        return String::new();
+    }
+    // Observed wording: `10771 earlier messages — kept on disk, folded on the wire`. The em dash
+    // separates the count from where the messages went, and both halves matter — "kept on disk"
+    // says nothing was lost, "folded on the wire" says the model is not seeing it.
+    format!(" \u{b7} {older} earlier messages \u{2014} kept on disk, folded on the wire")
 }
 
 /// The timestamp in Jack's header: `HH:MM:SSZ` in UTC, or `pinned` verbatim when a capture
@@ -6132,6 +6171,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // arm above — the registry owns the number, this only stores what the runner pushed.
             UiEvent::BackgroundTasksChanged { count } => {
                 *self.background_tasks.lock().unwrap() = count;
+            }
+            // #295 gap 5: how much history the last request left off the wire. Stored, like the
+            // two counts above — the header draws it on the next paint.
+            UiEvent::HistoryFolded { older } => {
+                *self.folded_history.lock().unwrap() = older;
             }
             UiEvent::RunResult { .. } => {}
         }
@@ -8914,6 +8958,59 @@ mod tests {
 
         // Witness for the CI trace (libtest hides prints for a PASSING test).
         witness(&format!("WITNESS #295-gap2: row_two={row_two:?}"));
+    }
+
+    /// #295 gap 5: the header names how much history the last request **folded away** — the oldest
+    /// turns stay on disk but no longer ride the request — and an unfolded session's header stays
+    /// byte-identical.
+    ///
+    /// The figure is the core's, pushed as `HistoryFolded` once per model call after the request
+    /// was shaped. Before this, a folded session painted exactly like a short one: the transcript
+    /// pane held every row while the model had stopped being shown the oldest of them, so the
+    /// operator could not see that context had silently been dropped. The byte-identical arm is
+    /// the load-bearing half — every frame recorded before this change must still match.
+    #[tokio::test]
+    async fn the_header_names_history_folded_from_the_request() {
+        // Wide enough that the header plus its figure stays on ONE row: the figure names a count
+        // and the words around it, so a narrow frame would wrap and the `find` below would match a
+        // truncated line — a pass or a fail that says nothing about the figure.
+        let ui = TuiUi::new(TestBackend::new(120, 12));
+        ui.set_header("jack \u{b7} test-model \u{b7} main");
+
+        // Silence at 0: a session that never folded renders exactly as it did before this change.
+        let none = painted(&ui);
+        assert!(
+            !none.contains("folded"),
+            "a full-history request draws no figure (#295 gap 5):\n{none}"
+        );
+
+        // A folded request: the header says how many earlier messages the model is not shown.
+        ui.emit(UiEvent::HistoryFolded { older: 42 }).await;
+        let folded = painted(&ui);
+        let header = folded
+            .lines()
+            .find(|line| line.contains("folded"))
+            .unwrap_or_else(|| panic!("no folded-history figure painted (#295 gap 5):\n{folded}"))
+            .to_string();
+        assert!(
+            header.contains("42 earlier messages \u{2014} kept on disk, folded on the wire"),
+            "the header must name the folded history (#295 gap 5):\n{header:?}"
+        );
+        assert!(
+            header.contains("test-model"),
+            "the figure rides the header, not a row of its own (#295 gap 5):\n{header:?}"
+        );
+
+        // Back to a full-history request: the figure goes away with it, byte-identically.
+        ui.emit(UiEvent::HistoryFolded { older: 0 }).await;
+        let cleared = painted(&ui);
+        assert_eq!(
+            cleared, none,
+            "a request carrying the full history restores the unfolded header exactly (#295 gap 5)"
+        );
+
+        // Witness for the CI trace (libtest hides prints for a PASSING test).
+        witness(&format!("WITNESS #295-gap5: header={header:?}"));
     }
 
     /// #431 (T2-5): the live row paints the context **used percentage** the statusline payload
