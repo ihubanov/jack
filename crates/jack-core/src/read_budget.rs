@@ -523,6 +523,17 @@ mod tests {
         }
     }
 
+    /// The user's opening ask: the non-meta, text-bearing user message that anchors
+    /// [`reads_this_turn`]. Fixtures use it so they exercise the real boundary instead of the
+    /// no-anchor fallback.
+    fn ask(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
     /// #378 root cause: the live 161-call child read through `Bash` (`cat`, `sed -n`, `grep`),
     /// and the old counter only knew the named read tools — so the budget never fired at all.
     #[test]
@@ -567,7 +578,7 @@ mod tests {
             "ls -la crates/",
             "find . -name '*.rs'",
             // #390: the canonical survey shape — 88% of the lead's shell calls start this way.
-            "cd /media/data/fun-noSync/tools/jack-wt/jack-j2 && grep -rn budget crates/",
+            "cd /work/repo && grep -rn budget crates/",
             "cd /repo && git status -sb && git log --oneline -3",
         ] {
             assert!(read_only_command(command), "`{command}` is a read");
@@ -580,9 +591,10 @@ mod tests {
     /// open with `cd <path> &&`. This is the regression test for that specific blindness.
     #[test]
     fn a_cd_prefixed_survey_chain_counts_as_reads() {
-        let messages: Vec<Message> = (0..ARMED_INSPECTION_BUDGET)
-            .map(|_| shell("cd /media/data/fun-noSync/tools/jack-wt/jack-j2 && grep -rn x crates/"))
-            .collect();
+        let mut messages = vec![ask("survey the read budget")];
+        for _ in 0..ARMED_INSPECTION_BUDGET {
+            messages.push(shell("cd /work/repo && grep -rn x crates/"));
+        }
         assert_eq!(
             reads_this_turn(&messages),
             ARMED_INSPECTION_BUDGET,
@@ -727,12 +739,12 @@ mod tests {
         assert!(armed_inspection_nudge_message(&messages).is_some());
     }
 
-    /// The turn boundary is a **non-meta** user message. A harness block (a report, a recall) is
-    /// meta, so a turn that opens with one must not reset the count to zero and silence the
-    /// reminder for good.
+    /// The turn boundary is a **non-meta, text-bearing** user message. A harness block (a report, a
+    /// recall) is meta, so a turn that opens with one must not reset the count to zero and silence
+    /// the reminder for good.
     #[test]
     fn a_meta_block_does_not_start_a_new_counting_window() {
-        let mut messages: Vec<Message> = Vec::new();
+        let mut messages = vec![ask("survey the read budget")];
         for _ in 0..ARMED_INSPECTION_BUDGET {
             messages.push(call("Grep"));
         }
@@ -747,6 +759,33 @@ mod tests {
             reads_this_turn(&messages),
             ARMED_INSPECTION_BUDGET,
             "a meta block is harness feedback, never the user's next ask"
+        );
+        assert!(armed_inspection_nudge_message(&messages).is_some());
+    }
+
+    /// The other half of the boundary: a **tool round** is also a non-meta user message, and it
+    /// carries no text. Keying on `!is_meta` alone would anchor on the newest tool round, count
+    /// nothing after it, and leave this budget unable to fire — the bug this pins.
+    #[test]
+    fn a_tool_round_does_not_start_a_new_counting_window() {
+        let mut messages = vec![ask("survey the read budget")];
+        for _ in 0..ARMED_INSPECTION_BUDGET {
+            messages.push(call("Read"));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "c".into(),
+                content: serde_json::json!("…"),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+        assert_eq!(
+            reads_this_turn(&messages),
+            ARMED_INSPECTION_BUDGET,
+            "a tool round holds results, not the user's ask, so it must not move the anchor"
         );
         assert!(armed_inspection_nudge_message(&messages).is_some());
     }

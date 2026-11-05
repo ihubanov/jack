@@ -1346,14 +1346,13 @@ never dispatched. This change adds a harness reminder; it does not change the ru
 default, and it does not change the directive text.
 
 **The measurement is a timestamp-join, not the `auto-dispatch-outcome` trace.** The running lane
-binaries are older than the trace: the outcome line lives at `crates/jack-core/src/agent.rs:1995` on
-`origin/main` (added by `f4883461`), but merge `460bee59` and
-`~/.local/opt/jack-trial-460b/bin/jack` both contain **zero** occurrences of it
-(`git show 460bee59:crates/jack-core/src/agent.rs | grep -c auto-dispatch-outcome` → 0;
-`strings <binary> | grep -c` → 0). The dispatch *decision* line (`armed=… reason=…`) is present in
-`~/.jack/debug/*.txt`; each armed decision was joined to the next decision for the same session and
-the tool calls in that window were read from the session transcript. Every number below comes from
-that join and is stated as such.
+binaries are older than the trace: the outcome line lives at `crates/jack-core/src/agent.rs` on
+`origin/main` (added by `f4883461`), but the merge the lanes execute contains **zero** occurrences
+of it — `git show <lane-merge>:crates/jack-core/src/agent.rs | grep -c auto-dispatch-outcome` → 0,
+and `strings <installed-lane-binary> | grep -c` → 0. The dispatch *decision* line (`armed=… reason=…`)
+is present in `~/.jack/debug/*.txt`; each armed decision was joined to the next decision for the
+same session and the tool calls in that window were read from the session transcript. Every number
+below comes from that join and is stated as such.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
