@@ -1,0 +1,46 @@
+{"probe_id": "l001", "seed_id": "seed-l001", "set": "S", "text": "The staging database listens on port 6432."}
+{"probe_id": "l002", "seed_id": "seed-l002", "set": "S", "text": "The vault master key rotates every 90 days."}
+{"probe_id": "l003", "seed_id": "seed-l003", "set": "S", "text": "The nightly backup job runs at 02:15 UTC."}
+{"probe_id": "l004", "seed_id": "seed-l004", "set": "S", "text": "Sara Osei owns the billing service."}
+{"probe_id": "l005", "seed_id": "seed-l005", "set": "S", "text": "The office is in Kuala Lumpur."}
+{"probe_id": "l006", "seed_id": "seed-l006", "set": "S", "text": "The vendor contract renews on 2027-03-01."}
+{"probe_id": "l007", "seed_id": "seed-l007", "set": "S", "text": "The API gateway rate-limits unauthenticated requests at 60 per minute."}
+{"probe_id": "l008", "seed_id": "seed-l008", "set": "S", "text": "The build image is pinned to Go 1.22.5."}
+{"probe_id": "l009", "seed_id": "seed-l009", "set": "S", "text": "The p95 latency for search is 240 ms."}
+{"probe_id": "l010", "seed_id": "seed-l010", "set": "S", "text": "The user's timezone is Asia/Kuala_Lumpur."}
+{"probe_id": "l011", "seed_id": "seed-l011", "set": "S", "text": "The primary on-call rotation changes weekly."}
+{"probe_id": "l012", "seed_id": "seed-l012", "set": "S", "text": "The queue-depth alert threshold is 5000 messages."}
+{"probe_id": "l013", "seed_id": "seed-l013", "set": "S", "text": "The web frontend is served from the edge CDN."}
+{"probe_id": "l014", "seed_id": "seed-l014", "set": "S", "text": "The billing exporter runs on the analytics cluster."}
+{"probe_id": "l015", "seed_id": "seed-l015", "set": "S", "text": "The lab router runs firmware 7.4.2."}
+{"probe_id": "l016", "seed_id": "seed-l016", "set": "S", "text": "The demo account password rotates on the first of each month."}
+{"probe_id": "l017", "seed_id": "seed-l017", "set": "S", "text": "The database failover runbook lives at runbooks/db-failover.md."}
+{"probe_id": "l018", "seed_id": "seed-l018", "set": "S", "text": "Marcus Chen starts on 2026-10-05."}
+{"probe_id": "l019", "seed_id": "seed-l019", "set": "S", "text": "The incident channel is #ops-incidents."}
+{"probe_id": "l020", "seed_id": "seed-l020", "set": "S", "text": "The dataset refresh completes by 04:00 UTC."}
+{"probe_id": "l021", "seed_id": "seed-l021", "set": "S", "text": "The user prefers concise answers."}
+{"probe_id": "l022", "seed_id": "seed-l022", "set": "S", "text": "The team standup is at 09:30 on weekdays."}
+{"probe_id": "l023", "seed_id": "seed-l023", "set": "S", "text": "The vendor ships replacements within five days."}
+{"probe_id": "l024", "seed_id": "seed-l024", "set": "S", "text": "The fire extinguishers were last serviced in September 2026."}
+{"probe_id": "l025", "seed_id": "seed-l025", "set": "S", "text": "The production database listens on port 5432."}
+{"probe_id": "l026", "seed_id": "seed-l026", "set": "S", "text": "The cost alert fires above 400 dollars per day."}
+{"probe_id": "l027", "seed_id": "seed-l027", "set": "C", "text": "Deploys to production must run through the staging cluster first."}
+{"probe_id": "l028", "seed_id": "seed-l028", "set": "C", "text": "Production deploys require two approvals."}
+{"probe_id": "l029", "seed_id": "seed-l029", "set": "C", "text": "Rotate the vault master key every 90 days."}
+{"probe_id": "l030", "seed_id": "seed-l030", "set": "C", "text": "Never store customer PII in staging."}
+{"probe_id": "l031", "seed_id": "seed-l031", "set": "C", "text": "Use trunk-based development and keep branches short-lived."}
+{"probe_id": "l032", "seed_id": "seed-l032", "set": "C", "text": "Run the database failover drill every quarter."}
+{"probe_id": "l033", "seed_id": "seed-l033", "set": "C", "text": "Prefer metric units in all documentation."}
+{"probe_id": "l034", "seed_id": "seed-l034", "set": "C", "text": "File incident write-ups within 48 hours."}
+{"probe_id": "l035", "seed_id": "seed-l035", "set": "C", "text": "Pin build tool versions; do not use floating tags."}
+{"probe_id": "l036", "seed_id": "seed-l036", "set": "C", "text": "When a judge is unavailable, fall back to the built-in checks and record nothing."}
+{"probe_id": "l037", "seed_id": "seed-l037", "set": "C", "text": "Ask before sending any customer content to an external service."}
+{"probe_id": "l038", "seed_id": "seed-l038", "set": "C", "text": "Keep API responses backward compatible for one minor version."}
+{"probe_id": "l039", "seed_id": "seed-l039", "set": "C", "text": "Follow the runbook before making manual changes to production."}
+{"probe_id": "l040", "seed_id": "seed-l040", "set": "C", "text": "Tag releases as vMAJOR.MINOR.PATCH."}
+{"probe_id": "l041", "seed_id": "seed-l041", "set": "C", "text": "Review dependency updates weekly."}
+{"probe_id": "l042", "seed_id": "seed-l042", "set": "C", "text": "Escalate any data-loss incident to the on-call lead immediately."}
+{"probe_id": "l043", "seed_id": "seed-l043", "set": "C", "text": "Write a regression test for every fixed bug."}
+{"probe_id": "l044", "seed_id": "seed-l044", "set": "C", "text": "Prefer small, reviewable pull requests."}
+{"probe_id": "l045", "seed_id": "seed-l045", "set": "C", "text": "Back up the ledger before every migration."}
+{"probe_id": "l046", "seed_id": "seed-l046", "set": "C", "text": "Do not paste secrets into chat or logs."}

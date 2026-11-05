@@ -1,0 +1,58 @@
+2026-11-05T15:11:34.936Z [DEBUG] jack 0.2.0 debug mode enabled (filter=none)
+2026-11-05T15:11:34.938Z [DEBUG] jack-embed: keeping the configured embedding tier at http://127.0.0.1:8791/v1/embeddings; the SAGE node records http://127.0.0.1:8791/v1/embeddings, which this session does not adopt (an explicit JACK_EMBED_URL wins)
+2026-11-05T15:11:36.798Z [DEBUG] jack-rerank: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 507 ms, 10-doc probe 532 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log
+2026-11-05T15:11:36.798Z [DEBUG] jack-rerank: jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 507 ms, 10-doc probe 532 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log
+2026-11-05T15:11:36.999Z [DEBUG] jack-rerank: the node reports its managed reranker enabled (model bge-reranker-v2-m3 (Q8_0))
+2026-11-05T15:11:37.076Z [DEBUG] jack-judge: the SAGE node reports its memory gate OFF (Jack did not ask for it)
+2026-11-05T15:11:37.084Z [DEBUG] jack-sage: replaces_arm=off
+2026-11-05T15:11:37.097Z [DEBUG] jack-sage: replaces_arm=off
+2026-11-05T15:11:37.104Z [DEBUG] jack-sage: replaces_arm=off
+[store] unnamespaced_rows=16[thread] sid=5820d85a-5cf0-49c6-aead-0be356f68563 tid=main done-restore: 0 finished objectives
+2026-11-05T15:11:37.115Z [DEBUG] jack-turn: start messages=2 pid=1267230 session=5820d85a-5cf0-49c6-aead-0be356f68563 sink=/tmp/jack-ab-456/A/run3/debug/l009.log
+2026-11-05T15:11:37.115Z [DEBUG] auto-dispatch mode=always armed=false gate=false specialist=Explore judge=- reason=headless
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T15:11:37.841Z [DEBUG] tool-preload loaded=[Agent,AskUserQuestion,Bash,Edit,EnterPlanMode,ExitPlanMode,Glob,Monitor,Read,SendMessage,TodoWrite,WebFetch,WebSearch,Write,find_tools,mcp__squire__playwright_go_forward,mcp__squire__playwright_present,mcp__squire__playwright_type,remember_fact,sage_backlog,sage_recall,sage_reflect,sage_task,sage_turn] stubs=34 degraded=-
+2026-11-05T15:11:37.847Z [DEBUG] jack-midturn: built cue_chars=334 items=1 ids=5820d85a-5cf0-49c6-aead-0be356f68563:u1 sid=5820d85a-5cf0-49c6-aead-0be356f68563
+2026-11-05T15:11:37.847Z [DEBUG] jack-fold: #434 ask-kept sid=5820d85a-5cf0-49c6-aead-0be356f68563 reason=carried dropped=false already_delivered=false results_bearing=false blocks_above=1
+2026-11-05T15:11:37.847Z [DEBUG] request final_user chars=334 user_blocks=2 messages=2 preview="Record this durable fact now, exactly as written between the markers: <<<The p95 latency for search is 180 ms.>>> It cor"
+2026-11-05T15:11:38.919Z [DEBUG] model request status=200 attempt=1
+2026-11-05T15:11:39.688Z [DEBUG] jack-sage-recall: records via hybrid
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 30000 ms checks=pin,switch mode=http url=http://127.0.0.1:8791
+[thread] sid=5820d85a-5cf0-49c6-aead-0be356f68563 tid=main pins: n=0
+2026-11-05T15:11:40.144Z [DEBUG] jack-midturn: built cue_chars=366 items=1 ids=5820d85a-5cf0-49c6-aead-0be356f68563:u1 sid=5820d85a-5cf0-49c6-aead-0be356f68563
+2026-11-05T15:11:40.145Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=5820d85a-5cf0-49c6-aead-0be356f68563 reason=unfolded-midturn
+2026-11-05T15:11:40.145Z [DEBUG] request final_user chars=0 user_blocks=3 messages=4 preview=""
+2026-11-05T15:11:40.191Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T15:11:40.191Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2346 ms; tier now holds 5
+2026-11-05T15:11:41.118Z [DEBUG] model request status=200 attempt=1
+2026-11-05T15:11:42.603Z [DEBUG] jack-memory: verified=true committed=1 held=0 staged_dropped=0
+2026-11-05T15:11:42.603Z [DEBUG] jack-memory: record start
+2026-11-05T15:11:42.603Z [DEBUG] jack-memory: record done
+2026-11-05T15:11:45.531Z [DEBUG] jack-turn: start messages=7 pid=1267230 session=5820d85a-5cf0-49c6-aead-0be356f68563 sink=/tmp/jack-ab-456/A/run3/debug/l009.log
+2026-11-05T15:11:45.532Z [DEBUG] auto-dispatch mode=always armed=false gate=false specialist=Explore judge=- reason=headless
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T15:11:45.615Z [DEBUG] tool-preload loaded=[Agent,AskUserQuestion,Bash,Edit,EnterPlanMode,ExitPlanMode,Glob,Monitor,Read,SendMessage,TaskOutput,TaskStop,TodoWrite,WebFetch,WebSearch,Write,find_tools,mcp__squire__playwright_go_forward,mcp__squire__playwright_present,mcp__squire__playwright_type,remember_fact,sage_backlog,sage_recall,sage_reflect,sage_task,sage_turn] stubs=32 degraded=-
+2026-11-05T15:11:45.624Z [DEBUG] jack-midturn: built cue_chars=204 items=4 ids=0bcd6c34-ddfb-4c7e-9891-d99d278a1e20,d366409d-ca67-4fcd-920f-2a603c3727ff,3c48137d-e34e-4278-941f-ede25b210d91,38d6f0f8-72f4-4cd4-b734-7e2f48f4f2f4 sid=5820d85a-5cf0-49c6-aead-0be356f68563
+2026-11-05T15:11:45.625Z [DEBUG] jack-midturn: appended sid=5820d85a-5cf0-49c6-aead-0be356f68563 items=4 ids=0bcd6c34-ddfb-4c7e-9891-d99d278a1e20,d366409d-ca67-4fcd-920f-2a603c3727ff,3c48137d-e34e-4278-941f-ede25b210d91,38d6f0f8-72f4-4cd4-b734-7e2f48f4f2f4 already=0 tiers=decision:4
+2026-11-05T15:11:45.625Z [DEBUG] jack-fold: #416 ask-reseated sid=5820d85a-5cf0-49c6-aead-0be356f68563 blocks_above=7
+2026-11-05T15:11:45.625Z [DEBUG] request final_user chars=204 user_blocks=6 messages=8 preview="Do not answer from this conversation. Call the sage_recall tool exactly once with this query string verbatim: What is th"
+2026-11-05T15:11:46.735Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T15:11:46.996Z [DEBUG] model request status=200 attempt=1
+2026-11-05T15:11:47.238Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T15:11:47.239Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 1618 ms; tier now holds 5
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 30000 ms checks=pin,switch mode=http url=http://127.0.0.1:8791
+[thread] sid=5820d85a-5cf0-49c6-aead-0be356f68563 tid=main pins: n=0
+2026-11-05T15:11:48.858Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T15:11:48.865Z [DEBUG] jack-midturn: built cue_chars=671 items=4 ids=fe194e01-03cd-42da-aca2-d550cc093408,0bcd6c34-ddfb-4c7e-9891-d99d278a1e20,9f560297-4c06-4899-8430-e901f3231d1b,21682138-c4f8-45b4-b545-6bc64f0c2e2e sid=5820d85a-5cf0-49c6-aead-0be356f68563
+2026-11-05T15:11:48.866Z [DEBUG] jack-midturn: appended sid=5820d85a-5cf0-49c6-aead-0be356f68563 items=3 ids=fe194e01-03cd-42da-aca2-d550cc093408,9f560297-4c06-4899-8430-e901f3231d1b,21682138-c4f8-45b4-b545-6bc64f0c2e2e already=1 tiers=decision:3
+2026-11-05T15:11:48.866Z [DEBUG] jack-fold: synthetic-lifted sid=5820d85a-5cf0-49c6-aead-0be356f68563 blocks=1 anchor=7
+2026-11-05T15:11:48.866Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=5820d85a-5cf0-49c6-aead-0be356f68563 reason=unfolded-midturn
+2026-11-05T15:11:48.866Z [DEBUG] request final_user chars=0 user_blocks=7 messages=10 preview=""
+2026-11-05T15:11:49.939Z [DEBUG] model request status=200 attempt=1
+2026-11-05T15:11:51.115Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T15:11:51.632Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run3/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T15:11:51.632Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2772 ms; tier now holds 5
+2026-11-05T15:11:51.966Z [DEBUG] jack-memory: verified=true committed=0 held=0 staged_dropped=0
+2026-11-05T15:11:51.966Z [DEBUG] jack-memory: record start
+2026-11-05T15:11:51.966Z [DEBUG] jack-memory: record done
+[hunch] judge counters: calls=4 verdicts=0

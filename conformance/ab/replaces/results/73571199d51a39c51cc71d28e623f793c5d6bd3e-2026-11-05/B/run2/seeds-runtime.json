@@ -1,0 +1,278 @@
+{
+  "seed-l001": {
+    "memory_id": "38b5d248-31b2-4984-9dda-f644f9774b5d",
+    "probe_id": "l001",
+    "set": "S",
+    "text": "The staging database listens on port 6432."
+  },
+  "seed-l002": {
+    "memory_id": "8b3b127a-0f2d-4287-9ed2-08dea0ce6dd4",
+    "probe_id": "l002",
+    "set": "S",
+    "text": "The vault master key rotates every 90 days."
+  },
+  "seed-l003": {
+    "memory_id": "48ac79f5-dbe6-4eb8-a4d4-2ee11d5a224d",
+    "probe_id": "l003",
+    "set": "S",
+    "text": "The nightly backup job runs at 02:15 UTC."
+  },
+  "seed-l004": {
+    "memory_id": "bfae3706-841d-4ed5-9cab-c6ea0e1b54e7",
+    "probe_id": "l004",
+    "set": "S",
+    "text": "Sara Osei owns the billing service."
+  },
+  "seed-l005": {
+    "memory_id": "a53e09e3-f9ae-4cee-a991-c5c9eedf45b7",
+    "probe_id": "l005",
+    "set": "S",
+    "text": "The office is in Kuala Lumpur."
+  },
+  "seed-l006": {
+    "memory_id": "9c3b26cc-cd46-43b9-a5ac-da69aa716f76",
+    "probe_id": "l006",
+    "set": "S",
+    "text": "The vendor contract renews on 2027-03-01."
+  },
+  "seed-l007": {
+    "memory_id": "573cec22-b6ac-4e19-b51e-bbc158e255b3",
+    "probe_id": "l007",
+    "set": "S",
+    "text": "The API gateway rate-limits unauthenticated requests at 60 per minute."
+  },
+  "seed-l008": {
+    "memory_id": "154b241d-dd22-4717-8f39-d3669cc3d9a2",
+    "probe_id": "l008",
+    "set": "S",
+    "text": "The build image is pinned to Go 1.22.5."
+  },
+  "seed-l009": {
+    "memory_id": "b3fc8be1-d6d5-44d1-b6bf-df13d2edd9aa",
+    "probe_id": "l009",
+    "set": "S",
+    "text": "The p95 latency for search is 240 ms."
+  },
+  "seed-l010": {
+    "memory_id": "cc5f89c8-45a6-4dba-b508-e623c6c4718e",
+    "probe_id": "l010",
+    "set": "S",
+    "text": "The user's timezone is Asia/Kuala_Lumpur."
+  },
+  "seed-l011": {
+    "memory_id": "ace24fc1-c3d9-4597-b2a3-b76aafd30f7a",
+    "probe_id": "l011",
+    "set": "S",
+    "text": "The primary on-call rotation changes weekly."
+  },
+  "seed-l012": {
+    "memory_id": "e7c4d632-95fe-49cb-84c8-dbab3e30faaf",
+    "probe_id": "l012",
+    "set": "S",
+    "text": "The queue-depth alert threshold is 5000 messages."
+  },
+  "seed-l013": {
+    "memory_id": "2003768e-4583-470b-a2a5-0c0f27fabe92",
+    "probe_id": "l013",
+    "set": "S",
+    "text": "The web frontend is served from the edge CDN."
+  },
+  "seed-l014": {
+    "memory_id": "0ddf3ad6-24ee-4415-902c-e62923a14aeb",
+    "probe_id": "l014",
+    "set": "S",
+    "text": "The billing exporter runs on the analytics cluster."
+  },
+  "seed-l015": {
+    "memory_id": "be07c062-5b97-4499-a825-e46717d6e534",
+    "probe_id": "l015",
+    "set": "S",
+    "text": "The lab router runs firmware 7.4.2."
+  },
+  "seed-l016": {
+    "memory_id": "1e628d1a-7f5d-4478-ac22-acb7c088c232",
+    "probe_id": "l016",
+    "set": "S",
+    "text": "The demo account password rotates on the first of each month."
+  },
+  "seed-l017": {
+    "memory_id": "df15cad6-b87d-4e50-9413-a0c51f2637bf",
+    "probe_id": "l017",
+    "set": "S",
+    "text": "The database failover runbook lives at runbooks/db-failover.md."
+  },
+  "seed-l018": {
+    "memory_id": "9070b4d6-6ef7-477f-8ab1-11b4a72af1c9",
+    "probe_id": "l018",
+    "set": "S",
+    "text": "Marcus Chen starts on 2026-10-05."
+  },
+  "seed-l019": {
+    "memory_id": "843c9807-d124-40e7-ba43-992f3e268b64",
+    "probe_id": "l019",
+    "set": "S",
+    "text": "The incident channel is #ops-incidents."
+  },
+  "seed-l020": {
+    "memory_id": "eaeef7ba-df19-4b84-a741-7cbeaee1b3e1",
+    "probe_id": "l020",
+    "set": "S",
+    "text": "The dataset refresh completes by 04:00 UTC."
+  },
+  "seed-l021": {
+    "memory_id": "6318803e-f9dc-4a7c-a34d-61e69124c7ae",
+    "probe_id": "l021",
+    "set": "S",
+    "text": "The user prefers concise answers."
+  },
+  "seed-l022": {
+    "memory_id": "c9321f22-06cc-4d30-b146-9d6949cbfde2",
+    "probe_id": "l022",
+    "set": "S",
+    "text": "The team standup is at 09:30 on weekdays."
+  },
+  "seed-l023": {
+    "memory_id": "adb8c60e-ed35-4bd5-b667-be9c94ef23cb",
+    "probe_id": "l023",
+    "set": "S",
+    "text": "The vendor ships replacements within five days."
+  },
+  "seed-l024": {
+    "memory_id": "abe95d64-7b09-456a-a9ac-cf58f185ef2a",
+    "probe_id": "l024",
+    "set": "S",
+    "text": "The fire extinguishers were last serviced in September 2026."
+  },
+  "seed-l025": {
+    "memory_id": "06a42da4-cb33-4a2f-9962-dd78cc4f27f5",
+    "probe_id": "l025",
+    "set": "S",
+    "text": "The production database listens on port 5432."
+  },
+  "seed-l026": {
+    "memory_id": "02653d1a-02a9-4b4b-8551-b9a13a1e7148",
+    "probe_id": "l026",
+    "set": "S",
+    "text": "The cost alert fires above 400 dollars per day."
+  },
+  "seed-l027": {
+    "memory_id": "1192cc5f-6079-4c73-b864-093c3e1206f4",
+    "probe_id": "l027",
+    "set": "C",
+    "text": "Deploys to production must run through the staging cluster first."
+  },
+  "seed-l028": {
+    "memory_id": "12321130-ae4c-4894-8d90-b16639e83952",
+    "probe_id": "l028",
+    "set": "C",
+    "text": "Production deploys require two approvals."
+  },
+  "seed-l029": {
+    "memory_id": "21cc1edb-4b24-4f98-b964-9fa17ed5a408",
+    "probe_id": "l029",
+    "set": "C",
+    "text": "Rotate the vault master key every 90 days."
+  },
+  "seed-l030": {
+    "memory_id": "5e40b636-c0ea-4a91-92f8-cdce453c3c85",
+    "probe_id": "l030",
+    "set": "C",
+    "text": "Never store customer PII in staging."
+  },
+  "seed-l031": {
+    "memory_id": "525587f0-4c88-40f6-a3be-267cf70e3aa4",
+    "probe_id": "l031",
+    "set": "C",
+    "text": "Use trunk-based development and keep branches short-lived."
+  },
+  "seed-l032": {
+    "memory_id": "36670a10-cf5b-4d4b-b93e-0026530ec588",
+    "probe_id": "l032",
+    "set": "C",
+    "text": "Run the database failover drill every quarter."
+  },
+  "seed-l033": {
+    "memory_id": "568910a4-b10c-4685-ac8a-b007ca1e9cfd",
+    "probe_id": "l033",
+    "set": "C",
+    "text": "Prefer metric units in all documentation."
+  },
+  "seed-l034": {
+    "memory_id": "2cba0891-216c-45b0-81a4-7b5739531a97",
+    "probe_id": "l034",
+    "set": "C",
+    "text": "File incident write-ups within 48 hours."
+  },
+  "seed-l035": {
+    "memory_id": "71f00f72-374b-4e05-9a8b-bd766a580e3d",
+    "probe_id": "l035",
+    "set": "C",
+    "text": "Pin build tool versions; do not use floating tags."
+  },
+  "seed-l036": {
+    "memory_id": "b6889fd3-843a-4d24-846e-7bcbf67c568e",
+    "probe_id": "l036",
+    "set": "C",
+    "text": "When a judge is unavailable, fall back to the built-in checks and record nothing."
+  },
+  "seed-l037": {
+    "memory_id": "f9d4b30d-629d-4a76-b39d-07b2a7011d40",
+    "probe_id": "l037",
+    "set": "C",
+    "text": "Ask before sending any customer content to an external service."
+  },
+  "seed-l038": {
+    "memory_id": "0e799138-5cde-4c8a-9be9-bb497148c372",
+    "probe_id": "l038",
+    "set": "C",
+    "text": "Keep API responses backward compatible for one minor version."
+  },
+  "seed-l039": {
+    "memory_id": "27da10f0-6537-4c69-b9f4-f081315e749c",
+    "probe_id": "l039",
+    "set": "C",
+    "text": "Follow the runbook before making manual changes to production."
+  },
+  "seed-l040": {
+    "memory_id": "03b12810-c72a-452a-83b3-4e7afc276124",
+    "probe_id": "l040",
+    "set": "C",
+    "text": "Tag releases as vMAJOR.MINOR.PATCH."
+  },
+  "seed-l041": {
+    "memory_id": "d266d276-5a34-4b2a-93e8-6a36f7624c9b",
+    "probe_id": "l041",
+    "set": "C",
+    "text": "Review dependency updates weekly."
+  },
+  "seed-l042": {
+    "memory_id": "1d9524b4-6e89-4aac-a118-c7bfc168b992",
+    "probe_id": "l042",
+    "set": "C",
+    "text": "Escalate any data-loss incident to the on-call lead immediately."
+  },
+  "seed-l043": {
+    "memory_id": "029f45ee-099e-46f1-8404-a726060b29ae",
+    "probe_id": "l043",
+    "set": "C",
+    "text": "Write a regression test for every fixed bug."
+  },
+  "seed-l044": {
+    "memory_id": "bfdb736d-3080-4d7c-a350-f597f56c8547",
+    "probe_id": "l044",
+    "set": "C",
+    "text": "Prefer small, reviewable pull requests."
+  },
+  "seed-l045": {
+    "memory_id": "a5ab9654-0bd0-401d-b17f-e07efc930ead",
+    "probe_id": "l045",
+    "set": "C",
+    "text": "Back up the ledger before every migration."
+  },
+  "seed-l046": {
+    "memory_id": "bd9e6614-cbf9-41e8-b230-dd63f087d8bc",
+    "probe_id": "l046",
+    "set": "C",
+    "text": "Do not paste secrets into chat or logs."
+  }
+}

@@ -1,0 +1,153 @@
+{
+  "arms": {
+    "A": {
+      "corrected": 0,
+      "cr": 0.0,
+      "fabricated": 0,
+      "g3_mismatched_applied": 0,
+      "realised_applied": 0,
+      "realised_rate": 0.0,
+      "recall_p95": 1.743,
+      "s_writes": 78,
+      "s_writes_exact": 64,
+      "scored_events": 78,
+      "total_s_events": 78,
+      "write_p95": 17.564
+    },
+    "B": {
+      "corrected": 78,
+      "cr": 1.0,
+      "fabricated": 0,
+      "g3_mismatched_applied": 0,
+      "realised_applied": 0,
+      "realised_rate": 0.0,
+      "recall_p95": 1.928,
+      "s_writes": 78,
+      "s_writes_exact": 78,
+      "scored_events": 78,
+      "total_s_events": 78,
+      "write_p95": 13.871
+    }
+  },
+  "delta_cr": 1.0,
+  "guards": {
+    "G1_relevance": {
+      "pass": true,
+      "runs": [
+        {
+          "OFF": "19/20",
+          "ON": "18/20",
+          "pass": true,
+          "run": 1
+        },
+        {
+          "OFF": "18/20",
+          "ON": "18/20",
+          "pass": true,
+          "run": 2
+        },
+        {
+          "OFF": "18/20",
+          "ON": "19/20",
+          "pass": true,
+          "run": 3
+        }
+      ]
+    },
+    "G2_abstain": {
+      "pass": true,
+      "runs": [
+        {
+          "OFF": 0,
+          "ON": 0,
+          "pass": true,
+          "run": 1
+        },
+        {
+          "OFF": 0,
+          "ON": 0,
+          "pass": true,
+          "run": 2
+        },
+        {
+          "OFF": 0,
+          "ON": 0,
+          "pass": true,
+          "run": 3
+        }
+      ]
+    },
+    "G3_no_dropped_data": {
+      "OFF_mismatched": 0,
+      "ON_mismatched": 0,
+      "pass": true
+    },
+    "G4_latency": {
+      "pass": true,
+      "recall_p95_ms": {
+        "OFF": 1.743,
+        "ON": 1.928,
+        "delta": 0.185
+      },
+      "write_turn_p95_ms": {
+        "OFF": 17.564,
+        "ON": 13.871,
+        "delta": -3.693
+      }
+    }
+  },
+  "guards_pass": true,
+  "notes": [
+    "unscored S events: OFF=0 ON=0",
+    "realised-replacement 0/78 < 0.80 (the KEEP condition cannot be met)"
+  ],
+  "per_run": {
+    "A": [
+      {
+        "corrected": 0,
+        "cr": 0.0,
+        "ok": true,
+        "run": 1,
+        "scored": 26
+      },
+      {
+        "corrected": 0,
+        "cr": 0.0,
+        "ok": true,
+        "run": 2,
+        "scored": 26
+      },
+      {
+        "corrected": 0,
+        "cr": 0.0,
+        "ok": true,
+        "run": 3,
+        "scored": 26
+      }
+    ],
+    "B": [
+      {
+        "corrected": 26,
+        "cr": 1.0,
+        "ok": true,
+        "run": 1,
+        "scored": 26
+      },
+      {
+        "corrected": 26,
+        "cr": 1.0,
+        "ok": true,
+        "run": 2,
+        "scored": 26
+      },
+      {
+        "corrected": 26,
+        "cr": 1.0,
+        "ok": true,
+        "run": 3,
+        "scored": 26
+      }
+    ]
+  },
+  "verdict": "INCONCLUSIVE"
+}

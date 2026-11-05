@@ -1,0 +1,4 @@
+{"event":"arm","replaces_arm":"off"}
+{"event":"arm","replaces_arm":"off"}
+{"event":"arm","replaces_arm":"off"}
+{"accepted_write_id":"fb2880fd-0307-4326-a426-adcd8fdf65fd","applied":null,"event":"write","new_id":"fb2880fd-0307-4326-a426-adcd8fdf65fd","readback":{"new_present":null,"old_deprecated":null,"ran":false},"replacement_forwarded":false,"replaces_old_id":null}

@@ -1,0 +1,4 @@
+jack: embedding tier remote at http://127.0.0.1:8791/v1/embeddings (api key set) (remote: answered a 1536-dim vector)
+jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 104 ms, 10-doc probe 520 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/A/run2/jackhome/sage/rerankd.log
+Jack: the node reports its managed reranker enabled (model bge-reranker-v2-m3 (Q8_0))
+Jack: embedding tier remote at http://127.0.0.1:8791/v1/embeddings — the local embedder is the fallback (remote: answered a 1536-dim vector)

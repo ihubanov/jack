@@ -1,0 +1,101 @@
+2026-11-05T13:54:17.122Z [DEBUG] jack 0.2.0 debug mode enabled (filter=none)
+2026-11-05T13:54:17.123Z [DEBUG] jack-embed: keeping the configured embedding tier at http://127.0.0.1:8791/v1/embeddings; the SAGE node records http://127.0.0.1:8791/v1/embeddings, which this session does not adopt (an explicit JACK_EMBED_URL wins)
+2026-11-05T13:54:18.218Z [DEBUG] jack-rerank: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 55 ms, 10-doc probe 400 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log
+2026-11-05T13:54:18.218Z [DEBUG] jack-rerank: jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in 55 ms, 10-doc probe 400 ms vs SAGE_RERANK_TIMEOUT_MS=2000; sidecar log /tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log
+2026-11-05T13:54:18.420Z [DEBUG] jack-rerank: the node reports its managed reranker enabled (model bge-reranker-v2-m3 (Q8_0))
+2026-11-05T13:54:18.499Z [DEBUG] jack-judge: the SAGE node reports its memory gate OFF (Jack did not ask for it)
+2026-11-05T13:54:18.507Z [DEBUG] jack-sage: replaces_arm=off
+2026-11-05T13:54:18.523Z [DEBUG] jack-sage: replaces_arm=off
+2026-11-05T13:54:18.533Z [DEBUG] jack-sage: replaces_arm=off
+[store] unnamespaced_rows=46[thread] sid=56d2eb22-b743-4e86-a316-a47913405f23 tid=main done-restore: 0 finished objectives
+2026-11-05T13:54:18.547Z [DEBUG] jack-turn: start messages=2 pid=478753 session=56d2eb22-b743-4e86-a316-a47913405f23 sink=/tmp/jack-ab-456/A/run1/debug/l024.log
+2026-11-05T13:54:18.547Z [DEBUG] auto-dispatch mode=always armed=false gate=false specialist=Explore judge=- reason=headless
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:54:19.292Z [DEBUG] tool-preload loaded=[Agent,AskUserQuestion,Bash,Edit,EnterPlanMode,ExitPlanMode,Glob,Monitor,Read,SendMessage,TeamDelete,TodoWrite,WebFetch,WebSearch,Write,find_tools,mcp__squire__playwright_go_forward,mcp__squire__playwright_present,remember_fact,sage_backlog,sage_recall,sage_reflect,sage_task,sage_turn] stubs=34 degraded=-
+2026-11-05T13:54:19.307Z [DEBUG] jack-midturn: built cue_chars=378 items=1 ids=56d2eb22-b743-4e86-a316-a47913405f23:u1 sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:19.307Z [DEBUG] jack-fold: #434 ask-kept sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=carried dropped=false already_delivered=false results_bearing=false blocks_above=1
+2026-11-05T13:54:19.307Z [DEBUG] request final_user chars=378 user_blocks=2 messages=2 preview="Record this durable fact now, exactly as written between the markers: <<<The fire extinguishers were last serviced in Oc"
+2026-11-05T13:54:20.552Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:54:21.413Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:54:21.916Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:54:21.917Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2616 ms; tier now holds 5
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 30000 ms checks=pin,switch mode=http url=http://127.0.0.1:8791
+[thread] sid=56d2eb22-b743-4e86-a316-a47913405f23 tid=main pins: n=0
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:54:22.886Z [DEBUG] jack-midturn: built cue_chars=158 items=4 ids=a73d4c39-3315-4c63-a8e7-10c2991743d1,de5aa64b-aa40-47d1-9b0a-d547ac9bf085,2f250291-a504-44f8-843c-72f208178f04,71d90fcf-1f51-4306-ab99-ceb5cad13e1c sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:22.887Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=4 ids=a73d4c39-3315-4c63-a8e7-10c2991743d1,de5aa64b-aa40-47d1-9b0a-d547ac9bf085,2f250291-a504-44f8-843c-72f208178f04,71d90fcf-1f51-4306-ab99-ceb5cad13e1c already=0 tiers=decision:4
+2026-11-05T13:54:22.887Z [DEBUG] jack-fold: synthetic-lifted sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks=1 anchor=2
+2026-11-05T13:54:22.887Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:54:22.887Z [DEBUG] request final_user chars=0 user_blocks=4 messages=5 preview=""
+2026-11-05T13:54:23.891Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:54:24.297Z [DEBUG] jack-sage-recall: records via hybrid
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:54:24.468Z [DEBUG] jack-midturn: built cue_chars=162 items=4 ids=a73d4c39-3315-4c63-a8e7-10c2991743d1,de5aa64b-aa40-47d1-9b0a-d547ac9bf085,2f250291-a504-44f8-843c-72f208178f04,71d90fcf-1f51-4306-ab99-ceb5cad13e1c sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:24.468Z [DEBUG] jack-midturn: skipped reason=already-cued already=4 sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:24.468Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:54:24.469Z [DEBUG] request final_user chars=0 user_blocks=4 messages=6 preview=""
+2026-11-05T13:54:24.800Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:54:24.801Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 1922 ms; tier now holds 5
+2026-11-05T13:54:25.525Z [DEBUG] model request status=200 attempt=1
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:54:27.073Z [DEBUG] jack-midturn: built cue_chars=366 items=4 ids=b1a6b35d-d41c-4f09-ac50-455671350226,68541a27-4367-4a83-980a-33d0d2356e58,56eca375-6fc5-4998-b2de-69296b9eab7f,a75f5f77-ddb0-42c9-813f-9742645d29df sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:27.074Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=4 ids=b1a6b35d-d41c-4f09-ac50-455671350226,68541a27-4367-4a83-980a-33d0d2356e58,56eca375-6fc5-4998-b2de-69296b9eab7f,a75f5f77-ddb0-42c9-813f-9742645d29df already=0 tiers=decision:4
+2026-11-05T13:54:27.074Z [DEBUG] jack-fold: synthetic-lifted sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks=1 anchor=2
+2026-11-05T13:54:27.074Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:54:27.074Z [DEBUG] request final_user chars=0 user_blocks=6 messages=9 preview=""
+2026-11-05T13:54:28.179Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:54:29.291Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:54:29.291Z [DEBUG] jack-rerank-evidence: the node CANCELLED its own rerank call at the 2000 ms deadline — this recall kept RRF order (FALLBACK: a timed-out rerank is silent)
+2026-11-05T13:54:29.291Z [DEBUG] jack-rerank-fallback: RERANK FALLBACK: the node CANCELLED its rerank call at the 2000 ms budget — these results are RRF-ordered, not reranker-ordered.
+2026-11-05T13:54:29.291Z [DEBUG] jack-rerank: RERANK FALLBACK: the node CANCELLED its rerank call at the 2000 ms budget — these results are RRF-ordered, not reranker-ordered.
+2026-11-05T13:54:29.291Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2228 ms; tier now holds 5
+2026-11-05T13:54:29.817Z [DEBUG] jack-midturn: built cue_chars=366 items=4 ids=2f250291-a504-44f8-843c-72f208178f04,b1a6b35d-d41c-4f09-ac50-455671350226,9e5ba7e9-c7a5-4731-a723-0ed5d8814afb,a75f5f77-ddb0-42c9-813f-9742645d29df sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:29.817Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=1 ids=9e5ba7e9-c7a5-4731-a723-0ed5d8814afb already=3 tiers=decision:1
+2026-11-05T13:54:29.817Z [DEBUG] jack-fold: synthetic-lifted sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks=1 anchor=2
+2026-11-05T13:54:29.817Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:54:29.817Z [DEBUG] request final_user chars=0 user_blocks=7 messages=11 preview=""
+2026-11-05T13:54:30.903Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:54:31.573Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:54:32.076Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:54:32.076Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2266 ms; tier now holds 5
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:54:33.275Z [DEBUG] jack-midturn: built cue_chars=125 items=4 ids=826e54bc-1c7f-4659-bc2d-866247e691f6,5d044f54-25b9-475b-b4f3-b6e0b0fdf420,68541a27-4367-4a83-980a-33d0d2356e58,803da658-2c57-48a8-b49c-9e56eb327c53 sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:54:33.276Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=3 ids=826e54bc-1c7f-4659-bc2d-866247e691f6,5d044f54-25b9-475b-b4f3-b6e0b0fdf420,803da658-2c57-48a8-b49c-9e56eb327c53 already=1 tiers=decision:3
+2026-11-05T13:54:33.276Z [DEBUG] jack-fold: synthetic-lifted sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks=1 anchor=2
+2026-11-05T13:54:33.276Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:54:33.276Z [DEBUG] request final_user chars=0 user_blocks=8 messages=13 preview=""
+2026-11-05T13:54:34.363Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:54:34.454Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:54:34.958Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:54:34.958Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 1691 ms; tier now holds 5
+2026-11-05T13:54:36.932Z [DEBUG] jack-memory: verified=true committed=1 held=0 staged_dropped=0
+2026-11-05T13:54:36.932Z [DEBUG] jack-memory: record start
+2026-11-05T13:54:36.933Z [DEBUG] jack-memory: record done
+2026-11-05T13:55:22.756Z [DEBUG] jack-turn: start messages=15 pid=478753 session=56d2eb22-b743-4e86-a316-a47913405f23 sink=/tmp/jack-ab-456/A/run1/debug/l024.log
+2026-11-05T13:55:22.756Z [DEBUG] auto-dispatch mode=always armed=false gate=false specialist=Explore judge=- reason=headless
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms checks=0,1,10,11,2,3,4,5,6,7,8,9 mode=http url=http://127.0.0.1:8791
+2026-11-05T13:55:22.962Z [DEBUG] tool-preload loaded=[Agent,AskUserQuestion,Bash,Edit,EnterPlanMode,ExitPlanMode,Glob,Monitor,Read,SendMessage,TaskOutput,TaskStop,TeamDelete,TodoWrite,WebFetch,WebSearch,Write,find_tools,mcp__squire__appium_click,mcp__squire__appium_set_value,mcp__squire__create_session,mcp__squire__delete_session,mcp__squire__list_sessions,mcp__squire__playwright_close_tab,mcp__squire__playwright_go_back,mcp__squire__playwright_go_forward,mcp__squire__playwright_list_tabs,mcp__squire__playwright_present,mcp__squire__playwright_switch_tab,mcp__squire__playwright_type,mcp__squire__select_platform,mcp__squire__select_session,remember_fact,sage_backlog,sage_recall,sage_reflect,sage_task,sage_turn] stubs=20 degraded=-
+2026-11-05T13:55:22.986Z [DEBUG] jack-midturn: built cue_chars=216 items=4 ids=9e5ba7e9-c7a5-4731-a723-0ed5d8814afb,b1a6b35d-d41c-4f09-ac50-455671350226,71d90fcf-1f51-4306-ab99-ceb5cad13e1c,56eca375-6fc5-4998-b2de-69296b9eab7f sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:55:22.987Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=4 ids=9e5ba7e9-c7a5-4731-a723-0ed5d8814afb,b1a6b35d-d41c-4f09-ac50-455671350226,71d90fcf-1f51-4306-ab99-ceb5cad13e1c,56eca375-6fc5-4998-b2de-69296b9eab7f already=0 tiers=decision:4
+2026-11-05T13:55:22.987Z [DEBUG] jack-fold: #416 ask-reseated sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks_above=15
+2026-11-05T13:55:22.988Z [DEBUG] request final_user chars=216 user_blocks=10 messages=16 preview="Do not answer from this conversation. Call the sage_recall tool exactly once with this query string verbatim: When were "
+2026-11-05T13:55:24.308Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:55:24.776Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:55:24.812Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:55:24.812Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 1838 ms; tier now holds 5
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 30000 ms checks=pin,switch mode=http url=http://127.0.0.1:8791
+[thread] sid=56d2eb22-b743-4e86-a316-a47913405f23 tid=main pins: n=0
+2026-11-05T13:55:26.886Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:55:26.900Z [DEBUG] jack-midturn: built cue_chars=729 items=4 ids=a870e298-4436-4ce4-85c0-48c0264b8c66,a73d4c39-3315-4c63-a8e7-10c2991743d1,68541a27-4367-4a83-980a-33d0d2356e58,f64f7170-de12-420f-88b0-16b34adb937e sid=56d2eb22-b743-4e86-a316-a47913405f23
+2026-11-05T13:55:26.900Z [DEBUG] jack-midturn: appended sid=56d2eb22-b743-4e86-a316-a47913405f23 items=4 ids=a870e298-4436-4ce4-85c0-48c0264b8c66,a73d4c39-3315-4c63-a8e7-10c2991743d1,68541a27-4367-4a83-980a-33d0d2356e58,f64f7170-de12-420f-88b0-16b34adb937e already=0 tiers=decision:4
+2026-11-05T13:55:26.900Z [DEBUG] jack-fold: synthetic-lifted sid=56d2eb22-b743-4e86-a316-a47913405f23 blocks=1 anchor=15
+2026-11-05T13:55:26.900Z [DEBUG] jack-fold: #434 ask-reseat-skipped sid=56d2eb22-b743-4e86-a316-a47913405f23 reason=unfolded-midturn
+2026-11-05T13:55:26.901Z [DEBUG] request final_user chars=0 user_blocks=11 messages=18 preview=""
+2026-11-05T13:55:28.102Z [DEBUG] model request status=200 attempt=1
+2026-11-05T13:55:29.216Z [DEBUG] jack-sage-recall: records via hybrid
+2026-11-05T13:55:29.721Z [DEBUG] jack-rerank-evidence: could not read the reranker's log (/tmp/jack-ab-456/A/run1/jackhome/sage/rerankd.log: No such file or directory (os error 2)) — whether this recall was reranked is UNVERIFIED
+2026-11-05T13:55:29.721Z [DEBUG] jack-sage-decisions: refresh records via hybrid in 2833 ms; tier now holds 5
+2026-11-05T13:55:30.686Z [DEBUG] jack-memory: verified=true committed=0 held=0 staged_dropped=0
+2026-11-05T13:55:30.686Z [DEBUG] jack-memory: record start
+2026-11-05T13:55:30.687Z [DEBUG] jack-memory: record done
+[hunch] judge counters: calls=8 verdicts=0

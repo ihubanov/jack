@@ -1,0 +1,5 @@
+{"event":"arm","replaces_arm":"off"}
+{"event":"arm","replaces_arm":"off"}
+{"event":"arm","replaces_arm":"off"}
+{"accepted_write_id":"f8d0e882-df41-481d-ad3c-4bd4b939226f","applied":null,"event":"write","new_id":"f8d0e882-df41-481d-ad3c-4bd4b939226f","readback":{"new_present":null,"old_deprecated":null,"ran":false},"replacement_forwarded":false,"replaces_old_id":null}
+{"accepted_write_id":"dc087c03-870e-467b-8a53-dc514f3d6aff","applied":null,"event":"write","new_id":"dc087c03-870e-467b-8a53-dc514f3d6aff","readback":{"new_present":null,"old_deprecated":null,"ran":false},"replacement_forwarded":false,"replaces_old_id":null}
