@@ -1365,6 +1365,10 @@ pub struct Agent {
     /// #385: the edit-streak index the lead's soft read reminder was fired at; `usize::MAX` means
     /// no streak has been reminded yet.
     lead_nudged_streak: AtomicUsize,
+    /// #390: whether the **armed** turn's inspection reminder has ridden a request. Cleared at each
+    /// turn start ([`Self::begin_dispatch`]), because the budget it guards is per-turn — an armed
+    /// turn that is nudged and still does not hand off must not be nudged every round.
+    armed_inspection_nudged: AtomicBool,
     /// #378: read-only calls this child has had **refused** (its budget was spent) since its last
     /// edit. Past [`crate::read_budget::REFUSAL_LIMIT`] the loop stops asking and takes over the
     /// report. A write resets it, like the budget itself.
@@ -1441,6 +1445,7 @@ impl Agent {
             verify_judge: None,
             read_budget_nudged: AtomicBool::new(false),
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
+            armed_inspection_nudged: AtomicBool::new(false),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
             verification_exhausted: AtomicBool::new(false),
@@ -2903,6 +2908,9 @@ impl Agent {
     /// observer. Fail-open throughout: an unreachable judge leaves the directive armed.
     fn begin_dispatch(&self, messages: &[Message], observer: Option<&dyn TurnObserver>) {
         self.dispatch_state.reset();
+        // #390: the armed inspection budget is per-turn, so its latch is cleared with the directive
+        // it guards. Without this, one nudged turn would silence every later turn's reminder.
+        self.armed_inspection_nudged.store(false, Ordering::Relaxed);
         let Some((text, machine_delivered)) = turn_request_text(messages) else {
             return;
         };
@@ -3726,6 +3734,25 @@ impl Agent {
         transcript: &[Message],
         mut out: Vec<Message>,
     ) -> Vec<Message> {
+        // #390: an **armed** turn is told to hand the work off, not to survey it. Its window is
+        // per-turn and its budget is far tighter than the lead's own (#385's edit-streak latch
+        // cannot help here: an armed turn never edits, so the streak never moves and the 60-read
+        // reminder almost never fires — measured median 16 reads on the turns that never handed
+        // off). Once it stands down — a hand-off, or the gate failing open — the ordinary lead
+        // path below applies again for the rest of the turn.
+        if self.dispatch_state.is_armed() {
+            let pending = if self.armed_inspection_nudged.load(Ordering::Relaxed) {
+                None
+            } else {
+                crate::read_budget::armed_inspection_nudge_message(transcript)
+            };
+            if let Some(nudge) = pending {
+                self.armed_inspection_nudged.store(true, Ordering::Relaxed);
+                jack_provider::debug::log("jack-read-budget: nudged armed lead to hand off");
+                out.push(nudge);
+            }
+            return out;
+        }
         let streak = crate::read_budget::edit_streak(transcript);
         if self.lead_nudged_streak.load(Ordering::Relaxed) == streak {
             return out;
