@@ -27,7 +27,9 @@ use async_trait::async_trait;
 use jack_provider::ToolDefinition;
 use serde_json::{json, Value};
 
-use crate::agent::{ToolOutput, ToolRunner};
+use crate::agent::{
+    CompletionNotification, NotificationChannel, SpawnHandle, ToolOutput, ToolRunner,
+};
 use crate::agents::SpawnedAgents;
 
 /// The team a bare-name message lands in when no team context is set.
@@ -35,6 +37,16 @@ pub const DEFAULT_TEAM: &str = "default";
 
 /// The sender name used when a session has no name of its own.
 pub const DEFAULT_SENDER: &str = "team-lead";
+
+/// The name a spawned child uses to address its lead in `SendMessage {to: "lead"}` (#466).
+pub const LEAD_ADDRESS: &str = "lead";
+
+/// Whether `name` addresses the session's lead — the default sender name (`team-lead`) or the
+/// short form a spawned child naturally reaches for (`lead`).
+#[must_use]
+pub fn is_lead_address(name: &str) -> bool {
+    name == LEAD_ADDRESS || name == DEFAULT_SENDER
+}
 
 /// The most entries one inbox file keeps. [`TeamInbox::take_unread`] trims older entries past
 /// this so a teammate's inbox cannot grow without bound (#468) — the append-only counterpart of a
@@ -642,6 +654,111 @@ impl ToolRunner for SendMessageRunner {
             }
         }
         self.bus.send(to, summary, &message)
+    }
+}
+
+/// A **spawned child's** `SendMessage` runner (#466).
+///
+/// A child's message to its lead lands on the session's [`NotificationChannel`] — the same
+/// `reports_inbox` the background dispatcher deposits into and the interactive idle loop relays as
+/// an autonomous turn. Before this, `SendMessage` was only wrapped around the **lead's** runner, so
+/// a child was never offered the tool at all; a hypothetical child call would have appended to a
+/// file inbox no session read.
+///
+/// The deposit is **non-terminal** (`terminal: false`): a message mid-run is progress, not the end
+/// of the spawn, so the lead's fold renders it as an `update`. The full report still travels at
+/// original length to the channel (evidence); the fold's [`crate::agent::ReportFold`] bounds what
+/// reaches the lead's context, exactly as it does for a completion report.
+///
+/// A child may address only its lead (`lead` / `team-lead`). Any other recipient is refused: a
+/// subagent has no sibling transport, and silently mailing an address nobody reads is the success
+/// result for work that cannot happen this runner exists to remove.
+pub struct ChildMessageRunner {
+    reports: NotificationChannel,
+    /// The child's identity for the deposited report (its spawn name, else its agent id).
+    from: String,
+    /// The spawn's short description, carried into the folded `update` line.
+    description: String,
+    inner: Box<dyn ToolRunner>,
+}
+
+impl ChildMessageRunner {
+    /// Build a runner that deposits `SendMessage` messages on `reports`, attributed to `from`.
+    pub fn new(
+        reports: NotificationChannel,
+        from: impl Into<String>,
+        description: impl Into<String>,
+        inner: Box<dyn ToolRunner>,
+    ) -> Self {
+        Self {
+            reports,
+            from: from.into(),
+            description: description.into(),
+            inner,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolRunner for ChildMessageRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if tool != SEND_MESSAGE_TOOL_NAME {
+            return self.inner.run(call_id, tool, input).await;
+        }
+        let Some(to) = input.get("to").and_then(Value::as_str) else {
+            return ToolOutput {
+                content: "SendMessage requires a `to` address".into(),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        };
+        let message = match input.get("message") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => {
+                return ToolOutput {
+                    content: "SendMessage requires a `message`".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                }
+            }
+        };
+        let Address::Teammate(name) = Address::parse(to) else {
+            return ToolOutput {
+                content: format!(
+                    "a subagent cannot message `{to}` — a spawned child reports only to its lead \
+                     (`{LEAD_ADDRESS}`)"
+                ),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        };
+        if !is_lead_address(&name) {
+            return ToolOutput {
+                content: format!(
+                    "a subagent cannot message `{name}` — a spawned child reports only to its lead \
+                     (`{LEAD_ADDRESS}`)"
+                ),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        }
+        self.reports.notify(CompletionNotification {
+            handle: SpawnHandle::new(self.from.clone(), self.description.clone()),
+            report: message,
+            is_error: false,
+            terminal: false,
+        });
+        ToolOutput {
+            content: format!("message delivered to {name}"),
+            blocks: None,
+            transcript: None,
+            is_error: false,
+        }
     }
 }
 
@@ -1338,5 +1455,77 @@ mod tests {
         assert!(out.is_error);
         let out = runner.run("call_3", "Other", &json!({})).await;
         assert!(out.is_error);
+    }
+
+    /// A runner that answers one fixed string, so a test can tell an intercepted call from one
+    /// that fell through (#466).
+    struct EchoRunner;
+
+    #[async_trait]
+    impl ToolRunner for EchoRunner {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                content: format!("inner:{tool}"),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn child_message_runner_deposits_a_lead_report() {
+        let reports = NotificationChannel::new();
+        let runner = ChildMessageRunner::new(
+            reports.clone(),
+            "subagent-1",
+            "survey the parser",
+            Box::new(EchoRunner),
+        );
+        let out = runner
+            .run(
+                "c1",
+                SEND_MESSAGE_TOOL_NAME,
+                &json!({"to": "lead", "message": "opened MR !999"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let pending = reports.drain();
+        assert_eq!(pending.len(), 1, "one message is one report");
+        let note = &pending[0];
+        assert_eq!(note.handle.id, "subagent-1");
+        assert_eq!(note.handle.description, "survey the parser");
+        assert_eq!(note.report, "opened MR !999");
+        assert!(
+            !note.terminal,
+            "a mid-run message is an update, not the spawn's ending"
+        );
+        let folded = note.render();
+        assert!(folded.contains("update"), "{folded}");
+        assert!(folded.contains("opened MR !999"), "{folded}");
+        assert!(reports.is_empty(), "the deposit is not a completion report");
+    }
+
+    #[tokio::test]
+    async fn child_message_runner_refuses_a_non_lead_recipient() {
+        let reports = NotificationChannel::new();
+        let runner =
+            ChildMessageRunner::new(reports.clone(), "subagent-2", "probe", Box::new(EchoRunner));
+        for to in ["sibling", "*", "uds:/tmp/x.sock"] {
+            let out = runner
+                .run(
+                    "c1",
+                    SEND_MESSAGE_TOOL_NAME,
+                    &json!({"to": to, "message": "hi"}),
+                )
+                .await;
+            assert!(out.is_error, "`{to}` must be refused: {}", out.content);
+        }
+        assert!(
+            reports.is_empty(),
+            "a refused message must never reach the lead's channel"
+        );
+        let out = runner.run("c2", "Read", &json!({})).await;
+        assert_eq!(out.content, "inner:Read", "every other tool falls through");
     }
 }

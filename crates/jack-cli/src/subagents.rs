@@ -263,6 +263,10 @@ struct ChildFactory {
     /// comparable and is not carried there; without this the install default (gate on) left every
     /// child `decision=unjudged` — and, under the new fail-closed policy, unable to conclude.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #466: the session's report channel — where a child's `SendMessage` to its lead is deposited,
+    /// so the lead's existing relay surfaces it without a prompt. The same channel the background
+    /// dispatcher reports into (`report_wake` / the interactive idle loop both drain it).
+    reports: jack_core::NotificationChannel,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -320,6 +324,11 @@ impl ChildAgentFactory for ChildFactory {
         disallowed.extend(self.denied.removed().iter().cloned());
         disallowed.extend(self.denied.env_denied().iter().cloned());
         set.disallow(&disallowed);
+        // #466: a child may report to its lead mid-run. `SendMessage` is a launcher-level tool, not
+        // a `jack_tools` built-in, so it is admitted by the same allowlist/denial rule every other
+        // tool follows rather than because it appears in the set above.
+        let can_report = allows(&allowlist, jack_core::SEND_MESSAGE_TOOL_NAME)
+            && !disallowed.contains(jack_core::SEND_MESSAGE_TOOL_NAME);
         let mut definitions: Vec<ToolDefinition> = set
             .names()
             .filter_map(|name| set.get(name))
@@ -365,6 +374,16 @@ impl ChildAgentFactory for ChildFactory {
                 })
                 .collect();
             crate::deferred::sync_catalogue(selector, &definitions);
+        }
+        // #466: offer `SendMessage` on the child's own surface. It is appended AFTER the
+        // selector's re-snapshot because it is not a `jack_tools` tool; `SendMessage` is in the
+        // eager core (#341), so a selector already advertises it and the re-sync only keeps the
+        // catalogue honest about the definition bytes the child can call.
+        if can_report {
+            definitions.push(jack_core::send_message_tool_definition());
+            if let Some(selector) = &selector {
+                crate::deferred::sync_catalogue(selector, &definitions);
+            }
         }
         // #219: a read-only type keeps `Bash` (its prompt documents read-only shell like `ls` /
         // `find`), and a redirection is a complete write path. Constrain that `Bash` — through the
@@ -433,14 +452,29 @@ impl ChildAgentFactory for ChildFactory {
         // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
         // child's set no longer advertises it. Without this the child's only gate was the inherited
         // engine, which never knew about a `--disallowed-tools` set-removal at all.
-        let deny = crate::turn::DenyRunner::new(
-            self.denied.clone(),
-            Box::new(crate::turn::PermittedRunner::new(
-                runtime,
-                cwd.clone(),
-                self.allowed_roots.clone(),
-            )),
+        // #466: `SendMessage` is intercepted OUTSIDE the permission-gated runtime — it is not a
+        // `jack_tools` built-in, so the runtime could only answer "No such tool available". A
+        // child's message is deposited on the session's report channel and the lead's existing
+        // relay surfaces it; the deny gate below still stays outermost, so a removed/denied
+        // `SendMessage` is refused by name before this intercept can run.
+        let permitted: Box<dyn jack_core::ToolRunner> = Box::new(
+            crate::turn::PermittedRunner::new(runtime, cwd.clone(), self.allowed_roots.clone()),
         );
+        let dispatch: Box<dyn jack_core::ToolRunner> = if can_report {
+            let from = spec
+                .name
+                .clone()
+                .unwrap_or_else(|| config.agent_id.clone().unwrap_or_default());
+            Box::new(jack_core::ChildMessageRunner::new(
+                self.reports.clone(),
+                from,
+                spec.description.clone(),
+                permitted,
+            ))
+        } else {
+            permitted
+        };
+        let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
         // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
         // the guard's `Drop` is what removes (or keeps, when dirty) the checkout at the join.
         let runner: Box<dyn jack_core::ToolRunner> = match worktree {
@@ -730,6 +764,9 @@ pub fn agent_tool_runner(
         dynmem,
         plugin_agents,
         verify_judge,
+        // #466: the same report channel the dispatcher deposits into, so a child's mid-run
+        // `SendMessage` reaches the lead through the one relay the session already runs.
+        reports: channel.clone(),
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -789,6 +826,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         }
     }
 
@@ -885,6 +924,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -1061,6 +1102,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -1216,6 +1259,8 @@ mod tests {
             plugin_agents,
             // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -1385,6 +1430,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -1606,6 +1653,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -1701,5 +1750,106 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #466 acceptance at the child seam: a `general-purpose` child is OFFERED `SendMessage`, and a
+    /// call to its lead is deposited on the session's report channel as a mid-run `update` — the
+    /// relay the lead already drains. The `statusline-setup` control has an allowlist that never
+    /// names the tool: it is not advertised, and its call never reaches the channel. Without that
+    /// control the first assertion could pass on any surface that offers everything.
+    #[tokio::test]
+    async fn a_child_can_report_to_its_lead() {
+        async fn run(subagent_type: &str) -> (Vec<Request>, NotificationChannel) {
+            let stub = Arc::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: "m1".into(),
+                            name: Some("SendMessage".into()),
+                            arguments_json: json!({
+                                "to": "lead",
+                                "message": "opened MR !999"
+                            })
+                            .to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::TextDelta {
+                            text: "done".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]),
+            );
+            let provider: Arc<dyn Provider> = stub.clone();
+            let reports = NotificationChannel::new();
+            let factory = ChildFactory {
+                provider,
+                config: AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+                cwd: PathBuf::from("/work/project"),
+                engine: Arc::new(RulesEngine::allow_all()),
+                allowed_roots: Vec::new(),
+                trust: WorkspaceTrust::Trusted,
+                facts: facts(),
+                denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                dynmem: None,
+                plugin_agents: Vec::new(),
+                verify_judge: None,
+                reports: reports.clone(),
+            };
+            let spec = SubagentSpec {
+                description: "survey the parser".into(),
+                prompt: "survey it".into(),
+                subagent_type: Some(subagent_type.into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+            };
+            let child = factory.build(&spec);
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: spec.prompt.clone(),
+                }],
+                is_meta: false,
+            }];
+            child.run(messages).await.expect("child run");
+            (stub.requests(), reports)
+        }
+
+        let (requests, reports) = run("general-purpose").await;
+        let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            advertised.contains(&"SendMessage"),
+            "a general-purpose child must be offered SendMessage, saw {advertised:?}"
+        );
+        let pending = reports.drain();
+        assert_eq!(pending.len(), 1, "one child message is one report");
+        assert_eq!(pending[0].report, "opened MR !999");
+        assert!(
+            !pending[0].terminal,
+            "a mid-run message is an update, not the spawn's ending"
+        );
+
+        let (requests, reports) = run("statusline-setup").await;
+        let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            !advertised.contains(&"SendMessage"),
+            "a type whose allowlist excludes SendMessage must not be offered it, saw {advertised:?}"
+        );
+        assert!(
+            reports.is_empty(),
+            "a refused child message must never reach the lead's channel"
+        );
     }
 }
