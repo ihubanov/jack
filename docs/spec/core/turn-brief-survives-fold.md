@@ -1,7 +1,9 @@
 # Spec: a new brief is still the live instruction after the fold — long-lane task loss (#434)
 
-**Area:** `area::core` · **Issue:** #434 · **Status:** spec + failing gate (implementation
-pending) · **Register:** none (this is Jack's own request assembly, not a reference parity gap)
+**Area:** `area::core` · **Issue:** #434 (follow-up: #470, note 25399) · **Status:** implemented —
+`a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round` runs in the required CI job
+(no longer `#[ignore]`d) · **Register:** none (this is Jack's own request assembly, not a reference
+parity gap)
 **Anchor:** every `file:line` below is declared at `e88a6d78` (the `origin/main` tip this page was
 written against).
 
@@ -119,8 +121,9 @@ request is correct. That is the fail-capable half, and it is the half that faile
 `crates/jack-core/tests/fold_live_ask_after_tool_round_434.rs`
 — `a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round`.
 
-`#[ignore]`d (the repo's known-red mechanism) so a required CI job stays green; run it with
-`--ignored` on a build host.
+It runs in the required CI job. The gate was `#[ignore]`d while it was the known-red witness; the
+RED measurement below is kept as the record of why it exists, and the tree no longer carries the
+marker.
 
 What it does:
 
@@ -168,3 +171,53 @@ This page records Jack's own request-assembly behaviour measured from Jack's own
 and session transcript. No reference executable or source was consulted. The provenance row lives
 in `docs/provenance/core.md`; the per-issue fragment is
 `docs/provenance/core/434-turn-brief-survives-fold.md`.
+
+## 9. Re-seat frequency and the already-delivered frame (#470, note 25399)
+
+Re-seating is what makes §1 true, but it has a cost the first fix did not pay: a re-seat is a
+**second sighting of one instruction**, and a model reading the assembled request counts sightings.
+On J1, 2026-11-04 ~21:45Z, on a build carrying !1123, the model did not redo the work — but told
+the supervisor **"you have asked three times for the outcome"** after **one** brief. The repetition
+it perceived was the harness's, and it attributed it to the user.
+
+Two claims follow, and they are the contract this page now pins.
+
+**(a) A re-seat is never a re-delivery.** Every arm of `reseat_live_ask`
+(`crates/jack-core/src/agent.rs`) that re-shows an ask the turn already received pushes the
+`[harness]` frame directly **above** the verbatim ask. The ask message itself is never reworded and
+is carried exactly once (`#337`/`#416`). The turn's **opening** request is the first delivery and is
+never framed.
+
+**(b) The repetition is the harness's, and the frame says so.** The frame names the harness as what
+re-seated the block, states that the user did **not** repeat the instruction and that nothing is
+asking again, forbids counting appearances and reporting a re-seat back as a repeated ask, and asks
+for a report of what changed rather than an acknowledgement.
+
+**Why the move cannot simply be skipped whenever the ask is "still in" the request.** The brief's
+first candidate was "re-seat only when a fold actually dropped the ask". It is not implementable as
+stated, and the reason is measurable in this page's own §1:
+
+* `#434` requires the request's **final user-role text block** to carry the ask. After a fold the
+  request ends on the newest `tool_result` — a user-role message with **no text** — and every
+  synthesized block is appended after the shaped request, with `lift_synthetic_blocks` splicing
+  that run directly *under* the fold-pinned head ask. Skip the move and the request prints
+  `request final_user chars=0` again: the exact defect §2 measured.
+* `#337` pins the ask at the **head** of the folded tail, above the recalled prefix. Leaving it
+  there and ending the request on it would fold away everything else, and §4 requires the recalled
+  block to ride **above** the final-block ask.
+
+So the move is owed on every non-opening request. What the follow-up does remove is the
+**unnecessary** move: a shaped request that already ENDS on the ask is left alone (`#434 ask-kept …
+reason=carried dropped=false`), which was already main's wire behaviour but returned **silently**,
+making "the fold kept the ask in place" and "nothing ran at all" identical in `--debug`. Naming it
+is what makes the note's number — how often a fold actually drops the ask — readable: every
+re-seat/restore arm now prints `dropped=true|false`, and in this repo's fold the answer is
+`dropped=false` on essentially every round, because `fold_history`'s `pin_live_ask` re-inserts the
+live ask by construction. The frequency being irreducible is why **(b)**, the wording, is where the
+measured symptom is actually fixed.
+
+**The gates.** `a_request_that_already_carries_the_ask_is_not_re_delivered` asserts both shapes —
+carried (`ask-kept`, zero frames) and dropped (`ask-restored`, `dropped=true`, exactly one frame) —
+and reads the `--debug` file back off disk, so the observability half cannot pass on an in-memory
+view. `the_reseat_frame_never_blames_the_user_for_the_repetition` pins the frame's four claims by
+phrase, so a future reword that reintroduces blame goes red.
