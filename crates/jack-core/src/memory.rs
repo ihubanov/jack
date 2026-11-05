@@ -43,16 +43,22 @@ pub enum MemoryKind {
     Observation,
     /// An actionable record of work worth tracking — does not decay while open.
     Task,
+    /// A durable fact, staged by the **harness** from a verifiable completion (#488).
+    ///
+    /// The model's `remember_fact` stages facts too; this kind exists so a fact the harness derives
+    /// from the structured completion record is typed honestly rather than filed as an observation.
+    Fact,
 }
 
 impl MemoryKind {
-    /// The wire spelling (`observation` / `task`). The stub-bridge acceptance asserts this value,
-    /// so it is named here rather than formatted at the call site.
+    /// The wire spelling (`observation` / `task` / `fact`). The stub-bridge acceptance asserts
+    /// this value, so it is named here rather than formatted at the call site.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Observation => "observation",
             Self::Task => "task",
+            Self::Fact => "fact",
         }
     }
 }
@@ -141,6 +147,139 @@ impl TurnCommit {
     }
 }
 
+/// #488: the durable fact the **harness** stages for a completed turn.
+///
+/// The measured failure was structural: every turn-end pass committed 0 facts because
+/// `remember_fact` was called zero times. This derives a fact from the turn's **structured**
+/// completion record — the tool calls and their results, which are the same records the stop gate
+/// reads — never from the assistant's prose, and never by inventing a value:
+///
+/// * an **artifact/commit sha** (a 40- or 64-hex token),
+/// * a **merge-request id** (`merge_requests/<n>` in a tool result),
+/// * a **passing check** (a successful shell-shaped call whose result reports `test result: ok`,
+///   `exited 0`, `exit code 0`, or `0 failed`).
+///
+/// With none of those, this returns `None` and the caller logs
+/// `no durable fact (no verifiable outcome)` — grounded or silent, never fabricated.
+#[must_use]
+pub fn completion_fact(
+    messages: &[Message],
+    turn_start: usize,
+    domain: &str,
+    session_id: Option<&str>,
+) -> Option<MemoryRecord> {
+    let split = turn_start.min(messages.len());
+    let (_, turn) = messages.split_at(split);
+
+    // The call that produced each result, so a passing check can name its command.
+    let mut calls: std::collections::HashMap<&str, (&str, &serde_json::Value)> =
+        std::collections::HashMap::new();
+    for message in turn {
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, input } = block {
+                calls.insert(id.as_str(), (name.as_str(), input));
+            }
+        }
+    }
+
+    let mut evidence: Vec<String> = Vec::new();
+    let mut sha: Option<String> = None;
+    let mut mr: Option<String> = None;
+    let mut passed: Option<String> = None;
+    for message in turn {
+        for block in &message.content {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            // A failed call is not a verifiable outcome.
+            if *is_error {
+                continue;
+            }
+            let Some(text) = content.as_str() else {
+                continue;
+            };
+            let call = calls.get(tool_use_id.as_str()).copied();
+            if sha.is_none() {
+                sha = find_artifact_sha(text);
+            }
+            if mr.is_none() {
+                mr = find_merge_request(text);
+            }
+            if passed.is_none() {
+                if let Some((_, input)) = call {
+                    let command = input
+                        .get("command")
+                        .or_else(|| input.get("cmd"))
+                        .and_then(serde_json::Value::as_str);
+                    if let Some(command) = command {
+                        if let Some(marker) = passing_marker(text) {
+                            passed =
+                                Some(format!("`{}` passed ({marker})", one_line(command, 120)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    evidence.extend(passed);
+    evidence.extend(mr);
+    evidence.extend(sha.map(|sha| format!("artifact sha {sha}")));
+    if evidence.is_empty() {
+        return None;
+    }
+    Some(MemoryRecord {
+        kind: MemoryKind::Fact,
+        domain: domain.to_string(),
+        content: format!(
+            "Verified outcome: {}. Session {}.",
+            evidence.join("; "),
+            session_id.unwrap_or("-")
+        ),
+        confidence: 0.9,
+        tags: vec!["harness-staged".to_string(), "verified-outcome".to_string()],
+    })
+}
+
+/// The first 40- or 64-character hex token in `text` — an artifact/commit sha, bounded by
+/// non-hex characters so a longer digest is never truncated into a fake one.
+fn find_artifact_sha(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .find(|token| token.len() == 40 || token.len() == 64)
+        .map(str::to_ascii_lowercase)
+}
+
+/// A merge-request id from a GitLab-shaped URL in a tool result (`merge_requests/<n>`).
+fn find_merge_request(text: &str) -> Option<String> {
+    const MARKER: &str = "merge_requests/";
+    let at = text.find(MARKER)? + MARKER.len();
+    let id: String = text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!id.is_empty()).then(|| format!("MR !{id}"))
+}
+
+/// The marker that makes a successful command a **verifiable gate pass**, when one is present.
+fn passing_marker(text: &str) -> Option<&'static str> {
+    const MARKERS: &[&str] = &[
+        "test result: ok",
+        "exited 0",
+        "exit code 0",
+        "exit code: 0",
+        "0 failed",
+    ];
+    MARKERS
+        .iter()
+        .copied()
+        .find(|marker| text.contains(*marker))
+}
+
 /// Whether an observation is **lifecycle noise** that must never reach a memory store (#436).
 ///
 /// This is the local mirror of SAGE's own `isLowValueObservation`: a turn-end or session-end
@@ -172,6 +311,20 @@ pub trait MemorySink: Send + Sync {
     /// Store `record`. `Err` means the bridge could not be reached or refused the write — the
     /// caller treats it as "memory is off", never as a turn failure.
     fn write(&self, record: &MemoryRecord) -> Result<(), String>;
+
+    /// Stage `record` for this turn's end-of-turn commit (#488).
+    ///
+    /// The harness uses this for a fact it derived itself from a verifiable completion; the
+    /// commit ([`MemorySink::finish_turn`]) then lands it with everything the model staged, so the
+    /// same verified/dropped semantics apply. The default is a no-op so a sink with no staging
+    /// half (every test double) compiles and reports an honest zero.
+    ///
+    /// # Errors
+    ///
+    /// The bridge could not be reached — "memory is off", never a turn failure.
+    fn stage(&self, _record: &MemoryRecord) -> Result<(), String> {
+        Ok(())
+    }
 
     /// §13.8 end-of-turn commit decision (`:530`): commit everything the model **staged** during
     /// the turn when `verified`, otherwise drop it. Returns the counts of what landed and (on an
@@ -238,6 +391,21 @@ impl MemoryCapture {
             Ok(()) => true,
             Err(_) => {
                 self.warn_once(observer);
+                false
+            }
+        }
+    }
+
+    /// Stage one harness-derived fact for this turn's commit (#488).
+    ///
+    /// Returns `false` (and logs nothing) when the sink cannot stage; the commit still runs, so
+    /// the turn's other staged facts are not lost. This method deliberately does **not** write:
+    /// the verified end-of-turn commit is the one write path.
+    pub fn stage(&self, record: &MemoryRecord) -> bool {
+        match self.sink.stage(record) {
+            Ok(()) => true,
+            Err(err) => {
+                jack_provider::debug::log(&format!("jack-memory: harness stage failed: {err}"));
                 false
             }
         }
@@ -736,5 +904,121 @@ mod tests {
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));
+    }
+
+    fn tool_use(id: &str, name: &str, input: serde_json::Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            is_meta: false,
+        }
+    }
+
+    fn tool_result(id: &str, content: serde_json::Value, is_error: bool) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content,
+                tool_use_result: None,
+                is_error,
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// #488: the harness fact is derived from the STRUCTURED tool record. A passing check and an
+    /// artifact sha are named; the assistant's prose is not.
+    #[test]
+    fn a_verifiable_completion_produces_a_grounded_fact() {
+        let sha = "37b69838a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let messages = vec![
+            user("fix the build"),
+            tool_use(
+                "c1",
+                "Bash",
+                serde_json::json!({ "command": "cargo test -p jack-core" }),
+            ),
+            tool_result(
+                "c1",
+                serde_json::json!(format!(
+                    "test result: ok. 12 passed; 0 failed\nHEAD is {sha}"
+                )),
+                false,
+            ),
+            assistant("all done, everything is green and lovely"),
+        ];
+        let fact = completion_fact(&messages, 1, "project.d", Some("s1")).expect("grounded");
+        assert_eq!(fact.kind, MemoryKind::Fact);
+        assert_eq!(fact.domain, "project.d");
+        assert!(
+            fact.content.contains("cargo test -p jack-core"),
+            "{}",
+            fact.content
+        );
+        assert!(fact.content.contains("test result: ok"), "{}", fact.content);
+        assert!(fact.content.contains(sha), "{}", fact.content);
+        assert!(fact.content.contains("Session s1"));
+        assert!(
+            !fact.content.contains("lovely"),
+            "the model's prose must never be the fact: {}",
+            fact.content
+        );
+    }
+
+    /// A merge-request id is a verifiable outcome on its own.
+    #[test]
+    fn a_merge_request_id_is_a_verifiable_outcome() {
+        let messages = vec![
+            user("open the MR"),
+            tool_use(
+                "c1",
+                "Bash",
+                serde_json::json!({ "command": "glab mr view" }),
+            ),
+            tool_result(
+                "c1",
+                serde_json::json!(
+                    "https://gitlab.example.com/dreamteam/jack/-/merge_requests/1150"
+                ),
+                false,
+            ),
+        ];
+        let fact = completion_fact(&messages, 1, "project.d", None).expect("grounded");
+        assert!(fact.content.contains("MR !1150"), "{}", fact.content);
+    }
+
+    /// Grounded or silent: no verifiable outcome, no fact. A failed call never counts, and a
+    /// previous turn's evidence is out of scope (`turn_start`).
+    #[test]
+    fn without_a_verifiable_outcome_the_harness_stages_nothing() {
+        let prose_only = vec![
+            user("fix it"),
+            assistant("done, tests pass, and the build is green"),
+        ];
+        assert!(completion_fact(&prose_only, 1, "project.d", None).is_none());
+
+        let failed = vec![
+            user("fix it"),
+            tool_use("c1", "Bash", serde_json::json!({ "command": "cargo test" })),
+            tool_result(
+                "c1",
+                serde_json::json!("test result: FAILED. 0 passed; 3 failed"),
+                true,
+            ),
+        ];
+        assert!(completion_fact(&failed, 1, "project.d", None).is_none());
+
+        // Evidence belonging to an earlier turn is not this turn's completion.
+        let earlier = vec![
+            tool_use("c1", "Bash", serde_json::json!({ "command": "cargo test" })),
+            tool_result("c1", serde_json::json!("test result: ok"), false),
+            user("next task"),
+        ];
+        assert!(completion_fact(&earlier, 2, "project.d", None).is_none());
     }
 }

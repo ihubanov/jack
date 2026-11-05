@@ -2049,6 +2049,32 @@ impl Agent {
                     // §10.2 (#303 S3): the bit is the loop's, not a re-derivation from the outcome
                     // — a hand-off turn ends `EndTurn` but has no verified bit (§13.11).
                     let verified = run.verified;
+                    // #488: the harness stages the durable fact ITSELF from the turn's structured
+                    // completion record (artifact sha / MR id / passing gate), so completion memory
+                    // no longer depends on the model choosing to call `remember_fact` — the measured
+                    // run made that call zero times in thirteen turn-end passes. Stage BEFORE the
+                    // commit so the same verified/dropped semantics apply. No verifiable outcome ⇒
+                    // stage nothing and say so; a fabricated fact is worse than none.
+                    if verified {
+                        match crate::memory::completion_fact(
+                            &run.messages,
+                            history_len,
+                            capture.domain(),
+                            self.config.session_id.as_deref(),
+                        ) {
+                            Some(record) => {
+                                if capture.stage(&record) {
+                                    jack_provider::debug::log(
+                                        "jack-memory: harness staged 1 fact from a verifiable \
+                                         outcome",
+                                    );
+                                }
+                            }
+                            None => jack_provider::debug::log(
+                                "jack-memory: no durable fact (no verifiable outcome)",
+                            ),
+                        }
+                    }
                     let commit = capture.finish_turn(verified, observer);
                     // #303 M2: the drop is observable even when nothing was staged (an honest
                     // zero, never an omitted field) — the commit predicate itself is unchanged.
@@ -5205,13 +5231,20 @@ fn log_memory_drop(commit: &crate::memory::TurnCommit) {
 
 /// #322: the verified half of the same seam. A committed count > 0 proves the staged facts were
 /// written; an honest zero is still reported, so "nothing staged" is not mistaken for failure.
+///
+/// #488: `verified` says the pass ran; `wrote` says a fact actually landed. They are different
+/// things and the line now spells both, so `verified=true committed=0` can no longer read as a
+/// memory success.
 fn log_memory_commit(commit: &crate::memory::TurnCommit) {
     // #448: `held` is the count the node accepted but its memory judge holds for review; it is
     // not durable, so it is named apart from `committed`. The node's own verdict is appended when
     // the sink could read it, so a held write is not just a number.
     let mut line = format!(
-        "jack-memory: verified=true committed={} held={} staged_dropped={}",
-        commit.committed, commit.held, commit.dropped
+        "jack-memory: verified=true wrote={} committed={} held={} staged_dropped={}",
+        commit.committed > 0,
+        commit.committed,
+        commit.held,
+        commit.dropped
     );
     if !commit.held_verdicts.is_empty() {
         line.push_str(&format!(
