@@ -23,10 +23,10 @@ unix socket; B's live session must journal the `<peer-message>` record; B sends 
 back to A over A's real socket and A's live session must journal it. The model stub is a stand-in
 for the MODEL only -- both peer endpoints and both sockets are real processes.
 
---transport-only skips the known RED arm that requires the receiver's live MODEL CONTEXT to carry
-the inbound peer text (see the `DIAG` line and `docs/gates/m6-peer-gate.md`; the held session
-journals inbound messages as a chain root that does not enter the turn chain, so a full run REDs
-on that arm today). The CI row runs --transport-only and names the gap.
+--transport-only omits the turn-context arm that requires the receiver's live MODEL CONTEXT to
+carry the inbound peer text (see the `DIAG` line and `docs/gates/m6-peer-gate.md`). It is a
+transport-only diagnostic, not the acceptance; the CI row runs the full gate, which requires
+that arm.
 
 --negative-control proves the gate can go RED: the same exchange with the receiver absent must
 fail the sender's `success:true` arm; this mode PASSES only when that red is observed.
@@ -848,9 +848,8 @@ def one_two_jack_run(jack: Path, args: argparse.Namespace) -> None:
         print("step B: PASS (reply acked; A's live session journaled the reply)")
 
         # Diagnostic: does the RECEIVER's live MODEL CONTEXT carry the inbound peer text?
-        # The held session journals an inbound message as a chain root; that record is not in the
-        # in-memory turn chain (crates/jack-core/src/session.rs, `peer_writer`), so today it is
-        # absent. Named as a gap; `--transport-only` records it without failing the transport gate.
+        # The receiver's live turn consumes the inbound record since #464 (!1164), so a full run
+        # requires PRESENT; `--transport-only` records the result without failing on it.
         if stub_requests_containing(stub_log, MODEL_B, nonce_a):
             print("DIAG: receiver turn context carried the inbound peer text: PRESENT")
         elif args.transport_only:
