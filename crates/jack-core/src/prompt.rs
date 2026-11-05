@@ -568,7 +568,9 @@ behind it.
 - **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
 session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
 and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
-continue later: nothing will wake you, and that promise cannot be kept.
+continue later: nothing will wake you, and that promise cannot be kept. If you watch for it, arm a
+`Monitor`: a `run_in_background` shell reports once, when its script *exits*, so a watch that prints
+an event and keeps polling there is silent until it finishes. Arm the watch, or say you are stopping.
 - **Plan once, then delegate, then verify.** For a task whose shape is not yet settled — several
 stages, more than one file or subsystem, or a design choice you would otherwise be guessing at — lay
 the stages out with the Plan agent (`subagent_type="Plan"`) before you start editing, and work from
@@ -1349,6 +1351,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #490: the overlay's "keep watching" arm must name the mechanism that can actually wake the
+    /// turn. Before this, the overlay said *either keep watching or stop* and named no tool, so the
+    /// obvious reading — start the watcher with `run_in_background` — was silent by construction: a
+    /// background shell reports once, at exit, and a poll loop reports nothing until it finishes.
+    /// That is exactly what happened on J2 (`ops/ci-watch.py` as shell-5, EARLY-RED printed, lead
+    /// idle). The gate names BOTH halves: `Monitor` for the wake, and the exit-only limit that makes
+    /// the bare shell the wrong choice for a watch.
+    #[test]
+    fn the_keep_watching_arm_names_a_mechanism_that_can_wake_the_turn() {
+        let flat = SPEC_OPERATING_DISCIPLINE
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        assert!(
+            flat.contains("arm a `monitor`"),
+            "the keep-watching arm must name the Monitor tool: {flat}"
+        );
+        // Deliberately spans no markdown emphasis: the overlay italicises *exits*, and an
+        // assertion straddling it would fail on correct prose.
+        assert!(
+            flat.contains("reports once, when its script")
+                && flat.contains("silent until it finishes"),
+            "the arm must say why a background shell cannot serve as a watcher: {flat}"
+        );
+        assert!(
+            flat.contains("arm the watch, or say you are stopping"),
+            "the arm must keep offering the honest stop as the alternative: {flat}"
+        );
     }
 
     /// #381: when the turn depends on an outside event (a CI pipeline, another session, a merge),

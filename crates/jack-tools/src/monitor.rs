@@ -1095,6 +1095,14 @@ mod tests {
         assert!(DESCRIPTION.starts_with("Run a script in the background and get woken up"));
         assert!(DESCRIPTION.contains("Output is sampled every ~5 seconds"));
         assert!(DESCRIPTION.contains("Defaults to 1200 (20 minutes)"));
+        // #490: the tool the lead is pointed at for a WATCH must say it is the tool for a watch.
+        // The dogfood lane armed `ops/ci-watch.py` as a background shell and expected an EARLY-RED
+        // line to wake it; a shell reports once, at exit. This is the sentence that stops the next
+        // lane making the same choice.
+        assert!(
+            DESCRIPTION.contains("that prints an event and then keeps polling must be a `Monitor`"),
+            "the Monitor description must send a poll-loop watcher here, not to a background shell"
+        );
     }
 
     /// The schema carries the capture's bounds, including the two required strings.

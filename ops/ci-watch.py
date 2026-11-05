@@ -23,6 +23,12 @@ TERMINAL line when the pipeline settles) so nothing the previous watch gave us i
     python3 ops/ci-watch.py --self-test                 # fully offline: recorded fixtures only
     python3 ops/ci-watch.py --record --pipeline 8501 --slug p8501-feature-tui
 
+#490 — HOW TO ARM THIS. The poll loop only ends when the pipeline TERMINALISES, so as a
+`run_in_background` shell it prints EARLY-RED and wakes nobody until the whole DAG settles: the
+lead that promised "the watcher will report the first blocking red" stays idle. Arm it as a
+`Monitor` (each printed window is a wake), or, if a plain shell is what you have, use `--once` —
+that path prints one poll and EXITS, and an exit is the one thing a background shell does report.
+
 ## What it emits
 
     EARLY-RED  <job name> <job id>  — failed (allow_failure=false, stage=..., finished=...);
