@@ -955,9 +955,29 @@ pub struct TuiUi<B: Backend> {
     /// every one of those took the erase path. That is the issue's "one read came back completely
     /// empty": a reader sampling the tty can catch the clear before the repaint lands. A frame
     /// painted FOR a child update has nothing to erase that the previous frame did not already
-    /// erase, so it draws a plain diff; #440 keeps its guarantee through the ordinary idle redraw
-    /// (a keystroke, a turn event), which still erases.
+    /// erase, so it draws a plain diff.
+    ///
+    /// #440 (reopened): "nothing to erase" is true of the PREVIOUS frame's content, not of the
+    /// screen. A stray write still corrupts cells the diff believes are right, and an idle lead is
+    /// idle for the whole life of its children — so with this flag alone nothing repainted those
+    /// cells for the entire run, which is exactly the state the issue observed ("stayed through
+    /// several turns, across a child agent's run"). The erase is therefore CAPPED BY A CADENCE
+    /// rather than dropped: see [`TuiUi::last_erase`].
     child_frame: Mutex<bool>,
+    /// #440: when the surface was last fully erased, so a child-update frame can erase OCCASIONALLY
+    /// instead of never.
+    ///
+    /// #472 dropped the erase on every child frame because it ran several times a second and read
+    /// as flapping; dropping it entirely left a stray write with nothing to clear it while a child
+    /// ran. The compromise is a cadence: consecutive child frames keep the diff, and one at least
+    /// [`TuiUi::ERASE_CADENCE`] after the last erase still takes the full clear. A stray fragment
+    /// then cannot outlive that bound even on a busy child, while clears stay rare enough
+    /// (≤1/s) that the pane does not flap.
+    ///
+    /// `None` means "nothing has been erased yet", which also covers the first frame after
+    /// construction — that one erases as it always did, since there is no established cadence for
+    /// it to be inside.
+    last_erase: Mutex<Option<Instant>>,
     /// #472: idle erases this renderer has emitted, so the frame guard test can prove a child
     /// update never fully clears the surface.
     #[cfg(test)]
@@ -973,6 +993,24 @@ impl<B: Backend> TuiUi<B> {
     /// At this interval a fast stream paints at most 60 frames/s no matter how many deltas arrive,
     /// and every skipped delta is still applied to the state — the next frame shows it.
     pub const STREAM_FRAME_BUDGET: Duration = Duration::from_millis(16);
+
+    /// #440: how long a stray tty write may survive while a CHILD is running.
+    ///
+    /// #472 stopped erasing on every child-update frame because a busy child emits several a
+    /// second and the full clear plus full repaint is what read as flapping. But an idle lead stays
+    /// idle for the whole life of its children, so "no erase on a child frame" meant no erase at
+    /// ALL for that entire run — and a write that reached the tty from outside the renderer (a tool
+    /// that opens `/dev/tty`, a stray `eprintln!`, a split escape) corrupts cells the incremental
+    /// diff believes are correct, so nothing repainted them. That is the reported state: the
+    /// fragment "stayed through several turns, across a child agent's run".
+    ///
+    /// So the erase is bounded by time rather than dropped. Consecutive child frames keep the diff
+    /// (the flapping fix survives, because clears go from several a second to at most one), and the
+    /// first child frame past this interval takes the full clear, so a stray write cannot outlive
+    /// about one second even while a child is busy. One second is chosen against the two costs: it
+    /// is long enough that the operator reads at most one clear per second, and short enough that a
+    /// fragment is gone before it can be read as content.
+    pub const ERASE_CADENCE: Duration = Duration::from_secs(1);
 
     /// A renderer drawing to `backend`.
     pub fn new(backend: B) -> Self {
@@ -1061,6 +1099,7 @@ impl<B: Backend> TuiUi<B> {
             idle_erase: None,
             agents_expanded: Mutex::new(false),
             child_frame: Mutex::new(false),
+            last_erase: Mutex::new(None),
             #[cfg(test)]
             idle_erases: AtomicU64::new(0),
         };
@@ -1368,11 +1407,23 @@ impl<B: Backend> TuiUi<B> {
 
     /// #472: how many times this renderer has fully erased the surface, for the frame guard.
     ///
-    /// The guard test drives a child update through `emit` and asserts the count did not move — a
-    /// child frame must keep the diff, never the full clear that a reader can catch as a blank.
+    /// The guard test drives a child update through `emit` and asserts the count does not move for
+    /// CONSECUTIVE child frames — a child frame must keep the diff, never the full clear that a
+    /// reader can catch as a blank (#440 bounds it by a cadence rather than forbidding it).
     #[cfg(test)]
     fn idle_erases(&self) -> u64 {
         self.idle_erases.load(Ordering::Relaxed)
+    }
+
+    /// #440: pretend the last erase happened `ago` ago, so the cadence guard is graded without a
+    /// real wait.
+    ///
+    /// The cadence is wall-clock, and a test that slept for it would be both slow and load-flaky;
+    /// the guard's subject is the DECISION (erase or not), which this makes exact. Compiled out of
+    /// the shipped binary, like [`TuiUi::elapsed_pin`].
+    #[cfg(test)]
+    fn backdate_last_erase(&self, ago: Duration) {
+        *self.last_erase.lock().unwrap() = Instant::now().checked_sub(ago);
     }
 
     /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
@@ -3656,11 +3707,33 @@ impl<B: Backend> TuiUi<B> {
         // true for every child event — a busy child erased and fully repainted the surface several
         // times a second. Two things followed: the repaint is what read as flapping, and a reader
         // sampling the tty could catch the clear before the repaint landed, which is the issue's
-        // "one read came back completely empty". Nothing a child update draws is a stray write, so
-        // there is nothing for this frame's erase to fix — #440's guarantee is carried by the
-        // ordinary idle redraw (a keystroke, a turn event), which still erases.
+        // "one read came back completely empty".
+        //
+        // #440 (reopened): dropping the erase on child frames was right about the FLAPPING and
+        // wrong about the guarantee. A child-update frame has nothing to erase that the previous
+        // frame did not, but a stray write from outside the renderer corrupts cells the diff
+        // believes are correct — and an idle lead never draws a non-child frame while its children
+        // run, so nothing repainted those cells for the whole run. That is the reported state. So
+        // the erase is CAPPED BY A CADENCE, not dropped: consecutive child frames keep the diff,
+        // and a child frame at least `ERASE_CADENCE` after the last erase takes the full clear.
+        // A stray fragment then cannot outlive ~1 s even on a busy child, and clears are rare
+        // enough (≤1/s) that the pane does not flap.
         let child_frame = std::mem::take(&mut *self.child_frame.lock().unwrap());
-        let erase = working.is_none() && !child_frame;
+        // A child frame erases only once the cadence has elapsed. `None` (nothing erased yet) is
+        // NOT an idle lead's normal state — `new` paints through `draw` — so it is treated as
+        // "cadence expired" rather than special-cased: the frame that follows a panic-recovered
+        // renderer is better off erasing than relying on a stale screen.
+        let cadence_expired = {
+            let last_erase = self.last_erase.lock().unwrap();
+            match *last_erase {
+                None => true,
+                Some(at) => at.elapsed() >= Self::ERASE_CADENCE,
+            }
+        };
+        let erase = working.is_none() && (!child_frame || cadence_expired);
+        if erase {
+            *self.last_erase.lock().unwrap() = Some(Instant::now());
+        }
         let deferred_erase = erase && self.idle_erase.is_some();
         if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
             writer.begin();
@@ -6935,13 +7008,20 @@ mod tests {
         );
     }
 
-    /// #472 frame guard: a child update must never fully CLEAR the surface.
+    /// #472 / #440 frame guard: CONSECUTIVE child updates keep the diff, and the CADENCE bounds the
+    /// exception.
     ///
     /// The idle erase (#440) repaints every cell so a write from outside the renderer cannot
     /// outlive a frame. But an idle lead is idle for the whole life of its children, so every
     /// child event satisfied that condition and erased — and a reader sampling the tty can catch
     /// the clear before the repaint lands, which is the issue's "one read came back completely
-    /// empty". A child frame now keeps the diff, so the erase counter must not move for one.
+    /// empty". #472 answered that by never erasing on a child frame, which is exactly what reopened
+    /// #440: nothing repainted a stray write for the whole run of a child.
+    ///
+    /// The landed bargain, asserted here in both directions:
+    ///   * a burst of child frames INSIDE the cadence does not clear (the flapping fix), and
+    ///   * a child frame AFTER the cadence elapsed DOES clear (the #440 guarantee, bounded in time
+    ///     rather than dropped).
     #[tokio::test]
     async fn a_child_update_never_fully_clears_the_frame() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
@@ -6955,6 +7035,11 @@ mod tests {
         // The lead's turn settles, so the renderer is IDLE — the exact state in the issue's
         // screenshot, where the children outlive the turn that spawned them.
         ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+
+        // (1) INSIDE the cadence: eight child frames in a row must not clear. Pin the clock as if
+        // an ordinary idle redraw had just erased, so the burst is provably inside one interval —
+        // no sleep, and no dependence on how fast the loop above ran.
+        ui.backdate_last_erase(Duration::ZERO);
         let before = ui.idle_erases();
         for n in 0..8 {
             ui.emit(UiEvent::AgentToolCall {
@@ -6968,16 +7053,36 @@ mod tests {
         assert_eq!(
             ui.idle_erases(),
             before,
-            "a child update erased the whole surface — that is the intermittent blank frame"
+            "a burst of consecutive child updates erased the surface — that is the flapping and \
+             the intermittent blank frame (#472)"
         );
-        // #440 still holds: an ordinary idle redraw (not a child update) DOES erase.
+
+        // (2) PAST the cadence: the next child frame must clear. Without this the guard would pin
+        // #472's answer and leave #440's hole open — a stray write surviving for the whole run of a
+        // child.
+        ui.backdate_last_erase(TuiUi::<TestBackend>::ERASE_CADENCE + Duration::from_millis(50));
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child-late".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "step late"}),
+        })
+        .await;
+        assert!(
+            ui.idle_erases() > before,
+            "no child frame erased after the erase cadence elapsed: a stray write could then \
+             outlive the entire run of a child (#440)"
+        );
+
+        // (3) #440 still holds for an ordinary idle redraw (not a child update): it DOES erase.
+        let after_child = ui.idle_erases();
         ui.emit(UiEvent::Notice {
             level: crate::NoticeLevel::Info,
             message: "a stray write would be erased by this frame".into(),
         })
         .await;
         assert!(
-            ui.idle_erases() > before,
+            ui.idle_erases() > after_child,
             "an idle, non-child redraw must still erase the surface (#440)"
         );
     }
