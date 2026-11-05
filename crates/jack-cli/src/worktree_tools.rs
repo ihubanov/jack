@@ -125,6 +125,10 @@ pub struct EnterWorktreeTool {
     /// Called with the new root and a one-line message after the switch, so the operator SEES
     /// where the session went (the `-w, --worktree` rule). Display-only: never a decision.
     announce: Option<Announce>,
+    /// #492: the session's readable-scope cell. A checkout this session entered is its own, so
+    /// the tool widens the read gate to it (and to the origin it came from) on success. `None`
+    /// in a host that owns no scope cell; the checkout is still grown and re-rooted.
+    scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 impl EnterWorktreeTool {
@@ -135,6 +139,7 @@ impl EnterWorktreeTool {
             session,
             cwd: None,
             announce: None,
+            scope: None,
         }
     }
 
@@ -143,6 +148,13 @@ impl EnterWorktreeTool {
     pub fn with_cwd(mut self, cwd: Arc<Mutex<PathBuf>>, announce: Option<Announce>) -> Self {
         self.cwd = Some(cwd);
         self.announce = announce;
+        self
+    }
+
+    /// Widen the session's readable scope to a successful entry's root (#492).
+    #[must_use]
+    pub fn with_scope(mut self, scope: Arc<Mutex<Vec<PathBuf>>>) -> Self {
+        self.scope = Some(scope);
         self
     }
 }
@@ -239,6 +251,13 @@ impl Tool for EnterWorktreeTool {
         }
         *self.session.origin() = Some(origin.clone());
 
+        // #492: the checkout just grown is this session's, so later `Read`/`Grep`/`Glob` — and
+        // the `Edit`/`Write` that only need a read the ledger accepted — reach it without
+        // `--add-dir`. The origin joins as well: a session launched in a worktree must keep
+        // reading the tree it came from for the rest of the session.
+        widen_scope(&self.scope, &path);
+        widen_scope(&self.scope, &origin);
+
         // Re-root the live session: the runner reads this cell for every later tool call, so the
         // switch is one write rather than a second wiring. A host with no cell (tests) still gets
         // the checkout in the state and the result below.
@@ -266,6 +285,9 @@ pub struct ExitWorktreeTool {
     session: Arc<WorktreeSession>,
     cwd: Option<Arc<Mutex<PathBuf>>>,
     announce: Option<Announce>,
+    /// #492: the session's readable-scope cell. Leaving a checkout always restores the origin,
+    /// which must stay readable even when the session's own checkout is removed.
+    scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
 }
 
 impl ExitWorktreeTool {
@@ -276,6 +298,7 @@ impl ExitWorktreeTool {
             session,
             cwd: None,
             announce: None,
+            scope: None,
         }
     }
 
@@ -287,8 +310,18 @@ impl ExitWorktreeTool {
         self
     }
 
+    /// Widen the session's readable scope to the restored origin (#492).
+    #[must_use]
+    pub fn with_scope(mut self, scope: Arc<Mutex<Vec<PathBuf>>>) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     /// Point the live session back at `root` and say so, if this host has a cwd cell.
     fn restore(&self, root: &Path) {
+        // #492: the restored origin is where the session now runs, so it must stay in scope
+        // regardless of what happened to the checkout it just left.
+        widen_scope(&self.scope, root);
         if let Some(cell) = &self.cwd {
             *cell.lock().unwrap_or_else(PoisonError::into_inner) = root.to_path_buf();
         }
@@ -458,6 +491,22 @@ impl Tool for ExitWorktreeTool {
              again to create a fresh worktree.",
             origin.display()
         ))
+    }
+}
+
+/// Add `root` to the session's readable-scope cell, deduplicated by canonical path (#492).
+///
+/// A host with no cell (tests, a `--dump-tools` style host) still grows and re-roots the
+/// checkout; only the widening is skipped, because there is no scope to widen.
+fn widen_scope(scope: &Option<Arc<Mutex<Vec<PathBuf>>>>, root: &Path) {
+    let Some(cell) = scope else {
+        return;
+    };
+    let mut roots = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !roots.iter().any(|seen| canonical(seen) == canonical(root)) {
+        roots.push(root.to_path_buf());
     }
 }
 

@@ -627,6 +627,90 @@ mod tests {
         assert_eq!(json["reason"], "outside workspace");
     }
 
+    /// #492: the widening the caller actually supplies is the repository's worktree family. A
+    /// sibling WORKTREE root in `allowed_roots` is readable, while a plain sibling directory that
+    /// is not a checkout stays refused — scope widens to one repository, never to the filesystem.
+    ///
+    /// A real `git worktree` (not merely another directory) is grown on purpose: the gate's job
+    /// is to admit the checkout a lane was given, and the lane workflow depends on the pair
+    /// (`workspace_root` = primary/one task tree, `allowed_roots` = the sibling task tree).
+    #[test]
+    fn sibling_worktree_in_scope_but_plain_sibling_stays_refused() {
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let ws = tmp.join(format!("jack-492-scope-ws-{pid}"));
+        let lane = tmp.join(format!("jack-492-scope-lane-{pid}"));
+        let plain = tmp.join(format!("jack-492-scope-plain-{pid}"));
+        for d in [&ws, &lane, &plain] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args([
+                    "-c",
+                    "user.email=jack@example.invalid",
+                    "-c",
+                    "user.name=jack",
+                ])
+                .args(args)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        };
+        assert!(git(&["init", "--quiet"]), "git init");
+        std::fs::write(ws.join("base.txt"), "base\n").unwrap();
+        assert!(git(&["add", "base.txt"]), "git add");
+        assert!(git(&["commit", "--quiet", "-m", "seed"]), "git commit");
+        assert!(
+            git(&[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "lane",
+                lane.to_str().unwrap()
+            ]),
+            "git worktree add"
+        );
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let f_ws = ws.join("plan.md");
+        let f_lane = lane.join("lane.md");
+        let f_plain = plain.join("secret.md");
+        for f in [&f_ws, &f_lane, &f_plain] {
+            std::fs::write(f, "x\n").unwrap();
+        }
+
+        // Rooted at the primary checkout; `lane` is the sibling checkout a lane workflow edits,
+        // supplied exactly as `jack-cli`'s `worktree_family` supplies it.
+        let ctx = ToolContext {
+            workspace_root: ws.clone(),
+            cwd: ws.clone(),
+            call_id: "c".into(),
+            allowed_roots: vec![lane.clone()],
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+        };
+        assert!(ctx.permits_read(&f_ws), "the primary checkout is in scope");
+        assert!(
+            ctx.permits_read(&f_lane),
+            "a sibling worktree root widens the read scope"
+        );
+        assert!(
+            !ctx.permits_read(&f_plain),
+            "a plain sibling directory is NOT a checkout and stays refused"
+        );
+
+        for d in [&ws, &lane, &plain] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// The scope gate: a path is readable when it is inside the workspace root OR any
     /// `--add-dir` root, and NOT otherwise. Two distinct absolute trees (a worktree and a
     /// sibling main tree) exercise the real case the flag exists for.
