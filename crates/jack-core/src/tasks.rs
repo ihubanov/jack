@@ -1243,11 +1243,29 @@ impl TaskRegistry {
     /// terminal transition lands — the same instant its report is delivered.
     #[must_use]
     pub fn running_background(&self) -> usize {
+        self.live_background().len()
+    }
+
+    /// #295 gap 2b: the live **detached** children themselves, in registration order — the rows a
+    /// full-frame background-task list draws.
+    ///
+    /// [`Self::running_background`] counts exactly this list, so the figure on the status row and
+    /// the list behind it can never disagree: both read the one filter here. The identity carried
+    /// per entry is the registry's own ([`TaskEntry::label`], [`TaskEntry::activity`], the status,
+    /// the elapsed time) — a renderer that must not depend on this crate is handed plain rows by
+    /// the driver.
+    ///
+    /// Live is the same predicate the count uses: Running, Stalled, or Settled. A finished job
+    /// stops being listed the moment its terminal transition lands — the same instant its report
+    /// is delivered.
+    #[must_use]
+    pub fn live_background(&self) -> Vec<TaskEntry> {
         self.entries
             .lock_ok()
             .iter()
             .filter(|entry| entry.background && entry.status.is_live())
-            .count()
+            .cloned()
+            .collect()
     }
 
     /// How many children were ever registered.
@@ -1559,6 +1577,48 @@ mod tests {
             registry.running_background(),
             1,
             "settled is still live — the report has not landed yet"
+        );
+    }
+
+    /// #295 gap 2b: the list a full-frame background-task view draws is the SAME set the status
+    /// row counts — one filter, so the figure and the rows behind it cannot disagree. The rows
+    /// carry the identity the panel shows (label, activity, status), not only a count.
+    #[test]
+    fn live_background_lists_exactly_what_the_count_counts() {
+        let registry = TaskRegistry::new();
+        assert!(
+            registry.live_background().is_empty(),
+            "an empty session lists nothing"
+        );
+
+        registry.register(entry("fg", "read the spec", false));
+        registry.register(entry("bg1", "watch the pipeline", true));
+        registry.register(entry("bg2", "rerun the gate", true));
+        let rows = registry.live_background();
+        assert_eq!(
+            rows.len(),
+            registry.running_background(),
+            "the list and the count must be the same set"
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["bg1", "bg2"],
+            "a foreground child is not a background row"
+        );
+        // The identity the panel draws, not just an id.
+        assert_eq!(rows[0].label(), "watch the pipeline");
+        assert!(rows[0].background);
+
+        // A terminal transition removes the row from the list at the same instant it leaves the
+        // count — one filter, one instant.
+        registry.finish("bg1", TaskStatus::Completed);
+        let rows = registry.live_background();
+        assert_eq!(rows.len(), 1, "a finished job is no longer listed");
+        assert_eq!(rows[0].id, "bg2");
+        assert_eq!(
+            rows.len(),
+            registry.running_background(),
+            "the list and the count still agree after a finish"
         );
     }
 

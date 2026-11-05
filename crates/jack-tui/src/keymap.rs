@@ -156,6 +156,12 @@ impl Key {
     /// this key instead of being drawn unconditionally. `Ctrl-P` is free: the composer binds no
     /// other `Ctrl-P`, and the raw fall-through in the key reader ignores unbound ctrl letters.
     pub const CTRL_P: Self = Self::ctrl_char('p');
+    /// Ctrl+B — open/close the live background-task list (#295 gap 2b).
+    ///
+    /// Free: no other composer action binds a `Ctrl-B`, it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
+    /// binding it here takes the chord away from nothing.
+    pub const CTRL_B: Self = Self::ctrl_char('b');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -347,6 +353,15 @@ pub enum ComposerKey {
     /// view's key. (The onboarding screen's syntax-theme toggle is a different screen's binding;
     /// [`toggles_theme`] still owns it there.)
     ToggleTaskList,
+    /// `Ctrl-B` — open/close the **background-task list** (#295 gap 2b).
+    ///
+    /// Gap 2 put a count of live detached children on the status row, but the operator could see
+    /// the number and not what it counted. This is that list's key. `Ctrl-B` is unbound elsewhere
+    /// in the composer (no other action claims it, and it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths — those are `InterruptExit` and `ExitIfEmpty`), so it takes the chord from nothing.
+    /// A multiplexer that claims it can be answered with a settings rebind; the hint follows the
+    /// live binding (T-50) rather than naming a hard-coded key.
+    ToggleBackgroundTasks,
 }
 
 impl ComposerKey {
@@ -368,6 +383,9 @@ impl ComposerKey {
             "next-agent" | "next_agent" => Some(Self::NextAgent),
             "prev-agent" | "prev_agent" => Some(Self::PrevAgent),
             "toggle-task-list" | "toggle_task_list" => Some(Self::ToggleTaskList),
+            "toggle-background-tasks" | "toggle_background_tasks" => {
+                Some(Self::ToggleBackgroundTasks)
+            }
             _ => None,
         }
     }
@@ -469,6 +487,9 @@ impl Keymap {
                 (Key::SHIFT_DOWN, ComposerKey::NextAgent),
                 (Key::SHIFT_UP, ComposerKey::PrevAgent),
                 (Key::CTRL_T, ComposerKey::ToggleTaskList),
+                // #295 gap 2b: the live background-task list. One binding in the one table, so the
+                // footer hint is derived from it (T-50) rather than hard-coded.
+                (Key::CTRL_B, ComposerKey::ToggleBackgroundTasks),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -777,6 +798,35 @@ mod tests {
     fn ctrl_t_toggles_the_theme() {
         assert!(toggles_theme(Key::CTRL_T));
         assert!(!toggles_theme(Key::ENTER));
+    }
+
+    /// #295 gap 2b: `ctrl+b` opens the live background-task list. The chord must be FREE — bound
+    /// to exactly this one action — and it must not sit on the `Ctrl-C`/`Ctrl-D` policy paths,
+    /// whose timing and empty-composer conditions belong to the exit/interrupt family.
+    #[test]
+    fn ctrl_b_opens_the_background_task_list() {
+        assert_eq!(
+            composer_key(Key::CTRL_B),
+            Some(ComposerKey::ToggleBackgroundTasks)
+        );
+        assert_eq!(dialog_key(Key::CTRL_B), None, "a dialog never sees it");
+        // The policy paths keep their own actions: binding this one moved nothing.
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        assert_eq!(composer_key(Key::CTRL_D), Some(ComposerKey::ExitIfEmpty));
+        // Exactly one action owns the chord, and the action owns exactly one key.
+        let km = Keymap::defaults();
+        assert_eq!(
+            km.composer_bindings(ComposerKey::ToggleBackgroundTasks),
+            vec![Key::CTRL_B],
+            "one binding in the one table, so the footer hint derives from it (T-50)"
+        );
+        // Parsable as a settings override, under the action name the docs use.
+        assert_eq!(
+            ComposerKey::parse("toggle-background-tasks"),
+            Some(ComposerKey::ToggleBackgroundTasks)
+        );
+        assert_eq!(Key::parse("ctrl+b"), Some(Key::CTRL_B));
+        assert_eq!(Key::CTRL_B.label(), "^B");
     }
 
     /// T-44: `ctrl+o` is the full-screen transcript-scrollback toggle on the composer, and — like

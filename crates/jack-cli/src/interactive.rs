@@ -1007,14 +1007,33 @@ pub async fn run_interactive(
     // callback, so installing a second one here would silently drop the report wake above and
     // completions would stop being delivered. The registry is reached through a `Weak`: holding an
     // `Arc` in its own callback would make the registry own itself and leak the session.
+    // #295 gap 2b: the same wake also carries the live detached children as ROWS, so the count the
+    // status row draws has a list behind it. Same callback again, for the same reason — a second
+    // `on_change` would replace this one and drop both the report wake and the count. The count is
+    // passed as the row count from the ONE registry read, so the figure and the list cannot
+    // disagree even if a child finishes between the two.
     {
         let wake = Arc::clone(&report_wake);
         let tasks_weak = Arc::downgrade(&tasks);
         let count_tx = tree_tx.clone();
         tasks.on_change(move || {
             if let Some(tasks) = tasks_weak.upgrade() {
+                let now = std::time::Instant::now();
+                let live: Vec<jack_tui::BackgroundTaskRow> = tasks
+                    .live_background()
+                    .iter()
+                    .map(|entry| jack_tui::BackgroundTaskRow {
+                        id: entry.id.clone(),
+                        label: entry.label().to_string(),
+                        agent_type: entry.agent_type.clone(),
+                        activity: entry.activity.clone(),
+                        status: entry.status.as_str().to_string(),
+                        elapsed_secs: entry.elapsed_secs(now),
+                    })
+                    .collect();
                 let _ = count_tx.send(UiEvent::BackgroundTasksChanged {
-                    count: tasks.running_background(),
+                    count: live.len(),
+                    rows: live,
                 });
             }
             wake.notify_one();
@@ -1310,6 +1329,9 @@ pub async fn run_interactive(
     // #295 gap 4: the key reader opens/closes the model's live task list.
     let task_list_ui = Arc::clone(&ui);
     let task_list_query = Arc::clone(&ui);
+    // #295 gap 2b: the key reader opens/closes the live background-task list.
+    let background_list_ui = Arc::clone(&ui);
+    let background_list_query = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
@@ -1497,6 +1519,10 @@ pub async fn run_interactive(
         // #295 gap 4: `ctrl+t` opens/closes the model's live task list (renderer-owned).
         move || task_list_ui.toggle_task_list(),
         move || task_list_query.task_list_open(),
+        // #295 gap 2b: `ctrl+b` opens/closes the live background-task list (renderer-owned). A
+        // session with nothing detached ignores the key rather than opening an empty panel.
+        move || background_list_ui.toggle_background_tasks(),
+        move || background_list_query.background_list_open(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -3109,7 +3135,7 @@ impl PermissionEngine for UiEngine {
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -3134,6 +3160,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
     on_agent_detail: A,
     on_task_list: B,
     task_list_open: Q,
+    on_background_list: E,
+    background_list_open: H,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -3154,6 +3182,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
     A: Fn() + Send + 'static,
     B: Fn() + Send + 'static,
     Q: Fn() -> bool + Send + 'static,
+    E: Fn() + Send + 'static,
+    H: Fn() -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -3343,6 +3373,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
                         // pager, the renderer owns the view and the list itself; the reader only
                         // asks it to flip. A session with no `TodoWrite` yet ignores the key.
                         Some(ComposerKey::ToggleTaskList) => on_task_list(),
+                        // #295 gap 2b: `ctrl+b` opens/closes the live background-task list. Like
+                        // the task list, the renderer owns the view and the rows; the reader only
+                        // asks it to flip. A session with nothing detached ignores the key.
+                        Some(ComposerKey::ToggleBackgroundTasks) => on_background_list(),
                         // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.
@@ -3362,6 +3396,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q>(
                         // closes the view the operator is reading instead of aborting a turn
                         // behind it.
                         Some(ComposerKey::Interrupt) if task_list_open() => on_task_list(),
+                        // #295 gap 2b: and the background-task list, for the same reason — it
+                        // replaces the frame, so `esc` closes what the operator is reading.
+                        Some(ComposerKey::Interrupt) if background_list_open() => {
+                            on_background_list();
+                        }
                         // #358: `Esc` leaves block focus before it means anything else — but never
                         // while a turn is streaming, where Esc must still abort (T-08/T-45).
                         Some(ComposerKey::Interrupt)

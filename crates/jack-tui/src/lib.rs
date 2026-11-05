@@ -148,6 +148,31 @@ pub struct RunUsage {
     pub output_tokens: u64,
 }
 
+/// One live detached child, as the background-task view draws it (#295 gap 2b).
+///
+/// A plain row on purpose: this crate is a leaf and must not depend on the task registry's own
+/// entry type. The driver maps its registry entry onto this shape, so the renderer gets the
+/// identity it needs (what the child is doing, what it was asked to do, for how long) without
+/// learning where that identity came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTaskRow {
+    /// The spawn id — the same id `TaskStop`/`TaskOutput` name.
+    pub id: String,
+    /// The short human label: the model's description, else its brief, else the agent type.
+    pub label: String,
+    /// The child's agent type, when one was named (`Explore`, `general-purpose`, …).
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    /// The most recent activity the child reported, rendered for the live view.
+    #[serde(default)]
+    pub activity: String,
+    /// The lifecycle state, in the registry's wire spelling (`running`, `stalled`, `settled`).
+    pub status: String,
+    /// Seconds since the spawn, when the registry recorded a start time.
+    #[serde(default)]
+    pub elapsed_secs: Option<u64>,
+}
+
 /// Severity for [`UiEvent::Notice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,9 +456,17 @@ pub enum UiEvent {
     /// off the lead's turn (`TaskEntry::background`). The renderer cannot derive it from its own
     /// rows: a background shell or subagent draws a start event and then nothing until it reports.
     /// `0` clears the figure, so an ordinary session's row is byte-identical.
+    ///
+    /// #295 gap 2b: it also carries the **rows themselves**, so the count the row draws has a list
+    /// behind it. Both are built from the registry's one filter, so the figure and the list can
+    /// never disagree; `count` stays the authority for the status row, unchanged.
     BackgroundTasksChanged {
         /// Live detached children, session-wide.
         count: usize,
+        /// The same children as rows, in registration order — what the background-task view
+        /// draws. Empty whenever `count` is `0`.
+        #[serde(default)]
+        rows: Vec<BackgroundTaskRow>,
     },
     /// #295 gap 5: how many messages the request just dispatched **folded away** — still on disk,
     /// no longer on the wire. `0` means the request carried the full history and draws nothing.

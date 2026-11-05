@@ -804,6 +804,15 @@ pub struct TuiUi<B: Backend> {
     /// task registry's — the renderer sees a background child's start event and then nothing until
     /// it reports, so it could not derive a live count from its own rows.
     background_tasks: Mutex<usize>,
+    /// #295 gap 2b: the live detached children THEMSELVES, pushed alongside the count by the same
+    /// `BackgroundTasksChanged` event. The count alone told the operator how many were running and
+    /// never what they were; this is the list `ctrl+b` draws. Empty means nothing is detached, which
+    /// suppresses both the key hint and the panel — the dead-key rule (#145/T-50), exactly as the
+    /// task list's own state does (#295 gap 4).
+    background_rows: Mutex<Vec<crate::BackgroundTaskRow>>,
+    /// Whether the background-task list is open (#295 gap 2b). It replaces the frame, like the
+    /// task list and the card pager, rather than overlaying a chat row.
+    background_list_open: Mutex<bool>,
     /// #295 gap 5: how many earlier messages the last **request** folded away — on disk, off the
     /// wire — pushed by the core's `TurnObserver::history_folded` as `HistoryFolded`. `0` draws
     /// nothing, so a session that never folded renders exactly as before. The renderer cannot
@@ -1094,6 +1103,8 @@ impl<B: Backend> TuiUi<B> {
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
             background_tasks: Mutex::new(0),
+            background_rows: Mutex::new(Vec::new()),
+            background_list_open: Mutex::new(false),
             folded_history: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
@@ -3258,6 +3269,37 @@ impl<B: Backend> TuiUi<B> {
         self.tasks.lock().unwrap().len()
     }
 
+    /// Open or close the background-task list (#295 gap 2b).
+    ///
+    /// A no-op when nothing is detached: the key on a session with no live background child would
+    /// open an empty panel, which is the dead-key class this tree bans (#145/T-50). The idle hint
+    /// names the key only when there is a list to open, so the operator is never told about a key
+    /// that does nothing.
+    pub fn toggle_background_tasks(&self) {
+        if self.background_rows.lock().unwrap().is_empty() {
+            return;
+        }
+        {
+            let mut open = self.background_list_open.lock().unwrap();
+            *open = !*open;
+        }
+        self.draw();
+    }
+
+    /// Whether the background-task panel is open (#295 gap 2b) — the key reader routes `Esc`
+    /// through it, so the view the operator is reading closes instead of aborting a turn behind it.
+    #[must_use]
+    pub fn background_list_open(&self) -> bool {
+        *self.background_list_open.lock().unwrap()
+    }
+
+    /// How many live detached children the background-task list holds (#295 gap 2b). `0` means
+    /// "no list", which is what suppresses both the key hint and the panel.
+    #[must_use]
+    pub fn background_task_count(&self) -> usize {
+        self.background_rows.lock().unwrap().len()
+    }
+
     /// Open or close the expand pager for the **last finished** card (#319). The transcript pager
     /// (`ctrl+o`) is a different view: this one is the tool's whole output, and chat never moves.
     pub fn toggle_card_pager(&self) {
@@ -4007,6 +4049,66 @@ impl<B: Backend> TuiUi<B> {
                     return;
                 }
             }
+            // #295 gap 2b: the live background-task list, behind `ctrl+b`. Same full-frame posture
+            // as the task list above — the count on the status row told the operator how many
+            // detached children were running and gave no way to see which ones, so this view
+            // replaces the frame rather than overlaying a chat row the operator is reading.
+            //
+            // Read into locals FIRST (a guard held across the empty branch would deadlock on the
+            // same non-reentrant `Mutex` when it writes the flag back).
+            let background_panel_open = *self.background_list_open.lock().unwrap();
+            if background_panel_open {
+                let rows = self.background_rows.lock().unwrap().clone();
+                if rows.is_empty() {
+                    // Everything finished underneath an open panel: close it rather than leave a
+                    // view of nothing on screen.
+                    *self.background_list_open.lock().unwrap() = false;
+                } else {
+                    let close = self
+                        .keymap
+                        .lock()
+                        .unwrap()
+                        .composer_binding(ComposerKey::ToggleBackgroundTasks)
+                        .map_or_else(String::new, |key| {
+                            format!(" \u{b7} {} to close", key.label())
+                        });
+                    let block = Block::default().borders(Borders::ALL).title(format!(
+                        "background tasks \u{b7} {}{close}",
+                        rows.len()
+                    ));
+                    let body = Paragraph::new(
+                        rows.iter()
+                            .map(|row| {
+                                let (mark, token) = match row.status.as_str() {
+                                    "stalled" => ("\u{26a0}", Token::Warning),
+                                    "settled" => ("\u{25fc}", Token::SpeakerJackDim),
+                                    _ => ("\u{25cf}", Token::SpeakerJack),
+                                };
+                                Line::from(vec![
+                                    Span::styled(
+                                        format!("{mark} "),
+                                        Style::default().fg(theme.resolve(token)),
+                                    ),
+                                    Span::styled(
+                                        row.label.clone(),
+                                        Style::default().fg(theme.resolve(Token::StatusText)),
+                                    ),
+                                    Span::styled(
+                                        row_detail(row),
+                                        Style::default().fg(theme.resolve(Token::DimDetail)),
+                                    ),
+                                ])
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .block(block);
+                    f.render_widget(body, f.area());
+                    // Like the pager and the task list: the frame holds no agent rows now, so a
+                    // stale click target from the previous frame must not steal a press.
+                    *self.agent_hit_rows.lock().unwrap() = Vec::new();
+                    return;
+                }
+            }
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
@@ -4471,6 +4573,17 @@ impl<B: Backend> TuiUi<B> {
                             let bound = keymap.composer_binding(ComposerKey::ToggleTaskList);
                             if let Some(key) = bound {
                                 hints.push_str(&format!(" \u{b7} {} tasks", key.label()));
+                            }
+                        }
+                        // #295 gap 2b: and name the background-task key only when something is
+                        // actually detached. Same rule as above — a session with nothing in the
+                        // background must render exactly the footer it rendered before this
+                        // change, and must never advertise a key that opens nothing.
+                        if self.background_task_count() > 0 {
+                            let bound =
+                                keymap.composer_binding(ComposerKey::ToggleBackgroundTasks);
+                            if let Some(key) = bound {
+                                hints.push_str(&format!(" \u{b7} {} bg", key.label()));
                             }
                         }
                         drop(keymap);
@@ -5085,6 +5198,44 @@ fn folded_history_label(older: usize) -> String {
     // separates the count from where the messages went, and both halves matter — "kept on disk"
     // says nothing was lost, "folded on the wire" says the model is not seeing it.
     format!(" \u{b7} {older} earlier messages \u{2014} kept on disk, folded on the wire")
+}
+
+/// #295 gap 2b: the dim detail drawn after one background-task row's label — the agent type when
+/// one was named, the child's own last activity, its state, and how long it has been running.
+///
+/// Every field is optional in the event, so each half is appended only when it has something to
+/// say: a row is never padded with an empty ` · ` placeholder.
+fn row_detail(row: &crate::BackgroundTaskRow) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(kind) = row.agent_type.as_deref().filter(|k| !k.trim().is_empty()) {
+        parts.push(kind.to_string());
+    }
+    let activity = row.activity.trim();
+    if !activity.is_empty() {
+        parts.push(activity.to_string());
+    }
+    if !row.status.is_empty() {
+        parts.push(row.status.clone());
+    }
+    if let Some(secs) = row.elapsed_secs {
+        parts.push(row_elapsed(secs));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(" \u{b7} {}", parts.join(" \u{b7} "))
+}
+
+/// A background row's age, in the same compact form the agent tree uses (`42s`, `3m12s`).
+fn row_elapsed(secs: u64) -> String {
+    let (hours, minutes, seconds) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// The timestamp in Jack's header: `HH:MM:SSZ` in UTC, or `pinned` verbatim when a capture
@@ -6169,8 +6320,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             }
             // #295 gap 2: the session's live detached-children count. Same shape as the monitors
             // arm above — the registry owns the number, this only stores what the runner pushed.
-            UiEvent::BackgroundTasksChanged { count } => {
+            UiEvent::BackgroundTasksChanged { count, rows } => {
                 *self.background_tasks.lock().unwrap() = count;
+                // #295 gap 2b: the rows arrive on the SAME event as the count, from the same
+                // registry read, so the figure and the list behind `ctrl+b` cannot drift apart.
+                // A push with nothing live closes an open panel rather than leaving a view of
+                // nothing on screen (the task list does the same when its list empties).
+                let empty = rows.is_empty();
+                *self.background_rows.lock().unwrap() = rows;
+                if empty {
+                    *self.background_list_open.lock().unwrap() = false;
+                }
             }
             // #295 gap 5: how much history the last request left off the wire. Stored, like the
             // two counts above — the header draws it on the next paint.
@@ -6252,6 +6412,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::Key;
     use ratatui::backend::TestBackend;
 
     /// A buffer as text (one string per row, no trailing spaces trimmed).
@@ -8916,7 +9077,11 @@ mod tests {
         );
 
         // Two live detached children: the count is named on the working row.
-        ui.emit(UiEvent::BackgroundTasksChanged { count: 2 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 2,
+            rows: Vec::new(),
+        })
+        .await;
         let two = painted(&ui);
         let row = two
             .lines()
@@ -8929,7 +9094,11 @@ mod tests {
         let row_two = row.to_string();
 
         // One reads singular, not `1 background tasks`.
-        ui.emit(UiEvent::BackgroundTasksChanged { count: 1 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: Vec::new(),
+        })
+        .await;
         let one = painted(&ui);
         let row = one
             .lines()
@@ -8945,7 +9114,11 @@ mod tests {
         );
 
         // The last child finishing clears the figure — the row must go back to how it was.
-        ui.emit(UiEvent::BackgroundTasksChanged { count: 0 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
         let cleared = painted(&ui);
         let row = cleared
             .lines()
@@ -11111,6 +11284,189 @@ mod tests {
         assert!(
             !text.contains("CHAT_ROW_UNDER_THE_PANEL"),
             "the task list must own the frame, not overlay the chat (#295 gap 4):\n{text}"
+        );
+    }
+
+    /// One live detached child, as the runner's `on_change` callback would map it.
+    fn bg_row(id: &str, label: &str, activity: &str) -> crate::BackgroundTaskRow {
+        crate::BackgroundTaskRow {
+            id: id.into(),
+            label: label.into(),
+            agent_type: Some("general-purpose".into()),
+            activity: activity.into(),
+            status: "running".into(),
+            elapsed_secs: Some(12),
+        }
+    }
+
+    /// #295 gap 2b: the count on the status row now has a list behind it — `ctrl+b` opens the live
+    /// detached children full-frame, and a session with nothing detached draws no key and no panel.
+    ///
+    /// All four halves are load-bearing:
+    /// (i) silence at zero — no hint, no panel, and the key is a no-op, because an empty panel is
+    ///     the dead-key class the status row bans (#145/T-50) and an ordinary session's frame must
+    ///     stay byte-identical;
+    /// (ii) the panel names the live children (label, activity, state, age), so the operator can
+    ///     see WHAT the number counted, not only how many;
+    /// (iii) it replaces the frame rather than overlaying a chat row the operator is reading;
+    /// (iv) a session that never had a background child draws no key at all — the gap-2 footer is
+    ///     unchanged.
+    #[tokio::test]
+    async fn the_background_task_list_names_what_the_count_counts() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "CHAT_ROW_BEHIND_THE_BG_PANEL".into(),
+        })
+        .await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        assert!(
+            frame(&ui).contains("CHAT_ROW_BEHIND_THE_BG_PANEL"),
+            "precondition: the chat row must be on screen first"
+        );
+
+        // (i) silence at zero: no hint, no panel, and the key must be a no-op.
+        assert_eq!(
+            ui.background_task_count(),
+            0,
+            "a fresh session has no detached children"
+        );
+        let none = frame(&ui);
+        assert!(
+            !none.contains("^B bg"),
+            "the footer must not advertise a list with nothing in it (#295 gap 2b):\n{none}"
+        );
+        assert!(
+            !none.contains("background tasks"),
+            "no panel may be drawn at zero (#295 gap 2b):\n{none}"
+        );
+        ui.toggle_background_tasks();
+        assert!(
+            !ui.background_list_open(),
+            "ctrl+b opened an empty background-task list"
+        );
+        assert!(
+            !frame(&ui).contains("background tasks"),
+            "ctrl+b painted a panel with nothing in it (#295 gap 2b)"
+        );
+
+        // Two live detached children land on the SAME event as the count.
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 2,
+            rows: vec![
+                bg_row("bg1", "BG_ROW_WATCH", "Read crates/jack-core/src/tasks.rs"),
+                bg_row("bg2", "BG_ROW_AUDIT", "Bash cargo metadata"),
+            ],
+        })
+        .await;
+        assert_eq!(ui.background_task_count(), 2, "the rows were not stored");
+        // (iv)/(ii): the footer names the key now that there IS a list, sourced from the table.
+        let hinted = frame(&ui);
+        assert!(
+            hinted.contains("^B bg"),
+            "the footer did not name the background-task key once rows exist:\n{hinted}"
+        );
+        assert!(
+            !hinted.contains("BG_ROW_WATCH"),
+            "the list must not draw itself without ctrl+b:\n{hinted}"
+        );
+
+        ui.toggle_background_tasks();
+        assert!(ui.background_list_open(), "ctrl+b did not open the list");
+        let text = frame(&ui);
+        // (ii) the panel names the live children — the identity, not just the figure.
+        for marker in [
+            "BG_ROW_WATCH",
+            "BG_ROW_AUDIT",
+            "Read crates/jack-core/src/tasks.rs",
+            "2",
+        ] {
+            assert!(
+                text.contains(marker),
+                "the open background list is missing {marker} (#295 gap 2b):\n{text}"
+            );
+        }
+        // (iii) replace, not overlay: the chat row is gone while the panel is up.
+        assert!(
+            !text.contains("CHAT_ROW_BEHIND_THE_BG_PANEL"),
+            "the background list must own the frame, not overlay the chat (#295 gap 2b):\n{text}"
+        );
+
+        // A child finishing updates the list; the last one clears it and closes the panel rather
+        // than leaving a view of nothing on screen.
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![bg_row("bg2", "BG_ROW_AUDIT", "Bash cargo metadata")],
+        })
+        .await;
+        let one = frame(&ui);
+        assert!(
+            one.contains("BG_ROW_AUDIT"),
+            "the remaining child must still be listed:\n{one}"
+        );
+        assert!(
+            !one.contains("BG_ROW_WATCH"),
+            "a finished child must leave the list:\n{one}"
+        );
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
+        assert!(
+            !ui.background_list_open(),
+            "the panel must close when the last child finishes"
+        );
+        let cleared = frame(&ui);
+        assert!(
+            !cleared.contains("BG_ROW_AUDIT"),
+            "the list must be empty once nothing is detached:\n{cleared}"
+        );
+        assert!(
+            !cleared.contains("^B bg"),
+            "the footer must stop advertising the key at zero:\n{cleared}"
+        );
+        assert!(
+            cleared.contains("CHAT_ROW_BEHIND_THE_BG_PANEL"),
+            "closing the panel must return the frame to the conversation:\n{cleared}"
+        );
+
+        // Witness for the CI trace (libtest hides prints for a PASSING test).
+        witness(&format!(
+            "WITNESS #295-gap2b: open_panel={:?}",
+            text.lines()
+                .find(|line| line.contains("background tasks"))
+                .unwrap_or("")
+        ));
+    }
+
+    /// #295 gap 2b: the key is advertised from the LIVE table, so a rebound action is named under
+    /// its new key and an unbound one drops the hint — the T-50 rule the task list already follows.
+    #[tokio::test]
+    async fn the_background_hint_follows_a_rebound_key() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        let mut rebound = crate::keymap::Keymap::defaults();
+        rebound.bind_composer(
+            ComposerKey::ToggleBackgroundTasks,
+            Key::parse("ctrl+n").expect("ctrl+n"),
+        );
+        ui.set_keymap(rebound);
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![bg_row("bg1", "BG_ROW_REBOUND", "idle")],
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("^N bg"),
+            "the hint must name the LIVE binding, not a hard-coded ^B (T-50):\n{text}"
+        );
+        assert!(
+            !text.contains("^B bg"),
+            "the old key must not be advertised after a rebind:\n{text}"
         );
     }
 }
