@@ -25,10 +25,10 @@
 //! It registers nothing on [`TaskRegistry`]. `StopWorker` stops a *worker* by setting a token its
 //! agent polls at loop boundaries, and a monitor is a detached shell that never polls one — an
 //! entry here would show a row that the stop key cannot stop. It would also make `-p`'s end-of-run
-//! wait (`relay_background`, which loops while `TaskRegistry::running() > 0` under an unbounded
-//! default deadline) hold the process open for the script's whole life, up to `timeoutSeconds`.
-//! A monitor is bounded by [`MonitorTool`]'s own `timeoutSeconds`, which is the control the
-//! capture documents.
+//! wait (the inline loop in `crates/jack-cli/src/turn.rs`, which turns over while
+//! `TaskRegistry::running() > 0`) hold the process open for the script's whole life, up to
+//! `timeoutSeconds`. A monitor is bounded by [`MonitorTool`]'s own `timeoutSeconds`, which is the
+//! control the capture documents.
 //!
 //! ## The pending count (#467)
 //!
@@ -131,8 +131,9 @@ fn render(job_description: &str, event: &MonitorEvent) -> String {
 pub struct MonitorRelay {
     dir: PathBuf,
     reports: NotificationChannel,
-    /// The driver's own waker, fired after each deposit. `None` means the driver polls (or relays
-    /// only when its turn settles), so there is nothing to wake.
+    /// The driver's own waker, fired after each deposit. Both live launches pass one, so a deposit
+    /// wakes its wait instead of waiting for a prompt; `None` is a test or embedder shape, and the
+    /// window is still deposited.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// #467: what this session is still watching, so a driver whose predicate is otherwise "nothing
     /// is running" can see a live monitor. Counted here, not registered on `TaskRegistry`.
@@ -163,8 +164,9 @@ impl MonitorRelay {
     /// A sink writing this session's logs under `config_home` and relaying onto `reports`.
     ///
     /// `wake` is the driver's own waker (`TaskRegistry::on_change`'s callback, or the interactive
-    /// loop's `Notify`); pass `None` where the driver lets its turn settle before relaying, as `-p`
-    /// does. See the module docs for why this is not a registry entry.
+    /// loop's `Notify`). Both live launches pass a real one — `-p` through [`Self::new_counting`],
+    /// which also shares the pending count — so `None` is only for a test or an embedder that
+    /// drains the channel on its own. See the module docs for why this is not a registry entry.
     #[must_use]
     pub fn new(
         config_home: &std::path::Path,

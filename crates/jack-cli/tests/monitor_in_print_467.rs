@@ -34,6 +34,25 @@ const RELAY_ANSWER: &str = "RELAYED-467: the watch ended.";
 /// output does, so "the body carries `SHELL_OUTPUT`" can only mean the output was relayed.
 const SCRIPT: &str = "sleep 3; echo MONITOR-$(printf DONE)-467";
 
+/// The mid-stream gate's watch: a line printed at once, then a long wait, then another line.
+const MIDSTREAM_DESC: &str = "watch for the early line";
+/// The first line, printed while the watch is still running. The lead must be woken by THIS.
+const EARLY_LINE: &str = "EARLY-467";
+/// The last line, printed just before the script exits.
+const LATE_LINE: &str = "LATE-467";
+/// A script that prints early and outlives a sample interval, so a WINDOW exists before the exit.
+///
+/// The existing `SCRIPT` cannot prove a mid-stream wake: its `sleep 3` is shorter than
+/// `SAMPLE_INTERVAL` (5 s, `jack-tools/src/monitor.rs:62`), so the only window it ever emits is the
+/// terminal residue — a run can pass that gate without the lead ever being woken while the watch
+/// was live. Here the first sample lands at ~5 s with the script still running, and the exit at
+/// ~12 s is seen by the sample at ~15 s, which keeps the two a full interval apart.
+///
+/// Both sentinels are assembled at run time (`$(printf …)`) for the same reason `SCRIPT` does it:
+/// every request echoes the `tool_use` input, so a command that spelled the line would satisfy the
+/// predicate from the DISPATCH request and grade the wrong turn.
+const MIDSTREAM_SCRIPT: &str = "echo EARLY-$(printf 467); sleep 12; echo LATE-$(printf 467)";
+
 fn text_turn(reply: &str) -> String {
     let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
     format!(
@@ -52,10 +71,10 @@ fn text_turn(reply: &str) -> String {
     )
 }
 
-fn monitor_turn() -> String {
+fn monitor_turn(script: &'static str, description: &'static str) -> String {
     let input = serde_json::json!({
-        "description": "wait for the held script",
-        "command": SCRIPT,
+        "description": description,
+        "command": script,
         "timeoutSeconds": 60,
     })
     .to_string();
@@ -105,7 +124,7 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
 type LeadLog = Arc<Mutex<Vec<String>>>;
 
 /// Serve the scripted gateway on loopback, recording each LEAD request body in order.
-fn serve_gateway() -> (String, LeadLog) {
+fn serve_gateway(script: &'static str, description: &'static str) -> (String, LeadLog) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let leads: LeadLog = Arc::new(Mutex::new(Vec::new()));
@@ -127,7 +146,7 @@ fn serve_gateway() -> (String, LeadLog) {
                     rows.len() - 1
                 };
                 let body_sse = match index {
-                    0 => monitor_turn(),
+                    0 => monitor_turn(script, description),
                     1 => text_turn(FIRST_ANSWER),
                     _ => text_turn(RELAY_ANSWER),
                 };
@@ -159,31 +178,39 @@ fn scratch_home(label: &str) -> std::path::PathBuf {
     home
 }
 
-#[test]
-fn a_monitor_armed_in_print_holds_the_run_open_until_the_watch_ends() {
-    let (base_url, leads) = serve_gateway();
-    let home = scratch_home("single");
-
-    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+/// Run one `-p` turn against the scripted gateway, in `home`, with the given prompt.
+///
+/// Shared by both gates so neither can drift: the mid-stream gate is only meaningful if it launches
+/// `-p` exactly as the hold-open gate does.
+fn run_print_stub(base_url: &str, home: &std::path::Path, prompt: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
             "--print",
-            "wait for the held script",
+            prompt,
             "--permission-mode",
             "bypassPermissions",
             "--model",
             "stub-lead-467",
         ])
-        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_BASE_URL", base_url)
         // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
-        .env("JACK_CONFIG_DIR", &home)
-        .env("HOME", &home)
-        .current_dir(&home)
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run jack --print");
+        .expect("run jack --print")
+}
+
+#[test]
+fn a_monitor_armed_in_print_holds_the_run_open_until_the_watch_ends() {
+    let (base_url, leads) = serve_gateway(SCRIPT, "wait for the held script");
+    let home = scratch_home("single");
+
+    let out = run_print_stub(&base_url, &home, "wait for the held script");
 
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -224,5 +251,101 @@ fn a_monitor_armed_in_print_holds_the_run_open_until_the_watch_ends() {
         relay_body.contains("finished"),
         "the relayed report does not state that the watch ended, so only a mid-stream window \
          reached the lead\nbody: {relay_body}"
+    );
+}
+
+/// #467, second half: the lead is woken by the watch's **line**, while the watch is still running.
+///
+/// The gate above proves the run HOLDS until the watch ends, but its script exits before the first
+/// sample, so it can only ever observe the terminal residue — it passes even if nothing woke the
+/// lead mid-stream. This one is the discriminator. It drives a watch that prints early and then
+/// outlives a sample interval, and grades the recorded lead requests on one property: the request
+/// carrying the early line must NOT be the last one, and must not yet say the watch ended. That
+/// combination is only reachable if a window was deposited and the wait was woken with the script
+/// still alive.
+#[test]
+fn a_monitor_armed_in_print_is_woken_by_its_line_mid_stream() {
+    // The sentinel must not appear in the command text every request echoes back, or the
+    // `tool_use` input would satisfy the predicate from the DISPATCH turn.
+    assert!(
+        !MIDSTREAM_SCRIPT.contains(EARLY_LINE) && !MIDSTREAM_SCRIPT.contains(LATE_LINE),
+        "the script text must not contain its own sentinels: {MIDSTREAM_SCRIPT}"
+    );
+
+    let (base_url, leads) = serve_gateway(MIDSTREAM_SCRIPT, MIDSTREAM_DESC);
+    // A distinct label: both tests run in one binary, concurrently.
+    let home = scratch_home("midstream");
+
+    let out = run_print_stub(&base_url, &home, "watch for the early line");
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        out.status.success(),
+        "jack exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        out.status
+    );
+
+    let rows = leads.lock().unwrap().clone();
+    assert!(
+        stdout.contains(RELAY_ANSWER),
+        "the run did not end on the relay's answer, so no monitor report was folded\n\
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // (a) The lead was woken mid-stream. `output` (not `finished`) is the spelling `render()` gives a
+    // window with `exit: None`; the whole prefix is pinned because `render()` also writes
+    // `full output: <path>`.
+    let first = rows.iter().position(|body| body.contains(EARLY_LINE));
+    let first = first.unwrap_or_else(|| {
+        panic!(
+            "no lead request carries the early line ({EARLY_LINE}), so the watch's first line \
+             never reached the lead at all; requests: {}\nstderr: {stderr}",
+            rows.len()
+        )
+    });
+    assert!(
+        first + 1 < rows.len(),
+        "the early line only ever reached the FINAL lead request, so nothing woke the lead while \
+         the watch was live — `-p` waited for the exit and folded one report\n\
+         requests: {}\nstderr: {stderr}",
+        rows.len()
+    );
+    let mid = &rows[first];
+    let window_marker = format!("[monitor \"{MIDSTREAM_DESC}\" output]");
+    let ending_marker = format!("[monitor \"{MIDSTREAM_DESC}\" finished");
+    assert!(
+        mid.contains(&window_marker),
+        "the request carrying the early line does not carry the mid-stream window marker \
+         ({window_marker})\nbody: {mid}"
+    );
+    // Grade the MONITOR's own marker, not a bare `finished`: the system prompt is in every request
+    // body and contains "half-finished" (prompt.rs:433), so a bare needle would never be absent.
+    assert!(
+        !mid.contains(&ending_marker),
+        "the request carrying the early line already states the watch ended, so it is a terminal \
+         report rather than a mid-stream wake\nbody: {mid}"
+    );
+
+    // (b) The terminal event still arrives last and is not swallowed by the window.
+    let last = &rows[rows.len() - 1];
+    let ended_marker = format!("[monitor \"{MIDSTREAM_DESC}\" finished: exit code 0]");
+    assert!(
+        last.contains(&ended_marker),
+        "the final lead request does not state that the watch ended with exit code 0 \
+         ({ended_marker})\nbody: {last}"
+    );
+
+    // (c) The run stayed open across both. The hold-open gate's floor is 3 (dispatch, dispatch
+    // answer, one relay); a mid-stream wake needs a fourth.
+    //
+    // NOT asserted: which request carries `LATE_LINE`. The sampler emits a window and then checks the
+    // exit in the same iteration, so the late line can legitimately coalesce with the ending, and
+    // pinning its index would make this gate flake on scheduling.
+    assert!(
+        rows.len() > 3,
+        "the run made only {} lead request(s), so no separate mid-stream relay happened\n\
+         stdout: {stdout}\nstderr: {stderr}",
+        rows.len()
     );
 }
