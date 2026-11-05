@@ -1036,6 +1036,27 @@ pub fn run_summary(members: &[(String, Duration, bool)]) -> (String, Tone) {
 /// output sink. A bare `Exit code N` line is dropped because the header already names it.
 #[must_use]
 pub fn card_error_preview(message: &str, live: &str, max: usize) -> Vec<String> {
+    error_lines(message, live)
+        .take(max)
+        .map(str::to_string)
+        .collect()
+}
+
+/// How many output lines sit **below** the [`card_error_preview`] window (#360).
+///
+/// The remainder and the preview must be counted from the **same** filtered stream: a preview
+/// drops blank lines and the `Exit code N` line the header already names, so subtracting its
+/// length from the *unfiltered* body counts those dropped lines as hidden when they are not
+/// content at all — a failure whose output is mostly blank padding would advertise lines below
+/// that no expansion can reveal.
+#[must_use]
+pub fn card_error_hidden(message: &str, live: &str, max: usize) -> usize {
+    error_lines(message, live).count().saturating_sub(max)
+}
+
+/// The source and filter both [`card_error_preview`] and [`card_error_hidden`] count from, so the
+/// visible window and the hidden remainder can never disagree about what a line is (#360).
+fn error_lines<'a>(message: &'a str, live: &'a str) -> impl Iterator<Item = &'a str> {
     let source = if live.trim().is_empty() {
         message
     } else {
@@ -1046,9 +1067,6 @@ pub fn card_error_preview(message: &str, live: &str, max: usize) -> Vec<String> 
         .map(str::trim_end)
         .filter(|line| !line.trim().is_empty())
         .filter(|line| !line.trim_start().starts_with("Exit code "))
-        .take(max)
-        .map(str::to_string)
-        .collect()
 }
 
 /// Every line of a finished tool's output, for the expand pager (#319). Uncapped on purpose: the
@@ -1614,6 +1632,35 @@ mod tests {
             1,
             "the header tail counts the MESSAGE, so it cannot name the remainder"
         );
+    }
+
+    /// #360: the remainder counts the SAME filtered stream the preview takes its window from.
+    ///
+    /// Counting `body.len() - preview.len()` subtracts a filtered length from an unfiltered one,
+    /// so every blank line and every `Exit code N` line the preview drops is reported as hidden —
+    /// a number no expansion can reveal. These arms pin the count against the filtered stream.
+    #[test]
+    fn a_failed_card_remainder_counts_only_real_content_lines() {
+        // Pure padding around two content lines: the preview shows both, so nothing is hidden
+        // even though the raw body is five lines long.
+        let padded = "Exit code 1\n\nline a\n\nline b\n";
+        assert_eq!(card_error_preview("Exit code 1", padded, 2).len(), 2);
+        assert_eq!(
+            card_error_hidden("Exit code 1", padded, 2),
+            0,
+            "#360: a dropped blank/exit-code line is not a hidden content line"
+        );
+        // The same shape with real content below the window: 2 visible, 2 hidden.
+        let longer = "Exit code 1\n\none\ntwo\nthree\nfour\n";
+        assert_eq!(card_error_hidden("Exit code 1", longer, 2), 2);
+        assert_eq!(
+            card_error_hidden("Exit code 1", "Exit code 1\n\n", 2),
+            0,
+            "a message with no content hides nothing"
+        );
+        // No live output: the preview falls back to the message, so the count must too.
+        assert_eq!(card_error_hidden("Exit code 1", "   ", 2), 0);
+        assert_eq!(card_error_hidden("Exit code 1\nalpha\nbeta\ngamma", "", 2), 1);
     }
 
     /// #358: a result phrase rides BETWEEN the verdict and the pinned `· N lines` volume, so the

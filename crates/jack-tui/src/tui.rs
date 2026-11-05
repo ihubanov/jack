@@ -3017,11 +3017,12 @@ impl<B: Backend> TuiUi<B> {
         );
         let header = Line::from(Span::styled(header_text, style(tone)));
         // A failure keeps its first error lines visible while collapsed (#336).
-        let error_preview = match outcome {
-            crate::ToolOutcome::Error { message } => {
-                tool_render::card_error_preview(message, &card.full, 2)
-            }
-            _ => Vec::new(),
+        let (error_preview, error_hidden) = match outcome {
+            crate::ToolOutcome::Error { message } => (
+                tool_render::card_error_preview(message, &card.full, 2),
+                tool_render::card_error_hidden(message, &card.full, 2),
+            ),
+            _ => (Vec::new(), 0),
         };
         // #358: the per-row `… +N lines (key to expand)` hint is retired — the expand key is
         // advertised ONCE in the footer ([`Keymap::composer_hints`]), so a column of collapsed
@@ -3038,13 +3039,12 @@ impl<B: Backend> TuiUi<B> {
         let remainder = if error_preview.is_empty() {
             None
         } else {
-            let hidden = body.len().saturating_sub(error_preview.len());
-            (hidden > 0).then(|| {
+            (error_hidden > 0).then(|| {
                 Line::from(Span::styled(
                     format!(
                         "{}{}",
                         tool_render::TOOL_RESULT,
-                        tool_render::card_remainder(hidden)
+                        tool_render::card_remainder(error_hidden)
                     ),
                     style(Tone::Dim),
                 ))
@@ -6997,9 +6997,11 @@ mod tests {
             "only the first error lines stay visible; the rest is behind the hint: \n{text}"
         );
         // #360: the remainder is now NAMED, under the preview, in the collapsed shape where the
-        // truncation happens. One line stays visible and one is hidden, so the row must read
-        // `… +1 lines below`. Read from `body.len() - error_preview.len()` — never from the
-        // header's tail, which counts the outcome MESSAGE (`Exit code 7` = 1).
+        // truncation happens. One content line stays visible and one is hidden, so the row must
+        // read `… +1 lines below`. Read from the SAME filtered stream the preview windows
+        // (`card_error_hidden`) — never from the header's tail, which counts the outcome MESSAGE
+        // (`Exit code 7` = 1), and never by subtracting lengths across the raw body, which would
+        // count the dropped blank and `Exit code` lines as hidden.
         assert!(
             text.contains("\u{2026} +1 lines below"),
             "a failed block must name how many lines it still hides (#360): \n{text}"
@@ -7009,6 +7011,51 @@ mod tests {
             !text.contains("to expand"),
             "a collapsed block no longer repeats the expand key (#358): \n{text}"
         );
+    }
+
+    /// #360: a failure whose raw body is mostly padding advertises NO remainder, because nothing
+    /// the preview hides is missing.
+    ///
+    /// This is the frame-level consequence of counting the filtered stream. The live sink keeps
+    /// the blank lines and the `Exit code N` line the preview drops, so subtracting lengths across
+    /// the two renders `… +4 lines below` for an output that is fully visible — a phantom
+    /// remainder promising lines no expansion can reveal.
+    #[tokio::test]
+    async fn a_padded_failure_advertises_no_remainder() {
+        let ui = TuiUi::new(TestBackend::new(90, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "fail3".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "boom"}),
+        })
+        .await;
+        // Five raw lines, one of them content: the rest is the exit-code line and blank padding.
+        ui.emit(UiEvent::ToolOutputDelta {
+            call_id: "fail3".into(),
+            chunk: "Exit code 1\n\nONLY_CONTENT_LINE\n\n\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "fail3".into(),
+            outcome: crate::ToolOutcome::Error {
+                message: "Exit code 1".into(),
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("ONLY_CONTENT_LINE"),
+            "the one content line stays visible: \n{text}"
+        );
+        assert!(
+            !text.contains("lines below"),
+            "padding must not be counted as hidden output (#360): \n{text}"
+        );
+        witness(&format!(
+            "WITNESS #360: padded failure advertises no remainder: {text:?}"
+        ));
     }
 
     /// #319 snapshot: a failed card's badge names the exit code and is drawn in the error role.
