@@ -267,12 +267,30 @@ struct ChildFactory {
     /// so the lead's existing relay surfaces it without a prompt. The same channel the background
     /// dispatcher reports into (`report_wake` / the interactive idle loop both drain it).
     reports: jack_core::NotificationChannel,
+    /// #491: the session's `Monitor` sink, shared with every child this factory builds.
+    ///
+    /// A child's `default_set()` advertises `Monitor` UNWIRED, so before #491 a spawned child (and
+    /// every child it spawned in turn) refused every `Monitor` call while its lead could arm one.
+    /// The sink is the session's, not the child's: a monitor's output is deposited on the same
+    /// report channel and fires the same waker a background child report does, so the lead wakes
+    /// and acts on it by exactly the route it already drains. `None` is the headless/embedder case
+    /// with no session — there `Monitor` stays unwired and its refusal is logged (#491).
+    monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
 }
 
 impl ChildAgentFactory for ChildFactory {
     fn build(&self, spec: &SubagentSpec) -> Agent {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
+        // #491: replace `default_set`'s UNWIRED `Monitor` with the session's live sink. A child
+        // that arms a Monitor must be woken by it exactly as a background child report wakes its
+        // lead — the sink deposits on the session's report channel and fires the driver's waker.
+        // Registered BEFORE the allowlist removal below, so a read-only type (Explore/Plan/
+        // verification, whose allowlist excludes `Monitor`) still has it removed rather than
+        // regaining an unclassified shell through this route.
+        if let Some(sink) = &self.monitor_sink {
+            set.register(Arc::new(jack_tools::MonitorTool::new(Arc::clone(sink))));
+        }
         let mut allowlist =
             jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);
         // #406: a plugin type's frontmatter `tools:` list (`ToolAllowlist::Only`) is resolved
@@ -729,6 +747,10 @@ pub fn agent_tool_runner(
     // #356: the launch's prohibited-tool decision, threaded to the child factory so a spawned
     // child inherits the session's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
     denied: crate::toolsel::DeniedTools,
+    // #491: the session's `Monitor` sink, so a spawned child can arm a Monitor and be woken by it
+    // through the same report channel/waker its own completion report uses. `None` only where the
+    // caller has no session sink at all.
+    monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
     channel: NotificationChannel,
     // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
     // always arms it, because a seam that is never constructed is the same dead code this issue
@@ -765,6 +787,7 @@ pub fn agent_tool_runner(
         trust,
         facts,
         denied,
+        monitor_sink,
         dynmem,
         plugin_agents,
         verify_judge,
@@ -832,6 +855,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         }
     }
 
@@ -930,6 +955,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -1108,6 +1135,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -1265,6 +1294,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -1436,6 +1467,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -1659,6 +1692,8 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -1807,6 +1842,7 @@ mod tests {
                 plugin_agents: Vec::new(),
                 verify_judge: None,
                 reports: reports.clone(),
+                monitor_sink: None,
             };
             let spec = SubagentSpec {
                 description: "survey the parser".into(),

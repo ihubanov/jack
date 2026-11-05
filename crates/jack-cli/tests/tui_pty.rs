@@ -10741,6 +10741,168 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// #491 — a spawned child shares its session's `Monitor` sink.
+//
+// #431 proves the INTERACTIVE LEAD can arm a Monitor. The other half was broken: every spawned
+// child's tool set is rebuilt from `jack_tools::default_set()`, which carries the UNWIRED
+// `Monitor`, so a child (and every child it spawned in turn) refused with "this session has no
+// background-report sink" while its lead could arm one on the same build. This row drives BOTH
+// halves in one session: the lead arms a watch, then spawns a child that arms its own, and with
+// no further user input the lead is woken by the CHILD's watch output through the same report
+// channel/waker a finished child report uses.
+//
+// Fail-if-unwired: (a) the child's follow-up request would carry the refusal text instead of the
+// armed acknowledgement, and (c) no job log would exist for the child's watch. Both are asserted
+// directly at the gateway seam, not inferred from the grid.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by() {
+    let _serial = pty_lock();
+    let home = private_home("491-child-monitor");
+    // Both scripts print before sleeping past the FIRST 5 s sample, so each delivered event is a
+    // mid-stream window (#431's discriminator) and the two watches are told apart by their own
+    // bytes rather than by a shared marker.
+    let lead_input = serde_json::json!({
+        "command": "echo LEAD-491; sleep 8; echo LEAD-DONE-491",
+        "description": "lead watch",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    let child_input = serde_json::json!({
+        "command": "echo CHILD-491; sleep 8; echo CHILD-DONE-491",
+        "description": "child watch",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "lead-monitor-491",
+                "Monitor",
+                &lead_input,
+            )),
+            // The SECOND lead call spawns the child; `run_in_background` lets the lead's turn end
+            // while the child runs, which is the shape #466/#306 already test.
+            GatewayReply::now(agent_call(
+                "agent-491",
+                "watch the same pipeline",
+                "Arm a Monitor on the pipeline too.",
+                "child-491",
+            )),
+            GatewayReply::now(text_turn_body("Both watches are armed.")),
+            // Relay turns: their request bodies carry the folded windows under test.
+            GatewayReply::now(text_turn_body("Relaying the watch output.")),
+        ],
+        children: vec![(
+            "child-491".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "child-monitor-491",
+                    "Monitor",
+                    &child_input,
+                )),
+                GatewayReply::now(text_turn_body("Child watch armed.")),
+            ],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "watch the pipeline and have your helper watch it too",
+    );
+
+    // Nothing else is typed after this point. Wait until the child has finished its two model
+    // calls AND its monitor's mid-stream window has reached a LEAD request (index 3+; 0..=2 are
+    // the dispatch turn) through the relay, with no user message.
+    let woken = sess.wait_until(|_| {
+        let log = log.lock().unwrap();
+        let child_done = log.child_calls("child-491") >= 2;
+        let relayed_child_window = log
+            .lead
+            .iter()
+            .skip(3)
+            .any(|body| body.to_string().contains("CHILD-491"));
+        child_done && relayed_child_window
+    });
+
+    let (lead_bodies, child_bodies): (Vec<String>, Vec<String>) = {
+        let log = log.lock().unwrap();
+        (
+            log.lead.iter().map(ToString::to_string).collect(),
+            log.children
+                .iter()
+                .filter(|(model, _)| model == "child-491")
+                .map(|(_, body)| body.to_string())
+                .collect(),
+        )
+    };
+
+    // A refusal starts nothing, so a job log per watch (each holding that watch's own bytes) is
+    // the proof both tool calls really ran a shell.
+    let mut all_logs = String::new();
+    let mut log_files = 0usize;
+    for entry in std::fs::read_dir(home.join("monitor"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for file in std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if file.path().extension().is_some_and(|ext| ext == "log") {
+                log_files += 1;
+                all_logs.push_str(&std::fs::read_to_string(file.path()).unwrap_or_default());
+            }
+        }
+    }
+    let grid = sess.grid_text();
+    sess.quit();
+
+    // (a) The child's `Monitor` was ACCEPTED: its follow-up request carries the wired tool's
+    //     acknowledgement. Left unwired, that body carries "no background-report sink" instead.
+    assert!(
+        child_bodies
+            .iter()
+            .skip(1)
+            .any(|body| body.contains("You will be woken with its")),
+        "#491: the spawned child's Monitor call was REFUSED — its tool result does not carry the \
+         armed acknowledgement. child requests:\n{child_bodies:#?}\ngrid:\n{grid}"
+    );
+    assert!(
+        child_bodies
+            .iter()
+            .all(|body| !body.contains("no background-report sink")),
+        "#491: a child request still carries the no-sink refusal:\n{child_bodies:#?}"
+    );
+    // (b) The interactive lead's own Monitor was accepted in the SAME session (#431's half).
+    assert!(
+        lead_bodies
+            .iter()
+            .skip(1)
+            .any(|body| body.contains("You will be woken with its")),
+        "#491: the interactive lead's Monitor call was refused:\n{lead_bodies:#?}"
+    );
+    // (c) Both scripts really ran.
+    assert!(
+        log_files >= 2 && all_logs.contains("LEAD-491") && all_logs.contains("CHILD-491"),
+        "#491: expected one job log per watch with each script's own bytes, got {log_files} \
+         file(s): {all_logs:?}"
+    );
+    // (d) The WAKE PATH: the CHILD's watch output reached the lead with no further typing. An
+    //     accepted-but-unwired child could not do this — a refusal produces no event, and a sink
+    //     that did not fire the driver's own waker would wait for a user key.
+    assert!(
+        woken,
+        "#491: the child's monitor window never reached the lead without further prompting. \
+         lead requests={}\ngrid:\n{grid}",
+        lead_bodies.len()
+    );
+}
+
 /// gate78 (#431): the two MCP **resource** tools are advertised on the interactive surface and
 /// really reach a connected server — `ListMcpResourcesTool` returns the probe server's resource,
 /// and `ReadMcpResourceTool` returns its body.

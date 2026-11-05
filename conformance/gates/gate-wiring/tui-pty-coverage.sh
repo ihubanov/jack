@@ -43,7 +43,7 @@ EXPECTED_GATES=85
 # only when it is named below with the tracker that owns it, and every entry below must still match
 # a still-ignored row — a fixed row drops its entry (a stale entry would license the next silent
 # ignore), and a row that vanished is RED too.
-EXPECTED_ACCEPTS=32
+EXPECTED_ACCEPTS=33
 ALLOWED_IGNORED_ACCEPTS="
 accept_306_milestone_is_posted_without_a_prompt	#331 — child lifecycle notices never reach the user without a prompt
 accept_303_thread_tier_objective_switch_and_done	#303 — objective restore after a thread switch not implemented
