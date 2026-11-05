@@ -10142,4 +10142,260 @@ mod tests {
              {shown:?}"
         );
     }
+
+    // --- #472: a busy child must not paint one frame per event --------------------------------
+
+    /// #472: a child's own streamed text paints on the **frame budget**, not once per delta.
+    ///
+    /// #472 fixed the child panel's SHAPE (compact rows, no erase per child frame, no blank gap)
+    /// and #440 bounded the erase cadence, but the child's high-frequency events still reached
+    /// `paint(false)`: a busy child's answer streams in hundreds of `AgentTextDelta`s and each one
+    /// painted a whole frame, so the panel updated as many times a second as the child produced
+    /// tokens. That is the flapping the issue still reports.
+    ///
+    /// The budget is the fix, exactly as for the lead's deltas (#478): every delta is applied to
+    /// the child's transcript and only the PAINT is held, so the frame that does paint carries all
+    /// of them. This is the acceptance gate — leave `AgentTextDelta` out of the budgeted set in
+    /// `emit` and the count is 64, not 1.
+    #[tokio::test]
+    async fn a_child_delta_burst_paints_on_the_frame_budget_not_per_event() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        // Longer than this test can run, so exactly one delta may paint and the count needs no
+        // sleep to be deterministic.
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let before = ui.frames_painted();
+        for _ in 0..64 {
+            ui.emit(UiEvent::AgentTextDelta {
+                agent_id: "spawn-1".into(),
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let painted = ui.frames_painted() - before;
+        assert_eq!(
+            painted, 1,
+            "64 child deltas must paint at most one budgeted frame, painted {painted}"
+        );
+        // A held frame must not drop the child's text: every delta reached its buffer, and the one
+        // frame that painted carries all of them.
+        let transcripts = ui.agent_transcripts.lock().unwrap();
+        let transcript = transcripts.get("spawn-1").expect("child transcript");
+        assert_eq!(
+            transcript.assistant_buf.len(),
+            64,
+            "every child delta must reach the state even though only one frame painted"
+        );
+    }
+
+    /// #472: the child's TOOL-CALL stream is held to the same budget.
+    ///
+    /// A busy child emits `AgentToolCall` several times a second — the panel in the issue moves on
+    /// every one — so the same law applies: the tool list and its count are state, the frame is the
+    /// budget's. The row still ends up right, because the frame that paints carries the count the
+    /// child actually reached.
+    #[tokio::test]
+    async fn a_child_tool_call_burst_paints_on_the_frame_budget_not_per_event() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let before = ui.frames_painted();
+        for n in 0..16 {
+            ui.emit(UiEvent::AgentToolCall {
+                agent_id: "spawn-1".into(),
+                call_id: format!("child{n}"),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": format!("step {n}")}),
+            })
+            .await;
+        }
+        let painted = ui.frames_painted() - before;
+        assert_eq!(
+            painted, 1,
+            "16 child tool calls must paint at most one budgeted frame, painted {painted}"
+        );
+        let agents = ui.agent_rows.lock().unwrap();
+        assert_eq!(
+            agents[0].tools, 16,
+            "every child tool call must reach the row's count"
+        );
+        assert_eq!(
+            agents[0].children.len(),
+            2,
+            "the tree keeps the newest two calls even when the paints are held"
+        );
+    }
+
+    /// #472: a child that STARTS or FINISHES paints at once — it must never wait for a tick.
+    ///
+    /// The budget is for streams only. A lifecycle edge is a discrete state change the operator is
+    /// watching for, so `AgentStarted`, `AgentSettled` and `AgentFinished` are deliberately NOT
+    /// budgeted. This test proves it inside a budget interval a held delta has already consumed.
+    #[tokio::test]
+    async fn a_child_lifecycle_edge_paints_at_once_on_the_frame_budget() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+
+        let before = ui.frames_painted();
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        assert!(
+            ui.frames_painted() > before,
+            "AgentStarted must paint at once, not wait for the tick"
+        );
+        assert!(
+            painted(&ui).contains("map jack-core"),
+            "the started child must be on the frame it painted: {:?}",
+            painted(&ui)
+        );
+
+        // Spend the budget: the first delta paints, the second is held.
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-1".into(),
+            text: "a".to_string(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentTextDelta {
+            agent_id: "spawn-1".into(),
+            text: "b".to_string(),
+        })
+        .await;
+        assert!(
+            ui.stream_frame_pending(),
+            "the second delta is inside the budget and must have been held"
+        );
+
+        let before = ui.frames_painted();
+        ui.emit(UiEvent::AgentSettled {
+            agent_id: "spawn-1".into(),
+        })
+        .await;
+        assert!(
+            ui.frames_painted() > before,
+            "AgentSettled must paint at once, not wait for the tick"
+        );
+        assert!(
+            !ui.stream_frame_pending(),
+            "the settle frame carries the held child delta, so nothing is still owed"
+        );
+
+        let before = ui.frames_painted();
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-1".into(),
+            ok: true,
+        })
+        .await;
+        assert!(
+            ui.frames_painted() > before,
+            "AgentFinished must paint at once, not wait for the tick"
+        );
+        assert!(
+            painted(&ui).contains('\u{2714}'),
+            "the child's verdict must land on the frame: {:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #472: a held child event owes a frame, and the driver's tick pays it.
+    ///
+    /// Same contract as #478 has for the lead: holding the paint is only safe if the state still
+    /// reaches the terminal. `emit` applies every child event to the rows/transcripts, and `tick`
+    /// flushes the frame it held — so a child's last tool count cannot be left unpainted after the
+    /// child goes quiet.
+    #[tokio::test]
+    async fn a_held_child_event_owes_a_frame_that_the_tick_paints() {
+        let ui = TuiUi::new(TestBackend::new(100, 30));
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-1".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "step 1"}),
+        })
+        .await;
+        assert!(
+            !ui.stream_frame_pending(),
+            "the first child event is outside the budget and must have painted"
+        );
+
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child2".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "step 2"}),
+        })
+        .await;
+        assert!(
+            ui.stream_frame_pending(),
+            "a child event inside the frame budget must owe a frame instead of painting one"
+        );
+        assert!(
+            !painted(&ui).contains("2 tools"),
+            "a held child event must not have painted, or the budget is not being applied: {:?}",
+            painted(&ui)
+        );
+        assert_eq!(
+            ui.agent_rows.lock().unwrap()[0].tools,
+            2,
+            "the held child event must still have reached the state"
+        );
+
+        ui.tick();
+        assert!(
+            !ui.stream_frame_pending(),
+            "the tick must pay the owed frame"
+        );
+        assert!(
+            painted(&ui).contains("2 tools"),
+            "the tick did not paint the held child update, so the panel lags its own state: {:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #472: with NO budget installed every child event paints — the #478 property, kept.
+    ///
+    /// The `TestBackend` tests above observe each child event through the state, but several also
+    /// read the frame per event. A `TestBackend` has no budget, so nothing may be coalesced.
+    #[tokio::test]
+    async fn without_a_frame_budget_every_child_event_paints() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.frames_painted();
+        for i in 0..4 {
+            ui.emit(UiEvent::AgentTextDelta {
+                agent_id: "spawn-1".into(),
+                text: format!("{i}"),
+            })
+            .await;
+        }
+        assert_eq!(
+            ui.frames_painted() - before,
+            4,
+            "no budget means no coalescing"
+        );
+    }
 }
