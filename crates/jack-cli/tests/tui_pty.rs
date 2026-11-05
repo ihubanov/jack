@@ -11350,10 +11350,7 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
         .expect("the composer row")
         .checked_sub(1)
         .expect("a rule row above the composer");
-    sess.grid
-        .lock()
-        .unwrap()
-        .feed(&stray_cup(rule_row, STRAY));
+    sess.grid.lock().unwrap().feed(&stray_cup(rule_row, STRAY));
     assert!(
         sess.grid_text().contains(STRAY),
         "the simulated stray write did not land on the rule row, so this gate cannot measure the \
@@ -11384,7 +11381,9 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
          exercise the child-frames-only state (#440): served={served} of {scripted}"
     );
     assert!(
-        sess.grid_text().lines().any(|l| l.contains("\u{21e2} agent:")),
+        sess.grid_text()
+            .lines()
+            .any(|l| l.contains("\u{21e2} agent:")),
         "the child's row left the pane before the assertion, so the erase was not observed under \
          a running child (#440):\n{}",
         sess.grid_text()
