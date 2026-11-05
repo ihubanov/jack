@@ -679,7 +679,9 @@ mod tests {
     /// became writable rather than on every request.
     #[test]
     fn the_armed_inspection_budget_fires_well_before_the_lead_budget() {
-        let under: Vec<Message> = (0..ARMED_INSPECTION_BUDGET - 1).map(|_| call("Read")).collect();
+        let under: Vec<Message> = (0..ARMED_INSPECTION_BUDGET - 1)
+            .map(|_| call("Read"))
+            .collect();
         assert!(
             armed_inspection_nudge_message(&under).is_none(),
             "one call under the armed budget draws no reminder"
