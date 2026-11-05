@@ -20,8 +20,8 @@ use jack_core::{ToolSelection, ToolSelector};
 use jack_dynmem::{Effort, JudgeProvision, JudgeTransport, YesNoCheck};
 use jack_provider::ToolDefinition;
 use jack_tools::{
-    DeferredPolicy, DeferredState, DeferredTool, FindTools, Gate, GateContext, TokenOverlap,
-    ToolSet,
+    DeferredPolicy, DeferredState, DeferredTool, Embedder, FindTools, Gate, GateContext,
+    TokenOverlap, ToolSet,
 };
 
 /// One batched, low-effort gate call for a whole shortlist (§8).
@@ -31,15 +31,17 @@ const GATE_TIMEOUT_MS: u64 = 20_000;
 pub struct DeferredSelector {
     state: DeferredState,
     gate: Option<Arc<dyn Gate>>,
+    /// §7 stage 1 for the turn-start preload. `None` is the documented fail-open: the preload
+    /// then ranks by token overlap instead of cosine.
+    embedder: Option<Arc<dyn Embedder>>,
 }
 
 impl DeferredSelector {
     /// Build the catalogue from the definitions the session advertises.
     ///
     /// The eager core is split off inside [`DeferredState::new`]; every other name is pooled.
-    /// Selection starts as token overlap — the semantic embedder seam is not wired in this
-    /// build (there is no embedding service client in the tree), which the provenance row
-    /// declares.
+    /// Stage 1 starts as token overlap until [`DeferredSelector::with_embedder`] supplies the
+    /// semantic ranker — an unconfigured endpoint keeps the coarser instrument, never nothing.
     #[must_use]
     pub fn from_definitions(defs: &[ToolDefinition]) -> Self {
         let pool: Vec<DeferredTool> = defs
@@ -49,6 +51,7 @@ impl DeferredSelector {
         Self {
             state: DeferredState::new(DeferredPolicy::default(), Arc::new(TokenOverlap), pool),
             gate: None,
+            embedder: None,
         }
     }
 
@@ -56,6 +59,13 @@ impl DeferredSelector {
     #[must_use]
     fn with_gate(mut self, gate: Option<Arc<dyn Gate>>) -> Self {
         self.gate = gate;
+        self
+    }
+
+    /// Attach `embedder` as the stage-1 semantic ranker (§7).
+    #[must_use]
+    fn with_embedder(mut self, embedder: Option<Arc<dyn Embedder>>) -> Self {
+        self.embedder = embedder;
         self
     }
 
@@ -71,7 +81,7 @@ impl ToolSelector for DeferredSelector {
     async fn begin_turn(&self, key: u64, request: &str) -> ToolSelection {
         let selection = self
             .state
-            .preload_gated(key, request, None, self.gate.as_deref())
+            .preload_gated(key, request, self.embedder.as_deref(), self.gate.as_deref())
             .await;
         let stubs = self.state.render_stubs(&selection);
         let out = ToolSelection {
@@ -124,7 +134,7 @@ fn preload_line(out: &ToolSelection, stub_count: usize) -> String {
 /// all advertise the loader from the same construction (the #216 rule).
 #[must_use]
 pub fn arm(set: &mut ToolSet, defs: &[ToolDefinition]) -> Arc<DeferredSelector> {
-    arm_with(set, defs, judge_gate_from_env())
+    arm_with_embedder(set, defs, judge_gate_from_env(), embedder_from_env())
 }
 
 /// #443: the same wiring over the **session's shared judge**, so the deferred stage-2 gate holds the
@@ -139,26 +149,80 @@ pub fn arm_shared(
     defs: &[ToolDefinition],
     judge: Arc<dyn JudgeTransport>,
 ) -> Arc<DeferredSelector> {
-    arm_with(set, defs, Some(Arc::new(JudgeGate { transport: judge })))
+    arm_with_embedder(
+        set,
+        defs,
+        Some(Arc::new(JudgeGate { transport: judge })),
+        embedder_from_env(),
+    )
 }
 
 /// The same wiring with an injected gate — the seam the unit tests drive without a judge.
 ///
 /// The gate is shared: §7's two-stage selection applies to BOTH the turn-start preload and the
 /// model's own `find_tools` call, so the loader must not be left with token overlap alone.
+///
+/// Stage 1 is deliberately left as token overlap here. A test asserts a specific advertised set,
+/// and reading `JACK_EMBED_URL` from the test process would make that assertion depend on the
+/// developer's environment — the production paths ([`arm`], [`arm_shared`]) attach the embedder.
+///
+/// `#[cfg(test)]`: since [`arm`] and [`arm_shared`] took the embedder, every non-test caller goes
+/// through [`arm_with_embedder`], so this wrapper exists only for the suite.
+#[cfg(test)]
 #[must_use]
 fn arm_with(
     set: &mut ToolSet,
     defs: &[ToolDefinition],
     gate: Option<Arc<dyn Gate>>,
 ) -> Arc<DeferredSelector> {
-    let selector = Arc::new(DeferredSelector::from_definitions(defs).with_gate(gate.clone()));
+    arm_with_embedder(set, defs, gate, None)
+}
+
+/// The same wiring with the stage-1 ranker injected too — the seam the tests drive to prove the
+/// semantic shortlist runs on the preload path, which is the path an unconfigured endpoint cannot
+/// exercise.
+#[must_use]
+fn arm_with_embedder(
+    set: &mut ToolSet,
+    defs: &[ToolDefinition],
+    gate: Option<Arc<dyn Gate>>,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> Arc<DeferredSelector> {
+    let selector = Arc::new(
+        DeferredSelector::from_definitions(defs)
+            .with_gate(gate.clone())
+            .with_embedder(embedder.clone()),
+    );
     let mut loader = FindTools::new(selector.state());
     if let Some(gate) = gate {
         loader = loader.with_gate(gate);
     }
+    if let Some(embedder) = embedder {
+        loader = loader.with_embedder(embedder);
+    }
     set.register(Arc::new(loader));
     selector
+}
+
+/// The stage-1 semantic ranker, if an embedding endpoint is configured.
+///
+/// `JACK_EMBED_URL` + `JACK_EMBED_MODEL` unset is the documented "no embedding tier" state, and
+/// the preload then ranks by token overlap — the coarser instrument, never nothing.
+fn embedder_from_env() -> Option<Arc<dyn Embedder>> {
+    let cfg = jack_dynmem::embed_config()?;
+    Some(Arc::new(EmbedEndpoint { cfg }))
+}
+
+/// The §7 stage-1 ranker over the dynmem embedding client.
+struct EmbedEndpoint {
+    cfg: jack_dynmem::EmbedConfig,
+}
+
+#[async_trait]
+impl Embedder for EmbedEndpoint {
+    async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        jack_dynmem::embed_texts(texts, &self.cfg).await
+    }
 }
 
 /// Re-sync the loaded set with the catalogue the launch actually advertises (#341).
@@ -1211,6 +1275,65 @@ mod tests {
         witness(
             "WITNESS #392 selector=DeferredSelector provider=stub turn=1 step1=find_tools \
              step2=pdf_merge executed=true schema_on_next_request=true",
+        );
+    }
+
+    /// A stage-1 ranker that can answer where token overlap cannot: the query and `pdf_merge` are
+    /// embedded along the same direction, so cosine ranks the tool relevant even though the
+    /// request shares no word with its description.
+    struct DirectionEmbedder;
+
+    #[async_trait]
+    impl Embedder for DirectionEmbedder {
+        async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+            Some(
+                texts
+                    .iter()
+                    .map(|text| {
+                        // `semantic_rank` embeds the query first and then `name: summary` per
+                        // pooled tool, so the query is the one text carrying no `: `.
+                        if text.contains("pdf_merge") || !text.contains(": ") {
+                            vec![1.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0]
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// §7 stage 1 (#305): the turn-start preload selects by embedding cosine, not only by shared
+    /// tokens.
+    ///
+    /// The control is the point of the test. `arm_with` is the no-embedder seam, so the SAME
+    /// request against the SAME catalogue loads nothing — `zzz qqq` shares no token with any
+    /// pooled description, and `TokenOverlap` therefore has no signal. Only the embedder can
+    /// load `pdf_merge` here, which makes the assertion a measurement of stage 1 rather than of
+    /// the query happening to match.
+    #[tokio::test]
+    async fn the_turn_start_preload_ranks_by_the_embedder_not_only_by_tokens() {
+        let mut semantic = tool_set();
+        let embedder: Arc<dyn Embedder> = Arc::new(DirectionEmbedder);
+        let ranked = arm_with_embedder(&mut semantic, &defs(), None, Some(embedder));
+        let semantic_turn = ranked.begin_turn(1, "zzz qqq").await;
+        assert!(
+            semantic_turn.is_loaded("pdf_merge"),
+            "the embedder ranks pdf_merge relevant on the preload path: {:?}",
+            semantic_turn.loaded
+        );
+
+        let mut lexical = tool_set();
+        let token_only = arm_with(&mut lexical, &defs(), None);
+        let lexical_turn = token_only.begin_turn(1, "zzz qqq").await;
+        assert!(
+            !lexical_turn.is_loaded("pdf_merge"),
+            "control: token overlap alone finds nothing in this request: {:?}",
+            lexical_turn.loaded
+        );
+        witness(
+            "WITNESS #305 preload=stage1 embedder=stub loaded_pdf_merge=true \
+             control_token_overlap_loaded_pdf_merge=false",
         );
     }
 }

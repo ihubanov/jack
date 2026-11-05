@@ -320,7 +320,7 @@ impl ChildAgentFactory for ChildFactory {
         disallowed.extend(self.denied.removed().iter().cloned());
         disallowed.extend(self.denied.env_denied().iter().cloned());
         set.disallow(&disallowed);
-        let definitions: Vec<ToolDefinition> = set
+        let mut definitions: Vec<ToolDefinition> = set
             .names()
             .filter_map(|name| set.get(name))
             .map(|tool| ToolDefinition {
@@ -329,6 +329,43 @@ impl ChildAgentFactory for ChildFactory {
                 input_schema: tool.schema(),
             })
             .collect();
+        // §7 (#305): a spawned child gets its OWN loaded set, keyed by its own state — never the
+        // lead's warmed one, and never "send every schema". Without this a sub-agent advertised
+        // the whole built-in catalogue on every request, which is exactly the cost the deferral
+        // exists to remove, and it did so on the surface that runs longest.
+        //
+        // Arm only where the child may hold the loader. A type whose allowlist never named
+        // `find_tools` would otherwise gain stubs for tools it has no way to load: `arm` registers
+        // the loader after the #219 narrowing ran, so arming it here would hand such a child a
+        // prompt full of unreachable announcements.
+        let loader_permitted = allows(&allowlist, jack_tools::FIND_TOOLS)
+            && !disallowed.contains(jack_tools::FIND_TOOLS);
+        let selector = if loader_permitted {
+            // #443: the gate is the SESSION's judge transport when the launch has one, so a child
+            // does not mint its own Hunch child per spawn.
+            Some(arm_child_selector(
+                &mut set,
+                &definitions,
+                self.verify_judge.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some(selector) = &selector {
+            // Re-snapshot: `arm` registered the loader after `definitions` was taken, so the
+            // request this child sends must be measured against the catalogue it now advertises
+            // (#341 bounds the eager/loaded split by exactly that list).
+            definitions = set
+                .names()
+                .filter_map(|name| set.get(name))
+                .map(|tool| ToolDefinition {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    input_schema: tool.schema(),
+                })
+                .collect();
+            crate::deferred::sync_catalogue(selector, &definitions);
+        }
         // #219: a read-only type keeps `Bash` (its prompt documents read-only shell like `ls` /
         // `find`), and a redirection is a complete write path. Constrain that `Bash` — through the
         // permission engine, NOT by removing the tool — so the child can still run the documented
@@ -440,6 +477,14 @@ impl ChildAgentFactory for ChildFactory {
             // #445: the same transport the lead uses. The gate switch and its options ride in
             // `config`; without the transport here the gate would be armed but unjudgeable.
             .with_verify_judge(self.verify_judge.clone());
+        // §7 (#305): the child's own advertised subset, chosen per turn and aged at turn end
+        // exactly as the lead's is. Its state is its own, so a child neither inherits the lead's
+        // warmed set nor leaks its own back up. A type that may not hold `find_tools` gets no
+        // selector at all and keeps the catalogue verbatim — unchanged from before this wire.
+        let agent = match selector {
+            Some(selector) => agent.with_tool_selector(selector),
+            None => agent,
+        };
         // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
         // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
         match self.dynmem.clone() {
@@ -607,6 +652,22 @@ fn allows(allowlist: &ToolAllowlist, name: &str) -> bool {
         ToolAllowlist::All => true,
         ToolAllowlist::AllExcept(except) => !except.iter().any(|tool| tool == name),
         ToolAllowlist::Only(only) => only.iter().any(|tool| tool == name),
+    }
+}
+
+/// Arm a spawned child's own deferred set over `defs` (§7 of #305).
+///
+/// Split out of [`ChildFactory::build`] only so the choice stays in one place. This module is
+/// `live-transport`-only, so the session's shared judge (#443) is always the one to prefer; the
+/// env gate is the fallback when the launch has no judge transport.
+fn arm_child_selector(
+    set: &mut jack_tools::ToolSet,
+    defs: &[ToolDefinition],
+    judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+) -> Arc<crate::deferred::DeferredSelector> {
+    match judge {
+        Some(judge) => crate::deferred::arm_shared(set, defs, judge),
+        None => crate::deferred::arm(set, defs),
     }
 }
 
