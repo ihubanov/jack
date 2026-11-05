@@ -9930,7 +9930,11 @@ mod tests {
         );
 
         // A middle block rewritten in place (what `toggle_run`/`toggle_think` do).
-        ui.splice_block(5, 2, &[Line::from("rewritten a lot a lot a lot a lot a lot")]);
+        ui.splice_block(
+            5,
+            2,
+            &[Line::from("rewritten a lot a lot a lot a lot a lot")],
+        );
         let rewritten = ui.heights(width);
         let fresh: Vec<u16> = ui
             .transcript
