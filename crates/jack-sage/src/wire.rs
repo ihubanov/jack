@@ -1864,8 +1864,7 @@ impl HttpSageTransport {
         };
         let old_id = self.forwarded_replacement(request);
         let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
-        let record =
-            crate::write_audit::write_record(accepted_id, old_id.as_deref(), readback);
+        let record = crate::write_audit::write_record(accepted_id, old_id.as_deref(), readback);
         crate::write_audit::append(Some(path), &record);
     }
 
@@ -3754,10 +3753,8 @@ mod egress_tests {
     /// says "found" hides the absence.
     #[test]
     fn a_write_the_read_back_cannot_find_is_a_failure() {
-        let (endpoint, seen) = serve_write_node(
-            &http_response("201 Created", r#"{"memory_id":"m1"}"#),
-            None,
-        );
+        let (endpoint, seen) =
+            serve_write_node(&http_response("201 Created", r#"{"memory_id":"m1"}"#), None);
         let t = transport(&endpoint);
         let err = t
             .commit_now(&RememberRequest::new("a fact"))
@@ -4281,8 +4278,9 @@ mod egress_tests {
         let mut request = RememberRequest::new("a fact");
         request.replaces_memory_id = Some("old-1".into());
         request.replacement_reason = Some("stale".into());
-        t.commit_now(&request)
-            .expect("the new record landed, so the write is confirmed even if `applied` is unproven");
+        t.commit_now(&request).expect(
+            "the new record landed, so the write is confirmed even if `applied` is unproven",
+        );
     }
 
     /// The fence backoff is the ledger's 2/4/6 s (three retries), not the classifier's narrower
