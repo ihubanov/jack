@@ -245,33 +245,34 @@ def wait_ready(config_dir, log):
 def wait_start_lock_free(config_dir, log, cap=900):
     """Wait until the held Keeper has released Jack's SAGE start lock.
 
-    The first Jack process starts/attaches the node while holding `<home>/start.lock`; with the
-    memory gate armed, its boot also runs the judge provisioning (and may restart the node once),
-    which can outlast a turn session's 30 s lock wait. A session that starts inside that window
-    warns `could not acquire Jack's SAGE start lock` and can never commit. Poll the lock itself.
+    Jack's lock is a lock FILE, not an OS lock: `start_locked` creates `<home>/start.lock` with
+    `create_new` and removes it when it drops. The first Jack process holds it for the whole of
+    `ensure()` — including, with the memory gate armed, the judge provisioning and the possible
+    one-time node restart — which can outlast a turn session's 30 s wait. A session that starts
+    inside that window warns `could not acquire Jack's SAGE start lock` and can never commit.
+    Poll for the file's ABSENCE. A file older than Jack's own 120 s stale age is recoverable by
+    the session itself, so stop waiting then and let it try.
     """
-    import fcntl
-
     path = os.path.join(config_dir, "sage", "start.lock")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     start = now()
     last = ""
     while now() - start < cap:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        if not os.path.exists(path):
+            log(f"start lock free after {int(now() - start)}s")
+            return True
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            age = now() - os.path.getmtime(path)
         except OSError:
-            os.close(fd)
-            label = f"start lock still held after {int(now() - start)}s"
-            if label != last:
-                log(label)
-                last = label
-            time.sleep(2)
-            continue
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-        log(f"start lock free after {int(now() - start)}s")
-        return True
+            age = 0
+        if age > 120:
+            log(f"start lock is {int(age)}s old (stale); letting the session recover it")
+            return True
+        label = f"start lock held for {int(now() - start)}s"
+        if label != last:
+            log(label)
+            last = label
+        time.sleep(1)
     return False
 
 
