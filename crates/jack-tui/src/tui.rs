@@ -4072,10 +4072,9 @@ impl<B: Backend> TuiUi<B> {
                         .map_or_else(String::new, |key| {
                             format!(" \u{b7} {} to close", key.label())
                         });
-                    let block = Block::default().borders(Borders::ALL).title(format!(
-                        "background tasks \u{b7} {}{close}",
-                        rows.len()
-                    ));
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!("background tasks \u{b7} {}{close}", rows.len()));
                     let body = Paragraph::new(
                         rows.iter()
                             .map(|row| {
@@ -4580,8 +4579,7 @@ impl<B: Backend> TuiUi<B> {
                         // background must render exactly the footer it rendered before this
                         // change, and must never advertise a key that opens nothing.
                         if self.background_task_count() > 0 {
-                            let bound =
-                                keymap.composer_binding(ComposerKey::ToggleBackgroundTasks);
+                            let bound = keymap.composer_binding(ComposerKey::ToggleBackgroundTasks);
                             if let Some(key) = bound {
                                 hints.push_str(&format!(" \u{b7} {} bg", key.label()));
                             }
