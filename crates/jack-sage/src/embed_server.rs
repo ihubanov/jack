@@ -649,7 +649,14 @@ fn spawn(loc: &ServerLocation, tier: EmbedTier, port: u16) -> Result<Child, Stri
     #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            ) != 0
+            {
                 libc::_exit(127);
             }
             // The classic `PR_SET_PDEATHSIG` race: the signal is armed by THIS child, so a parent

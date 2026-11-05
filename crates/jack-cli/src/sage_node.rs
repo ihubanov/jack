@@ -4068,8 +4068,14 @@ mod tests {
             embed_adoption(Some("   "), recorded),
             EmbedAdoption::Adopted(recorded)
         );
-        assert_eq!(embed_adoption(Some(""), recorded), EmbedAdoption::Adopted(recorded));
-        assert_eq!(embed_adoption(None, recorded), EmbedAdoption::Adopted(recorded));
+        assert_eq!(
+            embed_adoption(Some(""), recorded),
+            EmbedAdoption::Adopted(recorded)
+        );
+        assert_eq!(
+            embed_adoption(None, recorded),
+            EmbedAdoption::Adopted(recorded)
+        );
     }
 
     /// #448: the embed record is the measurement of "is there a semantic tier", and an absent

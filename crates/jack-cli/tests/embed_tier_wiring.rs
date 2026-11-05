@@ -740,7 +740,9 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     let mut second = base_command(&dir, &node)
         .env(GATE_ENV, "off")
         .env(EMBED_URL_ENV, remote_url)
-        .stderr(Stdio::from(std::fs::File::create(&b_err).expect("b stderr")))
+        .stderr(Stdio::from(
+            std::fs::File::create(&b_err).expect("b stderr"),
+        ))
         .spawn()
         .expect("spawn the second jack");
 
@@ -852,8 +854,8 @@ fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
     );
 
     // No teardown ran (that is the point), so this test stops the node it started itself.
-    let node_pid = sentinel_json(&dir)
-        .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64));
+    let node_pid =
+        sentinel_json(&dir).and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64));
     if let Some(node_pid) = node_pid.filter(|p| pid_alive(*p)) {
         signal(node_pid, libc::SIGKILL);
         let _ = wait_gone(node_pid, 5);
