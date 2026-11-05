@@ -3011,7 +3011,11 @@ impl<B: Backend> TuiUi<B> {
             let hidden = body.len().saturating_sub(error_preview.len());
             (hidden > 0).then(|| {
                 Line::from(Span::styled(
-                    format!("{}{}", tool_render::TOOL_RESULT, tool_render::card_remainder(hidden)),
+                    format!(
+                        "{}{}",
+                        tool_render::TOOL_RESULT,
+                        tool_render::card_remainder(hidden)
+                    ),
                     style(Tone::Dim),
                 ))
             })
