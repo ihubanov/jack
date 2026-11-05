@@ -1660,7 +1660,10 @@ mod tests {
         );
         // No live output: the preview falls back to the message, so the count must too.
         assert_eq!(card_error_hidden("Exit code 1", "   ", 2), 0);
-        assert_eq!(card_error_hidden("Exit code 1\nalpha\nbeta\ngamma", "", 2), 1);
+        assert_eq!(
+            card_error_hidden("Exit code 1\nalpha\nbeta\ngamma", "", 2),
+            1
+        );
     }
 
     /// #358: a result phrase rides BETWEEN the verdict and the pinned `· N lines` volume, so the
