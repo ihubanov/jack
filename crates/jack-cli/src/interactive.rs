@@ -1001,9 +1001,24 @@ pub async fn run_interactive(
     ));
     // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
     // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
+    //
+    // #295 gap 2: the same wake carries the live detached-children count to the status row. It is
+    // the SAME callback, not a second `on_change` — `TaskRegistry::on_change` REPLACES the previous
+    // callback, so installing a second one here would silently drop the report wake above and
+    // completions would stop being delivered. The registry is reached through a `Weak`: holding an
+    // `Arc` in its own callback would make the registry own itself and leak the session.
     {
         let wake = Arc::clone(&report_wake);
-        tasks.on_change(move || wake.notify_one());
+        let tasks_weak = Arc::downgrade(&tasks);
+        let count_tx = tree_tx.clone();
+        tasks.on_change(move || {
+            if let Some(tasks) = tasks_weak.upgrade() {
+                let _ = count_tx.send(UiEvent::BackgroundTasksChanged {
+                    count: tasks.running_background(),
+                });
+            }
+            wake.notify_one();
+        });
     }
     // #306 S2: the one PRODUCTION caller of `mark_stalled`. A child that goes silent emits no
     // lifecycle event, so the registry's wake alone can never surface a stall; a timer asks the

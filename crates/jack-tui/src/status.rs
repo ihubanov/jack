@@ -336,6 +336,10 @@ pub enum Row {
         /// #471: how many background monitors are live. `0` draws nothing, so a session with no
         /// monitors renders exactly as before.
         monitors: usize,
+        /// #295 gap 2: how many **detached** children (a `run_in_background` shell or subagent) are
+        /// still live. The registry is the source, pushed here by
+        /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
+        background_tasks: usize,
     },
     /// T-09 / T-32 — a turn is in flight.
     Working {
@@ -349,9 +353,10 @@ pub enum Row {
         /// like a hang.
         tool_running: bool,
         /// The interrupt key, **derived from the keymap** by the caller (#295 U4), e.g.
-        /// `esc to interrupt`. `None` when no interrupt key is bound. This row draws no
-        /// background-work count: the runtime has no in-flight source for one (see the MR for
-        /// #295 U4), and a number the process cannot observe would be fabricated.
+        /// `esc to interrupt`. `None` when no interrupt key is bound. A background-work count IS
+        /// drawn on this row (see `background_tasks` below): until #295 gap 2 this field's comment
+        /// claimed the runtime had no in-flight source for one, which was false — the task registry
+        /// records every detached child, so the count was observable all along.
         interrupt: Option<String>,
         /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
         /// tool count, both observed by the renderer (never fabricated).
@@ -359,6 +364,10 @@ pub enum Row {
         /// #471: how many background monitors are live. The count is the session's (the registry
         /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
         monitors: usize,
+        /// #295 gap 2: how many **detached** children (a `run_in_background` shell or subagent) are
+        /// still live. The registry is the source, pushed here by
+        /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
+        background_tasks: usize,
     },
 }
 
@@ -378,6 +387,7 @@ impl Row {
             return Row::Idle {
                 hints: Vec::new(),
                 monitors: 0,
+                background_tasks: 0,
             };
         }
         Row::Idle {
@@ -386,6 +396,7 @@ impl Row {
                 token: Token::Hint,
             }],
             monitors: 0,
+            background_tasks: 0,
         }
     }
 
@@ -400,6 +411,7 @@ impl Row {
             interrupt: interrupt.map(str::to_string),
             waiting: None,
             monitors: 0,
+            background_tasks: 0,
         }
     }
 
@@ -443,13 +455,36 @@ impl Row {
         self
     }
 
+    /// #295 gap 2: how many detached children are live, drawn on either row. `0` draws nothing.
+    #[must_use]
+    pub fn with_background_tasks(mut self, background_tasks: usize) -> Self {
+        match &mut self {
+            Row::Idle {
+                background_tasks: slot,
+                ..
+            }
+            | Row::Working {
+                background_tasks: slot,
+                ..
+            } => {
+                *slot = background_tasks;
+            }
+        }
+        self
+    }
+
     /// Render to segments. Pure — the caller draws, resolving each [`Token`] through the theme.
     #[must_use]
     pub fn segments(&self) -> Vec<Segment> {
         match self {
-            Row::Idle { hints, monitors } => {
+            Row::Idle {
+                hints,
+                monitors,
+                background_tasks,
+            } => {
                 let mut segs = hints.clone();
                 push_monitors(&mut segs, *monitors);
+                push_background_tasks(&mut segs, *background_tasks);
                 segs
             }
             Row::Working {
@@ -459,6 +494,7 @@ impl Row {
                 interrupt,
                 waiting,
                 monitors,
+                background_tasks,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
@@ -534,6 +570,7 @@ impl Row {
                     });
                 }
                 push_monitors(&mut segs, *monitors);
+                push_background_tasks(&mut segs, *background_tasks);
                 if let Some(hint) = interrupt {
                     segs.push(Segment {
                         text: format!(" · {hint}"),
@@ -555,6 +592,24 @@ fn push_monitors(segs: &mut Vec<Segment>, monitors: usize) {
     let noun = if monitors == 1 { "monitor" } else { "monitors" };
     segs.push(Segment {
         text: format!(" · {monitors} {noun}"),
+        token: Token::StatusText,
+    });
+}
+
+/// #295 gap 2: append the live background-task count to a row. `0` draws nothing, so an ordinary
+/// session's row is byte-identical; one detached child reads `1 background task`, several read
+/// `N background tasks`.
+fn push_background_tasks(segs: &mut Vec<Segment>, background_tasks: usize) {
+    if background_tasks == 0 {
+        return;
+    }
+    let noun = if background_tasks == 1 {
+        "task"
+    } else {
+        "tasks"
+    };
+    segs.push(Segment {
+        text: format!(" · {background_tasks} background {noun}"),
         token: Token::StatusText,
     });
 }

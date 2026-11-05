@@ -1229,6 +1229,27 @@ impl TaskRegistry {
             .count()
     }
 
+    /// #295 gap 2: how many **detached** children are still live — the background-task count the
+    /// status row draws.
+    ///
+    /// This is the half of [`Self::running`] the operator cannot otherwise see. A foreground child
+    /// holds the lead's own turn, so the working row already accounts for it; a `background: true`
+    /// entry runs off that turn and, until this existed, was visible only through the transcript
+    /// event that started it. Both a `run_in_background` shell (`ShellJobs::started`) and a
+    /// `run_in_background` subagent (`SubagentRunner::register_task`) register here, so the count
+    /// covers both kinds rather than shells alone.
+    ///
+    /// It counts **live** detached entries only, so a finished job stops being drawn the moment its
+    /// terminal transition lands — the same instant its report is delivered.
+    #[must_use]
+    pub fn running_background(&self) -> usize {
+        self.entries
+            .lock_ok()
+            .iter()
+            .filter(|entry| entry.background && entry.status.is_live())
+            .count()
+    }
+
     /// How many children were ever registered.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1493,6 +1514,52 @@ mod tests {
         // Unknown id is a quiet no-op.
         registry.finish("missing", TaskStatus::Failed);
         assert_eq!(registry.snapshot()[1].status, TaskStatus::Running);
+    }
+
+    /// #295 gap 2: the background-task count is the LIVE DETACHED half of the registry, not
+    /// `running()` and not every entry ever seen. A foreground child holds the lead's own turn (the
+    /// working row already accounts for it), and a finished child is done — neither may inflate the
+    /// figure the status row draws.
+    #[test]
+    fn counts_only_live_detached_children() {
+        let registry = TaskRegistry::new();
+        assert_eq!(
+            registry.running_background(),
+            0,
+            "an empty session draws none"
+        );
+        // A foreground child and a detached one look identical to `running()`.
+        registry.register(entry("fg", "read the spec", false));
+        registry.register(entry("bg1", "watch the pipeline", true));
+        assert_eq!(registry.running(), 2, "both hold a slot");
+        assert_eq!(
+            registry.running_background(),
+            1,
+            "only the detached one counts"
+        );
+
+        registry.register(entry("bg2", "rerun the gate", true));
+        assert_eq!(registry.running_background(), 2, "two detached children");
+
+        // The instant a job's terminal transition lands, it stops being drawn. This is the same
+        // write that delivers its report, so the count can never outlive the work.
+        registry.finish("bg1", TaskStatus::Completed);
+        assert_eq!(
+            registry.running_background(),
+            1,
+            "a finished job is not live"
+        );
+        registry.finish("bg2", TaskStatus::Failed);
+        assert_eq!(registry.running_background(), 0, "a failed job is not live");
+
+        // A settled detached child still exists (its report has not landed), so it is still drawn.
+        registry.register(entry("bg3", "almost done", true));
+        registry.settle("bg3");
+        assert_eq!(
+            registry.running_background(),
+            1,
+            "settled is still live — the report has not landed yet"
+        );
     }
 
     /// #399: a lead stops ONE of two running workers by its label; the other keeps running.
