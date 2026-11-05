@@ -28,7 +28,8 @@
 //! [`MonitorSink`] is handed every window and the terminal event, and is what turns them into
 //! wakes. A `MonitorTool` built without a sink **refuses** rather than running a script whose
 //! output nobody can be woken by — the #431 failure shape, where the call blocked, the run exited
-//! and no notification ever fired.
+//! and no notification ever fired. That refusal writes one `jack_provider::debug` line naming the
+//! tool and the call context (#491): it used to be silent, so "no sink" was invisible in `--debug`.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -261,9 +262,10 @@ impl MonitorTool {
 
     /// A `Monitor` tool with no sink: it refuses every call.
     ///
-    /// This is the shape a `--dump-tools` surface, a probe, or an embedder with no session gets.
-    /// Advertising a tool that would start a script nobody is woken by is worse than not
-    /// advertising it, so the refusal is explicit.
+    /// This is the shape a `--invoke-tool` run, a probe, or an embedder with no session gets. A
+    /// spawned child is NOT this shape: it shares its session's sink (#491). Advertising a tool
+    /// that would start a script nobody is woken by is worse than not advertising it, so the
+    /// refusal is explicit — and (#491) logged with the call context before it is returned.
     #[must_use]
     pub fn unwired() -> Self {
         Self {
@@ -337,6 +339,16 @@ impl Tool for MonitorTool {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(sink) = self.sink.clone() else {
+            // #491: the refusal used to be silent, so a session that could not arm a Monitor left
+            // no trace at all — the operator saw only the model's paraphrase. Name the tool and the
+            // context the call came from, so a `--debug` log says WHICH construction lacked a sink.
+            jack_provider::debug::log(&format!(
+                "tool=Monitor refused=no-background-report-sink call_id={} cwd={} \
+                 (this tool set was built outside a live session: --dump-tools/--invoke-tool, or an \
+                 embedder that wired no session sink)",
+                ctx.call_id,
+                ctx.cwd.display()
+            ));
             return Outcome::error(
                 "Monitor: this session has no background-report sink, so a monitored script's \
                  output could never wake you. Use Bash with run_in_background for a one-shot wait, \
@@ -1085,6 +1097,54 @@ mod tests {
         assert!(
             message.contains("no background-report sink"),
             "the refusal must say why: {message}"
+        );
+    }
+
+    /// #491: the refusal leaves a trace. Before this the only symptom was the model's paraphrase
+    /// (or nothing at all in an interactive session, where the error is not rendered to the
+    /// operator), so a session that could not arm a Monitor was undiagnosable. The `--debug` line
+    /// names the tool, the refusal class, and the call context, so it says WHICH construction had
+    /// no sink rather than only that one did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unwired_refusal_is_logged_with_its_context() {
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<String>>);
+
+        impl jack_provider::debug::DebugSink for Capture {
+            fn log(&self, message: &str) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(message.to_string());
+            }
+        }
+
+        // `debug::install` is process-wide and first-wins; this is the one sink this test binary
+        // installs. The row selects its own line by shape, as the deferred-tools witness does.
+        let sink = Arc::new(Capture::default());
+        assert!(
+            jack_provider::debug::install(sink.clone()),
+            "the jack-tools test binary installs the debug sink once"
+        );
+        let dir = temp_dir("unwired-log");
+        let tool = MonitorTool::unwired();
+        let outcome = tool
+            .call(
+                json!({"command": "echo hi", "description": "no sink"}),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(
+            !outcome.is_ok(),
+            "an unwired Monitor must still refuse: {outcome:?}"
+        );
+        let lines = sink.0.lock().map(|lines| lines.clone()).unwrap_or_default();
+        assert!(
+            lines.iter().any(|line| line.contains("tool=Monitor")
+                && line.contains("refused=no-background-report-sink")
+                && line.contains("cwd=")
+                && line.contains("call_id=")),
+            "the refusal must be logged with the tool and the call context: {lines:?}"
         );
     }
 

@@ -1090,6 +1090,7 @@ dependencies = [
  "ignore",
  "jack-bridge",
  "jack-perm",
+ "jack-provider",
  "jack-sandbox",
  "reqwest",
  "serde",

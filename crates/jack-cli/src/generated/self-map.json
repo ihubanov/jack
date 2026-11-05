@@ -887,6 +887,7 @@
           "path_deps": [
             "../jack-bridge",
             "../jack-perm",
+            "../jack-provider",
             "../jack-sandbox"
           ]
         },

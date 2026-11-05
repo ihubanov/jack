@@ -22,6 +22,10 @@ serde_json = "1"
 # before dispatching to a tool. jack-tools -> jack-perm is a DAG edge (jack-perm is a leaf),
 # so the workspace stays acyclic; jack-core consumes the seam without depending on either.
 jack-perm = { path = "../jack-perm" }
+# The process-wide `--debug` seam (#292/#491): `Monitor`'s no-sink refusal is a diagnostic the
+# operator must be able to find, so the tool writes ONE line naming itself and the call context
+# before returning the error. Default features only (no `live-transport`, so no HTTP dependency).
+jack-provider = { path = "../jack-provider" }
 # The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
 # block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
 jack-bridge = { path = "../jack-bridge" }

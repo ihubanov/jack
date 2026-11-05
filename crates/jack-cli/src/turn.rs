@@ -1197,15 +1197,19 @@ async fn prepare(
     // wait instead of being noticed only after it.
     let monitors = crate::monitor_relay::PendingMonitors::new();
     let monitor_wake = Arc::clone(&relay_wake);
-    set.register(Arc::new(jack_tools::MonitorTool::new(Arc::new(
-        crate::monitor_relay::MonitorRelay::new_counting(
+    // #491: bound rather than inline so the SAME sink is handed to the `Agent` runner below. A
+    // spawned child's `Monitor` must deposit on this session's report channel and fire this
+    // session's `relay_wake`, exactly as a background child report does; otherwise the child's
+    // watch would be accepted but nobody could ever be woken by it.
+    let monitor_sink: Arc<dyn jack_tools::MonitorSink> =
+        Arc::new(crate::monitor_relay::MonitorRelay::new_counting(
             &config_home,
             &plan.id,
             channel.clone(),
             Some(Arc::new(move || monitor_wake.notify_one())),
             monitors.clone(),
-        ),
-    ))));
+        ));
+    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> =
@@ -1480,6 +1484,9 @@ async fn prepare(
         // `--disallowed-tools` (removal) and `JACK_PERM_DENY` (permission rule) instead of
         // rebuilding `default_set` and regaining the removed tool.
         denied.clone(),
+        // #491: the same sink the lead's own `Monitor` reports through, so a child's watch deposits
+        // on this session's channel and fires `relay_wake` — the end-of-run wait already listens.
+        Some(monitor_sink.clone()),
         channel.clone(),
         // The same seam, cloned into the `Agent` runner: a real spawn fires
         // `SubagentStart`/`SubagentStop` — not just the unit test.

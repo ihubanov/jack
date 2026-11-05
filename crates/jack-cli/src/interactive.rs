@@ -686,7 +686,7 @@ pub async fn run_interactive(
     // binding is the coercion site: `Arc::clone(&x)` would demand `&Arc<dyn MonitorSink>` as its
     // argument, which `&Arc<MonitorRelay>` is not, so clone through the method instead.
     let monitor_sink: Arc<dyn jack_tools::MonitorSink> = monitor_relay.clone();
-    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink)));
+    set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
 
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
     // pool, and the dispatch gate. The launch's bypass value only silences `JACK_PERM_DENY`; the
@@ -1054,6 +1054,10 @@ pub async fn run_interactive(
         // #356: thread the session's deny decision into the child factory, so an interactive
         // spawn inherits the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
         denied.clone(),
+        // #491: the same session sink the lead's own `Monitor` reports through, shared with every
+        // spawned child, so a child's monitor is deposited on the same report channel and fires the
+        // same `report_wake` Notify the idle loop already selects on.
+        Some(monitor_sink.clone()),
         reports_inbox.clone(),
         // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
         // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).

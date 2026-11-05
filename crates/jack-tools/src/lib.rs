@@ -535,10 +535,11 @@ pub fn default_set_with_history_in(
     set.register(Arc::new(ExitPlanMode::new()));
     // #431: `Monitor` is in the set from the start because `descriptions/Bash.txt` already points
     // the model at it — a build that omitted it named a tool the model could not call. This is the
-    // UNWIRED form, which refuses with a message saying why: the sink that turns a script's output
-    // into wakes belongs to a live session, which replaces this registration by name (a
-    // `ToolSet::register` is a replace). So `--dump-tools` and a subagent see the tool, and the
-    // two live launches see the same name wired to a real surface.
+    // UNWIRED form, which refuses with a message (and, since #491, a `--debug` line) saying why:
+    // the sink that turns a script's output into wakes belongs to a live session, which replaces
+    // this registration by name (a `ToolSet::register` is a replace). Both live launches and, since
+    // #491, every spawned child replace it with the session's real sink; only `--dump-tools`
+    // (which never calls a tool) and `--invoke-tool` (no session) keep this form.
     set.register(Arc::new(MonitorTool::unwired()));
     // #431: the interactive question producer. Its call refuses unless the caller installed an
     // `Asker` on the context, so registering it is safe on every path — and necessary, because

@@ -68,7 +68,8 @@ Ordering is fixed: `started` once, then `event` for each window oldest first, en
 one event whose `exit` is set. A window delivered after the terminal event is therefore
 unrepresentable.
 
-The CLI's one implementation (`MonitorRelay`) is shared by both live launches so they cannot differ:
+The CLI's one implementation (`MonitorRelay`) is shared by both live launches — and, since #491, by
+every child spawned from them — so they cannot differ:
 
 1. It deposits each window on the session's report `NotificationChannel` as a folded report
    (`[monitor "<label>" output]` / `[monitor "<label>" finished: <ending>]`, then the script's
@@ -121,15 +122,40 @@ tool **result** and the status row, not by paraphrasing the capture.
 
 Job logs live at `<config-home>/monitor/<session-id>/<job-id>.log`
 (`jack_tools::session_output_dir`), so two sessions never share a file and a resumed session can
-find the path its tool result named.
+find the path its tool result named. A spawned child shares its session's sink, so its watches use
+the session's own directory; job ids are minted per process and the child runs in-process, so a
+child's log can never collide with the lead's.
 
-## 6. The refusal
+## 6. Wiring and the refusal
 
-`MonitorTool::unwired()` — what `--dump-tools`, `--invoke-tool`, and a spawned child's tool set get
-— refuses every call with a message saying the session has no background-report sink. Advertising a
-tool that would start a script nobody can be woken by is worse than not advertising it, so the
-refusal is explicit rather than a silent foreground run. Each live launch replaces the registration
-by name (`ToolSet::register` replaces).
+`default_set` registers `MonitorTool::unwired()` — advertised, but every call refused. Every path
+that HAS a session replaces the registration by name (`ToolSet::register` replaces):
+
+- The **interactive lead** (`run_interactive`) and the **`-p` turn** (`run_turn`) each build one
+  `MonitorRelay` over that session's report channel and driver waker (§5).
+- A **spawned child** (`ChildFactory::build`, `crates/jack-cli/src/subagents.rs`) is rebuilt from
+  `default_set`, so before #491 it inherited the UNWIRED tool: a child — and every child it spawned
+  in turn — refused every `Monitor` call while its lead could arm one on the same build. #491 fixes
+  this by handing the factory the **session's own sink** (the same `Arc<dyn MonitorSink>` the lead
+  registered), so a child's monitor deposits on the same report channel and fires the same waker a
+  finished child report uses, and it shares the session's live set and job-log directory. The
+  registration happens BEFORE the child's allowlist removal, so a read-only type (`Explore`,
+  `Plan`, `verification`) still has `Monitor` removed rather than gaining an unclassified shell.
+
+Paths that genuinely have no session stay unwired: `--invoke-tool` (a one-shot process with no
+session), `--dump-tools` (it lists definitions and calls no tool, so the refusal is unreachable
+there), and an embedder that constructs `default_set` without installing a session sink. Such a
+call refuses with a message saying the session has no background-report sink — advertising a tool
+that would start a script nobody can be woken by is worse than not advertising it — rather than a
+silent foreground run. Since #491 that refusal is also **logged** through
+`jack_provider::debug::log` before it is returned:
+
+```
+tool=Monitor refused=no-background-report-sink call_id=<id> cwd=<dir> ...
+```
+
+The line names the tool and the call context, so `--debug` says *which* construction lacked a sink;
+before #491 the refusal left no trace at all.
 
 `Monitor` is in `EAGER_CORE`, not the deferred pool: `Bash.txt` points the model at it by name, and
 a pooled Monitor would be stubbed, so the first call would be refused with a load-and-retry hint —
@@ -142,6 +168,11 @@ an extra turn to reach a tool the guidance already told it to call.
   `crates/jack-tools/src/monitor.rs::tests`
   (`output_arrives_while_the_script_is_still_running`) and end to end by
   `crates/jack-cli/tests/tui_pty.rs::accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running`.
+  #491's child half is graded by
+  `crates/jack-cli/tests/tui_pty.rs::accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by`
+  (in one session the lead arms a watch, a spawned child arms its own, and the child's window
+  reaches a lead request with no further prompting) and by
+  `crates/jack-tools/src/monitor.rs::tests::an_unwired_refusal_is_logged_with_its_context`.
   No reference-binary run of a monitor was recorded for this page.
 - **The background tasks indicator is not driven by a monitor.** The description says the label is
   "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
