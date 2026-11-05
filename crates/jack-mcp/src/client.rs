@@ -356,6 +356,7 @@ mod tests {
                     output: None,
                     background: None,
                     interviewer: None,
+                    cancelled: None,
                 },
             )
             .await;
@@ -455,6 +456,7 @@ mod tests {
                     output: None,
                     background: None,
                     interviewer: None,
+                    cancelled: None,
                 },
             )
             .await

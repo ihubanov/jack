@@ -1999,6 +1999,8 @@ async fn invoke_tool(
         output: None,
         background: None,
         interviewer: None,
+        // A one-shot `invoke-tool` has no turn and no cancellation token.
+        cancelled: None,
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {

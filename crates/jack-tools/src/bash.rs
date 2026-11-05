@@ -445,6 +445,7 @@ impl Tool for Bash {
             &profile_shell(),
             ctx.output.clone(),
             spec.as_ref(),
+            ctx.cancelled.clone(),
         )
     }
 }
@@ -836,6 +837,7 @@ fn read_tail(path: &Path) -> String {
 
 /// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
 /// timeout.
+#[allow(clippy::too_many_arguments)]
 fn run(
     command: &str,
     cwd: &Path,
@@ -843,6 +845,8 @@ fn run(
     shell: &str,
     output: Option<crate::OutputSink>,
     spec: Option<&SandboxSpec>,
+    // #480 (note 25663): the owning turn's stop signal. `None` is the whole pre-#480 path.
+    cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     spawn
@@ -936,10 +940,25 @@ fn run(
 
     let deadline = Instant::now() + timeout;
     let mut interrupted = false;
+    // #480 (note 25663): the owning turn was stopped while this command was running. A tool that
+    // blocks its thread cannot be reached by dropping its future, so the stop is polled HERE and
+    // the whole process group is signalled — a cancelled helper must not finish (or reach) a
+    // write and push after the lead stopped it.
+    let mut stopped_by_caller = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                if cancelled.as_ref().is_some_and(|poll| poll()) {
+                    let _ = child.kill();
+                    #[cfg(unix)]
+                    kill_group(group);
+                    let _ = child.wait();
+                    #[cfg(unix)]
+                    wait_for_group_exit(group);
+                    stopped_by_caller = true;
+                    break None;
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     #[cfg(unix)]
@@ -1011,6 +1030,13 @@ fn run(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&group);
 
+    if stopped_by_caller {
+        // The cancelled turn ends `Aborted` and this result is discarded; the sentence exists so
+        // the outcome is honest if anything ever renders it.
+        return Outcome::error(format!(
+            "Bash: command cancelled by the user\n{stdout}{stderr}"
+        ));
+    }
     if interrupted {
         return Outcome::error(format!(
             "Bash: command timed out after {}ms\n{stdout}{stderr}",
@@ -1077,8 +1103,66 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
+    /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
+    /// line runs, so a stopped helper cannot land a write (or a push) after the lead stopped it.
+    ///
+    /// The command's first statement is a 5 s sleep, so the stop lands while the shell is alive and
+    /// the write would still be ahead of it; with the pre-fix code the tool future is dropped but
+    /// the shell keeps running and the marker appears.
+    #[tokio::test]
+    async fn a_cancelled_call_never_runs_the_write_after_the_stop() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = std::env::temp_dir().join(format!(
+            "jack-480-cancel-must-not-exist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let seen = std::sync::Arc::clone(&flag);
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-480-cancel".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: Some(std::sync::Arc::new(move || {
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+        };
+        let flipper = {
+            let flag = std::sync::Arc::clone(&flag);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let out = Bash::new()
+            .call(
+                json!({ "command": format!("sleep 5; touch {}", marker.display()) }),
+                &ctx,
+            )
+            .await;
+        flipper.join().expect("the cancel flipper");
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("cancelled by the user"),
+                    "the stop did not reach the tool: {message}"
+                );
+            }
+            other => panic!("expected a cancellation error, got {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !marker.exists(),
+            "the cancelled command still ran `touch` after the stop"
+        );
+    }
+
     /// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child
     /// Jack killed becomes a zombie until its reaper runs, and a zombie is gone for our purposes.
     #[cfg(target_os = "linux")]
@@ -1402,6 +1486,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
@@ -1498,6 +1583,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         };
         // A command whose side effect is visible, so "refused" cannot be confused with "ran".
         let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
@@ -1563,6 +1649,7 @@ mod tests {
             output: None,
             background: Some(sinks.clone()),
             interviewer: None,
+            cancelled: None,
         };
         (sinks, ctx)
     }
@@ -1579,6 +1666,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         };
         let marker =
             std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));

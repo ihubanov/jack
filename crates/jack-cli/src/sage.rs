@@ -1767,6 +1767,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         output: None,
         background: None,
         interviewer: None,
+        cancelled: None,
     };
     let Some(handle) = set.get(tool) else {
         return json!({
@@ -2382,6 +2383,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
 

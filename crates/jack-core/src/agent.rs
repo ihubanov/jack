@@ -2321,7 +2321,7 @@ impl Agent {
             // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
-            let Some(primary) = self
+            let primary = self
                 .model_call_or_cancel(
                     cancel,
                     self.stream_turn_with_retry(
@@ -2331,10 +2331,16 @@ impl Agent {
                         streamed,
                         observer,
                         &self.config.model,
+                        cancel,
                     ),
                 )
-                .await
-            else {
+                .await;
+            // #480: the transport returns an ERROR when it is stopped before the headers arrive,
+            // so the token is checked before an error is allowed to propagate as a failed call.
+            if token_is_cancelled(cancel) {
+                return Ok(aborted_result(messages, turns, last_turn));
+            }
+            let Some(primary) = primary else {
                 return Ok(aborted_result(messages, turns, last_turn));
             };
             let mut turn = match primary {
@@ -2342,7 +2348,7 @@ impl Agent {
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
-                            let Some(fallback_call) = self
+                            let fallback_call = self
                                 .model_call_or_cancel(
                                     cancel,
                                     self.stream_turn_with_retry(
@@ -2352,10 +2358,15 @@ impl Agent {
                                         streamed,
                                         observer,
                                         fallback,
+                                        cancel,
                                     ),
                                 )
-                                .await
-                            else {
+                                .await;
+                            // The same pre-headers error arm as the primary call.
+                            if token_is_cancelled(cancel) {
+                                return Ok(aborted_result(messages, turns, last_turn));
+                            }
+                            let Some(fallback_call) = fallback_call else {
                                 return Ok(aborted_result(messages, turns, last_turn));
                             };
                             fallback_call?
@@ -2384,7 +2395,7 @@ impl Agent {
                 && tool_calls(&turn.blocks).is_empty()
             {
                 lost_streamed_call = true;
-                let Some(recovered) = self
+                let recovered = self
                     .model_call_or_cancel(
                         cancel,
                         self.stream_turn_with_retry(
@@ -2394,10 +2405,15 @@ impl Agent {
                             false,
                             observer,
                             &self.config.model,
+                            cancel,
                         ),
                     )
-                    .await
-                else {
+                    .await;
+                // The same pre-headers error arm as the primary call.
+                if token_is_cancelled(cancel) {
+                    return Ok(aborted_result(messages, turns, last_turn));
+                }
+                let Some(recovered) = recovered else {
                     return Ok(aborted_result(messages, turns, last_turn));
                 };
                 turn = recovered?;
@@ -3120,7 +3136,13 @@ impl Agent {
         if token.is_cancelled() {
             return cancelled_tool_output();
         }
-        let call = self.runner.run(id, name, input);
+        // #480 (note 25663): the runner builds the tool context inside this future's first poll,
+        // and a blocking tool does all of its waiting there — so the ambient scope is entered for
+        // the whole call. The CLI adapter reads it back out and hands `Bash` a poll closure.
+        let call = async {
+            let _scope = crate::tool_cancel::enter(cancel);
+            self.runner.run(id, name, input).await
+        };
         futures_util::pin_mut!(call);
         let cancelled = token.cancelled();
         futures_util::pin_mut!(cancelled);
@@ -3186,6 +3208,7 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         model: &str,
         attempt: u32,
+        cancel: Option<&CancelToken>,
     ) -> Result<jack_provider::AssistantTurn, ModelCallFailure> {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
@@ -3219,13 +3242,18 @@ impl Agent {
             obs.model_call_start();
         }
         // #372: a setup failure never started streaming, so no tool call began — always retryable.
-        let stream = self
-            .provider
-            .stream_attempt(request, attempt)
-            .map_err(|error| ModelCallFailure {
-                error,
-                tool_started: false,
-            })?;
+        // #480: the live transport's send is SYNCHRONOUS — it parks this thread until the response
+        // headers (and first byte) arrive — so no future can observe the token meanwhile. The
+        // ambient scope below hands the token to the transport, which polls it while it waits and
+        // returns [`jack_provider::CANCELLED_BEFORE_HEADERS`] instead of parking. The caller ends
+        // the turn `Aborted`; the abandoned request stays bounded by its own first-byte deadline.
+        let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
+            self.provider.stream_attempt(request, attempt)
+        })
+        .map_err(|error| ModelCallFailure {
+            error,
+            tool_started: false,
+        })?;
         drive(stream, observer).await
     }
 
@@ -3283,6 +3311,8 @@ impl Agent {
     /// carries no `tokio` dependency). It runs on the turn's own thread, on an error path, and
     /// only between attempts — the waits are what let a multi-minute outage pass (the #297
     /// defect was a 0.75 s ceiling on that same thread, not the sleep itself).
+    // #480 added the per-run cancel token (8th argument); it mirrors `stream_turn`'s own allow.
+    #[allow(clippy::too_many_arguments)]
     async fn stream_turn_with_retry(
         &self,
         messages: &[Message],
@@ -3291,6 +3321,7 @@ impl Agent {
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let mut attempt = 0u32;
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
@@ -3305,7 +3336,7 @@ impl Agent {
             attempt += 1;
             match self
                 .stream_turn(
-                    messages, advertised, selection, streamed, observer, model, attempt,
+                    messages, advertised, selection, streamed, observer, model, attempt, cancel,
                 )
                 .await
             {

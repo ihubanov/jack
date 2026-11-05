@@ -372,6 +372,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         };
         ctx.with_interviewer(interviewer)
     }

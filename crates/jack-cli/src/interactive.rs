@@ -3691,6 +3691,9 @@ impl ToolRunner for SessionRunner {
             output,
             background: self.background.clone(),
             interviewer: self.interviewer.clone(),
+            // #480: the turn's stop signal, read from the scope the agent loop opens around this
+            // call. A foreground `Bash` polls it and kills its own process group.
+            cancelled: crate::turn::cancel_signal(),
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {

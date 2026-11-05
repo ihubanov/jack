@@ -11540,6 +11540,93 @@ fn accept_480_ctrl_k_stops_a_cycling_foreground_helper() {
     sess.quit();
 }
 
+/// #480 — Ctrl-K must end a SILENT foreground helper: one parked inside a model request that has
+/// returned **no response headers yet**.
+///
+/// This is the gap the cycling row deliberately did not claim. The live transport's send/read is
+/// synchronous, so before #480 a cancel could only be observed once the request returned; the
+/// rescue-#2 helper was exactly this shape — silent, not cycling — and Ctrl-K changed nothing.
+/// The gateway holds the reply for far longer than this test's deadline, so with the pre-fix
+/// binary the lead can never reach its second request: the row fails for the right reason instead
+/// of racing the hold.
+#[test]
+fn accept_480_ctrl_k_stops_a_silent_foreground_helper() {
+    let _serial = pty_lock();
+    let home = private_home("480-ctrl-k-silent-helper");
+    // Longer than `PTY_DEADLINE_SECS` on purpose: the pre-fix code waits for this response, and
+    // the row must expire rather than turn green when the hold finally writes.
+    let held = Duration::from_secs(300);
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(foreground_agent_call(
+                "agent-480s",
+                BRIEF_A,
+                "Think without saying anything.",
+                "child-480s",
+            )),
+            GatewayReply::now(text_turn_body("The silent helper was stopped.")),
+        ],
+        children: vec![(
+            "child-480s".to_string(),
+            // Held BEFORE the headers: `serve_gateway` sleeps before writing the response at all.
+            vec![GatewayReply::held(text_turn_body("never arrives"), held)],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "spawn a silent helper and wait for it");
+
+    // The helper's request has ARRIVED and is being held before its headers — this is the silent
+    // shape, measured on the wire.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_calls("child-480s") >= 1),
+        "the silent helper never reached a model call; grid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        log.lock().unwrap().lead_count(),
+        1,
+        "the lead was not blocked in the silent foreground helper — the Ctrl-K gate measures \
+         nothing"
+    );
+
+    sess.send(&[0x0b]); // Ctrl-K
+
+    // The helper's turn ends without the held response ever arriving, so the lead resumes. This
+    // is the pre-headers cancellation point: before #480 nothing could release the lead until
+    // 300 s had passed.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
+        "Ctrl-K did not release the lead from a SILENT helper (#480); lead requests still {}; \
+         grid:\n{}",
+        log.lock().unwrap().lead_count(),
+        sess.grid_text()
+    );
+
+    // The held reply was never written: the cancellation ended the turn, it did not wait out a
+    // slow response.
+    assert_eq!(
+        log.lock().unwrap().child_served("child-480s"),
+        0,
+        "the gateway served the held reply, so the lead resumed for the wrong reason"
+    );
+
+    // The stop chord names what it stopped (whitespace-normalised, as the cycling row does).
+    let announced = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("stopped1agent(s)")
+    });
+    assert!(
+        announced,
+        "^K stopped the silent helper but did not say so; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// #480 — the stall notice fires for a helper that stops progressing. The helper is held inside a
 /// model request (not a shell), and the debug seam is measured because the grid can scroll a notice
 /// away. This is the "no progress ⇒ notice fires" half.

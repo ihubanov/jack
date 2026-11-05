@@ -418,6 +418,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
 

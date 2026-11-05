@@ -667,7 +667,11 @@ pub struct CancelToken(Arc<CancelState>);
 
 #[derive(Default)]
 struct CancelState {
-    flag: AtomicBool,
+    /// #480: the flag itself is a [`jack_provider::CancelSignal`] rather than a bare
+    /// `AtomicBool`, so the same signal can be handed to the provider's ambient cancel scope
+    /// while the synchronous transport is parked waiting for response headers. The transport
+    /// polls it on the turn's own thread; nothing about the public token API changes.
+    signal: jack_provider::CancelSignal,
     waker: AtomicWaker,
 }
 
@@ -688,14 +692,21 @@ impl CancelToken {
 
     /// Request cancellation. Idempotent; also wakes any loop parked on [`Self::cancelled`].
     pub fn cancel(&self) {
-        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.signal.cancel();
         self.0.waker.wake();
     }
 
     /// Whether cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.flag.load(Ordering::SeqCst)
+        self.0.signal.is_cancelled()
+    }
+
+    /// #480: the shared flag, for the provider's ambient cancel scope. The transport polls this
+    /// while it waits for response headers, so a stop chord ends the turn before they arrive.
+    #[must_use]
+    pub fn signal(&self) -> &jack_provider::CancelSignal {
+        &self.0.signal
     }
 
     /// Resolve as soon as cancellation is requested — the arm a running tool call races against,
@@ -1516,6 +1527,58 @@ mod tests {
                 .is_cancelled(),
             "the other worker must carry on"
         );
+    }
+
+    /// #480: the lead is stopped WHILE a `StopWorker` call is in flight. The stop must survive:
+    /// the named worker ends cancelled, the stop worker still succeeds, and the lead's own token
+    /// fires. A lead stop must never silently undo the stop it was executing (nor deadlock on the
+    /// registry's stopper, which runs outside every lock).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lead_stop_during_an_in_flight_stop_worker_keeps_the_stop() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("helper", "rewrite the parser", true));
+        // A stopper that parks the StopWorker call mid-flight until the test releases it: this is
+        // the window a physical keystroke can never hit reliably, made deterministic.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&in_flight);
+        registry.set_stopper(
+            "helper",
+            Arc::new(move || {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = release_rx.lock().unwrap().recv();
+            }),
+        );
+        let lead_stop = CancelToken::new();
+        let runner = Arc::new(StopWorkerRunner::new(Arc::clone(&registry)));
+        let input = serde_json::json!({ "worker": "helper" });
+        let call =
+            tokio::spawn(
+                async move { runner.run("call_480", STOP_WORKER_TOOL_NAME, &input).await },
+            );
+        while !in_flight.load(std::sync::atomic::Ordering::SeqCst) {
+            // A plain sleep: `tokio`'s `time` feature is not in this crate's test graph, and this
+            // blocks only the test's own worker (one of two), never the stop worker's.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The supervisor stops the LEAD while the worker stop is in flight.
+        lead_stop.cancel();
+        release_tx.send(()).expect("release the stopper");
+        let out = call.await.expect("the stop worker task");
+        assert!(
+            !out.is_error,
+            "the in-flight stop was lost: {}",
+            out.content
+        );
+        assert!(
+            registry
+                .cancellation("helper")
+                .expect("registered")
+                .is_cancelled(),
+            "the worker named by the in-flight StopWorker must still be stopped"
+        );
+        assert!(lead_stop.is_cancelled(), "the lead's stop token must fire");
     }
 
     /// The captured definition is the contract (#431): name, description and input schema must be
