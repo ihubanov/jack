@@ -23,6 +23,24 @@ checkout's `.claude-local/settings.json`. It had no self-test and no CI job. So 
 protects every by-jack MR was invisible to review, absent from every clone, and — as §2 shows —
 broken in a way nothing could have noticed.
 
+### 1.1 What the guard deliberately blocks beyond a merge
+
+Measured live 2026-11-05 against MR !1157 (`by-jack`): `curl -X PUT …/projects/13/merge_requests/1157`
+— a **metadata update** with no `/merge` suffix — is **denied**. That is the operator rule, not
+over-blocking: a lane must not merge a by-jack MR "nor arm auto-merge (merge_when_pipeline_succeeds)",
+and MWPS is set by exactly that call. The deny is therefore correct, and the wording names both acts.
+
+Live control set measured the same day, so the boundary is on record rather than assumed:
+
+| command | result |
+|---|---|
+| `PUT …/projects/16/merge_requests/1/merge` (other project) | allow |
+| `PUT …/projects/dreamteam%2Fkipi/merge_requests/1/merge` (encoded, other project) | allow |
+| `PUT …/projects/999/merge_requests/5/merge` (nonexistent) | allow |
+| `PUT …/projects/dreamteam%2Fjackit/merge_requests/1/merge` (lookalike) | allow |
+| `GET …/projects/13/merge_requests/1157/changes` | allow |
+| `PUT …/projects/13/merge_requests/1157` (no `/merge`) | **deny** — MWPS, by design |
+
 ## 2. The defect: one spelling walked around the guard
 
 The guard resolved the project with `projects/[0-9]+/…`. The same API call spelled with the
