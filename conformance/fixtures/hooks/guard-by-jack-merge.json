@@ -4,7 +4,7 @@
   "guard": ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh",
   "protocol": "PreToolUse/Bash",
   "decision_key": "hookSpecificOutput.permissionDecision",
-  "note": "Ninety-nine cases: 59 deny, 40 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm - the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, `glab mr merge/approve`, a GraphQL merge, or a hidden curl config target - never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. #485 added the three routes that never spell a REST merge URL: `curl -K/--config` with the target off-argv, the GraphQL `mergeRequestAccept` mutation, and a fully percent-encoded segment (`%70rojects`). Reasoning: docs/spec/hooks/guard-by-jack-merge.md. #486 adds the create-vs-merge split: a write to the merge_requests COLLECTION creates an MR and is ALLOWED, unless it carries the auto-merge field (snake_case, camelCase or percent-encoded) or a body read from a file, in which case it is still the supervisor's act and is denied; a command with any non-collection merge_requests segment is judged by the merge arms as before.",
+  "note": "One hundred five cases: 61 deny, 44 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm - the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, `glab mr merge/approve`, a GraphQL merge, or a hidden curl config target - never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. #485 added the three routes that never spell a REST merge URL: `curl -K/--config` with the target off-argv, the GraphQL `mergeRequestAccept` mutation, and a fully percent-encoded segment (`%70rojects`). Reasoning: docs/spec/hooks/guard-by-jack-merge.md. #486 adds the create-vs-merge split: a write to the merge_requests COLLECTION creates an MR and is ALLOWED, unless it carries the auto-merge field (snake_case, camelCase or percent-encoded) or a body read from a file, in which case it is still the supervisor's act and is denied; a command with any non-collection merge_requests segment is judged by the merge arms as before. #495 adds the per-command pairing: a `merge_requests` occurrence is classified from its OWN URL token (never from a bare word elsewhere in the command, and never by scanning forward to a later segment), so an unrelated `/issues` POST is not denied by a later endpoint word or a `$(mktemp)` in another command.",
   "cases": [
     {
       "name": "numeric-id",
@@ -459,6 +459,54 @@
       "tool": "Bash",
       "input": {
         "command": "curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/$(printf 13)/merge_requests/1152/merge"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "issues-post--later-mktemp",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST --data-binary @/tmp/f.json https://gl-dcnf-rwn.example/api/v4/projects/13/issues; X=$(mktemp); echo merge_requests"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "issues-post--later-url",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST --data-binary @/tmp/f.json https://gl-dcnf-rwn.example/api/v4/projects/13/issues; echo see https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "issues-post--inline-create",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST --data-binary @/tmp/f.json https://gl-dcnf-rwn.example/api/v4/projects/13/issues; curl -X POST https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests -d '{}'"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "issues-post--mktemp-seg",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST --data-binary @/tmp/f.json https://gl-dcnf-rwn.example/api/v4/projects/13/issues; cfg=$(mktemp); echo see /merge_requests/9"
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "merge-in-its-own-segment",
+      "tool": "Bash",
+      "input": {
+        "command": "curl -X POST -d '{}' https://gl-dcnf-rwn.example/api/v4/projects/13/issues; curl -X PUT https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-url-in-a-variable",
+      "tool": "Bash",
+      "input": {
+        "command": "U=https://gl-dcnf-rwn.example/api/v4/projects/13/merge_requests/1152/merge; curl -X PUT $U"
       },
       "expect": "deny"
     },

@@ -1,6 +1,6 @@
 # Spec: by-jack merge guard — normalise the project reference before matching (#483)
 
-**Area:** `area::hooks` · **Issue:** #483, #486 · **Status:** in-tree guard (not a reference execution)
+**Area:** `area::hooks` · **Issue:** #483, #486, #495 · **Status:** in-tree guard (not a reference execution)
 **Seam:** shipped `PreToolUse(Bash)` hook, `.claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh`
 **Fixture:** `conformance/fixtures/hooks/guard-by-jack-merge.json`
 **Self-test:** `bash guard-by-jack-merge.sh --self-test` — run by the `clean-room-guard-selftest` CI job
@@ -372,4 +372,47 @@ never as a bare word match over the command — which is why the `grep` case is 
 121-line insertion and only the `note` line rewritten. Mutation testing is again **not done** for
 this arm: its load-bearing-ness rests on the paired allow/deny cases above — remove the create arm
 and 7 allow cases flip to deny; remove the mwps/body-file vetoes and 8 deny cases flip to allow.
+
+## 9. #495: a write was judged against words in OTHER commands on the line
+
+**The defect.** The guard parsed the whole Bash command as one blob. Two decisions then read text that
+another command in the same line had contributed:
+
+- the project ref for a `projects/<ref>/merge_requests` URL ran to the next `/merge_requests` **anywhere**
+  in the command, so a later segment (`; echo see …/merge_requests`) was folded into the earlier URL's
+  ref; and
+- every bare `merge_requests` occurrence counted as an occurrence of the create/member endpoint, so
+  `; echo merge_requests` or `; cfg=$(mktemp)` in an unrelated segment could flip an `/issues` POST onto
+  the merge path (or into the computed-ref refusal).
+
+Measured on the tracked copy at `faa75222` (byte-identical to the installed live guard) with a
+throwaway `HOME` — all three are **harmless issue creation** and all three were **denied**:
+
+| command (abridged) | base verdict | reason |
+|---|---|---|
+| `curl -X POST --data-binary @f $API/projects/13/issues; echo see $API/projects/13/merge_requests` | **deny** | `this merge_requests create reads its body from a file (@FILE)` |
+| `curl -X POST --data-binary @f $API/projects/13/issues; X=$(mktemp); echo merge_requests` | **deny** | same body-file create veto |
+| `curl -X POST --data-binary @f $API/projects/13/issues; cfg=$(mktemp); echo see /merge_requests/9` | **deny** | `the project reference … is computed` |
+
+A bare later word alone (`; echo merge_requests`, no path) was already allowed — the two falsifying
+shapes are a later **URL** and a later **computed segment**.
+
+**The rule.** Every occurrence is now classified from its **own shell token**, never by scanning
+forward: a `projects/…` token ends at whitespace or an unquoted separator, the project ref is the part
+before the endpoint word, and the create/member tail is the part after it. A later command therefore
+cannot contribute to an earlier URL, and a bare word that is not part of a URL is not an occurrence.
+
+**What must still deny.** The split must not launder a real merge: a merge in its own segment
+(`…/issues; curl -X PUT …/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true`) is denied,
+and so is a URL handed to curl through a variable assigned in the same command
+(`U=…/merge_requests/1152/merge; curl -X PUT $U`) — the computed-ref arm still fires because the token
+it judges carries `$U`.
+
+**Verification.** Self-test is now **105 cases — 61 deny, 44 allow** — all `ok`, exit 0 (measured
+`faa75222` + this diff, stubbed `curl`, throwaway `HOME`). The six new cases replay the measured rows
+above: four `allow` (the fixed false denies) and two `deny` (no laundering). The other 99 cases are
+unchanged and still pass. The fixture is regenerated from the guard's own `JACK_GUARD_DUMP` list with
+existing names preserved by command (49-line insertion; only the `note` line rewritten). Mutation
+testing was not run for this arm; its load-bearing-ness rests on the paired cases and on the
+before/after measurement in the table above.
 
