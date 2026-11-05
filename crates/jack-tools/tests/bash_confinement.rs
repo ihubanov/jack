@@ -56,6 +56,7 @@ fn ctx(root: &Path) -> ToolContext {
         output: None,
         background: None,
         interviewer: None,
+        cancelled: None,
     }
 }
 

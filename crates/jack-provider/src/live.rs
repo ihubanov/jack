@@ -371,12 +371,38 @@ impl ReqwestTransport {
             });
         });
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Box::new(ChannelReader::new(body_rx))),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(ProviderError::Transport(
-                "transport thread exited before responding".into(),
-            )),
+        // #480: when the caller installed an ambient cancel scope, wait for the response in short
+        // slices so a stop chord is felt BEFORE headers arrive. Without one, the wait is byte-for-
+        // byte the pre-#480 one. On cancel the request thread is left to its own first-byte
+        // deadline; dropping the body receiver makes its next send fail, so it stops at the first
+        // chunk (or at the deadline, whichever comes first).
+        let reader = |body_rx| Ok(Box::new(ChannelReader::new(body_rx)) as Box<dyn BufRead + Send>);
+        if !crate::cancel::has_scope() {
+            return match ready_rx.recv() {
+                Ok(Ok(())) => reader(body_rx),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(ProviderError::Transport(
+                    "transport thread exited before responding".into(),
+                )),
+            };
+        }
+        loop {
+            match ready_rx.recv_timeout(crate::cancel::CANCEL_POLL) {
+                Ok(Ok(())) => return reader(body_rx),
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::cancel::is_cancelled() {
+                        return Err(ProviderError::Transport(
+                            crate::CANCELLED_BEFORE_HEADERS.into(),
+                        ));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ProviderError::Transport(
+                        "transport thread exited before responding".into(),
+                    ));
+                }
+            }
         }
     }
 }

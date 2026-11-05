@@ -164,6 +164,14 @@ pub struct ToolContext {
     /// refuses. Same shape as [`Self::output`]: interaction wiring the tool may *use*, never policy
     /// (whether the call is allowed stays with `jack-perm`).
     pub interviewer: Option<ask_user_question::Interviewer>,
+    /// #480 (note 25663): the cancellation signal for the turn that owns this call, or `None`
+    /// when nothing can be stopped (headless runs without a token, tests, `-p` with no signal).
+    ///
+    /// A tool that blocks its thread — `Bash` is the one — cannot be reached by dropping its
+    /// future, so it must poll this and stop its own work. Before this, a cancelled helper's
+    /// in-flight `git commit && git push` finished and pushed AFTER the lead had stopped it.
+    /// `None` keeps every pre-#480 path byte-identical.
+    pub cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -176,6 +184,7 @@ impl std::fmt::Debug for ToolContext {
             .field("allowed_roots", &self.allowed_roots)
             .field("output", &self.output.as_ref().map(|_| "<sink>"))
             .field("background", &self.background.as_ref().map(|_| "<sink>"))
+            .field("cancelled", &self.cancelled.as_ref().map(|_| "<signal>"))
             .finish()
     }
 }
@@ -584,6 +593,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
 
@@ -643,6 +653,7 @@ mod tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(

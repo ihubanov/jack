@@ -2113,6 +2113,16 @@ struct McpRunner {
     builtin: Option<Arc<crate::builtin_mcp::Lazy>>,
 }
 
+/// #480 (note 25663): the cancellation poll the tool context carries, read from the ambient scope
+/// [`jack_core::Agent`] opens around the call. `None` outside a turn with a token (tests, embedders,
+/// `-p` with no run signal), which keeps every pre-#480 path unchanged.
+pub(crate) fn cancel_signal() -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+    jack_core::tool_cancel::current().map(|token| {
+        std::sync::Arc::new(move || token.is_cancelled())
+            as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+    })
+}
+
 #[async_trait]
 impl ToolRunner for McpRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
@@ -2130,6 +2140,7 @@ impl ToolRunner for McpRunner {
                             output: None,
                             background: None,
                             interviewer: None,
+                            cancelled: cancel_signal(),
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -2153,6 +2164,7 @@ impl ToolRunner for McpRunner {
                 output: None,
                 background: None,
                 interviewer: None,
+                cancelled: cancel_signal(),
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -2239,6 +2251,7 @@ impl ToolRunner for PermittedRunner {
             output: None,
             background: self.background.get().cloned(),
             interviewer: None,
+            cancelled: cancel_signal(),
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -3206,6 +3219,7 @@ mod engine_tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
     /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
@@ -3513,6 +3527,7 @@ mod tool_result_tests {
             output: None,
             background: None,
             interviewer: None,
+            cancelled: None,
         }
     }
     /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.

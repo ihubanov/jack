@@ -19,6 +19,7 @@
 
 #![deny(missing_docs)]
 
+pub mod cancel;
 pub mod debug;
 mod egress;
 mod event;
@@ -30,6 +31,7 @@ mod quirks;
 mod turn;
 mod wire;
 
+pub use cancel::CancelSignal;
 pub use egress::{check_inference, preconnect_notice};
 pub use event::{
     ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
@@ -289,6 +291,13 @@ pub const STATUS_LESS_GATEWAY_PAGE: &str = "status-less gateway error page:";
 /// (the same discipline as [`STATUS_LESS_GATEWAY_PAGE`]). A retry re-asks the same request, so it
 /// is safe only while nothing has been rendered yet.
 pub const IDLE_STREAM_MARKER: &str = "stopped responding mid-stream";
+
+/// #480: the message the live transport returns when its caller's turn was cancelled **before the
+/// response headers arrived**. The transport stops waiting at the cancel point instead of parking
+/// until the upstream answers; the cancelled turn ends `Aborted` and the abandoned request stays
+/// bounded by its own first-byte deadline. Delivery-only: a caller that sees this message has
+/// already observed its cancellation flag, so the sentence is never rendered to a user.
+pub const CANCELLED_BEFORE_HEADERS: &str = "model request cancelled before response headers (#480)";
 
 /// #297: whether a response body looks like an HTML document rather than a wire body. The body is
 /// trimmed first: a proxy page may open with whitespace or a leading newline.
