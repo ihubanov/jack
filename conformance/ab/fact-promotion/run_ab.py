@@ -101,29 +101,30 @@ def now():
 
 # --------------------------------------------------------------------------- env
 
-def read_embed_key():
-    """Read the vLLM Bearer key out of the embedder process's environment.
+def resolve_embed_key(path):
+    """Take the vLLM Bearer key from FACT_AB_EMBED_KEY or a mode-600 file given on the command line.
 
-    Never printed and never placed on a command line; it only goes into a child's environment.
+    Never harvested from another process (no /proc), never printed, and never placed on a
+    command line; it only goes into a child's environment. Fails loudly when absent.
     """
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\0", b" ")
-        except OSError:
-            continue
-        if b"vllm" in cmd and b"gte-Qwen2" in cmd:
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as f:
-                    env = f.read().split(b"\0")
-            except OSError:
-                continue
-            for item in env:
-                if item.startswith(b"VLLM_API_KEY="):
-                    return item.split(b"=", 1)[1].decode()
-    return ""
+    key = os.environ.get("FACT_AB_EMBED_KEY", "").strip()
+    if key:
+        return key
+    if not path:
+        raise SystemExit(
+            "no embedder key: set FACT_AB_EMBED_KEY or pass --embed-key-file <mode-600 path>")
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077:
+            raise SystemExit(
+                f"embed key file {path} must be mode 600 (found {oct(st.st_mode & 0o777)})")
+        with open(path, "rb") as f:
+            key = f.read().decode().strip()
+    except OSError as exc:
+        raise SystemExit(f"cannot read embed key file {path}: {exc}") from exc
+    if not key:
+        raise SystemExit(f"embed key file {path} is empty")
+    return key
 
 
 def base_env(jack_bin, sage_bin, config_dir, home, embed_key, arm):
@@ -681,7 +682,7 @@ def corpus_hashes(split):
     return {"split": split, "sha256": sha256_file(base)}
 
 
-def prepare_run(root, arm, run, split, jack_bin, sage_bin):
+def prepare_run(root, arm, run, split, jack_bin, sage_bin, embed_key):
     run_dir = os.path.join(root, arm, f"run{run}")
     if os.path.exists(run_dir):
         shutil.rmtree(run_dir)
@@ -696,9 +697,6 @@ def prepare_run(root, arm, run, split, jack_bin, sage_bin):
         os.makedirs(d, exist_ok=True)
     trust_workspace(config_dir, cwd)
 
-    embed_key = read_embed_key()
-    if not embed_key:
-        raise RuntimeError("no embedder key found in /proc/*/environ (VLLM_API_KEY)")
     env = base_env(jack_bin, sage_bin, config_dir, home, embed_key, arm)
     return run_dir, config_dir, cwd, env, embed_key
 
@@ -731,8 +729,9 @@ def cmd_run(args):
     if args.limit:
         items = items[:args.limit]
 
+    embed_key = resolve_embed_key(args.embed_key_file)
     run_dir, config_dir, cwd, env, embed_key = prepare_run(
-        root, args.arm, args.run, split, jack_bin, sage_bin)
+        root, args.arm, args.run, split, jack_bin, sage_bin, embed_key)
     log_path = os.path.join(run_dir, "logs", "runner.log")
     logf = open(log_path, "a", encoding="utf-8")
 
@@ -799,10 +798,11 @@ def cmd_pilot(args):
     split = args.split
     corpus_path, items = load_items(split)
     item = items[args.index]
+    embed_key = resolve_embed_key(args.embed_key_file)
 
     for arm in ("A", "B"):
         run_dir, config_dir, cwd, env, embed_key = prepare_run(
-            os.path.join(root, "pilot"), arm, 0, split, jack_bin, sage_bin)
+            os.path.join(root, "pilot"), arm, 0, split, jack_bin, sage_bin, embed_key)
         log_path = os.path.join(run_dir, "logs", "runner.log")
         logf = open(log_path, "a", encoding="utf-8")
 
@@ -1060,12 +1060,18 @@ def main():
     p_run.add_argument("--run", type=int, default=1)
     p_run.add_argument("--split", choices=["calibration", "heldout"], default="heldout")
     p_run.add_argument("--limit", type=int, default=0, help="smoke only; 0 = whole split")
+    p_run.add_argument("--embed-key-file", default=None,
+                       help="mode-600 file holding the embedder Bearer key "
+                            "(or set FACT_AB_EMBED_KEY)")
     p_run.set_defaults(func=cmd_run)
 
     p_pilot = sub.add_parser("pilot", help="mechanics smoke, not a measured run")
     p_pilot.add_argument("--split", choices=["calibration", "heldout"], default="heldout")
     p_pilot.add_argument("--index", type=int, default=0)
     p_pilot.add_argument("--settle-cap", type=int, default=SETTLE_CAP_SECS)
+    p_pilot.add_argument("--embed-key-file", default=None,
+                         help="mode-600 file holding the embedder Bearer key "
+                              "(or set FACT_AB_EMBED_KEY)")
     p_pilot.set_defaults(func=cmd_pilot)
 
     p_score = sub.add_parser("score", help="apply the frozen keep/kill rule")
