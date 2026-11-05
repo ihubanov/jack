@@ -11248,6 +11248,153 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
     sess.quit();
 }
 
+/// The pty-escape that puts `token` on grid row `row` (1-based CUP) — what a writer outside the
+/// renderer emits. Used by the #440 gates, which model that writer by feeding these bytes to the
+/// harness grid (the harness grid IS the terminal).
+fn stray_cup(row: usize, token: &str) -> Vec<u8> {
+    format!("\x1b[{};1H{token}", row + 1).into_bytes()
+}
+
+/// GATE 85 (#440, reopened) — a stray tty write does not survive while a CHILD is running.
+///
+/// THE state #440 was reported in: "stayed through several turns, **across a child agent's run**".
+/// The two gates above miss it by construction — `gate82` runs a `!` shell command and
+/// `accept_440` types a keystroke, and both are non-child redraws, which erase unconditionally.
+/// The bug lives only in the child-frame path: an idle lead is idle for the whole life of its
+/// children, so every frame it paints while they run is a CHILD frame — and #472 taught
+/// `draw` to skip the clear on those (that was the flapping fix). With no non-child frame in
+/// between, nothing repainted the cells the foreign write corrupted for the entire run.
+///
+/// So this gate runs a child, lets the lead's own turn end (the lead is then idle and its ONLY
+/// frames are the child's), writes a token to the rule row above the composer from outside the
+/// renderer, and requires a later frame to repaint it away **while the child is still running**.
+/// The fix bounds the child-frame clear by a cadence rather than dropping it, so the token cannot
+/// outlive ~1 s; the child emits paced tool calls for several seconds, so the cadence is certain
+/// to fire inside the gate.
+///
+/// Nothing waits on a clock as its SIGNAL: the awaited condition is the token's disappearance,
+/// and the child's own paced calls are what produce the frames. The gateway log (not the grid)
+/// is what proves the child was still alive at that point.
+#[test]
+fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
+    let _serial = pty_lock();
+    const STRAY: &str = "GARBLE440CHILD";
+    const CHILD_MODEL: &str = "child-440";
+    const LEAD_IDLE_MARK: &str = "LEAD_440_IDLE_TURN_ENDED";
+    // The child paces itself: each tool-use reply is held briefly, so its calls reach the tree
+    // over SECONDS rather than in one burst — twelve at 300 ms is ~3.6 s of child frames, more
+    // than three erase cadences. The LAST reply is held for the gate's lifetime, so the child is
+    // still running at the assertion point (its final reply is never written).
+    let mut child_replies: Vec<GatewayReply> = (0..12)
+        .map(|n| {
+            GatewayReply::held(
+                tool_use_turn_body(
+                    &format!("c{n}"),
+                    "Read",
+                    &serde_json::json!({
+                        "file_path": format!("/tmp/jack-440-absent-{n}")
+                    })
+                    .to_string(),
+                ),
+                Duration::from_millis(300),
+            )
+        })
+        .collect();
+    child_replies.push(GatewayReply::held(
+        text_turn_body("the child's work is done"),
+        Duration::from_secs(120),
+    ));
+    let scripted = child_replies.len();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-440",
+                "Hold the terminal while I read.",
+                "Read a few files and report.",
+                CHILD_MODEL,
+            )),
+            // The lead's SECOND reply ends its turn: from here the lead is IDLE and every frame
+            // it paints is a child frame — exactly the reported state.
+            GatewayReply::now(text_turn_body(LEAD_IDLE_MARK)),
+        ],
+        children: vec![(CHILD_MODEL.to_string(), child_replies)],
+    });
+    let home = private_home("440-child-stray");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "start the background read and let me know");
+
+    // The lead's turn is OVER and the child is still on the pane. This is the precondition that
+    // makes the gate about the child path at all; without it a later non-child frame could erase
+    // and the gate would pass vacuously.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains(LEAD_IDLE_MARK) && grid.lines().any(|l| l.contains("\u{21e2} agent:"))
+        }),
+        "the lead never went idle with the child still on the pane, so no child-frame-only \
+         state was reached (#440):\n{}",
+        sess.grid_text()
+    );
+    // Measured, not inferred: the child's first reply has been WRITTEN, so it really started.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().child_served(CHILD_MODEL) >= 1),
+        "the background child never started, so there was no child frame to erase:\n{}",
+        sess.grid_text()
+    );
+
+    // The foreign writer: put a token on the rule row above the composer — the row #440's
+    // fragment sat on, and a row of the frame that never changes, so an incremental diff can
+    // never repair it.
+    let rule_row = sess
+        .composer_row_index()
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    sess.grid
+        .lock()
+        .unwrap()
+        .feed(&stray_cup(rule_row, STRAY));
+    assert!(
+        sess.grid_text().contains(STRAY),
+        "the simulated stray write did not land on the rule row, so this gate cannot measure the \
+         repaint:\n{}",
+        sess.grid_text()
+    );
+
+    // The property: some frame repaints the rule row away. The awaited condition IS the fix — on
+    // the pre-fix tree nothing ever clears during the child's run, so this expires and the gate
+    // fails (#244: a blocked wait is a RED, not a shrug).
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains(STRAY)),
+        "a stray write outside the renderer survived a child's whole run (#440) — the lead is \
+         idle, so every frame it painted was a child frame and none repainted the corrupted row. \
+         served={} of {} scripted replies:\n{}",
+        log.lock().unwrap().child_served(CHILD_MODEL),
+        scripted,
+        sess.grid_text()
+    );
+
+    // …and it was repainted WHILE THE CHILD WAS STILL RUNNING. That is the whole issue: the
+    // fragment outlived the run precisely because nothing covers the state in which a child is
+    // alive and the lead is not.
+    let served = log.lock().unwrap().child_served(CHILD_MODEL);
+    assert!(
+        served < scripted,
+        "the child had already finished before the stray was repainted, so this gate did not \
+         exercise the child-frames-only state (#440): served={served} of {scripted}"
+    );
+    assert!(
+        sess.grid_text().lines().any(|l| l.contains("\u{21e2} agent:")),
+        "the child's row left the pane before the assertion, so the erase was not observed under \
+         a running child (#440):\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "440-child-stray: rule_row={rule_row} served={served}/{scripted} survived=false"
+    ));
+    sess.quit();
+}
+
 /// GATE 83 (#435) — `Esc` must stop a turn that is blocked in a FOREGROUND tool call.
 ///
 /// THE row: a `Bash` command that runs for minutes, and only SIGTERM stopped Jack. `bash::run`
