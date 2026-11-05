@@ -971,6 +971,33 @@ impl DispatchState {
         self.mode.lock_ok().clone()
     }
 
+    /// This turn's dispatch **outcome**, for the turn-end trace line (#303).
+    ///
+    /// The turn-start line says only that the turn was *asked* to hand off; this says whether it
+    /// did. Without it "armed" and "handed off" are indistinguishable in a session log, which is
+    /// how this issue's "zero dispatches" stood for thirteen hours while being unmeasurable.
+    ///
+    /// `None` when the turn was never armed, so a purely conversational turn adds no line.
+    ///
+    /// * `handed-off` — a hand-off tool ran and stood the directive down.
+    /// * `fail-open` — the enforcement gate spent [`MAX_REFUSALS`] and let the work happen here.
+    /// * `local` — **armed, never handed off, and the work was done here anyway.** This is the
+    ///   residual case that matters: under `gate == false` (the documented default, spec :428) no
+    ///   refusal can occur, so this is the honest reading of a directive that did not hold.
+    #[must_use]
+    pub fn outcome(&self) -> Option<&'static str> {
+        if self.mode().is_none() {
+            return None;
+        }
+        if self.handed_off() {
+            return Some("handed-off");
+        }
+        if self.refusals() >= MAX_REFUSALS {
+            return Some("fail-open");
+        }
+        Some("local")
+    }
+
     /// The judge's score, when one was asked.
     #[must_use]
     pub fn score(&self) -> Option<f64> {
@@ -1439,6 +1466,36 @@ mod tests {
         assert!(tool_is_refused(&state, true, "Read", &serde_json::json!({})).is_none());
         state.reset();
         assert!(!state.handed_off());
+    }
+
+    /// #303: the turn-start line records that a hand-off was ASKED for; this records whether one
+    /// happened. The three readings must stay distinct — reporting a refused-and-failed-open turn
+    /// as `local` would hide the gate working, and reporting a hand-off as `local` would hide the
+    /// feature working. A turn that never armed adds no line at all.
+    #[test]
+    fn the_outcome_names_what_became_of_an_armed_turn() {
+        let state = DispatchState::default();
+        assert_eq!(state.outcome(), None, "an unarmed turn reports nothing");
+
+        // Armed, and the turn ends with the work still here (gate off: no refusal is possible).
+        state.arm("always", None, Some("directive".into()));
+        assert_eq!(state.outcome(), Some("local"));
+
+        // A hand-off outranks the refusal count: the model delegated after being refused.
+        for _ in 0..MAX_REFUSALS {
+            state.note_refusal();
+        }
+        state.stand_down();
+        assert_eq!(state.outcome(), Some("handed-off"));
+
+        // The gate spent its budget and let the work happen here.
+        state.reset();
+        state.arm("always", None, Some("directive".into()));
+        for _ in 0..MAX_REFUSALS {
+            state.note_refusal();
+        }
+        state.fail_open();
+        assert_eq!(state.outcome(), Some("fail-open"));
     }
 
     #[test]

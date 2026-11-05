@@ -1980,6 +1980,18 @@ impl Agent {
             // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
             jack_provider::debug::log(&provider_failure_detail(err));
         }
+        // #303: the turn-start line says the turn was *asked* to hand off; this one says whether it
+        // DID. Both are needed to read a session: the pair is what turns "armed 13, dispatched 4"
+        // into a number anyone can measure from `--debug` alone. A skipped turn (worker loop,
+        // machine turn, ack) never armed, so `outcome()` is `None` and nothing is written.
+        if let Some(outcome) = self.dispatch_state.outcome() {
+            jack_provider::debug::log(&format!(
+                "auto-dispatch-outcome {} refusals={} gate={}",
+                outcome,
+                self.dispatch_state.refusals(),
+                self.config.dispatch.gate,
+            ));
+        }
         // #303 S2b: the phase ends with this run. Close the gate and remove the shadow **before**
         // any boundary record is written (the spec's order); the close is final, so a late
         // fire-and-forget writer is refused rather than resurrecting a completed phase.
@@ -9824,6 +9836,53 @@ mod tests {
         assert!(
             logged.contains(&format!("provider: {err}")),
             "the terminal failure must be logged in the shared spelling:\n{logged}"
+        );
+    }
+
+    /// #303: a session log could show that a turn was *asked* to hand off and nothing else, so
+    /// "armed" and "handed off" were indistinguishable — the reason "zero dispatches" could be
+    /// asserted for thirteen hours without being measurable. One ordinary work turn must now leave
+    /// an outcome line of its own, and that line must say the honest thing: this turn did the work
+    /// here rather than delegating it.
+    #[tokio::test]
+    async fn an_armed_turn_reports_its_dispatch_outcome() {
+        let path = install_debug_sink();
+        // The sink is process-wide and the file is appended by EVERY test in this binary, so a
+        // bare `contains` could pass on another test's line. Only the bytes written from here on
+        // are this test's reading.
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "done, locally".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        // The default dispatch mode is `always`: a real work request arms the directive.
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "fix the failing pty test and report how you verified it".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("stub turn runs");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains("auto-dispatch mode=always armed=true"),
+            "the turn-start line must still say the turn was armed; this turn wrote:\n{logged}"
+        );
+        assert!(
+            logged.contains("auto-dispatch-outcome local refusals=0 gate=false"),
+            "an armed turn that did the work here must SAY so, or the two readings stay \
+             indistinguishable; this turn wrote:\n{logged}"
         );
     }
 
