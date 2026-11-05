@@ -10943,7 +10943,8 @@ mod tests {
         assert_eq!(ui.task_count(), 2, "the first list was not captured");
 
         // A malformed call must not erase a list the operator may be looking at.
-        ui.emit(write("t2", serde_json::json!({"note": "no todos here"}))).await;
+        ui.emit(write("t2", serde_json::json!({"note": "no todos here"})))
+            .await;
         assert_eq!(
             ui.task_count(),
             2,
@@ -10958,7 +10959,11 @@ mod tests {
             ]}),
         ))
         .await;
-        assert_eq!(ui.task_count(), 1, "the second list did not replace the first");
+        assert_eq!(
+            ui.task_count(),
+            1,
+            "the second list did not replace the first"
+        );
         ui.toggle_task_list();
         let text = frame(&ui);
         assert!(
