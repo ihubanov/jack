@@ -1744,8 +1744,8 @@ runs the injected sleeper on a short-lived monitor thread and awaits its wake th
 `AtomicWaker`, so the `model_call_or_cancel` race the caller already holds can win *while* a
 cancellable run waits — a cancel during the backoff ends the turn at once instead of after the
 sleep. `accept_433_esc_ends_a_retry_backoff` and `accept_433_ctrl_c_ends_a_retry_backoff` prove the
-gateway is asked no further attempt after the keystroke. A run with no token keeps the plain
-blocking sleep. (3) The token
+gateway is asked no further attempt after the keystroke. A run with no token simply awaits the same
+sleeper to completion. (3) The token
 is the same type and the same checks for the lead and its children, but it is per **run**: the lead
 passes its per-turn token, a child its spawn token. A lead cancel reaches its foreground children
 through the registry; a child cancel does not cancel the lead. (4) **#371's Esc row changed its

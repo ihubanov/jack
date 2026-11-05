@@ -2332,7 +2332,6 @@ impl Agent {
                         streamed,
                         observer,
                         &self.config.model,
-                        cancel,
                     ),
                 )
                 .await;
@@ -2359,7 +2358,6 @@ impl Agent {
                                         streamed,
                                         observer,
                                         fallback,
-                                        cancel,
                                     ),
                                 )
                                 .await;
@@ -2406,7 +2404,6 @@ impl Agent {
                             false,
                             observer,
                             &self.config.model,
-                            cancel,
                         ),
                     )
                     .await;
@@ -3324,9 +3321,6 @@ impl Agent {
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
-        // #433: present exactly when the caller wrapped this call in `model_call_or_cancel`. Its
-        // presence selects the YIELDING backoff, so the caller's token race can win mid-wait.
-        cancel: Option<&CancelToken>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let mut attempt = 0u32;
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
@@ -3411,16 +3405,10 @@ impl Agent {
                             "model call failed: {detail} after {attempt} attempts",
                         )));
                     };
-                    // #433: a cancellable run YIELDS during the backoff, so the
-                    // `model_call_or_cancel` race the caller already holds can end the turn while
-                    // it waits — instead of the cancel being observed only after the sleep. A run
-                    // with no token keeps the plain blocking sleep (and unit tests keep their
-                    // injected no-op sleeper).
-                    if cancel.is_some() {
-                        self.backoff_sleep(wait).await;
-                    } else {
-                        (self.retry_sleep)(wait);
-                    }
+                    // #433: the backoff YIELDS (monitor thread + AtomicWaker), so the
+                    // `model_call_or_cancel` race a caller holds can end the turn while it waits —
+                    // instead of the cancel being observed only after the sleep.
+                    self.backoff_sleep(wait).await;
                     spent_ms = spent_ms.saturating_add(wait);
                 }
             }
@@ -3436,8 +3424,8 @@ impl Agent {
     /// `CancelToken`; before this, `(self.retry_sleep)(wait)` blocked the loop thread for the
     /// whole sleep and a cancel issued during it was not observed until the ladder finished.
     ///
-    /// Called only on a cancellable run ([`Option::is_some`] at the call site); a run with no
-    /// token keeps the plain blocking sleep, and unit tests keep their injected no-op sleeper.
+    /// The injected [`Agent::retry_sleep`] runs on the monitor thread, so a unit test's no-op
+    /// sleeper still drives the ladder without waiting it out.
     async fn backoff_sleep(&self, ms: u64) {
         struct Wait {
             done: AtomicBool,
