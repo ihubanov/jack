@@ -832,8 +832,13 @@ impl HttpSageConfig {
 /// names one: an unconfigured tier has nothing to probe, and a guessed endpoint is worse than none
 /// (#226).
 ///
-/// #227: the node-start tier probe treats this as the **third** candidate — after the local GPU
-/// and CPU tiers — so a configured remote is a fallback, never an override.
+/// #475: the node-start tier probe treats this as the **FIRST** candidate, ahead of the local GPU
+/// and CPU tiers — a configured remote is the primary and the local engine is the fallback.
+///
+/// #489: this doc used to say the opposite ("the third candidate … a fallback, never an
+/// override"), left over from the #227 ordering that #475 replaced. The stale sentence is what made
+/// the #489 wiring look correct on inspection while a session kept using a local engine: the probe
+/// really is remote-first, so the precedence lost elsewhere (`sage_node::adopt_embed`), not here.
 #[must_use]
 pub fn configured_embed_target() -> Option<(String, String)> {
     let managed = managed_embed_path().and_then(|p| embed_from_managed(&p));

@@ -1940,9 +1940,39 @@ pub(crate) fn embed_notice() -> Option<String> {
     EMBED_NOTICE.lock().ok().and_then(|slot| slot.clone())
 }
 
+/// #489 rule 1, the decision ALONE: given what this session has configured (if anything) and the
+/// URL the node recorded, which endpoint does the session use?
+///
+/// Pure on purpose. The defect is a precedence rule, and a precedence rule that lives only inside
+/// a function reading `std::env` and writing `std::env` can only be tested by mutating the test
+/// process's environment — which is shared, so the arm would be a race rather than a gate.
+#[derive(Debug, PartialEq, Eq)]
+enum EmbedAdoption<'a> {
+    /// Nothing is configured: the node's recorded URL is adopted, as it always was.
+    Adopted(&'a str),
+    /// The operator configured an endpoint. It is kept and the record is refused.
+    Kept,
+}
+
+/// #489 rule 1: **an explicitly set `JACK_EMBED_URL` WINS** over the node's record. The record
+/// says what the node's OWNER measured for its own wire; it is not an instruction to this process.
+/// Adopting it while the operator pointed this session at a remote embedder overwrites that
+/// choice — exactly how two live sessions held connections to a local `llama-server` (42351) while
+/// their environment named the Jetson embedder. An UNSET env is not an override, so the fallback
+/// (join the tier the node started) is unchanged.
+fn embed_adoption<'a>(configured: Option<&str>, recorded: &'a str) -> EmbedAdoption<'a> {
+    if configured.is_some_and(|u| !u.trim().is_empty()) {
+        EmbedAdoption::Kept
+    } else {
+        EmbedAdoption::Adopted(recorded)
+    }
+}
+
 /// Join the embedding tier the node OWNER recorded (#227). No server is spawned here: one node,
 /// one server. A node started before this wiring has no record, and an old node is not a reason to
 /// invent one — the env is left exactly as the operator configured it.
+///
+/// #489 rule 1: an explicit `JACK_EMBED_URL` wins over the record; see [`embed_adoption`].
 fn adopt_embed(home: &Path) {
     let Some(v) = read_sentinel_json(home) else {
         return;
@@ -1957,13 +1987,30 @@ fn adopt_embed(home: &Path) {
     else {
         return;
     };
-    export_embed(
-        url,
-        embed
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default(),
-    );
+    let configured = std::env::var(jack_sage::EMBED_URL_ENV).ok();
+    match embed_adoption(configured.as_deref(), url) {
+        EmbedAdoption::Kept => {
+            // Say which endpoint this session actually uses: a session keeping the remote while
+            // its node serves locally must not be silent about it.
+            let kept = configured.as_deref().unwrap_or_default().trim();
+            tier_line(
+                "embed",
+                &format!(
+                    "jack: keeping the configured embedding tier at {kept}; the SAGE node records \
+                     {url}, which this session does not adopt (an explicit {} wins)",
+                    jack_sage::EMBED_URL_ENV
+                ),
+            );
+            return;
+        }
+        EmbedAdoption::Adopted(url) => export_embed(
+            url,
+            embed
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        ),
+    }
     if let Some(tier) = embed.get("tier").and_then(serde_json::Value::as_str) {
         tier_line(
             "embed",
@@ -3999,6 +4046,35 @@ mod tests {
         assert!(
             env_of(&off, judge_server::LLAMA_ARG_THREADS_ENV).is_none(),
             "the gate-off arm must not force a thread cap on the managed runtime"
+        );
+    }
+
+    /// #489 rule 1: a SET `JACK_EMBED_URL` wins over the node's embed record; an unset (or
+    /// whitespace-only) env keeps the historical "join the tier the node started" fallback. This
+    /// is the precedence itself, not a restatement of it: the defect was that the record was
+    /// adopted unconditionally, so the first arm fails on the pre-#489 code.
+    #[test]
+    fn an_explicit_embed_url_wins_over_the_node_record() {
+        let recorded = "http://127.0.0.1:42351/v1/embeddings";
+        let configured = "http://jetson.example:9501/v1/embeddings";
+        assert_eq!(
+            embed_adoption(Some(configured), recorded),
+            EmbedAdoption::Kept,
+            "a configured remote must not be overwritten by the node's local record"
+        );
+        // Whitespace is not a configuration — SAGE's own knobs treat it as unset, and adopting
+        // the record for it is what keeps a node-started local tier usable.
+        assert_eq!(
+            embed_adoption(Some("   "), recorded),
+            EmbedAdoption::Adopted(recorded)
+        );
+        assert_eq!(
+            embed_adoption(Some(""), recorded),
+            EmbedAdoption::Adopted(recorded)
+        );
+        assert_eq!(
+            embed_adoption(None, recorded),
+            EmbedAdoption::Adopted(recorded)
         );
     }
 

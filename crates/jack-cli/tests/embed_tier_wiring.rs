@@ -37,6 +37,8 @@ use common::{pid_alive, write_executable};
 // every `JACK_` string literal in `crates/**` (integration tests included), so a copied spelling
 // here would drift the conformance artifact (#448).
 use jack_sage::judge_server::GATE_ENV;
+// #489: the embedder knob's NAME, taken from the product for the same reason as `GATE_ENV` above.
+use jack_sage::EMBED_URL_ENV;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -684,5 +686,179 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
         wait_child_exit(&mut jack, 8),
         "jack did not exit on SIGTERM"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #489 rule 1, at the binary: a session that SET `JACK_EMBED_URL` keeps it and does NOT adopt the
+/// local embedder its node records.
+///
+/// The first Jack starts the node and its local `gpu` tier, which the sentinel records. A second
+/// Jack then attaches to that SAME node with a remote endpoint configured. The adopt path is the
+/// defect: it re-exported the node's recorded local URL over the operator's choice, so two live
+/// sessions held connections to `127.0.0.1:42351` while their environment named the Jetson
+/// embedder. The log is the witness because the adopted/kept decision is exactly what it prints:
+/// before #489 the second Jack says "joined the running SAGE node's embedding tier gpu at <local>";
+/// after it, "keeping the configured embedding tier at <remote>".
+///
+/// The URL is unreachable on purpose: an ATTACH never probes (the deciding half is `adopt_embed`),
+/// so a dead endpoint keeps the test bounded and proves the precedence is a decision rather than a
+/// side effect of a successful probe.
+#[test]
+fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_record() {
+    let _serial = serial();
+    let dir = scratch("precedence");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
+    let gguf = dir.join("gte.gguf");
+    std::fs::write(&gguf, b"stub").expect("gguf stub");
+    let remote_url = "http://127.0.0.1:9/v1/embeddings";
+
+    // A: starts the node and the local gpu tier (no JACK_EMBED_URL set).
+    let mut first = base_command(&dir, &node)
+        .env(GATE_ENV, "off")
+        .env("JACK_LLAMA_SERVER_BIN", &llama)
+        .env("JACK_EMBED_GGUF", &gguf)
+        .env("EMBED_TEST_ARGV", dir.join("argv"))
+        .spawn()
+        .expect("spawn the first jack");
+    let snap = wait_attached_with_embed(&dir, &mut first);
+    let embed = snap.get("embed").expect("embed record");
+    assert_eq!(
+        embed.get("tier").and_then(serde_json::Value::as_str),
+        Some("gpu"),
+        "the owner must have recorded a LOCAL tier to adopt; sentinel:\n{snap:#}\njack.err:\n{}",
+        std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+    );
+    let server_pid = embed
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .expect("the gpu tier records the child's pid");
+
+    // B: attaches to the SAME node with a configured remote. `base_command` creates its stderr
+    // file, so the handle is replaced here to keep A's log from being truncated by B.
+    let b_err = dir.join("jack-b.err");
+    let mut second = base_command(&dir, &node)
+        .env(GATE_ENV, "off")
+        .env(EMBED_URL_ENV, remote_url)
+        .stderr(Stdio::from(
+            std::fs::File::create(&b_err).expect("b stderr"),
+        ))
+        .spawn()
+        .expect("spawn the second jack");
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let log = loop {
+        let log = std::fs::read_to_string(&b_err).unwrap_or_default();
+        if log.contains("keeping the configured embedding tier") {
+            break log;
+        }
+        if Instant::now() >= deadline {
+            let _ = second.kill();
+            let _ = second.wait();
+            panic!(
+                "the attaching session never kept its configured endpoint; jack-b.err:\n{log}\n\
+                 jack.err:\n{}",
+                std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        log.contains(remote_url),
+        "the kept endpoint must be named so the operator knows what this session uses:\n{log}"
+    );
+    assert!(
+        !log.contains("joined the running SAGE node's embedding tier"),
+        "a set JACK_EMBED_URL must NOT adopt the node's local record (#489):\n{log}"
+    );
+    // The node record is still A's and still local: B adopted nothing and wrote nothing.
+    let after = sentinel_json(&dir).expect("sentinel still present");
+    assert_eq!(
+        after
+            .get("embed")
+            .and_then(|e| e.get("url"))
+            .and_then(serde_json::Value::as_str),
+        embed.get("url").and_then(serde_json::Value::as_str),
+        "an attacher must not rewrite the owner's embed record; sentinel:\n{after:#}"
+    );
+
+    // B leaves first (A is still attached), then A leaves as the last attacher and stops both.
+    signal(u64::from(second.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut second, 8),
+        "the attaching jack did not exit on SIGTERM"
+    );
+    assert!(
+        pid_alive(server_pid),
+        "the embedder must outlive the exit of a non-last attacher"
+    );
+    signal(u64::from(first.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut first, 8),
+        "the owner jack did not exit on SIGTERM"
+    );
+    assert!(
+        wait_gone(server_pid, 5),
+        "the last attacher's teardown must stop the embedding server"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #489 rule 2: a spawned embedder dies with its owner even when the owner runs NO exit hook.
+///
+/// The issue's orphan had a parent that had exited, leaving the 8.7 GB `llama-server` re-parented
+/// to `systemd --user` for 27 h. `SIGKILL` is the shape that produces it: no `detach_on_exit`, no
+/// signal handler, no `LocalServer::drop` — so nothing in Jack can stop the child, and only a
+/// kernel-level tie saves it. This is that tie, asserted at the binary: the embedder is a child of
+/// the `jack` process, so `PR_SET_PDEATHSIG` (armed in `embed_server::spawn`'s `pre_exec`) makes
+/// the kernel kill it the moment its owner is gone.
+///
+/// The measurement is the death of a process this test never signals: `wait_gone` polls
+/// `/proc/<pid>`, and the only signal sent here goes to JACK. Before #489 the child survived (the
+/// test failed on that assert), which is what makes it a gate rather than a tautology.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
+    let _serial = serial();
+    let dir = scratch("pdeathsig");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
+    let gguf = dir.join("gte.gguf");
+    std::fs::write(&gguf, b"stub").expect("gguf stub");
+
+    let mut jack = base_command(&dir, &node)
+        .env(GATE_ENV, "off")
+        .env("JACK_LLAMA_SERVER_BIN", &llama)
+        .env("JACK_EMBED_GGUF", &gguf)
+        .env("EMBED_TEST_ARGV", dir.join("argv"))
+        .spawn()
+        .expect("spawn jack");
+    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let server_pid = snap
+        .get("embed")
+        .and_then(|e| e.get("pid"))
+        .and_then(serde_json::Value::as_u64)
+        .expect("the gpu tier records the child's pid");
+    assert!(pid_alive(server_pid), "the embedding server must be live");
+
+    // SIGKILL: no handler runs, so the ONLY thing that can stop the child is the kernel tie.
+    signal(u64::from(jack.id()), libc::SIGKILL);
+    assert!(
+        wait_child_exit(&mut jack, 8),
+        "jack did not die on SIGKILL, so nothing is being measured"
+    );
+    assert!(
+        wait_gone(server_pid, 5),
+        "the embedding server (pid {server_pid}) outlived a SIGKILLed owner — this is the #489 \
+         orphan: nothing reaps it, and it holds the card until the next Jack happens to"
+    );
+
+    // No teardown ran (that is the point), so this test stops the node it started itself.
+    let node_pid =
+        sentinel_json(&dir).and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64));
+    if let Some(node_pid) = node_pid.filter(|p| pid_alive(*p)) {
+        signal(node_pid, libc::SIGKILL);
+        let _ = wait_gone(node_pid, 5);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
