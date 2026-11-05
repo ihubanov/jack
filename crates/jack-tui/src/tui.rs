@@ -684,6 +684,13 @@ pub struct TuiUi<B: Backend> {
     /// Lets [`TuiUi::draw`] build and measure only the lines inside the viewport instead of
     /// re-wrapping the whole history every frame (T-20/T-22).
     line_heights: Mutex<Vec<u16>>,
+    /// #478: `(width, valid_prefix)` — how many **leading** entries of [`TuiUi::line_heights`] are
+    /// still correct at that width. The version key alone made every streaming delta a cache miss,
+    /// so each frame re-wrapped the entire conversation; that is the scaling term this bounds.
+    /// An append leaves every existing row valid (so the prefix stands), an in-flight re-render
+    /// leaves everything before the block it rewrites valid, and only an edit that can touch any
+    /// row resets it to zero.
+    heights_valid: Mutex<(u16, usize)>,
     /// The status line (turn / stop reason, for now).
     status: Mutex<String>,
     /// The active turn, if one is in flight (#12, T-09/T-32): `(turn_id, live metrics)`. `None`
@@ -733,10 +740,33 @@ pub struct TuiUi<B: Backend> {
     /// the streamed text (T-18, `tui_pty.rs` gate36) sees the previous frame instead. `tick` reads
     /// this flag, so an owed frame paints within one driver tick without a repaint per delta.
     stream_pending: AtomicBool,
+    /// #478: a streamed delta changed the assistant/thinking buffer but has NOT been rendered.
+    ///
+    /// The frame budget alone bounded only the *paint*. The expensive part — re-rendering the whole
+    /// in-flight message (`render_markdown_cached` over the entire buffer) and rebuilding the
+    /// transcript — still ran on **every** delta in the event arm, and a held delta threw the
+    /// result away. So the budget capped the frame rate while the work stayed per-event: at 500
+    /// deltas/s the renderer still did 500 full markdown re-renders a second to paint 60 of them.
+    ///
+    /// The delta arms now only raise this flag, and the render happens where the paint actually
+    /// does ([`TuiUi::flush_stream_render`], called from `draw`). Nothing a held delta did is lost:
+    /// the buffer it pushed into is the input to that one deferred render.
+    render_dirty: AtomicBool,
     /// #478: frames painted since construction, so the guard test can assert a burst of streamed
     /// deltas is bounded by the frame budget rather than by the number of deltas.
     #[cfg(test)]
     frames_painted: AtomicU64,
+    /// #478: assistant/thinking renders performed since construction. `frames_painted` bounds the
+    /// PAINT; this bounds the WORK. Holding a delta to the budget is only a fix if the re-render
+    /// travels with it, and this counter is what makes that claim testable.
+    #[cfg(test)]
+    renders: AtomicU64,
+    /// #478: transcript lines re-wrapped since construction. This is the scaling half of the same
+    /// guard: the render counter above bounds the markdown work, this one bounds how much of the
+    /// conversation a single frame re-measures. A frame that reuses the cached prefix adds only the
+    /// lines that actually changed.
+    #[cfg(test)]
+    heights_measured: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -958,6 +988,7 @@ impl<B: Backend> TuiUi<B> {
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
             line_heights: Mutex::new(Vec::new()),
+            heights_valid: Mutex::new((0, 0)),
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
@@ -967,8 +998,13 @@ impl<B: Backend> TuiUi<B> {
             frame_budget: Mutex::new(None),
             stream_frame_at: Mutex::new(None),
             stream_pending: AtomicBool::new(false),
+            render_dirty: AtomicBool::new(false),
             #[cfg(test)]
             frames_painted: AtomicU64::new(0),
+            #[cfg(test)]
+            renders: AtomicU64::new(0),
+            #[cfg(test)]
+            heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
@@ -1277,6 +1313,21 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn frames_painted(&self) -> u64 {
         self.frames_painted.load(Ordering::Relaxed)
+    }
+
+    /// #478: assistant re-renders performed, for the render-work guard test. The budget test above
+    /// bounds the PAINT; this bounds the WORK that the paint used to drag along per event.
+    #[cfg(test)]
+    fn renders(&self) -> u64 {
+        self.renders.load(Ordering::Relaxed)
+    }
+
+    /// #478: transcript lines re-wrapped since construction, for the height-cache guard. Bounds the
+    /// scaling term the render counter cannot see: how much of the conversation one frame
+    /// re-measures.
+    #[cfg(test)]
+    fn heights_measured(&self) -> u64 {
+        self.heights_measured.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -2209,13 +2260,13 @@ impl<B: Backend> TuiUi<B> {
             .lock()
             .unwrap()
             .push(Line::from(line.into()));
-        self.bump_transcript();
+        self.bump_transcript_append();
     }
 
     /// Append a styled line.
     fn push_styled(&self, spans: Vec<Span<'static>>) {
         self.transcript.lock().unwrap().push(Line::from(spans));
-        self.bump_transcript();
+        self.bump_transcript_append();
     }
 
     /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
@@ -2227,22 +2278,67 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// Invalidate the wrapped-height cache after a transcript edit (T-20/T-22).
+    ///
+    /// #478: the conservative form — it discards the whole cached table. Use
+    /// [`TuiUi::bump_transcript_from`] when the edit is known to have left the leading lines alone
+    /// and [`TuiUi::bump_transcript_append`] for a pure append, so a streaming frame re-wraps only
+    /// the suffix instead of the history.
     fn bump_transcript(&self) {
+        *self.transcript_version.lock().unwrap() += 1;
+        self.heights_valid.lock().unwrap().1 = 0;
+    }
+
+    /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
+    /// truncated back to `row` and re-extended from there, so the heights before `row` still hold.
+    fn bump_transcript_from(&self, row: usize) {
+        *self.transcript_version.lock().unwrap() += 1;
+        let mut valid = self.heights_valid.lock().unwrap();
+        valid.1 = valid.1.min(row);
+    }
+
+    /// #478: invalidate a pure append. Every row already measured is still correct, so the cached
+    /// prefix stands and the next frame wraps only the lines that were just added.
+    fn bump_transcript_append(&self) {
         *self.transcript_version.lock().unwrap() += 1;
     }
 
-    /// Re-render the current assistant message into the transcript **in place** (#189), attributed
-    /// (#145): truncate back to where the message began and re-emit the whole markdown-rendered
-    /// block. Called on every delta, so text is visible as it arrives and a table is aligned the
-    /// moment its rows are complete — progressive rendering, not a message-end flush. The final
-    /// (incomplete) line is **clipped** (T-18, spec §4.2/§13.4) while the turn is in flight.
+    /// Mark the in-flight assistant message for an in-place re-render (#189), attributed (#145).
+    ///
+    /// The render re-emits the whole markdown block from where the message began, so text appears
+    /// as it arrives and a table is aligned the moment its rows are complete — progressive
+    /// rendering, not a message-end flush. The final (incomplete) line is **clipped** while the
+    /// turn is in flight (T-18, spec §4.2/§13.4).
+    ///
+    /// #478: the render itself is DEFERRED to [`TuiUi::flush_stream_render`], which the next frame
+    /// runs immediately before it reads the transcript. Doing it here meant every delta paid the
+    /// whole message's markdown cost and a full transcript rebuild, and a delta the frame budget
+    /// then held threw that work away — the budget capped the frame rate but left the cost
+    /// per-event, which is the reported burn. Raising a flag instead makes the work per-FRAME, so
+    /// it travels with the paint that needs it.
     fn rerender_assistant(&self) {
-        self.render_assistant(true);
+        self.render_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// #478: pay a deferred assistant render, if one is owed.
+    ///
+    /// Called at the top of [`TuiUi::draw`] (before it clones the transcript) and from
+    /// [`TuiUi::seal_assistant_block`] (before it clears the buffer it would read). Cheap when
+    /// nothing is owed: one relaxed load.
+    fn flush_stream_render(&self) {
+        if self.render_dirty.swap(false, Ordering::Relaxed) {
+            self.render_assistant(true);
+        }
     }
 
     /// Render the assistant buffer into the transcript in place; `clipped` hides the partial final
     /// line while streaming (T-18), `false` draws the whole buffer (message end / commit).
     fn render_assistant(&self, clipped: bool) {
+        // #478: a render of the buffer satisfies any deferred request for one, and the counter
+        // lives HERE rather than in the caller so it counts the work — revert the deferral and a
+        // burst of deltas renders 64 times instead of once, which is what the guard asserts.
+        self.render_dirty.store(false, Ordering::Relaxed);
+        #[cfg(test)]
+        self.renders.fetch_add(1, Ordering::Relaxed);
         let buf = self.assistant_buf.lock().unwrap().clone();
         if buf.is_empty() {
             return;
@@ -2293,12 +2389,15 @@ impl<B: Backend> TuiUi<B> {
             out.push(Line::from(spans));
         }
         let mut t = self.transcript.lock().unwrap();
+        // #478: the row the rewrite actually starts from — `start` when the block still exists,
+        // else the live tail (the truncate below is skipped, so the append happens there).
+        let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
         }
         t.extend(out);
         drop(t);
-        self.bump_transcript();
+        self.bump_transcript_from(from);
     }
 
     /// Seal the current assistant message block (#189). Any line that is **not** part of the
@@ -2308,6 +2407,9 @@ impl<B: Backend> TuiUi<B> {
     /// interleaved output and erases it — the tool-call line between two text messages, the defect
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
+        // #478: a deferred render still owed for this block must land before the buffer it reads
+        // is cleared, or the streamed text would be sealed away unrendered.
+        self.flush_stream_render();
         self.assistant_buf.lock().unwrap().clear();
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
     }
@@ -2339,13 +2441,16 @@ impl<B: Backend> TuiUi<B> {
         let start = *self.thinking_start.lock().unwrap();
         let n = lines.len();
         let mut t = self.transcript.lock().unwrap();
+        // #478: same rule as `render_assistant` — the prefix that survives is whatever the rewrite
+        // did not touch.
+        let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
         }
         t.extend(lines);
         drop(t);
         *self.thinking_len.lock().unwrap() = n;
-        self.bump_transcript();
+        self.bump_transcript_from(from);
     }
 
     /// Commit the live thinking block, if one is open (**T-24**), recording its transcript range so
@@ -3454,30 +3559,67 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
-    /// the pane width changed (T-20/T-22). A frame that arrives with no content change — a spinner
-    /// tick, a keystroke redraw — recomputes nothing, so the redraw cost no longer tracks the
-    /// conversation length.
+    /// the pane width changed (T-20/T-22).
+    ///
+    /// #478: a version bump alone used to mean a FULL rebuild, and every streaming delta bumps the
+    /// version — so during a turn this re-wrapped the entire conversation on every frame, the one
+    /// case where the history is longest and the frames are most frequent. It now reuses the
+    /// leading run of heights that [`TuiUi::bump_transcript_from`] /
+    /// [`TuiUi::bump_transcript_append`] proved untouched and re-wraps only the changed suffix, so
+    /// the per-frame cost tracks what changed rather than how long the conversation is.
     fn heights(&self, width: u16) -> Vec<u16> {
         let width = width.max(1);
         let version = *self.transcript_version.lock().unwrap();
         if *self.heights_key.lock().unwrap() == (version, width) {
             return self.line_heights.lock().unwrap().clone();
         }
-        // Rebuild outside any nested lock (each guard is released before the next is taken).
-        let transcript = self.transcript.lock().unwrap();
-        let mut heights: Vec<u16> = Vec::with_capacity(transcript.len());
-        for line in transcript.iter() {
-            heights.push(wrapped_height(line, width));
+        // Where the still-valid prefix ends, and how many rows there are. Each guard is taken and
+        // released on its own, matching the rest of this file's lock discipline — nothing here is
+        // ever nested inside the transcript guard.
+        let cached_len = self.line_heights.lock().unwrap().len();
+        let (valid_width, valid_prefix) = *self.heights_valid.lock().unwrap();
+        let len = self.transcript.lock().unwrap().len();
+        // Reuse the cached prefix only when it was measured at THIS width and still fits the
+        // transcript. Anything else (a resize, a wholesale edit) starts from zero.
+        let mut start = if valid_width == width {
+            valid_prefix.min(len)
+        } else {
+            0
+        };
+        // Defensive: a prefix the table cannot back is not reusable.
+        if cached_len < start {
+            start = 0;
         }
-        drop(transcript);
-        *self.line_heights.lock().unwrap() = heights.clone();
+        // Measure only the changed suffix, outside every lock.
+        let tail: Vec<u16> = {
+            let transcript = self.transcript.lock().unwrap();
+            transcript[start..]
+                .iter()
+                .map(|line| {
+                    #[cfg(test)]
+                    self.heights_measured.fetch_add(1, Ordering::Relaxed);
+                    wrapped_height(line, width)
+                })
+                .collect()
+        };
+        let heights = {
+            let mut heights = self.line_heights.lock().unwrap();
+            heights.truncate(start);
+            heights.extend(tail);
+            heights.clone()
+        };
         *self.heights_key.lock().unwrap() = (version, width);
+        *self.heights_valid.lock().unwrap() = (width, len);
         heights
     }
 
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
+        // #478: pay any deferred in-flight re-render BEFORE the terminal lock and before the
+        // transcript is read, so this frame carries the text every held delta left in the buffer
+        // and the render cost is paid once per frame instead of once per delta.
+        self.flush_stream_render();
         let mut term = self.terminal.lock().unwrap();
         // #387: the transcript pane renders the ACTIVE view. Main's rows are the default; an agent
         // view renders that agent's own captured lines. A selected id that has vanished falls back
@@ -5392,7 +5534,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // Accumulate then RE-RENDER the message in place (#189): plain text appears on the
                 // first delta (never withheld until the message ends — that blanked a completed
                 // turn, gate7/gate8), and markdown structure — a pipe table — resolves as soon as it
-                // is recognisable, as more text arrives.
+                // is recognisable, as more text arrives. #478: the re-render is DEFERRED to the next
+                // frame (`flush_stream_render`), so a delta the frame budget holds back costs a
+                // buffer push instead of a full markdown pass over the whole in-flight message.
                 self.assistant_buf.lock().unwrap().push_str(&text);
                 self.rerender_assistant();
             }
@@ -9636,6 +9780,186 @@ mod tests {
             ui.assistant_buf.lock().unwrap().len(),
             64,
             "every delta must reach the state even though only one frame painted"
+        );
+    }
+
+    /// #478: the frame budget must bound the WORK, not only the paint.
+    ///
+    /// The budget above stopped a burst from painting 64 frames, but the expensive part —
+    /// re-rendering the whole in-flight message and rebuilding the transcript — still ran in the
+    /// delta arm on every event, and the held frames threw the result away. So main-thread CPU
+    /// stayed linear in the delta rate while the frame COUNT was flat, which is exactly what the
+    /// reported burn looked like.
+    ///
+    /// The deferral is the fix: a delta raises a flag and the render happens where the paint does.
+    /// This is the guard — restore `renders.fetch_add` to the delta arm (or call
+    /// `render_assistant` there again) and it reads 64, not 1.
+    #[tokio::test]
+    async fn a_streamed_delta_burst_renders_on_the_frame_budget_not_per_event() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_frame_budget(Some(Duration::from_secs(3600)));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.renders();
+        for _ in 0..64 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let rendered = ui.renders() - before;
+        assert_eq!(
+            rendered, 1,
+            "64 streamed deltas must re-render the message at most once, rendered {rendered}"
+        );
+        // ...and the text still arrives: the deferred render reads the same buffer, so the single
+        // frame that does paint carries every delta the budget held.
+        assert_eq!(
+            ui.assistant_buf.lock().unwrap().len(),
+            64,
+            "the deferral must not drop a delta's text"
+        );
+    }
+
+    /// #478: a streaming frame must re-wrap only the lines that changed, not the history.
+    ///
+    /// The version key alone made every streaming delta a cache miss, because every delta bumps the
+    /// version — so the frames that arrive most often were the ones that re-measured the longest
+    /// transcript. That is the scaling term the render counter cannot see: it was flat in the delta
+    /// rate while staying linear in the conversation length. Reuse the proven-good prefix and this
+    /// burst re-wraps a handful of rows instead of the whole pane; make every bump a full
+    /// invalidation again and it re-wraps all of them.
+    #[tokio::test]
+    async fn a_streamed_delta_burst_re_wraps_only_the_changed_tail() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        for i in 0..60 {
+            ui.push_line(format!("prior line {i}"));
+        }
+        ui.draw();
+        let history = ui.transcript.lock().unwrap().len();
+        assert_eq!(history, 60);
+        assert!(
+            ui.heights_measured() >= 60,
+            "the first frame must measure the history once, measured {}",
+            ui.heights_measured()
+        );
+
+        // NO frame budget here: every delta paints, so every frame runs `heights()`. That is what
+        // makes this a gate on the CACHE rather than on the paint — the version bumps on every
+        // delta, so on the old code each of these frames re-wrapped the whole 60-line history.
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let before = ui.heights_measured();
+        let deltas = 20;
+        for _ in 0..deltas {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: "x".to_string(),
+            })
+            .await;
+        }
+        let re_wrapped = ui.heights_measured() - before;
+        assert!(
+            ui.frames_painted() > 0,
+            "the deltas must have painted, or this is not testing the cache"
+        );
+        // A full rebuild every frame would be at least `deltas * history`; reusing the proven
+        // prefix makes it the size of the in-flight block (a row or two per frame). Half the
+        // full-rebuild cost is a wide margin that still fails loudly if the reuse is removed.
+        let full_rebuild_cost = (deltas as u64) * (history as u64);
+        assert!(
+            re_wrapped < full_rebuild_cost / 2,
+            "streaming frames must re-measure the changed tail, not the whole history: \
+             re-wrapped {re_wrapped} rows over {deltas} frames against a {history}-row history \
+             (a full rebuild would be {full_rebuild_cost})"
+        );
+        // ...and the cache must still be RIGHT: it agrees with a from-scratch measurement AT THE
+        // SAME WIDTH, so the reuse path (the one this test just drove) is what produced it. The
+        // first call establishes the width-80 table; the append then forces a reuse, and the second
+        // call must match a full rebuild rather than merely repeat a full rebuild.
+        let width = 80;
+        ui.heights(width);
+        ui.push_line("one more row after the burst");
+        let cached = ui.heights(width);
+        let fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            cached.len(),
+            ui.transcript.lock().unwrap().len(),
+            "the cached table must cover the whole transcript"
+        );
+        assert_eq!(
+            cached, fresh,
+            "the reused prefix plus the re-wrapped tail must equal a full rebuild"
+        );
+    }
+
+    /// #478: reusing the cached prefix must never change the answer, across appends, an in-place
+    /// block rewrite and a resize — the three ways the table is invalidated.
+    #[tokio::test]
+    async fn the_incremental_height_cache_equals_a_full_rebuild() {
+        let ui = TuiUi::new(TestBackend::new(40, 24));
+        for i in 0..30 {
+            ui.push_line(format!("line {i} {}", "word ".repeat(i % 7)));
+        }
+        let width = 40u16;
+        let first = ui.heights(width);
+        assert_eq!(first.len(), 30);
+
+        // Appends extend a populated cache rather than corrupting it — and the extended table must
+        // still equal a full rebuild, which is the property the reuse path has to preserve.
+        for i in 0..10 {
+            ui.push_line(format!("more {i} {}", "wrap ".repeat(i)));
+        }
+        let grown = ui.heights(width);
+        assert_eq!(grown.len(), ui.transcript.lock().unwrap().len());
+        let grown_fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            grown, grown_fresh,
+            "reusing the appended-to prefix must equal a full rebuild"
+        );
+
+        // A middle block rewritten in place (what `toggle_run`/`toggle_think` do).
+        ui.splice_block(
+            5,
+            2,
+            &[Line::from("rewritten a lot a lot a lot a lot a lot")],
+        );
+        let rewritten = ui.heights(width);
+        let fresh: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, width))
+            .collect();
+        assert_eq!(
+            rewritten, fresh,
+            "the incremental cache must equal a full rebuild after an in-place rewrite"
+        );
+
+        // A resize must not reuse heights measured at the old width.
+        let narrow = ui.heights(20);
+        let fresh_narrow: Vec<u16> = ui
+            .transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| wrapped_height(line, 20))
+            .collect();
+        assert_eq!(
+            narrow, fresh_narrow,
+            "a narrower pane must re-measure every row"
         );
     }
 
