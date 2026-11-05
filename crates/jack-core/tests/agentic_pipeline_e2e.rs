@@ -271,6 +271,9 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 json!({
                     "description": "find why the release gate rejects the archive",
                     "prompt": child_brief,
+                    // #390: a read-only brief must name the specialist; a generic call is now
+                    // retargeted (refused) and would leave this turn with no hand-off at all.
+                    "subagent_type": "Explore",
                 }),
             ))
             .with_script(text_turn("handed off"))
