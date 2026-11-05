@@ -88,6 +88,30 @@ impl SageError {
     }
 }
 
+/// What a verified turn-end commit actually did, split by the **read-back** (#494).
+///
+/// #487 gave every write a read-back; this is the turn-end count derived from it. A submit's 2xx
+/// is not an input to either field: a record the node accepted but its memory gate is holding
+/// `proposed` is [`held`](Self::held), never [`committed`](Self::committed). Counting it as
+/// committed tells the model its facts are durable when they are only pending review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StagedCommit {
+    /// Records the read-back observed `committed`: durable knowledge this turn.
+    pub committed: usize,
+    /// Records the read-back observed held `proposed`: in the store and recallable, but the
+    /// memory gate has not settled them into durable knowledge.
+    pub held: usize,
+}
+
+impl StagedCommit {
+    /// How many staged records landed at all — durable plus held. A held record did land (it is
+    /// recallable); it is simply not settled.
+    #[must_use]
+    pub fn landed(&self) -> usize {
+        self.committed + self.held
+    }
+}
+
 /// The node RPC seam: `call(tool, input) → output`, keyed by the observed `sage_*` tool name.
 ///
 /// The tool name and input JSON are the observed client request shape (spec §1); the wire below
@@ -118,14 +142,14 @@ pub trait SageTransport {
         ))
     }
 
-    /// §13.8 commit: write **everything staged this turn**, returning how many records landed.
+    /// §13.8 commit: write **everything staged this turn**, counted by the read-back (#494).
     ///
     /// # Errors
     ///
     /// The first submit failure, after the buffer has been drained (a retry must not double-write
     /// a record that already landed).
-    fn commit_staged(&self) -> Result<usize, SageError> {
-        Ok(0)
+    fn commit_staged(&self) -> Result<StagedCommit, SageError> {
+        Ok(StagedCommit::default())
     }
 
     /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
@@ -208,12 +232,12 @@ impl<T: SageTransport> SageClient<T> {
         self.transport.commit_remember(request)
     }
 
-    /// §13.8 commit of every fact the model staged this turn.
+    /// §13.8 commit of every fact the model staged this turn, counted by the read-back (#494).
     ///
     /// # Errors
     ///
     /// The first submit failure; the buffer is drained either way.
-    pub fn commit_staged(&self) -> Result<usize, SageError> {
+    pub fn commit_staged(&self) -> Result<StagedCommit, SageError> {
         self.transport.commit_staged()
     }
 

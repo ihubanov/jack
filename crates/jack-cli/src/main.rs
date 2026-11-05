@@ -2030,11 +2030,18 @@ async fn invoke_tool(
     // #364: the verified turn end. `remember_fact` staged its record on this surface's buffer;
     // without this the process would exit and the buffer would die unwritten.
     let code = match sage::finish_tool_run(&surface) {
-        Ok(committed) => {
+        Ok(counts) => {
             if let Some(obj) = out.as_object_mut() {
+                // #494: the counts are the read-back's. A record the gate is holding is
+                // reported as `held`, never folded into `committed` — the caller must be able
+                // to tell "durable" from "pending review" here.
                 obj.insert(
                     "turn_end".into(),
-                    json!({ "status": "ok", "committed": committed }),
+                    json!({
+                        "status": "ok",
+                        "committed": counts.committed,
+                        "held": counts.held,
+                    }),
                 );
             }
             ExitCode::SUCCESS

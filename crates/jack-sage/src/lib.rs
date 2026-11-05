@@ -96,7 +96,7 @@ mod wire;
 // replacements, and read-back observations. Data only — no verdicts or thresholds.
 pub mod write_audit;
 
-pub use client::{SageClient, SageError, SageTransport};
+pub use client::{SageClient, SageError, SageTransport, StagedCommit};
 pub use hooks::{HookedSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
 pub use request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,

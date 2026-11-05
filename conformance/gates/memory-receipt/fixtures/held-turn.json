@@ -1,0 +1,14 @@
+[
+  {
+    "source": "sage-write-audit.jsonl, 2026-11-05T15:23:43Z (#303 note 26058) — the #494 measured failure",
+    "write_id": "w-1",
+    "tool": "remember_fact",
+    "readback": { "ran": true, "new_present": false, "new_held": true, "confirmation": "held" }
+  },
+  {
+    "source": "sage-write-audit.jsonl, 2026-11-05T15:23:43Z (#303 note 26058) — the #494 measured failure",
+    "write_id": "w-2",
+    "tool": "remember_fact",
+    "readback": { "ran": true, "new_present": false, "new_held": true, "confirmation": "held" }
+  }
+]
