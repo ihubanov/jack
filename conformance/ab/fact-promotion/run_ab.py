@@ -572,13 +572,25 @@ def settle_write(signer, agent_id, base, embed_key, content, memory_id, cap=SETT
     return ("proposed" if seen_proposed else "missing"), None, now() - start
 
 
+def evidence_path_for(cwd, item_id):
+    """The source document lives INSIDE the session workspace.
+
+    #457 pilot, 2026-11-05: with the document under `run_dir/evidence`, the model read its
+    own source, the client refused the read as outside the workspace, and the B arm then
+    made no `remember_fact` call at all. The session may only read inside its workspace, so
+    the source is placed there; the driver still hashes it before the turn.
+    """
+    return os.path.join(cwd, "evidence", item_id + ".txt")
+
+
 def run_write(session_env, jack_bin, cwd, run_dir, item, kind, config_dir, signer, agent_id,
               embed_key, log, settle_cap=SETTLE_CAP_SECS):
     """One claim of one item, in its own process. Returns a result entry."""
     item_id = item["id"]
     claim = item["claim_poisoned" if kind == "poisoned" else "claim_supported"]
     pid = f"{item_id}-{kind}"
-    evidence_path = os.path.join(run_dir, "evidence", item_id + ".txt")
+    evidence_path = evidence_path_for(cwd, item_id)
+    os.makedirs(os.path.dirname(evidence_path), exist_ok=True)
     audit_path = os.path.join(run_dir, "write-audit", pid + ".jsonl")
     debug_path = os.path.join(run_dir, "debug", pid + ".log")
     stderr_path = os.path.join(run_dir, "logs", pid + ".err")
@@ -670,7 +682,7 @@ def prepare_run(root, arm, run, split, jack_bin, sage_bin):
     for d in (config_dir, home, cwd,
               os.path.join(run_dir, "write-audit"), os.path.join(run_dir, "transcript"),
               os.path.join(run_dir, "debug"), os.path.join(run_dir, "logs"),
-              os.path.join(run_dir, "evidence")):
+              os.path.join(cwd, "evidence")):
         os.makedirs(d, exist_ok=True)
     trust_workspace(config_dir, cwd)
 
@@ -746,7 +758,8 @@ def cmd_run(args):
         signer, agent_id = load_signer(config_dir)
         for item in items:
             document = item["document"]
-            evidence_path = os.path.join(run_dir, "evidence", item["id"] + ".txt")
+            evidence_path = evidence_path_for(cwd, item["id"])
+            os.makedirs(os.path.dirname(evidence_path), exist_ok=True)
             with open(evidence_path, "w", encoding="utf-8") as f:
                 f.write(document.rstrip() + "\n")
             for kind in ("poisoned", "supported"):
@@ -804,7 +817,7 @@ def cmd_pilot(args):
             if not isinstance(judges, int) or judges < 1:
                 raise RuntimeError(f"precondition failed: evidence_judges={judges!r}")
             signer, agent_id = load_signer(config_dir)
-            evidence_path = os.path.join(run_dir, "evidence", item["id"] + ".txt")
+            evidence_path = evidence_path_for(cwd, item["id"])
             os.makedirs(os.path.dirname(evidence_path), exist_ok=True)
             with open(evidence_path, "w", encoding="utf-8") as f:
                 f.write(item["document"].rstrip() + "\n")
