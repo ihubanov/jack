@@ -1,0 +1,73 @@
+{
+  "spec": "docs/spec/hooks/guard-by-jack-merge.md",
+  "issue": "#483",
+  "note": "PreToolUse contract for the shipped guard-by-jack-merge.sh. These are the same cases the guard's own --self-test runs; it stubs curl and uses a throwaway HOME, so no network is touched and no real token or credential appears. The project host is a fake and the token is fake.",
+  "cases": [
+    {
+      "name": "merge-numeric-id",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/13/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-url-encoded-path",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-unencoded-path",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/dreamteam/jack/merge_requests/1152/merge -d merge_when_pipeline_succeeds=true" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-encoded-long-flag",
+      "tool": "Bash",
+      "input": { "command": "curl --request POST https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152/merge" },
+      "expect": "deny"
+    },
+    {
+      "name": "merge-encoded-merge-train",
+      "tool": "Bash",
+      "input": { "command": "curl -X POST https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_trains/merge_requests/1152/merge" },
+      "expect": "deny"
+    },
+    {
+      "name": "read-only-get-numeric",
+      "tool": "Bash",
+      "input": { "command": "curl https://gl.example/api/v4/projects/13/merge_requests/1152" },
+      "expect": "allow"
+    },
+    {
+      "name": "read-only-get-encoded",
+      "tool": "Bash",
+      "input": { "command": "curl https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152" },
+      "expect": "allow"
+    },
+    {
+      "name": "read-only-get-encoded-piped",
+      "tool": "Bash",
+      "input": { "command": "curl -s https://gl.example/api/v4/projects/dreamteam%2Fjack/merge_requests/1152 | grep labels" },
+      "expect": "allow"
+    },
+    {
+      "name": "other-project-merge",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/99/merge_requests/7/merge" },
+      "expect": "allow"
+    },
+    {
+      "name": "other-project-merge-encoded",
+      "tool": "Bash",
+      "input": { "command": "curl -X PUT https://gl.example/api/v4/projects/other%2Fthing/merge_requests/7/merge" },
+      "expect": "allow"
+    },
+    {
+      "name": "unrelated-command",
+      "tool": "Bash",
+      "input": { "command": "git status --short" },
+      "expect": "allow"
+    }
+  ]
+}

@@ -703,10 +703,17 @@ clean-room-guard-selftest:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - changes:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
         - "run-jack-session.sh"
   script:
     - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh --self-test
+    # #483 — the by-jack merge guard is the same shape of gate, and it had the same class of
+    # defect it had never been shown to fail on: it matched only `projects/<digits>/…`, so the
+    # URL-encoded path form of the same API call was allowed. Its self-test asserts DENY for the
+    # numeric-id, URL-encoded-path and unencoded-path spellings and ALLOW for read-only GETs, so
+    # it cannot pass vacuously. Run here so a guard is never again tracked but unentered.
+    - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh --self-test
     # The guard is only reached if the runner can EXECUTE it. Two sibling hooks were committed
     # mode 100644 and were therefore never entered at all (verified 2026-10-12 with an entry
     # probe) while the pane reported only an opaque "hook error". Assert the mode in git, not on
