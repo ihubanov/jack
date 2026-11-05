@@ -3493,8 +3493,13 @@ mod egress_tests {
     /// A verified turn end commits every staged record — one submit each, buffer drained.
     #[test]
     fn a_verified_turn_end_commits_every_staged_record() {
-        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        let (endpoint, seen) = serve_scripted(vec![ok.clone(), ok]);
+        // #487: a write is submit + read-back, so the node answers by route for as many
+        // connections as it receives — a positional script starves the read-back's embed/query
+        // and every write then reports unconfirmed.
+        let (endpoint, seen) = serve_write_node(
+            &http_response("200 OK", r#"{"memory_id":"m1"}"#),
+            Some(OBSERVED_STATUS_FILTER),
+        );
         let t = transport(&endpoint);
         t.call("sage_remember", &json!({"content": "first"}))
             .unwrap();
@@ -3509,13 +3514,22 @@ mod egress_tests {
         assert_eq!(t.commit_staged().unwrap(), 2);
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "one submit per staged record");
+        // #487 makes a write submit + read back (embed + query), so count the submits by route
+        // rather than assuming one request per record.
+        let submits: Vec<_> = seen
+            .iter()
+            .filter(|raw| request_path(raw.as_str()) == SUBMIT_PATH)
+            .collect();
+        assert_eq!(submits.len(), 2, "one submit per staged record");
         assert_eq!(
-            request_body(&seen[0])["content"].as_str(),
+            request_body(submits[0].as_str())["content"].as_str(),
             Some("first"),
             "the staged payloads are what lands"
         );
-        assert_eq!(request_body(&seen[1])["content"].as_str(), Some("second"));
+        assert_eq!(
+            request_body(submits[1].as_str())["content"].as_str(),
+            Some("second")
+        );
         assert!(
             t.staged.lock().unwrap().is_empty(),
             "the buffer is drained: a landed record is never resubmitted"

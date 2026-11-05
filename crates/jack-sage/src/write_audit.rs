@@ -407,7 +407,13 @@ mod tests {
     fn the_audit_stops_at_the_size_cap() {
         let dir = scratch("cap");
         let path = dir.join("audit.jsonl");
-        let cap = 200;
+        // The cap is derived from the record, not hardcoded: #487 added the `readback` fields and
+        // a record is ~237 bytes, so a fixed 200 refused the FIRST append and left no file to
+        // measure. Room for exactly one line pins the mechanism — the first append lands, the
+        // second is refused.
+        let one = serde_json::to_string(&write_record(Some("m0"), None, &Readback::default()))
+            .expect("a write record must serialize");
+        let cap = one.len() as u64 * 2 - 1;
         for n in 0..100 {
             let id = format!("m{n}");
             append_capped(
