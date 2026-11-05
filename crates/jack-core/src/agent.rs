@@ -13668,6 +13668,259 @@ mod tests {
         }
     }
 
+    /// #339 acceptance — the issue's own Done-when, on the live loop: **eight** report files of
+    /// ~150 lines each (the live reports were 64-133), read **once each**, with a write after every
+    /// two; the turn must reach all four writes, and the request on the last round must still
+    /// carry the earlier reads — here as the ledger's faithful summary.
+    ///
+    /// The paired assertions are the measurement. The first report's body is ABSENT from the last
+    /// request's transcript (so content alone cannot preserve the fact — the fold really engaged),
+    /// while the ledger still names all eight files with the step each was read and a summary of
+    /// what it contained. Fail-capable: drop the `append_turn_ledgers` call and the ledger
+    /// assertions redden while the body stays folded; restore the read window's eviction to drop
+    /// the ledger's source and the names redden instead.
+    #[tokio::test]
+    async fn eight_report_files_are_read_once_and_the_last_request_still_names_each_one() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        /// Serves `/w/report_<n>.md` as 150 numbered lines, the first one carrying the file's
+        /// marker, and counts the writes that actually reached the tool.
+        struct ReportRunner {
+            writes: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ToolRunner for ReportRunner {
+            async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+                if tool == "write_file" {
+                    self.writes.fetch_add(1, Ordering::Relaxed);
+                    return ToolOutput {
+                        content: "wrote".into(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                    };
+                }
+                let file = input
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let n: usize = file
+                    .trim_start_matches("/w/report_")
+                    .trim_end_matches(".md")
+                    .parse()
+                    .expect("the runner is only asked for report files");
+                let body = (1..=150)
+                    .map(|line| {
+                        if line == 1 {
+                            format!(
+                                "{line}\tREPORT-{n} findings for report {n}: {}",
+                                "y".repeat(48)
+                            )
+                        } else {
+                            format!("{line}\trow {line} of report {n} {}", "y".repeat(48))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ToolOutput {
+                    content: body,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let read_call = |n: usize| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("read-{n}"),
+                    name: Some("read_file".into()),
+                    arguments_json: format!("{{\"file_path\":\"/w/report_{n}.md\"}}"),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let write_call = |n: usize| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("write-{n}"),
+                    name: Some("write_file".into()),
+                    arguments_json: "{\"file_path\":\"/w/findings.md\"}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for n in 1..=8usize {
+            provider = provider.with_script(read_call(n));
+            if n % 2 == 0 {
+                provider = provider.with_script(write_call(n));
+            }
+        }
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "wrote the findings".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+
+        let mut history = Vec::new();
+        for i in 0..14 {
+            history.push(Message {
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text {
+                    text: format!("earlier turn {i}"),
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "read the eight reports and append findings after every two".into(),
+            }],
+            is_meta: false,
+        });
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(20),
+                session_id: Some("sess-339-eight".into()),
+                context_window: Some(12_000),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![
+                ToolDefinition {
+                    name: "read_file".into(),
+                    description: "Read a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+                ToolDefinition {
+                    name: "write_file".into(),
+                    description: "Write a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+            ],
+            Box::new(ReportRunner {
+                writes: Arc::clone(&writes),
+            }),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        let result = agent.run(history).await.expect("stub turn runs");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            4,
+            "the turn must reach the write after every two files"
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 13, "8 reads + 4 writes + the answer");
+        let request_text = |req: &jack_provider::Request| -> String {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.clone(),
+                    ContentBlock::ToolResult { content, .. } => content.to_string(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // The same request with the ledger removed: report 1's body carries its marker and the
+        // ledger quotes it in the summary, so a body-absence claim must be measured on the
+        // transcript alone.
+        let body_text = |req: &jack_provider::Request| -> String {
+            req.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } if !text.contains("<read-ledger>") => {
+                        Some(text.clone())
+                    }
+                    ContentBlock::ToolResult { content, .. } => Some(content.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let last = requests
+            .last()
+            .expect("the turn issued at least one request");
+        let text = request_text(last);
+        assert!(
+            text.contains("<read-ledger>"),
+            "the last request of a folded turn must carry the read ledger"
+        );
+        for n in 1..=8 {
+            assert!(
+                text.contains(&format!("/w/report_{n}.md")),
+                "report {n} was read this turn and must still be named, got:\n{text}"
+            );
+            assert!(
+                text.contains(&format!("— summary: starts \"REPORT-{n}")),
+                "report {n}'s ledger line must summarise what it contained, got:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("already read at step"),
+            "every ledger line must place its read at the step it happened"
+        );
+        assert!(
+            !text.contains("you re-read it"),
+            "each file was read once; the ledger must not report a re-read"
+        );
+        assert!(
+            !body_text(last).contains("REPORT-1 "),
+            "the first report's body must be folded — otherwise the ledger is not what preserves \
+             the read"
+        );
+    }
+
     /// #346 — the sub-agent fold, measured on the live loop. An agent whose config marks it a
     /// **sub-agent** (a session id AND an agent id) folds its request under its own key, so a long
     /// child run is bounded by the **same** rule as the lead's: past the budget, the request is the
