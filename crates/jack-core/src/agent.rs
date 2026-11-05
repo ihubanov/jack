@@ -283,6 +283,17 @@ pub trait TurnObserver: Send + Sync {
     ///
     /// Defaulted to a no-op so observers that do not draw a status row compile unchanged.
     fn usage(&self, _input_tokens: u32, _output_tokens: u32) {}
+    /// #295 gap 5: how many messages the request about to be dispatched **folded away** — the
+    /// oldest turns stay on disk but are no longer on the wire. `0` means the request carries the
+    /// full history.
+    ///
+    /// Fired once per model call, immediately after `request_messages` shaped the request, so a
+    /// live renderer can tell the operator how much of their conversation the model is no longer
+    /// being shown. Without it a folded session renders exactly like a short one: the conversation
+    /// keeps working while the operator cannot see that context was dropped.
+    ///
+    /// Defaulted to a no-op so observers that draw no history figure compile unchanged.
+    fn history_folded(&self, _older: usize) {}
     /// The model loop has **stopped**: this turn will ask the model nothing further. `ok` is
     /// whether the loop returned a result rather than a provider error — not whether the turn
     /// verified.
@@ -1396,6 +1407,12 @@ pub struct Agent {
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
     /// still queued), never to a restart.
     first_run: AtomicBool,
+    /// #295 gap 5: how many messages the **last request** folded away — on disk, off the wire.
+    /// `0` means the request carried the full history. The fold runs in [`Self::shape_request`],
+    /// which has no observer in scope, so its count is stored here and published by the caller of
+    /// [`Self::request_messages`]: a fold that silently dropped ten thousand messages is the same
+    /// class of defect as a failure that did not explain itself (#295 U3).
+    folded_older: AtomicUsize,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1461,6 +1478,7 @@ impl Agent {
             verification_exhausted: AtomicBool::new(false),
             verification_report_asked: AtomicBool::new(false),
             first_run: AtomicBool::new(true),
+            folded_older: AtomicUsize::new(0),
         }
     }
 
@@ -3304,6 +3322,20 @@ impl Agent {
         // and its length at the last point before dispatch: a length of 0 or an older preview
         // says the prompt did not ride the request, the ask's own length says it did.
         log_final_user_block(&request.messages);
+        // #295 gap 5: say how much history this request left behind. The fold runs inside
+        // `request_messages` with no observer in scope, so it stores the figure and this is where
+        // it is published — before the first byte, so the operator learns of it the moment the
+        // request that dropped those turns goes out rather than at some later turn.
+        //
+        // Main thread only: a sub-agent folds under its own key (#346), and a child's fold is not
+        // the operator's conversation. Firing it here would let a child's fold report a figure
+        // against the lead's transcript.
+        if let Some(obs) = observer {
+            let main = self.thread_key().is_some_and(|thread| thread.is_main());
+            if main {
+                obs.history_folded(self.folded_older.load(Ordering::Relaxed));
+            }
+        }
         // #306 S2: stamp the time-to-first-byte clock before the request goes out, so a call
         // waiting on its first chunk is not read as a stalled one.
         if let Some(obs) = observer {
@@ -4349,6 +4381,12 @@ impl Agent {
                 // #434: `tail_tokens=` is the acceptance measurement — a folded request's tail
                 // sits near `cap` (a quarter of the window), not at a fixed 16-17 messages.
                 let tail_tokens: usize = tail.iter().map(estimate).sum();
+                // #295 gap 5: record how much history this request dropped. The fold runs here,
+                // where no observer is in scope, so the figure is stored and published by the
+                // caller of `request_messages` — a fold that silently dropped a session's oldest
+                // turns is the same class of defect as a failure that did not explain itself.
+                self.folded_older
+                    .store(messages.len().saturating_sub(tail.len()), Ordering::Relaxed);
                 jack_provider::debug::log(&format!(
                     "jack-fold: folded sid={} older={} tail={} tail_tokens={} items={} cap={}",
                     thread.session_id(),
@@ -4404,12 +4442,20 @@ impl Agent {
             // fold: no counter, no `FOLD`/`folded` line, no sufficiency judgement. That is what
             // keeps folds far rarer than steps and the provider's prompt cache hot.
             jack_dynmem::FoldOutcome::Continued { prefix, tail } => {
+                // #295 gap 5: a continuing fold still keeps the same older history off the wire,
+                // so it reports the same figure — the operator must not see the count vanish
+                // because the next request continued an existing fold instead of making a new one.
+                self.folded_older
+                    .store(messages.len().saturating_sub(tail.len()), Ordering::Relaxed);
                 (self.assemble_folded(messages, prefix, tail), true)
             }
             // Unchanged: send the full history (fail-open). There is no prefix, so the
             // per-request block carries the whole memory rather than a delta.
             _ => {
                 self.set_prefix_ids(thread, Vec::new());
+                // #295 gap 5: nothing was folded away, so a stale figure from an earlier request
+                // must not survive — the request carries the whole history.
+                self.folded_older.store(0, Ordering::Relaxed);
                 (messages.to_vec(), false)
             }
         }
