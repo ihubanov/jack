@@ -11643,3 +11643,160 @@ fn accept_480_a_cancelled_helper_is_not_reported_as_stalled() {
     );
     sess.quit();
 }
+
+/// GATE 84 (#473) — the `--debug` sink is still written by the turn that FOLLOWS a turn ending at
+/// the stop gate.
+///
+/// The 2026-11-04 dogfood silence ended on exactly two records — `stop-gate … decision=ok` and
+/// `jack-memory: verified=true …` — and then the NEXT turn, which visibly did work in the pane,
+/// wrote nothing at all. This drives that shape against the real binary in interactive mode: turn 1
+/// is blocked by the stop gate (axis A at p=0.0), corrected, and passed; turn 2 is then submitted.
+///
+/// The assertion is the turn-start witness: exactly one `jack-turn: start` line per submit, with
+/// turn 2's line AFTER turn 1's stop-gate turn end, and at least one model request after that end.
+/// It fails on the pre-change binary for the right reason — there is no `jack-turn: start` line at
+/// all — and it fails if the sink dies at the turn boundary, because turn 2 then contributes no
+/// `request final_user` record after turn 1's end.
+#[test]
+fn gate84_the_debug_sink_writes_the_turn_after_a_stop_gate_turn_end() {
+    let _serial = pty_lock();
+    let home = private_home("473-turn-witness");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let read_debug = || std::fs::read_to_string(&debug).unwrap_or_default();
+
+    // Turn 1's FIRST axis judgement is a confident failure on axis A, so the stop gate blocks the
+    // turn and forces one self-correction model call. The confirm pass answers high, so the block
+    // stands; every later judgement passes. The block firing is asserted below — without it the
+    // second scripted reply would belong to turn 2 and this gate would prove nothing about a
+    // stop-gate turn end.
+    let axes = Arc::new(Mutex::new(0u32));
+    let axes_seen = Arc::clone(&axes);
+    let judge = serve_judge(move |body| {
+        let mut results = serde_json::Map::new();
+        if let Some(checks) = body.get("checks").and_then(serde_json::Value::as_object) {
+            let axes_call = checks.contains_key("verify_a");
+            let first_axes = if axes_call {
+                let mut n = axes_seen.lock().unwrap();
+                let first = *n == 0;
+                *n += 1;
+                first
+            } else {
+                false
+            };
+            for id in checks.keys() {
+                let p = if axes_call && first_axes && id == "verify_a" {
+                    0.0
+                } else {
+                    1.0
+                };
+                results.insert(id.clone(), serde_json::json!({ "p_yes": p }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    });
+    // Two model calls for turn 1 (the blocked answer, then the correction) and one for turn 2.
+    let url = serve_seq(vec![
+        text_turn_body("done"),
+        text_turn_body("done, verified"),
+        text_turn_body("turn two"),
+    ]);
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_VERIFY_GATE", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+            ("JACK_JUDGE_MODE", "http"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "finish the task");
+
+    // Wait for turn 1 to END at the stop gate: it blocked once, then passed, and the driver is back
+    // at the composer (the interrupt hint is gone). No fixed sleep — both halves are observables.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let text = read_debug();
+            text.contains("stop-gate: axis=A decision=block")
+                && text.contains("stop-gate: axis=- decision=ok")
+                && !s.grid_text().contains("esc to interrupt")
+        }),
+        "turn 1 never ended at the stop gate (block then ok); debug:\n{}\ngrid:\n{}",
+        read_debug(),
+        sess.grid_text()
+    );
+
+    submit(&sess, "carry on");
+
+    // Turn 2 must reach the model: its reply is rendered, and the debug sink gains a SECOND
+    // turn-start line. The post-seam model record itself is asserted on the line ordering below.
+    await_or_block!(
+        sess.wait_until(|s| {
+            read_debug()
+                .lines()
+                .filter(|line| line.contains("jack-turn: start"))
+                .count()
+                == 2
+                && s.grid_text().contains("turn two")
+        }),
+        "turn 2 produced no second turn-start line (or no reply); debug:\n{}\ngrid:\n{}",
+        read_debug(),
+        sess.grid_text()
+    );
+
+    let text = read_debug();
+    let lines: Vec<&str> = text.lines().collect();
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("jack-turn: start"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        starts.len(),
+        2,
+        "expected exactly one `jack-turn: start` line per submit; debug:\n{text}"
+    );
+    // Identity: the same process, and the sink the turn believes it is writing to. A changed pid
+    // would mean a child/re-exec; a different sink path would mean the log was retargeted.
+    for start in &starts {
+        assert!(
+            lines[*start].contains(&format!("pid={}", sess.pid)),
+            "turn-start line does not name this session's process; line={:?}",
+            lines[*start]
+        );
+        assert!(
+            lines[*start].contains(&format!("sink={debug_s}")),
+            "turn-start line does not name the --debug-file sink; line={:?}",
+            lines[*start]
+        );
+    }
+
+    let block = lines
+        .iter()
+        .position(|line| line.contains("stop-gate: axis=A decision=block"))
+        .expect("turn 1's stop-gate block is missing");
+    let turn_one_end = lines
+        .iter()
+        .position(|line| line.contains("stop-gate: axis=- decision=ok"))
+        .expect("turn 1's stop-gate pass is missing");
+    assert!(
+        starts[0] < block && block < turn_one_end,
+        "turn 1's block/pass are not inside its own turn; starts={starts:?} block={block} \
+         end={turn_one_end}"
+    );
+    assert!(
+        turn_one_end < starts[1],
+        "turn 1 did not end before turn 2 started: end={turn_one_end} turn2-start={}",
+        starts[1]
+    );
+    assert!(
+        lines[turn_one_end + 1..]
+            .iter()
+            .any(|line| line.contains("request final_user")),
+        "THE BUG: turn 2 wrote no model record after turn 1's stop-gate turn end; debug:\n{text}"
+    );
+    sess.quit();
+}
