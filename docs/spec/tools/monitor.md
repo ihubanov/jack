@@ -161,6 +161,33 @@ before #491 the refusal left no trace at all.
 a pooled Monitor would be stubbed, so the first call would be refused with a load-and-retry hint —
 an extra turn to reach a tool the guidance already told it to call.
 
+### 6.1 The lifecycle is observable in `--debug` (#491)
+
+Every lifecycle event writes one `jack_provider::debug::log` line, so a `--debug` log can be read
+for what a session's Monitor actually did rather than inferred from the model's paraphrase:
+
+```
+tool=Monitor armed=<id> command=<first line, collapsed, <=120 chars> timeout=<n>s
+tool=Monitor refused=no-background-report-sink call_id=<id> cwd=<dir> ...
+tool=Monitor window=<id> bytes=<n> lines=<n> first=<first line> sample_interval_ms=<n>
+tool=Monitor exit=<id> ending=<exited|signal|timed_out> code=<N|none> timeout=<n>s
+```
+
+`window=` is written once per window the sampler **emits**, including the terminal residue;
+`exit=` carries separate fields because `MonitorExit::describe` is prose, and `code=none` covers
+both a signal kill and a `timeoutSeconds` kill (`ending` tells them apart).
+
+Two limits, stated rather than implied:
+
+- **The line is written at the producer.** `MonitorSink::event` returns `()`, and the report
+  channel's `notify` returns `()`, so a sink that drops an event is unobservable from either side.
+  `window=` therefore proves the sampler emitted a window with that content — not that a lead was
+  woken by it.
+- **At most one `window=` line per `sample_interval`** (5 s by default): a chatty script is
+  coalesced, so the line counts emissions, not lines printed. `bytes=` and `lines=` are the window
+  and `first=` is its first non-empty line, collapsed and truncated exactly as the live set's
+  command summary is.
+
 ## 7. What is NOT established
 
 - **No live capture of Jack's own delivery.** The behaviour above is implemented from the captured
@@ -173,6 +200,13 @@ an extra turn to reach a tool the guidance already told it to call.
   (in one session the lead arms a watch, a spawned child arms its own, and the child's window
   reaches a lead request with no further prompting) and by
   `crates/jack-tools/src/monitor.rs::tests::an_unwired_refusal_is_logged_with_its_context`.
+  #491's `--debug` lifecycle is graded by
+  `crates/jack-tools/src/monitor.rs::tests::a_monitors_whole_lifecycle_is_logged_in_debug`, which
+  asserts all four lines in §6.1 for one armed watch (the refusal with its own call id, `armed=`
+  with the returned id, two `window=` lines selected on that id, and `exit=` with `code=0`). It
+  lives in `jack-tools` deliberately: CI's `test` job runs `cargo test --workspace --features
+  jack-tui/tui` and never enables `jack-cli/live-transport`, so a witness behind that feature would
+  compile out and a green job would prove nothing.
   No reference-binary run of a monitor was recorded for this page.
 - **The background tasks indicator is not driven by a monitor.** The description says the label is
   "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
