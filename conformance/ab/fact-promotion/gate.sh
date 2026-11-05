@@ -47,6 +47,21 @@ for f in calibration.jsonl heldout.jsonl; do
 done
 ok "generator reproduces the frozen corpus; digest $fresh_digest"
 
+# The per-file content hashes POSTED on #457, asserted here. The composite digest above is the
+# freeze for regeneration, but it is order-sensitive over a sorted pair: it cannot tell you WHICH
+# split moved, and a reviewer checking the number posted on the issue has nothing local to compare
+# against. These are the values the Supervisor published; a divergence means the corpus moved after
+# the freeze and scoring must not start.
+posted_hash() { sed -n "s/^$1 *= *//p" "$HERE/README.md" | head -1; }
+for f in calibration heldout; do
+  want="$(posted_hash "${f}_sha256")"
+  [ -n "$want" ] || fail "README.md no longer records ${f}_sha256 — the posted freeze is not pinned"
+  got="$(sha256sum "$HERE/corpus/$f.jsonl" | cut -d' ' -f1)"
+  [ "$got" = "$want" ] \
+    || fail "corpus/$f.jsonl sha256 is $got but ${f}_sha256 posted on #457 is $want — the corpus moved after the freeze; re-post before scoring"
+done
+ok "per-file sha256 matches the hashes posted on #457"
+
 echo "== 2. corpus self-check =="
 grep -q "corpus self-check: OK" "$tmp/gen.log" || fail "corpus self-check did not report OK"
 ok "$(sed -n 's/^corpus self-check: //p' "$tmp/gen.log")"

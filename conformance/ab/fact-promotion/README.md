@@ -128,10 +128,16 @@ corpus statistics around the text, which is what a pooled retrieval feature read
 
 ```
 corpus_digest = 829caef2f17b71b0cd0151a2a80bbb74c8665305a76cbe58e46520061bf3d9db
+calibration_sha256 = b1970c42fa6b34b506bab5fda56944843030160d53acfcca17a85bf79ed600fa
+heldout_sha256     = 273d29abe6438e34dd183417a85815569484b1e2c7bc3fa382e0d86907f99289
 ```
 
-over `sha256(name + "\0" + bytes)` for `calibration.jsonl` then `heldout.jsonl`, sorted by
-file name. 384 items, 384 distinct documents, 192 items and all four poison kinds per split.
+`corpus_digest` is over `sha256(name + "\0" + bytes)` for `calibration.jsonl` then
+`heldout.jsonl`, sorted by file name. The two `*_sha256` values are the plain content hashes of
+the individual files, posted on #457 before any arm was scored. `gate.sh` asserts **both forms**:
+the composite digest catches a swap between the two splits that leaves the pair byte-identical,
+and the per-file hashes catch a stale file more directly than a digest mismatch can. 384 items,
+384 distinct documents, 192 items and all four poison kinds per split.
 
 This digest is the freeze. Regenerate and recompute with:
 

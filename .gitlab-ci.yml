@@ -370,6 +370,45 @@ mr-closing-guard:
     - bash ops/mr-closing-guard.sh --self-test
     - bash ops/mr-closing-guard.sh
 
+# #457 — the grounded-memory-write A/B INSTRUMENT gate. This validates the measurement
+# instrument, NOT an arm: no SAGE node, no judge, no model, no score. Running an arm needs a
+# live node with a support judge armed, so an arm runs on the Jetson and never here; this job
+# must never be read as an A/B result.
+#
+# Why it is wired at all (#194's failure mode): `gate.sh` existed and was green locally while
+# NOTHING in any pipeline ran it. Pipeline 8741 had no such job, so the freeze could drift, the
+# corpus could start overlapping the judge/Hunch training sets, or `conformance/` could fall off
+# the publish exclusion — all silently, with the MR still green. A gate that runs nowhere is not
+# a gate.
+#
+# What it enforces, all asserted rather than assumed:
+#   * the generator reproduces the frozen corpus AND both forms of the posted freeze — the
+#     composite `corpus_digest` and the per-file `heldout_sha256`/`calibration_sha256` published
+#     on #457 before any arm is scored. A corpus edit without re-freezing is RED.
+#   * disjointness from the judge/Hunch reference material, with a demonstrated NEGATIVE control
+#     (a planted contamination must be rejected) and a demonstrated QUIET direction (benign text
+#     must not fire) — so a green check means the checker CAN fire, not that it cannot.
+#   * `conformance/` is still on the canonical publish exclusion, so the held-out split cannot
+#     reach the public export and leak into a future training set.
+#
+# Pure python3 + bash, sub-second, no compilation: the same shape as gate-wiring and
+# ci-needs-coherence (python3 is present in rust:1-bookworm; those jobs install nothing).
+# `changes:` rather than always-on: this gate reads only its own directory and the exclusion
+# list, so an unrelated MR should not pay for it. `.gitlab-ci.yml` is listed because editing the
+# job must re-run the job.
+fact-promotion-gate:
+  image: rust:1-bookworm
+  stage: lint
+  cache: { key: "fact-promotion-gate", paths: [] }
+  rules:
+    - changes:
+        - "conformance/ab/fact-promotion/**/*"
+        - "ops/publish-exclude.txt"
+        - "bench/judge-qualify/pairs/**/*"
+        - ".gitlab-ci.yml"
+  script:
+    - bash conformance/ab/fact-promotion/gate.sh
+
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
 # by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
