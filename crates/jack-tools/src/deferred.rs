@@ -552,8 +552,8 @@ impl DeferredState {
         let mut inner = self.lock();
         let mut added = 0;
         for tool in tools {
-            let known = inner.pool.iter().any(|t| t.name == tool.name)
-                || inner.loaded.contains(&tool.name);
+            let known =
+                inner.pool.iter().any(|t| t.name == tool.name) || inner.loaded.contains(&tool.name);
             if known {
                 continue;
             }

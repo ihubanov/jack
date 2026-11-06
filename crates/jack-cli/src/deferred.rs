@@ -1415,7 +1415,11 @@ mod live_roster_tests {
     /// including the eager core — so later turns advertised no Bash/Read/Edit at all.
     #[tokio::test]
     async fn widening_adds_tools_and_drops_nothing() {
-        let base = vec![def("Bash"), def("Read"), def("mcp__squire__select_platform")];
+        let base = vec![
+            def("Bash"),
+            def("Read"),
+            def("mcp__squire__select_platform"),
+        ];
         let selector = DeferredSelector::from_definitions(&base);
         let before = selector.state().loaded();
 
@@ -1433,7 +1437,10 @@ mod live_roster_tests {
             );
         }
         assert!(
-            selector.state().pooled("mcp__squire__playwright_user_activity").is_some(),
+            selector
+                .state()
+                .pooled("mcp__squire__playwright_user_activity")
+                .is_some(),
             "#315: the new tool never reached the pool, so no turn could ever offer it"
         );
         assert_eq!(

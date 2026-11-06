@@ -543,11 +543,8 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
     // Stand-in for what a previous start recorded. `JACK_CONFIG_DIR` is the scratch home, so the
     // config home IS `home` here (not `home/.jack`) — see `resolve_config_home`.
     let last_good = "1.31.2";
-    std::fs::write(
-        home.join("squire-last-good.txt"),
-        format!("{last_good}\n"),
-    )
-    .expect("write last-good");
+    std::fs::write(home.join("squire-last-good.txt"), format!("{last_good}\n"))
+        .expect("write last-good");
 
     // `npx -y @sniffski/squire@latest` fails; `npx -y @sniffski/squire@1.31.2` execs the stub.
     let dir = home.join("fake-bin");

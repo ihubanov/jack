@@ -121,7 +121,9 @@ fn config_home_from_env() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     jack_config::resolve_config_home(
-        std::env::var(jack_config::CONFIG_DIR_KEYS[0]).ok().as_deref(),
+        std::env::var(jack_config::CONFIG_DIR_KEYS[0])
+            .ok()
+            .as_deref(),
         &home,
     )
 }
@@ -400,7 +402,6 @@ impl crate::deferred::LiveRoster for Lazy {
 }
 
 impl Lazy {
-
     /// Start the server over `spec`, temporarily rewriting the launch args.
     async fn connect_with(&self, spec: String, name: &str) -> Result<ServerSession, String> {
         let mut config = self.builtin.config.clone();
@@ -513,7 +514,9 @@ impl Lazy {
                 jack_provider::debug::log(&format!(
                     "jack-squire: launched spec={spec} version={} pinned={pinned} \
                      tools_advertised={} fallback_roster={}",
-                    resolved.as_deref().unwrap_or("unresolved (floating, npm lookup queued)"),
+                    resolved
+                        .as_deref()
+                        .unwrap_or("unresolved (floating, npm lookup queued)"),
                     session.tools.len(),
                     self.builtin.defs.len()
                 ));
@@ -543,7 +546,9 @@ mod tests {
     /// while `@latest` re-resolves the tag on each start.
     #[test]
     fn the_launch_floats_on_latest() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let manifest: Value = serde_json::from_str(SQUIRE_MANIFEST).unwrap();
         assert!(manifest.get("version").is_none(), "no invented version");
         std::env::remove_var(VERSION_ENV);
@@ -551,7 +556,10 @@ mod tests {
         match &squire().config.transport {
             TransportConfig::Stdio { command, args } => {
                 assert_eq!(command, "npx");
-                assert_eq!(args, &["-y".to_string(), "@sniffski/squire@latest".to_string()]);
+                assert_eq!(
+                    args,
+                    &["-y".to_string(), "@sniffski/squire@latest".to_string()]
+                );
                 assert_ne!(
                     args[1], SQUIRE_PACKAGE,
                     "a bare spec is reused from the npx cache instead of re-resolving"
@@ -573,7 +581,9 @@ mod tests {
     /// one observes the other's value — a flaky failure that looks like a logic bug.
     #[test]
     fn the_version_override_pins_a_release() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var(VERSION_ENV, "1.31.2");
         assert_eq!(resolved_pin().as_deref(), Some("1.31.2"));
         assert_eq!(launch_spec(), "@sniffski/squire@1.31.2");
@@ -621,7 +631,11 @@ mod tests {
     fn the_manifest_offers_unique_deferred_descriptors() {
         let builtin = squire();
         assert_eq!(builtin.name, "squire");
-        assert_eq!(builtin.defs.len(), 33, "the shipped roster (1.31.6, web-only)");
+        assert_eq!(
+            builtin.defs.len(),
+            33,
+            "the shipped roster (1.31.6, web-only)"
+        );
         let mut seen = std::collections::HashSet::new();
         for def in &builtin.defs {
             assert!(def.name.starts_with("mcp__squire__"), "{}", def.name);
@@ -835,7 +849,9 @@ mod timeout_tests {
     /// The install notice names the release and says it is not a hang.
     #[test]
     fn the_install_notice_is_informative() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::remove_var(VERSION_ENV);
         let note = install_notice(&launch_spec());
         assert!(note.contains("installing Squire"), "{note}");
