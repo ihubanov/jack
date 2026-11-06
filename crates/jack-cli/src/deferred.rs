@@ -120,11 +120,17 @@ impl ToolSelector for DeferredSelector {
         // #315: a built-in's roster is only known after its server starts, and the catalogue was
         // built before that. WIDEN it here (a no-op until the first call) — grow, never replace,
         // so a release newer than the shipped manifest can offer its new tools on a later turn.
+        //
+        // The `Arc`s are cloned OUT of the lock. A `std::sync::MutexGuard` is not `Send`, so if
+        // one is still alive at the `.await` below the whole future stops being `Send` and the
+        // turn path fails to compile. `drop(guard)` does not help — the async lowering decides
+        // from scope — but a temporary drops at the end of this statement, before the await.
         let rosters = self
             .live_rosters
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for roster in rosters.iter() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for roster in &rosters {
             if let Some(defs) = roster.live_definitions() {
                 let added = self.widen_with(&defs);
                 if added > 0 {
@@ -136,7 +142,6 @@ impl ToolSelector for DeferredSelector {
                 }
             }
         }
-        drop(rosters);
         let selection = self
             .state
             .preload_gated(key, request, self.embedder.as_deref(), self.gate.as_deref())
