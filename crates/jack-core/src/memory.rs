@@ -117,18 +117,26 @@ impl TurnCommit {
             // #448: the node's verdict (its reason and probability), when the sink could read
             // it. The receipt must not guess `judge unavailable` any more: a hold also happens
             // when the judge DID answer and scored the write below its acceptance bar.
+            //
+            // #488: `held` is a TIME-SCOPED READ-BACK observation, not a human action item. The
+            // turn-end read-back is one snapshot; it saw status `proposed`, which the node's
+            // auto-voter can commit moments later. Measured by the fresh-node gate, job 177498
+            // at sha 03556093: `turn_end {committed:0, held:1}` with the node gate pinned off,
+            // then `COMMITTED by consensus after 0.086s`. So this receipt says pending
+            // consensus at read-back, never "held for review", and keeps held as its own count
+            // (never folded into a committed or dropped tally).
             let verdicts = if self.held_verdicts.is_empty() {
                 String::new()
             } else {
                 format!(" The node's verdict: {}.", self.held_verdicts.join("; "))
             };
             return Some(format!(
-                "memory: {} fact(s) were accepted but are HELD FOR REVIEW — SAGE's memory judge \
-                 did not accept them, so they are not durable; a later recall surfaces a held \
-                 write only when it ranks among the top-K held rows for its query, so absence is \
-                 not proof it was dropped. They are kept for the review surface; nothing from \
-                 this turn is lost.{verdicts}",
-                self.held
+                "memory: {} fact(s) were accepted by the node and the turn-end read-back saw \
+                 status `proposed` — pending consensus at read-back, not durable yet (held={}; \
+                 its own count, never part of a committed tally). A later recall returns them \
+                 only when they rank among the top-K proposed rows for its query, so absence is \
+                 not proof they were lost. Nothing from this turn is lost.{verdicts}",
+                self.held, self.held
             ));
         }
         if self.committed > 0 {
@@ -867,9 +875,9 @@ mod tests {
         assert!(!is_low_value_observation(&record));
     }
 
-    /// #448: a write the node accepted but its judge holds for review must NOT be reported as
-    /// durable knowledge. The held receipt is the turn's honest surface, and it quotes the node's
-    /// own verdict rather than assuming the judge was unavailable.
+    /// #448/#488: the turn-end read-back saw the write `proposed`, so it must NOT be reported as
+    /// durable — and because that is a one-shot observation, it must be described as pending
+    /// consensus at read-back, never as a human "review queue" or an action item.
     #[test]
     fn a_held_commit_reports_held_never_stored() {
         let commit = TurnCommit {
@@ -882,8 +890,12 @@ mod tests {
             .receipt(true, None)
             .expect("a held write must leave a receipt");
         assert!(
-            receipt.contains("HELD FOR REVIEW"),
-            "the receipt must say the facts are held: {receipt}"
+            receipt.contains("pending consensus at read-back"),
+            "the receipt must describe the read-back observation: {receipt}"
+        );
+        assert!(
+            !receipt.contains("HELD FOR REVIEW") && !receipt.contains("held for review"),
+            "the receipt must not present a human review queue: {receipt}"
         );
         assert!(
             !receipt.contains("judge is unavailable"),
@@ -904,12 +916,16 @@ mod tests {
             "a held write is not unconditionally recallable: {receipt}"
         );
         assert!(
-            receipt.contains("top-K held rows"),
-            "the receipt must name the ranked held window: {receipt}"
+            receipt.contains("top-K proposed rows"),
+            "the receipt must name the ranked window: {receipt}"
         );
         assert!(
             receipt.contains("absence is not proof"),
-            "the receipt must not let a missing held row read as a drop: {receipt}"
+            "the receipt must not let a missing row read as a loss: {receipt}"
+        );
+        assert!(
+            receipt.contains("held=2"),
+            "held must stay its own number: {receipt}"
         );
         // The healthy path is unchanged: a durable commit still says so.
         let stored = TurnCommit {
@@ -920,6 +936,49 @@ mod tests {
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));
+    }
+
+    /// #488: a held write is its OWN count. It must never be folded into a dropped, failed or
+    /// rejected tally, and its receipt must not borrow that vocabulary — the record was accepted
+    /// and read back `proposed`, which is not a failure of the write.
+    #[test]
+    fn a_held_write_is_never_counted_as_dropped_or_failed() {
+        let held = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 1,
+            held_verdicts: Vec::new(),
+        };
+        let receipt = held
+            .receipt(true, None)
+            .expect("a held write must leave a receipt");
+        assert!(receipt.contains("held=1"), "{receipt}");
+        assert!(receipt.contains("pending consensus"), "{receipt}");
+        assert!(
+            !receipt.contains("dropped")
+                && !receipt.contains("failed")
+                && !receipt.contains("rejected")
+                && !receipt.contains("refused"),
+            "held must not borrow failure vocabulary: {receipt}"
+        );
+        assert!(
+            !receipt.contains("stored"),
+            "a held write must not be reported as durable: {receipt}"
+        );
+
+        // The unverified drop path keeps its own, distinct vocabulary: the two counts are never
+        // interchangeable.
+        let dropped = TurnCommit {
+            committed: 0,
+            dropped: 2,
+            held: 0,
+            held_verdicts: Vec::new(),
+        };
+        let receipt = dropped
+            .receipt(false, None)
+            .expect("a dropped write must leave a receipt");
+        assert!(receipt.contains("dropped 2 staged fact(s)"), "{receipt}");
+        assert!(!receipt.contains("held="), "{receipt}");
     }
 
     fn tool_use(id: &str, name: &str, input: serde_json::Value) -> Message {

@@ -1667,11 +1667,11 @@ impl HttpSageTransport {
                 if added > 0 {
                     envelope.total_count = envelope.memories.len() as i64;
                     let note = format!(
-                        "{added} memory(ies) are HELD FOR REVIEW (status `proposed`), not \
-                         committed knowledge; accept or reject them in the review surface. These \
-                         are only the top-K ranked held rows for this query, not the whole held \
-                         queue: a held memory that ranks below the window is not shown here. They \
-                         are listed after the committed records."
+                        "{added} memory(ies) are `proposed` — pending consensus at read-back, \
+                         not committed knowledge. These are only the top-K ranked proposed rows \
+                         for this query, not every proposed row in the store: one that ranks \
+                         below the window is not shown here. They are listed after the committed \
+                         records."
                     );
                     envelope.filter_note = Some(match envelope.filter_note.take() {
                         Some(existing) => format!("{existing} {note}"),
@@ -3418,8 +3418,12 @@ mod egress_tests {
         );
         assert_eq!(envelope.memories.len(), 1, "the held row is appended");
         let note = envelope.filter_note.as_deref().unwrap_or_default();
-        assert!(note.contains("top-K ranked held rows"), "{note}");
-        assert!(note.contains("not the whole held queue"), "{note}");
+        assert!(note.contains("top-K ranked proposed rows"), "{note}");
+        assert!(note.contains("not every proposed row"), "{note}");
+        assert!(
+            !note.contains("HELD FOR REVIEW") && !note.contains("held for review"),
+            "the recall note must not present a human review queue: {note}"
+        );
     }
 
     /// #451: the recall POST deadline follows SAGE's rerank budget instead of the generic 60 s.
@@ -3655,14 +3659,19 @@ mod egress_tests {
             note.contains("NOT YET STORED"),
             "the note must say the record is not stored yet: {note}"
         );
-        // #488: a later recall is not unconditional — a held write surfaces only when it ranks.
+        // #488: a later recall is not unconditional — a proposed write surfaces only when it
+        // ranks, and the observation is time-scoped rather than a human action item.
         assert!(
-            note.contains("top-K held rows"),
-            "the note must name the held ranking window: {note}"
+            note.contains("top-K proposed rows"),
+            "the note must name the ranking window: {note}"
         );
         assert!(
-            note.contains("absence is not proof it was dropped"),
-            "the note must not let a missing held write read as a drop: {note}"
+            note.contains("absence is not proof it was lost"),
+            "the note must not let a missing proposed write read as a loss: {note}"
+        );
+        assert!(
+            !note.contains("held for review") && !note.contains("HELD FOR REVIEW"),
+            "the staging note must not present a human review queue: {note}"
         );
         assert_eq!(
             out["grounding"].as_str(),

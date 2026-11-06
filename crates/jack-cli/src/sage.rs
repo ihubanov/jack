@@ -1816,9 +1816,14 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<jack_sage::Staged
 }
 
 /// #448: one held row as the turn reports it — the node's own reason plus the probability its
-/// judge scored. The node already phrases the reason (`held for review: lasting-memory uncertain
-/// (p=0.66)`), so it is quoted **verbatim**; only an empty reason is filled in from `p_yes`, and
-/// a zero/unrecorded p is named as held without a verdict detail.
+/// judge scored. The node already phrases the reason, so it is quoted **verbatim**; only an
+/// empty reason is filled in from `p_yes`, and a zero/unrecorded p is named without a verdict
+/// detail.
+///
+/// #488: the filled-in phrase is Jack's own vocabulary, and the turn-end read-back is a
+/// time-scoped observation — the record was `proposed` when sampled and can be committed by
+/// consensus moments later (job 177498 at sha 03556093: held at read-back, committed 0.086 s
+/// later). So the fallback says pending consensus, never "held for review".
 #[cfg(feature = "live-transport")]
 fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     let reason = item.reason.trim();
@@ -1827,9 +1832,9 @@ fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     }
     let scored = item.p_yes.is_finite() && item.p_yes > 0.0;
     if scored {
-        format!("held for review (p={:.2})", item.p_yes)
+        format!("pending consensus at read-back (p={:.2})", item.p_yes)
     } else {
-        "held for review".to_string()
+        "pending consensus at read-back".to_string()
     }
 }
 
@@ -2912,13 +2917,18 @@ mod tests {
             commit.held_verdicts.is_empty(),
             "the queue listed nothing, so no verdict may be invented: {commit:?}"
         );
-        // The model-visible line is the whole point: it must say held, never stored.
+        // The model-visible line is the whole point: it must name the read-back observation,
+        // never a human review queue, and never "stored".
         let receipt = commit
             .receipt(true, None)
             .expect("a held write must leave a receipt");
         assert!(
-            receipt.contains("HELD FOR REVIEW"),
-            "the receipt must say held for review: {receipt}"
+            receipt.contains("pending consensus at read-back"),
+            "the receipt must describe the read-back state: {receipt}"
+        );
+        assert!(
+            !receipt.contains("HELD FOR REVIEW") && !receipt.contains("held for review"),
+            "the receipt must not present a review queue: {receipt}"
         );
         assert!(
             !receipt.contains("stored"),

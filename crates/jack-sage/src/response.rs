@@ -294,9 +294,11 @@ impl StagedRecord {
     /// turn, and a later recall is how the model confirms it persisted.
     ///
     /// #488: a later recall is **not** an unconditional confirmation. The recall returns ranked
-    /// top-k rows, and a write the memory judge holds for review appears only from the held lane
-    /// and only when it ranks; the note says so, so a missing record is not misread as a drop.
-    pub const NOT_YET_STORED_NOTE: &str = "Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn, and dropped if the turn does not verify. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Recall it in a later turn to confirm it persisted — but a fact the memory judge holds for review appears only from the held lane and only when it ranks among the top-K held rows, so absence is not proof it was dropped.";
+    /// top-k rows, and a write the node still reports `proposed` appears only from the held lane
+    /// (status `proposed`) and only when it ranks; the note says so, so a missing record is not
+    /// misread as a loss. The read-back is time-scoped: the node's auto-voter can commit it
+    /// moments later (job 177498 at sha 03556093: held at read-back, committed 0.086 s later).
+    pub const NOT_YET_STORED_NOTE: &str = "Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn, and dropped if the turn does not verify. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Recall it in a later turn to confirm it persisted — but a write the node still reports as `proposed` appears only from the held lane and only when it ranks among the top-K proposed rows, so absence is not proof it was lost.";
 
     /// Build the observed `{staged:true, grounding:"none", note}` shape.
     #[must_use]
