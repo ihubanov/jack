@@ -4921,12 +4921,12 @@ mod egress_tests {
     fn an_unobserved_witness_does_not_unconfirm_a_landed_replacement() {
         let old_committed = http_response(
             "200 OK",
-            r#"{"memory_id":"old-1","status":"committed","domain_tag":"beast-sage.v2.agents"}"#,
+            r#"{"memory_id":"old-1","status":"committed","domain_tag":"test.agents"}"#,
         );
         let submit = http_response("200 OK", r#"{"memory_id":"new-1"}"#);
         let new_committed = http_response(
             "200 OK",
-            r#"{"memory_id":"new-1","status":"committed","domain_tag":"beast-sage.v2.agents"}"#,
+            r#"{"memory_id":"new-1","status":"committed","domain_tag":"test.agents"}"#,
         );
         let challenged = http_response("200 OK", r#"{"message":"ok","tx_hash":"t"}"#);
         // The witness read fails: what became of the old record is UNMEASURED.
@@ -4942,7 +4942,7 @@ mod egress_tests {
         config.replaces = true;
         let t = HttpSageTransport::new(config).unwrap();
         let mut request = RememberRequest::new("a fact");
-        request.domain = Some("beast-sage.v2.agents".into());
+        request.domain = Some("test.agents".into());
         request.replaces_memory_id = Some("old-1".into());
         request.replacement_reason = Some("stale".into());
         let readback = t.commit_now(&request).expect(
