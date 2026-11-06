@@ -67,6 +67,18 @@ pub const QUERY_PATH: &str = "/v1/memory/query";
 pub const HYBRID_PATH: &str = "/v1/memory/hybrid";
 /// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
 pub const SUBMIT_PATH: &str = "/v1/memory/submit";
+/// The single-record read (`GET /v1/memory/{memory_id}`). Its `status` and `domain_tag` are the
+/// only node-side facts the REPLACES protocol can act on: the old record's eligibility, the new
+/// record's `committed` wait, and the witness that the old record became `deprecated`.
+pub const MEMORY_PATH: &str = "/v1/memory";
+/// The challenge RPC (`POST /v1/memory/{memory_id}/challenge`). On a personal node one strike is
+/// decisive: the challenge tx deprecates the record as soon as it is included in a block.
+pub const CHALLENGE_SUFFIX: &str = "/challenge";
+/// The replacement commit poll: the submit is applied asynchronously, so the client reads the new
+/// record back with backoff for about 30 s in total (durations between attempts; the first read
+/// is immediate). After this budget the old record is left live — an uncommitted replacement is
+/// never challenged.
+pub const REPLACEMENT_POLL_MS: [u64; 8] = [0, 500, 1000, 2000, 4000, 8000, 8000, 6500];
 /// The node's **text** recall lane (`POST /v1/memory/search`, an FTS5 match over content rather
 /// than a cosine over vectors) — the lane `keyword_only` has always claimed to run (#364).
 pub const SEARCH_PATH: &str = "/v1/memory/search";
@@ -297,9 +309,11 @@ pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 /// submit and a loud line when the content is not visible.
 pub const VERIFY_WRITE_ENV: &str = "JACK_SAGE_VERIFY_WRITE";
 /// The REPLACES supersession arm (#456), **default OFF**. When off, the model-facing
-/// `remember_fact` schema is unchanged, no replacement field is forwarded, and the submit body is
-/// byte-identical to today's. When on, the schema exposes `replaces_memory_id` /
-/// `replacement_reason` and a non-empty replacement id is carried onto `POST /v1/memory/submit`.
+/// `remember_fact` schema is unchanged and the write path makes exactly today's calls. When on,
+/// the schema exposes `replaces_memory_id` / `replacement_reason` and a non-empty replacement id
+/// selects SAGE's four-call protocol: read the old record, submit the new one, poll the new one
+/// to `committed`, then challenge the old one. The submit body is identical on both arms —
+/// SAGE v11.25.1 has no replacement submit field.
 pub const REPLACES_ENV: &str = "JACK_SAGE_REPLACES";
 
 /// The REPLACES arm as a pure function of an env value, split out so it is testable without
@@ -725,10 +739,11 @@ pub struct HttpSageConfig {
     pub verify_write: bool,
     /// The REPLACES supersession arm (`JACK_SAGE_REPLACES`, #456), **default OFF**.
     ///
-    /// Off: the submit body omits `replaces_memory_id`/`replacement_reason` entirely, so it is
-    /// byte-identical to the pre-#456 wire. On: a non-empty replacement id is forwarded and a
-    /// post-write read-back is taken for the audit. Turning this on does not change any other
-    /// default.
+    /// Off: the write path is the ordinary submit plus read-back, and the submit body is
+    /// byte-identical to the pre-#456 wire. On: a non-empty replacement id runs the four-call
+    /// protocol (old read, submit, new-record poll, old-record challenge) and the write audit
+    /// records the outcome. The submit body carries no replacement field on either arm, because
+    /// SAGE v11.25.1 has none. Turning this on does not change any other default.
     pub replaces: bool,
     /// The node **evidence** arm (`JACK_SAGE_EVIDENCE`, #457), **default OFF**.
     ///
@@ -1081,6 +1096,83 @@ pub struct HttpSageTransport {
 struct ReplacementPair {
     old_id: String,
     new_id: String,
+}
+
+/// What the four-call supersession protocol achieved (#456).
+///
+/// SAGE trusts the caller about which memory is replaced and performs no equivalence check; the
+/// Hunch REPLACES decision is made by Jack before any call. These variants describe only what the
+/// NODE then did — `Realised` is set solely from a read-back showing the old record `deprecated`,
+/// never from "we sent the challenge".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementOutcome {
+    /// The old record was observed `deprecated` after the challenge. The only success.
+    Realised,
+    /// The old record failed the precondition (status/domain) or could not be read: no submit,
+    /// no challenge, nothing touched.
+    Skipped {
+        /// The precondition that stopped the attempt.
+        reason: String,
+    },
+    /// The new record never reached `committed` within the poll budget: the old record was NOT
+    /// challenged and stays live.
+    NewNotCommitted {
+        /// The last status observed, or why the read did not run.
+        reason: String,
+    },
+    /// The challenge was refused (a 403 means Jack does not own the domain, or any other
+    /// non-2xx): the replacement is NOT realised.
+    ChallengeRefused {
+        /// The node's refusal.
+        reason: String,
+    },
+    /// The challenge was accepted but a read-back did not observe the old record `deprecated`:
+    /// not realised.
+    NotObserved {
+        /// What the witness read observed instead.
+        reason: String,
+    },
+}
+
+impl ReplacementOutcome {
+    /// The audit/telemetry word for this outcome.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Realised => "realised",
+            Self::Skipped { .. } => "skipped",
+            Self::NewNotCommitted { .. } => "new_not_committed",
+            Self::ChallengeRefused { .. } => "challenge_refused",
+            Self::NotObserved { .. } => "not_observed",
+        }
+    }
+
+    /// Why the outcome is not a plain success, when it is not.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Realised => None,
+            Self::Skipped { reason }
+            | Self::NewNotCommitted { reason }
+            | Self::ChallengeRefused { reason }
+            | Self::NotObserved { reason } => Some(reason),
+        }
+    }
+
+    /// Whether the node was observed to deprecate the old record.
+    #[must_use]
+    pub fn is_realised(&self) -> bool {
+        matches!(self, Self::Realised)
+    }
+}
+
+/// The result of one replacement attempt: the outcome plus the read-back the write audit and the
+/// turn-end counts are derived from.
+#[derive(Debug, Clone)]
+struct ReplacementRun {
+    outcome: ReplacementOutcome,
+    accepted: Option<Value>,
+    readback: crate::write_audit::Readback,
 }
 
 /// The recall-side client defence for REPLACES (#456): drop a record only when the write path
@@ -1750,14 +1842,7 @@ impl HttpSageTransport {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "fact".to_string());
-        // `POST /v1/memory/submit` rejects an empty `domain_tag` (observed 400), so fall back to
-        // the domain the captured agent's own writes carried.
-        let domain = request
-            .domain
-            .clone()
-            .or_else(|| self.config.domain_tag.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
+        let domain = self.write_domain(request);
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
@@ -1769,27 +1854,10 @@ impl HttpSageTransport {
         if let Some(tags) = &request.tags {
             body["tags"] = json!(tags);
         }
-        // #456: the REPLACES arm is DEFAULT OFF. When off, both fields are omitted whatever the
-        // request carries, so the body stays byte-identical to the pre-#456 wire.
-        if self.config.replaces {
-            if let Some(old_id) = request.replaces_memory_id.as_deref() {
-                let old_id = old_id.trim();
-                // Boundary validation only: an empty id names nothing to replace.
-                if old_id.is_empty() {
-                    return Err(SageError::Malformed {
-                        tool: "sage_remember".into(),
-                        detail: "`replaces_memory_id` must be a non-empty memory id".into(),
-                    });
-                }
-                body["replaces_memory_id"] = json!(old_id);
-            }
-            if let Some(reason) = request.replacement_reason.as_deref() {
-                let reason = reason.trim();
-                if !reason.is_empty() {
-                    body["replacement_reason"] = json!(reason);
-                }
-            }
-        }
+        // #456: the submit body carries NO replacement field. SAGE v11.25.1 has no such field and
+        // its handler decodes with `json.Unmarshal`, which drops unknown fields, so a body field
+        // could never supersede anything. `replaces_memory_id` now selects the four-call protocol
+        // in [`Self::commit_now`]; the exact same body is sent on both arms.
         // #457: the evidence id is a field the node actually reads, so it is forwarded whenever
         // the arm is on. Off leaves the body byte-identical to today's.
         let evidence_id = if self.config.evidence {
@@ -1807,6 +1875,256 @@ impl HttpSageTransport {
         serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
             tool: "sage_remember".into(),
             detail: format!("serialize submit request: {e}"),
+        })
+    }
+
+    /// The domain a write will land in. `POST /v1/memory/submit` rejects an empty `domain_tag`
+    /// (observed 400), so an unset request falls back to the configured domain and then to the
+    /// domain the captured agent's own writes carried. The REPLACES precondition compares the old
+    /// record against exactly this value.
+    fn write_domain(&self, request: &RememberRequest) -> String {
+        request
+            .domain
+            .clone()
+            .or_else(|| self.config.domain_tag.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string())
+    }
+
+    /// One signed `GET /v1/memory/{memory_id}`: the record's status, domain, and content as the
+    /// node sees them now. Returns the raw status so the caller can distinguish a refusal from a
+    /// record that exists.
+    fn get_memory(&self, memory_id: &str) -> Result<(u16, Value), SageError> {
+        let url = format!(
+            "{}{MEMORY_PATH}/{}",
+            self.config.endpoint,
+            url_encode(memory_id)
+        );
+        // A GET carries no body; the path (with any endpoint prefix) is what the request line
+        // names, so it is what must be signed (#344).
+        let headers = self.auth_headers("GET", signed_path(&url), &[])?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        Ok((response.status, parsed))
+    }
+
+    /// One signed `POST /v1/memory/{memory_id}/challenge` with `{"reason": ...}`. One strike
+    /// deprecates on a personal node; a 403 means Jack does not own the record's domain.
+    fn challenge_memory(&self, memory_id: &str, reason: &str) -> Result<(u16, Value), SageError> {
+        let url = format!(
+            "{}{MEMORY_PATH}/{}{CHALLENGE_SUFFIX}",
+            self.config.endpoint,
+            url_encode(memory_id)
+        );
+        let body =
+            serde_json::to_vec(&json!({ "reason": reason })).map_err(|e| SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: format!("serialize challenge request: {e}"),
+            })?;
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        Ok((response.status, parsed))
+    }
+
+    /// The poll budget between attempts as durations (the test seam passes an all-zero schedule).
+    fn replacement_poll(&self) -> Vec<Duration> {
+        REPLACEMENT_POLL_MS
+            .iter()
+            .map(|ms| Duration::from_millis(*ms))
+            .collect()
+    }
+
+    /// The REPLACES four-call protocol (#456), in order:
+    ///
+    /// a. `GET /v1/memory/{old}` — proceed only when it is `committed` or `challenged` and its
+    ///    `domain_tag` equals the new record's domain.
+    /// b. `POST /v1/memory/submit` — the ordinary write body; NO replacement field.
+    /// c. poll `GET /v1/memory/{new}` until it is `committed`, for about 30 s with backoff. If it
+    ///    never commits, STOP: the old record is not challenged and stays live.
+    /// d. `POST /v1/memory/{old}/challenge {"reason": ...}`.
+    ///
+    /// SAGE trusts the caller about which memory is replaced and performs no equivalence check;
+    /// the Hunch REPLACES decision ("does new replace old's value for the same thing?") is made by
+    /// Jack before this function is entered. `Realised` is set only by the post-challenge witness
+    /// read: the old record observed `deprecated`. A 2xx on the challenge is not success.
+    fn run_replacement(
+        &self,
+        request: &RememberRequest,
+        old_id: &str,
+        schedule: &[Duration],
+        poll: &[Duration],
+    ) -> Result<ReplacementRun, SageError> {
+        let new_domain = self.write_domain(request);
+        let skipped = |reason: String| ReplacementRun {
+            outcome: ReplacementOutcome::Skipped { reason },
+            accepted: None,
+            readback: crate::write_audit::Readback::default(),
+        };
+
+        // (a) Precondition: the old record must be live and in the same domain.
+        let (status, old) = self.get_memory(old_id)?;
+        if status != 200 {
+            return Ok(skipped(format!(
+                "the old record read answered HTTP {status}: {old}"
+            )));
+        }
+        let old_status = old.get("status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(old_status, "committed" | "challenged") {
+            return Ok(skipped(format!(
+                "the old record is `{old_status}`, not `committed` or `challenged`"
+            )));
+        }
+        let old_domain = old.get("domain_tag").and_then(Value::as_str).unwrap_or("");
+        if old_domain != new_domain {
+            return Ok(skipped(format!(
+                "the old record is in domain `{old_domain}`, not the new record's `{new_domain}`"
+            )));
+        }
+
+        // (b) The ordinary submit — no replacement field is sent.
+        let accepted = self.submit_capturing("sage_remember", request, schedule)?;
+        let Some(new_id) = accepted
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+        else {
+            return Ok(ReplacementRun {
+                outcome: ReplacementOutcome::NewNotCommitted {
+                    reason: "the submit returned no memory_id, so the new record cannot be \
+                             polled; the old record was NOT challenged"
+                        .into(),
+                },
+                accepted: Some(accepted),
+                readback: crate::write_audit::Readback {
+                    ran: false,
+                    ..Default::default()
+                },
+            });
+        };
+
+        // (c) Wait for the new record to reach `committed`. A record that never commits is not a
+        // replacement, so the old record is left live.
+        let mut committed = false;
+        let mut last = String::from("not read");
+        for delay in poll {
+            if !delay.is_zero() {
+                std::thread::sleep(*delay);
+            }
+            match self.get_memory(&new_id) {
+                Ok((200, record)) => {
+                    let state = record.get("status").and_then(Value::as_str).unwrap_or("");
+                    last = state.to_string();
+                    if state == "committed" {
+                        committed = true;
+                        break;
+                    }
+                }
+                Ok((status, _)) => last = format!("HTTP {status}"),
+                Err(err) => last = format!("read failed: {err}"),
+            }
+        }
+        if !committed {
+            return Ok(ReplacementRun {
+                outcome: ReplacementOutcome::NewNotCommitted {
+                    reason: format!(
+                        "the new record `{new_id}` was not observed `committed` within the poll \
+                         budget (last: {last}); the old record was NOT challenged"
+                    ),
+                },
+                accepted: Some(accepted),
+                readback: crate::write_audit::Readback {
+                    ran: true,
+                    new_present: Some(false),
+                    new_held: None,
+                    old_deprecated: None,
+                },
+            });
+        }
+
+        // (d) Challenge the old record. The reason is required by the node.
+        let reason = request
+            .replacement_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("superseded by memory {new_id}"));
+        let (challenge_status, challenge_body) = self.challenge_memory(old_id, &reason)?;
+        if !(200..300).contains(&challenge_status) {
+            let detail = if challenge_status == 403 {
+                "the challenge answered HTTP 403: Jack does not own this record's domain, so \
+                 the replacement is NOT realised"
+                    .to_string()
+            } else {
+                format!("the challenge answered HTTP {challenge_status}: {challenge_body}")
+            };
+            return Ok(ReplacementRun {
+                outcome: ReplacementOutcome::ChallengeRefused { reason: detail },
+                accepted: Some(accepted),
+                readback: crate::write_audit::Readback {
+                    ran: true,
+                    new_present: Some(true),
+                    new_held: Some(false),
+                    old_deprecated: None,
+                },
+            });
+        }
+
+        // The witness: only the old record observed `deprecated` proves the replacement. A read
+        // that fails or answers non-200 measured nothing, so it stays `None`, never `false`.
+        let (witnessed, measured) = match self.get_memory(old_id) {
+            Ok((200, record)) => (
+                record
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing")
+                    .to_string(),
+                true,
+            ),
+            Ok((status, _)) => (format!("HTTP {status}"), false),
+            Err(err) => (format!("read failed: {err}"), false),
+        };
+        if witnessed == DEPRECATED_STATUS_FILTER {
+            return Ok(ReplacementRun {
+                outcome: ReplacementOutcome::Realised,
+                accepted: Some(accepted),
+                readback: crate::write_audit::Readback {
+                    ran: true,
+                    new_present: Some(true),
+                    new_held: Some(false),
+                    old_deprecated: Some(true),
+                },
+            });
+        }
+        Ok(ReplacementRun {
+            outcome: ReplacementOutcome::NotObserved {
+                reason: format!(
+                    "the challenge was accepted, but the old record was observed `{witnessed}` \
+                     afterwards, not `deprecated`"
+                ),
+            },
+            accepted: Some(accepted),
+            readback: crate::write_audit::Readback {
+                ran: true,
+                new_present: Some(true),
+                new_held: Some(false),
+                old_deprecated: if measured { Some(false) } else { None },
+            },
         })
     }
 
@@ -1913,19 +2231,117 @@ impl HttpSageTransport {
         } else {
             request.clone()
         };
+        // #456: a replacement request takes the node's four-call supersession protocol. Every
+        // other write is the ordinary read-back-confirmed submit (#487).
+        if let Some(old_id) = self.replacement_target(&armed)? {
+            return self.commit_replacement(&armed, &old_id);
+        }
         // #487: through the audited submit, so a 2xx the store did not keep is an error.
-        // #456: the accepted id still feeds the recall-side collapse, and only on success.
-        let (accepted, readback) =
+        let (_accepted, readback) =
             self.submit_audited("sage_remember", &armed, &self.held_schedule())?;
-        self.note_applied_replacement(&armed, &accepted);
         Ok(readback)
     }
 
-    /// Record one accepted REPLACES pair for the recall-side client defence (#456).
+    /// The old record a REPLACES request names, or `None` when it names none (#456).
     ///
-    /// Only with the flag on, and only when the submit was accepted **and** returned a new id: the
-    /// pair is `(replaces_memory_id, accepted memory_id)`. It is direction, not a verdict — the
-    /// write audit's read-back `applied` boolean remains the node-side witness. The map is
+    /// Only with the flag on. A supplied id must be non-empty: a blank id names nothing and is a
+    /// caller error, not a silent no-op write.
+    fn replacement_target(&self, request: &RememberRequest) -> Result<Option<String>, SageError> {
+        if !self.config.replaces {
+            return Ok(None);
+        }
+        let Some(raw) = request.replaces_memory_id.as_deref() else {
+            return Ok(None);
+        };
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err(SageError::Malformed {
+                tool: "sage_remember".into(),
+                detail: "`replaces_memory_id` must be a non-empty memory id".into(),
+            });
+        }
+        Ok(Some(id.to_string()))
+    }
+
+    /// Run the four-call REPLACES protocol and audit its outcome (#456).
+    ///
+    /// The returned read-back is the ordinary write confirmation: `new_present` says the new
+    /// record committed; `old_deprecated` is `Some(true)` **only** when the witness read saw the
+    /// old record `deprecated`. A challenge the node accepted but did not apply is a confirmed
+    /// write with `applied = false`, never a realised replacement.
+    fn commit_replacement(
+        &self,
+        request: &RememberRequest,
+        old_id: &str,
+    ) -> Result<crate::write_audit::Readback, SageError> {
+        let run = self.run_replacement(
+            request,
+            old_id,
+            &self.held_schedule(),
+            &self.replacement_poll(),
+        )?;
+        self.audit_replacement(old_id, &run);
+        match &run.outcome {
+            ReplacementOutcome::Realised => {
+                if let Some(accepted) = run.accepted.as_ref() {
+                    self.note_applied_replacement(request, accepted);
+                }
+                Ok(run.readback)
+            }
+            // Nothing was submitted: there is no write to report as successful.
+            ReplacementOutcome::Skipped { reason } => Err(SageError::Rejected {
+                tool: "sage_remember".into(),
+                detail: format!("replacement not attempted: {reason}"),
+            }),
+            // The new record never committed, so the write itself is unconfirmed (#487).
+            ReplacementOutcome::NewNotCommitted { reason } => Err(SageError::Rejected {
+                tool: "sage_remember".into(),
+                detail: format!("the write was NOT confirmed: {reason}"),
+            }),
+            // The new record DID commit, so the write is confirmed; the replacement did not
+            // happen and must never read as success. The audit's `applied` is false and the
+            // replacement event names the refusal.
+            ReplacementOutcome::ChallengeRefused { reason }
+            | ReplacementOutcome::NotObserved { reason } => {
+                eprintln!("sage-remember: replacement NOT realised: {reason}");
+                Ok(run.readback)
+            }
+        }
+    }
+
+    /// Emit the write-audit line and the replacement-audit line for one attempt (#456).
+    fn audit_replacement(&self, old_id: &str, run: &ReplacementRun) {
+        let Some(path) = self.config.write_audit_path.as_deref() else {
+            return;
+        };
+        let accepted_id = run
+            .accepted
+            .as_ref()
+            .and_then(|accepted| accepted.get("memory_id"))
+            .and_then(Value::as_str);
+        // A pair exists only when a submit actually returned an id.
+        let replaces_old = accepted_id.map(|_| old_id);
+        crate::write_audit::append(
+            Some(path),
+            &crate::write_audit::write_record(accepted_id, replaces_old, &run.readback),
+        );
+        crate::write_audit::append(
+            Some(path),
+            &crate::write_audit::replacement_record(
+                old_id,
+                accepted_id,
+                run.outcome.label(),
+                run.outcome.reason(),
+            ),
+        );
+    }
+
+    /// Record one REPLACES pair for the recall-side client defence (#456).
+    ///
+    /// Called only when the replacement is **realised** — the old record was observed
+    /// `deprecated` after the challenge. A pair recorded merely because the submit returned an id
+    /// would collapse a still-live record from recall. Direction, not a verdict: the pair says
+    /// which record superseded which, never that the old one is irrelevant. The map is
     /// process-local by construction, so after a restart the collapse is a no-op.
     fn note_applied_replacement(&self, request: &RememberRequest, accepted: &Value) {
         if !self.config.replaces {
@@ -1992,6 +2408,10 @@ impl HttpSageTransport {
     ///
     /// Returns the node's accepted body alongside the read-back: #456's REPLACES bookkeeping
     /// needs the accepted `memory_id`, and it must only see one the store confirmed.
+    ///
+    /// #456: a replacement write does NOT come through here. Its confirmation is the polled
+    /// `GET /v1/memory/{new_id}` in [`Self::run_replacement`], which is stronger than the recall
+    /// read-back and is the same surface the old record's `deprecated` witness uses.
     fn submit_audited(
         &self,
         tool: &str,
@@ -2000,7 +2420,11 @@ impl HttpSageTransport {
     ) -> Result<(Value, crate::write_audit::Readback), SageError> {
         let accepted = self.submit_capturing(tool, request, schedule)?;
         let readback = self.confirm_write(request, &accepted);
-        self.audit_write(request, &accepted, &readback);
+        self.audit_write(
+            accepted.get("memory_id").and_then(Value::as_str),
+            None,
+            &readback,
+        );
         match readback.unconfirmed_reason() {
             Some(reason) => Err(SageError::Rejected {
                 tool: tool.into(),
@@ -2015,54 +2439,38 @@ impl HttpSageTransport {
     /// never the thing that decides whether a write is confirmed.
     fn audit_write(
         &self,
-        request: &RememberRequest,
-        accepted: &Value,
+        accepted_id: Option<&str>,
+        replaces_old_id: Option<&str>,
         readback: &crate::write_audit::Readback,
     ) {
         let Some(path) = self.config.write_audit_path.as_deref() else {
             return;
         };
-        let old_id = self.forwarded_replacement(request);
-        let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
-        let record = crate::write_audit::write_record(accepted_id, old_id.as_deref(), readback);
+        let record = crate::write_audit::write_record(accepted_id, replaces_old_id, readback);
         crate::write_audit::append(Some(path), &record);
     }
 
-    /// The replacement id this submit actually carried (#456): the request's field only when the
-    /// REPLACES arm is on, trimmed and non-empty.
-    fn forwarded_replacement(&self, request: &RememberRequest) -> Option<String> {
-        if !self.config.replaces {
-            return None;
-        }
-        request
-            .replaces_memory_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-    }
-
     /// Read the write back and say what the store now holds: is the accepted record `committed`,
-    /// is it held `proposed` by the gate, and (for a forwarded replacement) did the old id become
-    /// `deprecated`? Every failure leaves the observation `None` (not measured), never a guessed
-    /// verdict.
+    /// is it held `proposed` by the gate? Every failure leaves the observation `None` (not
+    /// measured), never a guessed verdict.
     ///
-    /// #487: this runs for **every** write, not only a replacement. A plain write needs the
-    /// "new_present"/"new_held" half; a replacement additionally needs the old id's status.
+    /// #456: the old record's status is NOT read here. A replacement confirms and witnesses
+    /// through [`Self::run_replacement`]'s single-record reads, and a plain write has no old id
+    /// to read.
     fn confirm_write(
         &self,
         request: &RememberRequest,
         accepted: &Value,
     ) -> crate::write_audit::Readback {
-        let old_id = self.forwarded_replacement(request);
         let accepted_id = accepted.get("memory_id").and_then(Value::as_str);
-        self.write_readback(request, accepted_id, old_id.as_deref())
+        self.write_readback(request, accepted_id)
     }
 
-    /// The generalised read-back (#487, formerly `replacement_readback`): ask the store for the
-    /// accepted record under `committed`; when it is not there, ask the `proposed` lane (the memory
-    /// gate's held status); and, for a forwarded replacement, ask once more for the old id
-    /// `deprecated`.
+    /// The generalised read-back (#487): ask the store for the accepted record under `committed`;
+    /// when it is not there, ask the `proposed` lane (the memory gate's held status).
+    ///
+    /// #456: the old record's status is NOT part of this read-back any more. A replacement proves
+    /// the old half through `GET /v1/memory/{old}` in [`Self::run_replacement`].
     ///
     /// The query is embedded **once** and each filter reuses that vector, so a plain write costs
     /// one embed plus one query. `ran` is true iff a query actually completed; a query that could
@@ -2071,7 +2479,6 @@ impl HttpSageTransport {
         &self,
         request: &RememberRequest,
         accepted_id: Option<&str>,
-        old_id: Option<&str>,
     ) -> crate::write_audit::Readback {
         let query = RecallRequest::new(request.content.clone());
         let mut readback = crate::write_audit::Readback::default();
@@ -2111,19 +2518,6 @@ impl HttpSageTransport {
             ) {
                 readback.new_held = Some(response.results.iter().any(|record| {
                     record.status == HELD_STATUS_FILTER && landed(std::slice::from_ref(record))
-                }));
-            }
-        }
-        // #456: only a forwarded replacement has an old id to account for.
-        if let Some(old_id) = old_id {
-            if let Ok((response, _lane, _)) = self.recall_fetch(
-                &landing_query,
-                embedding,
-                space.as_deref(),
-                DEPRECATED_STATUS_FILTER,
-            ) {
-                readback.old_deprecated = Some(response.results.iter().any(|record| {
-                    record.memory_id == old_id && record.status == DEPRECATED_STATUS_FILTER
                 }));
             }
         }
@@ -4519,29 +4913,47 @@ mod egress_tests {
         assert!(err.to_string().contains("could not run"), "{err}");
     }
 
-    /// #487 regression guard: a replacement whose `deprecated` query fails is **still a confirmed
-    /// write**. The old id's status is what `applied` needs — a failed read of it must leave
-    /// `applied=false`, never turn a landed write into a failure.
+    /// #487 + #456: a replacement whose WITNESS read fails is **still a confirmed write**. The
+    /// new record committed, so the write landed; the old id's fate stays unmeasured
+    /// (`old_deprecated = None`), which leaves `applied=false` rather than turning the landed
+    /// write into a failure or rounding the replacement up to realised.
     #[test]
-    fn a_failed_deprecated_query_does_not_unconfirm_a_landed_replacement() {
-        let submit = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        let embed = http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#);
-        let found = http_response(
+    fn an_unobserved_witness_does_not_unconfirm_a_landed_replacement() {
+        let old_committed = http_response(
             "200 OK",
-            r#"{"results":[{"memory_id":"m1","content":"a fact","memory_type":"fact",
-                "status":"committed","confidence_score":0.9}],"total_count":1,"filtered":{}}"#,
+            r#"{"memory_id":"old-1","status":"committed","domain_tag":"test.agents"}"#,
         );
-        // The deprecated query gets nothing: the old id's fate stays *unmeasured*.
-        let (endpoint, _) = serve_scripted(vec![submit, embed, found]);
+        let submit = http_response("200 OK", r#"{"memory_id":"new-1"}"#);
+        let new_committed = http_response(
+            "200 OK",
+            r#"{"memory_id":"new-1","status":"committed","domain_tag":"test.agents"}"#,
+        );
+        let challenged = http_response("200 OK", r#"{"message":"ok","tx_hash":"t"}"#);
+        // The witness read fails: what became of the old record is UNMEASURED.
+        let witness_failed = http_response("500 Internal Server Error", r#"{"detail":"boom"}"#);
+        let (endpoint, _) = serve_scripted(vec![
+            old_committed,
+            submit,
+            new_committed,
+            challenged,
+            witness_failed,
+        ]);
         let mut config = transport(&endpoint).config.clone();
         config.replaces = true;
         let t = HttpSageTransport::new(config).unwrap();
         let mut request = RememberRequest::new("a fact");
+        request.domain = Some("test.agents".into());
         request.replaces_memory_id = Some("old-1".into());
         request.replacement_reason = Some("stale".into());
-        t.commit_now(&request).expect(
-            "the new record landed, so the write is confirmed even if `applied` is unproven",
+        let readback = t.commit_now(&request).expect(
+            "the new record landed, so the write is confirmed even if the witness is unmeasured",
         );
+        assert_eq!(readback.new_present, Some(true));
+        assert_eq!(
+            readback.old_deprecated, None,
+            "a failed witness read is not measured, never a guessed `false`"
+        );
+        assert!(!readback.is_applied(), "not realised without the witness");
     }
 
     /// The fence backoff is the ledger's 2/4/6 s (three retries), not the classifier's narrower
@@ -4769,30 +5181,39 @@ mod egress_tests {
         assert!(body.get("replacement_reason").is_none(), "{body}");
     }
 
-    /// #456 flag ON: both replacement fields reach the wire body under SAGE's own names.
+    /// #456 flag ON: the body still carries NO replacement field. SAGE v11.25.1 has no such
+    /// submit field (its `json.Unmarshal` drops unknown fields), so the replacement is the
+    /// four-call protocol, not a body field; the bytes match the flag-off body exactly.
     #[test]
-    fn the_replaces_flag_on_carries_both_replacement_fields() {
-        let t = HttpSageTransport::new(replaces_config(true)).unwrap();
-        let mut request = RememberRequest::new("a fact");
-        request.memory_type = Some(MemoryType::Fact);
-        request.domain = Some("facts".into());
-        request.replaces_memory_id = Some("old-1".into());
-        request.replacement_reason = Some("stale".into());
+    fn the_replaces_flag_on_leaves_the_submit_body_free_of_replacement_fields() {
+        let request = {
+            let mut request = RememberRequest::new("a fact");
+            request.memory_type = Some(MemoryType::Fact);
+            request.domain = Some("facts".into());
+            request.replaces_memory_id = Some("old-1".into());
+            request.replacement_reason = Some("stale".into());
+            request
+        };
+        let off = HttpSageTransport::new(replaces_config(false)).unwrap();
+        let off_body = off.submit_body(&request).unwrap();
 
+        let t = HttpSageTransport::new(replaces_config(true)).unwrap();
         let bytes = t.submit_body(&request).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["replaces_memory_id"], "old-1");
-        assert_eq!(body["replacement_reason"], "stale");
+        assert!(body.get("replaces_memory_id").is_none(), "{body}");
+        assert!(body.get("replacement_reason").is_none(), "{body}");
         assert_eq!(body["content"], "a fact");
+        assert_eq!(bytes, off_body, "the submit body is arm-independent");
     }
 
-    /// #456: a blank replacement id names nothing and is refused at the boundary.
+    /// #456: a blank replacement id names nothing and is refused at the boundary — before any
+    /// request is signed or sent.
     #[test]
     fn the_replaces_flag_on_refuses_a_blank_replacement_id() {
         let t = HttpSageTransport::new(replaces_config(true)).unwrap();
         let mut request = RememberRequest::new("a fact");
         request.replaces_memory_id = Some("   ".into());
-        let err = t.submit_body(&request).unwrap_err();
+        let err = t.commit_now(&request).unwrap_err();
         assert!(matches!(err, SageError::Malformed { .. }), "{err:?}");
         assert!(err.to_string().contains("non-empty"), "{err}");
     }
@@ -4806,6 +5227,241 @@ mod egress_tests {
         for falsy in [None, Some("0"), Some("false"), Some("")] {
             assert!(!replaces_enabled_from(falsy), "{falsy:?}");
         }
+    }
+
+    /// A transport on `endpoint` with the REPLACES arm in the requested state.
+    fn replaces_transport(endpoint: &str, replaces: bool) -> HttpSageTransport {
+        let mut config = transport(endpoint).config.clone();
+        config.replaces = replaces;
+        HttpSageTransport::new(config).unwrap()
+    }
+
+    fn old_record(status: &str, domain: &str) -> String {
+        http_response(
+            "200 OK",
+            &format!(r#"{{"memory_id":"old-1","status":"{status}","domain_tag":"{domain}"}}"#),
+        )
+    }
+
+    fn new_record(status: &str) -> String {
+        http_response(
+            "200 OK",
+            &format!(r#"{{"memory_id":"new-1","status":"{status}"}}"#),
+        )
+    }
+
+    /// #456 (i): the four calls are issued in the specified order — old read, submit, poll the
+    /// new record, challenge the old — with an ordinary submit body and the reason on the
+    /// challenge. Only the post-challenge witness makes it `Realised`.
+    #[test]
+    fn the_replacement_protocol_issues_four_calls_in_order_and_realises_on_the_witness() {
+        let (endpoint, seen) = serve_scripted(vec![
+            old_record("committed", "facts"),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
+            new_record("proposed"),
+            new_record("committed"),
+            http_response("200 OK", r#"{"message":"ok","tx_hash":"tx"}"#),
+            old_record("deprecated", "facts"),
+        ]);
+        let t = replaces_transport(&endpoint, true);
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale value".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO, Duration::ZERO])
+            .expect("the protocol reaches the node");
+
+        assert_eq!(run.outcome, ReplacementOutcome::Realised);
+        assert!(run.readback.is_applied(), "only the witness proves it");
+        let seen = seen.lock().unwrap();
+        let request_lines: Vec<&str> = seen
+            .iter()
+            .map(|raw| raw.lines().next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            request_lines,
+            vec![
+                "GET /v1/memory/old-1 HTTP/1.1",
+                "POST /v1/memory/submit HTTP/1.1",
+                "GET /v1/memory/new-1 HTTP/1.1",
+                "GET /v1/memory/new-1 HTTP/1.1",
+                "POST /v1/memory/old-1/challenge HTTP/1.1",
+                "GET /v1/memory/old-1 HTTP/1.1",
+            ],
+            "the four protocol calls, then the witness"
+        );
+        let submit = request_body(&seen[1]);
+        assert!(
+            submit.get("replaces_memory_id").is_none()
+                && submit.get("replacement_reason").is_none(),
+            "the dead submit field is gone: {submit}"
+        );
+        assert_eq!(submit["content"], "the port is 6433");
+        assert_eq!(
+            request_body(&seen[4]),
+            json!({ "reason": "stale value" }),
+            "the challenge carries the caller's reason"
+        );
+    }
+
+    /// #456 (ii): an old record that is not `committed`/`challenged`, is in another domain, or
+    /// cannot be read is left alone — no submit, no challenge.
+    #[test]
+    fn an_ineligible_old_record_is_left_alone_and_nothing_is_submitted() {
+        let cases = [
+            (old_record("proposed", "facts"), "proposed"),
+            (old_record("committed", "somewhere-else"), "domain"),
+            (
+                http_response("404 Not Found", r#"{"detail":"no such memory"}"#),
+                "HTTP 404",
+            ),
+        ];
+        for (answer, expected) in cases {
+            let (endpoint, seen) = serve_scripted(vec![answer]);
+            let t = replaces_transport(&endpoint, true);
+            let mut request = RememberRequest::new("a fact");
+            request.domain = Some("facts".into());
+            request.replaces_memory_id = Some("old-1".into());
+            request.replacement_reason = Some("stale".into());
+
+            let run = t
+                .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+                .expect("a refused precondition is a skip, not a transport error");
+            let ReplacementOutcome::Skipped { reason } = &run.outcome else {
+                panic!("expected a skip, got {:?}", run.outcome);
+            };
+            assert!(reason.contains(expected), "{reason} should name {expected}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "only the precondition read was made");
+            assert_eq!(
+                request_path(&seen[0]),
+                "/v1/memory/old-1",
+                "no submit and no challenge"
+            );
+            assert!(run.accepted.is_none());
+        }
+    }
+
+    /// #456 (iii): a new memory that never commits within the poll budget is NOT a replacement —
+    /// the old record is never challenged.
+    #[test]
+    fn a_new_memory_that_never_commits_leaves_the_old_record_unchallenged() {
+        let (endpoint, seen) = serve_scripted(vec![
+            old_record("committed", "facts"),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
+            new_record("proposed"),
+            new_record("proposed"),
+            new_record("proposed"),
+        ]);
+        let t = replaces_transport(&endpoint, true);
+        let mut request = RememberRequest::new("a fact");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+
+        let run = t
+            .run_replacement(
+                &request,
+                "old-1",
+                &[],
+                &[Duration::ZERO, Duration::ZERO, Duration::ZERO],
+            )
+            .expect("a timeout is an outcome, not a transport error");
+        assert!(
+            matches!(run.outcome, ReplacementOutcome::NewNotCommitted { .. }),
+            "{:?}",
+            run.outcome
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .all(|raw| !request_path(raw).ends_with("/challenge")),
+            "the old record must not be challenged"
+        );
+        assert_eq!(seen.len(), 5, "old read, submit, three polls");
+    }
+
+    /// #456 (iv): a challenge refused with 403 means Jack does not own the domain. The
+    /// replacement is NOT realised and the old record is untouched (no witness read, no delete).
+    #[test]
+    fn a_challenge_403_is_reported_as_not_realised() {
+        let (endpoint, seen) = serve_scripted(vec![
+            old_record("committed", "facts"),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
+            new_record("committed"),
+            http_response("403 Forbidden", r#"{"detail":"not the domain owner"}"#),
+        ]);
+        let t = replaces_transport(&endpoint, true);
+        let mut request = RememberRequest::new("a fact");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+            .expect("a refusal is an outcome, not a transport error");
+        let ReplacementOutcome::ChallengeRefused { reason } = &run.outcome else {
+            panic!("expected a challenge refusal, got {:?}", run.outcome);
+        };
+        assert!(reason.contains("403"), "{reason}");
+        assert!(!run.readback.is_applied(), "a refusal is never realised");
+        assert_eq!(run.readback.old_deprecated, None, "nothing was measured");
+        let seen = seen.lock().unwrap();
+        let paths: Vec<String> = seen.iter().map(|raw| request_path(raw)).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/memory/old-1",
+                "/v1/memory/submit",
+                "/v1/memory/new-1",
+                "/v1/memory/old-1/challenge",
+            ],
+            "no witness read after a refused challenge"
+        );
+    }
+
+    /// #456 (v): with the flag OFF the write path makes exactly today's calls — submit, then the
+    /// #487 read-back — even when the request carries a replacement id. No old read, no challenge.
+    #[test]
+    fn the_replaces_flag_off_makes_exactly_todays_calls() {
+        let (endpoint, seen) = serve_scripted(vec![
+            http_response("200 OK", r#"{"memory_id":"m1"}"#),
+            http_response("200 OK", r#"{"embedding":[0.1,0.2],"len":2}"#),
+            http_response(
+                "200 OK",
+                r#"{"results":[{"memory_id":"m1","content":"a fact","memory_type":"fact",
+                    "status":"committed","confidence_score":0.9}],"total_count":1}"#,
+            ),
+        ]);
+        let t = replaces_transport(&endpoint, false);
+        let mut request = RememberRequest::new("a fact");
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale".into());
+
+        t.commit_now(&request)
+            .expect("the ordinary audited submit still runs");
+
+        let seen = seen.lock().unwrap();
+        let paths: Vec<String> = seen.iter().map(|raw| request_path(raw)).collect();
+        assert_eq!(
+            paths,
+            vec!["/v1/memory/submit", "/v1/embed", "/v1/memory/hybrid"],
+            "today's calls: one submit and the #487 recall read-back"
+        );
+        let submit = request_body(&seen[0]);
+        assert!(submit.get("replaces_memory_id").is_none(), "{submit}");
+        assert!(submit.get("replacement_reason").is_none(), "{submit}");
     }
 
     /// #456: a forwarded replacement accepted with no read-back proof is audited as
@@ -4826,14 +5482,11 @@ mod egress_tests {
         let mut config = replaces_config(true);
         config.write_audit_path = Some(path.clone());
         let t = HttpSageTransport::new(config).unwrap();
-        let mut request = RememberRequest::new("a fact");
-        request.replaces_memory_id = Some("old-1".into());
-        request.replacement_reason = Some("stale".into());
         // The endpoint is unreachable, so the read-back cannot run: `ran=false`, no proof. The
         // audit line is now a *record of* that observation, passed in rather than derived (#487).
         t.audit_write(
-            &request,
-            &json!({ "memory_id": "new-1" }),
+            Some("new-1"),
+            Some("old-1"),
             &crate::write_audit::Readback::default(),
         );
 
@@ -4868,11 +5521,9 @@ mod egress_tests {
         let mut config = replaces_config(false);
         config.write_audit_path = Some(path.clone());
         let t = HttpSageTransport::new(config).unwrap();
-        let mut request = RememberRequest::new("a fact");
-        request.replaces_memory_id = Some("old-1".into());
         t.audit_write(
-            &request,
-            &json!({ "memory_id": "new-1" }),
+            Some("new-1"),
+            None,
             &crate::write_audit::Readback::default(),
         );
 

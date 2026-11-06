@@ -197,11 +197,34 @@ pub fn arm_record(replaces: bool) -> Value {
     })
 }
 
+/// Build one replacement-audit record: the outcome of the four-call supersession protocol
+/// (`GET` old, submit new, poll new, challenge old) plus the witness read.
+///
+/// `outcome` is the protocol's own word — `realised` only when the OLD record was observed
+/// `deprecated` on the node after the challenge; `challenge_refused` and `not_observed` are
+/// explicitly **not** success. `reason` carries the node's refusal or the precondition that
+/// stopped the attempt, so a skip is never silent.
+#[must_use]
+pub fn replacement_record(
+    old_id: &str,
+    new_id: Option<&str>,
+    outcome: &str,
+    reason: Option<&str>,
+) -> Value {
+    json!({
+        "event": "replacement",
+        "replaces_old_id": old_id,
+        "new_id": new_id,
+        "outcome": outcome,
+        "reason": reason,
+    })
+}
+
 /// Build one write-audit record.
 ///
 /// `accepted_write_id` is whatever the node returned (`None` when it returned no id).
-/// `replaces_old_id` is the id the submit body carried, if any. `applied` is derived from
-/// `readback` alone — a successful submit is **not** evidence the replacement took effect.
+/// `replaces_old_id` is the old record of a replacement attempt, if any. `applied` is derived
+/// from `readback` alone — a successful submit is **not** evidence the replacement took effect.
 #[must_use]
 pub fn write_record(
     accepted_write_id: Option<&str>,
@@ -375,6 +398,22 @@ mod tests {
             new_held: None,
         };
         assert_eq!(write_record(Some("n"), Some("o"), &full)["applied"], true);
+    }
+
+    /// The replacement event names its own outcome and reason; only `realised` is success.
+    #[test]
+    fn a_replacement_event_names_the_outcome_and_reason() {
+        let record = replacement_record(
+            "old-1",
+            Some("new-1"),
+            "challenge_refused",
+            Some("challenge HTTP 403: not the domain owner"),
+        );
+        assert_eq!(record["event"], "replacement");
+        assert_eq!(record["replaces_old_id"], "old-1");
+        assert_eq!(record["new_id"], "new-1");
+        assert_eq!(record["outcome"], "challenge_refused");
+        assert!(record["reason"].as_str().unwrap().contains("403"));
     }
 
     #[test]
