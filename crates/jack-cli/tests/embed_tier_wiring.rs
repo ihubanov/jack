@@ -10,9 +10,9 @@
 //! * #475: an explicitly configured remote is probed FIRST, and when it does not answer the
 //!   installed local engine wins the **gpu** tier with the operator's measured argv — the fallback
 //!   is automatic ([`the_binary_starts_the_local_server_and_stops_it_with_the_node`]);
-//! * the embedder keeps the **gpu** while SAGE's managed judge is pinned to the CPU on the node
-//!   environment (`OLLAMA_LLM_LIBRARY=cpu`) (#452)
-//!   ([`the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu`]);
+//! * #505: every local model fits the scripted device, so the embedder keeps the **gpu** and the
+//!   judge is placed on the GPU runner selected by compute capability (`OLLAMA_LLM_LIBRARY=cuda_v13`)
+//!   ([`everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu`]);
 //! * with no semantic tier at all (the darwin bundle shape), the node-start path reaches the turn
 //!   on keyword recall: it never enters SAGE's judge provisioning and never starts the reranker's
 //!   first-time downloads — the repro of job 155484's 300 s kill
@@ -108,6 +108,17 @@ import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 args = sys.argv[1:]
+# #505: the placement layer probes this binary with `--list-devices` before it is launched to
+# serve. Answer that one-shot read from EMBED_TEST_DEVICES (default: one 8192 MiB CUDA device at
+# compute 8.9, so "everything fits" is the scripted shape) and exit. This must NOT write the argv
+# file: that file is the witness for the SERVE launch.
+if "--list-devices" in args:
+    print(os.environ.get("EMBED_TEST_DEVICES", """ggml_cuda_init: found 1 CUDA devices:
+  Device 0: Fake GPU, compute capability 8.9, VMM: yes
+Available devices:
+  CUDA0: Fake GPU (8192 MiB, 8192 MiB free)
+"""))
+    sys.exit(0)
 with open(os.environ["EMBED_TEST_ARGV"], "w") as f:
     f.write(" ".join(args))
 host = args[args.index("--host") + 1]
@@ -443,15 +454,15 @@ fn the_configured_remote_is_the_first_tier_from_the_binary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #452: the embedder keeps the card and the judge is pinned to the CPU.
+/// #505: every local model goes on the GPU when it fits, per model — the embedder at `-ngl 99`
+/// and the judge on the GPU runner the fit calculation selected (compute 8.9 -> `cuda_v13`).
 ///
-/// #448 made an installed judge switch the embedder to CPU-only, which put the every-recall
-/// embedder at 80-113% CPU and regressed recall (p50 11.9 s). The judge is the RARE path, so it
-/// is pinned to the CPU on the node environment (`OLLAMA_LLM_LIBRARY=cpu`) instead; the embedder
-/// still wins `gpu` with `-ngl 99` and the report makes no yield claim. This is the binary-level
-/// witness: a real `jack` process builds the node environment and launches the embedder.
+/// This is the binary-level witness: a real `jack` process probes the fake engine's
+/// `--list-devices`, builds the node environment from the placement, and launches the embedder.
+/// The scripted device is 8192 MiB, so everything fits. The partial-fit / all-CPU / override arms
+/// are the injected-device unit tests in `jack_sage::placement`.
 #[test]
-fn the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu() {
+fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
     let _serial = serial();
     let dir = scratch("judge-cpu");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -493,11 +504,11 @@ fn the_embedder_keeps_the_gpu_while_the_judge_is_pinned_to_the_cpu() {
         argv.contains("-ngl 99"),
         "the GPU tier offloads as it always did: {argv}"
     );
-    // #452: the judge is pinned to the CPU on the node environment; the managed Ollama inherits
-    // it and SAGE's reranker (`llama-server`) ignores it because it is an OLLAMA_* name.
+    // #505: the scripted device has room for every model, so the judge is placed on the GPU with
+    // the runner the compute capability selects. The managed Ollama inherits the value.
     assert!(
-        node_env.contains("OLLAMA_LLM_LIBRARY=cpu"),
-        "the managed judge must be pinned to the CPU:\n{node_env}"
+        node_env.contains("OLLAMA_LLM_LIBRARY=cuda_v13"),
+        "a fitting GPU placement must pin the compute-8.9 CUDA runner:\n{node_env}"
     );
     assert!(
         node_env.contains(&format!(

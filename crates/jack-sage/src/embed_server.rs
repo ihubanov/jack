@@ -52,15 +52,15 @@
 //! endpoint is recorded separately as provenance. The probe text is sent verbatim — the remote
 //! appends its own `<|endoftext|>`; appending it here would double it.
 //!
-//! ## The card is the FREQUENT path's (#452)
+//! ## GPU first, CPU only for what does not fit (#505)
 //!
-//! #448 moved the embedder to CPU whenever SAGE's managed judge was installed, so the
-//! every-recall embedder ran at 80-113% CPU and recall regressed to p50 11.9 s. The split is
-//! flipped: this server keeps the GPU (the embedder answers on every recall), and the judge —
-//! written once per judged turn — is pinned to the CPU on the SAGE node environment
-//! (`OLLAMA_LLM_LIBRARY=cpu`, `crates/jack-cli/src/sage_node.rs::apply_judge_env`). There is
-//! therefore no order to choose here: the shipped GPU → CPU fallback is the only order, and a
-//! device with no GPU still falls back to the CPU tier as it always did.
+//! #452 pinned SAGE's judge to the CPU and let this embedder keep the card. #505 is the operator
+//! ruling that supersedes the pin: every local model goes on the GPU first, and only a model that
+//! does not fit falls back to the CPU. The placement layer
+//! ([`crate::placement`]) decides whether this embedder fits beside the reranker and the judge;
+//! [`start_tiered_with_order`] receives that decision as a tier order. The default remains the
+//! shipped GPU → CPU fallback, which is what an unprobeable inventory gets, and a device with no
+//! GPU still falls back to the CPU tier as it always did.
 
 use crate::embed_tier::{Candidate, EmbedProbe, EmbedTier, Skipped, TierChoice, EMBED_DIM};
 use std::net::TcpListener;
@@ -317,8 +317,27 @@ impl LocalServer {
         probe: &P,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::start_within_order(loc, probe, timeout, &[EmbedTier::Gpu, EmbedTier::Cpu])
+    }
+
+    /// [`Self::start_within`] with the tier order supplied by the placement layer (#505).
+    ///
+    /// A local embedder that the fit calculation placed on the CPU starts with `[Cpu]` alone, so
+    /// it never spends the GPU tier's 120 s readiness window on an allocation that cannot fit. The
+    /// shipped GPU → CPU order remains the default for an unverified inventory, where the probe is
+    /// what discovers that the GPU tier does not come up.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn start_within_order<P: EmbedProbe>(
+        loc: &ServerLocation,
+        probe: &P,
+        timeout: Duration,
+        order: &[EmbedTier],
+    ) -> Result<Self, String> {
         let mut skipped: Vec<Skipped> = Vec::new();
-        for tier in [EmbedTier::Gpu, EmbedTier::Cpu] {
+        for &tier in order {
             match try_tier(loc, tier, probe, timeout) {
                 Ok((child, candidate, startup)) => {
                     return Ok(Self {
@@ -510,7 +529,24 @@ pub fn start_tiered<P: EmbedProbe>(
     remote: Option<Candidate>,
     probe: &P,
 ) -> Result<StartedTier, String> {
-    start_tiered_at(ServerLocation::locate(), remote, probe)
+    start_tiered_with_order(remote, probe, &[EmbedTier::Gpu, EmbedTier::Cpu])
+}
+
+/// [`start_tiered`] with the local tier order chosen by the placement layer (#505).
+///
+/// The configured remote is still the first candidate (#475); `order` only decides which LOCAL
+/// tiers are tried, and in what order, when the remote does not answer. A CPU-placed embedder
+/// passes `[Cpu]`; an unverified one keeps `[Gpu, Cpu]`.
+///
+/// # Errors
+///
+/// Every candidate's rejection in one line when no tier answered — never a bare "no embedder".
+pub fn start_tiered_with_order<P: EmbedProbe>(
+    remote: Option<Candidate>,
+    probe: &P,
+    order: &[EmbedTier],
+) -> Result<StartedTier, String> {
+    start_tiered_at(ServerLocation::locate(), remote, probe, order)
 }
 
 /// [`start_tiered`] with the local lookup already resolved, so the fallback is testable
@@ -519,6 +555,7 @@ fn start_tiered_at<P: EmbedProbe>(
     local: Result<ServerLocation, String>,
     remote: Option<Candidate>,
     probe: &P,
+    order: &[EmbedTier],
 ) -> Result<StartedTier, String> {
     let mut skipped: Vec<String> = Vec::new();
     // #475: the configured remote is the FIRST candidate. The local GPU → CPU fallback below is
@@ -540,14 +577,16 @@ fn start_tiered_at<P: EmbedProbe>(
         skipped.push("remote: not configured".to_string());
     }
     match local {
-        Ok(loc) => match LocalServer::start(&loc, probe) {
+        Ok(loc) => match LocalServer::start_within_order(&loc, probe, STARTUP_TIMEOUT, order) {
             Ok(server) => return Ok(StartedTier::Local(server)),
             Err(reason) => skipped.push(reason),
         },
         Err(reason) => {
-            // No installed server: both local tiers are unavailable, for that same reason.
-            skipped.push(format!("gpu: {reason}"));
-            skipped.push(format!("cpu: {reason}"));
+            // No installed server: every local tier in the chosen order is unavailable, for that
+            // same reason. Name only the tiers this placement actually asked for (#505).
+            for tier in order {
+                skipped.push(format!("{}: {reason}", tier.as_str()));
+            }
         }
     }
     Err(format!(
@@ -918,8 +957,13 @@ mod tests {
             "http://127.0.0.1:1/v1/embeddings",
             "stub-model",
         );
-        let tier = start_tiered_at(Ok(loc), Some(remote), &LocalWins)
-            .unwrap_or_else(|e| panic!("the local GPU tier should have won: {e}"));
+        let tier = start_tiered_at(
+            Ok(loc),
+            Some(remote),
+            &LocalWins,
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+        )
+        .unwrap_or_else(|e| panic!("the local GPU tier should have won: {e}"));
         assert_eq!(tier.tier(), "gpu");
         assert!(tier.into_local().is_some(), "a local win owns a child");
         let _ = std::fs::remove_dir_all(&dir);
@@ -932,8 +976,13 @@ mod tests {
             cpu: Err("unused"),
             remote: Err("unused"),
         };
-        let err = start_tiered_at(Err("no install record at /nope".to_string()), None, &probe)
-            .unwrap_err();
+        let err = start_tiered_at(
+            Err("no install record at /nope".to_string()),
+            None,
+            &probe,
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+        )
+        .unwrap_err();
         assert!(err.contains("gpu: no install record"), "{err}");
         assert!(err.contains("cpu: no install record"), "{err}");
         assert!(err.contains("remote: not configured"), "{err}");
@@ -953,8 +1002,13 @@ mod tests {
             "http://remote.invalid/v1/embeddings",
             "stub-model",
         );
-        let tier = start_tiered_at(Err("no install record".to_string()), Some(remote), &probe)
-            .expect("the remote tier was scripted to answer");
+        let tier = start_tiered_at(
+            Err("no install record".to_string()),
+            Some(remote),
+            &probe,
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+        )
+        .expect("the remote tier was scripted to answer");
         assert_eq!(tier.tier(), "remote");
         assert_eq!(tier.pid(), None, "the remote tier owns no child");
         assert!(

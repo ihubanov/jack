@@ -248,6 +248,17 @@ with open(os.environ["JUDGE_TEST_EMBED_PORT"], "w") as f:
 server.serve_forever()
 "#;
 
+/// A `--list-devices` stand-in for the #505 placement probe. `JUDGE_TEST_DEVICE_MIB` scripts the
+/// device size, so the same binary can model "the judge fits" and "the judge does not fit".
+const FAKE_DEVICE: &str = r#"#!/usr/bin/env python3
+import os
+mib = os.environ.get("JUDGE_TEST_DEVICE_MIB", "8192")
+print("ggml_cuda_init: found 1 CUDA devices:")
+print("  Device 0: Fake GPU, compute capability 5.0, VMM: yes")
+print("Available devices:")
+print("  CUDA0: Fake GPU (%s MiB, %s MiB free)" % (mib, mib))
+"#;
+
 /// A `127.0.0.1` Ollama stand-in for the #452 adopt check. It records the runner library it was
 /// launched with (its `OLLAMA_LLM_LIBRARY`, or `<unset>`), listens on the scratch address, and
 /// publishes its pid where SAGE keeps the managed engine's record. The INITIAL instance is
@@ -705,22 +716,27 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #452: an engine SAGE already had running is ADOPTED only when it carries the CPU pin.
+/// #452/#505: an engine whose backend differs from the PLACEMENT is restarted; one that matches
+/// is adopted.
 ///
-/// The defect: SAGE's managed Ollama was an orphan from an earlier boot without
-/// `OLLAMA_LLM_LIBRARY=cpu`. SAGE's `status` says installed+running, so `judge_prep` is `Nothing`
-/// and the engine is adopted; the judge then loads on CUDA, `cudaMalloc` fails, and SAGE reports
-/// "judge UNAVAILABLE". The fix verifies the ADOPTED process's own environment and, on a
-/// mismatch, restarts it through the node's `start-ollama` route, whose replacement inherits the
-/// node's CPU pin.
+/// The defect: SAGE's managed Ollama was an orphan from an earlier boot with a different runner
+/// library than the plan. SAGE's `status` says installed+running, so `judge_prep` is `Nothing` and
+/// the engine is adopted; on a device where the judge does NOT fit, an unpinned/GPU engine takes
+/// VRAM the plan reserved elsewhere, `cudaMalloc` fails, and SAGE reports "judge UNAVAILABLE". The
+/// fix verifies the ADOPTED process's own environment and, on a mismatch, restarts it through the
+/// node's `start-ollama` route, whose replacement inherits the node's planned library.
+///
+/// The scripted device is 128 MiB, so the #505 fit calculation places the judge on the CPU: the
+/// GPU engine is the mismatch and must be corrected.
 ///
 /// Hermetic: the engine listens on a scratch port and its pid record is under the scratch SAGE
 /// home, so nothing here depends on (or touches) whatever answers on the host's 11434.
 #[test]
-fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
+fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
     let dir = scratch("adopt-ollama");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let device_probe = write_executable(&dir.join("device-probe"), FAKE_DEVICE);
     let ollama_bin = write_executable(&dir.join("fake-ollama"), FAKE_OLLAMA);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -733,8 +749,9 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
     // explicit gate opt-in below is kept company by a tier so the skip path cannot mask this.
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
 
-    // THE ORPHAN: a managed engine (SAGE's `childEnv` sets OLLAMA_HOST) launched WITHOUT the CPU
-    // pin. It is the process the defect adopted.
+    // THE ORPHAN: a managed engine (SAGE's `childEnv` sets OLLAMA_HOST) launched with a GPU
+    // runner the CPU plan does not contain. It carries the #474 cost knobs so the only mismatch
+    // measured here is the backend, not the knobs.
     let ollama_addr = format!("127.0.0.1:{}", free_port());
     let mut orphan = Command::new(&ollama_bin)
         .env_clear()
@@ -744,7 +761,9 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
         .env("JUDGE_TEST_OLLAMA_RECORD", &record)
         .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
         .env("OLLAMA_HOST", &ollama_addr)
-        .env_remove("OLLAMA_LLM_LIBRARY")
+        .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
+        .env("OLLAMA_KEEP_ALIVE", "30m")
+        .env("LLAMA_ARG_THREADS", "4")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -775,7 +794,12 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
         cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
             .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
             .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
-            .env("JUDGE_TEST_OLLAMA_RECORD", &record);
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+            // #505: a scripted 128 MiB device means the judge does not fit the GPU.
+            // The name comes from the product: the self-map scans every `JACK_*` literal in
+            // `crates/**` (integration tests included), so a copied name here would drift it.
+            .env(jack_sage::embed_server::BIN_ENV, &device_probe)
+            .env("JUDGE_TEST_DEVICE_MIB", "128");
         cmd.spawn().expect("spawn jack")
     };
 
@@ -820,15 +844,15 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
     assert!(
         engine_env
             .iter()
-            .any(|line| line == "orphan library=<unset>"),
-        "the stand-in must model the defect (no CPU pin); got:\n{}",
+            .any(|line| line == "orphan library=cuda_v12"),
+        "the stand-in must model the defect (a GPU engine where the plan is CPU); got:\n{}",
         engine_env.join("\n")
     );
     assert!(
         engine_env
             .iter()
             .any(|line| line == "replacement library=cpu"),
-        "the restarted engine must inherit the node's CPU pin; got:\n{}",
+        "the restarted engine must inherit the node's planned CPU library; got:\n{}",
         engine_env.join("\n")
     );
     assert!(
@@ -852,7 +876,7 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
         node_env
             .lines()
             .any(|line| line == "OLLAMA_LLM_LIBRARY=cpu"),
-        "the plan the replacement inherits is the node's CPU pin; node env:\n{node_env}"
+        "the plan the replacement inherits is the fit calculation's CPU fallback; node env:\n{node_env}"
     );
 
     // Teardown. The node's engine is SAGE's and Jack deliberately leaves it running, so the test
@@ -879,6 +903,145 @@ fn an_adopted_gpu_ollama_is_restarted_with_the_planned_cpu_backend() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505: a GPU engine is ADOPTED when the fit calculation also places the judge on the GPU.
+///
+/// This is the arm that used to fight the ruling: the #452 check compared the adopted engine
+/// against a fixed `cpu` pin, so a correct GPU engine was stopped and restarted towards the CPU on
+/// every boot. Here the scripted device is 2048 MiB (compute 5.0, so `cuda_v12`), the judge fits,
+/// and an adopted engine launched with `cuda_v12` and the #474 knobs IS the plan: no `start`
+/// route, no replacement, the engine keeps running.
+#[test]
+fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
+    let dir = scratch("adopt-gpu-plan");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let device_probe = write_executable(&dir.join("device-probe"), FAKE_DEVICE);
+    let ollama_bin = write_executable(&dir.join("fake-ollama"), FAKE_OLLAMA);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let pidfile = dir.join("sage").join("ollamad.pid");
+    let record = dir.join("ollama-env.txt");
+    std::fs::write(dir.join("adopt-mode"), b"").expect("adopt mode");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    // THE MATCHING ENGINE: the GPU runner the 2048 MiB / compute-5.0 plan selects, plus the #474
+    // cost knobs. It is already serving, so SAGE adopts it.
+    let ollama_addr = format!("127.0.0.1:{}", free_port());
+    let mut orphan = Command::new(&ollama_bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+        .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+        .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+        .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
+        .env("OLLAMA_HOST", &ollama_addr)
+        .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
+        .env("OLLAMA_KEEP_ALIVE", "30m")
+        .env("LLAMA_ARG_THREADS", "4")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the GPU-mode Ollama stand-in");
+    let orphan_pid = u64::from(orphan.id());
+    let orphan_reaper = std::thread::spawn(move || {
+        let _ = orphan.wait();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let recorded = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        if recorded == Some(orphan_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut jack = {
+        let mut cmd = base_command(&dir, "jack-adopt-gpu.err", &routes, &env_record, &embed_url);
+        cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
+            .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+            .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+            // #505: 2048 MiB at compute 5.0 => the judge fits and the plan says cuda_v12.
+            // The name comes from the product: the self-map scans every `JACK_*` literal in
+            // `crates/**` (integration tests included), so a copied name here would drift it.
+            .env(jack_sage::embed_server::BIN_ENV, &device_probe)
+            .env("JUDGE_TEST_DEVICE_MIB", "2048");
+        cmd.spawn().expect("spawn jack")
+    };
+
+    // Wait for the attacher record (NOT for a gate-ON report: the fixture ties that to a `start`
+    // route, and this arm's whole point is that no start happens).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let attached = loop {
+        if let Some(v) = sentinel_json(&dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if attached >= 1 {
+                break v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let err = std::fs::read_to_string(dir.join("jack-adopt-gpu.err")).unwrap_or_default();
+            reap(&mut jack);
+            signal(orphan_pid, libc::SIGKILL);
+            let _ = orphan_reaper.join();
+            reap(&mut embedder);
+            panic!(
+                "jack never attached; routes:\n{}\nstderr:\n{err}",
+                lines(&routes).join("\n")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = attached;
+    std::thread::sleep(Duration::from_millis(250));
+
+    let engine_env = lines(&record);
+    assert!(
+        engine_env
+            .iter()
+            .any(|line| line == "orphan library=cuda_v12"),
+        "the engine under test must be the GPU runner; got:\n{}",
+        engine_env.join("\n")
+    );
+    assert!(
+        !engine_env
+            .iter()
+            .any(|line| line.starts_with("replacement ")),
+        "a matching GPU engine must NOT be restarted (#505); got:\n{}",
+        engine_env.join("\n")
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        0,
+        "no start route may run for a matching engine; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    assert!(
+        pid_alive(orphan_pid),
+        "the adopted GPU engine must keep running (pid {orphan_pid})"
+    );
+    let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
+    assert!(
+        node_env
+            .lines()
+            .any(|line| line == "OLLAMA_LLM_LIBRARY=cuda_v12"),
+        "the node environment must carry the planned GPU runner; node env:\n{node_env}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    let _ = wait_child_exit(&mut jack, 8);
+    signal(orphan_pid, libc::SIGKILL);
+    let _ = orphan_reaper.join();
     reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }

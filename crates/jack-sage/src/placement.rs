@@ -1,0 +1,1256 @@
+//! GPU-first placement for every local model (#505).
+//!
+//! **Operator ruling (2026-11-06):** official Jack puts every local model on the GPU first — the
+//! embedder when its tier is local, the reranker, and the memory judge. Only a model that does not
+//! fit in a device's VRAM falls back to the CPU.
+//!
+//! This module is the **pure** decision: enumerate candidate devices, give each model an
+//! approximate VRAM need, and place greedily, per model. It is deliberately not all-or-nothing:
+//! the measured 2 GB MX130 holds the reranker (392 MiB) and the judge (982 MiB) together, so
+//! "one model fits => everything on the GPU" and "the total does not fit => everything on the
+//! CPU" are both wrong. Each model is placed on its own.
+//!
+//! # Order: smallest need first
+//!
+//! Requests are placed in ascending VRAM order (reranker, judge, embedder), which is what the
+//! word *greedy* means here: it maximises the number of models that fit, and it is the only order
+//! under which the measured pair (reranker + judge) is placed ahead of the 1,948 MiB embedder on a
+//! 2 GB card. That is a deliberate reversal of #452's "the embedder keeps the GPU even when the
+//! judge is installed": #452 was a supervisor workaround for a laptop whose embedder was local and
+//! whose judge was hard-pinned to the CPU. #505 is the operator ruling, and it replaces the pin
+//! with this fit calculation. The #452 guarantee that matters is preserved elsewhere: the judge
+//! never lands on a GPU that cannot hold it, because the fit is checked first.
+//!
+//! # Unknown inventory
+//!
+//! If no device list can be probed, every model is [`Target::Unverified`]: no library is pinned and
+//! the engine's own GPU-first autodetection applies. Treating an unprobeable device as "no GPU"
+//! would silently undo GPU support on every install without a local embedding binary.
+//!
+//! # The reranker is out of scope for the #505 MR that introduced this module
+//!
+//! SAGE's `internal/rerankd` launches its llama.cpp sidecar with no `-ngl`, i.e. CPU-only, and no
+//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. The policy
+//! therefore knows the reranker (392 MiB on the measured card) but keeps
+//! [`ModelKind::gpu_capable`] `false` for it, and the node's runtime plan omits it — this module
+//! is the extension point the follow-up builds on, not a reranker implementation.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Approximate resident VRAM the local embedder needs, measured on the 2 GB MX130 (#505 note: the
+/// 2026-10-28 hand run fit gte-Qwen2-1.5B and its server in 1,948 MiB).
+pub const EMBED_VRAM_MIB: u64 = 1948;
+
+/// Approximate resident VRAM the reranker needs, measured on the 2 GB MX130 (#505).
+pub const RERANK_VRAM_MIB: u64 = 392;
+
+/// Approximate resident VRAM the memory judge needs, measured on the 2 GB MX130 (#505, v17b).
+pub const JUDGE_VRAM_MIB: u64 = 982;
+
+/// `LLAMA_ARG_NGL` — llama.cpp's environment form of `-ngl` (`common/arg.cpp`). An operator sets
+/// it to force the **embedder's** placement: `0` means CPU-only, a positive value means GPU.
+///
+/// This is the override name on purpose: it is the embedder engine's own knob, so it needs no new
+/// `JACK_*` name (the self-map artifact scans those) and it cannot be mistaken for a Jack policy.
+pub const LLAMA_ARG_NGL_ENV: &str = "LLAMA_ARG_NGL";
+
+/// The Ollama runner library for CUDA devices the CUDA-13 line dropped (Maxwell, Pascal, Volta).
+///
+/// CUDA 13 removed compute capabilities below 7.5; the measured MX130 is 5.0, so `cuda_v13` cannot
+/// serve it and `cuda_v12` is the correct bundled runner (#505 item 5).
+pub const OLLAMA_GPU_LIBRARY_PRE_TURING: &str = "cuda_v12";
+
+/// The Ollama runner library for Turing and newer CUDA devices (`compute capability >= 7.5`).
+pub const OLLAMA_GPU_LIBRARY_TURING: &str = "cuda_v13";
+
+/// One model the placement layer knows how to place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// The local embedding server (`gte-Qwen2-1.5B-instruct`), when the remote tier did not win.
+    Embed,
+    /// SAGE's managed reranker sidecar (`bge-reranker-v2-m3`).
+    Rerank,
+    /// SAGE's managed memory judge (`sage-memory-judge:v17b`) under its managed Ollama.
+    Judge,
+}
+
+impl ModelKind {
+    /// The tier/line spelling (`embed`, `rerank`, `judge`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::Rerank => "rerank",
+            Self::Judge => "judge",
+        }
+    }
+
+    /// The model name an operator would recognise, taken from the product constant that launches
+    /// or labels it (never copied here).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Embed => crate::embed_server::EMBED_MODEL_NAME,
+            Self::Rerank => crate::rerank_server::MANAGED_MODEL,
+            Self::Judge => crate::judge_server::JUDGE_MODEL,
+        }
+    }
+
+    /// Whether the engine Jack ships for this model can run on a GPU **today**.
+    ///
+    /// The embedder and the judge are GPU-capable. The reranker is not: SAGE's `rerankd` starts
+    /// its llama.cpp sidecar without `-ngl`, so a "GPU" placement would be a lie until SAGE (or a
+    /// Jack-supplied sidecar) launches a GPU-capable engine. See the module docs.
+    #[must_use]
+    pub fn gpu_capable(self) -> bool {
+        !matches!(self, Self::Rerank)
+    }
+
+    /// This model's default placement request.
+    #[must_use]
+    pub fn request(self) -> ModelRequest {
+        ModelRequest {
+            kind: self,
+            vram_mib: match self {
+                Self::Embed => EMBED_VRAM_MIB,
+                Self::Rerank => RERANK_VRAM_MIB,
+                Self::Judge => JUDGE_VRAM_MIB,
+            },
+            gpu_capable: self.gpu_capable(),
+        }
+    }
+}
+
+/// One model's placement request: what it needs and whether its shipped engine can use a GPU.
+///
+/// A struct rather than fields on [`ModelKind`] so a test (or a future GPU reranker) can ask a
+/// different question — "what if this model were GPU-capable?" — without changing the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelRequest {
+    /// Which model.
+    pub kind: ModelKind,
+    /// Its approximate VRAM need in MiB.
+    pub vram_mib: u64,
+    /// Whether its engine can actually run on a GPU today.
+    pub gpu_capable: bool,
+}
+
+/// The backend a probed device belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// NVIDIA CUDA.
+    Cuda,
+    /// Vulkan (AMD, Intel, and some NVIDIA on non-CUDA builds).
+    Vulkan,
+    /// Apple Metal.
+    Metal,
+    /// AMD ROCm.
+    Rocm,
+    /// A backend this module does not recognise.
+    Other,
+}
+
+/// One GPU the placement may use, as the engine enumerates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// The engine's device index (`CUDA0` -> `0`).
+    pub index: u32,
+    /// The name the engine prints (`NVIDIA GeForce MX130`).
+    pub name: String,
+    /// The backend family.
+    pub backend: Backend,
+    /// Total device memory in MiB, as reported.
+    pub total_mib: u64,
+    /// Free device memory in MiB, as reported at probe time.
+    pub free_mib: u64,
+    /// `compute capability` for a CUDA device, when the engine printed it.
+    pub compute: Option<(u32, u32)>,
+}
+
+/// Did the device probe actually run?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inventory {
+    /// The probe ran and printed a device list (possibly empty: a machine with no GPU).
+    Probed,
+    /// Nothing could be probed; the GPU surface is unknown.
+    Unavailable,
+}
+
+/// Where one model is placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A GPU device.
+    Gpu,
+    /// The CPU fallback.
+    Cpu,
+    /// No inventory: the engine's own GPU-first autodetection decides.
+    Unverified,
+}
+
+impl Target {
+    /// The wire/log spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+            Self::Unverified => "auto",
+        }
+    }
+}
+
+/// An operator's explicit placement choice for one model. It beats the fit calculation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    embed: Option<Target>,
+    rerank: Option<Target>,
+    judge: Option<Target>,
+    judge_library: Option<String>,
+}
+
+impl Overrides {
+    /// No overrides: the fit calculation decides everything.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Set one model's target explicitly.
+    #[must_use]
+    pub fn set(mut self, model: ModelKind, target: Target) -> Self {
+        match model {
+            ModelKind::Embed => self.embed = Some(target),
+            ModelKind::Rerank => self.rerank = Some(target),
+            ModelKind::Judge => self.judge = Some(target),
+        }
+        self
+    }
+
+    /// Set an explicit Ollama runner library for the judge. `cpu` also means the CPU target.
+    #[must_use]
+    pub fn set_judge_library(mut self, library: impl Into<String>) -> Self {
+        let library = library.into();
+        self.judge = Some(if library.eq_ignore_ascii_case("cpu") {
+            Target::Cpu
+        } else {
+            Target::Gpu
+        });
+        self.judge_library = Some(library);
+        self
+    }
+
+    /// Set a target only when the operator has not already chosen one for this model.
+    #[must_use]
+    pub fn set_if_absent(mut self, model: ModelKind, target: Target) -> Self {
+        let slot = match model {
+            ModelKind::Embed => &mut self.embed,
+            ModelKind::Rerank => &mut self.rerank,
+            ModelKind::Judge => &mut self.judge,
+        };
+        if slot.is_none() {
+            *slot = Some(target);
+        }
+        self
+    }
+
+    /// The override for one model, if any.
+    #[must_use]
+    pub fn for_model(&self, model: ModelKind) -> Option<Target> {
+        match model {
+            ModelKind::Embed => self.embed,
+            ModelKind::Rerank => self.rerank,
+            ModelKind::Judge => self.judge,
+        }
+    }
+
+    /// The operator's explicit judge runner library, if any.
+    #[must_use]
+    pub fn judge_library(&self) -> Option<&str> {
+        self.judge_library.as_deref()
+    }
+
+    /// Read the operator's overrides from the process environment.
+    ///
+    /// * `OLLAMA_LLM_LIBRARY` — Ollama's own documented "bypass autodetection" knob. Its value is
+    ///   passed to the managed judge verbatim, so `cpu` and any GPU runner name both work.
+    /// * `LLAMA_ARG_NGL` — llama.cpp's `-ngl` env form, applied to the local embedder.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// The pure half of [`Self::from_env`], so the parsing rule is a unit test rather than an
+    /// assumption about the host's environment.
+    #[must_use]
+    pub fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut out = Self::default();
+        if let Some(raw) = get(crate::judge_server::OLLAMA_LLM_LIBRARY_ENV) {
+            let value = raw.trim();
+            if !value.is_empty() {
+                out = out.set_judge_library(value);
+            }
+        }
+        if let Some(raw) = get(LLAMA_ARG_NGL_ENV) {
+            if let Ok(layers) = raw.trim().parse::<i64>() {
+                out.embed = Some(if layers > 0 { Target::Gpu } else { Target::Cpu });
+            }
+        }
+        out
+    }
+}
+
+/// One model's resolved placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Which model.
+    pub model: ModelKind,
+    /// What the policy asked for (GPU-first, or the operator's target).
+    pub requested: Target,
+    /// Where it actually landed.
+    pub effective: Target,
+    /// The device index when `effective` is [`Target::Gpu`].
+    pub device: Option<u32>,
+    /// The VRAM the placement accounted for, in MiB.
+    pub vram_mib: u64,
+    /// Why this placement won (or lost) — the requested-vs-effective story.
+    pub reason: String,
+}
+
+impl Placement {
+    /// One `--debug` line naming the model, device, requested vs effective target, and the reason.
+    #[must_use]
+    pub fn debug_line(&self) -> String {
+        let device = match (self.effective, self.device) {
+            (Target::Gpu, Some(index)) => format!("gpu{index}"),
+            (Target::Gpu, None) => "gpu".to_string(),
+            (Target::Cpu, _) => "cpu".to_string(),
+            (Target::Unverified, _) => "autodetect".to_string(),
+        };
+        format!(
+            "model {} ({}) requested={} effective={} device={} vram={}MiB — {}",
+            self.model.name(),
+            self.model.label(),
+            self.requested.as_str(),
+            self.effective.as_str(),
+            device,
+            self.vram_mib,
+            self.reason
+        )
+    }
+}
+
+/// The resolved placement of a set of models, with the inventory it was computed against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    devices: Vec<GpuDevice>,
+    inventory: Inventory,
+    overrides: Overrides,
+    placements: Vec<Placement>,
+}
+
+impl Plan {
+    /// The devices the plan was computed against (empty when the probe failed).
+    #[must_use]
+    pub fn devices(&self) -> &[GpuDevice] {
+        &self.devices
+    }
+
+    /// Whether the device probe ran.
+    #[must_use]
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Every placement, in the order it was made.
+    #[must_use]
+    pub fn placements(&self) -> &[Placement] {
+        &self.placements
+    }
+
+    /// One model's placement, if it was requested.
+    #[must_use]
+    pub fn placement(&self, model: ModelKind) -> Option<&Placement> {
+        self.placements.iter().find(|p| p.model == model)
+    }
+
+    /// One model's effective target. A model the plan does not carry reads as
+    /// [`Target::Unverified`], never as a CPU claim.
+    #[must_use]
+    pub fn target(&self, model: ModelKind) -> Target {
+        self.placement(model)
+            .map_or(Target::Unverified, |p| p.effective)
+    }
+
+    /// The `OLLAMA_LLM_LIBRARY` value the managed judge should be launched with, if Jack should
+    /// pin one at all.
+    ///
+    /// * an operator's explicit library wins verbatim;
+    /// * a CPU placement is Ollama's `cpu` runner;
+    /// * a CUDA GPU placement is `cuda_v12` below compute capability 7.5 and `cuda_v13` above it;
+    /// * any other GPU backend (Vulkan/Metal/ROCm) yields `None`: Ollama picks its own backend,
+    ///   and inventing a CUDA name there would disable the GPU;
+    /// * an unverified placement yields `None`, so the engine autodetects.
+    #[must_use]
+    pub fn judge_library(&self) -> Option<&str> {
+        if let Some(library) = self.overrides.judge_library() {
+            return Some(library);
+        }
+        let placement = self.placement(ModelKind::Judge)?;
+        match placement.effective {
+            Target::Cpu => Some(crate::judge_server::OLLAMA_CPU_LIBRARY),
+            Target::Gpu => {
+                let device = placement
+                    .device
+                    .and_then(|index| self.devices.iter().find(|d| d.index == index));
+                device.and_then(gpu_library_for)
+            }
+            Target::Unverified => None,
+        }
+    }
+
+    /// One `--debug` line per placed model, naming its device and requested vs effective target.
+    #[must_use]
+    pub fn debug_lines(&self) -> Vec<String> {
+        self.placements.iter().map(Placement::debug_line).collect()
+    }
+}
+
+/// The Ollama runner library for one CUDA device, or `None` when the backend is not CUDA (the
+/// engine's own autodetect is authoritative there).
+fn gpu_library_for(device: &GpuDevice) -> Option<&'static str> {
+    if device.backend != Backend::Cuda {
+        return None;
+    }
+    let pre_turing = match device.compute {
+        Some((major, minor)) => (major, minor) < (7, 5),
+        // An unreadable capability is a VERSION RISK, not a licence to use the newest line:
+        // `cuda_v12` spans Maxwell through Hopper, `cuda_v13` does not.
+        None => true,
+    };
+    Some(if pre_turing {
+        OLLAMA_GPU_LIBRARY_PRE_TURING
+    } else {
+        OLLAMA_GPU_LIBRARY_TURING
+    })
+}
+
+/// Place a set of models greedily by VRAM need, smallest first, GPU before CPU.
+///
+/// See the module docs for the order, the per-model decision, and the unknown-inventory rule.
+#[must_use]
+pub fn plan(
+    requests: &[ModelRequest],
+    devices: &[GpuDevice],
+    inventory: Inventory,
+    overrides: &Overrides,
+) -> Plan {
+    let mut ordered = requests.to_vec();
+    ordered.sort_by_key(|request| request.vram_mib);
+
+    let mut remaining: Vec<u64> = devices.iter().map(|d| d.free_mib).collect();
+    let mut placements = Vec::with_capacity(ordered.len());
+    for request in &ordered {
+        let placement = place(request, devices, &remaining, &inventory, overrides);
+        if placement.effective == Target::Gpu {
+            if let Some(index) = placement.device {
+                if let Some(slot) = devices.iter().position(|d| d.index == index) {
+                    remaining[slot] = remaining[slot].saturating_sub(request.vram_mib);
+                }
+            }
+        }
+        placements.push(placement);
+    }
+    Plan {
+        devices: devices.to_vec(),
+        inventory,
+        overrides: overrides.clone(),
+        placements,
+    }
+}
+
+/// One request's decision against the current free-VRAM view.
+fn place(
+    request: &ModelRequest,
+    devices: &[GpuDevice],
+    remaining: &[u64],
+    inventory: &Inventory,
+    overrides: &Overrides,
+) -> Placement {
+    let model = request.kind;
+    let override_target = overrides.for_model(model);
+
+    // An explicit operator choice beats the fit calculation. There is still no GPU to place on if
+    // the machine has none, and the reranker has no launch path Jack owns yet.
+    if let Some(target) = override_target {
+        match target {
+            Target::Cpu => {
+                return Placement {
+                    model,
+                    requested: Target::Cpu,
+                    effective: Target::Cpu,
+                    device: None,
+                    vram_mib: request.vram_mib,
+                    reason: "operator override".to_string(),
+                };
+            }
+            Target::Gpu => {
+                if !request.gpu_capable {
+                    return Placement {
+                        model,
+                        requested: Target::Gpu,
+                        effective: Target::Cpu,
+                        device: None,
+                        vram_mib: request.vram_mib,
+                        reason: "operator requested the GPU, but the shipped engine is CPU-only \
+                                 (GPU-reranker follow-up)"
+                            .to_string(),
+                    };
+                }
+                if let Some(slot) = best_device(devices, remaining, request.vram_mib, false) {
+                    return Placement {
+                        model,
+                        requested: Target::Gpu,
+                        effective: Target::Gpu,
+                        device: Some(devices[slot].index),
+                        vram_mib: request.vram_mib,
+                        reason: "operator override (fit not required)".to_string(),
+                    };
+                }
+                return Placement {
+                    model,
+                    requested: Target::Gpu,
+                    effective: Target::Cpu,
+                    device: None,
+                    vram_mib: request.vram_mib,
+                    reason: "operator override requested the GPU but no GPU device is present"
+                        .to_string(),
+                };
+            }
+            Target::Unverified => {
+                return Placement {
+                    model,
+                    requested: Target::Unverified,
+                    effective: Target::Unverified,
+                    device: None,
+                    vram_mib: request.vram_mib,
+                    reason: "operator override: the engine autodetects".to_string(),
+                };
+            }
+        }
+    }
+
+    if !request.gpu_capable {
+        return Placement {
+            model,
+            requested: Target::Gpu,
+            effective: Target::Cpu,
+            device: None,
+            vram_mib: request.vram_mib,
+            reason: "the shipped engine is CPU-only (GPU-reranker follow-up)".to_string(),
+        };
+    }
+
+    match inventory {
+        Inventory::Unavailable => Placement {
+            model,
+            requested: Target::Gpu,
+            effective: Target::Unverified,
+            device: None,
+            vram_mib: request.vram_mib,
+            reason: "no device inventory: the engine's own GPU-first autodetect applies"
+                .to_string(),
+        },
+        Inventory::Probed => match best_device(devices, remaining, request.vram_mib, true) {
+            Some(slot) => Placement {
+                model,
+                requested: Target::Gpu,
+                effective: Target::Gpu,
+                device: Some(devices[slot].index),
+                vram_mib: request.vram_mib,
+                reason: format!(
+                    "fits: {} MiB needs {} MiB, {} MiB free on gpu{}",
+                    devices[slot].free_mib, request.vram_mib, remaining[slot], devices[slot].index
+                ),
+            },
+            None if devices.is_empty() => Placement {
+                model,
+                requested: Target::Gpu,
+                effective: Target::Cpu,
+                device: None,
+                vram_mib: request.vram_mib,
+                reason: "no GPU device was enumerated".to_string(),
+            },
+            None => Placement {
+                model,
+                requested: Target::Gpu,
+                effective: Target::Cpu,
+                device: None,
+                vram_mib: request.vram_mib,
+                reason: format!(
+                    "does not fit: {} MiB needed, {} MiB free in total",
+                    request.vram_mib,
+                    remaining.iter().sum::<u64>()
+                ),
+            },
+        },
+    }
+}
+
+/// The device slot to use. With `require_fit`, only a device whose remaining VRAM covers the need
+/// is eligible; without it, the device with the most remaining VRAM is chosen (a best-fit scan
+/// would otherwise privilege a device with less headroom than the smallest fit).
+fn best_device(
+    devices: &[GpuDevice],
+    remaining: &[u64],
+    need: u64,
+    require_fit: bool,
+) -> Option<usize> {
+    let mut candidates: Vec<usize> = (0..devices.len()).collect();
+    if require_fit {
+        candidates.retain(|&slot| remaining[slot] >= need);
+        // Best fit: the smallest sufficient device first, so a large card stays available for a
+        // model that can only use it.
+        candidates.sort_by_key(|&slot| (remaining[slot], devices[slot].index));
+    } else {
+        // No fit is possible; still place it, largest first, and let the engine report the OOM.
+        candidates.sort_by_key(|&slot| std::cmp::Reverse((remaining[slot], devices[slot].index)));
+    }
+    candidates.first().copied()
+}
+
+/// Probe the given engine binaries (in order) and return the first **non-empty** device list.
+///
+/// "First non-empty", not "first that runs": an engine binary built for one backend can enumerate
+/// nothing while another (the managed Ollama's `llama-server`, with its CUDA backend) sees the
+/// card. Falling back on an empty list would pin the judge to the CPU on a machine that has a GPU.
+/// If every probe ran and all were empty, the machine has no usable GPU ([`Inventory::Probed`]); if
+/// no probe ran at all, the surface is unknown ([`Inventory::Unavailable`]).
+///
+/// The CUDA backend environment is part of the probe, not an optional extra: a bare
+/// `--list-devices` on the operator's MX130 exits 0 with `Available devices:` and **no entry**,
+/// while the same binary with `GGML_BACKEND_PATH`/`LD_LIBRARY_PATH` names the card. See
+/// [`list_devices_command`]; without it this function would report a probed, GPU-less machine on
+/// the exact device #505 was written for.
+///
+/// Jack deliberately does **not** search `PATH`: a `llama-server` there is not provably Jack's,
+/// and launching it just to read a device list would break the "no second engine" contract. The
+/// callers pass explicit, install-owned paths.
+#[must_use]
+pub fn probe(bins: &[PathBuf]) -> (Vec<GpuDevice>, Inventory) {
+    let mut probed = false;
+    for bin in bins {
+        if let Some(devices) = devices_from(bin) {
+            probed = true;
+            if !devices.is_empty() {
+                return (devices, Inventory::Probed);
+            }
+        }
+    }
+    if probed {
+        (Vec::new(), Inventory::Probed)
+    } else {
+        (Vec::new(), Inventory::Unavailable)
+    }
+}
+
+/// The `--list-devices` command for one engine, optionally with Ollama's CUDA backend environment.
+///
+/// Ollama launches its engine with the CUDA runner's directory on `LD_LIBRARY_PATH` and
+/// `GGML_BACKEND_PATH` pointing at the backend shared object. A **bare** `--list-devices` prints an
+/// EMPTY list even on a machine with a working GPU (measured on the operator's MX130: bare exits 0
+/// with `Available devices:` and no entry; with the `cuda_v12` environment the same binary names the
+/// card as `CUDA0 … (1995 MiB, 1578 MiB free)`). The probe must reproduce that environment, or it
+/// reports a GPU-less machine and places the judge on the CPU.
+///
+/// `backend` is the variant DIRECTORY (`<engine dir>/cuda_v12`); the env values are derived from
+/// it exactly as Ollama's launcher does. No `PATH` search is involved — the engine path is the
+/// caller's install-owned one.
+fn list_devices_command(bin: &Path, backend: Option<&Path>) -> Command {
+    let mut command = Command::new(bin);
+    command.arg("--list-devices");
+    if let Some(backend) = backend {
+        if let Some(base) = bin.parent() {
+            let paths = [backend.to_path_buf(), base.to_path_buf()];
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("LD_LIBRARY_PATH", joined);
+            }
+        }
+        command.env("GGML_BACKEND_PATH", backend.join("libggml-cuda.so"));
+    }
+    command
+}
+
+/// Run one binary's `--list-devices` and parse its output. `None` means the probe did not produce a
+/// usable device list (missing binary, non-zero exit, or no `Available devices:` block).
+///
+/// Ollama's bundled engine needs the backend environment (see [`list_devices_command`]); a prebuilt
+/// Vulkan/CPU engine enumerates bare. So the attempts are: the CUDA variants newest-first
+/// (`cuda_v13`, then `cuda_v12` — a compute-5.0 card cannot load v13, and its failed load prints
+/// backend errors but leaves the `Available devices:` header intact), then the bare command. The
+/// first NON-EMPTY list wins; if every attempt ran and all were empty, the machine has no usable
+/// GPU.
+fn devices_from(bin: &Path) -> Option<Vec<GpuDevice>> {
+    let mut attempts: Vec<Option<PathBuf>> = Vec::new();
+    if let Some(dir) = bin.parent() {
+        for variant in ["cuda_v13", "cuda_v12"] {
+            let candidate = dir.join(variant);
+            if candidate.join("libggml-cuda.so").is_file() {
+                attempts.push(Some(candidate));
+            }
+        }
+    }
+    attempts.push(None);
+
+    let mut ran = false;
+    for backend in attempts {
+        let Ok(output) = list_devices_command(bin, backend.as_deref()).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !text.contains("Available devices:") {
+            continue;
+        }
+        ran = true;
+        let devices = parse_list_devices(&text);
+        if !devices.is_empty() {
+            return Some(devices);
+        }
+    }
+    if ran {
+        Some(Vec::new())
+    } else {
+        None
+    }
+}
+
+/// Parse llama.cpp's `--list-devices` text.
+///
+/// Two shapes are read:
+///
+/// ```text
+/// ggml_cuda_init: found 1 CUDA devices:
+///   Device 0: NVIDIA GeForce MX130, compute capability 5.0, VMM: yes
+/// Available devices:
+///   CUDA0: NVIDIA GeForce MX130 (2048 MiB, 1877 MiB free)
+/// ```
+///
+/// The `Device N:` block supplies CUDA compute capabilities; the `Available devices:` block
+/// supplies the device names and memory. A device line without the `(N MiB, M MiB free)` suffix
+/// (some Vulkan builds) is skipped rather than guessed. `CPU` entries are never GPU candidates.
+#[must_use]
+pub fn parse_list_devices(text: &str) -> Vec<GpuDevice> {
+    let mut compute: Vec<Option<(u32, u32)>> = Vec::new();
+    let mut devices: Vec<GpuDevice> = Vec::new();
+    let mut in_available = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "Available devices:" {
+            in_available = true;
+            continue;
+        }
+        // `Device 0: NVIDIA ..., compute capability 5.0, ...` — the capability block.
+        if let Some(rest) = line.strip_prefix("Device ") {
+            if let Some((index, tail)) = rest.split_once(':') {
+                if let Ok(index) = index.trim().parse::<usize>() {
+                    let capability = tail
+                        .split("compute capability ")
+                        .nth(1)
+                        .and_then(parse_capability);
+                    if compute.len() <= index {
+                        compute.resize(index + 1, None);
+                    }
+                    compute[index] = capability;
+                }
+            }
+            continue;
+        }
+        if !in_available {
+            continue;
+        }
+        let Some(device) = parse_device_line(line) else {
+            continue;
+        };
+        devices.push(device);
+    }
+
+    // Attach CUDA capabilities by device index. Non-CUDA backends enumerate in their own order, so
+    // a capability from the CUDA block is never borrowed for them.
+    for device in &mut devices {
+        if device.backend == Backend::Cuda {
+            if let Some(capability) = compute.get(device.index as usize).copied().flatten() {
+                device.compute = Some(capability);
+            }
+        }
+    }
+    devices
+}
+
+/// One `PREFIX: NAME (TOTAL MiB, FREE MiB free)` line, or `None` when the shape does not match.
+fn parse_device_line(line: &str) -> Option<GpuDevice> {
+    let open = line.rfind('(')?;
+    let inside = line[open + 1..].strip_suffix(')')?;
+    let (total, free) = inside.split_once(',')?;
+    let total_mib = parse_mib(total)?;
+    let free_mib = parse_mib(free)?;
+    let head = line[..open].trim();
+    let (prefix, name) = head.split_once(':')?;
+    let prefix = prefix.trim();
+    let name = name.trim();
+    if name.is_empty() || prefix.eq_ignore_ascii_case("CPU") {
+        return None;
+    }
+    let backend = if prefix.starts_with("CUDA") {
+        Backend::Cuda
+    } else if prefix.starts_with("Vulkan") {
+        Backend::Vulkan
+    } else if prefix.starts_with("Metal") {
+        Backend::Metal
+    } else if prefix.starts_with("ROCm") || prefix.starts_with("HIP") {
+        Backend::Rocm
+    } else {
+        Backend::Other
+    };
+    let index = prefix
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    Some(GpuDevice {
+        index,
+        name: name.to_string(),
+        backend,
+        total_mib,
+        free_mib,
+        compute: None,
+    })
+}
+
+/// `"2048 MiB"` / `" 1877 MiB free"` -> the integer.
+fn parse_mib(text: &str) -> Option<u64> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// `"5.0, VMM: yes"` -> `(5, 0)`.
+fn parse_capability(text: &str) -> Option<(u32, u32)> {
+    let token = text.split(|c: char| c == ',' || c.is_whitespace()).next()?;
+    let (major, minor) = token.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(index: u32, total: u64, free: u64, compute: Option<(u32, u32)>) -> GpuDevice {
+        GpuDevice {
+            index,
+            name: format!("test-gpu-{index}"),
+            backend: Backend::Cuda,
+            total_mib: total,
+            free_mib: free,
+            compute,
+        }
+    }
+
+    /// A unique scratch directory for a process-facing test.
+    fn unique_scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jack-505-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn requests() -> Vec<ModelRequest> {
+        vec![
+            ModelKind::Embed.request(),
+            ModelKind::Rerank.request(),
+            ModelKind::Judge.request(),
+        ]
+    }
+
+    /// Deliverable #3, arm 1: everything fits -> every GPU-capable model lands on the GPU.
+    #[test]
+    fn everything_fits_places_every_gpu_capable_model_on_the_gpu() {
+        let devices = [device(0, 8192, 8192, Some((8, 9)))];
+
+        // The reranker's shipped engine is CPU-only (the seam); ask "what if it were GPU-capable"
+        // so this arm exercises the policy rather than today's engine limitation.
+        let requests = vec![
+            ModelKind::Embed.request(),
+            ModelRequest {
+                gpu_capable: true,
+                ..ModelKind::Rerank.request()
+            },
+            ModelKind::Judge.request(),
+        ];
+        let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
+        for model in [ModelKind::Embed, ModelKind::Rerank, ModelKind::Judge] {
+            let placement = plan.placement(model).expect("every request is placed");
+            assert_eq!(
+                placement.effective,
+                Target::Gpu,
+                "{} must fit 8192 MiB: {placement:?}",
+                model.name()
+            );
+            assert_eq!(placement.device, Some(0));
+        }
+        assert_eq!(plan.judge_library(), Some(OLLAMA_GPU_LIBRARY_TURING));
+    }
+
+    /// Deliverable #3, arm 2: partial fit — the 2 GB MX130 takes the reranker and the judge, and
+    /// the 1,948 MiB embedder falls back to the CPU. This is the measured laptop shape.
+    #[test]
+    fn a_partial_fit_puts_the_small_models_on_the_gpu_and_the_embedder_on_the_cpu() {
+        let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let requests = vec![
+            ModelKind::Embed.request(),
+            ModelRequest {
+                gpu_capable: true,
+                ..ModelKind::Rerank.request()
+            },
+            ModelKind::Judge.request(),
+        ];
+        let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
+
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Gpu);
+        assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
+        assert_eq!(
+            plan.target(ModelKind::Embed),
+            Target::Cpu,
+            "1948 MiB does not fit beside 392 + 982"
+        );
+        // The measured card is compute 5.0: CUDA 13 dropped it, so the judge must use cuda_v12.
+        assert_eq!(plan.judge_library(), Some(OLLAMA_GPU_LIBRARY_PRE_TURING));
+    }
+
+    /// Deliverable #3, arm 3: nothing fits -> every model falls back to the CPU.
+    #[test]
+    fn nothing_fitting_puts_every_model_on_the_cpu() {
+        let devices = [device(0, 128, 128, Some((5, 0)))];
+        let requests = vec![
+            ModelKind::Embed.request(),
+            ModelKind::Judge.request(),
+            ModelKind::Rerank.request(),
+        ];
+        let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
+        for placement in plan.placements() {
+            assert_eq!(
+                placement.effective,
+                Target::Cpu,
+                "{} must not fit 128 MiB: {placement:?}",
+                placement.model.name()
+            );
+        }
+        assert_eq!(plan.judge_library(), Some("cpu"));
+    }
+
+    /// Deliverable #3, arm 4: an explicit operator choice beats the fit calculation — both ways.
+    #[test]
+    fn an_operator_override_beats_the_fit_calculation() {
+        let devices = [device(0, 8192, 8192, Some((8, 9)))];
+        let requests = vec![ModelKind::Embed.request(), ModelKind::Judge.request()];
+
+        // Fit says GPU; the operator says CPU.
+        let overrides = Overrides::none().set(ModelKind::Judge, Target::Cpu);
+        let plan = plan(&requests, &devices, Inventory::Probed, &overrides);
+        assert_eq!(plan.target(ModelKind::Judge), Target::Cpu);
+        assert_eq!(plan.judge_library(), Some("cpu"));
+
+        // Fit says CPU (64 MiB); the operator says GPU, and the override wins even though it does
+        // not fit.
+        let tiny = [device(0, 64, 64, Some((5, 0)))];
+        let overrides = Overrides::none().set(ModelKind::Judge, Target::Gpu);
+        let plan = super::plan(&requests, &tiny, Inventory::Probed, &overrides);
+        assert_eq!(
+            plan.target(ModelKind::Judge),
+            Target::Gpu,
+            "an explicit GPU request is honoured regardless of the fit"
+        );
+        assert!(plan
+            .placement(ModelKind::Judge)
+            .expect("judge")
+            .reason
+            .contains("operator override"));
+    }
+
+    /// An explicit `OLLAMA_LLM_LIBRARY` is passed to the judge verbatim (it is Ollama's own
+    /// bypass-autodetection knob), and `LLAMA_ARG_NGL` forces the embedder's side.
+    #[test]
+    fn the_operator_environment_overrides_are_read_without_new_jack_names() {
+        let overrides = Overrides::from_lookup(|key| match key {
+            "OLLAMA_LLM_LIBRARY" => Some("vulkan".to_string()),
+            "LLAMA_ARG_NGL" => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(overrides.for_model(ModelKind::Judge), Some(Target::Gpu));
+        assert_eq!(overrides.judge_library(), Some("vulkan"));
+        assert_eq!(overrides.for_model(ModelKind::Embed), Some(Target::Cpu));
+
+        let cpu = Overrides::from_lookup(|key| match key {
+            "OLLAMA_LLM_LIBRARY" => Some("cpu".to_string()),
+            _ => None,
+        });
+        assert_eq!(cpu.for_model(ModelKind::Judge), Some(Target::Cpu));
+
+        // Whitespace and an unparsable `-ngl` are not configuration.
+        let empty = Overrides::from_lookup(|key| match key {
+            "OLLAMA_LLM_LIBRARY" => Some("  ".to_string()),
+            "LLAMA_ARG_NGL" => Some("lots".to_string()),
+            _ => None,
+        });
+        assert_eq!(empty, Overrides::none());
+    }
+
+    /// No inventory is not "no GPU": no library is pinned and the engine autodetects. Pinning CPU
+    /// here would silently disable the GPU on every install that cannot be probed.
+    #[test]
+    fn an_unavailable_inventory_leaves_the_engine_to_autodetect() {
+        let plan = plan(&requests(), &[], Inventory::Unavailable, &Overrides::none());
+        // The GPU-capable models autodetect; the reranker stays the declared CPU seam.
+        assert_eq!(plan.target(ModelKind::Judge), Target::Unverified);
+        assert_eq!(plan.target(ModelKind::Embed), Target::Unverified);
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Cpu);
+        assert_eq!(plan.judge_library(), None);
+    }
+
+    /// A probed machine with no GPU is a CPU machine — distinct from an unprobeable one.
+    #[test]
+    fn a_probed_machine_with_no_gpu_is_all_cpu() {
+        let plan = plan(&requests(), &[], Inventory::Probed, &Overrides::none());
+        for placement in plan.placements() {
+            assert_eq!(placement.effective, Target::Cpu, "{placement:?}");
+        }
+        assert_eq!(plan.judge_library(), Some("cpu"));
+    }
+
+    /// The reranker's shipped engine is CPU-only: the plan says so in both columns, rather than
+    /// claiming a GPU device it cannot use. When the engine becomes GPU-capable the placement
+    /// already knows what to do (see `everything_fits_...`).
+    #[test]
+    fn the_shipped_reranker_reports_requested_gpu_but_effective_cpu() {
+        let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let plan = plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let placement = plan.placement(ModelKind::Rerank).expect("rerank");
+        assert_eq!(placement.requested, Target::Gpu);
+        assert_eq!(placement.effective, Target::Cpu);
+        assert!(
+            placement.reason.contains("follow-up"),
+            "{}",
+            placement.reason
+        );
+        // It consumed no VRAM, so the judge still fits.
+        let judge = super::plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(judge.target(ModelKind::Judge), Target::Gpu);
+    }
+
+    /// Every model gets exactly one `--debug` line naming its device and requested/effective
+    /// target — the operator's requested deliverable #4.
+    #[test]
+    fn every_placed_model_has_a_debug_line_with_requested_and_effective() {
+        let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let plan = plan(&requests(), &devices, Inventory::Probed, &Overrides::none());
+        let lines = plan.debug_lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            assert!(line.contains("requested="), "{line}");
+            assert!(line.contains("effective="), "{line}");
+        }
+        let judge = lines
+            .iter()
+            .find(|line| line.starts_with("model judge "))
+            .expect("judge line");
+        assert!(judge.contains("device=gpu0"), "{judge}");
+        assert!(judge.contains("vram=982MiB"), "{judge}");
+        let embed = lines
+            .iter()
+            .find(|line| line.starts_with("model embed "))
+            .expect("embed line");
+        assert!(embed.contains("effective=cpu"), "{embed}");
+    }
+
+    /// Two devices: a small one is preferred for a small model (best fit), leaving the large card
+    /// available for the embedder.
+    #[test]
+    fn best_fit_keeps_a_large_device_free_for_a_large_model() {
+        let devices = [
+            device(0, 1024, 1024, Some((7, 5))),
+            device(1, 8192, 8192, Some((8, 9))),
+        ];
+        let plan = plan(
+            &[ModelKind::Judge.request(), ModelKind::Embed.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Judge).and_then(|p| p.device),
+            Some(0),
+            "982 MiB fits the 1024 MiB card and must not consume the 8192 MiB one"
+        );
+        assert_eq!(plan.target(ModelKind::Embed), Target::Gpu);
+        assert_eq!(
+            plan.placement(ModelKind::Embed).and_then(|p| p.device),
+            Some(1)
+        );
+    }
+
+    /// The parser reads the measured llama.cpp shape and attaches the CUDA capability.
+    #[test]
+    fn list_devices_output_is_parsed_with_memory_and_compute_capability() {
+        let text = "\
+ggml_cuda_init: found 1 CUDA devices:
+  Device 0: NVIDIA GeForce MX130, compute capability 5.0, VMM: yes
+Available devices:
+  CUDA0: NVIDIA GeForce MX130 (2048 MiB, 1877 MiB free)
+";
+        let devices = parse_list_devices(text);
+        assert_eq!(devices.len(), 1, "{devices:?}");
+        assert_eq!(devices[0].index, 0);
+        assert_eq!(devices[0].name, "NVIDIA GeForce MX130");
+        assert_eq!(devices[0].backend, Backend::Cuda);
+        assert_eq!(devices[0].total_mib, 2048);
+        assert_eq!(devices[0].free_mib, 1877);
+        assert_eq!(devices[0].compute, Some((5, 0)));
+    }
+
+    /// A CPU entry is never a GPU candidate, and a device line without memory is not guessed.
+    #[test]
+    fn cpu_and_shape_incomplete_device_lines_are_skipped() {
+        let text = "\
+Available devices:
+  CPU: AMD Ryzen 7 (16 cores)
+  Vulkan0: AMD Radeon without memory figures
+";
+        assert!(parse_list_devices(text).is_empty());
+    }
+
+    /// The probe COMMAND must carry the same backend environment Ollama gives its engine. Without
+    /// it, a bare `--list-devices` on the operator's MX130 exits 0 with an EMPTY list (#505
+    /// pre-merge catch), which would silently place the judge on the CPU.
+    #[test]
+    fn the_probe_command_carries_the_cuda_backend_environment() {
+        let bin = Path::new("/opt/ollama/llama-server");
+        let backend = Path::new("/opt/ollama/cuda_v12");
+        let command = list_devices_command(bin, Some(backend));
+
+        let env_value = |key: &str| {
+            command.get_envs().find_map(|(name, value)| {
+                if name == std::ffi::OsStr::new(key) {
+                    value.map(std::ffi::OsStr::to_os_string)
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(
+            env_value("GGML_BACKEND_PATH").as_deref(),
+            Some(std::ffi::OsStr::new("/opt/ollama/cuda_v12/libggml-cuda.so"))
+        );
+        let expected = std::env::join_paths([backend, Path::new("/opt/ollama")])
+            .expect("join the backend paths");
+        assert_eq!(env_value("LD_LIBRARY_PATH"), Some(expected));
+
+        // The bare attempt invents no backend environment.
+        let bare = list_devices_command(bin, None);
+        assert!(bare.get_envs().all(|(name, _)| {
+            name != std::ffi::OsStr::new("LD_LIBRARY_PATH")
+                && name != std::ffi::OsStr::new("GGML_BACKEND_PATH")
+        }));
+    }
+
+    /// The real install layout: one engine with `cuda_v13/` and `cuda_v12/` beside it. `v13` is
+    /// tried first and fails to initialise on this compute-5.0 card (backend errors, empty list);
+    /// `v12` then names the card. The probe must return the v12 device, in that order.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_falls_from_cuda_v13_to_cuda_v12_and_names_the_card() {
+        let dir = unique_scratch("probe-layout");
+        for variant in ["cuda_v13", "cuda_v12"] {
+            std::fs::create_dir_all(dir.join(variant)).unwrap();
+            std::fs::write(dir.join(variant).join("libggml-cuda.so"), b"stub").unwrap();
+        }
+        let log = dir.join("probe.log");
+        let engine = dir.join("llama-server");
+        let body = format!(
+            r#"#!/bin/sh
+case "$GGML_BACKEND_PATH" in
+  *cuda_v13*) echo "cuda_v13" >> '{log}'; echo "load_backend: failed to load cuda_v13"; echo "Available devices:"; exit 0 ;;
+  *cuda_v12*) echo "cuda_v12" >> '{log}'; echo "ggml_cuda_init: found 1 CUDA devices:"; echo "  Device 0: NVIDIA GeForce MX130, compute capability 5.0, VMM: yes"; echo "Available devices:"; echo "  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)"; exit 0 ;;
+  *) echo "bare" >> '{log}'; echo "Available devices:"; exit 0 ;;
+esac
+"#,
+            log = log.display()
+        );
+        // Install the stand-in the race-free way the other process tests use: stage the file, make
+        // it executable, then `mv` it into place.
+        let staging = engine.with_extension("tmp-install");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(&body)
+            .arg(&engine)
+            .status()
+            .expect("install the fake engine");
+        assert!(status.success(), "the stand-in installer failed: {status}");
+
+        let devices = devices_from(&engine).expect("at least one attempt ran");
+        assert_eq!(devices.len(), 1, "{devices:?}");
+        assert_eq!(devices[0].backend, Backend::Cuda);
+        assert_eq!(devices[0].compute, Some((5, 0)));
+        assert_eq!(devices[0].free_mib, 1578);
+
+        let order: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            vec!["cuda_v13".to_string(), "cuda_v12".to_string()],
+            "v13 is tried first and v12 wins on compute 5.0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A non-CUDA GPU yields no Ollama CUDA library; autodetect must own that choice.
+    #[test]
+    fn a_non_cuda_device_does_not_invent_a_cuda_library() {
+        let device = GpuDevice {
+            index: 0,
+            name: "AMD Radeon".to_string(),
+            backend: Backend::Vulkan,
+            total_mib: 8192,
+            free_mib: 8192,
+            compute: None,
+        };
+        let plan = plan(
+            &[ModelKind::Judge.request()],
+            &[device],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
+        assert_eq!(plan.judge_library(), None);
+    }
+}
