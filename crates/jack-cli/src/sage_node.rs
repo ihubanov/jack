@@ -456,8 +456,9 @@ enum JackRerankVerdict {
     /// The manual save was accepted but the report could not confirm it; the server stays up
     /// because stopping it would create the dead endpoint this work exists to avoid.
     Unverified,
-    /// The node demonstrably is not using Jack's endpoint (off, or still managed). Stop our server
-    /// and return to SAGE's managed CPU sidecar.
+    /// The node demonstrably is not using Jack's endpoint: it reports the reranker OFF or still
+    /// managed, or the node-operator save was refused/failed so the stored preference cannot be
+    /// cleared. Stop our server and return to SAGE's managed CPU sidecar.
     Fallback,
 }
 
@@ -844,6 +845,17 @@ fn client_key_path(home: &Path) -> PathBuf {
     } else {
         companion_key_path(home)
     }
+}
+
+/// The **node-operator** key: `<SAGE_HOME>/agent.key`, the node's own CEREBRUM Root identity.
+///
+/// `POST /v1/dashboard/settings/reranker` accepts only `isCEREBRUMOperatorRequest`, whose
+/// `X-Agent-ID` must equal the node's `NodeOperatorAgentID` (`cmd/sage-gui/node.go`). On the #335
+/// layout the node mints this key itself; Jack only READS it (it never writes the file) to sign
+/// that one route. Jack's companion key is an ordinary agent and is refused 403. On a legacy home
+/// this is the same file Jack already signs with.
+fn node_operator_key_path(home: &Path) -> PathBuf {
+    home.join("agent.key")
 }
 
 /// The first-party companion's home domain in the genesis-only bootstrap (#335). The node grants
@@ -2919,8 +2931,9 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
             }
         }
         // #505: this is the MANAGED/CPU path only. Jack's own GPU server is started before the
-        // node ([`start_planned_rerank`]) and reconciled through the signed settings route, so it
-        // never reaches `setup/start` (which would persist `reranker_managed=1` and displace it).
+        // node ([`start_planned_rerank`]) and reconciled through the node-operator settings route,
+        // so it never reaches `setup/start` (which would persist `reranker_managed=1` and displace
+        // it). On a fresh node the env triple therefore wins with no HTTP write at all.
         if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT) {
             report_rerank_failure(home, &log_path, &format!("start: {reason}"));
             return;
@@ -2956,21 +2969,20 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
         );
         return;
     }
-    let ready_ms = probe_started.elapsed().as_millis();
+    let cold_ms = probe_started.elapsed().as_millis();
+    // The readiness pair above is the discarded warm-up; this ten-document call is the steady shape
+    // and the ONLY number presented as the budget check (#505).
     let steady_started = Instant::now();
     let steady = probe.rerank_many(&url, &model);
     let steady_ms = steady_started.elapsed().as_millis();
     let budget = rerank_budget_ms();
     let steady_line = match steady {
-        Ok(_) if steady_ms > budget => {
-            format!("10-doc probe {steady_ms} ms EXCEEDS SAGE_RERANK_TIMEOUT_MS={budget}")
-        }
-        Ok(_) => format!("10-doc probe {steady_ms} ms vs SAGE_RERANK_TIMEOUT_MS={budget}"),
-        Err(reason) => format!("10-doc probe failed ({reason})"),
+        Ok(_) => jack_sage::rerank_server::warm_budget_line(steady_ms, budget),
+        Err(reason) => format!("warm 10-doc probe failed ({reason})"),
     };
     let line = format!(
-        "jack: managed reranker at {url} (model {model}) — ready in {ready_ms} ms, {steady_line}; \
-         sidecar log {}",
+        "jack: managed reranker at {url} (model {model}) — cold readiness {cold_ms} ms, \
+         {steady_line}; sidecar log {}",
         log_path.display()
     );
     rerank_line(line.clone());
@@ -3015,11 +3027,16 @@ fn start_planned_rerank(
                 &log,
             ) {
                 Ok(server) => {
+                    let budget = rerank_budget_ms();
                     let line = format!(
-                        "jack: GPU reranker (model {}) on dynamic port {} — {}; log {}",
+                        "jack: GPU reranker (model {}) on dynamic port {} — {}; {}; log {}",
                         server.model(),
                         server.port(),
                         server.report(),
+                        jack_sage::rerank_server::warm_budget_line(
+                            server.warm().as_millis(),
+                            budget
+                        ),
                         server.log().display()
                     );
                     rerank_line(line.clone());
@@ -3158,11 +3175,17 @@ fn jack_rerank_confirmed(addr: &str, target: &RerankTarget) -> bool {
 
 /// Point the node at Jack's endpoint as the **manual/unmanaged** reranker and verify it.
 ///
-/// The env triple alone is not enough: a stored `reranker_managed=1` (and the stored
-/// enabled/url/model/kind it carries) overrides the environment at boot. The dashboard's settings
-/// route is the supported save — it hot-swaps AND persists, writing `reranker_managed=0` and
-/// stopping the managed sidecar — and it is behind the node's Ed25519 auth, so the POST is signed
-/// as Jack's client identity. The verdict is always the node's own report, never "we posted it".
+/// On a FRESH node nothing needs writing: only `POST …/setup/start` writes
+/// `reranker_managed=1`, so the unmanaged path must never call it and the env triple wins. This
+/// function is entered only when the node's own report does NOT already confirm the unmanaged
+/// endpoint, i.e. an EXISTING stored preference overrides the environment.
+///
+/// The dashboard settings route is the supported headless clear: it probes the URL, writes
+/// `reranker_managed=0` and stops the managed sidecar. Its check is `isCEREBRUMOperatorRequest`,
+/// so the POST is signed with the node's own `NodeOperatorAgentID` (the CEREBRUM Root key at
+/// `<SAGE_HOME>/agent.key`), never with Jack's companion key. The verdict is always the node's own
+/// report, never "we posted it", and a refused/failed save stops Jack's server (`Fallback`) so no
+/// dead endpoint is left behind.
 fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> JackRerankVerdict {
     if jack_rerank_confirmed(addr, target) {
         rerank_line(format!(
@@ -3173,19 +3196,26 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
     }
     rerank_line(format!(
         "Jack: the node does not yet report Jack's reranker at {} — a stored managed preference \
-         overrides SAGE_RERANK_*; writing the manual save",
+         overrides SAGE_RERANK_*; writing the node-operator save",
         target.url
     ));
-    let key = match ensure_client_key_in(home) {
-        Ok(key) => key,
-        Err(reason) => {
-            report_jack_reconcile(
-                home,
-                &format!("no client key to sign the settings save: {reason}"),
-            );
-            return JackRerankVerdict::Unverified;
-        }
-    };
+    // The route's check is `isCEREBRUMOperatorRequest`: X-Agent-ID must be the node's own
+    // `NodeOperatorAgentID`, i.e. the CEREBRUM Root key at `<SAGE_HOME>/agent.key`. Jack's
+    // COMPANION key (`agents/jack/agent.key`) is an ordinary agent and is refused 403, so signing
+    // with it is never a fallback: that would fake an identity the node demonstrably rejects.
+    let key = node_operator_key_path(home);
+    if !key.is_file() {
+        report_jack_reconcile(
+            home,
+            &format!(
+                "the node's operator key is absent at {} — Jack holds its companion identity \
+                 (agents/jack/agent.key), which isCEREBRUMOperatorRequest rejects; refusing to \
+                 fake an operator save",
+                key.display()
+            ),
+        );
+        return JackRerankVerdict::Fallback;
+    }
     match post_reranker_settings(
         addr,
         &key,
@@ -3198,8 +3228,8 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
             report_jack_reconcile(
                 home,
                 &format!(
-                    "the manual save was refused (HTTP {status}{}) — leaving the server up until \
-                     the node's report can be read",
+                    "the node-operator save was refused (HTTP {status}{}) — stopping Jack's \
+                     server and returning to the managed sidecar",
                     if body.trim().is_empty() {
                         String::new()
                     } else {
@@ -3207,14 +3237,17 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
                     }
                 ),
             );
-            return JackRerankVerdict::Unverified;
+            return JackRerankVerdict::Fallback;
         }
         Err(reason) => {
             report_jack_reconcile(
                 home,
-                &format!("the manual save could not be sent: {reason}"),
+                &format!(
+                    "the node-operator save could not be sent ({reason}) — stopping Jack's server \
+                     and returning to the managed sidecar"
+                ),
             );
-            return JackRerankVerdict::Unverified;
+            return JackRerankVerdict::Fallback;
         }
     }
     if jack_rerank_confirmed(addr, target) {
@@ -4569,8 +4602,10 @@ fn spawn_command(
     }
     // #505 / #436 S1: the reranker endpoint. With Jack's GPU server running, the node is told the
     // env triple; without one it gets an explicit OFF so an inherited launcher value cannot point
-    // it at a stale URL. A stored `reranker_managed=1` overrides either way — which is why the
-    // owner also writes the signed manual save after boot and verifies the node's report.
+    // it at a stale URL. On a FRESH node the env triple wins outright: nothing writes
+    // `reranker_managed=1` except `POST …/setup/start`, which the unmanaged path never calls. An
+    // EXISTING stored preference overrides the env, so the node-operator save (signed with the
+    // node's own Root key) clears it after boot, and the node's report decides the outcome.
     // `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement switch.
     apply_rerank_env(&mut cmd, rerank);
     // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
@@ -6166,40 +6201,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// The manual save is the write; the node's own report is the witness. This stub starts with
-    /// the managed preference (health off, status managed) and flips only when the SIGNED save
-    /// arrives — exactly the boot shape this work must correct.
-    #[test]
-    fn the_manual_save_writes_the_pref_and_the_nodes_report_confirms_it() {
-        let target = RerankTarget {
+    fn rerank_target() -> RerankTarget {
+        RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
             model: JACK_MODEL.to_string(),
-        };
+        }
+    }
+
+    /// The node-operator save is the write; the node's own report is the witness. The stub starts
+    /// MANAGED and accepts the settings call ONLY when X-Agent-Id is the node's operator id (the
+    /// Root key at `<home>/agent.key`) with the four signature headers. The home also carries a
+    /// companion key to prove the save is not signed with the ordinary agent identity.
+    #[test]
+    fn the_operator_save_clears_the_managed_pref_and_the_nodes_report_confirms_it() {
+        let target = rerank_target();
         let home = temp_home("rerank-reconcile");
-        let (addr, enabled) = rerank_node_stub(&target, true);
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
+        std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, enabled, requests) =
+            rerank_node_stub(&target, true, Some(operator.clone()), false);
         assert_eq!(
             reconcile_jack_rerank(&home, &addr, &target),
             JackRerankVerdict::Confirmed
         );
-        assert!(enabled.load(Ordering::SeqCst), "the signed save applied");
+        assert!(enabled.load(Ordering::SeqCst), "the operator save applied");
+        let requests = requests.lock().unwrap();
+        let save = requests
+            .iter()
+            .find(|line| line.starts_with("settings "))
+            .expect("the settings save was posted");
+        assert!(
+            save.contains(&format!("agent={operator}")),
+            "the save must be signed by the node operator, not the companion: {save}"
+        );
+        assert!(save.contains("signed=true"), "{save}");
+        let companion = id_of(&[4u8; 32]);
+        assert!(!save.contains(&companion), "{save}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// If the node ignores the save and still reports the reranker OFF, the verdict is `Fallback`
-    /// (stop Jack's server, use the managed sidecar) — never a silent dead endpoint.
+    /// A home with no node-operator key: Jack holds only its companion identity, which the route
+    /// rejects. Do not fake it and do not post — fall back loudly so the caller stops Jack's server
+    /// (no dead endpoint).
     #[test]
-    fn a_refused_manual_save_falls_back_instead_of_leaving_a_dead_endpoint() {
-        let target = RerankTarget {
-            url: "http://127.0.0.1:9501".to_string(),
-            model: JACK_MODEL.to_string(),
-        };
-        let home = temp_home("rerank-fallback");
-        let (addr, enabled) = rerank_node_stub(&target, false);
+    fn a_missing_operator_key_is_not_faked_and_falls_back() {
+        let target = rerank_target();
+        let home = temp_home("rerank-no-operator");
+        std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
+        std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
+        let (addr, enabled, requests) = rerank_node_stub(&target, true, None, false);
+        std::fs::write(
+            home.join("jack-node.json"),
+            serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
+        )
+        .unwrap();
         assert_eq!(
             reconcile_jack_rerank(&home, &addr, &target),
             JackRerankVerdict::Fallback
         );
         assert!(!enabled.load(Ordering::SeqCst));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.starts_with("settings ")),
+            "the companion must never be posted as the operator"
+        );
+        let note = read_sentinel_json(&home).unwrap()["rerank"]["node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(note.contains("operator key is absent"), "{note}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The node refuses the operator save (403 / encryption). The verdict is `Fallback` — the
+    /// caller stops Jack's server and returns to the managed sidecar, never a silent dead endpoint.
+    #[test]
+    fn a_refused_manual_save_falls_back_instead_of_leaving_a_dead_endpoint() {
+        let target = rerank_target();
+        let home = temp_home("rerank-fallback");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, enabled, requests) = rerank_node_stub(&target, true, Some(operator), true);
+        std::fs::write(
+            home.join("jack-node.json"),
+            serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Fallback
+        );
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("settings ")),
+            "the operator save was attempted before falling back"
+        );
+        let note = read_sentinel_json(&home).unwrap()["rerank"]["node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            note.contains("refused"),
+            "the fallback must be loud: {note}"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -6238,18 +6351,30 @@ mod tests {
         }
     }
 
-    /// A minimal node answering the three routes the reconcile reads/writes. `apply_save` models a
-    /// node that honours the manual save (true) or ignores it (false). State starts MANAGED so the
-    /// env triple alone cannot pass.
+    /// A minimal node answering the three routes the reconcile reads/writes. State starts MANAGED.
+    ///
+    /// The settings route models the node's real gate (`isCEREBRUMOperatorRequest`): the save is
+    /// accepted only when `expected_operator` is present, `X-Agent-Id` equals it, and all four
+    /// signature headers are present. `refuse_save` makes it answer 403 even then. `apply_save`
+    /// models a node that honours an accepted save; `false` models one that accepts but ignores it.
+    /// Captured request lines are returned so the identity is asserted from the wire, not inferred.
     fn rerank_node_stub(
         target: &RerankTarget,
         apply_save: bool,
-    ) -> (String, std::sync::Arc<AtomicBool>) {
+        expected_operator: Option<String>,
+        refuse_save: bool,
+    ) -> (
+        String,
+        std::sync::Arc<AtomicBool>,
+        std::sync::Arc<Mutex<Vec<String>>>,
+    ) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stand-in node");
         let addr = listener.local_addr().unwrap();
         let enabled = std::sync::Arc::new(AtomicBool::new(false));
         let flag = enabled.clone();
+        let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let requests = captured.clone();
         let url = target.url.clone();
         let model = target.model.clone();
         std::thread::spawn(move || {
@@ -6291,6 +6416,14 @@ mod tests {
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
+                let header = |name: &str| {
+                    head.lines().skip(1).find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_string())
+                    })
+                };
                 let (status, reply) = match path {
                     "/v1/dashboard/health" => (
                         200,
@@ -6317,10 +6450,28 @@ mod tests {
                         )
                     }
                     "/v1/dashboard/settings/reranker" => {
-                        if apply_save && body.contains("\"enabled\":true") {
-                            flag.store(true, Ordering::SeqCst);
+                        let agent = header("X-Agent-Id").unwrap_or_default();
+                        let signed = ["X-Nonce", "X-Timestamp", "X-Signature"]
+                            .iter()
+                            .all(|name| header(name).is_some());
+                        let operator_ok = expected_operator
+                            .as_deref()
+                            .is_some_and(|expected| agent == expected);
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push(format!("settings agent={agent} signed={signed}"));
+                        if refuse_save || !operator_ok || !signed {
+                            (
+                                403,
+                                "This CEREBRUM resource requires operator authority".to_string(),
+                            )
+                        } else {
+                            if apply_save && body.contains("\"enabled\":true") {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                            (200, "{\"ok\":true}".to_string())
                         }
-                        (200, "{\"ok\":true}".to_string())
                     }
                     _ => (404, "{}".to_string()),
                 };
@@ -6332,6 +6483,6 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        (addr.to_string(), enabled)
+        (addr.to_string(), enabled, captured)
     }
 }

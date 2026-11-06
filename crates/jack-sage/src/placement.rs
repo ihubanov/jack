@@ -21,6 +21,15 @@
 //! with this fit calculation. The #452 guarantee that matters is preserved elsewhere: the judge
 //! never lands on a GPU that cannot hold it, because the fit is checked first.
 //!
+//! # Integrated devices are not VRAM
+//!
+//! `--list-devices` carries no device-type field. A Vulkan enumeration on the operator's laptop
+//! prints the Intel UHD iGPU with ~8430 MiB "free" — shared system RAM — beside a discrete MX130.
+//! The fit therefore treats a recognised integrated device ([`GpuDevice::is_integrated`]) as
+//! ineligible: a discrete card is always preferred, an iGPU cannot satisfy the automatic fit, and
+//! an iGPU-only machine falls back to the CPU. An operator's explicit GPU override still wins and
+//! can place a model on the iGPU when it is the only device.
+//!
 //! # Unknown inventory
 //!
 //! If no device list can be probed, every model is [`Target::Unverified`]: no library is pinned and
@@ -180,6 +189,31 @@ pub struct GpuDevice {
     pub free_mib: u64,
     /// `compute capability` for a CUDA device, when the engine printed it.
     pub compute: Option<(u32, u32)>,
+}
+
+impl GpuDevice {
+    /// Whether this device's memory is **shared system RAM**, not dedicated VRAM.
+    ///
+    /// `--list-devices` carries no explicit device-type field. Measured on the operator's laptop:
+    /// the CUDA backend names only `CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)`, while
+    /// the Vulkan enumeration also prints the Intel UHD iGPU with ~8430 MiB "free" — that number is
+    /// shared system RAM, and counting it as VRAM made the 1,948 MiB embedder land on the iGPU
+    /// (#505). The model name is the only type signal the output gives, so this is a deliberately
+    /// conservative name rule: Intel UHD/HD/Iris (but not Intel Arc), AMD Radeon-APU/Vega (but not
+    /// Radeon RX/Pro), and Apple's unified-memory silicon are integrated.
+    #[must_use]
+    pub fn is_integrated(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        let intel_igpu = name.contains("intel")
+            && (name.contains("uhd") || name.contains("hd graphics") || name.contains("iris"))
+            && !name.contains("arc");
+        let amd_apu = name.contains("radeon")
+            && (name.contains("graphics") || name.contains("vega"))
+            && !name.contains("rx ")
+            && !name.contains("pro ");
+        let apple_unified = name.starts_with("apple m");
+        intel_igpu || amd_apu || apple_unified
+    }
 }
 
 /// Did the device probe actually run?
@@ -595,6 +629,16 @@ fn place(
                 vram_mib: request.vram_mib,
                 reason: "no GPU device was enumerated".to_string(),
             },
+            None if devices.iter().all(GpuDevice::is_integrated) => Placement {
+                model,
+                requested: Target::Gpu,
+                effective: Target::Cpu,
+                device: None,
+                vram_mib: request.vram_mib,
+                reason: "only integrated GPU(s) were enumerated; their memory is shared system \
+                         RAM, not VRAM, and cannot satisfy the fit"
+                    .to_string(),
+            },
             None => Placement {
                 model,
                 requested: Target::Gpu,
@@ -602,25 +646,48 @@ fn place(
                 device: None,
                 vram_mib: request.vram_mib,
                 reason: format!(
-                    "does not fit: {} MiB needed, {} MiB free in total",
+                    "does not fit: {} MiB needed, {} MiB free across the discrete GPU(s)",
                     request.vram_mib,
-                    remaining.iter().sum::<u64>()
+                    devices
+                        .iter()
+                        .zip(remaining)
+                        .filter(|(device, _)| !device.is_integrated())
+                        .map(|(_, free)| *free)
+                        .sum::<u64>()
                 ),
             },
         },
     }
 }
 
-/// The device slot to use. With `require_fit`, only a device whose remaining VRAM covers the need
-/// is eligible; without it, the device with the most remaining VRAM is chosen (a best-fit scan
-/// would otherwise privilege a device with less headroom than the smallest fit).
+/// The device slot to use. With `require_fit`, only a DISCRETE device whose remaining VRAM covers
+/// the need is eligible; without it (an operator's explicit GPU override), discrete devices are
+/// still preferred but an integrated one may be used when no discrete device exists.
+///
+/// An integrated device reports shared system RAM as "free MiB". It therefore never satisfies the
+/// automatic fit — preferring it over a smaller discrete card is exactly the #505 defect where the
+/// 1,948 MiB embedder landed on the Intel UHD iGPU while the 2 GB MX130 held the reranker and
+/// judge. An iGPU-only machine falls back to the CPU, while an explicit operator override can
+/// still place a model there (the override wins).
 fn best_device(
     devices: &[GpuDevice],
     remaining: &[u64],
     need: u64,
     require_fit: bool,
 ) -> Option<usize> {
-    let mut candidates: Vec<usize> = (0..devices.len()).collect();
+    let discrete: Vec<usize> = (0..devices.len())
+        .filter(|&slot| !devices[slot].is_integrated())
+        .collect();
+    if require_fit && discrete.is_empty() {
+        return None;
+    }
+    // Prefer discrete devices whenever any exist; fall back to the full list only for an explicit
+    // override on an iGPU-only machine.
+    let mut candidates = if discrete.is_empty() {
+        (0..devices.len()).collect()
+    } else {
+        discrete
+    };
     if require_fit {
         candidates.retain(|&slot| remaining[slot] >= need);
         // Best fit: the smallest sufficient device first, so a large card stays available for a
@@ -883,6 +950,19 @@ mod tests {
         dir
     }
 
+    /// The operator's laptop shape: an Intel UHD iGPU (shared memory, reported as 8430 MiB free)
+    /// at index 0 and the discrete MX130 at index 1.
+    fn intel_igpu(index: u32, total: u64, free: u64) -> GpuDevice {
+        GpuDevice {
+            index,
+            name: "Intel(R) UHD Graphics".to_string(),
+            backend: Backend::Vulkan,
+            total_mib: total,
+            free_mib: free,
+            compute: None,
+        }
+    }
+
     fn requests() -> Vec<ModelRequest> {
         vec![
             ModelKind::Embed.request(),
@@ -1129,6 +1209,127 @@ mod tests {
         assert_eq!(plan.target(ModelKind::Embed), Target::Gpu);
         assert_eq!(
             plan.placement(ModelKind::Embed).and_then(|p| p.device),
+            Some(1)
+        );
+    }
+
+    /// #505: the operator's laptop enumerated TWO devices — the Intel UHD iGPU (8430 MiB "free"
+    /// = shared system RAM) at index 0 and the discrete 2 GB MX130 at index 1. The iGPU must not
+    /// win the 1,948 MiB embedder: that fit is not real VRAM, so the embedder falls back to the CPU
+    /// while the reranker and judge take the discrete card.
+    #[test]
+    fn a_discrete_card_is_preferred_over_an_integrated_one_reporting_shared_ram() {
+        let devices = [
+            intel_igpu(0, 8430, 8430),
+            device(1, 1995, 1841, Some((5, 0))),
+        ];
+        let plan = plan(&requests(), &devices, Inventory::Probed, &Overrides::none());
+        assert_eq!(
+            plan.target(ModelKind::Embed),
+            Target::Cpu,
+            "the iGPU's shared RAM must not satisfy the 1,948 MiB embedder: {plan:#?}"
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Rerank).and_then(|p| p.device),
+            Some(1),
+            "the reranker must take the discrete card, not the iGPU"
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Judge).and_then(|p| p.device),
+            Some(1),
+            "the judge must take the discrete card, not the iGPU"
+        );
+    }
+
+    /// #505: an iGPU-only machine is a CPU fallback. Its "free MiB" is system RAM.
+    #[test]
+    fn an_integrated_only_machine_falls_back_to_the_cpu() {
+        let devices = [intel_igpu(0, 8430, 8430)];
+        let plan = plan(&requests(), &devices, Inventory::Probed, &Overrides::none());
+        for placement in plan.placements() {
+            assert_eq!(
+                placement.effective,
+                Target::Cpu,
+                "an integrated device cannot satisfy a VRAM fit: {placement:?}"
+            );
+        }
+        assert!(
+            plan.placement(ModelKind::Embed)
+                .expect("embed")
+                .reason
+                .contains("shared system RAM"),
+            "{:?}",
+            plan.placement(ModelKind::Embed)
+        );
+    }
+
+    /// #505: an operator's explicit GPU override still wins on an iGPU-only machine; the policy
+    /// only ranks integrated devices below discrete ones.
+    #[test]
+    fn an_operator_override_can_use_an_integrated_device() {
+        let devices = [intel_igpu(0, 8430, 8430)];
+        let overrides = Overrides::none().set(ModelKind::Rerank, Target::Gpu);
+        let plan = plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &overrides,
+        );
+        let placement = plan.placement(ModelKind::Rerank).expect("rerank");
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(placement.device, Some(0));
+        assert!(
+            placement.reason.contains("operator override"),
+            "{}",
+            placement.reason
+        );
+    }
+
+    /// #505: a discrete CUDA device and an Intel iGPU in one list — the iGPU must never win, even
+    /// when it reports far more "free" memory.
+    #[test]
+    fn a_discrete_cuda_device_wins_over_an_intel_igpu() {
+        let devices = [
+            intel_igpu(0, 8430, 8430),
+            device(1, 4096, 4096, Some((7, 5))),
+        ];
+        let plan = plan(
+            &[ModelKind::Embed.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let placement = plan.placement(ModelKind::Embed).expect("embed");
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(
+            placement.device,
+            Some(1),
+            "the discrete CUDA device must win over the iGPU: {placement:?}"
+        );
+    }
+
+    /// The parser keeps the Vulkan iGPU as a device with the name the type rule reads; the plan
+    /// then ranks it below the discrete entry. The output carries no `type` field, so the name is
+    /// the discriminator (measured: `Vulkan0: Intel(R) UHD Graphics (8430 MiB, 8430 MiB free)`).
+    #[test]
+    fn a_vulkan_igpu_line_is_parsed_and_ranked_below_the_discrete_card() {
+        let text = "\
+Available devices:
+  Vulkan0: Intel(R) UHD Graphics (8430 MiB, 8430 MiB free)
+  Vulkan1: NVIDIA GeForce MX130 (1995 MiB, 1841 MiB free)
+";
+        let devices = parse_list_devices(text);
+        assert_eq!(devices.len(), 2, "{devices:?}");
+        assert!(devices[0].is_integrated(), "{:?}", devices[0]);
+        assert!(!devices[1].is_integrated(), "{:?}", devices[1]);
+        let plan = super::plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Rerank).and_then(|p| p.device),
             Some(1)
         );
     }

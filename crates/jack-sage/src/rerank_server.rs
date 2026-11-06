@@ -51,6 +51,21 @@ pub const MANAGED_MODEL: &str = "bge-reranker-v2-m3 (Q8_0)";
 /// SAGE's managed sidecar even though both serve the same underlying GGUF.
 pub const JACK_MODEL: &str = "BAAI/bge-reranker-v2-m3";
 
+/// The budget line for the **warm** ten-document probe: the steady shape a real SAGE recall sends,
+/// compared with `SAGE_RERANK_TIMEOUT_MS`.
+///
+/// A cold first answer (model load, Vulkan pipeline warm-up) measures in seconds and is not this
+/// check; the caller labels that separately as `cold`. Shared by the managed and Jack-owned paths
+/// so the two cannot disagree about what "the budget check" means (#505).
+#[must_use]
+pub fn warm_budget_line(warm_ms: u128, budget_ms: u128) -> String {
+    if warm_ms > budget_ms {
+        format!("warm 10-doc probe {warm_ms} ms EXCEEDS SAGE_RERANK_TIMEOUT_MS={budget_ms}")
+    } else {
+        format!("warm 10-doc probe {warm_ms} ms vs SAGE_RERANK_TIMEOUT_MS={budget_ms}")
+    }
+}
+
 /// The dashboard route that hot-swaps **and persists** the manual reranker settings. It is behind
 /// the node's Ed25519 auth, and a save writes `reranker_managed=0` (stopping SAGE's managed
 /// sidecar) plus the supplied `enabled`/`url`/`model`/`kind`. This is the only supported way to
@@ -378,8 +393,15 @@ pub struct LocalRerankServer {
     port: u16,
     model: String,
     log: PathBuf,
-    /// Time from spawn to the first answered rerank probe (model load included).
+    /// Time from spawn to the first answered rerank probe — the **cold** number (model load and
+    /// engine warm-up included). The readiness probe is discarded as a timing witness; this is
+    /// reported labelled `cold` only, never as the budget check.
     startup: Duration,
+    /// The measured **warm** ten-document rerank, taken after the readiness probe has already
+    /// loaded the model and answered once. This is the number compared with SAGE's rerank budget:
+    /// the operator's first Vulkan probe took 5,463 ms while a warm call was ~750 ms, so a cold
+    /// start must not be presented as the steady cost.
+    warm: Duration,
 }
 
 impl LocalRerankServer {
@@ -404,15 +426,34 @@ impl LocalRerankServer {
         let started = Instant::now();
         let mut child = spawn(loc, tier, port, log)?;
         match wait_ready(&mut child, &url, probe, timeout) {
-            Ok(()) => Ok(Self {
-                child: Some(child),
-                tier,
-                url,
-                port,
-                model: JACK_MODEL.to_string(),
-                log: log.to_path_buf(),
-                startup: started.elapsed(),
-            }),
+            Ok(()) => {
+                let startup = started.elapsed();
+                // The readiness pair above is the DISCARDED warm-up: it loaded the model and made
+                // the engine answer once. Measure the shape a real SAGE recall sends (ten
+                // documents) after it, so the budget number is warm. A cold first answer must not
+                // be reported as the steady check (#505).
+                let warm_started = Instant::now();
+                match probe.rerank_many(&url, JACK_MODEL) {
+                    Ok(_) => Ok(Self {
+                        child: Some(child),
+                        tier,
+                        url,
+                        port,
+                        model: JACK_MODEL.to_string(),
+                        log: log.to_path_buf(),
+                        startup,
+                        warm: warm_started.elapsed(),
+                    }),
+                    Err(reason) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err(format!(
+                            "answered the readiness probe but not a warm ten-document rerank: \
+                             {reason}"
+                        ))
+                    }
+                }
+            }
             Err(reason) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -457,10 +498,16 @@ impl LocalRerankServer {
         &self.log
     }
 
-    /// Time from spawn to the first answered probe — compared with `SAGE_RERANK_TIMEOUT_MS`.
+    /// Time from spawn to the first answered probe (the **cold** number, model load included).
     #[must_use]
     pub fn startup(&self) -> Duration {
         self.startup
+    }
+
+    /// The measured **warm** ten-document probe — the number compared with SAGE's rerank budget.
+    #[must_use]
+    pub fn warm(&self) -> Duration {
+        self.warm
     }
 
     /// Has the child already exited? Used after SAGE's read-back, so a server the node booted
@@ -469,13 +516,18 @@ impl LocalRerankServer {
         self.child.as_mut()?.try_wait().unwrap_or_default()
     }
 
-    /// The tier in use and the load-inclusive first-answer latency.
+    /// The tier in use, the cold first-answer latency, and the measured warm ten-document cost.
+    ///
+    /// Both numbers are labelled: the cold one includes model load and engine warm-up, and the warm
+    /// one is the shape a real recall sends. Only the warm number is a budget check (the caller
+    /// pairs it with [`warm_budget_line`]).
     #[must_use]
     pub fn report(&self) -> String {
         format!(
-            "{}: answered a llama.cpp rerank probe in {} ms",
+            "{}: cold readiness {} ms (model load included), warm 10-doc probe {} ms",
             self.tier.as_str(),
-            self.startup.as_millis()
+            self.startup.as_millis(),
+            self.warm.as_millis()
         )
     }
 
@@ -651,17 +703,25 @@ fn wait_ready<P: RerankProbe>(
     }
 }
 
-/// POST the dashboard's manual reranker settings, **signed as Jack's client identity**.
+/// POST the dashboard's manual reranker settings, **signed as the node's operator identity**.
 ///
-/// The route lives inside the node's Ed25519 auth group, unlike the unsigned `/health` and the
-/// browser-shaped setup routes. The body is what the dashboard form saves:
+/// This route is the only supported headless way to clear an EXISTING stored `reranker_managed=1`
+/// preference. The node's check is `isCEREBRUMOperatorRequest`: the request must carry
+/// `X-Agent-ID` equal to the node's own `NodeOperatorAgentID` (the CEREBRUM Root identity, whose
+/// key lives at `<SAGE_HOME>/agent.key`) with a valid SAGE signature. Jack's **companion** key
+/// (`agents/jack/agent.key`) is an ordinary agent, not the operator, and is refused 403. The body
+/// is what the dashboard form saves:
 /// `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}` (or `{"enabled":false}` to turn it off).
-/// A successful save stops SAGE's managed sidecar and writes `reranker_managed=0`, which is what
-/// makes the stored preference agree with the env triple instead of overriding it on the next boot.
+/// A successful save probes the URL, stops SAGE's managed sidecar, and writes `reranker_managed=0`,
+/// which is what makes the stored preference agree with the env triple on the next boot.
+///
+/// A FRESH node does not need this call at all: nothing writes `reranker_managed=1` except
+/// `POST …/setup/start`, so the unmanaged path must never call that route. The caller verifies the
+/// node's own report either way.
 ///
 /// # Errors
 ///
-/// A transport/signing reason, or the HTTP status (the caller also reads `/health` back).
+/// A transport/signing reason, or the HTTP status (the caller also reads the node's reports back).
 pub fn post_reranker_settings(
     addr: &str,
     key_path: &Path,
@@ -1086,6 +1146,16 @@ mod tests {
         ] {
             assert!(request.contains(header), "missing {header}: {request}");
         }
+        // The agent id is derived from the key the caller supplied — the node compares it with its
+        // own NodeOperatorAgentID, so signing with the wrong (companion) key is the #505 403.
+        let expected_id = crate::wire::SageSigner::from_seed(&[7u8; 32])
+            .expect("seed")
+            .agent_id()
+            .to_string();
+        assert!(
+            request.contains(&format!("X-Agent-Id: {expected_id}\r\n")),
+            "the save must carry the operator key's agent id: {request}"
+        );
         assert!(request.contains("\"enabled\":true"), "{request}");
         assert!(request.contains("\"kind\":\"llamacpp\""), "{request}");
         assert!(
@@ -1107,6 +1177,97 @@ mod tests {
         assert!(!request.contains("\"url\""), "{request}");
         assert!(!request.contains("\"model\""), "{request}");
         let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// The node can refuse the save (403, wrong operator identity / encryption). The status and
+    /// body must come back intact so the caller can report it and fall back loudly instead of
+    /// treating the refused write as a success.
+    #[test]
+    fn a_refused_settings_save_returns_its_status_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut scratch = [0u8; 4096];
+            let mut request = Vec::new();
+            let mut head_end = None;
+            let mut body_len = 0usize;
+            // Drain the whole request before answering: a half-read body plus a close races the
+            // client's write and can turn the expected 403 into a transport error.
+            while request.len() < 64 * 1024 {
+                match sock.read(&mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&scratch[..n]),
+                }
+                if head_end.is_none() {
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(pos + 4);
+                        body_len = content_length(&request[..pos]);
+                    }
+                }
+                if let Some(end) = head_end {
+                    if request.len() >= end + body_len {
+                        break;
+                    }
+                }
+            }
+            let body = "This CEREBRUM resource requires operator authority";
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+        let key = unique_scratch("key-403").join("agent.key");
+        std::fs::write(&key, [11u8; 32]).unwrap();
+        let (status, body) = post_reranker_settings(
+            &format!("127.0.0.1:{}", addr.port()),
+            &key,
+            true,
+            Some(("http://127.0.0.1:9501", JACK_MODEL)),
+            Duration::from_secs(3),
+        )
+        .expect("the refusal is a response, not a transport error");
+        assert_eq!(status, 403);
+        assert!(body.contains("operator authority"), "{body}");
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// #505: the budget line is the WARM ten-document number, and it is labelled. A cold
+    /// first-answer figure (the measured 5,463 ms Vulkan startup) must never wear this label.
+    #[test]
+    fn the_budget_line_names_the_warm_ten_document_probe() {
+        let over = warm_budget_line(750, 2000);
+        assert!(over.starts_with("warm 10-doc probe 750 ms"), "{over}");
+        assert!(over.contains("vs SAGE_RERANK_TIMEOUT_MS=2000"), "{over}");
+        let exceed = warm_budget_line(2500, 2000);
+        assert!(exceed.contains("EXCEEDS"), "{exceed}");
+        // A cold figure has a different label and is not produced by this helper.
+        assert!(!over.contains("cold"), "{over}");
+    }
+
+    /// #505: `report()` keeps the cold and warm numbers apart and labels both.
+    #[test]
+    fn the_report_labels_cold_startup_and_the_warm_probe_separately() {
+        let server = LocalRerankServer {
+            child: None,
+            tier: EmbedTier::Gpu,
+            url: "http://127.0.0.1:9502".to_string(),
+            port: 9502,
+            model: JACK_MODEL.to_string(),
+            log: PathBuf::from("/tmp/jack-rerankd.log"),
+            startup: Duration::from_millis(5463),
+            warm: Duration::from_millis(750),
+        };
+        let report = server.report();
+        assert!(report.contains("cold readiness 5463 ms"), "{report}");
+        assert!(report.contains("warm 10-doc probe 750 ms"), "{report}");
     }
 
     /// Serve exactly one request, answer 200, and hand the raw request text to the caller.

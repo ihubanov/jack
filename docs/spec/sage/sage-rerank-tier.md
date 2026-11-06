@@ -66,24 +66,29 @@ written by `install.sh` with the same verified engines as the embedder; no new p
 |---|---|
 | fit | includes the reranker in the same ascending-VRAM plan as the judge and the embedder. No record ⇒ the request is `gpu_capable: false` and the plan says CPU. No inventory ⇒ `Unverified`, and Jack does **not** start a GPU reranker. |
 | start | `llama-server --embedding --pooling rank --rerank -ngl 99 -c 2048 --host 127.0.0.1 --port <dynamic>`, with the pinned reranker GGUF. The port is chosen at start (`0`-bind), recorded in the sentinel, and **never 8082**. Readiness is a real two-document `/v1/rerank` ranking probe; the child is killed and reaped if it fails. |
-| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). Because a **stored preference overrides the environment**, after boot Jack also POSTs the dashboard's signed (Ed25519) manual save `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`, which writes `reranker_managed=0` and stops the managed sidecar. |
+| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). On a **fresh** node this is sufficient: nothing writes `reranker_managed=1` except `POST …/setup/start`, which the unmanaged path must never call. On a node that already stores the managed preference, the supported headless clear is a **node-operator** save (`isCEREBRUMOperatorRequest`): `X-Agent-ID` must equal the node's own `NodeOperatorAgentID` — the CEREBRUM Root key at `<SAGE_HOME>/agent.key` — with a valid SAGE signature. The body is `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`; it probes the URL (2-doc rerank, 6 s), writes `reranker_managed=0`, and stops the managed sidecar. Jack's **companion** key is an ordinary agent and is refused 403, so it is never used as a fallback. |
 | verify | the node's own reports, never the fact that Jack posted: `/v1/dashboard/health` → `embedder.reranker.enabled` with the label, and `/v1/dashboard/reranker/setup/status` → `running && !managed && url == ours`. |
 | stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
 
-Fallbacks, each loud and never a dead endpoint: no device fit, no record, a readiness failure, or a
-rejected save ⇒ SAGE's managed/CPU behaviour (or, when the node still reports OFF, the managed
-sidecar). If the node's report cannot be read, Jack leaves its server up and reports
-`UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. The recall
+Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure ⇒
+SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose report
+still says OFF/managed, ⇒ `Fallback`: Jack stops its server and returns to the managed sidecar. If
+the save is accepted but the node's report cannot be read, Jack leaves its server up and reports
+`UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. A home with
+no node-operator key (only the companion) is reported rather than faked, and falls back. The recall
 fallback (`RERANK FALLBACK`) is unchanged: Jack's server writes `<SAGE_HOME>/jack-rerankd.log`, and
 the sentinel's `rerank.log` points the witness at it.
 
-The guided setup is `web/reranker_setup_handler.go`, inside the dashboard router's protected
-group. Its operator authority is the dashboard SPA's **browser shape only** — `Origin` equal to
-the request authority plus `Sec-Fetch-Site: same-origin` — and **no agent identity**. Jack signs
-nothing here. The node's browser arm (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) rejects
-any request carrying `X-Agent-Id` outright, and `cerebrumBrowserLocalityGate` answers a signed
-non-operator with **403** even when both browser headers are present. Measured on a scratch node
-(#447): browser-only **200**, the same headers plus `X-Agent-Id` **403**, bare unsigned **403**.
+The guided setup routes (`setup/status`, `install-engine`, `download`, `start`) are
+`web/reranker_setup_handler.go`, inside the dashboard router's protected group. Their operator
+authority is the dashboard SPA's **browser shape** — `Origin` equal to the request authority plus
+`Sec-Fetch-Site: same-origin` — and **no agent identity**. Jack signs nothing here. The node's
+browser arm (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) rejects any request carrying
+`X-Agent-Id` outright, and `cerebrumBrowserLocalityGate` answers a signed non-operator with
+**403** even when both browser headers are present. Measured on a scratch node (#447): browser-only
+**200**, the same headers plus `X-Agent-Id` **403**, bare unsigned **403**. SAGE notes the header
+pair is not identity and only works with vault encryption off; the settings save above does NOT
+use it.
 
 | route | what Jack does |
 |---|---|
@@ -113,16 +118,20 @@ URL (default 8082):
   or answering for another model is rejected with the reason. Scores are raw cross-encoder
   **logits**, not probabilities (measured: `-0.083` / `-10.64`; a real list spans `-11.0 … 10.65`),
   so only finiteness is required, not a `[0,1]` range.
-- a ten-document **steady** probe — the shape a real hybrid recall sends (`top_k = 5` × SAGE's
-  oversample 2). Its measured cost is printed beside the **`SAGE_RERANK_TIMEOUT_MS`** budget
-  (default 2000 ms) and flagged when it exceeds it.
+- a ten-document **warm** probe — the shape a real hybrid recall sends (`top_k = 5` × SAGE's
+  oversample 2). The two-document readiness call above is the discarded warm-up; only this warm
+  ten-document cost is printed beside the **`SAGE_RERANK_TIMEOUT_MS`** budget (default 2000 ms)
+  and flagged when it exceeds it. A cold first answer (measured 5,463 ms on the Vulkan engine,
+  model load/engine warm-up included) is labelled `cold readiness` and is never presented as the
+  budget check.
 
-The evidence line names the URL, model, first-answer latency, the ten-document cost, and **SAGE's
-sidecar log path**:
+The evidence line names the URL, model, the **cold** first-answer latency, the **warm**
+ten-document cost, and **SAGE's sidecar log path**:
 
 ```
-jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in
-<ms> ms, 10-doc probe <ms> ms vs SAGE_RERANK_TIMEOUT_MS=<budget>; sidecar log <SAGE_HOME>/rerankd.log
+jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — cold
+readiness <ms> ms, warm 10-doc probe <ms> ms vs SAGE_RERANK_TIMEOUT_MS=<budget>; sidecar log
+<SAGE_HOME>/rerankd.log
 ```
 
 The node's own dashboard health (`embedder.reranker`) is read **after** the probe as a read-back,

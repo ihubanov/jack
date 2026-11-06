@@ -8,7 +8,10 @@
 //!   `--rerank`;
 //! * the fake `sage-gui` starts with a STORED MANAGED preference (health reports a different
 //!   model, status says `managed=true`, URL 8082) — exactly the state that overrides the env
-//!   triple — and flips only when the SIGNED `/v1/dashboard/settings/reranker` save arrives;
+//!   triple — and flips only when a `/v1/dashboard/settings/reranker` save signed by the NODE
+//!   OPERATOR (`<home>/agent.key`, the CEREBRUM Root id) arrives; a companion-signed save is 403;
+//! * a fake `sage-gui` seeded as a FRESH node (`RERANK_TEST_MANAGED=0`) reports the env triple
+//!   directly, so Jack must verify it and write nothing ([`a_fresh_node_keeps_the_env_triple_and_never_calls_setup_start`]);
 //! * the test asserts the dynamic port (never 8082), the `-ngl 99` argv, the env triple, the
 //!   sentinel's `owner: "jack"` record, and that the server dies with Jack.
 //!
@@ -78,8 +81,13 @@ while True:
     c.close()
 "#;
 
-/// A fake `sage-gui` with the stored managed preference already set. It records the child env and
-/// flips to Jack's manual endpoint only when the signed settings save arrives.
+/// A fake `sage-gui` that models the node's real reranker gate.
+///
+/// `RERANK_TEST_MANAGED=1` (default) starts with a stored managed preference; `=0` models a FRESH
+/// node whose report already reflects the env triple. The settings route is
+/// `isCEREBRUMOperatorRequest`: only `X-Agent-Id` equal to `RERANK_TEST_OPERATOR_ID` (the node's
+/// own Root/operator key) with the four signature headers is accepted; anything else is 403.
+/// `RERANK_TEST_REFUSE_SAVE=1` refuses even a correct operator save. Every request is recorded.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
@@ -89,13 +97,29 @@ with open(os.environ["RERANK_TEST_ENV"], "w") as f:
     for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL",
               "SAGE_RERANK_MODEL", "SAGE_RERANK_MAX_CANDIDATES"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
-state = {"enabled": True, "model": "SAGE-managed-sidecar",
-         "url": "http://127.0.0.1:8082", "managed": True}
+managed = os.environ.get("RERANK_TEST_MANAGED", "1") == "1"
+env_url = os.environ.get("SAGE_RERANK_URL", "http://127.0.0.1:8082")
+env_model = os.environ.get("SAGE_RERANK_MODEL", "SAGE-managed-sidecar")
+operator = os.environ.get("RERANK_TEST_OPERATOR_ID", "")
+refuse = os.environ.get("RERANK_TEST_REFUSE_SAVE", "0") == "1"
+# A fresh node (managed=0) already applies the env triple; a stored preference (managed=1) points
+# at SAGE's managed sidecar until a node-operator save clears it.
+state = {"enabled": True,
+         "model": "SAGE-managed-sidecar" if managed else env_model,
+         "url": "http://127.0.0.1:8082" if managed else env_url,
+         "managed": managed}
 
 def record(line):
     if calls:
         with open(calls, "a") as f:
             f.write(line + "\n")
+
+def headers(head):
+    out = {}
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        out[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1", "replace")
+    return out
 
 def respond(c, status, body, ctype="application/json"):
     c.sendall(("HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
@@ -144,8 +168,14 @@ while True:
                    "engine_installed": True, "install_supported": True,
                    "model_ready": True}
     elif path == "/v1/dashboard/settings/reranker":
-        signed = b"x-signature:" in head.lower() and b"x-agent-id:" in head.lower()
-        record("settings signed=%s" % signed)
+        h = headers(head)
+        signed = all(h.get(k) for k in
+                     ("x-agent-id", "x-nonce", "x-timestamp", "x-signature"))
+        is_operator = bool(operator) and h.get("x-agent-id") == operator
+        record("settings signed=%s operator=%s" % (signed, is_operator))
+        if refuse or not signed or not is_operator:
+            respond(c, 403, b"This CEREBRUM resource requires operator authority", "text/plain")
+            continue
         try:
             asked = json.loads(body.decode("utf-8"))
         except Exception:
@@ -221,8 +251,15 @@ fn install_prefix(dir: &Path, engine: &Path) -> PathBuf {
 
 fn base_command(dir: &Path, jack: &Path, node: &Path, engine: &Path, env_file: &Path) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
-    // The legacy layout: `<home>/agent.key` is the signing seed, no companion dir.
-    std::fs::write(dir.join("sage").join("agent.key"), [3u8; 32]).expect("agent key");
+    // The legacy layout: `<home>/agent.key` is the signing seed, no companion dir. On this layout
+    // it is BOTH the node's Root/operator key and Jack's client key — the node-operator identity
+    // the settings route requires.
+    let seed = [3u8; 32];
+    std::fs::write(dir.join("sage").join("agent.key"), seed).expect("agent key");
+    let operator = jack_sage::SageSigner::from_seed(&seed)
+        .expect("32-byte seed")
+        .agent_id()
+        .to_string();
     let mut cmd = Command::new(jack);
     cmd.arg("--dump-tasks")
         .env_clear()
@@ -232,6 +269,7 @@ fn base_command(dir: &Path, jack: &Path, node: &Path, engine: &Path, env_file: &
         .env("JACK_SAGE_BIN", node)
         .env("JACK_LLAMA_SERVER_BIN", engine)
         .env("RERANK_TEST_ENV", env_file)
+        .env("RERANK_TEST_OPERATOR_ID", operator)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -351,8 +389,10 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
     }
     assert!(launched.contains(&format!("--port {port}")), "{launched}");
 
-    // 3. The stored managed preference was OVERRIDDEN by the SIGNED manual save, and the node's
-    //    read-back — not the fact that we posted — is the evidence.
+    // 3. The stored managed preference was OVERRIDDEN by the NODE-OPERATOR save, and the node's
+    //    read-back — not the fact that we posted — is the evidence. The stand-in enforces
+    //    `isCEREBRUMOperatorRequest`, so `operator=True` means the POST carried the node's own
+    //    Root identity (`<home>/agent.key`), not Jack's companion key.
     let calls = std::fs::read_to_string(&calls).unwrap_or_default();
     assert_eq!(
         calls
@@ -363,8 +403,8 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
         "the save is written once; calls:\n{calls}"
     );
     assert!(
-        calls.contains("settings signed=True"),
-        "the settings route is behind Ed25519 auth and the POST must carry the headers; \
+        calls.contains("settings signed=True operator=True"),
+        "the settings save must carry the node-operator identity and its signature; \
          calls:\n{calls}"
     );
 
@@ -408,5 +448,63 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 defect 1: on a FRESH node nothing writes `reranker_managed=1` except `setup/start`, so the
+/// unmanaged path must never call that route — the env triple wins with NO HTTP save. (The bug was
+/// that a previous managed bootstrap had persisted the preference; on a genuinely fresh node Jack
+/// must not create that state itself.)
+#[test]
+fn a_fresh_node_keeps_the_env_triple_and_never_calls_setup_start() {
+    let dir = scratch("fresh");
+    let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &engine);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+
+    let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_jack_record(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+
+    // The env triple reached the node and the node's own report confirms it — no write needed.
+    let url = env_file_value(&env_file, "SAGE_RERANK_URL").expect("env URL");
+    assert_eq!(
+        env_file_value(&env_file, "SAGE_RERANK_ENABLED").as_deref(),
+        Some("1"),
+        "jack.err:\n{log}"
+    );
+    assert_eq!(
+        rerank.get("verified").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the fresh node's report must confirm the env endpoint; jack.err:\n{log}\n{snap:#}"
+    );
+    assert_eq!(
+        rerank.get("url").and_then(serde_json::Value::as_str),
+        Some(url.as_str())
+    );
+
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !calls.contains("POST /v1/dashboard/settings/reranker"),
+        "a fresh node needs no settings save; calls:\n{calls}"
+    );
+    assert!(
+        !calls.contains("POST /v1/dashboard/reranker/setup/start"),
+        "the unmanaged path must NEVER call setup/start (it persists reranker_managed=1); \
+         calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
