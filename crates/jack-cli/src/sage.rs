@@ -130,7 +130,7 @@ const REMEMBER_FACT_SCHEMA_REPLACES: &str = r#"{
       "type": "string"
     },
     "replaces_memory_id": {
-      "description": "Optional. The `memory_id` of an existing memory this fact corrects or replaces; when the write is accepted the named record is deprecated in favour of this one.",
+      "description": "Optional. The `memory_id` of an existing memory this fact corrects or replaces. After the new fact commits, the named record is challenged so the node deprecates it; the replacement is realised only when the node reports it deprecated.",
       "type": "string"
     },
     "replacement_reason": {
