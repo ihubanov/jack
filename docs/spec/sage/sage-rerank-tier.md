@@ -24,10 +24,13 @@ sidecar per device on loopback 8082, shared with the operator's node.
 | `<SAGE_HOME>/rerankd.log` | SAGE `rerankd` | the **sidecar log** (written by the SAGE home that SPAWNED the sidecar; absent when this node adopted a shared one) |
 | `<SAGE_HOME>/sage-gui.log` | Jack's spawn of the node (stderr redirect, #451) | the **node log**: SAGE's own fallback sentence lands here |
 | `<SAGE_HOME>/rerankd.pid` | SAGE `rerankd` | adopt-or-spawn identity across node restarts |
+| `<SAGE_HOME>/jack-rerankd.log` | Jack's own server (#505) | the **GPU** sidecar log the recall witness reads; the sentinel's `rerank.log` names it |
+| `<prefix>/etc/jack/rerank-engine.json` | `install.sh` | the pinned engine list + reranker GGUF Jack launches on the GPU path (§2b) |
 | `<config home>/sage/jack-node.json` → `rerank` | Jack's runtime | the **observed** tier: `managed`, URL, model, running, report, sidecar log, and the node's own read-back note |
 
-Pinned model (SAGE's own `internal/rerankd` pins; the installer may ship the same file for the
-"place the files and call start" alternative, but the runtime path does not read that record):
+Pinned model (SAGE's own `internal/rerankd` pins; `install.sh` also writes the same pinned GGUF
+and engine list into `<prefix>/etc/jack/rerank-engine.json`, which the **#505 GPU path reads** —
+the managed path still does not):
 
 ```
 bge-reranker-v2-m3-Q8_0.gguf
@@ -50,6 +53,29 @@ must not spawn a second server on that port, and must not stop the sidecar with 
 operator's node shares it, and SAGE re-adopts it on the next boot.
 
 ## 3. First run and the health check — the setup routes
+
+## 2b. Jack's own GPU reranker (#505)
+
+**Operator ruling (2026-11-06, #505):** every local model goes on the GPU first. SAGE's managed
+`rerankd` is CPU-only by design, so the GPU path is Jack's own server, started **only** when the
+placement's fit calculation grants the reranker its 392 MiB on an enumerated device AND
+`<prefix>/etc/jack/rerank-engine.json` names a launchable engine + the pinned GGUF. The record is
+written by `install.sh` with the same verified engines as the embedder; no new pin is introduced.
+
+| step | what Jack does |
+|---|---|
+| fit | includes the reranker in the same ascending-VRAM plan as the judge and the embedder. No record ⇒ the request is `gpu_capable: false` and the plan says CPU. No inventory ⇒ `Unverified`, and Jack does **not** start a GPU reranker. |
+| start | `llama-server --embedding --pooling rank --rerank -ngl 99 -c 2048 --host 127.0.0.1 --port <dynamic>`, with the pinned reranker GGUF. The port is chosen at start (`0`-bind), recorded in the sentinel, and **never 8082**. Readiness is a real two-document `/v1/rerank` ranking probe; the child is killed and reaped if it fails. |
+| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=<label>`. Because a **stored preference overrides the environment**, after boot Jack also POSTs the dashboard's signed (Ed25519) manual save `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`, which writes `reranker_managed=0` and stops the managed sidecar. |
+| verify | the node's own reports, never the fact that Jack posted: `/v1/dashboard/health` → `embedder.reranker.enabled` with the label, and `/v1/dashboard/reranker/setup/status` → `running && !managed && url == ours`. |
+| stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
+
+Fallbacks, each loud and never a dead endpoint: no device fit, no record, a readiness failure, or a
+rejected save ⇒ SAGE's managed/CPU behaviour (or, when the node still reports OFF, the managed
+sidecar). If the node's report cannot be read, Jack leaves its server up and reports
+`UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. The recall
+fallback (`RERANK FALLBACK`) is unchanged: Jack's server writes `<SAGE_HOME>/jack-rerankd.log`, and
+the sentinel's `rerank.log` points the witness at it.
 
 The guided setup is `web/reranker_setup_handler.go`, inside the dashboard router's protected
 group. Its operator authority is the dashboard SPA's **browser shape only** — `Origin` equal to
@@ -116,8 +142,10 @@ A reranker line that arrives AFTER the interactive TUI takes the screen adds no 
 to the `jack-rerank:` debug sink only. The screen keeps its frame, and the outcome stays visible
 through the pre-screen notice, `/status`, and the sentinel record.
 
-Teardown does **not** touch the reranker. The embedder is stopped by identity with the node; the
-managed sidecar is SAGE's, is shared with the operator's node, and is re-adopted on the next boot.
+Teardown does **not** touch SAGE's managed reranker. The embedder is stopped by identity with the
+node; the managed sidecar is SAGE's, is shared with the operator's node, and is re-adopted on the
+next boot. Jack's **own** GPU server (§2b) is different: its sentinel record carries
+`owner: "jack"`, and the last attacher's teardown stops it by pid + start time.
 
 ## 5b. The recall route the reranker actually orders (S1b)
 

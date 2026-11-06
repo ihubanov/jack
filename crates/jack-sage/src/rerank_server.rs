@@ -1,21 +1,35 @@
-//! The local reranker tier for Jack's SAGE node (#436 S1) — the **probe** half.
+//! The local reranker tier for Jack's SAGE node (#436 S1, #505).
 //!
-//! SAGE owns the reranker process. Its `rerankd` manager starts one llama.cpp sidecar on loopback
-//! port [`MANAGED_PORT`] (8082), adopts a healthy one across node restarts, and re-starts a
-//! **managed** sidecar at each node boot (a stored `reranker_managed=1` preference). Jack does not
-//! spawn it: Jack asks the node's own setup routes for status, has SAGE install/download/start it on
-//! first run, and calls `start` again when the node's probe says the sidecar is down (SAGE never
-//! restarts a dead one by itself).
+//! Two ownership shapes share one engine:
 //!
-//! This module keeps the one thing worth sharing: a real rerank probe in llama.cpp's dialect
-//! (`POST /v1/rerank`). A server that answers HTTP but returns the embedding shape, or a
-//! wrong-width result set, is rejected with the reason, so "running" cannot mean "answers
+//! * **Managed (CPU)** — SAGE's `rerankd` starts one llama.cpp sidecar on loopback
+//!   [`MANAGED_PORT`] (8082), adopts a healthy one across node restarts, and re-starts a
+//!   **managed** sidecar at each node boot (a stored `reranker_managed=1` preference). Jack asks
+//!   the node's own setup routes for status, has SAGE install/download/start it on first run, and
+//!   calls `start` again when the node's probe says the sidecar is down (SAGE never restarts a
+//!   dead one by itself). This remains the fallback for every model that does not fit a GPU.
+//!
+//! * **Jack-owned (GPU, #505)** — when the placement grants the reranker a device and
+//!   `<prefix>/etc/jack/rerank-engine.json` names a launchable engine + pinned GGUF, Jack starts
+//!   the same llama.cpp binary itself on a **dynamic** loopback port (never 8082), with `-ngl 99`,
+//!   and waits for a real rerank answer. SAGE is then pointed at it as a **manual/unmanaged**
+//!   endpoint: the env triple at node spawn plus the dashboard's signed settings route (which
+//!   writes `reranker_managed=0` and the stored endpoint), verified from the node's own report.
+//!   Jack owns start/stop for this server; `stop`/teardown reaps it by pid + start time.
+//!
+//! This module keeps the one probe worth sharing: a real rerank call in llama.cpp's dialect
+//! (`POST /v1/rerank`). A server that answers HTTP but returns the embedding shape, a wrong-width
+//! result set, or an unordered pair is rejected with the reason, so "running" cannot mean "answers
 //! something else". The measured latency is reported beside SAGE's `SAGE_RERANK_TIMEOUT_MS` budget
 //! so a slow model is visible rather than silently degrading every recall.
 
+use crate::embed_server::{free_port, pick_engines, resolve, InstallRecord};
+use crate::embed_tier::EmbedTier;
 use crate::http;
 use serde_json::json;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The loopback port SAGE's managed sidecar binds (`internal/rerankd.DefaultPort`).
 pub const MANAGED_PORT: u16 = 8082;
@@ -23,9 +37,47 @@ pub const MANAGED_PORT: u16 = 8082;
 /// The sidecar log SAGE writes under its own home (`<SAGE_HOME>/rerankd.log`).
 pub const SIDECAR_LOG: &str = "rerankd.log";
 
-/// The model label SAGE's managed sidecar reports (`internal/rerankd.ModelDisplayName`), used when
-/// the setup status answers without one.
+/// The log Jack's own reranker writes under the node's home. Separate from [`SIDECAR_LOG`]:
+/// SAGE's and Jack's servers can both exist on a shared device (SAGE's on 8082 for the operator's
+/// node), and the recall witness must read the one that belongs to THIS node.
+pub const JACK_SIDECAR_LOG: &str = "jack-rerankd.log";
+
+/// The model label sent to SAGE for Jack's own server (`SAGE_RERANK_MODEL`) and to llama.cpp
+/// (which ignores it — one model per process). The value is informational and is compared against
+/// the node's own `/v1/dashboard/health` read-back.
 pub const MANAGED_MODEL: &str = "bge-reranker-v2-m3 (Q8_0)";
+
+/// The dashboard route that hot-swaps **and persists** the manual reranker settings. It is behind
+/// the node's Ed25519 auth, and a save writes `reranker_managed=0` (stopping SAGE's managed
+/// sidecar) plus the supplied `enabled`/`url`/`model`/`kind`. This is the only supported way to
+/// make the stored preference agree with an endpoint Jack owns.
+pub const SETTINGS_PATH: &str = "/v1/dashboard/settings/reranker";
+
+/// The rerank dialect SAGE selects with `SAGE_RERANK_KIND` (llama.cpp's `POST /v1/rerank`).
+pub const KIND_LLAMACPP: &str = "llamacpp";
+
+/// The install record `install.sh` writes for the reranker, resolved from `<exe_dir>/..`. The
+/// scheduler's engine list and GGUF are the SAME verified assets as the embedder's; only the model
+/// differs, so no new pin is invented here.
+pub const MANIFEST_REL: &str = "../etc/jack/rerank-engine.json";
+
+/// How long a fresh server may take to answer its first rerank call (model load dominates).
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Poll interval while waiting for readiness.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Layers offloaded for the GPU tier (all of them), mirroring the embedder's profile and the
+/// operator's measured MX130 run.
+pub const GPU_LAYERS: &str = "99";
+
+/// Layers for the CPU tier. Jack only ever starts a GPU tier itself; this mirrors the managed
+/// sidecar's argv for tests and for a future explicit CPU mode.
+pub const CPU_LAYERS: &str = "0";
+
+/// Context size. A rerank request is one query plus the fused candidate list; 2048 is the window
+/// the operator's measured run used (`--rerank -c 2048`).
+pub const CONTEXT_SIZE: &str = "2048";
 
 /// One probe call's socket budget. Short on purpose: the sidecar either answers a 2-document
 /// rerank quickly or is still loading, and the caller decides whether to ask SAGE to start it.
@@ -207,6 +259,440 @@ fn decode_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
         return Err(format!("no score was returned for document {missing}"));
     }
     Ok(scores)
+}
+
+/// Where Jack's reranker server and its model live, once the install record resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerankLocation {
+    /// The GPU-preferred prebuilt `llama-server` (the same binary the embedder tier uses).
+    pub bin: PathBuf,
+    /// The CPU engine when the install shipped a separate one.
+    pub cpu_bin: Option<PathBuf>,
+    /// The pinned reranker GGUF.
+    pub gguf: PathBuf,
+}
+
+impl RerankLocation {
+    /// Build a location from known paths (tests, and callers that resolved the record themselves).
+    #[must_use]
+    pub fn new(bin: impl Into<PathBuf>, gguf: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: bin.into(),
+            cpu_bin: None,
+            gguf: gguf.into(),
+        }
+    }
+
+    /// The binary a tier launches: the CPU engine for the CPU tier when the install shipped one.
+    #[must_use]
+    pub fn bin_for(&self, tier: EmbedTier) -> &Path {
+        match tier {
+            EmbedTier::Cpu => self.cpu_bin.as_deref().unwrap_or(&self.bin),
+            _ => &self.bin,
+        }
+    }
+
+    /// Find the reranker the way a running Jack sees it: the install record under
+    /// `<jack-exe>/../etc/jack/rerank-engine.json`.
+    ///
+    /// Deliberately **no** new environment override: the self-map artifact scans `JACK_*` literals,
+    /// and the record is the install's own answer. A missing record is a named reason — never a
+    /// guessed path — and the caller falls back to SAGE's managed CPU sidecar.
+    ///
+    /// # Errors
+    ///
+    /// A named reason when the record is absent/malformed or names files that are not there.
+    pub fn locate() -> Result<Self, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("could not locate jack's own executable: {e}"))?;
+        let dir = exe.parent().ok_or_else(|| {
+            "jack's executable has no parent directory to resolve the reranker record".to_string()
+        })?;
+        Self::locate_from(dir)
+    }
+
+    /// Find the reranker from an executable directory, reading only the install record. Split out
+    /// from [`Self::locate`] so the record rule is provable without touching the real env.
+    ///
+    /// # Errors
+    ///
+    /// A named reason when the record is absent/malformed or names files that are not there.
+    pub fn locate_from(exe_dir: &Path) -> Result<Self, String> {
+        let manifest = exe_dir.join(MANIFEST_REL);
+        if !manifest.is_file() {
+            return Err(format!(
+                "no local reranker record at {} (the installer skipped it, or this install \
+                 predates it)",
+                manifest.display()
+            ));
+        }
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+        let record: InstallRecord = serde_json::from_str(&text)
+            .map_err(|e| format!("parse {}: {e}", manifest.display()))?;
+        // Paths in the record are relative to the install prefix, i.e. `<exe_dir>/..`.
+        let prefix = exe_dir.parent().unwrap_or(exe_dir);
+        let (bin, cpu_bin) = pick_engines(&record.engines, prefix)
+            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+        Self {
+            bin,
+            cpu_bin,
+            gguf: resolve(prefix, record.model.path.as_str()),
+        }
+        .verified()
+    }
+
+    /// Assert both files exist, naming the missing one. A record that points at nothing is a loud
+    /// failure, not a server Jack pretends to have.
+    fn verified(self) -> Result<Self, String> {
+        if !self.bin.is_file() {
+            return Err(format!(
+                "the reranker's llama-server is missing at {} (install may have been skipped)",
+                self.bin.display()
+            ));
+        }
+        if !self.gguf.is_file() {
+            return Err(format!(
+                "the pinned reranker GGUF is missing at {} (install may have been skipped)",
+                self.gguf.display()
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// A running Jack-owned reranker server.
+///
+/// Dropping it `kill` + `wait`s the child, so a server that never gets handed to the node's reaper
+/// cannot leak. [`Self::stop`] returns the reaped status explicitly.
+#[derive(Debug)]
+pub struct LocalRerankServer {
+    child: Option<Child>,
+    tier: EmbedTier,
+    /// Base URL (`http://127.0.0.1:<port>`), without the `/v1/rerank` path.
+    url: String,
+    port: u16,
+    model: String,
+    log: PathBuf,
+    /// Time from spawn to the first answered rerank probe (model load included).
+    startup: Duration,
+}
+
+impl LocalRerankServer {
+    /// Start **one** tier (the placement's chosen one) and wait for a real rerank answer.
+    ///
+    /// The caller decides GPU vs CPU; there is no silent GPU → CPU retry here, because a GPU plan
+    /// that fails readiness must return to SAGE's managed CPU sidecar rather than leave a second
+    /// server to be discovered. The child is reaped on failure.
+    ///
+    /// # Errors
+    ///
+    /// The spawn/readiness reason. The child is always killed and waited before returning it.
+    pub fn start_tier<P: RerankProbe>(
+        loc: &RerankLocation,
+        tier: EmbedTier,
+        probe: &P,
+        timeout: Duration,
+        log: &Path,
+    ) -> Result<Self, String> {
+        let port = pick_rerank_port()?;
+        let url = format!("http://127.0.0.1:{port}");
+        let started = Instant::now();
+        let mut child = spawn(loc, tier, port, log)?;
+        match wait_ready(&mut child, &url, probe, timeout) {
+            Ok(()) => Ok(Self {
+                child: Some(child),
+                tier,
+                url,
+                port,
+                model: MANAGED_MODEL.to_string(),
+                log: log.to_path_buf(),
+                startup: started.elapsed(),
+            }),
+            Err(reason) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(reason)
+            }
+        }
+    }
+
+    /// The tier actually serving (`gpu` or `cpu`).
+    #[must_use]
+    pub fn tier(&self) -> &'static str {
+        self.tier.as_str()
+    }
+
+    /// The base URL to hand SAGE (`SAGE_RERANK_URL`).
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The dynamic loopback port this server bound (never [`MANAGED_PORT`]).
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The model label handed to SAGE (`SAGE_RERANK_MODEL`).
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The child's pid, for the node's reaper.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// The server log the recall witness reads (llama.cpp slot lines).
+    #[must_use]
+    pub fn log(&self) -> &Path {
+        &self.log
+    }
+
+    /// Time from spawn to the first answered probe — compared with `SAGE_RERANK_TIMEOUT_MS`.
+    #[must_use]
+    pub fn startup(&self) -> Duration {
+        self.startup
+    }
+
+    /// Has the child already exited? Used after SAGE's read-back, so a server the node booted
+    /// alongside the managed sidecar (a 2 GB card) cannot stay reported as serving when it OOMed.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut()?.try_wait().unwrap_or_default()
+    }
+
+    /// The tier in use and the load-inclusive first-answer latency.
+    #[must_use]
+    pub fn report(&self) -> String {
+        format!(
+            "{}: answered a llama.cpp rerank probe in {} ms",
+            self.tier.as_str(),
+            self.startup.as_millis()
+        )
+    }
+
+    /// Hand the child to a caller that owns its own reaper (the node's pid+starttime teardown).
+    pub fn into_child(mut self) -> Option<Child> {
+        self.child.take()
+    }
+
+    /// `kill` + `wait` the child and return its reaped status.
+    pub fn stop(mut self) -> Option<ExitStatus> {
+        let mut child = self.child.take()?;
+        let _ = child.kill();
+        child.wait().ok()
+    }
+}
+
+impl Drop for LocalRerankServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The argv Jack launches, minus the program itself. Split out so the load-bearing flags are
+/// asserted without a server.
+#[must_use]
+pub fn launch_args(gguf: &Path, tier: EmbedTier, port: u16) -> Vec<String> {
+    let layers = match tier {
+        EmbedTier::Cpu => CPU_LAYERS,
+        _ => GPU_LAYERS,
+    };
+    vec![
+        "--model".to_string(),
+        gguf.display().to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--embedding".to_string(),
+        "--pooling".to_string(),
+        "rank".to_string(),
+        "--rerank".to_string(),
+        "-ngl".to_string(),
+        layers.to_string(),
+        "-c".to_string(),
+        CONTEXT_SIZE.to_string(),
+    ]
+}
+
+/// A dynamic port for Jack's server, refusing SAGE's managed one.
+///
+/// `free_port` binds port 0 and reads the OS's choice; in principle that choice could be 8082,
+/// which is SAGE's shared sidecar port. The exclusion makes "never 8082" a property of the code
+/// rather than of the moment's port table.
+///
+/// # Errors
+///
+/// No free port after [`PORT_ATTEMPTS`] tries, with the reason.
+pub fn pick_rerank_port() -> Result<u16, String> {
+    const PORT_ATTEMPTS: u32 = 16;
+    for _ in 0..PORT_ATTEMPTS {
+        let port = free_port()?;
+        if is_acceptable_rerank_port(port) {
+            return Ok(port);
+        }
+    }
+    Err(format!(
+        "could not pick a reranker port other than SAGE's managed {MANAGED_PORT} after \
+         {PORT_ATTEMPTS} attempts"
+    ))
+}
+
+/// Whether a dynamic port may be used for Jack's reranker. Split out so the exclusion is a pure
+/// unit test rather than a property of the host's port table.
+#[must_use]
+pub fn is_acceptable_rerank_port(port: u16) -> bool {
+    port != MANAGED_PORT
+}
+
+/// Spawn `llama-server` on one loopback port, with its stderr appended to `log` so the recall
+/// witness (`classify_log`) can read the node's own call outcomes.
+///
+/// On Linux the child carries `PR_SET_PDEATHSIG` (SIGKILL), the same backstop the embedder uses
+/// (#489): a SIGKILLed Jack runs no teardown, and a 635 MB model must not outlive its owner. The
+/// graceful path remains [`LocalRerankServer::stop`] / the node's pid+starttime teardown.
+fn spawn(loc: &RerankLocation, tier: EmbedTier, port: u16, log: &Path) -> Result<Child, String> {
+    let bin = loc.bin_for(tier);
+    let mut command = Command::new(bin);
+    command
+        .args(launch_args(&loc.gguf, tier, port))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        Ok(file) => {
+            command.stderr(Stdio::from(file));
+        }
+        Err(_) => {
+            command.stderr(Stdio::null());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the hook runs between `fork` and `exec`, where only async-signal-safe calls are
+        // allowed. `prctl`/`getppid` are single syscalls and `_exit` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                ) != 0
+                {
+                    libc::_exit(127);
+                }
+                if libc::getppid() == 1 {
+                    libc::_exit(126);
+                }
+                Ok(())
+            });
+        }
+    }
+    command.spawn().map_err(|e| {
+        format!(
+            "could not start {} ({} reranker tier): {e}",
+            bin.display(),
+            tier.as_str()
+        )
+    })
+}
+
+/// Poll the probe until the server answers, exits, or the timeout elapses.
+fn wait_ready<P: RerankProbe>(
+    child: &mut Child,
+    url: &str,
+    probe: &P,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "the reranker server exited before answering the probe ({status})"
+            ));
+        }
+        match probe.rerank(url, MANAGED_MODEL) {
+            Ok(_) => return Ok(()),
+            Err(reason) => {
+                // Not-yet-ready is the loop's business; an ANSWER in the wrong dialect or the
+                // wrong order is the server's, so fail at once instead of burning the timeout.
+                if reason.starts_with("response had no")
+                    || reason.starts_with("a result had")
+                    || reason.starts_with("the results do not order")
+                {
+                    return Err(reason);
+                }
+                if started.elapsed() >= timeout {
+                    return Err(format!(
+                        "did not answer a rerank probe within {timeout:?} (last: {reason})"
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// POST the dashboard's manual reranker settings, **signed as Jack's client identity**.
+///
+/// The route lives inside the node's Ed25519 auth group, unlike the unsigned `/health` and the
+/// browser-shaped setup routes. The body is what the dashboard form saves:
+/// `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}` (or `{"enabled":false}` to turn it off).
+/// A successful save stops SAGE's managed sidecar and writes `reranker_managed=0`, which is what
+/// makes the stored preference agree with the env triple instead of overriding it on the next boot.
+///
+/// # Errors
+///
+/// A transport/signing reason, or the HTTP status (the caller also reads `/health` back).
+pub fn post_reranker_settings(
+    addr: &str,
+    key_path: &Path,
+    enabled: bool,
+    endpoint: Option<(&str, &str)>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let body = match endpoint {
+        Some((url, model)) if enabled => json!({
+            "enabled": true,
+            "url": url,
+            "model": model,
+            "kind": KIND_LLAMACPP,
+        }),
+        _ => json!({ "enabled": false }),
+    };
+    let payload =
+        serde_json::to_vec(&body).map_err(|e| format!("encode reranker settings: {e}"))?;
+    let seed = std::fs::read(key_path)
+        .map_err(|e| format!("read the SAGE client key at {}: {e}", key_path.display()))?;
+    let signer = crate::wire::SageSigner::from_seed(&seed)
+        .map_err(|e| format!("sign the reranker settings: {e}"))?;
+    let signed = signer
+        .sign("POST", SETTINGS_PATH, &payload)
+        .map_err(|e| format!("sign the reranker settings: {e}"))?;
+    let headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("X-Agent-Id".to_string(), signed.agent_id),
+        ("X-Nonce".to_string(), signed.nonce),
+        ("X-Timestamp".to_string(), signed.timestamp.to_string()),
+        ("X-Signature".to_string(), signed.signature),
+    ];
+    let url = format!("http://{addr}{SETTINGS_PATH}");
+    let response = http::request_timeout(&url, "POST", &headers, &payload, timeout)?;
+    Ok((response.status, response.body_text()))
 }
 
 /// What SAGE's sidecar log says happened to the calls appended during one recall's window.
@@ -457,5 +943,204 @@ mod tests {
             }
         }
         0
+    }
+
+    fn unique_scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-505-rerank-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The launch profile is the operator's measured one: the rank flags, the GPU offload and the
+    /// 2048 context. A wrong flag here would start a server SAGE cannot route to.
+    #[test]
+    fn launch_argv_carries_the_rank_flags_and_the_gpu_offload() {
+        let gpu = launch_args(Path::new("/models/bge.gguf"), EmbedTier::Gpu, 9502).join(" ");
+        for expected in [
+            "--model /models/bge.gguf",
+            "--host 127.0.0.1",
+            "--port 9502",
+            "--embedding",
+            "--pooling rank",
+            "--rerank",
+            "-ngl 99",
+            "-c 2048",
+        ] {
+            assert!(gpu.contains(expected), "missing `{expected}`: {gpu}");
+        }
+        let cpu = launch_args(Path::new("/m.gguf"), EmbedTier::Cpu, 9503).join(" ");
+        assert!(cpu.contains("-ngl 0"), "{cpu}");
+    }
+
+    /// SAGE's managed port is a sharing hazard; Jack's dynamic port must never be it.
+    #[test]
+    fn sages_managed_port_is_never_a_jack_reranker_port() {
+        assert!(!is_acceptable_rerank_port(MANAGED_PORT));
+        assert!(is_acceptable_rerank_port(MANAGED_PORT + 1));
+        assert!(is_acceptable_rerank_port(1));
+    }
+
+    /// The install record is the reranker's own (`rerank-engine.json`), with the SAME engines as
+    /// the embedder and the reranker GGUF. No new pin is read or invented.
+    #[test]
+    fn the_install_record_resolves_the_same_engines_and_the_reranker_gguf() {
+        let dir = unique_scratch("record");
+        let etc = dir.join("etc").join("jack");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            etc.join("rerank-engine.json"),
+            r#"{"schema":1,"pin":"b11510",
+                "model":{"path":"lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf","sha256":"x","bytes":1},
+                "engines":[{"backend":"vulkan","path":"lib/jack/llama/b11510/vulkan/llama-server"},
+                           {"backend":"cpu","path":"lib/jack/llama/b11510/cpu/llama-server"}]}"#,
+        )
+        .unwrap();
+        for p in [
+            "lib/jack/llama/b11510/vulkan/llama-server",
+            "lib/jack/llama/b11510/cpu/llama-server",
+        ] {
+            std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(p), b"bin").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("lib/jack/models")).unwrap();
+        std::fs::write(
+            dir.join("lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf"),
+            b"g",
+        )
+        .unwrap();
+        let exe_dir = dir.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let loc = RerankLocation::locate_from(&exe_dir).expect("record resolves");
+        assert!(loc.gguf.ends_with("bge-reranker-v2-m3-Q8_0.gguf"));
+        assert_eq!(loc.bin_for(EmbedTier::Gpu), loc.bin.as_path());
+        assert!(loc.cpu_bin.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_absent_reranker_record_is_a_named_error_not_a_guess() {
+        let dir = unique_scratch("absent");
+        let err = RerankLocation::locate_from(&dir).unwrap_err();
+        assert!(err.contains("no local reranker record"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A child that exits before answering is reported at once, not after the whole timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exits_before_answering_fails_readiness_immediately() {
+        let mut child = Command::new("sh").arg("-c").arg("exit 3").spawn().unwrap();
+        let started = Instant::now();
+        let err = wait_ready(
+            &mut child,
+            "http://127.0.0.1:1",
+            &HttpRerankProbe,
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(err.contains("exited before answering"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "an exited child must not burn the readiness window"
+        );
+    }
+
+    /// The manual save is the only supported way to write `reranker_managed=0`; it lives behind the
+    /// node's Ed25519 auth, so all four observed headers and the exact body are load-bearing.
+    #[test]
+    fn the_manual_save_is_signed_and_carries_the_endpoint() {
+        let (addr, captured) = capture_one();
+        let key = unique_scratch("key").join("agent.key");
+        std::fs::write(&key, [7u8; 32]).unwrap();
+        let (status, _) = post_reranker_settings(
+            &addr,
+            &key,
+            true,
+            Some(("http://127.0.0.1:9501", MANAGED_MODEL)),
+            Duration::from_secs(3),
+        )
+        .expect("the manual save posts");
+        assert_eq!(status, 200);
+
+        let request = captured.recv().expect("captured request");
+        assert!(
+            request.starts_with("POST /v1/dashboard/settings/reranker HTTP/1.1\r\n"),
+            "{request}"
+        );
+        for header in [
+            "X-Agent-Id: ",
+            "X-Nonce: ",
+            "X-Timestamp: ",
+            "X-Signature: ",
+        ] {
+            assert!(request.contains(header), "missing {header}: {request}");
+        }
+        assert!(request.contains("\"enabled\":true"), "{request}");
+        assert!(request.contains("\"kind\":\"llamacpp\""), "{request}");
+        assert!(
+            request.contains("\"url\":\"http://127.0.0.1:9501\""),
+            "{request}"
+        );
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// Turning the manual endpoint off is the fallback: one field, so no stale URL/model survives.
+    #[test]
+    fn the_disabling_save_sends_only_enabled_false() {
+        let (addr, captured) = capture_one();
+        let key = unique_scratch("key-off").join("agent.key");
+        std::fs::write(&key, [9u8; 32]).unwrap();
+        let _ = post_reranker_settings(&addr, &key, false, None, Duration::from_secs(3));
+        let request = captured.recv().expect("captured request");
+        assert!(request.contains("\"enabled\":false"), "{request}");
+        assert!(!request.contains("\"url\""), "{request}");
+        assert!(!request.contains("\"model\""), "{request}");
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// Serve exactly one request, answer 200, and hand the raw request text to the caller.
+    fn capture_one() -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut scratch = [0u8; 4096];
+            let mut request = Vec::new();
+            let mut head_end = None;
+            let mut body_len = 0usize;
+            while request.len() < 64 * 1024 {
+                match sock.read(&mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&scratch[..n]),
+                }
+                if head_end.is_none() {
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(pos + 4);
+                        body_len = content_length(&request[..pos]);
+                    }
+                }
+                if let Some(end) = head_end {
+                    if request.len() >= end + body_len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let _ = tx.send(text);
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            let _ = sock.write_all(response.as_bytes());
+        });
+        (format!("127.0.0.1:{}", addr.port()), rx)
     }
 }

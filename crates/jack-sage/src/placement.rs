@@ -27,13 +27,20 @@
 //! the engine's own GPU-first autodetection applies. Treating an unprobeable device as "no GPU"
 //! would silently undo GPU support on every install without a local embedding binary.
 //!
-//! # The reranker is out of scope for the #505 MR that introduced this module
+//! # The reranker, when Jack owns the server
 //!
 //! SAGE's `internal/rerankd` launches its llama.cpp sidecar with no `-ngl`, i.e. CPU-only, and no
-//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. The policy
-//! therefore knows the reranker (392 MiB on the measured card) but keeps
-//! [`ModelKind::gpu_capable`] `false` for it, and the node's runtime plan omits it — this module
-//! is the extension point the follow-up builds on, not a reranker implementation.
+//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. Jack
+//! therefore owns a GPU reranker when (and only when) the install record
+//! (`<prefix>/etc/jack/rerank-engine.json`) names a launchable engine and GGUF. The runtime then
+//! starts that server itself ([`crate::rerank_server`]) on a dynamic loopback port and points the
+//! node at it. This policy places the reranker (392 MiB on the measured card) by the same fit as
+//! every other model.
+//!
+//! The *caller* carries engine availability in [`ModelRequest::gpu_capable`]: a request built from
+//! [`ModelKind::Rerank::request`] is GPU-capable, while an install with no reranker record passes
+//! `gpu_capable: false` so the plan reports the CPU fallback instead of claiming a device nothing
+//! can launch.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,14 +104,18 @@ impl ModelKind {
         }
     }
 
-    /// Whether the engine Jack ships for this model can run on a GPU **today**.
+    /// Whether the engine Jack launches for this model can run on a GPU **today**.
     ///
-    /// The embedder and the judge are GPU-capable. The reranker is not: SAGE's `rerankd` starts
-    /// its llama.cpp sidecar without `-ngl`, so a "GPU" placement would be a lie until SAGE (or a
-    /// Jack-supplied sidecar) launches a GPU-capable engine. See the module docs.
+    /// All three are, once their engine is installed. The reranker's engine is the same prebuilt
+    /// llama.cpp the installer already ships; SAGE's managed `rerankd` is CPU-only, but Jack's own
+    /// server passes `-ngl` ([`crate::rerank_server`]). An install with no reranker record has no
+    /// launchable engine, and its caller passes that as `gpu_capable: false` in the request rather
+    /// than weakening this answer.
     #[must_use]
     pub fn gpu_capable(self) -> bool {
-        !matches!(self, Self::Rerank)
+        match self {
+            Self::Embed | Self::Rerank | Self::Judge => true,
+        }
     }
 
     /// This model's default placement request.
@@ -122,10 +133,13 @@ impl ModelKind {
     }
 }
 
-/// One model's placement request: what it needs and whether its shipped engine can use a GPU.
+/// One model's placement request: what it needs and whether Jack has a launchable GPU engine for
+/// it **on this install**.
 ///
-/// A struct rather than fields on [`ModelKind`] so a test (or a future GPU reranker) can ask a
-/// different question — "what if this model were GPU-capable?" — without changing the policy.
+/// A struct rather than fields on [`ModelKind`] because engine availability is a runtime input: the
+/// reranker is GPU-capable in principle, but an install with no `rerank-engine.json` record has
+/// nothing to launch, and its caller passes `gpu_capable: false` so the plan does not reserve VRAM
+/// for a model that will not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelRequest {
     /// Which model.
@@ -481,7 +495,7 @@ fn place(
     let override_target = overrides.for_model(model);
 
     // An explicit operator choice beats the fit calculation. There is still no GPU to place on if
-    // the machine has none, and the reranker has no launch path Jack owns yet.
+    // the machine has none, and a model whose engine is not launchable stays on the CPU.
     if let Some(target) = override_target {
         match target {
             Target::Cpu => {
@@ -502,8 +516,8 @@ fn place(
                         effective: Target::Cpu,
                         device: None,
                         vram_mib: request.vram_mib,
-                        reason: "operator requested the GPU, but the shipped engine is CPU-only \
-                                 (GPU-reranker follow-up)"
+                        reason: "operator requested the GPU, but this install has no GPU-capable \
+                                 engine for the model"
                             .to_string(),
                     };
                 }
@@ -547,7 +561,7 @@ fn place(
             effective: Target::Cpu,
             device: None,
             vram_mib: request.vram_mib,
-            reason: "the shipped engine is CPU-only (GPU-reranker follow-up)".to_string(),
+            reason: "this install has no GPU-capable engine for the model".to_string(),
         };
     }
 
@@ -881,17 +895,7 @@ mod tests {
     #[test]
     fn everything_fits_places_every_gpu_capable_model_on_the_gpu() {
         let devices = [device(0, 8192, 8192, Some((8, 9)))];
-
-        // The reranker's shipped engine is CPU-only (the seam); ask "what if it were GPU-capable"
-        // so this arm exercises the policy rather than today's engine limitation.
-        let requests = vec![
-            ModelKind::Embed.request(),
-            ModelRequest {
-                gpu_capable: true,
-                ..ModelKind::Rerank.request()
-            },
-            ModelKind::Judge.request(),
-        ];
+        let requests = requests();
         let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
         for model in [ModelKind::Embed, ModelKind::Rerank, ModelKind::Judge] {
             let placement = plan.placement(model).expect("every request is placed");
@@ -911,14 +915,7 @@ mod tests {
     #[test]
     fn a_partial_fit_puts_the_small_models_on_the_gpu_and_the_embedder_on_the_cpu() {
         let devices = [device(0, 2048, 2048, Some((5, 0)))];
-        let requests = vec![
-            ModelKind::Embed.request(),
-            ModelRequest {
-                gpu_capable: true,
-                ..ModelKind::Rerank.request()
-            },
-            ModelKind::Judge.request(),
-        ];
+        let requests = requests();
         let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
 
         assert_eq!(plan.target(ModelKind::Rerank), Target::Gpu);
@@ -1015,10 +1012,11 @@ mod tests {
     #[test]
     fn an_unavailable_inventory_leaves_the_engine_to_autodetect() {
         let plan = plan(&requests(), &[], Inventory::Unavailable, &Overrides::none());
-        // The GPU-capable models autodetect; the reranker stays the declared CPU seam.
+        // Nothing is pinned: the engines autodetect. The caller must NOT launch a Jack reranker
+        // on `Unverified` (there is no fit to grant it a device); that gate lives in the runtime.
         assert_eq!(plan.target(ModelKind::Judge), Target::Unverified);
         assert_eq!(plan.target(ModelKind::Embed), Target::Unverified);
-        assert_eq!(plan.target(ModelKind::Rerank), Target::Cpu);
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Unverified);
         assert_eq!(plan.judge_library(), None);
     }
 
@@ -1032,14 +1030,17 @@ mod tests {
         assert_eq!(plan.judge_library(), Some("cpu"));
     }
 
-    /// The reranker's shipped engine is CPU-only: the plan says so in both columns, rather than
-    /// claiming a GPU device it cannot use. When the engine becomes GPU-capable the placement
-    /// already knows what to do (see `everything_fits_...`).
+    /// A reranker with no Jack-owned engine is NOT a GPU claim: the plan reports the CPU fallback
+    /// in both columns and consumes no VRAM, so the judge still fits.
     #[test]
-    fn the_shipped_reranker_reports_requested_gpu_but_effective_cpu() {
+    fn a_reranker_without_a_launchable_engine_stays_on_the_cpu() {
         let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let no_engine = ModelRequest {
+            gpu_capable: false,
+            ..ModelKind::Rerank.request()
+        };
         let plan = plan(
-            &[ModelKind::Rerank.request()],
+            std::slice::from_ref(&no_engine),
             &devices,
             Inventory::Probed,
             &Overrides::none(),
@@ -1048,18 +1049,37 @@ mod tests {
         assert_eq!(placement.requested, Target::Gpu);
         assert_eq!(placement.effective, Target::Cpu);
         assert!(
-            placement.reason.contains("follow-up"),
+            placement.reason.contains("no GPU-capable engine"),
             "{}",
             placement.reason
         );
         // It consumed no VRAM, so the judge still fits.
         let judge = super::plan(
-            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &[no_engine, ModelKind::Judge.request()],
             &devices,
             Inventory::Probed,
             &Overrides::none(),
         );
         assert_eq!(judge.target(ModelKind::Judge), Target::Gpu);
+    }
+
+    /// The measured laptop shape with a launchable Jack reranker: 392 MiB fits beside the 982 MiB
+    /// judge, and both land on the 2 GB card. The 1,948 MiB embedder does not.
+    #[test]
+    fn a_launchable_reranker_fits_beside_the_judge_on_the_measured_card() {
+        let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let plan = plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let placement = plan.placement(ModelKind::Rerank).expect("rerank");
+        assert_eq!(placement.requested, Target::Gpu);
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(placement.device, Some(0));
+        assert_eq!(placement.vram_mib, RERANK_VRAM_MIB);
+        assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
     }
 
     /// Every model gets exactly one `--debug` line naming its device and requested/effective
