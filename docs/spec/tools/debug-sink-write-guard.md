@@ -173,8 +173,8 @@ log" case.
 
 ## 7. Not reproduced / open
 
-* Whether the reference's own debug log carries any ordering or tamper evidence — **not
-  established by observation**, and not needed: this is a Jack rule about Jack's file.
+* Whether any ordering or tamper evidence exists outside Jack — **not established by observation**,
+  and not needed: this is a Jack rule about Jack's own file.
 * A running hash (the issue offers it as an alternative to sequence numbers). Not implemented:
   sequence numbers are checkable by a reader with no state, which a hash of a file that is being
   appended to is not.
