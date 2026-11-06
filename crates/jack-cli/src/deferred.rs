@@ -74,6 +74,12 @@ impl DeferredSelector {
     }
 
     /// Attach a built-in whose roster arrives from its server (#315). See `live_rosters`.
+    ///
+    /// Exists only where it can be called: both production callers (`turn`, `interactive`) are
+    /// behind `live-transport`, and the unit tests attach a stand-in roster. In a default build
+    /// this module is still compiled while those callers are not, so an ungated method is dead
+    /// code and `-D warnings` reds the build.
+    #[cfg(any(test, feature = "live-transport"))]
     pub fn with_live_roster(&self, roster: Arc<dyn LiveRoster>) {
         self.live_rosters
             .lock()
