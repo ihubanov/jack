@@ -1591,6 +1591,23 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
                                     for report in reports_inbox.drain() {
+                                        // #331: a child's report must reach the USER, not only the
+                                        // lead's model context. Until this, the only copy was the
+                                        // one `fold_background_reports` injected for the relay turn,
+                                        // so a milestone the child sent (`SendMessage`) or a
+                                        // completion it produced was invisible on the pane unless
+                                        // the model happened to repeat it. The #306 S2 contract
+                                        // names the surface: harness notices render through
+                                        // `UiEvent::Notice`, and a child's content milestone is
+                                        // relayed as-is. One event per line — the renderer welds
+                                        // an embedded `\n` into a single row (#186).
+                                        for line in report.render().lines() {
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message: line.to_string(),
+                                            })
+                                            .await;
+                                        }
                                         relay_reports.notify(report);
                                     }
                                     // The request carries no user text; the folded report is the

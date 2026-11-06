@@ -7677,7 +7677,6 @@ fn accept_387_cycle_chords_reach_the_composer_with_a_dialog_open() {
 /// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
 /// (seam evidence) and the surface must show the child's lifecycle notice.
 #[test]
-#[ignore = "child milestone never reaches the user without a prompt — tracker #331 (#306 S2/R6)"]
 fn accept_306_milestone_is_posted_without_a_prompt() {
     let _serial = pty_lock();
     let milestone = "opened MR !999";

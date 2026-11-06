@@ -45,7 +45,6 @@ EXPECTED_GATES=85
 # ignore), and a row that vanished is RED too.
 EXPECTED_ACCEPTS=33
 ALLOWED_IGNORED_ACCEPTS="
-accept_306_milestone_is_posted_without_a_prompt	#331 — child lifecycle notices never reach the user without a prompt
 accept_303_thread_tier_objective_switch_and_done	#303 — objective restore after a thread switch not implemented
 "
 # Self-test only: replace the ledger, so both arms can be driven from a synthetic suite.
