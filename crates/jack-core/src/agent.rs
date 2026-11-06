@@ -14087,9 +14087,17 @@ mod tests {
             stubbed.contains("RESULT-0"),
             "the stub keeps a locator head, got {stubbed:.120}"
         );
+        // The stub keeps a locator HEAD, so the presence of a long `p` run is not the
+        // discriminator — the marker and the shrunk size are. Before the release the result is
+        // the full `PAYLOAD`-plus-text body; after it, the head (2048 chars) plus the marker.
         assert!(
-            !stubbed.contains(&"p".repeat(1024)),
-            "a journaled long run must release the folded-away payload from memory"
+            stubbed.contains(jack_dynmem::RESIDENT_EVICTED_TAG),
+            "a journaled long run must release the folded-away payload from memory, got {stubbed:.160}"
+        );
+        assert!(
+            stubbed.len() < PAYLOAD,
+            "the released payload must shrink to a locator, got {} bytes",
+            stubbed.len()
         );
 
         let (kept, _) = drive(false).await;
