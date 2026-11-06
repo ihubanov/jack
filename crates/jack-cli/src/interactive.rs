@@ -1552,6 +1552,13 @@ pub async fn run_interactive(
     // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
+    // #331: the user-facing copy of the reports a relay turn is about to fold, rendered but NOT
+    // yet shown. Emitting them at drain time raced the relay turn: the pane showed the report
+    // before the lead had been asked, so the #306 relay rows — which read the gateway's request
+    // count the moment the text appears — measured a turn that had not happened yet. They are
+    // emitted after this turn's model requests complete, which is the first instant both facts
+    // are true: the lead was asked AND the user can see what it was told.
+    let mut pending_child_notices: Vec<String> = Vec::new();
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -1591,6 +1598,20 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
                                     for report in reports_inbox.drain() {
+                                        // #331: a child's report must reach the USER, not only the
+                                        // lead's model context. Until this, the only copy was the
+                                        // one `fold_background_reports` injected for the relay turn,
+                                        // so a milestone the child sent (`SendMessage`) or a
+                                        // completion it produced was invisible on the pane unless
+                                        // the model happened to repeat it. The #306 S2 contract
+                                        // names the surface: harness notices render through
+                                        // `UiEvent::Notice`, and a child's content milestone is
+                                        // relayed as-is. One event per line — the renderer welds
+                                        // an embedded `\n` into a single row (#186). Collected now
+                                        // and emitted after the relay turn asks the lead.
+                                        pending_child_notices.extend(
+                                            report.render().lines().map(|line| line.to_string()),
+                                        );
                                         relay_reports.notify(report);
                                     }
                                     // The request carries no user text; the folded report is the
@@ -2160,6 +2181,17 @@ pub async fn run_interactive(
                 // into the next turn's card.
                 *live_output.lock_ok() = None;
                 drop(ui_tx);
+                // #331: the relay turn has now asked the lead. Show the user the same folded
+                // reports it was given — the surface half of "a child's report reaches the user
+                // without a prompt". Emitted here (not at drain time) so a report never appears
+                // before the turn that carries it has actually made its request.
+                for line in pending_child_notices.drain(..) {
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Info,
+                        message: line,
+                    })
+                    .await;
+                }
                 match outcome {
                     None => {
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
