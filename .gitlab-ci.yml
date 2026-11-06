@@ -1377,6 +1377,49 @@ feature-live-transport:
         echo "live-transport feature not declared yet — skipping"
       fi
 
+# The built-in Squire roster, MEASURED (#431, J2 census note 26309). On `a63b5722` the census
+# graded Squire UNMEASURED: `crates/jack-cli/builtin/squire-tools.json` ships 32 browser-driving
+# descriptors guarded by the launch pin, but no job ever started that launch and nothing asserted
+# that a session OFFERS one of those tools or can CALL one. A committed manifest proves a file
+# exists; it proves nothing about reachability. This job is the missing observation, and it is
+# offline by construction so it can run on every change:
+#
+#   * the model endpoint is a loopback scripted-SSE server the test opens itself, so no gateway,
+#     no `JACK_BASE_URL` from the environment, and no egress (a runner with no network is fine);
+#   * the MCP server is `conformance/tools/squire_stub_server.py` — stdio JSON-RPC, no browser,
+#     no Node, no socket. `npx -y @sniffski/squire@1.31.2` is deliberately NOT executed: it needs
+#     Node and registry access, and a network-dependent gate would be flaky by construction.
+#
+# Two arms and two negative controls, in one test target: the shipped roster is advertised with
+# no child process, a call completes a round trip to the stub and its answer reaches the model,
+# and then an empty-roster stub and an `isError` stub each FAIL to produce what the arms assert.
+# Without those controls a green would mean "the strings are in a file", not "the tool is
+# reachable". `docs/gates/squire-stub-gate.md` §4 lists what this job does NOT claim.
+#
+# The named job exists BESIDE `feature-live-transport` (which picks the target up for free via
+# `cargo test -p jack-cli --features live-transport`) so the measurement is attributable: a red
+# here names Squire rather than a 40-minute suite. The binary is asserted present because the
+# arms drive the SHIPPED `jack` through `CARGO_BIN_EXE_jack` — a harness-only pass would be a
+# green that measured nothing, so it refuses instead (§6.4.1).
+squire-stub-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: ["crates/jack-cli/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
+  script:
+    - python3 --version
+    # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
+    # unrelated to the roster, so name it before the build rather than inside a test panic.
+    - python3 -c "import ast,sys; ast.parse(open('conformance/tools/squire_stub_server.py').read()); print('stub parses')"
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        cargo test -p jack-cli --features live-transport --test squire_stub_431 -- --nocapture
+      else
+        echo "squire-stub-gate LIMIT: no binary at target/debug/jack — the arms drive the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
+        exit 1
+      fi
+
 # first-set gate (#127 items 1–3; #136). The RUNTIME half of #127: given only `JACK_BASE_URL`, does
 # the shipped binary actually target it? The static half — no direct vendor env read in non-test
 # src — is enforced by the `anthropic-trace` job (#130). CI runs `--self-test` FIRST (no binary; it
