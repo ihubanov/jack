@@ -342,7 +342,9 @@ fn a_monitor_armed_in_print_is_woken_by_its_line_mid_stream() {
 
     // (b) The terminal event still arrives last and is not swallowed by the window.
     let last = &rows[rows.len() - 1];
-    let ended_marker = json_escaped(&format!("[monitor \"{MIDSTREAM_DESC}\" finished: exit code 0]"));
+    let ended_marker = json_escaped(&format!(
+        "[monitor \"{MIDSTREAM_DESC}\" finished: exit code 0]"
+    ));
     assert!(
         last.contains(&ended_marker),
         "the final lead request does not state that the watch ended with exit code 0 \
