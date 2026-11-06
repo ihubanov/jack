@@ -95,6 +95,19 @@ fn monitor_turn(script: &'static str, description: &'static str) -> String {
     )
 }
 
+/// `text` as it appears inside a recorded request body.
+///
+/// `read_full_request` keeps the body in its on-wire form — raw JSON — so the `"` in the relayed
+/// `[monitor "…" output]` header arrives backslash-escaped (`\"`). Matching the plain spelling never
+/// hits, which is a failure to read the body rather than a fact about the wake: CI job 176589 failed
+/// that way with the marker plainly present in the dumped body. The sibling gate above never met
+/// this because its needles (`finished`, `MONITOR-DONE-467`) carry no quote.
+fn json_escaped(text: &str) -> String {
+    let quoted = serde_json::to_string(text).expect("marker is JSON-encodable");
+    // Drop the quotes `to_string` wraps around the value; keep the escapes it added inside.
+    quoted[1..quoted.len() - 1].to_string()
+}
+
 fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -312,8 +325,8 @@ fn a_monitor_armed_in_print_is_woken_by_its_line_mid_stream() {
         rows.len()
     );
     let mid = &rows[first];
-    let window_marker = format!("[monitor \"{MIDSTREAM_DESC}\" output]");
-    let ending_marker = format!("[monitor \"{MIDSTREAM_DESC}\" finished");
+    let window_marker = json_escaped(&format!("[monitor \"{MIDSTREAM_DESC}\" output]"));
+    let ending_marker = json_escaped(&format!("[monitor \"{MIDSTREAM_DESC}\" finished"));
     assert!(
         mid.contains(&window_marker),
         "the request carrying the early line does not carry the mid-stream window marker \
@@ -329,7 +342,7 @@ fn a_monitor_armed_in_print_is_woken_by_its_line_mid_stream() {
 
     // (b) The terminal event still arrives last and is not swallowed by the window.
     let last = &rows[rows.len() - 1];
-    let ended_marker = format!("[monitor \"{MIDSTREAM_DESC}\" finished: exit code 0]");
+    let ended_marker = json_escaped(&format!("[monitor \"{MIDSTREAM_DESC}\" finished: exit code 0]"));
     assert!(
         last.contains(&ended_marker),
         "the final lead request does not state that the watch ended with exit code 0 \
