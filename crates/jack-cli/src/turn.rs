@@ -873,7 +873,7 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     // peer can see always has an armed owner behind it. The teardown below is BOUNDED and a
     // second Ctrl-C is an escape hatch: "clean up then exit" is one blocking call away from the
     // hang this ticket was opened with.
-    let mut sigint = signal(SignalKind::interrupt()).ok();
+    let sigint = signal(SignalKind::interrupt()).ok();
     // #329: the streams above are registered, so the peer arm is a live owner — stand the
     // `sage_node` watcher down for exactly the signals it owns BEFORE the socket can exist. Kept
     // next to the registrations so "registered" and "handed over" cannot drift apart.

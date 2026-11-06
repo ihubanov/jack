@@ -1020,8 +1020,14 @@ mod tests {
         const { assert!(DEFAULT_MODEL_TIMEOUT_SECS >= 600) };
         // #372: the idle default is its own, much shorter budget, and the two never collapse.
         const { assert!(DEFAULT_IDLE_TIMEOUT_SECS == 90) };
+        // #497: bound these through `let` before comparing. A bare `assert!(A < B)` on two
+        // `const`s is const-evaluable, so `clippy::assertions_on_constants` (under `-D warnings`)
+        // rejected it as an assertion with a constant value — the check could never fail at
+        // runtime. Binding first keeps the same numbers but makes this a real runtime assertion.
+        let idle = DEFAULT_IDLE_TIMEOUT_SECS;
+        let model = DEFAULT_MODEL_TIMEOUT_SECS;
         assert!(
-            DEFAULT_IDLE_TIMEOUT_SECS < DEFAULT_MODEL_TIMEOUT_SECS,
+            idle < model,
             "a mid-stream stall must be abandoned sooner than a call that never started"
         );
     }

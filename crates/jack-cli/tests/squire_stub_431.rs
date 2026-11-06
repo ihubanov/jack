@@ -325,7 +325,7 @@ fn offered_squire_names(body: &str) -> Vec<String> {
 /// `{"type":"tool_result","tool_use_id":…,"content":…,"is_error":…}` — the discriminator is the
 /// `type` field, not a nesting key. Reading `part["tool_result"]` finds nothing on every correct
 /// request and silently reports "" for a result that is present.
-fn tool_result_text<'a>(body: &'a str, tool_use_id: &str) -> Option<String> {
+fn tool_result_text(body: &str, tool_use_id: &str) -> Option<String> {
     let doc: serde_json::Value = serde_json::from_str(body).ok()?;
     let messages = doc.get("messages")?.as_array()?;
     for message in messages {

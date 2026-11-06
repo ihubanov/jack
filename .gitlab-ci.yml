@@ -1056,7 +1056,19 @@ fmt-clippy:
         echo "  apply:    git apply artifacts/rustfmt.patch"
         exit 1
       fi
+    # The default-feature workspace lint, unchanged: it covers what every ordinary build sees.
     - cargo clippy --workspace --all-targets -- -D warnings
+    # #497: ALSO lint the feature set that ships behind `live-transport`. It is off by default
+    # (reqwest's tree needs a newer rustc than the fleet default), so before this line an error
+    # behind `#[cfg(feature = "live-transport")]` was invisible to a green fmt-clippy badge —
+    # which is exactly how two of them accumulated on `main` (thread_judge.rs:679, live.rs:1023).
+    #
+    # Scoped to the crates that were blind. `--workspace --features live-transport` is NOT usable
+    # as a gate: `tui` implies `live-transport` (jack-cli/Cargo.toml), so that combination builds
+    # `turn.rs` while `interactive.rs` — its only `ModeGatedEngine` consumer — is `tui`-gated and
+    # absent, manufacturing dead-code errors for live interactive-only code. Those are listed on
+    # #497 as follow-ups, not silenced here.
+    - cargo clippy -p jack-dynmem -p jack-provider -p jack-core --all-targets --features live-transport -- -D warnings
   artifacts:
     # on_failure: the patch exists only when fmt failed, and a green job has nothing to send.
     when: on_failure

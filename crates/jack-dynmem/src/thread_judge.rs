@@ -674,9 +674,10 @@ pub struct SessionJudge {
     /// The startup smoke's verdict (#454). The library arm probes once at resolution; the HTTP arm
     /// is [`JudgeHealth::NotProbed`].
     health: JudgeHealth,
-    /// Per-session judge counters (#454). Held here so the final [`JudgeStats::drop`] — the session
-    /// end — emits exactly one debug line.
-    stats: Arc<JudgeStats>,
+    // #454: the per-session judge counters are NOT held here. They ride the `CountingTransport`
+    // that both fields above already keep alive, so `JudgeStats::drop` still emits its one
+    // session-end line from the last transport clone. A field here would be a second owner that
+    // nothing reads — #497 removed it.
 }
 
 #[cfg(feature = "live-transport")]
@@ -722,7 +723,6 @@ impl SessionJudge {
                 thread: Some(thread),
                 mode: Some(mode),
                 health,
-                stats,
             };
         }
         // The HTTP arm (or no live transport at all): one private runtime behind one transport,
@@ -747,7 +747,6 @@ impl SessionJudge {
             thread: Some(thread),
             mode: Some(mode),
             health: JudgeHealth::NotProbed,
-            stats,
         }
     }
 
