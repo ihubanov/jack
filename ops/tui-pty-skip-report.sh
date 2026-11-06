@@ -26,12 +26,12 @@
 #   tui-pty-skip-report.sh <log>          report + gate against the real run log
 #   tui-pty-skip-report.sh --self-test    prove every RED branch fires
 #
-# NOTE for the #331 lane: TWO of the ALLOWED rows below belong to the child-notice surfacing work
-# (`accept_306_milestone_*`, `accept_306_stalled_*`, tracker #331). When they un-ignore, delete
-# their lines here in the SAME change — that ratchet is the point, and it is a one-line edit in
-# this file, not in the suite. The third #306 row, `accept_306_live_status_lines_show_running_
-# children`, is deliberately ABSENT: it is LIVE at main (its green is evidence), so allowlisting it
-# would let a later re-ignore of it pass silently — the exact defect this gate exists to stop.
+# NOTE for the #331 lane: BOTH child-notice rows this file used to allowlist are now LIVE —
+# `accept_306_milestone_is_posted_without_a_prompt` with the #331 surface wire, and
+# `accept_306_stalled_child_is_flagged_not_cancelled` when the stall watcher landed — so their
+# lines are gone. The third #306 row, `accept_306_live_status_lines_show_running_children`, was
+# always ABSENT: it is LIVE at main (its green is evidence), so allowlisting it would let a later
+# re-ignore of it pass silently — the exact defect this gate exists to stop.
 set -u
 
 MODE="${1:---usage}"
@@ -41,8 +41,6 @@ LOG="${1:-}"
 # Each names the tracker that must land before it can be un-ignored (#330's "fixed or tracked").
 ALLOWED="
 accept_303_thread_tier_objective_switch_and_done
-accept_306_milestone_is_posted_without_a_prompt
-accept_306_stalled_child_is_flagged_not_cancelled
 "
 
 # Print every skipped gate (with reason) and count it. Sets SKIPPED_COUNT and emits one line per
@@ -110,11 +108,17 @@ _summary_counts() { # $1 = log -> "<passed> <ignored>"
 }
 
 _self_test() {
-  local tmp fail=0 out
+  local tmp fail=0 out saved_allowed
   out="$(mktemp)"
   tmp="$(mktemp -d)"
 
-  # (a) a well-formed run: one allowed skip with a tracker, one live pass. Must PASS.
+  # (a) a well-formed run: one allowed skip with a tracker, one live pass. Must PASS, and an
+  # allowlisted row that did NOT run as skipped must be reported stale (the ratchet's progress
+  # branch). The ghost is injected into ALLOWED for this arm only — the real list stays honest, so
+  # deleting a now-live row cannot silently remove the branch's only witness.
+  saved_allowed="$ALLOWED"
+  ALLOWED="$ALLOWED
+zz_ghost_gate"
   printf 'test a_live_gate ... ok\ntest accept_303_thread_tier_objective_switch_and_done ... ignored, objective restore after thread switch not implemented (#303)\ntest result: ok. 70 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' >"$tmp/good.log"
   if _report_skips "$tmp/good.log" >"$out" 2>&1 && _gate_skips "$tmp/good.log" >>"$out" 2>&1; then
     :
@@ -126,10 +130,11 @@ _self_test() {
     echo "SELFTEST FAILED: the skip was not printed as SKIPPED"
     fail=1
   fi
-  if ! grep -q 'NOTE     accept_306_milestone_is_posted_without_a_prompt' "$out"; then
+  if ! grep -q 'NOTE     zz_ghost_gate' "$out"; then
     echo "SELFTEST FAILED: an allowlisted row that did not run as skipped was not reported stale"
     fail=1
   fi
+  ALLOWED="$saved_allowed"
 
   # (b) an ADDED ignore that is not allowlisted. Must RED.
   printf 'test a_live_gate ... ok\ntest some_new_gate ... ignored, not done yet\ntest result: ok. 70 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' >"$tmp/added.log"
