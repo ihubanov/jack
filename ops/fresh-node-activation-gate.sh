@@ -857,6 +857,14 @@ run_jack() {
 say "runs    exercising the start→attach→tool→detach exit path in $TURNS separate processes"
 HOLD_OK=0
 HOLD_WITNESS=""
+# SAGE >= v11.25 records a fresh-genesis origin at its app version, so a node Jack starts on a
+# fresh home applies app-v24 rules from height 1 (`internal/abci/fresh_genesis.go`
+# postFreshGenesisRules; `appv24_memory_lifecycle.go`). It reports ready BEFORE the first short
+# run can exit, which makes the HOLD arm vacuous rather than unmeasured. Capture that ready
+# observation here and grade the activation/store arms against it instead of refusing.
+INSTANT_READY=0
+READY_WITNESS=""
+READY_HEIGHT=""
 i=1
 while [ "$i" -le "$TURNS" ]; do
     out="$SB/run$i.out"; err="$SB/run$i.err"
@@ -864,16 +872,22 @@ while [ "$i" -le "$TURNS" ]; do
         >"$out" 2>"$err" &
     turn_pid=$!
 
-    # Snapshot the node WHILE the run holds it, so a post-exit pid can be compared to a pre-exit one.
-    pid_during=""; state_during=""
+    # Snapshot the node WHILE the run holds it. Keep sampling for the whole run (0.2 s) and keep
+    # the largest /status height seen: on a fresh-genesis node /ready is ready immediately, but
+    # /status can still be at height 0 for a moment, and the B arm needs a non-zero height.
+    pid_during=""; state_during=""; height_during=""
     tries=0
-    while kill -0 "$turn_pid" 2>/dev/null && [ "$tries" -lt 60 ]; do
+    while kill -0 "$turn_pid" 2>/dev/null && [ "$tries" -lt 200 ]; do
         p="$(probe_node)"
         if [ "$(pfield "$p" sentinel)" = "True" ]; then
-            pid_during="$(pfield "$p" pid)"; state_during="$(pfield "$p" state)"
-            [ -n "$pid_during" ] && [ -n "$state_during" ] && break
+            _pid="$(pfield "$p" pid)"; _state="$(pfield "$p" state)"; _h="$(pfield "$p" height)"
+            [ -n "$_pid" ] && pid_during="$_pid"
+            [ -n "$_state" ] && state_during="$_state"
+            if [ -n "$_h" ] && { [ -z "$height_during" ] || [ "$_h" -gt "$height_during" ]; }; then
+                height_during="$_h"
+            fi
         fi
-        tries=$((tries + 1)); sleep 1
+        tries=$((tries + 1)); sleep 0.2
     done
 
     wait "$turn_pid"; rc=$?
@@ -888,7 +902,15 @@ while [ "$i" -le "$TURNS" ]; do
     state_after="$(pfield "$p" state)"; height_after="$(pfield "$p" height)"
     [ -n "$pid_after" ] && NODE_PID="$pid_after"
 
-    say "run $i   rc=0  during: pid=${pid_during:-?} state=${state_during:-?}  after exit: sentinel=$(pfield "$p" sentinel) pid=${pid_after:-?} alive=${alive_after} state=${state_after:-?} height=${height_after:-?}"
+    say "run $i   rc=0  during: pid=${pid_during:-?} state=${state_during:-?} height=${height_during:-?}  after exit: sentinel=$(pfield "$p" sentinel) pid=${pid_after:-?} alive=${alive_after} state=${state_after:-?} height=${height_after:-?}"
+
+    # A ready observation DURING the run means the fresh chain was born activated; no pending
+    # climb exists for the exit path to abandon (#364's premise is absent on this node).
+    if is_ready "$state_during"; then
+        INSTANT_READY=1
+        READY_WITNESS="run $i observed vendored_agent.state=ready while it held the node (pid ${pid_during:-?}, height ${height_during:-?})"
+        [ -n "$height_during" ] && READY_HEIGHT="$height_during"
+    fi
 
     # The hold is only exercised on an exit made while the node still reports it is waiting.
     if is_waiting "$state_during" || is_waiting "$state_after"; then
@@ -928,37 +950,51 @@ while [ "$i" -le "$TURNS" ]; do
 done
 
 if [ "$HOLD_OK" -ne 1 ]; then
-    refuse "no short run exited while the node still reported it was waiting (last state '${state_after:-unobservable}') — the hold arm would be vacuous here, so this row cannot certify #364 on this host"
+    if [ "$INSTANT_READY" -eq 1 ]; then
+        tok "FRESH-NODE: A HOLD n/a — $READY_WITNESS — a fresh-genesis node is BORN at its app version (SAGE >= v11.25 postFreshGenesisRules), so there is no pending climb for the exit path to abandon; #364's premise is absent and the store/read-back arms below still run."
+    else
+        refuse "no short run exited while the node still reported it was waiting (last state '${state_after:-unobservable}'), and no run was observed ready — the row is unmeasured here, so it cannot certify #364 on this host"
+    fi
+else
+    tok "FRESH-NODE: A HOLD ok — $HOLD_WITNESS"
 fi
-tok "FRESH-NODE: A HOLD ok — $HOLD_WITNESS"
 
 # --- 2. wait for the node's OWN verdict to become ready --------------------------------------
-say "wait    polling the node's own /ready until it reports vendored_agent.state=ready (bound ${BOUND}s; the verdict is the node's, not the clock's)"
-deadline=$((SECONDS + BOUND))
-last_state=""; last_height=""; last_voter="absent"
-while [ "$SECONDS" -lt "$deadline" ]; do
-    p="$(probe_node)"
-    last_state="$(pfield "$p" state)"; last_height="$(pfield "$p" height)"
-    last_voter="$(voter_line "$p")"
-    if is_ready "$last_state"; then
-        break
-    fi
-    case "$last_state" in
-        blocked)
-            die "B ACTIVATION" "the node's own verdict is 'blocked' at height ${last_height:-?} — a blocked setup never becomes ready, so waiting longer cannot help" ;;
-    esac
-    sleep 5
-done
+if [ "$INSTANT_READY" -eq 1 ] && [ "$HOLD_OK" -ne 1 ]; then
+    # The node was observed ready while a short run held it; it was not left running. Use that
+    # observation as the activation verdict (the node's own /ready + /status for that window).
+    height="$READY_HEIGHT"
+    last_voter="absent"
+    [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the first short run observed vendored_agent.state=ready but no non-zero latest_block_height in its window — the activation claim is unverified"
+    say "ready   vendored_agent.state=ready at block $height during the short run (fresh-genesis node; HOLD n/a)"
+else
+    say "wait    polling the node's own /ready until it reports vendored_agent.state=ready (bound ${BOUND}s; the verdict is the node's, not the clock's)"
+    deadline=$((SECONDS + BOUND))
+    last_state=""; last_height=""; last_voter="absent"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        p="$(probe_node)"
+        last_state="$(pfield "$p" state)"; last_height="$(pfield "$p" height)"
+        last_voter="$(voter_line "$p")"
+        if is_ready "$last_state"; then
+            break
+        fi
+        case "$last_state" in
+            blocked)
+                die "B ACTIVATION" "the node's own verdict is 'blocked' at height ${last_height:-?} — a blocked setup never becomes ready, so waiting longer cannot help" ;;
+        esac
+        sleep 5
+    done
 
-if [ "$(pfield "$(probe_node)" sentinel)" != "True" ]; then
-    die "B ACTIVATION" "the sentinel disappeared while waiting for activation — nothing was left climbing (last observed state '${last_state:-unobservable}' height ${last_height:-?})"
+    if [ "$(pfield "$(probe_node)" sentinel)" != "True" ]; then
+        die "B ACTIVATION" "the sentinel disappeared while waiting for activation — nothing was left climbing (last observed state '${last_state:-unobservable}' height ${last_height:-?})"
+    fi
+    if ! is_ready "$last_state"; then
+        die "B ACTIVATION" "the node still reports '${last_state:-unobservable}' at height ${last_height:-?} after ${BOUND}s — it did not reach app-v24 activation (this is the node's own state, not a timeout verdict)"
+    fi
+    height="$(pfield "$(probe_node)" height)"
+    [ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
+    say "ready   vendored_agent.state=ready at block $height voter=$last_voter"
 fi
-if ! is_ready "$last_state"; then
-    die "B ACTIVATION" "the node still reports '${last_state:-unobservable}' at height ${last_height:-?} after ${BOUND}s — it did not reach app-v24 activation (this is the node's own state, not a timeout verdict)"
-fi
-height="$(pfield "$(probe_node)" height)"
-[ -n "$height" ] && [ "$height" -gt 0 ] || die "B ACTIVATION" "the node reports ready but /status carried no non-zero latest_block_height — the activation claim is unverified"
-say "ready   vendored_agent.state=ready at block $height voter=$last_voter"
 
 # --- 3. the payoff: a store that STICKS, and a recall that returns it ------------------------
 out="$SB/store.out"; err="$SB/store.err"
@@ -1094,4 +1130,8 @@ recall_check absent "$nrec" "$never" || die "B ACTIVATION" "the negative control
 printf '  recall[control]: never-stored phrase absent inside the window (the hit test discriminates)\n' >&2
 
 tok "FRESH-NODE: B ACTIVATION ok — vendored_agent.state=ready at block $height; remember_fact COMMITTED (turn_end ok, committed >= 1 — the call-time note reads 'staged' BY DESIGN) and a separate process's recall SURFACED the fact after ${elapsed}s (bounded poll to the verdict, #414; the never-stored control stayed absent)"
-tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height); a fact stored after activation came back from recall (surfaced after ${elapsed}s) and a never-stored phrase did not"
+if [ "$HOLD_OK" -eq 1 ]; then
+    tok "PASS: fresh-node activation gate green — a fresh home driven only by short processes kept ITS node alive to app-v24 activation (block $height); a fact stored after activation came back from recall (surfaced after ${elapsed}s) and a never-stored phrase did not"
+else
+    tok "PASS: fresh-node activation gate green — a fresh home was BORN ready (vendored_agent.state=ready at block $height; HOLD arm n/a because SAGE >= v11.25 activates a fresh genesis up front); a fact stored by a short process came back from recall (surfaced after ${elapsed}s) and a never-stored phrase did not"
+fi
