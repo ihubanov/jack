@@ -2701,6 +2701,11 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
+                    // #501: `--debug` recorded Monitor's lifecycle events and NOT ONE other tool
+                    // call, so an `Agent` dispatch, an MCP call and a background child's tools were
+                    // invisible — a report that DID arrive read exactly like one that never did.
+                    // The clock is taken only when a sink is installed, so a normal run pays nothing.
+                    let call_started = jack_provider::debug::enabled().then(Instant::now);
                     // #441: a child past its progress bound must not keep working. A call emitted
                     // in the write-up round (the request offered no tools, so this should not
                     // happen) is answered here WITHOUT running, so every `tool_use` keeps its
@@ -2741,6 +2746,20 @@ impl Agent {
                     // runner's output passes through here, so the scrub happens exactly once, on
                     // the one value all four read.
                     let out = crate::redact::redact_tool_output(out);
+                    // #501: the one line that makes a tool call visible in `--debug`. It names the
+                    // SHAPE of what happened, never the arguments or the result — a tool input can
+                    // hold a credential and a result can hold a whole file. `outcome` is this
+                    // call's own `is_error`, so a paused (`#441`) or refused (`#378`) call is a
+                    // visible row rather than silence that reads like the call never happened.
+                    if let Some(started) = call_started {
+                        jack_provider::debug::log(&format!(
+                            "tool-call name={name} call_id={id} outcome={} duration_ms={} \
+                             agent={}",
+                            if out.is_error { "error" } else { "ok" },
+                            started.elapsed().as_millis(),
+                            self.config.agent_id.as_deref().unwrap_or("main"),
+                        ));
+                    }
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
                     // never the transcript — a completion claim is only judgeable against what the
                     // turn actually ran.
