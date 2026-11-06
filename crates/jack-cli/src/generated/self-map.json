@@ -669,6 +669,10 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
+          "name": "JACK_SQUIRE_VERSION",
+          "path": "crates/jack-cli/src/builtin_mcp.rs"
+        },
+        {
           "name": "JACK_SSH_ALLOW_HOSTS",
           "path": "crates/jack-perm/src/ssh_guard.rs"
         },
