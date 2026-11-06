@@ -2774,6 +2774,12 @@ impl jack_core::TurnObserver for LiveObserver {
         });
     }
 
+    fn tool_rounds_are_journaled(&self) -> bool {
+        // #277 R2: with a journal every completed round is on disk before the next model call, so
+        // the agent may release old payloads mid-run — resume restores them from the transcript.
+        self.journal.is_some()
+    }
+
     fn tool_round_complete(&self, messages: &[Message]) {
         let Some(journal) = self.journal.as_ref() else {
             return;

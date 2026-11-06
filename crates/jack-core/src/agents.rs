@@ -2041,6 +2041,13 @@ impl TurnObserver for ChildToolObserver<'_> {
             inner.tool_round_complete(messages);
         }
     }
+    fn tool_rounds_are_journaled(&self) -> bool {
+        // #277 R2: only the wrapped observer knows whether the transcript reaches durable storage;
+        // the tree's in-memory record is not that guarantee.
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.tool_rounds_are_journaled())
+    }
     fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
         if let Some(inner) = self.inner {
             inner.model_retry(detail, attempt, max);
