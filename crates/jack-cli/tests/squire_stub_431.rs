@@ -547,6 +547,12 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
         .expect("write last-good");
 
     // `npx -y @sniffski/squire@latest` fails; `npx -y @sniffski/squire@1.31.2` execs the stub.
+    //
+    // Two binaries are faked, not one. `Lazy::tool` runs the Node floor BEFORE it spawns `npx`
+    // (`builtin_mcp.rs`: `launches_through_npx` → `ensure_node_floor`), so a `node` that answers
+    // `--version` has to be on the same PATH or the launch is refused with a floor error and
+    // `npx` is never reached — which is indistinguishable, from inside this test, from the
+    // fallback not being attempted at all.
     let dir = home.join("fake-bin");
     std::fs::create_dir_all(&dir).expect("fake bin dir");
     let npx = dir.join("npx");
@@ -565,17 +571,28 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
         ),
     )
     .expect("write fake npx");
+    std::fs::write(dir.join("node"), "#!/bin/sh\necho v22.12.0\n").expect("write fake node");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&npx).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&npx, perms).expect("chmod");
+        let node = dir.join("node");
+        for bin in [&npx, &node] {
+            let mut perms = std::fs::metadata(bin).expect("stat").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(bin, perms).expect("chmod");
+        }
     }
 
+    // THREE turns, not two. On the shipped `Setting::Default` path the roster is deferred, so the
+    // model's first call to a squire tool is answered by `direct_call_hint` — "it has been loaded
+    // now … retry with the same arguments" (`jack-tools/src/deferred.rs`) — and nothing is
+    // spawned. Only the RETRY reaches `McpRunner` → `Lazy::tool`, which is where the launch and
+    // this fallback live. A two-turn script ends the run on the hint, so the marker stays empty
+    // for a reason that has nothing to do with `@latest`.
     let input = serde_json::json!({ "platform": "web" }).to_string();
     let (url, bodies) = serve_gateway(vec![
         tool_turn("sq-f1", WIRE_TOOL, &input),
+        tool_turn("sq-f2", WIRE_TOOL, &input),
         text_turn("SQUIRE_315_FALLBACK_OK"),
     ]);
 
@@ -594,16 +611,20 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
         "#315: no retry against last-known-good {last_good}; marker:\n{attempts}\nstderr:\n{stderr}"
     );
 
-    // (b) The server came up on the fallback and answered a call, so the session was not lost.
+    // (b) The server came up on the fallback and answered the call, so the session was not lost.
+    //
+    // This reads the RETRY's result (`sq-f2`), not the first attempt's: on the lazy path the
+    // first call is answered by the deferred hint, so `sq-f1`'s result is the load-and-retry
+    // message. Asserting on it would report the hint as the server's answer.
     let rows = bodies.lock().unwrap().clone();
     let answer = rows
         .iter()
-        .find_map(|row| tool_result_text(row, "sq-f1"))
+        .find_map(|row| tool_result_text(row, "sq-f2"))
         .unwrap_or_default();
     assert!(
         answer.contains(&format!("{SENTINEL}:{TOOL}")),
-        "#315: the fallback server never answered the call. tool_result: {answer:?}\n\
-         stderr:\n{stderr}"
+        "#315: the fallback server never answered the call. retry tool_result: {answer:?}\n\
+         npx marker:\n{attempts}\nstderr:\n{stderr}"
     );
     // (c) The user was told, rather than the retry happening invisibly.
     assert!(

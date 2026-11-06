@@ -847,13 +847,14 @@ mod timeout_tests {
     }
 
     /// The install notice names the release and says it is not a hang.
+    ///
+    /// The spec is passed in rather than read from the process environment: `install_notice`
+    /// takes it as an argument, so this case needs no `VERSION_ENV` and no lock shared with
+    /// `tests` — a separate test module cannot see a `static` declared in another one, and
+    /// reading the process environment from here would race the two spec cases in that module.
     #[test]
     fn the_install_notice_is_informative() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::env::remove_var(VERSION_ENV);
-        let note = install_notice(&launch_spec());
+        let note = install_notice("@sniffski/squire@latest");
         assert!(note.contains("installing Squire"), "{note}");
         assert!(note.contains("latest"), "{note}");
         assert!(note.contains("not a hang"), "{note}");
