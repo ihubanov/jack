@@ -21,10 +21,11 @@
 #                 process. The row runs the node with the memory gate PINNED OFF (`run_jack`): this
 #                 gate grades the node lifecycle and the store, not SAGE's managed judge. With the
 #                 gate at its default ON and no managed Ollama on a CI runner, the node's judge is
-#                 UNAVAILABLE and every write is HELD (`committed: 0, held: 1` — jobs 176118/176905),
-#                 so "committed >= 1" would be unsatisfiable on this host and the red would grade
-#                 the runner's missing model, not #364. A held write is a separate, visible outcome
-#                 (#494), never this gate's "silent drop". `--invoke-tool-commit` is what makes the store a node write: without it
+#                 UNAVAILABLE and every write is HELD (`committed: 0, held: 1` — jobs 176118/176905
+#                 and 177115 on the default branch), so "committed >= 1" would be unsatisfiable on
+#                 this host and the red would grade the runner's missing model, not #364. A held
+#                 write is a separate, visible outcome (#494), never this gate's "silent drop".
+#                 `--invoke-tool-commit` is what makes the store a node write: without it
 #                 `remember_fact` only stages on the exiting process's buffer (§13.8), so the recall
 #                 half could never see it. The READ-BACK is a BOUNDED POLL to the recall verdict
 #                 (#414), not a one-shot sample: the commit ACK is jack-layer but recall reads
