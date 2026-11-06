@@ -28,9 +28,14 @@
 
 //! ## Declared limits (the `key: value` form)
 //!
-//! A JSON object writes a quoted key — `"password": "x"` — and that is not masked here: it is
-//! neither a YAML mapping key nor a header name. Covering it means treating a quoted key as a
-//! mapping key, which this rule does not attempt.
+//! A JSON object writes a quoted key — `"password": "x"` — and that IS masked when the quote opens
+//! an object key: a `{` or `,` before the opening quote and a `:` after the closing one. The same
+//! word inside a quoted *value* (`{"msg": "the password is in the vault"}`) is not a key, and stays
+//! byte-identical.
+//!
+//! Two JSON shapes stay out of reach. A value whose text carries spaces is masked only up to its
+//! first space, and a value that is not a string — a nested object or a number — is left alone
+//! rather than have its punctuation removed.
 use serde_json::Value;
 
 /// The replacement written in place of a scrubbed secret. Left un-prefixed so a reader can see a
@@ -384,16 +389,37 @@ fn scrub_kv_sep(s: &str, key: &str, sep: u8, mapping_only: bool) -> String {
             search = after_key;
             continue;
         }
-        if mapping_only && !at_line_or_mapping_start(bytes, kstart) {
+        let json_key = is_json_object_key(bytes, kstart, after_key);
+        // `key=value` applies anywhere, so it would reach a JSON object key `"password": "x"` and
+        // read the key's own closing `"` as the value. The `:` arm owns the JSON form.
+        if sep == b'=' && json_key {
+            search = after_key;
+            continue;
+        }
+        if mapping_only && !json_key && !at_line_or_mapping_start(bytes, kstart) {
             search = after_key;
             continue;
         }
         let mut p = skip_spaces(bytes, after_key);
+        // A quoted key carries its closing quote between the key and the separator.
+        if p < bytes.len() && bytes[p] == b'"' {
+            p = skip_spaces(bytes, p + 1);
+        }
         if p >= bytes.len() || bytes[p] != sep {
             search = after_key;
             continue;
         }
         p = skip_spaces(bytes, p + 1);
+        // A JSON object key's value is a quoted string: scan INSIDE the quotes, because `"` is a
+        // value terminator and leaving it in place would stop the scan on the opening quote and
+        // mask nothing. Any other value kind is left alone rather than mask its punctuation.
+        if json_key {
+            if p >= bytes.len() || bytes[p] != b'"' {
+                search = after_key;
+                continue;
+            }
+            p += 1;
+        }
         let value_start = p;
         // Already masked: `MASK` is `[REDACTED]`, whose own `]` is a mapping terminator, so a
         // second pass would otherwise read `[REDACTED` as the value, mask it again and append a
@@ -438,7 +464,33 @@ fn ends_the_line_after_value(bytes: &[u8], p: usize) -> bool {
     if q >= bytes.len() {
         return true;
     }
-    matches!(bytes[q], b'\n' | b'\r' | b'#' | b',' | b'}' | b']')
+    matches!(bytes[q], b'\n' | b'\r' | b'#' | b',' | b'}' | b']' | b'"')
+}
+
+/// True when the word at `kstart..after_key` is a JSON **object key**: a `"` opens it, a `"` closes
+/// it, a `{` or `,` stands before that opening quote, and a `:` follows the closing one.
+///
+/// Both halves are required. In `{"note": "password"}` the word sits inside a quoted *value*, where
+/// the opening quote follows a `:` rather than a `{`/`,`, and in `{"msg": "password: hunter2"}` a
+/// whole `word: value` sits inside such a value, where no `:` follows the closing quote. Neither is
+/// a key, so neither is masked.
+fn is_json_object_key(bytes: &[u8], kstart: usize, after_key: usize) -> bool {
+    if kstart == 0 || bytes[kstart - 1] != b'"' {
+        return false;
+    }
+    let quote_end = skip_spaces(bytes, after_key);
+    if quote_end >= bytes.len() || bytes[quote_end] != b'"' {
+        return false;
+    }
+    let mut open = kstart - 1;
+    while open > 0 && matches!(bytes[open - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        open -= 1;
+    }
+    if open == 0 || !matches!(bytes[open - 1], b'{' | b',') {
+        return false;
+    }
+    let colon = skip_spaces(bytes, quote_end + 1);
+    colon < bytes.len() && bytes[colon] == b':'
 }
 
 const ASSIGNMENT_KEYS: &[&str] = &[
@@ -806,6 +858,81 @@ mod tests {
             "api_key:\n  secret:",
             "password:  # todo",
         ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "empty value must not be masked: {text:?}"
+            );
+        }
+    }
+
+    // A JSON object key is a mapping key written with quotes. It is masked only when the quote opens
+    // an object key — a `{` or `,` before it, a `:` after it.
+    #[test]
+    fn json_object_key_values_are_masked() {
+        assert_eq!(
+            redact_secrets(r#"{"password": "hunter2"}"#),
+            format!(r#"{{"password": "{MASK}"}}"#)
+        );
+        // No space after the colon.
+        assert_eq!(
+            redact_secrets(r#"{"api_key":"abc123"}"#),
+            format!(r#"{{"api_key":"{MASK}"}}"#)
+        );
+        // The key name is matched case-insensitively.
+        assert_eq!(
+            redact_secrets(r#"{"API_KEY": "abc123"}"#),
+            format!(r#"{{"API_KEY": "{MASK}"}}"#)
+        );
+        // Only the credential is touched; its neighbours keep their values.
+        let multi = r#"{"host": "db.internal", "password": "s3cret", "retries": 3}"#;
+        let out = redact_secrets(multi);
+        assert!(!out.contains("s3cret"), "{out:?}");
+        assert!(out.contains(r#""host": "db.internal""#), "{out:?}");
+        assert!(out.contains(r#""retries": 3"#), "{out:?}");
+        // A prettified object: the key follows a `{` on an earlier line.
+        let pretty = "{\n  \"db\": {\n    \"password\": \"s3cret\"\n  }\n}";
+        let out = redact_secrets(pretty);
+        assert!(!out.contains("s3cret"), "{out:?}");
+        assert!(out.contains(r#""password": "[REDACTED]""#), "{out:?}");
+    }
+
+    // The same word inside a quoted VALUE is not a key. These must stay byte-identical.
+    #[test]
+    fn json_string_values_are_not_mistaken_for_keys() {
+        for text in [
+            r#"{"note": "password"}"#,
+            r#"{"msg": "the password is in the vault"}"#,
+            r#"{"msg": "password: hunter2"}"#,
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "a value must not be masked as a key: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_form_masking_is_idempotent() {
+        for text in [
+            r#"{"password": "hunter2"}"#,
+            r#"{"api_key":"abc123"}"#,
+            r#"{"host": "db", "password": "s3cret"}"#,
+        ] {
+            let once = redact_secrets(text);
+            assert_eq!(
+                redact_secrets(&once),
+                once,
+                "second pass changed the text: {text:?}"
+            );
+        }
+    }
+
+    // Nothing to mask: a bare key, or an empty string value.
+    #[test]
+    fn json_key_with_no_value_is_left_alone() {
+        for text in [r#"{"password": }"#, r#"{"password": ""}"#] {
             assert_eq!(
                 redact_secrets(text),
                 text,
