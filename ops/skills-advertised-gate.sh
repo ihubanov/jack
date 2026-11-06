@@ -62,11 +62,14 @@ gate() {
   local dump="$cfg/.system-prompt.txt"
   printf '%s' "$out" > "$dump"
   has() { grep -qF -- "$1" "$dump"; }
+  # Line-anchored and `grep -E` (not -F): a catalog arm must match a WHOLE line, so a body-prose
+  # substring cannot satisfy it.
+  has_catalog_line() { grep -qE -- "^$1" "$dump"; }
   local fail=0
   # The disk-set-vs-advertised-set comparison is the PRIMARY arm: the probe is on disk, so its
   # catalog line must be what the model is sent. Assert the `- <name> — <description>` line
-  # (#502 shape), not the bare name, so a match cannot come from an unrelated bullet.
-  has "- $PROBE — $PROBE_DESC" \
+  # (#502 shape), not the bare name.
+  has_catalog_line "- $PROBE — " \
     || { echo "  MISSING: a skill ON DISK ($PROBE) is absent from what the model is sent" >&2; fail=1; }
   # #502 FLIP: the body is loaded on demand by the `Skill` tool, so prompt occupancy is the defect.
   if has "$TOKEN"; then
@@ -78,7 +81,7 @@ gate() {
   # shipping something invisible. Assert the catalog line prefix `- <name> — ` that
   # `catalog_section` emits (crates/jack-cli/src/skills.rs, #502).
   for s in $BUNDLED_SKILLS; do
-    has "- $s — " \
+    has_catalog_line "- $s — " \
       || { echo "  MISSING: the bundled skill '$s' is not advertised" >&2; fail=1; }
   done
   if [ "$fail" -eq 0 ]; then

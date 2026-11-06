@@ -186,7 +186,9 @@ Exposure has two surfaces, both observed:
   is a skill the model receives. The body is loaded **on demand** by the `Skill` tool, which
   returns it as the tool result for that turn. This follows the reference's observed progressive
   disclosure (§1.4 / §4). Before #502 Jack disclosed the body up front — a declared divergence,
-  now removed.
+  now removed. `ops/skills-advertised-gate.sh` asserts this surface against the shipped binary:
+  every bundled skill and a planted on-disk probe must appear as a catalog line, and the probe's
+  body must **not** appear in `--dump-system-prompt`.
 
 ### 7.2 Per-skill observed behaviour
 
