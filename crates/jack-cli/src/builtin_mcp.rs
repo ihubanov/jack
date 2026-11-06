@@ -402,13 +402,22 @@ impl crate::deferred::LiveRoster for Lazy {
 }
 
 impl Lazy {
-    /// Start the server over `spec`, temporarily rewriting the launch args.
+    /// Start the server over `spec` when this launch goes through `npx`; otherwise start it as
+    /// configured.
+    ///
+    /// The rewrite belongs to the `npx` launch and to nothing else. `spec` is an npm package spec,
+    /// so writing it into the args of a command that is not `npx` hands that command arguments it
+    /// cannot parse — a probe server started as `python3 -y @sniffski/squire@latest` exits before
+    /// the handshake and surfaces as a broken pipe, which reads as "the server is down" rather
+    /// than "we gave it the wrong argv". A stub, an operator override, or a test probe keeps the
+    /// command line it was configured with.
     async fn connect_with(&self, spec: String, name: &str) -> Result<ServerSession, String> {
         let mut config = self.builtin.config.clone();
-        if let TransportConfig::Stdio { args, .. } = &mut config.transport {
-            *args = vec!["-y".to_string(), spec.clone()];
+        if launches_through_npx(&config) {
+            if let TransportConfig::Stdio { args, .. } = &mut config.transport {
+                *args = vec!["-y".to_string(), spec.clone()];
+            }
         }
-        eprintln!("{}", install_notice(&spec));
         let connect = crate::turn::spawn_and_connect(&config);
         let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
             .await
@@ -446,22 +455,31 @@ impl Lazy {
         let session = self
             .session
             .get_or_init(|| async {
-                // The floor is about `npx` being Node, so it gates only that launch; every other
-                // stdio child spawns exactly as it did before the check existed.
-                if launches_through_npx(&self.builtin.config) {
+                // The floor, the last-good bookkeeping and the npm lookup all belong to the `npx`
+                // launch. A configured server (a stub, a probe, an operator override) has no
+                // upstream release to float on, so none of it applies: the retry would replay a
+                // failure the server cannot fix, and the lookup would spawn `npm` from a process
+                // that has nothing to do with this server.
+                let floats = launches_through_npx(&self.builtin.config);
+                if floats {
                     ensure_node_floor().map_err(|err| {
                         format!("built-in MCP server `{name}` could not start: {err}")
                     })?;
                 }
                 let (spec, version) = self.spec_and_version();
                 let pinned = resolved_pin().is_some();
+                if floats {
+                    // Every install of a new release looks like a hang for its first minute, so
+                    // the notice is owed only to the launch that can actually install.
+                    eprintln!("{}", install_notice(&spec));
+                }
                 let mut session = self.connect_with(spec.clone(), &name).await;
                 // #315: which release actually came up. A pin names itself; a floating tag does
                 // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
                 // to come from npm. Remembering the FAILED `latest` here would poison the fallback
                 // and lose the server for good on the next start.
                 let mut resolved = if pinned { Some(version) } else { None };
-                if session.is_err() && !pinned {
+                if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
                         let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
                         eprintln!(
@@ -482,7 +500,7 @@ impl Lazy {
                 let session = session?;
                 if let Some(version) = resolved.clone() {
                     remember_last_good(&version);
-                } else {
+                } else if floats {
                     // Floating, no fallback: ask npm in the BACKGROUND. A cold or blackholed
                     // registry must not hold the first call open — the server is already up, and
                     // the answer only decides what to retry on some later start.
