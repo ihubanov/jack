@@ -1823,7 +1823,7 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<jack_sage::Staged
 /// #488: the filled-in phrase is Jack's own vocabulary, and the turn-end read-back is a
 /// time-scoped observation — the record was `proposed` when sampled and can be committed by
 /// consensus moments later (job 177498 at sha 03556093: held at read-back, committed 0.086 s
-/// later). So the fallback says pending consensus, never "held for review".
+/// later). So the fallback states pending consensus, not review-queue vocabulary.
 #[cfg(feature = "live-transport")]
 fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     let reason = item.reason.trim();

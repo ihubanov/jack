@@ -122,9 +122,9 @@ impl TurnCommit {
             // turn-end read-back is one snapshot; it saw status `proposed`, which the node's
             // auto-voter can commit moments later. Measured by the fresh-node gate, job 177498
             // at sha 03556093: `turn_end {committed:0, held:1}` with the node gate pinned off,
-            // then `COMMITTED by consensus after 0.086s`. So this receipt says pending
-            // consensus at read-back, never "held for review", and keeps held as its own count
-            // (never folded into a committed or dropped tally).
+            // then `COMMITTED by consensus after 0.086s`. So this receipt states the
+            // pending-consensus read-back and keeps held as its own count (never folded into a
+            // committed or dropped tally); it must not use review-queue vocabulary.
             let verdicts = if self.held_verdicts.is_empty() {
                 String::new()
             } else {
