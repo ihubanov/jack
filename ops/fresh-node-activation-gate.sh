@@ -21,10 +21,18 @@
 #                 process. The row runs the node with the memory gate PINNED OFF (`run_jack`): this
 #                 gate grades the node lifecycle and the store, not SAGE's managed judge. With the
 #                 gate at its default ON and no managed Ollama on a CI runner, the node's judge is
-#                 UNAVAILABLE and every write is HELD (`committed: 0, held: 1` — jobs 176118/176905
-#                 and 177115 on the default branch), so "committed >= 1" would be unsatisfiable on
-#                 this host and the red would grade the runner's missing model, not #364. A held
-#                 write is a separate, visible outcome (#494), never this gate's "silent drop".
+#                 UNAVAILABLE and every write stays `proposed` (`committed: 0, held: 1` — jobs
+#                 176118/176905 and 177115 on the default branch), so "committed >= 1" would be
+#                 unsatisfiable on this host and the red would grade the runner's missing model,
+#                 not #364. A `proposed` TURN-END is a snapshot, not a verdict: the write's
+#                 read-back is one shot (`crates/jack-sage/src/wire.rs` `commit_staged`) while the
+#                 node's own auto-voter ticks every 2 s (`crates/jack-cli/src/sage_node.rs`
+#                 `detach_on_exit`), so it can see a row that is merely pre-vote (job 177248:
+#                 `votes=(0,'')`, row age 2.4 s). The arm therefore settles a held turn-end against
+#                 the node's OWN evidence — its `/v1/dashboard/health` gate report (did the pin
+#                 take: is there a gate at all?) and a bounded poll of the COMMITTED recall lane —
+#                 and only a row that never settles is red. Held-row markers are excluded from that
+#                 poll, so a gate-active recall cannot satisfy it with a row awaiting review.
 #                 `--invoke-tool-commit` is what makes the store a node write: without it
 #                 `remember_fact` only stages on the exiting process's buffer (§13.8), so the recall
 #                 half could never see it. The READ-BACK is a BOUNDED POLL to the recall verdict
@@ -178,6 +186,10 @@ is_ready()   { [ "${1:-}" = ready ]; }
 # `grace_refusal=True` and `committed: 1` on the same line). Kept as a function so `--self-test`
 # can prove it REJECTS the vacuous shapes #364 is about — a stage that dies with its process
 # (`committed: 0`) and the pre-deferral wire shape that carried no `turn_end` at all.
+#
+# A `held` turn-end is also non-zero here, but it is a SNAPSHOT of a one-shot read-back, not a
+# final verdict: the node's auto-voter may not have ticked yet. `store_shape` classifies it, and
+# the B arm settles it against the node's own gate report + a bounded committed-lane poll.
 grade_store() {
     python3 - "$1" <<'PY'
 import json, sys
@@ -196,16 +208,103 @@ held = held if isinstance(held, int) else 0
 print("  store: status=%s call_note_staged=%s turn_end=%s note=%r"
       % (status, "NOT YET STORED" in note, end, note[:200]))
 # #364/#494: a held row LANDED (the node's read-back saw it as `proposed`); a staged-only row
-# died with its process. They are different outcomes and neither is a durable commit. This row
-# pins the memory gate OFF, so held > 0 here means the pin did not take — still a red, but the
-# trace must never call a landed-and-visible row a silent drop.
+# died with its process. They are different outcomes and neither is a durable commit. Whether a
+# held row is the gate's hold or the auto-voter's next tick is decided in the B arm from the
+# NODE's own report — never assumed from the env Jack supplied.
 if end.get("status") == "ok" and isinstance(committed, int) and committed == 0 and held > 0:
-    print("  store: the write LANDED but its record is HELD for review by the node's memory gate "
-          "(status proposed, committed=0 held=%d) — this row pins the gate OFF, so a held write "
-          "means the pin did not take; it is NOT a silent drop" % held)
+    print("  store: the write LANDED and the turn-end read-back saw it HELD (proposed, "
+          "committed=0 held=%d) — a one-shot snapshot; the arm settles it on the node's own "
+          "gate report and a bounded committed-lane poll; it is NOT a silent drop" % held)
 ok = (status == "ok"
       and end.get("status") == "ok" and isinstance(committed, int) and committed >= 1)
 raise SystemExit(0 if ok else 1)
+PY
+}
+
+# Which store outcome one `--invoke-tool-commit` JSON carries:
+#   committed    the turn-end read-back saw `committed` — the existing PASS shape
+#   held         the read-back saw `proposed`; NOT yet a verdict (see the B arm)
+#   staged-only  no durable record and no held row — the #364 stage-and-die shape
+#   refused      the tool itself returned non-ok
+#   unreadable   the file is not JSON
+# Pure, so --self-test grades the classifier on the exact shapes the arm branches on.
+store_shape() {
+    python3 - "$1" <<'PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    print("unreadable"); raise SystemExit(0)
+status = doc.get("status")
+end = doc.get("turn_end") or {}
+committed = end.get("committed")
+held = end.get("held")
+if status != "ok":
+    print("refused")
+elif end.get("status") == "ok" and isinstance(committed, int) and committed >= 1:
+    print("committed")
+elif isinstance(committed, int) and committed == 0 and isinstance(held, int) and held > 0:
+    print("held")
+else:
+    print("staged-only")
+PY
+}
+
+# The node's OWN memory-gate report (`GET /v1/dashboard/health` → `memory_gate`). This is the
+# witness that the row's `JACK_SAGE_MEMORY_GATE=off` pin reached the node that BUILDS the gate
+# (`crates/jack-cli/src/sage_node.rs` `spawn_command` → `apply_judge_env(gate_enabled())`, which
+# removes `SAGE_LOCAL_JUDGE_MODEL`). It is never inferred from the env Jack supplied: a node that
+# reports `enabled:true` under this row means the pin did not take, and a held row is then the
+# gate's. The route is the dashboard SPA's: browser shape only, no agent identity (#447).
+# Takes the SENTINEL path (an explicit one exists only for --self-test). Prints one JSON object;
+# `answered:false` is "the node did not answer", never `enabled:false`.
+gate_state() {
+    python3 - "${1:-${SENTINEL:-}}" <<'PY'
+import json, sys, urllib.request, urllib.error
+try:
+    with open(sys.argv[1]) as fh:
+        doc = json.load(fh)
+except Exception:
+    doc = {}
+addr = doc.get("addr")
+out = {"answered": False, "enabled": None, "mode": None, "judges": None}
+body = None
+if isinstance(addr, str):
+    url = "http://%s/v1/dashboard/health" % addr
+    req = urllib.request.Request(url, headers={
+        "Origin": "http://%s" % addr, "Sec-Fetch-Site": "same-origin"})
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            body = None
+    except Exception:
+        body = None
+if isinstance(body, dict):
+    out["answered"] = True
+    mg = body.get("memory_gate")
+    if isinstance(mg, dict):
+        out["enabled"] = mg.get("enabled")
+        out["mode"] = mg.get("mode")
+        out["judges"] = mg.get("judges")
+print(json.dumps(out))
+PY
+}
+
+# Did the pin take, per the NODE's report: `off` (it built no gate), `on` (it built one, so a
+# held row is the gate's and the pin failed), `unknown` (no readable report — says nothing).
+gate_pin_verdict() {
+    python3 - "$1" <<'PY'
+import json, sys
+try:
+    g = json.loads(sys.argv[1])
+except Exception:
+    print("unknown"); raise SystemExit(0)
+e = g.get("enabled")
+print("on" if e is True else ("off" if e is False else "unknown"))
 PY
 }
 
@@ -236,6 +335,28 @@ print("  recall: status=%s lane=%s degraded=%s sentinel=%s phrase_present=%s"
 if mode == "positive":
     raise SystemExit(0 if (status == "records" and hit) else 1)
 raise SystemExit(0 if not hit else 1)   # absent: the phrase must NOT appear
+PY
+}
+
+# A recall hit on the COMMITTED lane only: the phrase must appear on a record line that is not
+# marked `[HELD FOR REVIEW: …]` (the renderer marks every non-committed row). A gate-active node's
+# recall appends held rows to the same envelope, so the plain phrase test could go green on a row
+# awaiting review — exactly what the settle poll must never count as a durable store.
+recall_committed() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+path, phrase = sys.argv[1], sys.argv[2]
+try:
+    doc = json.load(open(path))
+except Exception:
+    print("  recall: (envelope is not JSON, cannot be graded)")
+    raise SystemExit(1)
+status = doc.get("status") or ""
+content = doc.get("content") or ""
+hit = any(phrase in line and "[HELD FOR REVIEW" not in line
+          for line in content.splitlines())
+print("  recall: committed-lane status=%s phrase_on_committed_row=%s" % (status, hit))
+raise SystemExit(0 if (status == "records" and hit) else 1)
 PY
 }
 
@@ -571,13 +692,32 @@ PY
     # that starts counting `held` as durable cannot pass unnoticed.
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0,"held":1}}' > "$st/store-held.json"
     expect "held store (committed 0, held 1) -> grade_store"       "$(yn grade_store "$st/store-held.json")" "no"
-    expect "held store -> trace names HELD, not a drop"            "$(grade_store "$st/store-held.json" 2>&1 | grep -c 'HELD for review')" "1"
+    expect "held store -> trace names HELD, not a drop"            "$(grade_store "$st/store-held.json" 2>&1 | grep -c 'HELD (proposed')" "1"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{}}' > "$st/store-no-turn-end.json"
     expect "no turn_end (pre-deferral wire) -> grade_store"        "$(yn grade_store "$st/store-no-turn-end.json")" "no"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-deferred.json"
     expect "deferred store committed (live shape) -> grade_store"  "$(yn grade_store "$st/store-deferred.json")" "yes"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"stored","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-ok.json"
     expect "committed store -> grade_store"                        "$(yn grade_store "$st/store-ok.json")"    "yes"
+    # The B arm branches on `store_shape`, so each branch must be proven: a held turn-end is NOT
+    # a verdict (it may be pre-vote) while a staged-only one IS the #364 shape.
+    expect "store_shape committed"                                 "$(store_shape "$st/store-ok.json")"       "committed"
+    expect "store_shape held"                                      "$(store_shape "$st/store-held.json")"     "held"
+    expect "store_shape staged-only"                               "$(store_shape "$st/store-staged.json")"   "staged-only"
+    printf '%s' '{"tool":"remember_fact","status":"error","content":"refused","data":{}}' > "$st/store-refused.json"
+    expect "store_shape refused"                                   "$(store_shape "$st/store-refused.json")"  "refused"
+    # The pin's witness is the NODE's report, never the env Jack supplied: a node that built a
+    # gate under this row means the pin failed and a held row is the gate's; no gate means the row
+    # can still settle on the auto-voter's tick. An unreadable report must stay `unknown` — it may
+    # not be read as either verdict.
+    printf '%s' '{"answered":true,"enabled":true,"mode":"managed-ollama","judges":1}' > "$st/gate-on.json"
+    printf '%s' '{"answered":true,"enabled":false,"mode":null,"judges":null}'          > "$st/gate-off.json"
+    printf '%s' '{"answered":false,"enabled":null,"mode":null,"judges":null}'          > "$st/gate-none.json"
+    expect "gate report ON  -> pin on (pin did not take)"          "$(gate_pin_verdict "$(cat "$st/gate-on.json")")"  "on"
+    expect "gate report OFF -> pin off (pin took)"                 "$(gate_pin_verdict "$(cat "$st/gate-off.json")")" "off"
+    expect "gate report unreadable -> pin unknown"                 "$(gate_pin_verdict "$(cat "$st/gate-none.json")")" "unknown"
+    printf '%s' '{"pid":1,"addr":"127.0.0.1:1"}' > "$st/gate-sentinel.json"
+    expect "no health answer stays answered=false, never enabled=false" "$(pfield "$(gate_state "$st/gate-sentinel.json")" answered)" "False"
 
     # 11. the read-back predicate grades the recall VERDICT, not a single sample (#414). `positive`
     #    passes only on a records envelope whose rendered content carries the exact phrase;
@@ -594,6 +734,14 @@ PY
     expect "records, phrase absent -> absent(ctrl)"  "$(yn recall_check absent   "$st/recall-near.json" "never-stored SELF-TEST-XYZ")" "yes"
     printf '%s' '{"status":"withheld","sentinel":"sage-memory","content":"SAGE MEMORY\n0 memory record(s); 3 withheld below floor 0.50\n"}' > "$st/recall-withheld.json"
     expect "withheld -> recall_check positive"       "$(yn recall_check positive "$st/recall-withheld.json" "never-stored SELF-TEST-XYZ")" "no"
+    # The settle poll must count only a COMMITTED row. A gate-active node's recall appends held
+    # rows to the same envelope, marked `[HELD FOR REVIEW: …]`, so the plain phrase test would go
+    # green on a row awaiting review — the one thing this poll must not call a durable store.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m1] fresh-node activation gate SELF-TEST-ABC (0.900, general)\n"}' > "$st/recall-committed.json"
+    expect "committed row -> recall_committed"       "$(yn recall_committed "$st/recall-committed.json" "fresh-node activation gate SELF-TEST-ABC")" "yes"
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m2] fresh-node activation gate SELF-TEST-ABC (0.900, general) [HELD FOR REVIEW: proposed]\n1 of these is/are held for review (not committed knowledge)\n"}' > "$st/recall-held.json"
+    expect "held-marked row -> recall_committed no"  "$(yn recall_committed "$st/recall-held.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
+    expect "empty -> recall_committed no"            "$(yn recall_committed "$st/recall-empty.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
 
     stop_fake
     selftest_cleanup
@@ -824,15 +972,60 @@ run_jack --invoke-tool remember_fact --invoke-tool-commit --input "{\"fact\":\"$
 # a rc of 0 with status "error" is a refusal, not a store. The predicate itself lives in
 # `grade_store` so `--self-test` can prove it REJECTS a staged-only result.
 if ! grade_store "$out"; then
-    # #364/#494: name WHICH store outcome this is before dying. A held row is present in the
+    # #364/#494: name WHICH store outcome this is before deciding. A held row is present in the
     # node's store (status `proposed`) and recallable; a staged-only row died with its process.
-    # The node's own /ready voter block and mirror row separate "no voter" from "voter ran but the
-    # record is still proposed" — the two shapes the envelope alone cannot tell apart.
+    # The node's own /ready voter block, its gate report and the mirror row separate the shapes
+    # the envelope alone cannot tell apart.
+    shape="$(store_shape "$out")"
     pv="$(probe_node)"
     printf '  node.ready: status=%s voter=%s\n' \
         "$(pfield "$pv" ready_status)" "$(voter_line "$pv")" >&2
-    probe_sage_db
-    die "B ACTIVATION" "remember_fact did not COMMIT a durable record after the node reported ready (tool output and the node's own row above) — this row pins the memory gate OFF, so a held write means the pin did not take; a held row is NOT the silent drop #364 reports"
+    # The node's OWN gate report is the witness for the pin. It is never inferred from the env
+    # Jack supplied: with `JACK_SAGE_MEMORY_GATE=off`, `apply_judge_env` removes
+    # `SAGE_LOCAL_JUDGE_MODEL` and SAGE builds no gate, so a held row there can only be the
+    # auto-voter's next tick — not a review hold.
+    gs="$(gate_state)"
+    pin="$(gate_pin_verdict "$gs")"
+    printf '  node.gate: %s (pin=%s; the node'"'"'s own /v1/dashboard/health report — this row pins JACK_SAGE_MEMORY_GATE=off)\n' \
+        "$gs" "$pin" >&2
+    case "$shape" in
+        held)
+            if [ "$pin" = on ]; then
+                probe_sage_db
+                die "B ACTIVATION" "the node BUILT a memory gate although this row pins JACK_SAGE_MEMORY_GATE=off (node report: $gs) — the pin did not take, so the held row is the gate's and not a vote lag (see the node's row above)"
+            fi
+            # The turn-end read-back is one shot; the node's auto-voter ticks every 2 s. Settle
+            # the row on the COMMITTED recall lane, under the same bounded-poll discipline as the
+            # read-back arm (#414). Held-row markers are excluded, so a gate-active recall can
+            # never satisfy this with a row awaiting review.
+            say "store   turn end saw the record proposed; the node reports no gate (pin=$pin), so polling the COMMITTED recall lane up to ${RECALL_BOUND}s for the auto-voter to settle it"
+            srec="$SB/settle.out"; srerr="$SB/settle.err"
+            t0="$(python3 -c 'import time; print(time.monotonic())')"
+            attempt=0
+            while :; do
+                attempt=$((attempt + 1))
+                run_jack --sage-recall "$PHRASE" --json >"$srec" 2>"$srerr"; rc=$?
+                [ "$rc" -ne 0 ] && die "B ACTIVATION" "the settle recall after a held turn end was BROKEN, not empty (rc=$rc on attempt $attempt; stderr: $(head -c 400 "$srerr" 2>/dev/null))"
+                if recall_committed "$srec" "$PHRASE"; then break; fi
+                now="$(python3 -c 'import time; print(time.monotonic())')"
+                if python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[2])-float(sys.argv[1]) >= float(sys.argv[3]) else 1)' "$t0" "$now" "$RECALL_BOUND"; then
+                    elapsed="$(python3 -c 'import sys; print(round(float(sys.argv[2])-float(sys.argv[1]),3))' "$t0" "$now")"
+                    probe_sage_db
+                    die "B ACTIVATION" "the record stayed PROPOSED (never committed) for ${elapsed}s (${attempt} settle attempt(s), bound ${RECALL_BOUND}s): node gate=${gs}, pin=${pin}, voter=$(voter_line "$pv") — a row the node's own voter never settles is not a durable store"
+                fi
+                sleep 1
+            done
+            elapsed="$(python3 -c 'import sys; print(round(float(sys.argv[2])-float(sys.argv[1]),3))' "$t0" "$(python3 -c 'import time; print(time.monotonic())')")"
+            printf '  store: held at the turn end, COMMITTED by consensus after %ss (settle attempt %d; node gate pin=%s) — the one-shot read-back ran before the auto-voter tick\n' \
+                "$elapsed" "$attempt" "$pin" >&2
+            ;;
+        *)
+            probe_sage_db
+            die "B ACTIVATION" "remember_fact did not COMMIT a durable record after the node reported ready (store shape '${shape}'; tool output and the node's own row above) — this row pins the memory gate OFF; a held row is NOT the silent drop #364 reports"
+            ;;
+    esac
+    # The settle poll passed: fall through to the read-back arm below, which re-reads the same
+    # phrase in a separate process and prints the time-to-surface.
 fi
 
 # READ-BACK IS A BOUNDED POLL TO THE RECALL VERDICT, NOT A ONE-SHOT SAMPLE (#414).
