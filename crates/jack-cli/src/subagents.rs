@@ -785,6 +785,7 @@ fn arm_child_selector(
 /// turn. A driver that owns the relay policy instead (the interactive loop, #306 S1) passes its
 /// own inbox here and folds from a **second** channel it fills only when it starts an autonomous
 /// turn — that keeps a report from being folded into an unrelated mid-turn tool loop.
+#[allow(clippy::too_many_arguments)]
 pub fn agent_tool_runner(
     provider: Arc<dyn Provider>,
     config: AgentConfig,

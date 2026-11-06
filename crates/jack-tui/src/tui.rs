@@ -622,9 +622,6 @@ pub enum BlockRef {
     Think(usize),
 }
 
-/// The collapsed-row bullet of a tool run (#358) — one glyph, so swapping it for [`FOCUS_GLYPH`] on
-/// the focused row cannot re-wrap the line.
-const RUN_GLYPH: char = '\u{25b8}';
 /// The collapsed-row bullet of a reasoning block (#358).
 const THINK_GLYPH: char = '\u{25b8}';
 /// The bullet the focused block wears (#358): same width as every other bullet, so the focus
@@ -2096,10 +2093,11 @@ impl<B: Backend> TuiUi<B> {
         answer
     }
 
-    /// Show the workspace-trust dialog (#202) as the pending overlay, its selection reset to option
-    /// 1. The CALLER drives it with real keys ([`TuiUi::dialog_move`] / [`TuiUi::dialog_selected`])
-    /// and closes it with [`TuiUi::clear_dialog`] — the minimal live capture that #77's input loop
-    /// generalizes. Nothing here answers by itself, so nothing can grant trust by default.
+    /// Show the workspace-trust dialog (#202) as the pending overlay, its selection reset to
+    /// option 1. The CALLER drives it with real keys ([`TuiUi::dialog_move`] /
+    /// [`TuiUi::dialog_selected`]) and closes it with [`TuiUi::clear_dialog`] — the minimal live
+    /// capture that #77's input loop generalizes. Nothing here answers by itself, so nothing can
+    /// grant trust by default.
     pub fn render_workspace_trust(&self, cwd: &std::path::Path) {
         *self.pending_dialog.lock().unwrap() = Some(PermissionDialog::workspace_trust(cwd));
         *self.dialog_selected.lock().unwrap() = 1;
@@ -2893,32 +2891,6 @@ impl<B: Backend> TuiUi<B> {
         drop(tool_runs);
         drop(blocks);
         self.bump_transcript();
-    }
-
-    /// Draw a finished tool call through the **per-kind dispatcher** (T-23).
-    ///
-    /// [`crate::tool_render::result_rows`] decides the rows from the tool's kind (Bash output,
-    /// a Read window, an Edit diff, a Grep match summary, a TodoWrite checklist, …); this method
-    /// only maps the dispatcher's [`Tone`] onto the renderer's palette. The dispatch itself is pure
-    /// and unit-tested, so the headless sink runs the same code.
-    fn push_tool_rows(&self, tool: Option<&str>, outcome: &crate::ToolOutcome) {
-        let theme = self.theme.lock().unwrap().clone();
-        for row in tool_render::result_rows(tool, outcome) {
-            let style = match row.tone {
-                Tone::Plain => Style::default().fg(theme.resolve(Token::StatusText)),
-                Tone::Dim => Style::default().fg(theme.resolve(Token::DimDetail)),
-                Tone::Success => Style::default().fg(theme.resolve(Token::Success)),
-                Tone::Warning => Style::default().fg(theme.resolve(Token::Warning)),
-                Tone::Error => Style::default().fg(theme.resolve(Token::Error)),
-                Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
-            };
-            // #295/U6: the dispatcher hands one logical row; the renderer folds it. Each physical
-            // row is a real transcript line, so the pane's ratatui-measured heights stay
-            // authoritative, and the pure dispatcher (plus the one-line headless sink) is unchanged.
-            for physical in tool_render::visual_rows(&row.text) {
-                self.push_styled(vec![Span::styled(physical, style)]);
-            }
-        }
     }
 
     /// Open the running card for a tool call (#319). The transcript gets nothing yet: tool output
@@ -4971,7 +4943,7 @@ fn osc52(text: &str) -> Vec<u8> {
 /// and unit-tested against the RFC 4648 vectors.
 fn base64_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -5650,7 +5622,6 @@ fn is_fence(line: &str) -> bool {
 fn fence_language(line: &str) -> String {
     line.trim_start()
         .trim_start_matches('`')
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -5745,9 +5716,9 @@ fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
     )));
     for (ri, row) in rows.iter().enumerate() {
         let mut cells: Vec<String> = Vec::with_capacity(cols);
-        for c in 0..cols {
+        for (c, width) in widths.iter().enumerate() {
             let cell = row.get(c).map(String::as_str).unwrap_or("");
-            let pad = widths[c].saturating_sub(cell.chars().count());
+            let pad = width.saturating_sub(cell.chars().count());
             cells.push(format!(" {cell}{} ", " ".repeat(pad)));
         }
         out.push(Line::from(format!(
@@ -5787,16 +5758,13 @@ fn table_rule(widths: &[usize], left: char, mid: char, right: char) -> String {
 fn inline_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut rest = text;
-    loop {
-        // The next inline construct, whichever comes first: `**bold**`, `` `code` ``, or
-        // `[text](url)`. A `[` that does not open a well-formed link is treated as literal text.
-        let Some(idx) = [rest.find("**"), rest.find('`'), rest.find('[')]
-            .into_iter()
-            .flatten()
-            .min()
-        else {
-            break;
-        };
+    // The next inline construct, whichever comes first: `**bold**`, `` `code` ``, or
+    // `[text](url)`. A `[` that does not open a well-formed link is treated as literal text.
+    while let Some(idx) = [rest.find("**"), rest.find('`'), rest.find('[')]
+        .into_iter()
+        .flatten()
+        .min()
+    {
         if idx > 0 {
             spans.push(Span::raw(rest[..idx].to_string()));
         }
@@ -8848,7 +8816,8 @@ mod tests {
     /// #12 grid 1/idle — the bottom row's three states, in precedence order. Idle draws the keymap
     /// hints (never the working row); a turn in flight draws `Row::working`; once a stop label is
     /// set (TurnFinished) it wins over the row. A pushed token count is drawn from the SAME clock as
-    /// the elapsed column, so the row can say `N tok` and `tok/s` without contradicting itself.    #[tokio::test]
+    /// the elapsed column, so the row can say `N tok` and `tok/s` without contradicting itself.
+    #[tokio::test]
     async fn status_row_is_idle_then_working_then_the_stop_label() {
         let ui = TuiUi::new(TestBackend::new(70, 8));
         // Idle: the key hints (from `composer_hints`), never a spinner verb.
