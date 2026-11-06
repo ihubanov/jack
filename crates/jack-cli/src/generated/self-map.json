@@ -298,6 +298,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/skills_502.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
@@ -1040,7 +1044,8 @@
         "SendMessage",
         "find_tools",
         "remember_fact",
-        "Monitor"
+        "Monitor",
+        "Skill"
       ],
       "entries": [
         {

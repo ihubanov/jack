@@ -15,9 +15,9 @@
   "expect": {
     "exit_code": 0,
     "stdout": {
-      "compare": "regex",
-      "value": "### review \\(bundled\\)[\\s\\S]*git diff --cached"
+      "compare": "contains",
+      "value": "- review — Review a change"
     }
   },
-  "notes": "Jack-internal acceptance for the `review` bundled skill (#302): the delivered system prompt names the skill as bundled and carries its body, which instructs the model to establish the change from `git diff` plus `git diff --cached` when no target is given. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends. NOT a reference-parity case: `review` is Jack-authored."
+  "notes": "Jack-internal acceptance for the `review` bundled skill (#302, #502): the delivered system prompt lists the skill by NAME and DESCRIPTION only; #502 removed the body (loaded on demand with the `Skill` tool, body-absence pinned by `crates/jack-cli/tests/skills_502.rs`). NOT a reference-parity case: `review` is Jack-authored."
 }

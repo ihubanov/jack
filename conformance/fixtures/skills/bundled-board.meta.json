@@ -15,9 +15,9 @@
   "expect": {
     "exit_code": 0,
     "stdout": {
-      "compare": "regex",
-      "value": "### board \\(bundled\\)[\\s\\S]*sage_backlog"
+      "compare": "contains",
+      "value": "- board — Track work on Jack's task board"
     }
   },
-  "notes": "Jack-internal acceptance for the `board` bundled skill (#176): the delivered system prompt names the skill as bundled and carries its body, which names the shipped `sage_backlog` tool. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends, so a skill that renders here is a skill the model receives. NOT a reference-parity case: `board` is Jack-authored and nothing about the reference's own board command is asserted."
+  "notes": "Jack-internal acceptance for the `board` bundled skill (#176, #502): the delivered system prompt lists the skill by NAME and DESCRIPTION only. #502 removed the body from the prompt (progressive disclosure — the model loads it on demand with the `Skill` tool); body-absence is pinned by `crates/jack-cli/tests/skills_502.rs`. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends. NOT a reference-parity case: `board` is Jack-authored."
 }

@@ -687,6 +687,13 @@ pub async fn run_interactive(
     // argument, which `&Arc<MonitorRelay>` is not, so clone through the method instead.
     let monitor_sink: Arc<dyn jack_tools::MonitorSink> = monitor_relay.clone();
     set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
+    // #502: the `Skill` tool — the prompt carries a catalog of names + descriptions only, so the
+    // body is loaded on demand. Registered before the `--disallowed-tools` removal below, so a
+    // session that removes `Skill` still loses it (#348 ordering rule).
+    let discovered = Arc::new(crate::skills::discovered(&config_home, &cwd, plugin_dirs));
+    if !discovered.is_empty() {
+        set.register(Arc::new(crate::skills::SkillTool::new(discovered)));
+    }
 
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
     // pool, and the dispatch gate. The launch's bypass value only silences `JACK_PERM_DENY`; the

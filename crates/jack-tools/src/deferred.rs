@@ -103,6 +103,10 @@ pub const EAGER_CORE: &[&str] = &[
     // refused with a "load it and retry" hint — an extra turn spent reaching a tool the guidance
     // it already read told it to call.
     "Monitor",
+    // #502: `Skill` is eager for the same reason. The `## Skills` section tells the model to call
+    // it by name to load a body on demand; pooling it would refuse that first call with a "load
+    // it and retry" hint, which is exactly the round trip on-demand loading exists to avoid.
+    "Skill",
 ];
 
 /// One pooled tool, as the stub carries it.

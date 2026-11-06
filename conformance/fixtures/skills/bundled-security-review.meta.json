@@ -15,9 +15,9 @@
   "expect": {
     "exit_code": 0,
     "stdout": {
-      "compare": "regex",
-      "value": "### security-review \\(bundled\\)[\\s\\S]*parameterised call"
+      "compare": "contains",
+      "value": "- security-review — Security-review a change for secrets"
     }
   },
-  "notes": "Jack-internal acceptance for the `security-review` bundled skill (#302): the delivered system prompt names the skill as bundled and carries its body, whose injection guidance names the fix as `a parameterised call or an allowlist`. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends. NOT a reference-parity case: `security-review` is Jack-authored."
+  "notes": "Jack-internal acceptance for the `security-review` bundled skill (#302, #502): the delivered system prompt lists the skill by NAME and DESCRIPTION only; #502 removed the body (loaded on demand with the `Skill` tool, body-absence pinned by `crates/jack-cli/tests/skills_502.rs`). NOT a reference-parity case: `security-review` is Jack-authored."
 }
