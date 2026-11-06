@@ -207,6 +207,31 @@ gate-wiring:
     - bash conformance/gates/gate-wiring/gated-test-files.sh --self-test
     - bash conformance/gates/gate-wiring/gated-test-files.sh
 
+# #477 — the early-blocking-red watcher SHIPPED (`ops/ci-watch.py`) and nothing ran it: 0 mentions of
+# `ci-watch.py` in any job trace on main 9a2210f7 (pipeline 8828; jobs 178076, 178090, 178102 all
+# searched). The tool written to stop "a blocking job red for 15 minutes behind a green badge" was
+# itself ungated — and per this directory's own thesis, a gate nobody runs is indistinguishable from
+# one nobody wrote, and reads as coverage.
+#
+# Unconditional and with no `needs:` of its own, deliberately. A `changes:` rule would leave the
+# watcher unrun on a branch cut before its wiring (#257) and on any docs-only merge; `needs:` can make
+# GitLab reject the entire pipeline when the depended-on job is filtered out (#204), which is a
+# strictly worse failure. `--self-test` is fully offline (recorded fixtures in ops/ci-watch-fixtures/),
+# so a network fault cannot redden it, and it proves RED is REACHABLE rather than merely quiet: a
+# blocking job red on a RUNNING pipeline reports name + id, an `allow_failure` failure is advisory
+# only, an all-green inventory is silent, the second poll dedupes, and a garbled read is a loud
+# FETCH-FAIL -> NO STATE OBSERVED (exit 4).
+ci-watch-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  cache: { key: "ci-watch-selftest", paths: [] }
+  script:
+    # python3 is ASSERTED, never installed: this is the rust image `ci-needs-coherence` already
+    # relies on for the same reason. An apt fetch exits 0 on a DNS-less runner and proves nothing.
+    - python3 --version
+    - python3 ops/ci-watch.py --self-test
+
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
 # publish export prunes, so this cannot be an `include_str!` pin inside the crate: a byte pin only
