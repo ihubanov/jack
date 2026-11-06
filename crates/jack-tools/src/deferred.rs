@@ -539,6 +539,39 @@ impl DeferredState {
         self.lock().policy.clone()
     }
 
+    /// Append tools the catalogue did not carry when the state was built.
+    ///
+    /// A built-in MCP server (#315) advertises its roster only once it has started, which is
+    /// after the catalogue is built, so the pool must be able to GROW. Reusing
+    /// [`Self::sync_catalogue`] instead would only ever remove names, so a tool a newer server
+    /// release adds could never be offered at all.
+    ///
+    /// Growth is additive and safe for in-flight work: `shortlist` keys vectors by
+    /// `name\u{1}summary`, not by index, and no `pool` index is held across an await, so
+    /// appending never re-points an existing one. Names already known (pooled, loaded, or eager)
+    /// are skipped, so a repeated refresh is a no-op rather than a duplicate-stub bug.
+    ///
+    /// Returns how many tools were appended, so a caller can tell "nothing new" from "widened".
+    pub fn add_pool(&self, tools: impl IntoIterator<Item = DeferredTool>) -> usize {
+        let mut inner = self.lock();
+        let mut added = 0;
+        for tool in tools {
+            let known =
+                inner.pool.iter().any(|t| t.name == tool.name) || inner.loaded.contains(&tool.name);
+            if known {
+                continue;
+            }
+            // An eager name is surfaced in full, so record it as loaded, never as a stub.
+            if inner.policy.is_eager(&tool.name) {
+                inner.loaded.insert(tool.name);
+                continue;
+            }
+            inner.pool.push(tool);
+            added += 1;
+        }
+        added
+    }
+
     /// The pooled (not eager) catalogue.
     #[must_use]
     pub fn pool(&self) -> Vec<DeferredTool> {

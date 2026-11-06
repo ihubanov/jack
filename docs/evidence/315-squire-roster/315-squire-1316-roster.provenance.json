@@ -1,0 +1,8 @@
+{
+  "fixture": "315-squire-1316-roster.json",
+  "produced_by": "ops/squire-roster-capture.py, then a clean `npm install @sniffski/squire@1.31.6` in a temp prefix (the npx cache on the capture host was corrupt \u2014 a package.json-less @modelcontextprotocol/server entry)",
+  "reference_build": "@sniffski/squire@1.31.6 (npm registry, verified via package.json version)",
+  "captured": "2026-11-06",
+  "what_it_proves": "The 1.31.6 server advertises 63 tools: the 33 browser-driving ones the shipped manifest carries (all present, none renamed or removed) plus 30 device-management tools the manifest deliberately omits. Establishes the manifest's set, not its descriptions \u2014 descriptions are Jack's own one-liners.",
+  "caveat": "serverInfo.version reports '1.0.0' for every release, so it identifies neither the release nor drift; the release was pinned on the command line."
+}
