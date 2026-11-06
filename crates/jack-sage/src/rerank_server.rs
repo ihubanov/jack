@@ -11,10 +11,13 @@
 //!
 //! * **Jack-owned (GPU, #505)** — when the placement grants the reranker a device and
 //!   `<prefix>/etc/jack/rerank-engine.json` names a launchable engine + pinned GGUF, Jack starts
-//!   the same llama.cpp binary itself on a **dynamic** loopback port (never 8082), with `-ngl 99`,
-//!   and waits for a real rerank answer. SAGE is then pointed at it as a **manual/unmanaged**
-//!   endpoint: the env triple at node spawn plus the dashboard's signed settings route (which
-//!   writes `reranker_managed=0` and the stored endpoint), verified from the node's own report.
+//!   a llama.cpp server itself on a **dynamic** loopback port (never 8082), with `-ngl 99`, and
+//!   waits for a real rerank answer. On a CUDA device it launches Ollama's bundled engine with the
+//!   CUDA backend environment (the operator measured ~750 ms warm on the MX130 vs 2,556 ms on the
+//!   prebuilt Vulkan engine); Vulkan is the fallback and CPU the last resort. SAGE is then pointed
+//!   at it as a **manual/unmanaged** endpoint: the env triple at node spawn plus the dashboard's
+//!   signed settings route (which writes `reranker_managed=0` and the stored endpoint), verified
+//!   from the node's effective settings report.
 //!   Jack owns start/stop for this server; `stop`/teardown reaps it by pid + start time.
 //!
 //! This module keeps the one probe worth sharing: a real rerank call in llama.cpp's dialect
@@ -23,7 +26,7 @@
 //! something else". The measured latency is reported beside SAGE's `SAGE_RERANK_TIMEOUT_MS` budget
 //! so a slow model is visible rather than silently degrading every recall.
 
-use crate::embed_server::{free_port, pick_engines, resolve, InstallRecord};
+use crate::embed_server::{free_port, is_gpu_backend, resolve, InstallRecord};
 use crate::embed_tier::EmbedTier;
 use crate::http;
 use serde_json::json;
@@ -74,6 +77,10 @@ pub const SETTINGS_PATH: &str = "/v1/dashboard/settings/reranker";
 
 /// The rerank dialect SAGE selects with `SAGE_RERANK_KIND` (llama.cpp's `POST /v1/rerank`).
 pub const KIND_LLAMACPP: &str = "llamacpp";
+
+/// Ollama's CPU runner name (`OLLAMA_LLM_LIBRARY=cpu`). The same operator override the judge
+/// already honours selects the reranker's CPU engine here.
+const CPU_ENGINE_LABEL: &str = "cpu";
 
 /// The install record `install.sh` writes for the reranker, resolved from `<exe_dir>/..`. The
 /// scheduler's engine list and GGUF are the SAME verified assets as the embedder's; only the model
@@ -280,26 +287,175 @@ fn decode_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
     Ok(scores)
 }
 
+/// Ollama's bundled `llama-server` plus the CUDA backend directory that makes it address the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaEngine {
+    /// `<SAGE_HOME>/ollama/lib/ollama/llama-server`.
+    pub bin: PathBuf,
+    /// `<SAGE_HOME>/ollama/lib/ollama/<variant>` (`cuda_v12` / `cuda_v13`), the directory the
+    /// device probe puts on `LD_LIBRARY_PATH` and points `GGML_BACKEND_PATH` at.
+    pub backend: PathBuf,
+}
+
+/// The engine Jack launches for the reranker, chosen from what is actually installed.
+///
+/// Preference order on a GPU plan (#505): a usable CUDA device selects Ollama's bundled engine
+/// with its CUDA backend, because the prebuilt Vulkan engine measured 2,556 ms warm on the 10-doc
+/// shape (over SAGE's 2000 ms budget) while the operator measured the bundled CUDA engine at
+/// ~750 ms on the same card. Only when CUDA is unavailable does the record's Vulkan/Metal engine
+/// run; the CPU engine is last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerankEngine {
+    /// Ollama's bundled engine with the CUDA backend environment; GPU offload.
+    Cuda(CudaEngine),
+    /// The install record's GPU prebuilt (`vulkan`/`metal`); GPU offload.
+    Gpu(PathBuf),
+    /// A CPU engine; no offload.
+    Cpu(PathBuf),
+}
+
+impl RerankEngine {
+    /// The binary this engine launches.
+    #[must_use]
+    pub fn bin(&self) -> &Path {
+        match self {
+            Self::Cuda(cuda) => &cuda.bin,
+            Self::Gpu(bin) | Self::Cpu(bin) => bin,
+        }
+    }
+
+    /// The tier this engine serves. A chosen CPU engine is reported as CPU even when the plan
+    /// asked for a GPU, so the evidence line cannot claim an offload that is not happening.
+    #[must_use]
+    pub fn tier(&self) -> EmbedTier {
+        match self {
+            Self::Cuda(_) | Self::Gpu(_) => EmbedTier::Gpu,
+            Self::Cpu(_) => EmbedTier::Cpu,
+        }
+    }
+
+    /// The engine name for the evidence line: `cuda_v12`, `vulkan`, `metal`, or `cpu`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Cuda(cuda) => cuda
+                .backend
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("cuda")
+                .to_string(),
+            Self::Gpu(bin) => {
+                if bin
+                    .components()
+                    .any(|part| part.as_os_str().eq_ignore_ascii_case("metal"))
+                {
+                    "metal".to_string()
+                } else {
+                    "vulkan".to_string()
+                }
+            }
+            Self::Cpu(_) => "cpu".to_string(),
+        }
+    }
+
+    /// The CUDA backend environment Ollama's launcher sets: `LD_LIBRARY_PATH=<variant>:<dir>` and
+    /// `GGML_BACKEND_PATH=<variant>/libggml-cuda.so`. `None` for the record engines, whose
+    /// prebuilt binary already carries (or has no) GPU backend.
+    #[must_use]
+    pub fn cuda_env(&self) -> Option<(PathBuf, PathBuf)> {
+        let Self::Cuda(cuda) = self else {
+            return None;
+        };
+        let base = cuda.bin.parent()?;
+        let joined = std::env::join_paths([cuda.backend.clone(), base.to_path_buf()]).ok()?;
+        Some((PathBuf::from(joined), cuda.backend.join("libggml-cuda.so")))
+    }
+}
+
 /// Where Jack's reranker server and its model live, once the install record resolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RerankLocation {
-    /// The GPU-preferred prebuilt `llama-server` (the same binary the embedder tier uses).
+    /// The preferred record engine: the GPU prebuilt when the install shipped one, else the CPU.
     pub bin: PathBuf,
+    /// The record's GPU engine (`vulkan`/`metal`), when the install shipped one. The Vulkan
+    /// fallback when no CUDA device is usable.
+    pub gpu_bin: Option<PathBuf>,
     /// The CPU engine when the install shipped a separate one.
     pub cpu_bin: Option<PathBuf>,
     /// The pinned reranker GGUF.
     pub gguf: PathBuf,
+    /// Ollama's bundled runtime directory (`<SAGE_HOME>/ollama/lib/ollama`) when it is installed.
+    /// It carries `llama-server` plus the `cuda_v12`/`cuda_v13` backend directories, which is the
+    /// CUDA engine the judge's device probe already uses (#505).
+    pub ollama_dir: Option<PathBuf>,
 }
 
 impl RerankLocation {
     /// Build a location from known paths (tests, and callers that resolved the record themselves).
     #[must_use]
     pub fn new(bin: impl Into<PathBuf>, gguf: impl Into<PathBuf>) -> Self {
+        let bin = bin.into();
         Self {
-            bin: bin.into(),
+            gpu_bin: Some(bin.clone()),
+            bin,
             cpu_bin: None,
             gguf: gguf.into(),
+            ollama_dir: None,
         }
+    }
+
+    /// Add Ollama's bundled runtime when this node has one (`<SAGE_HOME>/ollama/lib/ollama`). It
+    /// is the CUDA engine the operator measured, and the same binary the device probe already
+    /// runs; an absent directory simply leaves the record engines as the candidates.
+    #[must_use]
+    pub fn with_ollama_dir(mut self, home: &Path) -> Self {
+        let dir = home.join("ollama").join("lib").join("ollama");
+        let bin = ["llama-server", "llama-server.exe"]
+            .iter()
+            .map(|name| dir.join(*name))
+            .find(|path| path.is_file());
+        if bin.is_some() {
+            self.ollama_dir = Some(dir);
+        }
+        self
+    }
+
+    /// Choose the engine for one launch (#505).
+    ///
+    /// Order: the operator's `OLLAMA_LLM_LIBRARY` override wins; then, when the placement put the
+    /// reranker on a CUDA device (`cuda_variant`), Ollama's bundled engine with that CUDA backend;
+    /// then the record's Vulkan/Metal engine; then CPU. `cuda_variant` is `None` when no CUDA
+    /// device is usable, so an all-Vulkan machine never gets the CUDA environment.
+    #[must_use]
+    pub fn choose_engine(
+        &self,
+        cuda_variant: Option<&str>,
+        override_library: Option<&str>,
+    ) -> RerankEngine {
+        let override_library = override_library.map(str::trim).filter(|v| !v.is_empty());
+        // An explicit CPU choice wins over the device: the operator asked for it.
+        if override_library.is_some_and(|v| v.eq_ignore_ascii_case(CPU_ENGINE_LABEL)) {
+            return RerankEngine::Cpu(self.cpu_bin.clone().unwrap_or_else(|| self.bin.clone()));
+        }
+        // An explicit CUDA runner wins too — Ollama's own "bypass autodetection" semantics.
+        let variant = override_library
+            .filter(|v| v.to_ascii_lowercase().starts_with("cuda"))
+            .or(cuda_variant);
+        if let (Some(dir), Some(variant)) = (self.ollama_dir.as_deref(), variant) {
+            let bin = dir.join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            });
+            let backend = dir.join(variant);
+            if bin.is_file() && backend.join("libggml-cuda.so").is_file() {
+                return RerankEngine::Cuda(CudaEngine { bin, backend });
+            }
+        }
+        if let Some(gpu) = self.gpu_bin.as_ref() {
+            return RerankEngine::Gpu(gpu.clone());
+        }
+        RerankEngine::Cpu(self.cpu_bin.clone().unwrap_or_else(|| self.bin.clone()))
     }
 
     /// The binary a tier launches: the CPU engine for the CPU tier when the install shipped one.
@@ -307,7 +463,7 @@ impl RerankLocation {
     pub fn bin_for(&self, tier: EmbedTier) -> &Path {
         match tier {
             EmbedTier::Cpu => self.cpu_bin.as_deref().unwrap_or(&self.bin),
-            _ => &self.bin,
+            _ => self.gpu_bin.as_deref().unwrap_or(&self.bin),
         }
     }
 
@@ -351,12 +507,30 @@ impl RerankLocation {
             .map_err(|e| format!("parse {}: {e}", manifest.display()))?;
         // Paths in the record are relative to the install prefix, i.e. `<exe_dir>/..`.
         let prefix = exe_dir.parent().unwrap_or(exe_dir);
-        let (bin, cpu_bin) = pick_engines(&record.engines, prefix)
-            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+        // Backend names decide, not record order: a `cpu` entry listed first is still the CPU
+        // engine, and only a GPU entry can satisfy the GPU tier (#505).
+        let gpu = record
+            .engines
+            .iter()
+            .find(|e| is_gpu_backend(e.backend()))
+            .map(|e| resolve(prefix, e.path.as_str()));
+        let cpu = record
+            .engines
+            .iter()
+            .find(|e| e.backend().eq_ignore_ascii_case(CPU_ENGINE_LABEL))
+            .map(|e| resolve(prefix, e.path.as_str()));
+        let bin = gpu.clone().or_else(|| cpu.clone()).ok_or_else(|| {
+            format!(
+                "{}: the local reranker record names no engine",
+                manifest.display()
+            )
+        })?;
         Self {
             bin,
-            cpu_bin,
+            gpu_bin: gpu,
+            cpu_bin: cpu,
             gguf: resolve(prefix, record.model.path.as_str()),
+            ollama_dir: None,
         }
         .verified()
     }
@@ -388,6 +562,8 @@ impl RerankLocation {
 pub struct LocalRerankServer {
     child: Option<Child>,
     tier: EmbedTier,
+    /// The engine label the evidence line names: `cuda_v12`, `vulkan`, `metal`, or `cpu`.
+    engine: String,
     /// Base URL (`http://127.0.0.1:<port>`), without the `/v1/rerank` path.
     url: String,
     port: u16,
@@ -409,22 +585,36 @@ impl LocalRerankServer {
     ///
     /// The caller decides GPU vs CPU; there is no silent GPU → CPU retry here, because a GPU plan
     /// that fails readiness must return to SAGE's managed CPU sidecar rather than leave a second
-    /// server to be discovered. The child is reaped on failure.
+    /// server to be discovered. The ENGINE is chosen from the install though: an explicit operator
+    /// library override wins, then Ollama's bundled CUDA engine when the placement's device is
+    /// CUDA (`cuda_variant`), then the record's Vulkan/Metal engine, then CPU. The child is reaped
+    /// on failure.
     ///
     /// # Errors
     ///
     /// The spawn/readiness reason. The child is always killed and waited before returning it.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_tier<P: RerankProbe>(
         loc: &RerankLocation,
         tier: EmbedTier,
+        cuda_variant: Option<&str>,
+        override_library: Option<&str>,
         probe: &P,
         timeout: Duration,
         log: &Path,
     ) -> Result<Self, String> {
         let port = pick_rerank_port()?;
         let url = format!("http://127.0.0.1:{port}");
+        let engine = match tier {
+            EmbedTier::Cpu => {
+                RerankEngine::Cpu(loc.cpu_bin.clone().unwrap_or_else(|| loc.bin.clone()))
+            }
+            EmbedTier::Gpu | EmbedTier::Remote => loc.choose_engine(cuda_variant, override_library),
+        };
+        let served = engine.tier();
+        let engine_label = engine.label();
         let started = Instant::now();
-        let mut child = spawn(loc, tier, port, log)?;
+        let mut child = spawn(&engine, &loc.gguf, port, log)?;
         match wait_ready(&mut child, &url, probe, timeout) {
             Ok(()) => {
                 let startup = started.elapsed();
@@ -436,7 +626,8 @@ impl LocalRerankServer {
                 match probe.rerank_many(&url, JACK_MODEL) {
                     Ok(_) => Ok(Self {
                         child: Some(child),
-                        tier,
+                        tier: served,
+                        engine: engine_label,
                         url,
                         port,
                         model: JACK_MODEL.to_string(),
@@ -466,6 +657,14 @@ impl LocalRerankServer {
     #[must_use]
     pub fn tier(&self) -> &'static str {
         self.tier.as_str()
+    }
+
+    /// The engine actually serving (`cuda_v12`, `vulkan`, `metal`, or `cpu`), for the evidence
+    /// line and the sentinel — the engine is load-bearing on the measured MX130 (Vulkan misses the
+    /// budget, CUDA does not).
+    #[must_use]
+    pub fn engine(&self) -> &str {
+        &self.engine
     }
 
     /// The base URL to hand SAGE (`SAGE_RERANK_URL`).
@@ -615,13 +814,22 @@ pub fn is_acceptable_rerank_port(port: u16) -> bool {
 /// On Linux the child carries `PR_SET_PDEATHSIG` (SIGKILL), the same backstop the embedder uses
 /// (#489): a SIGKILLed Jack runs no teardown, and a 635 MB model must not outlive its owner. The
 /// graceful path remains [`LocalRerankServer::stop`] / the node's pid+starttime teardown.
-fn spawn(loc: &RerankLocation, tier: EmbedTier, port: u16, log: &Path) -> Result<Child, String> {
-    let bin = loc.bin_for(tier);
+fn spawn(engine: &RerankEngine, gguf: &Path, port: u16, log: &Path) -> Result<Child, String> {
+    let bin = engine.bin();
     let mut command = Command::new(bin);
     command
-        .args(launch_args(&loc.gguf, tier, port))
+        .args(launch_args(gguf, engine.tier(), port))
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    // Ollama's launcher sets this environment so its bundled binary loads the CUDA backend; the
+    // device probe reproduces it for `--list-devices`, and the launch must do the same or the
+    // engine silently runs on the CPU (#505). Same `<variant>:<dir>` / `<variant>/libggml-cuda.so`
+    // shape `placement::list_devices_command` uses.
+    if let Some((library_path, backend_path)) = engine.cuda_env() {
+        command
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("GGML_BACKEND_PATH", backend_path);
+    }
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -660,9 +868,10 @@ fn spawn(loc: &RerankLocation, tier: EmbedTier, port: u16, log: &Path) -> Result
     }
     command.spawn().map_err(|e| {
         format!(
-            "could not start {} ({} reranker tier): {e}",
+            "could not start {} ({}/{} reranker tier): {e}",
             bin.display(),
-            tier.as_str()
+            engine.tier().as_str(),
+            engine.label()
         )
     })
 }
@@ -1084,7 +1293,170 @@ mod tests {
         let loc = RerankLocation::locate_from(&exe_dir).expect("record resolves");
         assert!(loc.gguf.ends_with("bge-reranker-v2-m3-Q8_0.gguf"));
         assert_eq!(loc.bin_for(EmbedTier::Gpu), loc.bin.as_path());
+        assert!(
+            loc.gpu_bin.is_some(),
+            "the record's Vulkan engine is the GPU tier"
+        );
         assert!(loc.cpu_bin.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #505 defect 2: on a CUDA machine the reranker launches Ollama's bundled engine with the
+    /// CUDA backend environment. The operator measured that engine at ~750 ms warm for the
+    /// 10-document shape on the MX130; the prebuilt Vulkan engine measured 2,556 ms and missed
+    /// `SAGE_RERANK_TIMEOUT_MS=2000`.
+    #[test]
+    fn a_cuda_device_chooses_the_bundled_cuda_engine() {
+        let dir = unique_scratch("cuda-engine");
+        let ollama = dir.join("ollama").join("lib").join("ollama");
+        std::fs::create_dir_all(ollama.join("cuda_v12")).unwrap();
+        std::fs::write(ollama.join("llama-server"), b"bin").unwrap();
+        std::fs::write(ollama.join("cuda_v12").join("libggml-cuda.so"), b"so").unwrap();
+        let record = dir.join("llama").join("vulkan").join("llama-server");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"bin").unwrap();
+
+        let loc = RerankLocation::new(&record, dir.join("bge.gguf")).with_ollama_dir(&dir);
+        let engine = loc.choose_engine(Some("cuda_v12"), None);
+        let RerankEngine::Cuda(cuda) = &engine else {
+            panic!("a CUDA device must choose the bundled CUDA engine: {engine:?}");
+        };
+        assert_eq!(cuda.bin, ollama.join("llama-server"));
+        assert_eq!(cuda.backend, ollama.join("cuda_v12"));
+        assert_eq!(engine.tier(), EmbedTier::Gpu);
+        assert_eq!(engine.label(), "cuda_v12");
+        let (library_path, backend_path) = engine.cuda_env().expect("the CUDA env pair");
+        assert_eq!(
+            backend_path,
+            ollama.join("cuda_v12").join("libggml-cuda.so")
+        );
+        assert!(
+            library_path.to_string_lossy().contains("cuda_v12"),
+            "{library_path:?}"
+        );
+        assert!(
+            library_path.to_string_lossy().contains("lib/ollama"),
+            "{library_path:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No usable CUDA device ⇒ the record's Vulkan/Metal prebuilt is the GPU engine, with no CUDA
+    /// environment (its backend is compiled in).
+    #[test]
+    fn without_cuda_the_record_gpu_engine_is_chosen() {
+        let dir = unique_scratch("vulkan-engine");
+        let record = dir.join("llama").join("vulkan").join("llama-server");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"bin").unwrap();
+        // The bundled engine exists, but the caller reports NO CUDA device: it must not be used.
+        let ollama = dir.join("ollama").join("lib").join("ollama");
+        std::fs::create_dir_all(ollama.join("cuda_v12")).unwrap();
+        std::fs::write(ollama.join("llama-server"), b"bin").unwrap();
+        std::fs::write(ollama.join("cuda_v12").join("libggml-cuda.so"), b"so").unwrap();
+
+        let loc = RerankLocation::new(&record, dir.join("bge.gguf")).with_ollama_dir(&dir);
+        let engine = loc.choose_engine(None, None);
+        assert_eq!(engine, RerankEngine::Gpu(record));
+        assert_eq!(engine.tier(), EmbedTier::Gpu);
+        assert!(
+            engine.cuda_env().is_none(),
+            "a Vulkan prebuilt needs no CUDA env"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Neither a CUDA device nor a record GPU engine: the CPU engine is last, never a silent GPU
+    /// claim.
+    #[test]
+    fn with_neither_gpu_engine_the_cpu_engine_is_chosen() {
+        let dir = unique_scratch("cpu-only");
+        let cpu = dir.join("llama").join("cpu").join("llama-server");
+        std::fs::create_dir_all(cpu.parent().unwrap()).unwrap();
+        std::fs::write(&cpu, b"bin").unwrap();
+        let loc = RerankLocation {
+            bin: cpu.clone(),
+            gpu_bin: None,
+            cpu_bin: Some(cpu.clone()),
+            gguf: dir.join("bge.gguf"),
+            ollama_dir: None,
+        };
+        let engine = loc.choose_engine(None, None);
+        assert_eq!(engine, RerankEngine::Cpu(cpu));
+        assert_eq!(engine.tier(), EmbedTier::Cpu);
+        assert_eq!(engine.label(), "cpu");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The operator's `OLLAMA_LLM_LIBRARY` wins over the detected device, for both `cpu` and an
+    /// explicitly named CUDA runner — Ollama's own "bypass autodetection" semantics.
+    #[test]
+    fn an_operator_library_override_wins_over_the_device() {
+        let dir = unique_scratch("override");
+        let ollama = dir.join("ollama").join("lib").join("ollama");
+        for variant in ["cuda_v12", "cuda_v13"] {
+            std::fs::create_dir_all(ollama.join(variant)).unwrap();
+            std::fs::write(ollama.join(variant).join("libggml-cuda.so"), b"so").unwrap();
+        }
+        std::fs::write(ollama.join("llama-server"), b"bin").unwrap();
+        let record = dir.join("llama").join("vulkan").join("llama-server");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"bin").unwrap();
+
+        let loc = RerankLocation::new(&record, dir.join("bge.gguf")).with_ollama_dir(&dir);
+        assert_eq!(
+            loc.choose_engine(Some("cuda_v12"), Some("cpu")),
+            RerankEngine::Cpu(record.clone()),
+            "an explicit CPU choice wins"
+        );
+        let engine = loc.choose_engine(Some("cuda_v12"), Some("cuda_v13"));
+        assert_eq!(
+            engine,
+            RerankEngine::Cuda(CudaEngine {
+                bin: ollama.join("llama-server"),
+                backend: ollama.join("cuda_v13"),
+            }),
+            "an explicit CUDA runner wins over the detected variant"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Backend NAMES decide, not record order: a record that lists `cpu` first must still offer
+    /// the GPU engine to the GPU tier (the same rule `pick_engines` applies to the embedder).
+    #[test]
+    fn a_cpu_engine_listed_first_is_still_the_cpu_engine() {
+        let dir = unique_scratch("record-order");
+        let etc = dir.join("etc").join("jack");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            etc.join("rerank-engine.json"),
+            r#"{"schema":1,"pin":"b11510",
+                "model":{"path":"lib/jack/models/bge.gguf","sha256":"x","bytes":1},
+                "engines":[{"backend":"cpu","path":"lib/jack/llama/cpu/llama-server"},
+                           {"backend":"vulkan","path":"lib/jack/llama/vulkan/llama-server"}]}"#,
+        )
+        .unwrap();
+        for p in [
+            "lib/jack/llama/cpu/llama-server",
+            "lib/jack/llama/vulkan/llama-server",
+        ] {
+            std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(p), b"bin").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("lib/jack/models")).unwrap();
+        std::fs::write(dir.join("lib/jack/models/bge.gguf"), b"g").unwrap();
+        let exe_dir = dir.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let loc = RerankLocation::locate_from(&exe_dir).expect("record resolves");
+        assert!(
+            loc.bin.ends_with("vulkan/llama-server"),
+            "the preferred engine must be the GPU one: {}",
+            loc.bin.display()
+        );
+        assert!(loc
+            .cpu_bin
+            .as_deref()
+            .is_some_and(|p| p.ends_with("cpu/llama-server")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1258,6 +1630,7 @@ mod tests {
         let server = LocalRerankServer {
             child: None,
             tier: EmbedTier::Gpu,
+            engine: "vulkan".to_string(),
             url: "http://127.0.0.1:9502".to_string(),
             port: 9502,
             model: JACK_MODEL.to_string(),

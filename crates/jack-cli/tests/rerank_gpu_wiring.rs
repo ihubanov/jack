@@ -40,6 +40,11 @@ if "--list-devices" in args:
     sys.stdout.flush()
     sys.exit(0)
 open(os.environ["RERANK_TEST_ARGV"], "a").write(" ".join(args) + "\n")
+envlog = os.environ.get("RERANK_TEST_ENGINE_ENV")
+if envlog:
+    with open(envlog, "a") as f:
+        f.write("LD_LIBRARY_PATH=%s\n" % os.environ.get("LD_LIBRARY_PATH", ""))
+        f.write("GGML_BACKEND_PATH=%s\n" % os.environ.get("GGML_BACKEND_PATH", ""))
 port = int(args[args.index("--port") + 1])
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -81,13 +86,20 @@ while True:
     c.close()
 "#;
 
-/// A fake `sage-gui` that models the node's real reranker gate.
+/// A fake `sage-gui` that models the node's real reranker surfaces.
 ///
-/// `RERANK_TEST_MANAGED=1` (default) starts with a stored managed preference; `=0` models a FRESH
-/// node whose report already reflects the env triple. The settings route is
-/// `isCEREBRUMOperatorRequest`: only `X-Agent-Id` equal to `RERANK_TEST_OPERATOR_ID` (the node's
-/// own Root/operator key) with the four signature headers is accepted; anything else is 403.
-/// `RERANK_TEST_REFUSE_SAVE=1` refuses even a correct operator save. Every request is recorded.
+/// `state` is the EFFECTIVE configuration — the live attached reranker with persisted prefs
+/// applied, which is what `GET /v1/dashboard/settings/reranker` returns (and what hybrid recall
+/// uses). `status` is the MANAGED-sidecar view (`setup/status`): on a FRESH env-adopted node it is
+/// deliberately stale/empty (`running=false, url=""`) while `state` already names the env triple —
+/// the false negative that fired a needless save before this fix.
+///
+/// `RERANK_TEST_MANAGED=1` (default) starts with a stored managed preference, so `state` names
+/// SAGE's sidecar until a node-operator save clears it. `RERANK_TEST_EFFECTIVE_STALE=1` models a
+/// fresh-LOOKING status (managed=false) whose effective URL is still not ours. The `POST` route is
+/// `isCEREBRUMOperatorRequest`: only `X-Agent-Id` equal to `RERANK_TEST_OPERATOR_ID` with the four
+/// signature headers is accepted; anything else is 403. `RERANK_TEST_REFUSE_SAVE=1` refuses even a
+/// correct operator save. Every request is recorded.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
@@ -98,16 +110,19 @@ with open(os.environ["RERANK_TEST_ENV"], "w") as f:
               "SAGE_RERANK_MODEL", "SAGE_RERANK_MAX_CANDIDATES"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
 managed = os.environ.get("RERANK_TEST_MANAGED", "1") == "1"
+stale_effective = os.environ.get("RERANK_TEST_EFFECTIVE_STALE", "0") == "1"
 env_url = os.environ.get("SAGE_RERANK_URL", "http://127.0.0.1:8082")
 env_model = os.environ.get("SAGE_RERANK_MODEL", "SAGE-managed-sidecar")
 operator = os.environ.get("RERANK_TEST_OPERATOR_ID", "")
 refuse = os.environ.get("RERANK_TEST_REFUSE_SAVE", "0") == "1"
-# A fresh node (managed=0) already applies the env triple; a stored preference (managed=1) points
-# at SAGE's managed sidecar until a node-operator save clears it.
+MANAGED_URL = "http://127.0.0.1:8082"
+MANAGED_MODEL = "bge-reranker-v2-m3 (Q8_0)"
+# The EFFECTIVE surface: ours from boot on a fresh node, or the stored preference until the save.
 state = {"enabled": True,
-         "model": "SAGE-managed-sidecar" if managed else env_model,
-         "url": "http://127.0.0.1:8082" if managed else env_url,
-         "managed": managed}
+         "model": MANAGED_MODEL if (managed or stale_effective) else env_model,
+         "url": MANAGED_URL if (managed or stale_effective) else env_url}
+# The MANAGED-sidecar view. A fresh node never started the sidecar.
+status = {"managed": managed}
 
 def record(line):
     if calls:
@@ -121,9 +136,9 @@ def headers(head):
         out[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1", "replace")
     return out
 
-def respond(c, status, body, ctype="application/json"):
+def respond(c, code, body, ctype="application/json"):
     c.sendall(("HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-               "Connection: close\r\n\r\n" % (status, ctype, len(body))).encode() + body)
+               "Connection: close\r\n\r\n" % (code, ctype, len(body))).encode() + body)
     c.close()
 
 s = socket.socket()
@@ -163,10 +178,27 @@ while True:
         payload = {"embedder": {"reranker": {"enabled": state["enabled"],
                                              "model": state["model"]}}}
     elif path == "/v1/dashboard/reranker/setup/status":
-        payload = {"available": True, "running": True, "managed": state["managed"],
-                   "url": state["url"], "model_name": state["model"],
-                   "engine_installed": True, "install_supported": True,
-                   "model_ready": True}
+        if status["managed"]:
+            payload = {"available": True, "running": True, "managed": True,
+                       "url": MANAGED_URL, "model_name": MANAGED_MODEL,
+                       "engine_installed": True, "install_supported": True,
+                       "model_ready": True}
+        elif state["url"] == MANAGED_URL:
+            # A stale stored URL with the managed flag already cleared: the sidecar is not the
+            # effective endpoint, but the stored preference still overrides the env triple.
+            payload = {"available": True, "running": False, "managed": False,
+                       "url": "", "model_name": MANAGED_MODEL,
+                       "engine_installed": True, "install_supported": True,
+                       "model_ready": True}
+        else:
+            # The fresh env-adopted shape: the managed sidecar never started and knows nothing.
+            payload = {"available": True, "running": False, "managed": False,
+                       "url": "", "model_name": MANAGED_MODEL,
+                       "engine_installed": True, "install_supported": True,
+                       "model_ready": True}
+    elif path == "/v1/dashboard/settings/reranker" and method == "GET":
+        payload = {"enabled": state["enabled"], "url": state["url"],
+                   "model": state["model"], "kind": "llamacpp"}
     elif path == "/v1/dashboard/settings/reranker":
         h = headers(head)
         signed = all(h.get(k) for k in
@@ -182,9 +214,10 @@ while True:
             asked = {}
         if asked.get("enabled"):
             state.update(enabled=True, model=asked.get("model", ""),
-                         url=asked.get("url", ""), managed=False)
+                         url=asked.get("url", ""))
         else:
-            state.update(enabled=False, managed=False)
+            state.update(enabled=False)
+        status["managed"] = False
         payload = {"ok": True}
     elif path in ("/health", "/ready"):
         payload = {"status": "healthy"}
@@ -394,6 +427,11 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
     //    `isCEREBRUMOperatorRequest`, so `operator=True` means the POST carried the node's own
     //    Root identity (`<home>/agent.key`), not Jack's companion key.
     let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls.contains("GET /v1/dashboard/settings/reranker"),
+        "the stale preference must be read from the EFFECTIVE surface (setup/status describes \
+         only the managed sidecar); calls:\n{calls}"
+    );
     assert_eq!(
         calls
             .lines()
@@ -451,12 +489,12 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #505 defect 1: on a FRESH node nothing writes `reranker_managed=1` except `setup/start`, so the
-/// unmanaged path must never call that route — the env triple wins with NO HTTP save. (The bug was
-/// that a previous managed bootstrap had persisted the preference; on a genuinely fresh node Jack
-/// must not create that state itself.)
+/// #505 defect 1: SAGE adopts `SAGE_RERANK_*` at boot on a fresh node, but `setup/status` still
+/// describes only the MANAGED sidecar (`running=false, url=""`) — the surface the old check read,
+/// which fired a needless node-operator save. The EFFECTIVE settings route already names our
+/// endpoint, so Jack must confirm from it and write nothing.
 #[test]
-fn a_fresh_node_keeps_the_env_triple_and_never_calls_setup_start() {
+fn a_fresh_env_adopted_node_confirms_the_effective_settings_and_never_saves() {
     let dir = scratch("fresh");
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -495,6 +533,10 @@ fn a_fresh_node_keeps_the_env_triple_and_never_calls_setup_start() {
 
     let calls = std::fs::read_to_string(&calls).unwrap_or_default();
     assert!(
+        calls.contains("GET /v1/dashboard/settings/reranker"),
+        "the EFFECTIVE configuration is the confirmation surface; calls:\n{calls}"
+    );
+    assert!(
         !calls.contains("POST /v1/dashboard/settings/reranker"),
         "a fresh node needs no settings save; calls:\n{calls}"
     );
@@ -507,4 +549,178 @@ fn a_fresh_node_keeps_the_env_triple_and_never_calls_setup_start() {
     let _ = jack.kill();
     let _ = jack.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 defect 1 (positive save arm): the status looks fresh/unmanaged but the EFFECTIVE endpoint
+/// is not ours (a stored `reranker_url` still points at SAGE's sidecar). That IS a genuinely stale
+/// preference, so the node-operator save must be posted exactly once and the effective read-back
+/// must be the verdict.
+#[test]
+fn a_stale_effective_endpoint_triggers_the_operator_save() {
+    let dir = scratch("stale-effective");
+    let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &engine);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+
+    let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("RERANK_TEST_EFFECTIVE_STALE", "1")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_jack_record(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("verified").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the save's read-back must confirm the effective endpoint; jack.err:\n{log}\n{snap:#}"
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| *line == "POST /v1/dashboard/settings/reranker")
+            .count(),
+        1,
+        "a stale effective URL is a real override and needs the save; calls:\n{calls}"
+    );
+    assert!(
+        calls.contains("settings signed=True operator=True"),
+        "the save must carry the node-operator identity; calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 defect 1 (fallback arm): a refused node-operator save is loud and does not leave Jack's
+/// server reported as serving. Nothing here is silent.
+#[test]
+fn a_refused_save_falls_back_loudly() {
+    let dir = scratch("refused-save");
+    let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &engine);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+
+    let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "1")
+        .env("RERANK_TEST_REFUSE_SAVE", "1")
+        .spawn()
+        .expect("spawn jack");
+
+    let log = wait_for_log_line(
+        &dir.join("jack.err"),
+        "could not confirm Jack's GPU reranker",
+        &mut jack,
+    );
+    assert!(
+        log.contains("the node-operator save was refused"),
+        "the refusal must be named, not swallowed; jack.err:\n{log}"
+    );
+    assert!(
+        log.contains("stopping Jack's server"),
+        "a refused save must fall back rather than leave a dead endpoint; jack.err:\n{log}"
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls.contains("POST /v1/dashboard/settings/reranker"),
+        "the save was attempted before falling back; calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 defect 2: on a CUDA machine Jack launches Ollama's bundled engine with the CUDA backend
+/// environment (`LD_LIBRARY_PATH=<variant>:<dir>`, `GGML_BACKEND_PATH=<variant>/libggml-cuda.so`),
+/// not the prebuilt Vulkan engine. The operator measured the bundled CUDA engine at ~750 ms warm
+/// for the 10-document shape vs 2,556 ms on Vulkan on the same MX130.
+#[test]
+fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
+    let dir = scratch("cuda-engine");
+    // The install record still names the Vulkan prebuilt (it must exist for `locate`), but the
+    // CUDA device + Ollama runtime must win.
+    let record_engine = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
+    let ollama = dir.join("sage").join("ollama").join("lib").join("ollama");
+    std::fs::create_dir_all(&ollama).expect("ollama dir");
+    let bundled = write_executable(&ollama.join("llama-server"), FAKE_ENGINE);
+    for variant in ["cuda_v12", "cuda_v13"] {
+        std::fs::create_dir_all(ollama.join(variant)).expect("variant dir");
+        std::fs::write(ollama.join(variant).join("libggml-cuda.so"), b"so").expect("backend so");
+    }
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &record_engine);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+    let engine_env = dir.join("engine-env");
+
+    let mut jack = base_command(&dir, &jack, &node, &record_engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_ENGINE_ENV", &engine_env)
+        .env("RERANK_TEST_MANAGED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_jack_record(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("engine").and_then(serde_json::Value::as_str),
+        Some("cuda_v12"),
+        "the MX130 is compute 5.0, so CUDA 12 is the bundled runner; jack.err:\n{log}\n{snap:#}"
+    );
+    assert_eq!(
+        rerank.get("tier").and_then(serde_json::Value::as_str),
+        Some("gpu")
+    );
+
+    assert!(bundled.is_file(), "the bundled engine must exist");
+    let launched = std::fs::read_to_string(&argv).expect("engine argv");
+    assert!(launched.contains("-ngl 99"), "{launched}");
+    let engine_env = std::fs::read_to_string(&engine_env).expect("engine env");
+    let expected_backend = ollama.join("cuda_v12").join("libggml-cuda.so");
+    assert!(
+        engine_env.contains(&format!("GGML_BACKEND_PATH={}", expected_backend.display())),
+        "the bundled CUDA backend must be selected; env:\n{engine_env}"
+    );
+    assert!(
+        engine_env.contains("LD_LIBRARY_PATH=") && engine_env.contains("cuda_v12"),
+        "the CUDA backend dir must be on LD_LIBRARY_PATH; env:\n{engine_env}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wait for a line to appear in the child's captured stderr, then return the whole log.
+fn wait_for_log_line(path: &Path, needle: &str, jack: &mut std::process::Child) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        if log.contains(needle) {
+            return log;
+        }
+        if Instant::now() >= deadline {
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!("{needle:?} never appeared; jack.err:\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

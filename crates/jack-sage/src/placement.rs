@@ -457,6 +457,34 @@ impl Plan {
         }
     }
 
+    /// The operator's engine-library override (`OLLAMA_LLM_LIBRARY`), if any. It selects the
+    /// runner for EVERY engine Jack launches through Ollama's bundled runtime — the judge and,
+    /// since #505, the reranker — so the reranker inherits the same "bypass autodetection" knob.
+    #[must_use]
+    pub fn runner_library(&self) -> Option<&str> {
+        self.overrides.judge_library()
+    }
+
+    /// The CUDA runner variant the **reranker** should use, or `None` when it is not placed on a
+    /// CUDA device (Vulkan/Metal keeps its record engine and an unverified/CPU plan starts no
+    /// Jack-owned server at all).
+    ///
+    /// This is the input to [`crate::rerank_server::RerankLocation::choose_engine`]: the engine
+    /// choice belongs to the runtime, which knows whether Ollama's bundled runtime is installed;
+    /// this only says which variant the device needs (`cuda_v12` below compute capability 7.5,
+    /// `cuda_v13` above it).
+    #[must_use]
+    pub fn rerank_cuda_library(&self) -> Option<&'static str> {
+        let placement = self.placement(ModelKind::Rerank)?;
+        if placement.effective != Target::Gpu {
+            return None;
+        }
+        let device = placement
+            .device
+            .and_then(|index| self.devices.iter().find(|d| d.index == index));
+        device.and_then(gpu_library_for)
+    }
+
     /// One `--debug` line per placed model, naming its device and requested vs effective target.
     #[must_use]
     pub fn debug_lines(&self) -> Vec<String> {
@@ -1160,6 +1188,33 @@ mod tests {
         assert_eq!(placement.device, Some(0));
         assert_eq!(placement.vram_mib, RERANK_VRAM_MIB);
         assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
+        assert_eq!(
+            plan.rerank_cuda_library(),
+            Some(OLLAMA_GPU_LIBRARY_PRE_TURING),
+            "the measured MX130 is compute 5.0, so the reranker's bundled engine is cuda_v12"
+        );
+    }
+
+    /// A Vulkan device yields NO CUDA runner: the runtime keeps the record's Vulkan engine. The
+    /// variant rule must never pin a CUDA name on a backend that cannot load it.
+    #[test]
+    fn a_vulkan_device_yields_no_cuda_runner_for_the_reranker() {
+        let vulkan = GpuDevice {
+            index: 0,
+            name: "AMD Radeon RX 6600".to_string(),
+            backend: Backend::Vulkan,
+            total_mib: 4096,
+            free_mib: 4096,
+            compute: None,
+        };
+        let plan = plan(
+            &[ModelKind::Rerank.request()],
+            &[vulkan],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Gpu);
+        assert_eq!(plan.rerank_cuda_library(), None);
     }
 
     /// Every model gets exactly one `--debug` line naming its device and requested/effective

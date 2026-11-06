@@ -65,14 +65,15 @@ written by `install.sh` with the same verified engines as the embedder; no new p
 | step | what Jack does |
 |---|---|
 | fit | includes the reranker in the same ascending-VRAM plan as the judge and the embedder. No record ⇒ the request is `gpu_capable: false` and the plan says CPU. No inventory ⇒ `Unverified`, and Jack does **not** start a GPU reranker. |
-| start | `llama-server --embedding --pooling rank --rerank -ngl 99 -c 2048 --host 127.0.0.1 --port <dynamic>`, with the pinned reranker GGUF. The port is chosen at start (`0`-bind), recorded in the sentinel, and **never 8082**. Readiness is a real two-document `/v1/rerank` ranking probe; the child is killed and reaped if it fails. |
-| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). On a **fresh** node this is sufficient: nothing writes `reranker_managed=1` except `POST …/setup/start`, which the unmanaged path must never call. On a node that already stores the managed preference, the supported headless clear is a **node-operator** save (`isCEREBRUMOperatorRequest`): `X-Agent-ID` must equal the node's own `NodeOperatorAgentID` — the CEREBRUM Root key at `<SAGE_HOME>/agent.key` — with a valid SAGE signature. The body is `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`; it probes the URL (2-doc rerank, 6 s), writes `reranker_managed=0`, and stops the managed sidecar. Jack's **companion** key is an ordinary agent and is refused 403, so it is never used as a fallback. |
-| verify | the node's own reports, never the fact that Jack posted: `/v1/dashboard/health` → `embedder.reranker.enabled` with the label, and `/v1/dashboard/reranker/setup/status` → `running && !managed && url == ours`. |
+| start | `llama-server --embedding --pooling rank --rerank -ngl 99 -c 2048 --host 127.0.0.1 --port <dynamic>`, with the pinned reranker GGUF. **Engine order:** on a device the fit placed as CUDA, Ollama's bundled `<SAGE_HOME>/ollama/lib/ollama/llama-server` with that backend's environment (`LD_LIBRARY_PATH=<variant>:<dir>`, `GGML_BACKEND_PATH=<variant>/libggml-cuda.so`, the same shape `placement::list_devices_command` uses); otherwise the install record's Vulkan/Metal prebuilt; CPU last. An operator's `OLLAMA_LLM_LIBRARY` wins (`cpu`, or an explicit `cuda_v*` runner). Measured by the operator on the MX130: the bundled CUDA engine ~750 ms warm for the 10-document shape vs 2,556 ms on the Vulkan engine (over the 2000 ms budget) — the reason for the preference. The port is chosen at start (`0`-bind), recorded in the sentinel, and **never 8082**. Readiness is a real two-document `/v1/rerank` ranking probe; the child is killed and reaped if it fails. |
+| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). On a **fresh** node this is sufficient and NO HTTP write may happen: SAGE adopts the env at boot, nothing writes `reranker_managed=1` except `POST …/setup/start` (which the unmanaged path must never call), and the effective settings route already names our endpoint. The save is posted **only** when that effective config reports a genuinely stale preference (a different URL, or the reranker OFF). On such a node the supported headless clear is a **node-operator** save (`isCEREBRUMOperatorRequest`): `X-Agent-ID` must equal the node's own `NodeOperatorAgentID` — the CEREBRUM Root key at `<SAGE_HOME>/agent.key` — with a valid SAGE signature. The body is `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`; it probes the URL (2-doc rerank, 6 s), writes `reranker_managed=0`, and stops the managed sidecar. Jack's **companion** key is an ordinary agent and is refused 403, so it is never used as a fallback. |
+| verify | the node's **effective** configuration, never the fact that Jack posted: `GET /v1/dashboard/settings/reranker` → `enabled && url == ours` (`web/handler_reranker.go`; it reports the live `store.RerankerInfo()` = the attached `embedding.HTTPReranker` with persisted prefs applied, i.e. what hybrid recall calls). `/v1/dashboard/health` → `embedder.reranker.enabled` with our distinct label is the fallback for a build without the settings route. `setup/status` is **not** a confirmation surface: it describes only the MANAGED `rerankd` sidecar (`web/reranker_setup_handler.go`), so on a fresh node that adopted `SAGE_RERANK_*` at boot it says `running=false, url=""`. |
 | stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
 
 Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure ⇒
-SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose report
-still says OFF/managed, ⇒ `Fallback`: Jack stops its server and returns to the managed sidecar. If
+SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose
+effective settings still name another endpoint (or report OFF), ⇒ `Fallback`: Jack stops its
+server and returns to the managed sidecar. If
 the save is accepted but the node's report cannot be read, Jack leaves its server up and reports
 `UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. A home with
 no node-operator key (only the companion) is reported rather than faked, and falls back. The recall
@@ -244,6 +245,18 @@ class of device (an even longer document set; #436 note 24242).
 
 Still open:
 
+- **Operator-measured, NOT this branch's (engine preference).** The isolated MX130 run measured the
+  prebuilt Vulkan b11510 engine at cold readiness **4,318 ms** and warm 10-doc **2,556 ms** (over
+  `SAGE_RERANK_TIMEOUT_MS=2000`), while Ollama's bundled `llama-server` with `cuda_v12` did
+  **~750 ms warm** for the same 10 documents on the same card. This branch therefore prefers the
+  bundled CUDA engine when the fit places the reranker on a CUDA device. UNMEASURED here: that the
+  Jack-launched bundled engine passes SAGE's verify and lands a real recall under budget on the
+  laptop — the operator's rerun is the witness.
+- **Operator-measured, NOT this branch's (confirmation).** The isolated node's `sage-gui.log`
+  carries `hybrid recall reranker enabled … url=http://127.0.0.1:42165` with **no** `setup/start`
+  call, yet the old `setup/status` check saw no reranker and fired a needless node-operator save.
+  The effective settings route is now the witness; the fresh/stale/refused arms are tested against
+  stand-ins, not the laptop.
 - **RESOLVED in the pin bump:** SAGE **v11.25.1** (PR #528) sizes the pool from the caller's
   `top_k × oversample` and honours `SAGE_RERANK_MAX_CANDIDATES`. The pool-cap handoff is closed for
   this node version; the earlier 100-document measurement stays as the evidence that motivated it.

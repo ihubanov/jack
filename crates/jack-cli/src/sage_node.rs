@@ -93,7 +93,7 @@ use jack_sage::placement::{
 };
 use jack_sage::rerank_server::{
     post_reranker_settings, HttpRerankProbe, LocalRerankServer, RerankLocation, RerankProbe,
-    JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT, SIDECAR_LOG, STARTUP_TIMEOUT,
+    JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -393,10 +393,12 @@ fn judge_placement_description(judge_library: Option<&str>) -> String {
 /// The node's own report of its managed reranker
 /// (`GET /v1/dashboard/reranker/setup/status`, `web/reranker_setup_handler.go`).
 ///
-/// `running` is the node's REAL rerank probe of its configured endpoint (loopback 8082 by default,
-/// or Jack's dynamic port when the manual save applies), not a pid: SAGE adopts a sidecar orphaned
-/// by a node restart, so a pid check would be wrong across boots. `managed` is the stored
-/// `reranker_managed` preference — `true` means SAGE brings its CPU sidecar back at the next boot.
+/// `running` is the node's real rerank probe of the MANAGED `rerankd` sidecar (`h.Rerankd`), not
+/// a pid: SAGE adopts a sidecar orphaned by a node restart, so a pid check would be wrong across
+/// boots. `url` is that sidecar's URL (empty when it never started; its default is 8082).
+/// `managed` is the stored `reranker_managed` preference — `true` means SAGE brings its CPU
+/// sidecar back at the next boot. This surface says NOTHING about an env-adopted manual endpoint;
+/// [`RerankSettings`] is the effective-config witness (#505 defect 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RerankSetup {
     available: bool,
@@ -426,6 +428,33 @@ impl RerankSetup {
         } else {
             self.model.clone()
         }
+    }
+}
+
+/// The node's **effective** reranker configuration — the surface SAGE's hybrid recall actually
+/// uses (`GET /v1/dashboard/settings/reranker`, `web/handler_reranker.go`).
+///
+/// `handleGetReranker` starts from `store.RerankerInfo()`, which returns the LIVE attached
+/// `embedding.HTTPReranker`'s model + URL (`internal/store/sqlite.go`), then applies any persisted
+/// `reranker_*` preferences on top — the same order the boot path uses (`cmd/sage-gui/node.go`:
+/// env first, saved preferences override). That is exactly the reranker object `SearchHybrid`
+/// calls, so it reflects an env-adopted endpoint even though the MANAGED sidecar never started.
+///
+/// `setup/status` is NOT this surface: it reports the managed `rerankd` process (`running` is a
+/// probe of `h.Rerankd.URL()`) and the stored `reranker_managed` flag, so on a fresh node that
+/// adopted `SAGE_RERANK_*` at boot it says `running=false, url=""` and has no idea what the live
+/// reranker is (`web/reranker_setup_handler.go`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RerankSettings {
+    enabled: bool,
+    url: String,
+}
+
+impl RerankSettings {
+    /// Whether this is Jack's endpoint. Trailing slashes are not significant; SAGE stores and
+    /// echoes the URL verbatim (`handleSaveReranker` only trims spaces).
+    fn is_endpoint(&self, target: &RerankTarget) -> bool {
+        self.enabled && self.url.trim_end_matches('/') == target.url.trim_end_matches('/')
     }
 }
 
@@ -3019,9 +3048,26 @@ fn start_planned_rerank(
     let log = home.join(JACK_SIDECAR_LOG);
     match (target, location) {
         (Target::Gpu, Ok(location)) => {
+            // #505 defect 2: prefer Ollama's bundled engine with its CUDA backend when the fit
+            // placed the reranker on a CUDA device; the record's Vulkan engine is the fallback and
+            // CPU the last resort. The operator's OLLAMA_LLM_LIBRARY override wins inside
+            // `choose_engine`.
+            let location = location.with_ollama_dir(home);
+            let cuda_variant = plan.rerank_cuda_library();
+            let override_library = plan.runner_library();
+            if let Some(variant) = cuda_variant {
+                jack_provider::debug::log(&format!(
+                    "jack-rerank: CUDA device placed the reranker; engine preference {} -> \
+                     Vulkan fallback -> CPU (override {})",
+                    variant,
+                    override_library.unwrap_or("none")
+                ));
+            }
             match LocalRerankServer::start_tier(
                 &location,
                 EmbedTier::Gpu,
+                cuda_variant,
+                override_library,
                 &HttpRerankProbe,
                 STARTUP_TIMEOUT,
                 &log,
@@ -3029,9 +3075,12 @@ fn start_planned_rerank(
                 Ok(server) => {
                     let budget = rerank_budget_ms();
                     let line = format!(
-                        "jack: GPU reranker (model {}) on dynamic port {} — {}; {}; log {}",
+                        "jack: GPU reranker (model {}) on dynamic port {} [engine {}, tier {}] — \
+                         {}; {}; log {}",
                         server.model(),
                         server.port(),
+                        server.engine(),
+                        server.tier(),
                         server.report(),
                         jack_sage::rerank_server::warm_budget_line(
                             server.warm().as_millis(),
@@ -3134,6 +3183,7 @@ fn record_jack_rerank(home: &Path, server: &LocalRerankServer, verified: bool) {
         home,
         serde_json::json!({
             "tier": server.tier(),
+            "engine": server.engine(),
             "owner": "jack",
             "url": server.url(),
             "port": server.port(),
@@ -3149,24 +3199,24 @@ fn record_jack_rerank(home: &Path, server: &LocalRerankServer, verified: bool) {
     );
 }
 
-/// Did the node's own reports confirm it serves Jack's endpoint? Two independent witnesses:
+/// Did the node's own reports confirm it serves Jack's endpoint?
 ///
-/// * `/v1/dashboard/health` → `embedder.reranker.enabled` with our model label;
-/// * `/v1/dashboard/reranker/setup/status` → `running && !managed && url == ours` (the `managed`
-///   flag IS the stored `reranker_managed` preference, so `false` is the save's read-back).
+/// The authoritative witness is the node's **effective** reranker configuration
+/// ([`read_rerank_settings`]): the live attached reranker with persisted preferences applied, i.e.
+/// the object SAGE's hybrid recall actually calls. On a fresh node SAGE adopts the `SAGE_RERANK_*`
+/// env at boot (`cmd/sage-gui/node.go` `ResolveRerankerConfig` → `SetReranker`), so the settings
+/// route already names our URL and no write is needed. `setup/status` is deliberately NOT used:
+/// it describes only the MANAGED `rerankd` sidecar and reports `running=false, url=""` on that
+/// same node (`web/reranker_setup_handler.go`), which is the false negative this check fixes.
+///
+/// `/v1/dashboard/health` remains the fallback for a build without the settings route. It reports
+/// `embedder.reranker {enabled, model}` from the same live store state and Jack's model label is
+/// distinct from SAGE's managed display name, so `enabled` with our label is evidence the env was
+/// adopted — weaker than the URL match (no URL on the public route), never the first witness.
 fn jack_rerank_confirmed(addr: &str, target: &RerankTarget) -> bool {
-    // The setup status is the authoritative witness because `managed` IS the stored
-    // `reranker_managed` preference and `url` is the configured endpoint. `/health` alone cannot
-    // distinguish the two servers: SAGE's managed display name and Jack's label are the same
-    // model string, so "enabled with that model" is also true of the managed 8082 sidecar.
-    if let Ok(setup) = read_rerank_setup(addr) {
-        return setup.available
-            && setup.running
-            && !setup.managed
-            && setup.base_url() == target.url;
+    if let Ok(settings) = read_rerank_settings(addr) {
+        return settings.is_endpoint(target);
     }
-    // A build without the status route can only be read through `/health`; that is weak (see
-    // above), so it is the last resort rather than the first witness.
     matches!(
         read_node_rerank(addr),
         NodeRerankRead::Reported(node) if node.enabled && node.model == target.model
@@ -3195,8 +3245,8 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
         return JackRerankVerdict::Confirmed;
     }
     rerank_line(format!(
-        "Jack: the node does not yet report Jack's reranker at {} — a stored managed preference \
-         overrides SAGE_RERANK_*; writing the node-operator save",
+        "Jack: the node's effective reranker settings do not name Jack's endpoint at {} — a stored \
+         preference overrides SAGE_RERANK_*; writing the node-operator save",
         target.url
     ));
     // The route's check is `isCEREBRUMOperatorRequest`: X-Agent-ID must be the node's own
@@ -3259,6 +3309,33 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
         return JackRerankVerdict::Confirmed;
     }
     // Diagnose the disagreement so the fallback decision is argued from a report, not a guess.
+    // The effective settings are the surface the save is supposed to change, so a still-stale URL
+    // or an OFF reranker here is a demonstrated fallback, not an ambiguous read.
+    if let Ok(settings) = read_rerank_settings(addr) {
+        if !settings.enabled {
+            report_jack_reconcile(
+                home,
+                "the node's effective settings report the reranker OFF after the manual save — \
+                 stopping Jack's server and returning to the managed sidecar",
+            );
+            return JackRerankVerdict::Fallback;
+        }
+        if !settings.is_endpoint(target) {
+            report_jack_reconcile(
+                home,
+                &format!(
+                    "the node's effective settings still name {} after the manual save — \
+                     stopping Jack's server and returning to the managed sidecar",
+                    if settings.url.trim().is_empty() {
+                        "(no endpoint)".to_string()
+                    } else {
+                        settings.url.clone()
+                    }
+                ),
+            );
+            return JackRerankVerdict::Fallback;
+        }
+    }
     let setup = read_rerank_setup(addr).ok();
     match read_node_rerank(addr) {
         NodeRerankRead::Reported(node) if !node.enabled => {
@@ -3641,6 +3718,38 @@ fn parse_rerank_setup(body: &[u8]) -> Result<RerankSetup, String> {
             .get("managed")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+    })
+}
+
+/// Read the node's EFFECTIVE reranker configuration (`GET /v1/dashboard/settings/reranker`).
+///
+/// This is the confirmation surface, not `setup/status`: the route reports the live attached
+/// reranker (`store.RerankerInfo()` → `embedding.HTTPReranker.Model()/URL()`) with persisted
+/// preferences applied — the exact object hybrid recall reorders with — so an env-adopted node
+/// answers with our `SAGE_RERANK_URL` even though its managed sidecar never ran.
+///
+/// The route is in the dashboard's authenticated group but is NOT operator-gated
+/// (`web/handler.go` registers it without `cerebrumOperatorGate`), so the same-origin loopback
+/// shape `http_request_operator` already uses for `setup/status` is sufficient when encryption is
+/// off. A non-200 is a named reason, never "unconfirmed by assumption".
+fn read_rerank_settings(addr: &str) -> Result<RerankSettings, String> {
+    let (status, body) =
+        http_request_operator(addr, "GET", SETTINGS_PATH, &[], RERANK_STATUS_TIMEOUT)?;
+    if status != 200 {
+        return Err(operator_refusal(status, "the node's reranker settings"));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("the node's reranker settings were not JSON: {e}"))?;
+    Ok(RerankSettings {
+        enabled: v
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        url: v
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -6221,7 +6330,7 @@ mod tests {
         std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
         let operator = id_of(&[3u8; 32]);
         let (addr, enabled, requests) =
-            rerank_node_stub(&target, true, Some(operator.clone()), false);
+            rerank_node_stub(&target, true, Some(operator.clone()), false, false);
         assert_eq!(
             reconcile_jack_rerank(&home, &addr, &target),
             JackRerankVerdict::Confirmed
@@ -6242,6 +6351,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// #505 defect 1: a FRESH node adopted `SAGE_RERANK_*` at boot, so its `setup/status` is
+    /// stale/empty (`running=false, url=""`, the managed sidecar never started) while the
+    /// EFFECTIVE settings route already names our endpoint. The old check read only the stale
+    /// status and fired a needless node-operator save; the effective surface must win and the
+    /// save must not be posted at all.
+    #[test]
+    fn a_fresh_env_adopted_node_confirms_from_the_effective_settings_without_a_save() {
+        let target = rerank_target();
+        let home = temp_home("rerank-fresh-effective");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, _applied, requests) =
+            rerank_node_stub(&target, true, Some(operator), false, true);
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Confirmed
+        );
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|line| line == "GET settings"),
+            "the effective settings surface must be read: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|line| line.starts_with("settings ")),
+            "a fresh env-adopted node must NEVER receive the node-operator save: {requests:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A home with no node-operator key: Jack holds only its companion identity, which the route
     /// rejects. Do not fake it and do not post — fall back loudly so the caller stops Jack's server
     /// (no dead endpoint).
@@ -6251,7 +6389,7 @@ mod tests {
         let home = temp_home("rerank-no-operator");
         std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
         std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
-        let (addr, enabled, requests) = rerank_node_stub(&target, true, None, false);
+        let (addr, enabled, requests) = rerank_node_stub(&target, true, None, false, false);
         std::fs::write(
             home.join("jack-node.json"),
             serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
@@ -6286,7 +6424,8 @@ mod tests {
         let home = temp_home("rerank-fallback");
         std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
         let operator = id_of(&[3u8; 32]);
-        let (addr, enabled, requests) = rerank_node_stub(&target, true, Some(operator), true);
+        let (addr, enabled, requests) =
+            rerank_node_stub(&target, true, Some(operator), true, false);
         std::fs::write(
             home.join("jack-node.json"),
             serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
@@ -6351,18 +6490,25 @@ mod tests {
         }
     }
 
-    /// A minimal node answering the three routes the reconcile reads/writes. State starts MANAGED.
+    /// A minimal node answering the routes the reconcile reads/writes. State starts MANAGED,
+    /// unless `fresh_env` models a node whose boot adopted `SAGE_RERANK_*`: its setup/status is
+    /// then STALE/EMPTY (`running=false, url=""` — the managed sidecar never started) while its
+    /// effective settings already name our endpoint, exactly the false negative that fired a
+    /// needless save before this fix.
     ///
-    /// The settings route models the node's real gate (`isCEREBRUMOperatorRequest`): the save is
-    /// accepted only when `expected_operator` is present, `X-Agent-Id` equals it, and all four
-    /// signature headers are present. `refuse_save` makes it answer 403 even then. `apply_save`
-    /// models a node that honours an accepted save; `false` models one that accepts but ignores it.
-    /// Captured request lines are returned so the identity is asserted from the wire, not inferred.
+    /// `GET /v1/dashboard/settings/reranker` is the EFFECTIVE surface and is NOT operator-gated
+    /// (`web/handler.go`), so it answers the browser-shaped read; `POST` models the real gate
+    /// (`isCEREBRUMOperatorRequest`): accepted only when `expected_operator` is present,
+    /// `X-Agent-Id` equals it, and all four signature headers are present. `refuse_save` answers
+    /// 403 even then. `apply_save` models a node that honours an accepted save; `false` models one
+    /// that accepts but ignores it. Captured request lines are returned so the surface and the
+    /// identity are asserted from the wire, not inferred.
     fn rerank_node_stub(
         target: &RerankTarget,
         apply_save: bool,
         expected_operator: Option<String>,
         refuse_save: bool,
+        fresh_env: bool,
     ) -> (
         String,
         std::sync::Arc<AtomicBool>,
@@ -6371,7 +6517,7 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stand-in node");
         let addr = listener.local_addr().unwrap();
-        let enabled = std::sync::Arc::new(AtomicBool::new(false));
+        let enabled = std::sync::Arc::new(AtomicBool::new(fresh_env));
         let flag = enabled.clone();
         let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -6411,11 +6557,9 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&raw).into_owned();
                 let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-                let path = head
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
+                let request_line = head.lines().next().unwrap_or_default();
+                let method = request_line.split_whitespace().next().unwrap_or("GET");
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/");
                 let header = |name: &str| {
                     head.lines().skip(1).find_map(|line| {
                         let (k, v) = line.split_once(':')?;
@@ -6424,32 +6568,78 @@ mod tests {
                             .then(|| v.trim().to_string())
                     })
                 };
-                let (status, reply) = match path {
-                    "/v1/dashboard/health" => (
-                        200,
-                        serde_json::json!({
-                            "embedder": { "reranker": {
-                                "enabled": flag.load(Ordering::SeqCst),
-                                "model": model.clone(),
-                            }}
-                        })
-                        .to_string(),
-                    ),
-                    "/v1/dashboard/reranker/setup/status" => {
-                        let on = flag.load(Ordering::SeqCst);
+                let (status, reply) = match (path, method) {
+                    ("/v1/dashboard/health", _) => {
+                        let on = fresh_env || flag.load(Ordering::SeqCst);
                         (
                             200,
                             serde_json::json!({
-                                "available": true,
-                                "running": true,
-                                "managed": !on,
-                                "url": if on { url.clone() } else { format!("http://127.0.0.1:{MANAGED_PORT}") },
-                                "model_name": model.clone(),
+                                "embedder": { "reranker": {
+                                    "enabled": on,
+                                    "model": model.clone(),
+                                }}
                             })
                             .to_string(),
                         )
                     }
-                    "/v1/dashboard/settings/reranker" => {
+                    ("/v1/dashboard/reranker/setup/status", _) => {
+                        let on = flag.load(Ordering::SeqCst);
+                        if fresh_env {
+                            // The MANAGED sidecar never started: stale/empty status while the
+                            // effective (settings) surface already names our endpoint.
+                            (
+                                200,
+                                serde_json::json!({
+                                    "available": true,
+                                    "running": false,
+                                    "managed": false,
+                                    "url": "",
+                                    "model_name": MANAGED_MODEL,
+                                    "engine_installed": true,
+                                    "install_supported": true,
+                                    "model_ready": true,
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "available": true,
+                                    "running": true,
+                                    "managed": !on,
+                                    "url": if on { url.clone() } else { format!("http://127.0.0.1:{MANAGED_PORT}") },
+                                    "model_name": model.clone(),
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("/v1/dashboard/settings/reranker", "GET") => {
+                        requests.lock().unwrap().push("GET settings".to_string());
+                        // The EFFECTIVE surface: the live attached reranker with prefs applied.
+                        // A fresh env-adopted node is ours from boot; a stored preference that
+                        // the save has not cleared still names the managed sidecar.
+                        let endpoint = if fresh_env || flag.load(Ordering::SeqCst) {
+                            (url.clone(), model.clone())
+                        } else {
+                            (
+                                format!("http://127.0.0.1:{MANAGED_PORT}"),
+                                MANAGED_MODEL.to_string(),
+                            )
+                        };
+                        (
+                            200,
+                            serde_json::json!({
+                                "enabled": true,
+                                "url": endpoint.0,
+                                "model": endpoint.1,
+                                "kind": "llamacpp",
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("/v1/dashboard/settings/reranker", _) => {
                         let agent = header("X-Agent-Id").unwrap_or_default();
                         let signed = ["X-Nonce", "X-Timestamp", "X-Signature"]
                             .iter()
