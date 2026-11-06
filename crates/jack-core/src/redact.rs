@@ -374,40 +374,84 @@ fn scrub_assignments(s: &str) -> String {
     out
 }
 
-/// netrc is whitespace-separated: `password <value>`. The keyword must be at a word start and the
-/// value is the next non-whitespace run.
+/// netrc is a whitespace-separated token stream: an entry opens with `machine <name>` (or a
+/// bare `default`) and `login`/`account`/`password` are its attributes. Only a `password`
+/// inside such an entry has its value masked, so ordinary prose that merely uses the word
+/// keeps its meaning.
 fn scrub_netrc_password(s: &str) -> String {
+    // #500: the keyword alone was treated as a netrc line, so any word after it was masked —
+    // `the account password rotates monthly` lost `rotates`. netrc is a whitespace-separated
+    // token stream where an ENTRY opens with `machine <name>` (or a bare `default`) and the
+    // attributes `login`/`account`/`password` belong to it. So the value is masked only while
+    // an entry is open, and the entry closes on the first token that is not a netrc keyword —
+    // which is what stops one stray `machine` in prose from masking the rest of a sentence.
+    // `password=value` and `password: value` are not this rule's job: `scrub_kv` owns the
+    // `key=value` form and still runs, so narrowing here does not drop that coverage.
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
-    let keyword = "password";
     let mut out = String::with_capacity(s.len());
     let mut cursor = 0;
-    let mut search = 0;
-    while let Some(rel) = lower[search..].find(keyword) {
-        let kstart = search + rel;
-        let after_key = kstart + keyword.len();
-        if !at_word_boundary(bytes, kstart) {
-            search = after_key;
-            continue;
+    // An entry is open after `machine`/`default`. `pending` is the next token's meaning:
+    // `Secret` = mask it, `Value` = it is a name we keep, `None` = read it as a keyword.
+    enum Pending {
+        None,
+        Secret,
+        Value,
+    }
+    let mut in_entry = false;
+    let mut pending = Pending::None;
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
         }
-        let mut p = after_key;
-        if p >= bytes.len() || (bytes[p] != b' ' && bytes[p] != b'\t') {
-            search = after_key;
-            continue;
+        if i >= bytes.len() {
+            break;
         }
-        p = skip_spaces(bytes, p);
-        let value_start = p;
-        while p < bytes.len() && !matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
+        let tok_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
         }
-        let value_end = p;
-        let value = &s[value_start..value_end];
-        if value_end > value_start && value != MASK {
-            out.push_str(&s[cursor..value_start]);
-            out.push_str(MASK);
-            cursor = value_end;
+        let tok_end = i;
+        // Both offsets sit on whitespace boundaries, and `to_ascii_lowercase` preserves byte
+        // length, so these slices are always on char boundaries.
+        let tok = &lower[tok_start..tok_end];
+        match pending {
+            Pending::Secret => {
+                pending = Pending::None;
+                if tok != MASK {
+                    out.push_str(&s[cursor..tok_start]);
+                    out.push_str(MASK);
+                    cursor = tok_end;
+                }
+            }
+            Pending::Value => pending = Pending::None,
+            Pending::None => match tok {
+                "machine" => {
+                    in_entry = true;
+                    pending = Pending::Value;
+                }
+                // `default` takes no name of its own; its attributes follow directly.
+                "default" => {
+                    in_entry = true;
+                    pending = Pending::None;
+                }
+                "login" | "account" => {
+                    if in_entry {
+                        pending = Pending::Value;
+                    }
+                }
+                "password" => {
+                    pending = if in_entry {
+                        Pending::Secret
+                    } else {
+                        Pending::None
+                    };
+                }
+                // Not a netrc keyword: the entry (if any) ends here.
+                _ => in_entry = false,
+            },
         }
-        search = value_end.max(after_key);
     }
     out.push_str(&s[cursor..]);
     out
@@ -469,9 +513,104 @@ mod tests {
 
     #[test]
     fn netrc_password_is_masked() {
-        let out = redact_secrets("machine gl login me password s3cretpass\n");
+        let out = redact_secrets("machine gl login me password s3cretpass");
         assert!(!out.contains("s3cretpass"), "{out:?}");
-        assert!(out.contains(&format!("password {MASK}")), "{out:?}");
+        assert_eq!(
+            out,
+            format!("machine gl login me password {MASK}"),
+            "{out:?}"
+        );
+        // The machine name and the login are not secrets and survive.
+        assert!(out.contains("machine gl login me"), "{out:?}");
+    }
+
+    // #500: ordinary prose that merely uses the word must keep every word. Before the netrc rule was
+    // restricted to a real entry, `rotates` was replaced by the mask and the stored fact became
+    // unreadable — the exact sentence from the issue.
+    #[test]
+    fn prose_after_the_word_password_is_not_masked() {
+        for text in [
+            "The demo account password rotates on the fifteenth of each month.",
+            "the password stored in the vault",
+            "reset the password monthly",
+            "ask the user for their password politely",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "prose must be untouched: {text:?}"
+            );
+        }
+    }
+
+    // A prose sentence that happens to contain a netrc keyword as an ordinary word must not turn the
+    // following words into secrets. The entry closes on the first non-keyword token.
+    #[test]
+    fn a_stray_netrc_word_in_prose_does_not_mask_the_sentence() {
+        for text in [
+            "The machine learning model stores the password safely.",
+            "Our login flow asks for the password once.",
+            "The account settings page shows the password field.",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "prose must be untouched: {text:?}"
+            );
+        }
+    }
+
+    // Every real netrc spelling still masks: `machine`/`default`, with and without a login, tab
+    // separated, case insensitive, and a second entry after the first.
+    #[test]
+    fn real_netrc_lines_are_still_masked() {
+        let cases = [
+            (
+                "machine example.com login alice password s3cretpass",
+                "machine example.com login alice",
+            ),
+            (
+                "machine api.example.com password tok3nvalue",
+                "machine api.example.com",
+            ),
+            ("default login bob password hunter2pw", "default login bob"),
+            ("machine gl\tlogin me\tpassword tabbed4secret", "machine gl"),
+            (
+                "Machine GL Login ME Password MixedCase9",
+                "Machine GL Login ME",
+            ),
+            (
+                "machine one login a password p1vALUE machine two login b password p2vALUE",
+                "machine two login b",
+            ),
+        ];
+        for (raw, kept) in cases {
+            let out = redact_secrets(raw);
+            assert!(
+                out.contains(kept),
+                "kept part missing from {out:?} (input {raw:?})"
+            );
+            for secret in [
+                "s3cretpass",
+                "tok3nvalue",
+                "hunter2pw",
+                "tabbed4secret",
+                "MixedCase9",
+                "p1vALUE",
+                "p2vALUE",
+            ] {
+                assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+            }
+        }
+    }
+
+    // Re-running the redactor over already-masked text must not change it again (idempotence), or a
+    // stored record would keep mutating on every round trip.
+    #[test]
+    fn netrc_masking_is_idempotent() {
+        let once = redact_secrets("machine gl login me password s3cretpass");
+        let twice = redact_secrets(&once);
+        assert_eq!(once, twice, "second pass changed the text");
     }
 
     #[test]
