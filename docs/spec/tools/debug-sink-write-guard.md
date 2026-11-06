@@ -19,7 +19,7 @@ Two independent halves answer that, because either alone can be dodged:
 | Half | What it does | Where |
 |---|---|---|
 | **Refusal** | `Write`, `Edit` and `Bash` refuse to write into the sink | `crates/jack-tools/src/debug_sink.rs`, called from `write.rs`, `edit.rs`, `bash.rs` |
-| **Sequence** | every sink line carries a per-file monotonic number, so a rewrite is visible after the fact | `crates/jack-cli/src/debug.rs` (`[DEBUG] [#n]`), `crates/jack-dynmem/src/debug.rs` (`seq=<n>`) |
+| **Sequence** | every sink line carries a per-file monotonic number, so a rewrite is visible after the fact | `crates/jack-cli/src/debug.rs` (`[DEBUG] [#n]`), `crates/jack-dynmem/src/debug.rs` (trailing `seq=<n>`) |
 
 The refusal is the *prevention*; the sequence number is the *detection* that survives any route the
 refusal does not cover (§4). Neither is a security boundary — see §5.
@@ -105,9 +105,14 @@ Every sink line carries a **per-file, 1-based, monotonic** number:
 2026-11-06T11:22:31.901Z [DEBUG] [#2] request built
 
 # crates/jack-dynmem/src/debug.rs — the dynmem tier
-seq=1 [thread] sid=s1 tid=t1 pinned: +"do X"
-seq=2 [dynmem] FOLD #1: sid=s1 …
+[thread] sid=s1 tid=t1 pinned: +"do X" seq=1
+[dynmem] FOLD #1: sid=s1 … seq=2
 ```
+
+The dynmem stamp is **trailing** on purpose: its `[thread] `/`[dynmem] ` prefixes are matched
+positionally elsewhere (`starts_with("[thread]")` in `crates/jack-cli/tests/tui_pty.rs`, and the
+tier's own shape assertions in `crates/jack-dynmem/src/thread.rs`), so a leading token would make
+those selectors match nothing and read as "the tier never logged a turn".
 
 Design decisions, each load-bearing:
 
@@ -122,7 +127,8 @@ Design decisions, each load-bearing:
   observed reference prefix (#165) is unchanged; `tests/cli.rs` pins that prefix and stays green.
 * **In dynmem, `emit` is the single stamping point.** Callers pass whole pre-formatted lines
   (`thread_line`, `fold_line`, …), so stamping there is done exactly once and no call site can
-  double-prefix it. The `[thread] `/`[dynmem] ` prefixes stay where they were.
+  double-prefix it. The number is appended last, so the `[thread] `/`[dynmem] ` prefixes stay where
+  they were.
 * **A poisoned counter lock is recovered, never unwrapped** (`PoisonError::into_inner`). Both sinks
   are fail-open by contract; a panic in a counter would break the one channel that must never
   affect the turn.
