@@ -30,7 +30,7 @@ def rpc(proc, msg):
     return json.loads(line)
 
 
-def capture(version: str) -> dict:
+def capture(version: str):
     cmd = ["npx", "-y", f"@sniffski/squire@{version}"]
     proc = subprocess.Popen(
         cmd,
@@ -71,7 +71,11 @@ def capture(version: str) -> dict:
     tools = (listed.get("result") or {}).get("tools") or []
     if not tools:
         raise SystemExit("tools/list returned no tools — refusing to write an empty manifest")
-    return {"server": {"name": "squire", "version": server_version}, "tools": tools}
+    # Shape must match the checked-in file exactly (`"server": "squire"`), or running this script
+    # rewrites the descriptor metadata and produces a diff that is not the roster. The release is
+    # NOT recorded here: the Squire owner confirms `serverInfo.version` is hardcoded, so it is
+    # evidence only, and the durable record of the version is `squire-last-good.txt`.
+    return {"server": "squire", "tools": tools}, server_version
 
 
 def main() -> int:
@@ -80,18 +84,20 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    doc = capture(args.version)
-    got = doc["server"]["version"]
-    if got != args.version:
+    doc, reported = capture(args.version)
+    if reported != args.version:
+        # Expected rather than alarming: `serverInfo.version` is hardcoded in the package, so it
+        # carries no information about which release npm resolved. Report it, do not gate on it.
         print(
-            f"warning: asked for {args.version}, server reports {got!r}",
+            f"note: asked for {args.version}, server reports {reported!r} "
+            f"(hardcoded upstream — not a mismatch)",
             file=sys.stderr,
         )
     with open(args.out, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
     names = [t.get("name") for t in doc["tools"]]
-    print(f"wrote {len(names)} tools from {got} to {args.out}")
+    print(f"wrote {len(names)} tools for {args.version} to {args.out}")
     return 0
 
 
