@@ -179,13 +179,14 @@ Exposure has two surfaces, both observed:
   (`crates/jack-cli/src/dump.rs`, `dump_skills`). `discover_bundled()` parses each body through the
   same `parse()` as an on-disk `SKILL.md`; `SkillSource::Bundled` is the **lowest** precedence and
   `discover_layers()` starts from it (`crates/jack-skills/src/lib.rs`).
-- **Delivery** — `skills_section()` appends a `## Skills` section naming every discovered skill and
-  carrying its body, and `session_facts::compose()` appends that to the system prompt
-  (`crates/jack-cli/src/skills.rs`, `crates/jack-cli/src/session_facts.rs`). `--dump-system-prompt`
-  prints the same composed bytes a turn sends, so a skill that renders there is a skill the model
-  receives. This is a **deliberate divergence**: the reference delivers a lightweight summary and
-  loads bodies on demand (§4), whereas Jack discloses summary and body up front (documented in
-  `skills.rs`; #187).
+- **Delivery** — `skills_section()` appends a `## Skills` **catalog** naming every discovered skill
+  by name and description only (#502), and `session_facts::compose()` appends that to the system
+  prompt (`crates/jack-cli/src/skills.rs`, `crates/jack-cli/src/session_facts.rs`).
+  `--dump-system-prompt` prints the same composed bytes a turn sends, so a skill that renders there
+  is a skill the model receives. The body is loaded **on demand** by the `Skill` tool, which
+  returns it as the tool result for that turn. This follows the reference's observed progressive
+  disclosure (§1.4 / §4). Before #502 Jack disclosed the body up front — a declared divergence,
+  now removed.
 
 ### 7.2 Per-skill observed behaviour
 
@@ -227,12 +228,16 @@ Six **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, repla
 
 | Fixture | Asserts |
 |---|---|
-| `bundled-board.meta.json` | the delivered system prompt contains `### board (bundled)` and the body's `sage_backlog` |
-| `bundled-team.meta.json` | the delivered system prompt contains `### team (bundled)` and the body's `SendMessage` |
-| `bundled-peers.meta.json` | the delivered system prompt contains `### peers (bundled)` and the body's `messagingSocketPath` |
-| `bundled-review.meta.json` | the delivered system prompt contains `### review (bundled)` and the body's `git diff --cached` target rule |
-| `bundled-security-review.meta.json` | the delivered system prompt contains `### security-review (bundled)` and the body's `parameterised call` fix rule |
+| `bundled-board.meta.json` | the delivered system prompt lists `- board — Track work on Jack's task board` (name + description, no body) |
+| `bundled-team.meta.json` | the delivered system prompt lists `- team — Work as one named session in a team` |
+| `bundled-peers.meta.json` | the delivered system prompt lists `- peers — Talk to the operator's other Jack sessions on this machine` |
+| `bundled-review.meta.json` | the delivered system prompt lists `- review — Review a change` |
+| `bundled-security-review.meta.json` | the delivered system prompt lists `- security-review — Security-review a change for secrets` |
 | `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","peers","review","security-review","team"]` |
+
+The catalog-only shape (#502) is additionally pinned by `crates/jack-cli/tests/skills_502.rs`,
+which asserts a skill body is **absent** from `--dump-system-prompt` and **present** in the result
+of `--invoke-tool Skill`, with a `--debug-file` line naming the invoked skill.
 
 All six run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
 They are **Jack-surface smoke cases**, not reference parity (`source: jack-internal`,
@@ -246,11 +251,14 @@ peer/messaging tests, and the `crates/jack-cli/tests/slash_dispatch.rs` resolver
 
 - **No reference-side capture** of `board`/`team`/`peers` content, and none is claimed: the bodies
   are Jack's own re-authoring, so there is no reference behaviour to parity-check.
-- **Delivery shape is a divergence** (§7.1): Jack sends the full body up front; the reference sends a
-  summary and loads on demand (§4). The fixtures pin Jack's shape, not the reference's.
+- **Delivery shape now matches the observed progressive disclosure** (§7.1, #502): Jack sends the
+  name + description catalog up front and loads a body on demand with the `Skill` tool. Before
+  #502 it sent every body up front — a declared divergence from the reference's summary-then-load
+  shape (§4), now removed.
 - The **content of each skill** is observed by reading the shipped `SKILL.md`; whether a model
   *follows* it is not observable here.
 - `board`'s empty-vs-broken contract is established by the #185 fix and its integration test, not by
   a live SAGE round-trip in this lane.
 - `team`'s `SendMessage` target syntax and `peers`' registry fields are established from the shipped
-  implementations named in §7.2; the conformance cases assert only that the skill text is delivered.
+  implementations named in §7.2; the conformance cases assert only that the skill is listed in the
+  catalog (#502), not that its body reaches a model.

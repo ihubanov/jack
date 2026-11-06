@@ -17,6 +17,7 @@
 //! pages, never from a source tree.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 use std::io::IsTerminal;
@@ -1532,6 +1533,7 @@ async fn run(cli: Cli) -> ExitCode {
             &name,
             cli.input.as_deref(),
             &cli.add_dir,
+            &cli.plugin_dir,
             cli.invoke_tool_commit,
         )
         .await;
@@ -1963,6 +1965,7 @@ async fn invoke_tool(
     name: &str,
     input_json: Option<&str>,
     add_dir: &[PathBuf],
+    plugin_dirs: &[PathBuf],
     commit: bool,
 ) -> ExitCode {
     let input: Value = match input_json {
@@ -1975,6 +1978,7 @@ async fn invoke_tool(
             }
         },
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // The built-ins plus the SAGE model tools (#103) — so `--invoke-tool remember_fact`
     // exercises the observed record surface with no gateway.
     let mut set = jack_tools::default_set();
@@ -1982,6 +1986,12 @@ async fn invoke_tool(
     // tool staged into (`register` would build one nobody else can see).
     let surface = sage::SageSurface::for_session();
     sage::register_with(&mut set, surface.clone());
+    // #502: the same on-demand `Skill` tool a live launch registers, so `--invoke-tool Skill`
+    // exercises the real path (the body comes back in the result) rather than a harness copy.
+    let discovered = Arc::new(skills::discovered(&config_home(), &cwd, plugin_dirs));
+    if !discovered.is_empty() {
+        set.register(Arc::new(skills::SkillTool::new(discovered)));
+    }
     let Some(tool) = set.get(name) else {
         println!(
             "{}",
@@ -1990,7 +2000,6 @@ async fn invoke_tool(
         );
         return ExitCode::from(2);
     };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ctx = ToolContext {
         workspace_root: cwd.clone(),
         cwd,

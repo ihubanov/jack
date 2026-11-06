@@ -1040,7 +1040,8 @@
         "SendMessage",
         "find_tools",
         "remember_fact",
-        "Monitor"
+        "Monitor",
+        "Skill"
       ],
       "entries": [
         {

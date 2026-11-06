@@ -1210,6 +1210,14 @@ async fn prepare(
             monitors.clone(),
         ));
     set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
+    // #502: the `Skill` tool. The prompt carries a catalog of names + descriptions only, so the
+    // model needs a way to load a body on demand. Registered before the final `disallow` below,
+    // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
+    // catalog is empty too, so there is nothing to invoke.
+    let discovered = Arc::new(crate::skills::discovered(&config_home, &cwd, plugin_dirs));
+    if !discovered.is_empty() {
+        set.register(Arc::new(crate::skills::SkillTool::new(discovered)));
+    }
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> =

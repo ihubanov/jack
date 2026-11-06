@@ -15,9 +15,9 @@
   "expect": {
     "exit_code": 0,
     "stdout": {
-      "compare": "regex",
-      "value": "### peers \\(bundled\\)[\\s\\S]*messagingSocketPath"
+      "compare": "contains",
+      "value": "- peers — Talk to the operator's other Jack sessions on this machine"
     }
   },
-  "notes": "Jack-internal acceptance for the `peers` bundled skill (#176): the delivered system prompt names the skill as bundled and carries its body, which names the observed peer registry field `messagingSocketPath`. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends. NOT a reference-parity case: `peers` is Jack-authored."
+  "notes": "Jack-internal acceptance for the `peers` bundled skill (#176, #502): the delivered system prompt lists the skill by NAME and DESCRIPTION only; #502 removed the body (loaded on demand with the `Skill` tool, body-absence pinned by `crates/jack-cli/tests/skills_502.rs`). NOT a reference-parity case: `peers` is Jack-authored."
 }
