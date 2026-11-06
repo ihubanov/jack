@@ -27,6 +27,19 @@ use jack_tools::{
 /// One batched, low-effort gate call for a whole shortlist (§8).
 const GATE_TIMEOUT_MS: u64 = 20_000;
 
+/// A built-in whose tool roster is only known once it has connected (#315).
+///
+/// The catalogue is built before any server exists (that is the point of a lazy built-in), so
+/// something has to widen it later. This trait is the seam: `builtin_mcp` is gated behind
+/// `live-transport` and this module is not, so naming its type here would break a default build.
+pub trait LiveRoster: Send + Sync {
+    /// The `mcp__<server>__` clip this built-in's tool names share.
+    fn wire_prefix(&self) -> String;
+
+    /// The roster the running server advertises, or `None` before it has started.
+    fn live_definitions(&self) -> Option<Vec<ToolDefinition>>;
+}
+
 /// The per-session tool selector: a [`DeferredState`] plus the optional judge gate.
 pub struct DeferredSelector {
     state: DeferredState,
@@ -34,6 +47,10 @@ pub struct DeferredSelector {
     /// §7 stage 1 for the turn-start preload. `None` is the documented fail-open: the preload
     /// then ranks by token overlap instead of cosine.
     embedder: Option<Arc<dyn Embedder>>,
+    /// Built-ins whose roster arrives from their server (#315). Checked at the start of every
+    /// turn: before the first call each is a no-op, and after it the catalogue grows to what the
+    /// running server advertises.
+    live_rosters: std::sync::Mutex<Vec<Arc<dyn LiveRoster>>>,
 }
 
 impl DeferredSelector {
@@ -52,7 +69,28 @@ impl DeferredSelector {
             state: DeferredState::new(DeferredPolicy::default(), Arc::new(TokenOverlap), pool),
             gate: None,
             embedder: None,
+            live_rosters: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Attach a built-in whose roster arrives from its server (#315). See `live_rosters`.
+    pub fn with_live_roster(&self, roster: Arc<dyn LiveRoster>) {
+        self.live_rosters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(roster);
+    }
+
+    /// Append the connected roster's tools to the pool, skipping names already known.
+    ///
+    /// This is `add_pool`, not `sync_catalogue`: the latter is retain-only, so passing it one
+    /// server's roster would drop every other tool — including the eager core — from later turns.
+    pub fn widen_with(&self, definitions: &[ToolDefinition]) -> usize {
+        let tools: Vec<DeferredTool> = definitions
+            .iter()
+            .map(|def| DeferredTool::from_parts(&def.name, &def.description, &def.input_schema))
+            .collect();
+        self.state.add_pool(tools)
     }
 
     /// Attach `gate` as the stage-2 selection gate.
@@ -79,6 +117,26 @@ impl DeferredSelector {
 #[async_trait]
 impl ToolSelector for DeferredSelector {
     async fn begin_turn(&self, key: u64, request: &str) -> ToolSelection {
+        // #315: a built-in's roster is only known after its server starts, and the catalogue was
+        // built before that. WIDEN it here (a no-op until the first call) — grow, never replace,
+        // so a release newer than the shipped manifest can offer its new tools on a later turn.
+        let rosters = self
+            .live_rosters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for roster in rosters.iter() {
+            if let Some(defs) = roster.live_definitions() {
+                let added = self.widen_with(&defs);
+                if added > 0 {
+                    jack_provider::debug::log(&format!(
+                        "jack-squire: widened the deferred catalogue with {added} live tool(s) \
+                         under {}",
+                        roster.wire_prefix()
+                    ));
+                }
+            }
+        }
+        drop(rosters);
         let selection = self
             .state
             .preload_gated(key, request, self.embedder.as_deref(), self.gate.as_deref())
@@ -1335,6 +1393,78 @@ mod tests {
         witness(
             "WITNESS #305 preload=stage1 embedder=stub loaded_pdf_merge=true \
              control_token_overlap_loaded_pdf_merge=false",
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_roster_tests {
+    use super::*;
+    use jack_provider::ToolDefinition;
+
+    fn def(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} does a thing"),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    /// #315: the refresh must GROW the catalogue. This is the regression that a retain-only
+    /// `sync_catalogue` caused: passing it one server's roster dropped every other tool —
+    /// including the eager core — so later turns advertised no Bash/Read/Edit at all.
+    #[tokio::test]
+    async fn widening_adds_tools_and_drops_nothing() {
+        let base = vec![def("Bash"), def("Read"), def("mcp__squire__select_platform")];
+        let selector = DeferredSelector::from_definitions(&base);
+        let before = selector.state().loaded();
+
+        let added = selector.widen_with(&[
+            def("mcp__squire__select_platform"), // already known: must not duplicate
+            def("mcp__squire__playwright_user_activity"), // genuinely new
+        ]);
+        assert_eq!(added, 1, "only the unknown tool is appended");
+
+        let after = selector.state().loaded();
+        for name in &before {
+            assert!(
+                after.contains(name),
+                "#315: widening dropped {name} — the eager core must survive a roster refresh"
+            );
+        }
+        assert!(
+            selector.state().pooled("mcp__squire__playwright_user_activity").is_some(),
+            "#315: the new tool never reached the pool, so no turn could ever offer it"
+        );
+        assert_eq!(
+            selector.widen_with(&[def("mcp__squire__playwright_user_activity")]),
+            0,
+            "a repeated refresh is a no-op, not a duplicate"
+        );
+    }
+
+    /// Before the server has started there is no roster, and the catalogue must not change just
+    /// because a session was opened.
+    #[tokio::test]
+    async fn a_roster_that_has_not_arrived_changes_nothing() {
+        struct NotYet;
+        impl LiveRoster for NotYet {
+            fn wire_prefix(&self) -> String {
+                "mcp__squire__".to_string()
+            }
+            fn live_definitions(&self) -> Option<Vec<ToolDefinition>> {
+                None
+            }
+        }
+
+        let selector = DeferredSelector::from_definitions(&[def("Bash"), def("Read")]);
+        selector.with_live_roster(Arc::new(NotYet));
+        let before = selector.state().loaded();
+        let _ = selector.begin_turn(1, "anything").await;
+        assert_eq!(
+            before,
+            selector.state().loaded(),
+            "a not-yet-connected roster must not touch the catalogue"
         );
     }
 }

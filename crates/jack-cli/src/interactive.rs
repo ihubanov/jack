@@ -889,6 +889,11 @@ pub async fn run_interactive(
     // resource tools — so the vectors are re-appended without re-adding a name the request carries.
     crate::surface::extend_absent(&mut tools, mcp_defs);
     crate::surface::extend_absent(&mut tools, builtin_defs);
+    // #315: the built-in squire roster is only known once its server has started, so the
+    // deferred catalogue is widened from it at the top of each later turn.
+    if let Some(lazy) = &builtin_mcp {
+        selector.with_live_roster(Arc::clone(lazy) as Arc<dyn crate::deferred::LiveRoster>);
+    }
     // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
     // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
     // tools the request does not carry (a default build has no `Grep`).

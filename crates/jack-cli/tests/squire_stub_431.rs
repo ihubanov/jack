@@ -530,3 +530,87 @@ fn a_failing_stub_call_does_not_produce_the_sentinel() {
          assertion cannot tell success from failure. its tool_result was: {answer:?}"
     );
 }
+
+/// #315 (c): a failed `@latest` falls back to the last version that worked, and the server still
+/// comes up — so a broken tag or an offline `npm` costs one retry, not the whole built-in.
+///
+/// The fake `npx` fails for `latest` and serves the LOCAL STUB for the recorded version, which is
+/// exactly what a working cached install looks like to Jack.
+#[test]
+fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
+    let home = scratch_home("fallback");
+    let stub = stub_server();
+    // Stand-in for what a previous start recorded. `JACK_CONFIG_DIR` is the scratch home, so the
+    // config home IS `home` here (not `home/.jack`) — see `resolve_config_home`.
+    let last_good = "1.31.2";
+    std::fs::write(
+        home.join("squire-last-good.txt"),
+        format!("{last_good}\n"),
+    )
+    .expect("write last-good");
+
+    // `npx -y @sniffski/squire@latest` fails; `npx -y @sniffski/squire@1.31.2` execs the stub.
+    let dir = home.join("fake-bin");
+    std::fs::create_dir_all(&dir).expect("fake bin dir");
+    let npx = dir.join("npx");
+    std::fs::write(
+        &npx,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"$NPX_MARKER\"\n\
+             case \"$2\" in\n\
+               *@latest) echo 'npm error 404' >&2; exit 1 ;;\n\
+               *@{last_good}) shift 2; exec python3 {} \"$@\" ;;\n\
+               *) exec python3 {} \"$@\" ;;\n\
+             esac\n",
+            stub.display(),
+            stub.display()
+        ),
+    )
+    .expect("write fake npx");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&npx).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&npx, perms).expect("chmod");
+    }
+
+    let input = serde_json::json!({ "platform": "web" }).to_string();
+    let (url, bodies) = serve_gateway(vec![
+        tool_turn("sq-f1", WIRE_TOOL, &input),
+        text_turn("SQUIRE_315_FALLBACK_OK"),
+    ]);
+
+    let out = run_turn(&home, &url, "open a web session", Some(&dir));
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let attempts = std::fs::read_to_string(home.join("npx-ran")).unwrap_or_default();
+
+    // (a) Both specs were tried, `latest` first, so the fallback is what produced the server.
+    let tried: Vec<&str> = attempts.lines().collect();
+    assert!(
+        tried.iter().any(|line| line.contains("@latest")),
+        "#315: `@latest` was never attempted; marker:\n{attempts}\nstderr:\n{stderr}"
+    );
+    assert!(
+        tried.iter().any(|line| line.contains(last_good)),
+        "#315: no retry against last-known-good {last_good}; marker:\n{attempts}\nstderr:\n{stderr}"
+    );
+
+    // (b) The server came up on the fallback and answered a call, so the session was not lost.
+    let rows = bodies.lock().unwrap().clone();
+    let answer = rows
+        .iter()
+        .find_map(|row| tool_result_text(row, "sq-f1"))
+        .unwrap_or_default();
+    assert!(
+        answer.contains(&format!("{SENTINEL}:{TOOL}")),
+        "#315: the fallback server never answered the call. tool_result: {answer:?}\n\
+         stderr:\n{stderr}"
+    );
+    // (c) The user was told, rather than the retry happening invisibly.
+    assert!(
+        stderr.contains("last version that worked"),
+        "#315: the fallback happened silently; stderr:\n{stderr}"
+    );
+}
