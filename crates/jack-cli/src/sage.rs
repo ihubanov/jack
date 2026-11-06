@@ -373,8 +373,10 @@ pub(crate) const SAGE_RECALL_DESCRIPTION: &str = concat!(
     "floor. Use it before acting on a stated decision, constraint, or earlier finding, so you ",
     "build on what is already known instead of re-deriving it. Do not use it for in-turn state ",
     "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
-    "only at the turn end, so they are not recallable yet. A zero-result answer is a distinct ",
-    "empty store; only a node that could not be asked is reported as an error."
+    "only at the turn end, so they are not recallable yet. A write the memory judge holds for ",
+    "review is returned only from the held lane and only when it ranks among the top-K held rows, ",
+    "never unconditionally, so its absence is not proof it was dropped. A zero-result answer is a ",
+    "distinct empty store; only a node that could not be asked is reported as an error."
 );
 
 /// The `sage_recall` input schema (spec §2.1).
@@ -3744,8 +3746,10 @@ mod tests {
                 "floor. Use it before acting on a stated decision, constraint, or earlier finding, so you ",
                 "build on what is already known instead of re-deriving it. Do not use it for in-turn state ",
                 "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
-                "only at the turn end, so they are not recallable yet. A zero-result answer is a distinct ",
-                "empty store; only a node that could not be asked is reported as an error."
+                "only at the turn end, so they are not recallable yet. A write the memory judge holds for ",
+                "review is returned only from the held lane and only when it ranks among the top-K held rows, ",
+                "never unconditionally, so its absence is not proof it was dropped. A zero-result answer is a ",
+                "distinct empty store; only a node that could not be asked is reported as an error."
             ),
             "sage_recall drifted from its authored usage guide (#415)"
         );

@@ -124,8 +124,10 @@ impl TurnCommit {
             };
             return Some(format!(
                 "memory: {} fact(s) were accepted but are HELD FOR REVIEW — SAGE's memory judge \
-                 did not accept them, so they are not durable or recallable yet. They are kept \
-                 for the review surface; nothing from this turn is lost.{verdicts}",
+                 did not accept them, so they are not durable; a later recall surfaces a held \
+                 write only when it ranks among the top-K held rows for its query, so absence is \
+                 not proof it was dropped. They are kept for the review surface; nothing from \
+                 this turn is lost.{verdicts}",
                 self.held
             ));
         }
@@ -894,6 +896,20 @@ mod tests {
         assert!(
             !receipt.contains("stored 2"),
             "a held fact must not be reported as stored: {receipt}"
+        );
+        // #488: held visibility is a similarity lottery, not a guarantee. The receipt must not
+        // say the write is "recallable yet" as if a later recall always returns it.
+        assert!(
+            !receipt.contains("recallable yet"),
+            "a held write is not unconditionally recallable: {receipt}"
+        );
+        assert!(
+            receipt.contains("top-K held rows"),
+            "the receipt must name the ranked held window: {receipt}"
+        );
+        assert!(
+            receipt.contains("absence is not proof"),
+            "the receipt must not let a missing held row read as a drop: {receipt}"
         );
         // The healthy path is unchanged: a durable commit still says so.
         let stored = TurnCommit {
