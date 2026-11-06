@@ -27,13 +27,13 @@
 //! the engine's own GPU-first autodetection applies. Treating an unprobeable device as "no GPU"
 //! would silently undo GPU support on every install without a local embedding binary.
 //!
-//! # The reranker is a seam
+//! # The reranker is out of scope for the #505 MR that introduced this module
 //!
-//! SAGE's `internal/rerankd` launches its llama.cpp sidecar with no `-ngl`, i.e. CPU-only. This
-//! module still carries the reranker in the plan (it needs 392 MiB on the measured card), but
-//! [`ModelKind::gpu_capable`] is `false` for it: the placement reports `requested=gpu effective=cpu`
-//! with the seam named, and does not reserve its VRAM until the engine can actually use it. The
-//! launch seam is in `crates/jack-cli/src/sage_node.rs` (`ensure_managed_rerank`).
+//! SAGE's `internal/rerankd` launches its llama.cpp sidecar with no `-ngl`, i.e. CPU-only, and no
+//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. The policy
+//! therefore knows the reranker (392 MiB on the measured card) but keeps
+//! [`ModelKind::gpu_capable`] `false` for it, and the node's runtime plan omits it — this module
+//! is the extension point the follow-up builds on, not a reranker implementation.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -503,7 +503,7 @@ fn place(
                         device: None,
                         vram_mib: request.vram_mib,
                         reason: "operator requested the GPU, but the shipped engine is CPU-only \
-                                 (GPU-reranker seam)"
+                                 (GPU-reranker follow-up)"
                             .to_string(),
                     };
                 }
@@ -547,7 +547,7 @@ fn place(
             effective: Target::Cpu,
             device: None,
             vram_mib: request.vram_mib,
-            reason: "the shipped engine is CPU-only (GPU-reranker seam)".to_string(),
+            reason: "the shipped engine is CPU-only (GPU-reranker follow-up)".to_string(),
         };
     }
 
@@ -970,7 +970,11 @@ mod tests {
         let placement = plan.placement(ModelKind::Rerank).expect("rerank");
         assert_eq!(placement.requested, Target::Gpu);
         assert_eq!(placement.effective, Target::Cpu);
-        assert!(placement.reason.contains("seam"), "{}", placement.reason);
+        assert!(
+            placement.reason.contains("follow-up"),
+            "{}",
+            placement.reason
+        );
         // It consumed no VRAM, so the judge still fits.
         let judge = super::plan(
             &[ModelKind::Rerank.request(), ModelKind::Judge.request()],

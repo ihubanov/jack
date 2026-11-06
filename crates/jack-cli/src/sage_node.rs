@@ -1709,17 +1709,13 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        // #505: enumerate the devices ONCE, then place every local model by VRAM fit. The boot
-        // plan includes the embedder because its tier is chosen before the node starts; the
-        // embedder sorts last (largest need), so the reranker/judge placements in the core plan
-        // below are identical whether or not a remote embedder later wins the card for free.
+        // #505: enumerate the devices ONCE, then place the models Jack controls by VRAM fit. This
+        // MR covers the judge and the embedder; the reranker is SAGE's managed, CPU-only sidecar
+        // and is deliberately NOT placed here (the GPU-reranker follow-up is in the MR body). The
+        // boot plan includes the embedder because its tier is chosen before the node starts.
         let (devices, inventory) = probe_devices(&home);
         let overrides = Overrides::from_env();
-        let boot_requests = [
-            ModelKind::Rerank.request(),
-            ModelKind::Judge.request(),
-            ModelKind::Embed.request(),
-        ];
+        let boot_requests = [ModelKind::Judge.request(), ModelKind::Embed.request()];
         let boot_plan = placement::plan(&boot_requests, &devices, inventory.clone(), &overrides);
         let embed_record = start_embed(boot_plan.target(ModelKind::Embed));
         embed_up = embed_tier_answered(embed_record.as_ref());
@@ -1740,7 +1736,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             );
         }
         placement_plan = placement::plan(
-            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &[ModelKind::Judge.request()],
             &devices,
             inventory,
             &judge_overrides,
@@ -1817,7 +1813,7 @@ pub(crate) fn ensure() -> Result<String, String> {
         // true instead of a hardcoded "CPU".
         let (devices, inventory) = probe_devices(&home);
         placement_plan = placement::plan(
-            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &[ModelKind::Judge.request()],
             &devices,
             inventory,
             &Overrides::from_env(),
@@ -1945,41 +1941,49 @@ fn probe_devices(home: &Path) -> (Vec<jack_sage::placement::GpuDevice>, Inventor
     placement::probe(&device_probe_bins(home))
 }
 
-/// One `--debug` line per model: what was requested, where it landed, and why (#505).
+/// The exact `--debug` lines the placement emits (#505): what was requested, where it landed,
+/// and why.
 ///
-/// `core` carries the two models Jack always places (reranker, judge); `boot` additionally carries
+/// `core` carries the models Jack places at node start (the judge); `boot` additionally carries
 /// the local embedder. When the embedding tier is remote (or none) the local placement was not
-/// used, and the line says so instead of naming a device nothing runs on.
-fn log_placement(
-    core: &PlacementPlan,
-    boot: &PlacementPlan,
-    embed_record: Option<&serde_json::Value>,
-) {
-    for line in core.debug_lines() {
-        placement_debug(&line);
-    }
-    let tier = embed_record
-        .and_then(|record| record.get("tier"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(jack_sage::embed_tier::NO_TIER);
-    if tier == "remote" || tier == jack_sage::embed_tier::NO_TIER {
-        placement_debug(&format!(
-            "model embed ({}) requested={} effective={tier} device=none — no local embedding \
+/// used, and the line says so instead of naming a device nothing runs on. Pure so the wording is a
+/// unit test rather than a function of a live debug sink.
+fn placement_lines(core: &PlacementPlan, boot: &PlacementPlan, embed_tier: &str) -> Vec<String> {
+    let mut lines = core.debug_lines();
+    if embed_tier == "remote" || embed_tier == jack_sage::embed_tier::NO_TIER {
+        lines.push(format!(
+            "model embed ({}) requested={} effective={embed_tier} device=none — no local embedding \
              model was placed",
             ModelKind::Embed.label(),
             boot.target(ModelKind::Embed).as_str()
         ));
     } else if let Some(placement) = boot.placement(ModelKind::Embed) {
-        placement_debug(&placement.debug_line());
+        lines.push(placement.debug_line());
     }
-    match core.inventory() {
-        Inventory::Unavailable => placement_debug(
-            "device inventory: unavailable — engines use their own GPU-first autodetect",
-        ),
-        Inventory::Probed => placement_debug(&format!(
+    lines.push(match core.inventory() {
+        Inventory::Unavailable => {
+            "device inventory: unavailable — engines use their own GPU-first autodetect".to_string()
+        }
+        Inventory::Probed => format!(
             "device inventory: {} GPU device(s) enumerated",
             core.devices().len()
-        )),
+        ),
+    });
+    lines
+}
+
+/// Write [`placement_lines`] to the `--debug` sink.
+fn log_placement(
+    core: &PlacementPlan,
+    boot: &PlacementPlan,
+    embed_record: Option<&serde_json::Value>,
+) {
+    let tier = embed_record
+        .and_then(|record| record.get("tier"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(jack_sage::embed_tier::NO_TIER);
+    for line in placement_lines(core, boot, tier) {
+        placement_debug(&line);
     }
 }
 
@@ -2800,19 +2804,11 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
                 return;
             }
         }
-        // ---------------------------------------------------------------------------------
-        // #505 **GPU-RERANKER LAUNCH SEAM** — this is where a GPU reranker would be launched.
-        // ---------------------------------------------------------------------------------
-        // SAGE's `internal/rerankd` starts its llama.cpp sidecar with NO `-ngl`, i.e. CPU-only.
-        // The placement layer (`jack_sage::placement`) still evaluates the reranker and reports
-        // `requested=gpu effective=cpu — the shipped engine is CPU-only (GPU-reranker seam)`,
-        // because the measured 392 MiB DOES fit beside the judge. Making that effective requires
-        // the launch to carry `-ngl 99` (and a `GGML_BACKEND_PATH`-visible GPU backend), which
-        // SAGE owns: either SAGE ships a GPU-capable `rerankd` (ask sage-repo-dev), or Jack
-        // supplies its bundled GPU `llama-server` as the sidecar. Until then Jack only probes and
-        // adopts SAGE's process and must NOT spawn a second reranker. This route call is the
-        // seam: a GPU-capable engine's lifecycle starts here, not in a Jack-owned spawn.
-        // ---------------------------------------------------------------------------------
+        // #505 (NOT in this MR): a GPU reranker is a follow-up. SAGE's managed `rerankd` is
+        // CPU-only by design (`internal/rerankd/install.go` pins CPU builds; it spawns llama.cpp
+        // with no `-ngl`), and the only GPU path is SAGE's bring-your-own llama-server. See the
+        // MR body for the exact configuration and its exclusivity hazard. This MR places the
+        // judge and the embedder only; it neither launches a reranker nor stops the managed one.
         if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT) {
             report_rerank_failure(home, &log_path, &format!("start: {reason}"));
             return;
@@ -4338,6 +4334,62 @@ mod tests {
         );
         // The remote tier has no child, so the record omits pid — it must not invent one.
         assert!(rec["pid"].is_null());
+    }
+
+    /// #505: the per-model debug line names the device and the requested/effective target, and
+    /// the remote arm names no local model. This is the exact text `log_placement` writes.
+    #[test]
+    fn the_placement_debug_lines_name_every_model_and_its_device() {
+        use jack_sage::placement::{self, Backend, GpuDevice, Inventory, ModelKind, Overrides};
+        let devices = [GpuDevice {
+            index: 0,
+            name: "test-gpu".to_string(),
+            backend: Backend::Cuda,
+            total_mib: 2048,
+            free_mib: 2048,
+            compute: Some((5, 0)),
+        }];
+        let boot = placement::plan(
+            &[ModelKind::Judge.request(), ModelKind::Embed.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let core = placement::plan(
+            &[ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+
+        let lines = placement_lines(&core, &boot, "gpu");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("model judge ") && line.contains("device=gpu0")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("model embed ") && line.contains("effective=cpu")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("device inventory: 1 GPU device")),
+            "{lines:?}"
+        );
+
+        // The remote arm: the embedder is an endpoint, so no local model was placed.
+        let remote = placement_lines(&core, &boot, "remote");
+        assert!(
+            remote
+                .iter()
+                .any(|line| line.contains("effective=remote device=none")),
+            "{remote:?}"
+        );
     }
 
     /// #505: the judge's runner library is the PLACEMENT's answer, not a fixed CPU pin. A GPU
