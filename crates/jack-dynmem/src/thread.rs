@@ -1363,8 +1363,8 @@ mod tests {
             "text logged: {body:?}"
         );
         assert!(
-            body.starts_with("seq=1 [thread] sid=s1 tid=x "),
-            "thread-line shape (the #504 sequence stamp precedes the #225 prefix): {body:?}"
+            body.starts_with("[thread] sid=s1 tid=x "),
+            "thread-line shape (#225 prefix first; the #504 `seq=` stamp is TRAILING): {body:?}"
         );
         // No sink => no I/O, no panic.
         log_pins(None, "s1", "x", &pins);

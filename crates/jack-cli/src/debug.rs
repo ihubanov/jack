@@ -2,7 +2,9 @@
 //!
 //! `--debug [filter]` enables debug mode; `--debug-file <path>` writes the debug log to a
 //! specific file (and implies debug mode). The log line shape is
-//! `<rfc3339-millis>Z [DEBUG] <message>`; Jack writes its own diagnostics in that shape.
+//! `<rfc3339-millis>Z [DEBUG] [#<n>] <message>`; Jack writes its own diagnostics in that shape. The
+//! `[#<n>]` field is #504's per-file sequence number — see [`line`] and [`next_sequence`] for what
+//! it does and does not prove.
 //!
 //! ## Observed contract (`docs/spec/core/observation-sweep-noninteractive.md` §3, #165)
 //!
@@ -239,12 +241,112 @@ mod tests {
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
         for l in &lines {
             // `<rfc3339>Z [DEBUG] [#<n>] <msg>` — 24 chars of timestamp, the level marker, then
-            // the #504 sequence number. `Z [DEBUG] ` stays CONTIGUOUS (the reference shape the
-            // parity test in `tests/cli.rs` pins); the number goes after it.
+            // the #504 sequence number. `Z [DEBUG] ` stays CONTIGUOUS (the observed shape that
+            // `tests/cli.rs` pins); the number goes after it.
             assert!(l.contains("Z [DEBUG] "), "line shape: {l:?}");
         }
         assert!(lines[0].ends_with("[DEBUG] [#1] hello"), "{:?}", lines[0]);
         assert!(lines[1].ends_with("[DEBUG] [#2] again"), "{:?}", lines[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #504: the per-line sequence number ------------------------------------------------
+
+    /// The `[#<n>]` number of every line in `body`, in file order.
+    fn seq_column(body: &str) -> Vec<u64> {
+        body.lines()
+            .map(|l| {
+                let (_, after) = l
+                    .split_once("[DEBUG] [#")
+                    .unwrap_or_else(|| panic!("no sequence field on line {l:?}"));
+                after
+                    .split(']')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap_or_else(|e| panic!("bad sequence field on line {l:?}: {e}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writes_number_1_to_n_and_keep_the_debug_marker() {
+        let dir = scratch("seq");
+        let path = dir.join("x.log");
+        for i in 0..4 {
+            line(&path, &format!("record {i}")).unwrap();
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            seq_column(&body),
+            [1, 2, 3, 4],
+            "1-based and ascending: {body:?}"
+        );
+        // The parity marker must survive on EVERY line — `tests/cli.rs` pins `Z [DEBUG] `.
+        for l in body.lines() {
+            assert!(l.contains("Z [DEBUG] "), "line shape: {l:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_path_counts_from_1_again() {
+        // Per PATH, not global: the session log and its `.error` breadcrumb share a process, and a
+        // single counter would make a healthy file look full of holes.
+        let dir = scratch("two-paths");
+        let a = dir.join("a.log");
+        let b = dir.join("b.log");
+        line(&a, "a1").unwrap();
+        line(&a, "a2").unwrap();
+        line(&b, "b1").unwrap();
+        line(&b, "b2").unwrap();
+        assert_eq!(seq_column(&std::fs::read_to_string(&a).unwrap()), [1, 2]);
+        assert_eq!(seq_column(&std::fs::read_to_string(&b).unwrap()), [1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_and_spliced_record_shows_its_gap() {
+        // THE POINT OF THE FIELD: cut the file back to its first two lines and append a fabricated
+        // line claiming to be number 5 — the hole is legible in the file alone.
+        let dir = scratch("tamper");
+        let path = dir.join("x.log");
+        for i in 0..3 {
+            line(&path, &format!("record {i}")).unwrap();
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = body.lines().take(2).collect();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n2026-11-06T00:00:00.000Z [DEBUG] [#5] fabricated\n",
+                kept[0], kept[1]
+            ),
+        )
+        .unwrap();
+
+        let edited = std::fs::read_to_string(&path).unwrap();
+        let numbers = seq_column(&edited);
+        assert_eq!(numbers, [1, 2, 5], "the gap is visible: {edited:?}");
+        assert!(
+            !numbers.windows(2).all(|w| w[1] == w[0] + 1),
+            "a contiguous record is the only one that reads as intact — this one must read broken"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_write_takes_no_number() {
+        // An OPEN failure consumes no number from that path's counter — otherwise an unrelated
+        // ENOSPC would later look like a hole punched in the record. A DIRECTORY at the log path
+        // makes `open` fail (EISDIR); removing it lets the same path succeed afterwards.
+        let dir = scratch("no-number");
+        let path = dir.join("x.log");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(line(&path, "refused").is_err(), "EISDIR must surface");
+        std::fs::remove_dir(&path).unwrap();
+        line(&path, "first real line").unwrap();
+        assert_eq!(seq_column(&std::fs::read_to_string(&path).unwrap()), [1]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

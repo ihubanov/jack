@@ -38,6 +38,18 @@
 //!   query and are never backfilled; the line makes their presence reported, not inferred.
 //!
 //! `sid`/`tid` are passed in by the caller: the sink carries no session state.
+//!
+//! ## The sequence number (#504)
+//!
+//! Every record [`emit`] writes ends with a **trailing** `seq=<n>` field — per sink file, 1-based,
+//! monotonic, restarting with the process. It is appended HERE, in `emit`, the single place every
+//! dynmem line passes through, so no call site can double-prefix it. It is trailing rather than
+//! leading because the shapes above are read positionally (`starts_with("[thread]")` in
+//! `crates/jack-cli/tests/tui_pty.rs`, and this file's own `starts_with` contract test).
+//!
+//! What it shows: a dropped line leaves a GAP, a reordering runs backwards, a spliced line repeats
+//! or skips. What it does NOT show: it is not a MAC or a hash chain, so a rewrite that regenerates
+//! every number consistently is invisible to it.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -138,13 +150,10 @@ pub fn emit(sink: Option<&Path>, line: &str) {
 /// caller's record instead, where it is still a fixed column — the line's LAST field — for anyone
 /// scanning for a hole.
 ///
-/// A caller line without a trailing newline (`vector.rs`'s `[store] …`) gets the field appended;
-/// one with a newline keeps it after the field, so the file stays line-per-record.
+/// A caller line without a trailing newline (`vector.rs`'s `[store] …`) gets one, so the file stays
+/// one record per line instead of the next write being glued onto its tail.
 fn stamped(line: &str, seq: u64) -> String {
-    match line.strip_suffix('\n') {
-        Some(body) => format!("{body} seq={seq}\n"),
-        None => format!("{line} seq={seq}"),
-    }
+    format!("{} seq={seq}\n", line.strip_suffix('\n').unwrap_or(line))
 }
 
 /// A thread-tier diagnostic line: `[thread] sid=<sid> tid=<tid> <msg>` (with a trailing newline).
@@ -279,17 +288,31 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
-        // #504: `emit` stamps `seq=<n> ` in front; the caller's own line is untouched after it.
-        assert_eq!(lines[0], "seq=1 [thread] sid=s1 tid=t1 pinned: +\"do X\"");
+        // #504: `emit` appends ` seq=<n>`; the caller's own line is untouched in front of it.
+        assert_eq!(lines[0], "[thread] sid=s1 tid=t1 pinned: +\"do X\" seq=1");
         assert_eq!(
             lines[1],
-            "seq=2 [dynmem] FOLD #1: sid=s1 tid=t1 older=4 tail=16 \
-                              tail_tokens=5000 recalled=3 cap=8"
+            "[dynmem] FOLD #1: sid=s1 tid=t1 older=4 tail=16 \
+             tail_tokens=5000 recalled=3 cap=8 seq=2"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---- #504: the per-line sequence number ------------------------------------------------
+
+    /// The `seq=` field of every line in `body`, in file order.
+    fn seq_column(body: &str) -> Vec<u64> {
+        body.lines()
+            .map(|l| {
+                l.rsplit_once("seq=")
+                    .unwrap_or_else(|| panic!("no seq= field on line {l:?}"))
+                    .1
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|e| panic!("bad seq field on line {l:?}: {e}"))
+            })
+            .collect()
+    }
 
     #[test]
     fn every_line_carries_a_monotonic_sequence_number() {
@@ -299,17 +322,17 @@ mod tests {
             emit(Some(&path), &thread_line("s1", "t1", &format!("line {i}")));
         }
         let body = std::fs::read_to_string(&path).unwrap();
-        let numbers: Vec<&str> = body
-            .lines()
-            .map(|l| l.trim_start_matches("seq=").split(' ').next().unwrap())
-            .collect();
-        assert_eq!(numbers, ["1", "2", "3"], "1-based and ascending: {body:?}");
-        // The caller's shape is intact behind the stamp.
+        assert_eq!(
+            seq_column(&body),
+            [1, 2, 3],
+            "1-based and ascending: {body:?}"
+        );
+        // The caller's shape is intact in front of the stamp.
         assert!(body
             .lines()
             .nth(1)
             .unwrap()
-            .contains("[thread] sid=s1 tid=t1 line 1"));
+            .starts_with("[thread] sid=s1 tid=t1 line 1"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -324,12 +347,40 @@ mod tests {
         emit(Some(&a), "second\n");
         emit(Some(&b), "only\n");
         let first_b = std::fs::read_to_string(&b).unwrap();
-        assert_eq!(first_b, "seq=1 only\n", "b starts at 1: {first_b:?}");
+        assert_eq!(first_b, "only seq=1\n", "b starts at 1: {first_b:?}");
         let body_a = std::fs::read_to_string(&a).unwrap();
-        assert!(
-            body_a.starts_with("seq=1 first\nseq=2 second\n"),
-            "{body_a:?}"
+        assert_eq!(
+            body_a, "first seq=1\nsecond seq=2\n",
+            "a keeps its own count: {body_a:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_caller_line_without_a_newline_is_still_one_record_per_line() {
+        // `vector.rs` emits `[store] unnamespaced_rows=N` with NO trailing newline; the stamp must
+        // not glue two records together.
+        let dir = scratch("no-newline");
+        let path = dir.join("d.log");
+        emit(Some(&path), "[store] unnamespaced_rows=1");
+        emit(Some(&path), &thread_line("s1", "t1", "after"));
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 2, "two records: {body:?}");
+        assert_eq!(seq_column(&body), [1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_none_sink_takes_no_number_and_does_no_io() {
+        // Fail-open, and the counter must not advance for a line that was never written.
+        let dir = scratch("none-sink");
+        let path = dir.join("d.log");
+        emit(None, "never written\n");
+        emit(None, "never written either\n");
+        assert!(!path.exists(), "a None sink must not create the file");
+        // The first REAL write to this path is therefore still number 1.
+        emit(Some(&path), "real\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "real seq=1\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -342,32 +393,22 @@ mod tests {
         for i in 0..3 {
             emit(Some(&path), &thread_line("s1", "t1", &format!("line {i}")));
         }
-        // A session drops line 2 and appends a fabricated line claiming to be line 4.
+        // A session TRUNCATES the file to its first two lines, then appends a fabricated line
+        // claiming to be number 5 — the shape of a casually cleaned log.
         let body = std::fs::read_to_string(&path).unwrap();
-        let kept: Vec<&str> = body.lines().filter(|l| !l.contains("line 1")).collect();
+        let kept: Vec<&str> = body.lines().take(2).collect();
         std::fs::write(
             &path,
-            format!("{}\nseq=4 [thread] sid=s1 tid=t1 line 3\n", kept[0]),
+            format!(
+                "{}\n{}\n[thread] sid=s1 tid=t1 line 2 seq=5\n",
+                kept[0], kept[1]
+            ),
         )
         .unwrap();
 
         let edited = std::fs::read_to_string(&path).unwrap();
-        let numbers: Vec<u64> = edited
-            .lines()
-            .map(|l| {
-                l.trim_start_matches("seq=")
-                    .split(' ')
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(
-            numbers,
-            [1, 4],
-            "the sequence column exposes the removed line"
-        );
+        let numbers = seq_column(&edited);
+        assert_eq!(numbers, [1, 2, 5], "the gap is visible: {edited:?}");
         assert!(
             !numbers.windows(2).all(|w| w[1] == w[0] + 1),
             "a contiguous record is the only one that reads as intact — this one must read broken"
