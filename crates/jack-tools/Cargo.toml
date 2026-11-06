@@ -26,6 +26,11 @@ jack-perm = { path = "../jack-perm" }
 # operator must be able to find, so the tool writes ONE line naming itself and the call context
 # before returning the error. Default features only (no `live-transport`, so no HTTP dependency).
 jack-provider = { path = "../jack-provider" }
+# The debug-sink write guard (#504) must resolve `<config-home>/debug` with the SAME resolver the
+# sink writers use (`resolve_config_home`: `$JACK_CONFIG_DIR` else `$HOME/.jack`), never a second
+# copy of that chain — a guard that disagreed with the writer would protect a directory nobody
+# writes to. jack-config depends only on serde/serde_json, so this adds no weight and cannot cycle.
+jack-config = { path = "../jack-config" }
 # The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
 # block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
 jack-bridge = { path = "../jack-bridge" }

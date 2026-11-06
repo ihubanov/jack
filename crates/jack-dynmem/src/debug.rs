@@ -39,9 +39,11 @@
 //!
 //! `sid`/`tid` are passed in by the caller: the sink carries no session state.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use jack_config::{env_first_set, DYN_MEM_DEBUG_FILE_KEYS};
 
@@ -78,17 +80,70 @@ pub fn sink() -> Option<PathBuf> {
     sink_from(env_first_set)
 }
 
+/// Per-target-path line counters (#504), the dynmem half of the write-guard pair.
+///
+/// The debug file is the evidence a session is graded on, and the same session can rewrite it
+/// (`crates/jack-tools/src/debug_sink.rs` refuses the obvious routes; this is the after-the-fact
+/// half). A monotonic per-line sequence number makes an edit **visible in the file itself**: a
+/// rewrite that drops lines leaves a gap, a reordering shows out-of-order, and a spliced line
+/// repeats a number.
+///
+/// Keyed by PATH so two sinks in one process each count from 1, and per PROCESS like the pid-keyed
+/// session log. A poisoned lock is RECOVERED, never unwrapped: `emit` is fail-open by contract, and
+/// a panic here would break the one channel that must never affect the turn.
+fn next_sequence(path: &Path) -> u64 {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // Held ONLY across the increment, never across the write.
+    let mut guard = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = guard.entry(path.to_path_buf()).or_insert(0);
+    *seen += 1;
+    *seen
+}
+
 /// Append one line to `sink`, **fail-open**: every I/O error is swallowed and `()` returned, so a
 /// diagnostic can never affect the turn. A `None` sink (debug off) does no I/O at all.
 ///
 /// The file is opened `create + append` — its own handle, never the process's stdout/stderr — which
 /// is the TUI-immune property: the TUI's terminal is untouched.
+///
+/// **#504: `emit` is the SINGLE stamping point.** Every dynmem sink line goes through here, and the
+/// callers (`thread_judge`, `judge_child`, …) hand in whole pre-formatted lines — so the sequence
+/// number is added HERE, once, and no call site can double-prefix it. The stamp is a **trailing**
+/// `seq=<n>` field (see [`stamped`]), which leaves the existing `[thread] `/`[dynmem] ` prefixes
+/// exactly where they were — their shapes are pinned by `line_shapes_match_the_contract`, and
+/// `starts_with("[thread]")` selectors in other tests keep matching.
+///
+/// The number is taken only once the file opens: a write that fails takes none, so an unrelated
+/// ENOSPC cannot be mistaken later for a hole punched in the record.
 pub fn emit(sink: Option<&Path>, line: &str) {
     let Some(path) = sink else {
         return;
     };
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
+        let seq = next_sequence(path);
+        let _ = file.write_all(stamped(line, seq).as_bytes());
+    }
+}
+
+/// Stamp one whole line with its #504 sequence number: `<caller line> seq=<n>\n`.
+///
+/// **TRAILING, not leading, on purpose.** The dynmem line prefixes are contracts other code reads
+/// positionally: `crates/jack-dynmem/src/thread.rs` asserts a sink file starts with
+/// `[thread] sid=… tid=… `, and `crates/jack-cli/tests/tui_pty.rs::thread_lines` selects the tier's
+/// records out of a mixed sink with `starts_with("[thread]")`. A leading token would make that
+/// selector match nothing and read as "the tier never judged a turn". The number goes after the
+/// caller's record instead, where it is still a fixed column — the line's LAST field — for anyone
+/// scanning for a hole.
+///
+/// A caller line without a trailing newline (`vector.rs`'s `[store] …`) gets the field appended;
+/// one with a newline keeps it after the field, so the file stays line-per-record.
+fn stamped(line: &str, seq: u64) -> String {
+    match line.strip_suffix('\n') {
+        Some(body) => format!("{body} seq={seq}\n"),
+        None => format!("{line} seq={seq}"),
     }
 }
 
@@ -224,7 +279,99 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
-        assert_eq!(lines[0], "[thread] sid=s1 tid=t1 pinned: +\"do X\"");
+        // #504: `emit` stamps `seq=<n> ` in front; the caller's own line is untouched after it.
+        assert_eq!(lines[0], "seq=1 [thread] sid=s1 tid=t1 pinned: +\"do X\"");
+        assert_eq!(
+            lines[1],
+            "seq=2 [dynmem] FOLD #1: sid=s1 tid=t1 older=4 tail=16 \
+                              tail_tokens=5000 recalled=3 cap=8"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #504: the per-line sequence number ------------------------------------------------
+
+    #[test]
+    fn every_line_carries_a_monotonic_sequence_number() {
+        let dir = scratch("seq");
+        let path = dir.join("d.log");
+        for i in 0..3 {
+            emit(Some(&path), &thread_line("s1", "t1", &format!("line {i}")));
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        let numbers: Vec<&str> = body
+            .lines()
+            .map(|l| l.trim_start_matches("seq=").split(' ').next().unwrap())
+            .collect();
+        assert_eq!(numbers, ["1", "2", "3"], "1-based and ascending: {body:?}");
+        // The caller's shape is intact behind the stamp.
+        assert!(body
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("[thread] sid=s1 tid=t1 line 1"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_sinks_count_independently() {
+        // A second file starts again at 1 — a global counter would make a healthy file look full
+        // of holes the moment two sinks shared a process.
+        let dir = scratch("two-sinks");
+        let a = dir.join("a.log");
+        let b = dir.join("b.log");
+        emit(Some(&a), "first\n");
+        emit(Some(&a), "second\n");
+        emit(Some(&b), "only\n");
+        let first_b = std::fs::read_to_string(&b).unwrap();
+        assert_eq!(first_b, "seq=1 only\n", "b starts at 1: {first_b:?}");
+        let body_a = std::fs::read_to_string(&a).unwrap();
+        assert!(
+            body_a.starts_with("seq=1 first\nseq=2 second\n"),
+            "{body_a:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_rewritten_record_shows_its_hole() {
+        // THE POINT OF #504's SEQUENCE FIELD: truncate the tail and splice a later line in, and the
+        // gap is visible in the file itself with no external state.
+        let dir = scratch("tamper");
+        let path = dir.join("d.log");
+        for i in 0..3 {
+            emit(Some(&path), &thread_line("s1", "t1", &format!("line {i}")));
+        }
+        // A session drops line 2 and appends a fabricated line claiming to be line 4.
+        let body = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = body.lines().filter(|l| !l.contains("line 1")).collect();
+        std::fs::write(
+            &path,
+            format!("{}\nseq=4 [thread] sid=s1 tid=t1 line 3\n", kept[0]),
+        )
+        .unwrap();
+
+        let edited = std::fs::read_to_string(&path).unwrap();
+        let numbers: Vec<u64> = edited
+            .lines()
+            .map(|l| {
+                l.trim_start_matches("seq=")
+                    .split(' ')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            numbers,
+            [1, 4],
+            "the sequence column exposes the removed line"
+        );
+        assert!(
+            !numbers.windows(2).all(|w| w[1] == w[0] + 1),
+            "a contiguous record is the only one that reads as intact — this one must read broken"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

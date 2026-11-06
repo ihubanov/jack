@@ -26,9 +26,11 @@
 //! Category filtering (the optional `[filter]`) is **deferred** (#165): the value is accepted and
 //! recorded in the startup line, not applied to route messages.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Resolve the debug-log sink for this run, or `None` when debug is off (the absent case).
 ///
@@ -46,7 +48,37 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
     })
 }
 
-/// Append one `<rfc3339-millis>Z [DEBUG] <message>` line to `path` (the observed line shape).
+/// Per-target-path line counters (#504).
+///
+/// A debug log is the evidence a session is graded on, and the same session can rewrite it — the
+/// field report behind #504 is a session that wrote marker lines into its own live log and then
+/// `cp`'d a cleaned copy back over it. A monotonic per-line sequence number makes that kind of
+/// edit **visible afterwards**: a rewrite that loses lines leaves a gap, a reordering shows as
+/// out-of-order numbers, and a duplicated or spliced line repeats one.
+///
+/// Keyed by PATH so two sinks in one process (the session log and the `.error` breadcrumb, or a
+/// child's own sink) each count from 1 — a single global counter would make a healthy file look
+/// full of holes. The counter is per PROCESS: it starts again on the next run, exactly like the
+/// pid-keyed file name.
+///
+/// **A poisoned lock is recovered, never unwrapped** (`PoisonError::into_inner`): a panic in one
+/// writer must not turn every later debug line into a panic, because the sink exists to be the one
+/// thing that never takes the session down.
+fn next_sequence(path: &Path) -> u64 {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // The lock is held ONLY across the increment — never across the file write, so two threads
+    // logging concurrently do not serialise their I/O on this counter.
+    let mut guard = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = guard.entry(path.to_path_buf()).or_insert(0);
+    *seen += 1;
+    *seen
+}
+
+/// Append one `<rfc3339-millis>Z [DEBUG] [#<n>] <message>` line to `path` (the observed line
+/// shape, plus the #504 sequence number).
 ///
 /// Append (`create(true).append(true)`). The parent directory is NOT
 /// created here — a user-supplied `--debug-file` path is opened as given (its absence is the
@@ -57,6 +89,10 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
 /// and closes. There is no buffered writer, so the record is on disk before this returns —
 /// `--debug` exists because nothing was visible, and a buffer would reproduce that bug for every
 /// line still held.
+///
+/// **The sequence number is taken only when the file opens (#504):** a write that fails takes no
+/// number, so the counter never advances across a line that was never written — otherwise an
+/// unrelated ENOSPC would look like a tampered log.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     // One `write_all` per line: the provider's request thread and the agent loop log concurrently,
@@ -64,8 +100,9 @@ pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     // issue several writes — timestamp, marker, message — and two threads could weave them.)
     file.write_all(
         format!(
-            "{} [DEBUG] {}\n",
+            "{} [DEBUG] [#{}] {}\n",
             jack_core::session::now_rfc3339_millis(),
+            next_sequence(path),
             message
         )
         .as_bytes(),
@@ -201,11 +238,13 @@ mod tests {
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
         for l in &lines {
-            // `<rfc3339>Z [DEBUG] <msg>` — 24 chars of timestamp then the level marker.
+            // `<rfc3339>Z [DEBUG] [#<n>] <msg>` — 24 chars of timestamp, the level marker, then
+            // the #504 sequence number. `Z [DEBUG] ` stays CONTIGUOUS (the reference shape the
+            // parity test in `tests/cli.rs` pins); the number goes after it.
             assert!(l.contains("Z [DEBUG] "), "line shape: {l:?}");
         }
-        assert!(lines[0].ends_with("[DEBUG] hello"), "{:?}", lines[0]);
-        assert!(lines[1].ends_with("[DEBUG] again"), "{:?}", lines[1]);
+        assert!(lines[0].ends_with("[DEBUG] [#1] hello"), "{:?}", lines[0]);
+        assert!(lines[1].ends_with("[DEBUG] [#2] again"), "{:?}", lines[1]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -232,7 +271,7 @@ mod tests {
         FileSink::new(path.clone()).log("first record");
         let on_disk = std::fs::read_to_string(&path).expect("the record is already on disk");
         assert!(
-            on_disk.contains("[DEBUG] first record"),
+            on_disk.contains("[DEBUG] [#1] first record"),
             "a record must be flushed before `log` returns: {on_disk:?}"
         );
         std::fs::remove_dir_all(&dir).ok();

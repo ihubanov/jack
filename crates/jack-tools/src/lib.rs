@@ -419,6 +419,9 @@ impl ToolSet {
 
 mod ask_user_question;
 mod bash;
+// #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
+// debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
+mod debug_sink;
 mod deferred;
 pub mod description;
 mod edit;

@@ -384,6 +384,13 @@ impl Tool for Bash {
         let Some(command) = input.get("command").and_then(Value::as_str) else {
             return Outcome::error("Bash: missing required `command`");
         };
+        // #504: a session may not rewrite its own `--debug` evidence log. This is a best-effort
+        // LEXICAL scan — an obvious `>`/`>>` redirect or a `cp`/`mv`/`tee` naming the sink — not a
+        // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
+        // log tamper-proof. A command that merely READS the sink is untouched.
+        if let Some(refusal) = crate::debug_sink::bash_refusal_for(command) {
+            return Outcome::error(refusal);
+        }
         let timeout_ms = input
             .get("timeout")
             .and_then(Value::as_u64)
@@ -1458,6 +1465,34 @@ mod tests {
     async fn missing_command_is_an_error() {
         let out = Bash::new().call(json!({}), &ctx()).await;
         assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    /// #504: the guard is wired into `Bash::call`, not merely tested as a pure rule. The redirect
+    /// target is inside the sink dir `JACK_CONFIG_DIR` resolves to, and the refusal proves the
+    /// command never ran: the file does not exist afterwards.
+    #[tokio::test]
+    async fn a_redirect_into_the_debug_sink_is_refused_before_it_runs() {
+        let sink = crate::debug_sink::test_config_dir().join("debug");
+        std::fs::create_dir_all(&sink).unwrap();
+        let target = sink.join(format!("jack-bash-{}.txt", std::process::id()));
+        std::fs::remove_file(&target).ok();
+
+        let out = Bash::new()
+            .call(
+                json!({ "command": format!("echo clobbered > {}", target.display()) }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("NOT caught"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!target.exists(), "the refused command still ran");
     }
 
     #[tokio::test]

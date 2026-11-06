@@ -94,6 +94,11 @@ impl Tool for Write {
         if let Some(refusal) = crate::generated::refusal_for(&path, &ctx.workspace_root) {
             return Outcome::error(refusal);
         }
+        // #504: Jack's own `--debug` evidence log is not something a session may rewrite. Refused
+        // with a reason; READING it stays allowed (`Read` never consults this guard).
+        if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
+            return Outcome::error(refusal);
+        }
 
         let original = if existed {
             std::fs::read_to_string(&path).unwrap_or_default()
@@ -260,6 +265,41 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "{}\n"); // untouched
+    }
+
+    /// #504: a `Write` into the session's own debug sink is refused with a reason, and the log is
+    /// left exactly as it was. `JACK_CONFIG_DIR` is pointed at a scratch tree (see
+    /// [`crate::debug_sink::test_config_dir`]) so the target is a file this test owns and the
+    /// operator's real `~/.jack/debug` is never touched.
+    #[tokio::test]
+    async fn a_debug_sink_file_is_refused_and_left_untouched() {
+        let sink = crate::debug_sink::test_config_dir().join("debug");
+        std::fs::create_dir_all(&sink).unwrap();
+        let log = sink.join(format!("jack-write-{}.txt", std::process::id()));
+        std::fs::write(&log, "[DEBUG] the record of what this session did\n").unwrap();
+
+        let ledger = new_ledger();
+        ledger::record(&ledger, &log);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": log.to_str().unwrap(), "content": "cleaned\n" }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("READING it is allowed"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "[DEBUG] the record of what this session did\n" // untouched
+        );
+        std::fs::remove_file(&log).ok();
     }
 
     #[test]
