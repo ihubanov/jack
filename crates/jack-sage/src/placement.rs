@@ -938,9 +938,10 @@ mod tests {
     #[test]
     fn an_unavailable_inventory_leaves_the_engine_to_autodetect() {
         let plan = plan(&requests(), &[], Inventory::Unavailable, &Overrides::none());
-        for placement in plan.placements() {
-            assert_eq!(placement.effective, Target::Unverified, "{placement:?}");
-        }
+        // The GPU-capable models autodetect; the reranker stays the declared CPU seam.
+        assert_eq!(plan.target(ModelKind::Judge), Target::Unverified);
+        assert_eq!(plan.target(ModelKind::Embed), Target::Unverified);
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Cpu);
         assert_eq!(plan.judge_library(), None);
     }
 
