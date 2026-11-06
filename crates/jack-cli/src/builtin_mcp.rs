@@ -492,7 +492,11 @@ impl Lazy {
                 // server (a stub, a probe, an override) runs whatever binary it was given, so an
                 // exported `JACK_SQUIRE_VERSION` names a version THAT child never ran — recording
                 // it would put a release in `squire-last-good.txt` that no Squire start proved.
-                let mut resolved = if floats && pinned { Some(version) } else { None };
+                let mut resolved = if floats && pinned {
+                    Some(version)
+                } else {
+                    None
+                };
                 if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
                         let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
