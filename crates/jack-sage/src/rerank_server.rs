@@ -42,10 +42,14 @@ pub const SIDECAR_LOG: &str = "rerankd.log";
 /// node), and the recall witness must read the one that belongs to THIS node.
 pub const JACK_SIDECAR_LOG: &str = "jack-rerankd.log";
 
-/// The model label sent to SAGE for Jack's own server (`SAGE_RERANK_MODEL`) and to llama.cpp
-/// (which ignores it — one model per process). The value is informational and is compared against
-/// the node's own `/v1/dashboard/health` read-back.
+/// The model label SAGE's managed sidecar reports (`internal/rerankd.ModelDisplayName`).
 pub const MANAGED_MODEL: &str = "bge-reranker-v2-m3 (Q8_0)";
+
+/// The model label Jack's own server is configured with (`SAGE_RERANK_MODEL`). llama.cpp ignores
+/// it (one model per process), but the node ECHOES it on `/v1/dashboard/health` — and it is
+/// deliberately distinct from [`MANAGED_MODEL`] so that report can tell Jack's endpoint from
+/// SAGE's managed sidecar even though both serve the same underlying GGUF.
+pub const JACK_MODEL: &str = "BAAI/bge-reranker-v2-m3";
 
 /// The dashboard route that hot-swaps **and persists** the manual reranker settings. It is behind
 /// the node's Ed25519 auth, and a save writes `reranker_managed=0` (stopping SAGE's managed
@@ -405,7 +409,7 @@ impl LocalRerankServer {
                 tier,
                 url,
                 port,
-                model: MANAGED_MODEL.to_string(),
+                model: JACK_MODEL.to_string(),
                 log: log.to_path_buf(),
                 startup: started.elapsed(),
             }),
@@ -625,7 +629,7 @@ fn wait_ready<P: RerankProbe>(
                 "the reranker server exited before answering the probe ({status})"
             ));
         }
-        match probe.rerank(url, MANAGED_MODEL) {
+        match probe.rerank(url, JACK_MODEL) {
             Ok(_) => return Ok(()),
             Err(reason) => {
                 // Not-yet-ready is the loop's business; an ANSWER in the wrong dialect or the

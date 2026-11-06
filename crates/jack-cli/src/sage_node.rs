@@ -4816,6 +4816,8 @@ fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Test-only: production reaches the label through `LocalRerankServer::model()`.
+    use jack_sage::rerank_server::JACK_MODEL;
 
     #[test]
     fn jack_node_fallback_address_is_its_own_port() {
@@ -5176,7 +5178,7 @@ mod tests {
     fn the_gpu_endpoint_spawns_the_node_with_the_full_rerank_triple() {
         let target = RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
-            model: MANAGED_MODEL.to_string(),
+            model: JACK_MODEL.to_string(),
         };
         let mut cmd = Command::new("/nonexistent/sage-gui");
         apply_rerank_env(&mut cmd, Some(&target));
@@ -5194,7 +5196,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_RERANK_MODEL").as_deref(),
-            Some(std::ffi::OsStr::new(MANAGED_MODEL))
+            Some(std::ffi::OsStr::new(JACK_MODEL))
         );
     }
 
@@ -6171,7 +6173,7 @@ mod tests {
     fn the_manual_save_writes_the_pref_and_the_nodes_report_confirms_it() {
         let target = RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
-            model: MANAGED_MODEL.to_string(),
+            model: JACK_MODEL.to_string(),
         };
         let home = temp_home("rerank-reconcile");
         let (addr, enabled) = rerank_node_stub(&target, true);
@@ -6189,7 +6191,7 @@ mod tests {
     fn a_refused_manual_save_falls_back_instead_of_leaving_a_dead_endpoint() {
         let target = RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
-            model: MANAGED_MODEL.to_string(),
+            model: JACK_MODEL.to_string(),
         };
         let home = temp_home("rerank-fallback");
         let (addr, enabled) = rerank_node_stub(&target, false);

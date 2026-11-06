@@ -300,7 +300,9 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
     );
     assert_eq!(
         env_file_value(&env_file, "SAGE_RERANK_MODEL").as_deref(),
-        Some("bge-reranker-v2-m3 (Q8_0)")
+        Some("BAAI/bge-reranker-v2-m3"),
+        "the label is distinct from SAGE's managed display name so the node's report can \
+         distinguish the two servers"
     );
     let port: u16 = url
         .rsplit(':')
