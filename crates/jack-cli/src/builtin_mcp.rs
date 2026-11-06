@@ -422,9 +422,18 @@ impl Lazy {
         let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
             .await
             .map_err(|_| {
+                // The cold-install sentence is about `npx`; a configured command has no install
+                // to blame, so naming one would send the reader after a cause that cannot exist.
+                let hint = if launches_through_npx(&config) {
+                    format!(
+                        "a cold `npx` install of {spec} can take minutes; check the network \
+                         or proxy"
+                    )
+                } else {
+                    "the configured command did not complete the MCP handshake".to_string()
+                };
                 format!(
-                    "built-in MCP server `{name}` did not finish starting within {}s (a cold \
-                     `npx` install of {spec} can take minutes; check the network or proxy)",
+                    "built-in MCP server `{name}` did not finish starting within {}s ({hint})",
                     FIRST_CALL_TIMEOUT.as_secs()
                 )
             })?
@@ -478,7 +487,12 @@ impl Lazy {
                 // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
                 // to come from npm. Remembering the FAILED `latest` here would poison the fallback
                 // and lose the server for good on the next start.
-                let mut resolved = if pinned { Some(version) } else { None };
+                //
+                // Gated on `floats`: only the `npx` launch has a release to name. A configured
+                // server (a stub, a probe, an override) runs whatever binary it was given, so an
+                // exported `JACK_SQUIRE_VERSION` names a version THAT child never ran — recording
+                // it would put a release in `squire-last-good.txt` that no Squire start proved.
+                let mut resolved = if floats && pinned { Some(version) } else { None };
                 if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
                         let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
@@ -529,12 +543,18 @@ impl Lazy {
                 }
                 // #315: the resolved release is what the operator asked to see under `--debug`.
                 // `spec` alone says `@latest`, which names the TAG and not the version in use.
+                //
+                // Three absent cases are named apart, because "unresolved" alone would claim a
+                // queued npm lookup on a launch that never asked npm anything.
+                let unresolved = if floats {
+                    "unresolved (floating, npm lookup queued)"
+                } else {
+                    "n/a (not an npx launch: no upstream release)"
+                };
                 jack_provider::debug::log(&format!(
                     "jack-squire: launched spec={spec} version={} pinned={pinned} \
                      tools_advertised={} fallback_roster={}",
-                    resolved
-                        .as_deref()
-                        .unwrap_or("unresolved (floating, npm lookup queued)"),
+                    resolved.as_deref().unwrap_or(unresolved),
                     session.tools.len(),
                     self.builtin.defs.len()
                 ));
