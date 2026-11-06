@@ -12,8 +12,7 @@
 //! The prompt carries a **catalog only**: each skill's name and description, no body. The body is
 //! loaded **on demand** by the [`SkillTool`], which returns it as the tool result for that turn.
 //! This is the same shape #305 uses for deferred tools — a cheap summary up front, the full text
-//! only when the model asks for it — and it matches the reference's observed progressive
-//! disclosure (`docs/spec/skills/skill-loader.md` §1.4).
+//! only when the model asks for it. See `docs/spec/skills/skill-loader.md` §1.4.
 //!
 //! Before #502 the section carried every body up front, so every discovered skill occupied prompt
 //! space whether or not the turn ever used it. That was a declared divergence from the observed
