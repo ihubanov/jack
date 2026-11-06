@@ -85,9 +85,10 @@
 //! says so (`semantic_degraded` + `jack_sage::EMBED_DOWN_ENV`), instead of claiming a semantic
 //! tier nothing measured (#217 class).
 
-use jack_sage::embed_server::{start_tiered, LocalServer, StartedTier};
+use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
+use jack_sage::placement::{self, Inventory, ModelKind, Overrides, Plan as PlacementPlan, Target};
 use jack_sage::rerank_server::{
     HttpRerankProbe, RerankProbe, MANAGED_MODEL, MANAGED_PORT, SIDECAR_LOG,
 };
@@ -352,6 +353,33 @@ fn judge_line(line: String) {
 /// not screen noise, but "nothing was logged" must never again be the report for this path (#447).
 fn judge_debug(line: &str) {
     jack_provider::debug::log(&format!("jack-judge: {line}"));
+}
+
+/// One `--debug` line for the #505 placement decision. It is debug-only: a healthy placement is
+/// exactly what the operator asked for, and the startup tier lines already name the outcome.
+fn placement_debug(line: &str) {
+    jack_provider::debug::log(&format!("jack-placement: {line}"));
+}
+
+/// How a `judge_library` decision reads in a log line (#505). `None` is not "CPU": it is an
+/// unprobeable inventory, where the engine's own GPU-first autodetection is authoritative.
+fn planned_library_name(judge_library: Option<&str>) -> &str {
+    judge_library.unwrap_or("the engine's own GPU-first autodetect")
+}
+
+/// The human-readable judge placement for the startup verdict (#505).
+fn judge_placement_description(judge_library: Option<&str>) -> String {
+    match judge_library {
+        Some(judge_server::OLLAMA_CPU_LIBRARY) => {
+            format!(
+                "the CPU ({}={})",
+                judge_server::OLLAMA_LLM_LIBRARY_ENV,
+                judge_server::OLLAMA_CPU_LIBRARY
+            )
+        }
+        Some(library) => format!("the GPU ({library})"),
+        None => planned_library_name(None).to_string(),
+    }
 }
 
 /// The node's own report of its managed reranker
@@ -1666,6 +1694,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // attacher joined a node whose sentinel predates the embed record); then the shipped
     // provisioning behaviour is kept rather than inventing a verdict.
     let embed_up: Option<bool>;
+    // #505: the fit decision this process made (or, for an attacher, recomputed from the same
+    // devices). It lives to the end of `ensure` so the judge verdict can name the PLANNED backend.
+    let placement_plan: PlacementPlan;
     // The EMBEDDER is Jack's: it runs before the node because the node reads the remote/local
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
     // lives in the node's own sentinel file, which does not exist until the node is up.
@@ -1678,12 +1709,48 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        let embed_record = start_embed();
+        // #505: enumerate the devices ONCE, then place every local model by VRAM fit. The boot
+        // plan includes the embedder because its tier is chosen before the node starts; the
+        // embedder sorts last (largest need), so the reranker/judge placements in the core plan
+        // below are identical whether or not a remote embedder later wins the card for free.
+        let (devices, inventory) = probe_devices(&home);
+        let overrides = Overrides::from_env();
+        let boot_requests = [
+            ModelKind::Rerank.request(),
+            ModelKind::Judge.request(),
+            ModelKind::Embed.request(),
+        ];
+        let boot_plan = placement::plan(&boot_requests, &devices, inventory.clone(), &overrides);
+        let embed_record = start_embed(boot_plan.target(ModelKind::Embed));
         embed_up = embed_tier_answered(embed_record.as_ref());
+        // Safety arm (#452's remaining guarantee): if the device could not be probed but a LOCAL
+        // embedder won the GPU tier, pin the judge to the CPU rather than letting an unpinned
+        // engine race that embedder for the card. An explicit operator choice still wins.
+        let mut judge_overrides = overrides;
+        let local_gpu_embed = embed_record
+            .as_ref()
+            .and_then(|record| record.get("tier"))
+            .and_then(serde_json::Value::as_str)
+            == Some("gpu");
+        if inventory == Inventory::Unavailable && local_gpu_embed {
+            judge_overrides = judge_overrides.set_if_absent(ModelKind::Judge, Target::Cpu);
+            placement_debug(
+                "device inventory unavailable while a local embedder won the GPU tier — the judge \
+                 falls back to the CPU (#452 safety arm)",
+            );
+        }
+        placement_plan = placement::plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &devices,
+            inventory,
+            &judge_overrides,
+        );
+        log_placement(&placement_plan, &boot_plan, embed_record.as_ref());
         // #451: the rerank pool cap follows the device tier this run measured (GPU → full ask,
         // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
         let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
-        if let Err(e) = start_locked(&home, rerank_max_candidates) {
+        let judge_library = placement_plan.judge_library();
+        if let Err(e) = start_locked(&home, rerank_max_candidates, judge_library) {
             // The node never came up: do not leave its embedder running unattached.
             if let Some(server) = take_embed_local() {
                 let _ = server.stop();
@@ -1706,9 +1773,11 @@ pub(crate) fn ensure() -> Result<String, String> {
             && may_provision_judge(embed_up, judge_server::gate_requested())
         {
             match sentinel_addr(&home) {
-                Some(addr) => match prepare_managed_judge(&addr, &home) {
+                Some(addr) => match prepare_managed_judge(&addr, &home, judge_library) {
                     Ok(true) => {
-                        if let Err(e) = restart_node_for_judge(&home, rerank_max_candidates) {
+                        if let Err(e) =
+                            restart_node_for_judge(&home, rerank_max_candidates, judge_library)
+                        {
                             if let Some(server) = take_embed_local() {
                                 let _ = server.stop();
                             }
@@ -1743,6 +1812,19 @@ pub(crate) fn ensure() -> Result<String, String> {
         adopt_embed(&home);
         let adopted = read_sentinel_json(&home);
         embed_up = embed_tier_answered(adopted.as_ref().and_then(|v| v.get(EMBED_KEY)));
+        // #505: recover the same fit decision for the verdict. An attacher does not act on it (it
+        // starts nothing), but naming the planned backend is what makes `reconcile_judge`'s line
+        // true instead of a hardcoded "CPU".
+        let (devices, inventory) = probe_devices(&home);
+        placement_plan = placement::plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &devices,
+            inventory,
+            &Overrides::from_env(),
+        );
+        for line in placement_plan.debug_lines() {
+            placement_debug(&line);
+        }
     }
     // #436 S1: the RERANKER is SAGE's own managed sidecar (one per device on loopback 8082,
     // shared with the operator's node). Jack does NOT spawn it. Now that the node is up, Jack asks
@@ -1765,7 +1847,7 @@ pub(crate) fn ensure() -> Result<String, String> {
     // the owner just started the node, an attacher joined one — and never infer it from the env
     // Jack supplied. A node that reports the gate off while Jack asked for it gets a loud line.
     if let Some(addr) = sentinel_addr(&home) {
-        reconcile_judge(&home, &addr, judge_prep);
+        reconcile_judge(&home, &addr, judge_prep, placement_plan.judge_library());
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
@@ -1830,15 +1912,86 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
     embed_up != Some(false) || gate_requested
 }
 
+/// The engine binaries whose `--list-devices` may answer for this install (#505).
+///
+/// Deliberately NOT `PATH`: a `llama-server` there is not provably Jack's, and launching it just to
+/// read a device list would break the "no second engine" contract (see
+/// `tests/judge_single_instance.rs`). SAGE's bundled Ollama engine goes first (it is the engine the
+/// judge runs under, and it carries the CUDA backend), then the embedder's own prebuilt engine,
+/// then the install record's GPU engine. [`placement::probe`] takes the first NON-EMPTY list.
+fn device_probe_bins(home: &Path) -> Vec<PathBuf> {
+    let mut bins: Vec<PathBuf> = Vec::new();
+    bins.push(
+        home.join("ollama")
+            .join("lib")
+            .join("ollama")
+            .join("llama-server"),
+    );
+    if let Some(raw) = std::env::var_os(jack_sage::embed_server::BIN_ENV) {
+        let path = PathBuf::from(raw);
+        if !path.as_os_str().is_empty() {
+            bins.push(path);
+        }
+    }
+    if let Ok(location) = jack_sage::embed_server::ServerLocation::locate() {
+        bins.push(location.bin);
+    }
+    bins.dedup();
+    bins
+}
+
+/// Enumerate the GPU devices the placement may use (#505).
+fn probe_devices(home: &Path) -> (Vec<jack_sage::placement::GpuDevice>, Inventory) {
+    placement::probe(&device_probe_bins(home))
+}
+
+/// One `--debug` line per model: what was requested, where it landed, and why (#505).
+///
+/// `core` carries the two models Jack always places (reranker, judge); `boot` additionally carries
+/// the local embedder. When the embedding tier is remote (or none) the local placement was not
+/// used, and the line says so instead of naming a device nothing runs on.
+fn log_placement(
+    core: &PlacementPlan,
+    boot: &PlacementPlan,
+    embed_record: Option<&serde_json::Value>,
+) {
+    for line in core.debug_lines() {
+        placement_debug(&line);
+    }
+    let tier = embed_record
+        .and_then(|record| record.get("tier"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(jack_sage::embed_tier::NO_TIER);
+    if tier == "remote" || tier == jack_sage::embed_tier::NO_TIER {
+        placement_debug(&format!(
+            "model embed ({}) requested={} effective={tier} device=none — no local embedding \
+             model was placed",
+            ModelKind::Embed.label(),
+            boot.target(ModelKind::Embed).as_str()
+        ));
+    } else if let Some(placement) = boot.placement(ModelKind::Embed) {
+        placement_debug(&placement.debug_line());
+    }
+    match core.inventory() {
+        Inventory::Unavailable => placement_debug(
+            "device inventory: unavailable — engines use their own GPU-first autodetect",
+        ),
+        Inventory::Probed => placement_debug(&format!(
+            "device inventory: {} GPU device(s) enumerated",
+            core.devices().len()
+        )),
+    }
+}
+
 /// Start the embedding tier for the node this process is about to start, export it for the wire,
 /// and RETURN the sentinel record for the caller to write once the node sentinel exists (#227).
 ///
 /// The order is **remote first** (#475): an explicitly configured remote is probed first and wins
 /// when it answers a 1536-dim vector within the bounded probe deadline; the installed local
 /// server **GPU → CPU** is the **automatic fallback** when it does not (unreachable, wrong width,
-/// or too slow). #452: the embedder's local tier keeps the GPU even when SAGE's managed judge is
-/// installed; the judge (rare, once per judged write) is pinned to the CPU through the node
-/// environment instead ([`spawn_command`]). The winner's URL is exported as `JACK_EMBED_URL` for
+/// or too slow). #505: the local tier's order comes from the fit calculation — a CPU placement
+/// tries the CPU tier alone, and the judge's backend is likewise the placement's answer rather
+/// than #452's fixed CPU pin ([`spawn_command`]). The winner's URL is exported as `JACK_EMBED_URL` for
 /// THIS process (the transport is built immediately after [`ensure`] returns); the sentinel copy
 /// is what lets later attachers join the same tier and the last attacher stop the same server,
 /// which is why the caller writes it once the node has written its own file.
@@ -1847,10 +2000,16 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// sent on the wire and can never be printed — the notice, the tier line and the sentinel record
 /// say only whether a key is in use. [`jack_config::Secret`]
 ///
+/// #505: `placement` is the fit decision for the LOCAL embedder. A CPU placement tries the CPU
+/// tier alone (no 120 s window spent on an allocation that cannot fit); a GPU or unverified
+/// placement keeps the shipped GPU → CPU order, where the CPU tier is the fallback if the GPU
+/// engine does not come up. The configured remote is unaffected: it is still the first candidate
+/// and, when it answers, no local model is placed at all.
+///
 /// Failure is never fatal to the node: a node without an embedder still serves the board, so the
 /// mode report (not a panic) carries the truth — [`jack_sage::EMBED_DOWN_ENV`] marks the measured
 /// "nothing answered" so `semantic_degraded` cannot claim a semantic tier that does not exist.
-fn start_embed() -> Option<serde_json::Value> {
+fn start_embed(local_target: Target) -> Option<serde_json::Value> {
     // #475: the configured remote is the FIRST candidate and it carries the operator's
     // `JACK_EMBED_API_KEY`. The key is wrapped in a `Secret`, so every line, record and error this
     // function emits is redacted by construction — the report and sentinel carry the tier, URL and
@@ -1860,7 +2019,11 @@ fn start_embed() -> Option<serde_json::Value> {
             jack_config::EMBED_API_KEY_KEYS,
         ))
     });
-    match start_tiered(remote, &HttpProbe::default()) {
+    let tiers: &[EmbedTier] = match local_target {
+        Target::Cpu => &[EmbedTier::Cpu],
+        Target::Gpu | Target::Unverified => &[EmbedTier::Gpu, EmbedTier::Cpu],
+    };
+    match start_tiered_with_order(remote, &HttpProbe::default(), tiers) {
         Ok(tier) => {
             export_embed(tier.url(), tier.model());
             tier_line(
@@ -2093,11 +2256,17 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
 /// `EnsureJudgeModel` to run. `Ok(false)` means the managed runtime was already in place. `Err` is
 /// a named reason the gate cannot be prepared; the caller reports it and keeps the node running.
 ///
-/// #452: "in place" is not the same as "the engine Jack planned". SAGE's `Start` adopts any
+/// #452/#505: "in place" is not the same as "the engine Jack planned". SAGE's `Start` adopts any
 /// healthy loopback API, so an orphaned engine keeps its old environment; a `Nothing` prep is
-/// only trusted after the adopted process's own environment names the CPU library. A mismatch is
-/// restarted through the node's own `start-ollama` route (see [`restart_adopted_ollama`]).
-fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
+/// only trusted after the adopted process's own environment names the **planned** runner library
+/// (`judge_library`, from the #505 fit calculation — `cpu`, a CUDA runner, or `None` when the
+/// device could not be probed). A mismatch is restarted through the node's own `start-ollama`
+/// route (see [`restart_adopted_ollama`]).
+fn prepare_managed_judge(
+    addr: &str,
+    home: &Path,
+    judge_library: Option<&str>,
+) -> Result<bool, String> {
     let (code, body) = http_request_operator(
         addr,
         "GET",
@@ -2121,27 +2290,28 @@ fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
     ));
     match judge_prep(status) {
         JudgePrep::Nothing => {
-            // #452: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy loopback
-            // API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned by an earlier
-            // node survives this boot with the environment it was launched under. Jack plans a CPU
-            // judge (`OLLAMA_LLM_LIBRARY=cpu`); an unpinned engine takes the card the embedder
-            // needs, the judge's first load fails with `cudaMalloc failed: out of memory`, and
-            // SAGE reports "judge UNAVAILABLE" while every write is held. Verify the ADOPTED
-            // process, not the plan.
-            match adopted_ollama_backend(home) {
+            // #452/#505: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy
+            // loopback API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned by
+            // an earlier node survives this boot with the environment it was launched under.
+            // Jack plans a backend from the fit calculation; an engine restarted towards a
+            // backend that does not match can take VRAM the plan reserved elsewhere, and the
+            // judge's first load fails (`cudaMalloc failed: out of memory`). Verify the ADOPTED
+            // process against the PLAN, not against a fixed CPU pin: a GPU engine under a GPU
+            // plan is correct and must be left alone (#505).
+            match adopted_ollama_backend(home, judge_library) {
                 (judge_server::AdoptedBackend::MatchesPlan, _) => {
-                    judge_debug(
-                        "managed Ollama is already installed and running with the planned CPU \
-                         backend; no install/start",
-                    );
+                    judge_debug(&format!(
+                        "managed Ollama is already installed and running with the planned backend \
+                         ({}); no install/start",
+                        planned_library_name(judge_library)
+                    ));
                     return Ok(false);
                 }
                 (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
                     judge_debug(&format!(
                         "the running managed Ollama (pid {pid}) was not launched with the planned \
-                         CPU backend and cost knobs ({}={}, {}={}, {}={}); restarting it through {}",
-                        judge_server::OLLAMA_LLM_LIBRARY_ENV,
-                        judge_server::OLLAMA_CPU_LIBRARY,
+                         backend ({}) and cost knobs ({}={}, {}={}); restarting it through {}",
+                        planned_library_name(judge_library),
                         judge_server::OLLAMA_KEEP_ALIVE_ENV,
                         judge_server::OLLAMA_KEEP_ALIVE,
                         judge_server::LLAMA_ARG_THREADS_ENV,
@@ -2150,7 +2320,7 @@ fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
                     ));
                     restart_adopted_ollama(addr, pid, starttime)?;
                     judge_debug(
-                        "managed Ollama restarted with the planned CPU backend and cost knobs; the \
+                        "managed Ollama restarted with the planned backend and cost knobs; the \
                          node will be restarted once so SAGE builds its judge",
                     );
                     return Ok(true);
@@ -2216,8 +2386,9 @@ fn prepare_managed_judge(addr: &str, home: &Path) -> Result<bool, String> {
 /// Ask the node to spawn its managed Ollama (the route first-run provisioning already uses).
 ///
 /// `start-ollama` inherits the node's environment (`internal/ollamad.childEnv` preserves every
-/// `OLLAMA_*` except HOST/MODELS/NO_CLOUD), and the node carries `OLLAMA_LLM_LIBRARY=cpu` from
-/// [`apply_judge_env`], so a spawned engine is the CPU engine Jack plans.
+/// `OLLAMA_*` except HOST/MODELS/NO_CLOUD), and the node carries the planned
+/// `OLLAMA_LLM_LIBRARY` from [`apply_judge_env`], so a spawned engine is the engine the fit
+/// calculation placed (#505).
 fn start_managed_ollama(addr: &str) -> Result<(), String> {
     let (code, _) =
         http_post_operator_stream(addr, judge_server::OLLAMA_START_PATH, JUDGE_START_TIMEOUT)
@@ -2233,13 +2404,17 @@ fn start_managed_ollama(addr: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// #452: the backend the ADOPTED managed Ollama is actually running, read from its own
-/// environment, with the `(pid, starttime)` that witnessed it.
+/// #452/#505: the backend the ADOPTED managed Ollama is actually running, read from its own
+/// environment and compared with the PLANNED library, with the `(pid, starttime)` that witnessed
+/// it.
 ///
 /// The pid is SAGE's own record under the node home ([`judge_server::OLLAMA_PID_FILE`]); the
 /// start time makes a recycled pid visible before anything is signalled. An unreadable record or
 /// environment is [`judge_server::AdoptedBackend::Unknown`], never a guess.
-fn adopted_ollama_backend(home: &Path) -> (judge_server::AdoptedBackend, Option<(u64, u64)>) {
+fn adopted_ollama_backend(
+    home: &Path,
+    judge_library: Option<&str>,
+) -> (judge_server::AdoptedBackend, Option<(u64, u64)>) {
     let Some(pid) = managed_ollama_pid(home) else {
         return (judge_server::AdoptedBackend::Unknown, None);
     };
@@ -2250,7 +2425,7 @@ fn adopted_ollama_backend(home: &Path) -> (judge_server::AdoptedBackend, Option<
         return (judge_server::AdoptedBackend::Unknown, None);
     };
     (
-        judge_server::adopted_backend_from_environ(&environ),
+        judge_server::adopted_backend_from_environ(&environ, judge_library),
         Some((pid, starttime)),
     )
 }
@@ -2284,12 +2459,12 @@ fn process_environ(_pid: u64) -> Option<Vec<u8>> {
     None
 }
 
-/// Restart an ADOPTED engine that was not launched with the planned backend (#452).
+/// Restart an ADOPTED engine that was not launched with the planned backend (#452/#505).
 ///
 /// SAGE's `Start` adopts a healthy loopback API, so the route alone cannot replace the adopted
 /// process. Jack stops the one engine SAGE recorded (pid + start time, so a recycled pid is never
 /// signalled) and then asks the node's own `start-ollama` route to spawn it again; the replacement
-/// inherits the node's CPU pin. Jack spawns nothing itself and never patches SAGE. SIGTERM goes to
+/// inherits the node's PLANNED runner library. Jack spawns nothing itself and never patches SAGE. SIGTERM goes to
 /// the process GROUP SAGE created (`Setpgid`), like SAGE's own `Stop`, so a GPU runner it started
 /// cannot keep holding the card.
 fn restart_adopted_ollama(addr: &str, pid: u64, starttime: u64) -> Result<(), String> {
@@ -2358,7 +2533,11 @@ fn kill_managed(pid: u64) {
 /// start-time identity rule every teardown uses and starts it again. The embedding tier is an
 /// independent server and is deliberately left running, and the reranker is SAGE's managed
 /// sidecar (one per device), so the node restart does not touch it.
-fn restart_node_for_judge(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
+fn restart_node_for_judge(
+    home: &Path,
+    rerank_max_candidates: u32,
+    judge_library: Option<&str>,
+) -> Result<(), String> {
     if let Some(v) = read_sentinel_json(home) {
         if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
             let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
@@ -2368,7 +2547,7 @@ fn restart_node_for_judge(home: &Path, rerank_max_candidates: u32) -> Result<(),
             }
         }
     }
-    start_locked(home, rerank_max_candidates)
+    start_locked(home, rerank_max_candidates, judge_library)
 }
 
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
@@ -2384,7 +2563,7 @@ fn restart_node_for_judge(home: &Path, rerank_max_candidates: u32) -> Result<(),
 /// `prep` is what the first-run provisioning (`prepare_managed_judge`) did. It is carried into the
 /// sentinel even when the node's report is ON: "no judge line in --debug" was exactly how a real
 /// install's 403 stayed invisible (#447), so every setup outcome now has a witness.
-fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>) {
+fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_library: Option<&str>) {
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
@@ -2409,14 +2588,13 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>) {
             "the SAGE node reports its memory gate ON (managed-ollama {})",
             judge_server::JUDGE_MODEL
         ));
-        // #452: the placement is a contract, so it is REPORTED, not inferred from a log. The
+        // #505: the placement is a contract, so it is REPORTED, not inferred from a log. The
         // embedder's own device is on the `embedding tier …` line printed at start; this is the
-        // judge half: pinned CPU, answering on the managed Ollama's chat route.
+        // judge half: the backend the fit calculation chose (GPU runner, CPU fallback, or the
+        // engine's own autodetect when the inventory was unprobeable).
         judge_line(format!(
-            "jack: SAGE's memory judge runs on the CPU ({}={}), verdicts via the managed Ollama \
-             {}{}",
-            judge_server::OLLAMA_LLM_LIBRARY_ENV,
-            judge_server::OLLAMA_CPU_LIBRARY,
+            "jack: SAGE's memory judge is placed on {}, verdicts via the managed Ollama {}{}",
+            judge_placement_description(judge_library),
             judge_server::DEFAULT_OLLAMA_URL,
             judge_server::JUDGE_CHAT_PATH
         ));
@@ -2622,6 +2800,19 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
                 return;
             }
         }
+        // ---------------------------------------------------------------------------------
+        // #505 **GPU-RERANKER LAUNCH SEAM** — this is where a GPU reranker would be launched.
+        // ---------------------------------------------------------------------------------
+        // SAGE's `internal/rerankd` starts its llama.cpp sidecar with NO `-ngl`, i.e. CPU-only.
+        // The placement layer (`jack_sage::placement`) still evaluates the reranker and reports
+        // `requested=gpu effective=cpu — the shipped engine is CPU-only (GPU-reranker seam)`,
+        // because the measured 392 MiB DOES fit beside the judge. Making that effective requires
+        // the launch to carry `-ngl 99` (and a `GGML_BACKEND_PATH`-visible GPU backend), which
+        // SAGE owns: either SAGE ships a GPU-capable `rerankd` (ask sage-repo-dev), or Jack
+        // supplies its bundled GPU `llama-server` as the sidecar. Until then Jack only probes and
+        // adopts SAGE's process and must NOT spawn a second reranker. This route call is the
+        // seam: a GPU-capable engine's lifecycle starts here, not in a Jack-owned spawn.
+        // ---------------------------------------------------------------------------------
         if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT) {
             report_rerank_failure(home, &log_path, &format!("start: {reason}"));
             return;
@@ -3736,7 +3927,11 @@ fn bind_addr(addr: &str) -> Option<SocketAddr> {
 /// #195: ports are SELECTED FRESH each attempt. Between probing a free port and `sage-gui` binding
 /// it, something else can take it — so a failed start retries with a NEW selection, bounded, and
 /// exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
-fn start_locked(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
+fn start_locked(
+    home: &Path,
+    rerank_max_candidates: u32,
+    judge_library: Option<&str>,
+) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
         format!(
             "Jack's SAGE node binary (sage-gui) was not found: set JACK_SAGE_BIN or run \
@@ -3751,7 +3946,7 @@ fn start_locked(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
     for _ in 0..START_ATTEMPTS {
         let ports = select_ports()?;
         tried = ports.describe();
-        match spawn_and_wait(home, &bin, ports, rerank_max_candidates) {
+        match spawn_and_wait(home, &bin, ports, rerank_max_candidates, judge_library) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
@@ -3776,16 +3971,15 @@ fn start_locked(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
 /// `enabled` is a parameter rather than a process-env read so both arms are a unit test instead of
 /// a race under the parallel harness.
 ///
-/// #452 — the GPU belongs to the FREQUENT path. #448 moved the embedder to CPU whenever the judge
-/// was installed, which put the every-recall embedder at 80-113% CPU and regressed recall to
-/// p50 11.9 s. The split is flipped: the embedder keeps the card and SAGE's managed judge runs on
-/// the CPU. `OLLAMA_LLM_LIBRARY=cpu` is the bundled Ollama's own documented knob for that
-/// ([`judge_server::OLLAMA_LLM_LIBRARY_ENV`]); it is carried by the node and inherited by the
-/// managed Ollama (`internal/ollamad.childEnv` preserves it). With the gate off the variable is
-/// REMOVED, so a launch environment cannot pin a CPU judge behind Jack's back.
+/// #505 — GPU first, CPU only for a judge that does not fit. `judge_library` is the placement's
+/// answer: `cpu`, a CUDA runner name by compute capability, the operator's explicit
+/// `OLLAMA_LLM_LIBRARY`, or `None` when the device inventory was unprobeable (then no library is
+/// pinned and Ollama's own GPU-first autodetection applies). The value is carried by the node and
+/// inherited by the managed Ollama (`internal/ollamad.childEnv` preserves it). With the gate off
+/// the variable is REMOVED, so a launch environment cannot pin a judge behind Jack's back.
 ///
-/// #474 — the CPU judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only
-/// what the node passes down to them. Two knobs, verified in the sources that read them:
+/// #474 — the judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only what
+/// the node passes down to them. Two knobs, verified in the sources that read them:
 /// `OLLAMA_KEEP_ALIVE=30m` (Ollama's server default would unload the ~1 GB judge after 5m, and
 /// SAGE's judge request carries no keep_alive) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
 /// `-t`, inherited by Ollama's `llama-server`; Ollama has no thread env of its own). Both live in
@@ -3794,15 +3988,11 @@ fn start_locked(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
 /// node-environment knob, so a SAGE-managed reranker that THIS node spawns (a llama.cpp sidecar,
 /// `internal/rerankd`) also inherits the cap; a reranker already running as the device's shared
 /// sidecar keeps the environment it was launched with.
-fn apply_judge_env(cmd: &mut Command, enabled: bool) {
+fn apply_judge_env(cmd: &mut Command, enabled: bool, judge_library: Option<&str>) {
     if enabled {
         cmd.env(
             judge_server::LOCAL_JUDGE_MODEL_ENV,
             judge_server::JUDGE_MODEL,
-        )
-        .env(
-            judge_server::OLLAMA_LLM_LIBRARY_ENV,
-            judge_server::OLLAMA_CPU_LIBRARY,
         )
         .env(
             judge_server::OLLAMA_KEEP_ALIVE_ENV,
@@ -3812,6 +4002,17 @@ fn apply_judge_env(cmd: &mut Command, enabled: bool) {
             judge_server::LLAMA_ARG_THREADS_ENV,
             judge_server::JUDGE_THREADS,
         );
+        match judge_library {
+            Some(library) => {
+                cmd.env(judge_server::OLLAMA_LLM_LIBRARY_ENV, library);
+            }
+            // Unprobeable inventory: pin nothing. An inherited value would be an operator's own
+            // explicit choice, but that is already carried in `judge_library` (the overrides are
+            // read from this process's environment); with none, Ollama autodetects.
+            None => {
+                cmd.env_remove(judge_server::OLLAMA_LLM_LIBRARY_ENV);
+            }
+        }
     } else {
         cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV)
             .env_remove(judge_server::OLLAMA_LLM_LIBRARY_ENV);
@@ -3843,7 +4044,13 @@ fn rerank_max_candidates_for(embed_record: Option<&serde_json::Value>) -> u32 {
 /// service, and without it every start — and every test run — opens the SAGE dashboard in a browser
 /// tab on the operator's machine. Opening the dashboard can become an explicit user command later,
 /// but a background service must never do it implicitly (#237).
-fn spawn_command(bin: &Path, home: &Path, ports: NodePorts, rerank_max_candidates: u32) -> Command {
+fn spawn_command(
+    bin: &Path,
+    home: &Path,
+    ports: NodePorts,
+    rerank_max_candidates: u32,
+    judge_library: Option<&str>,
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("serve")
         .env("SAGE_HOME", home)
@@ -3858,7 +4065,7 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts, rerank_max_candidate
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
-    apply_judge_env(&mut cmd, judge_server::gate_enabled());
+    apply_judge_env(&mut cmd, judge_server::gate_enabled(), judge_library);
     // #451: the rerank pool cap. Since SAGE v11.25.1 (upstream PR #528) the pool is sized from
     // the caller's `top_k` × oversample, and `SAGE_RERANK_MAX_CANDIDATES` hard-caps it — the knob
     // the 100-document pool lacked. Jack sets a DEVICE-AWARE default: 10 documents is what the
@@ -3962,12 +4169,13 @@ fn spawn_and_wait(
     bin: &Path,
     ports: NodePorts,
     rerank_max_candidates: u32,
+    judge_library: Option<&str>,
 ) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
-    let mut node_cmd = spawn_command(bin, home, ports, rerank_max_candidates);
+    let mut node_cmd = spawn_command(bin, home, ports, rerank_max_candidates, judge_library);
     node_cmd.stdin(Stdio::null());
     // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
     // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
@@ -4132,38 +4340,60 @@ mod tests {
         assert!(rec["pid"].is_null());
     }
 
-    /// #452: the judge is pinned to the CPU on the node environment, and the embedder keeps the
-    /// shipped GPU → CPU order (it no longer yields the card as it did for #448). `enabled` is a
-    /// parameter, so this is deterministic under the parallel harness rather than a race on the
-    /// process env.
+    /// #505: the judge's runner library is the PLACEMENT's answer, not a fixed CPU pin. A GPU
+    /// placement pins a GPU runner (the engine then adopts it), a CPU placement pins `cpu`, and an
+    /// unprobeable inventory pins nothing so Ollama's own GPU-first autodetect applies. With the
+    /// gate off the variable is removed entirely. `enabled` and the library are parameters, so
+    /// this is deterministic under the parallel harness rather than a race on the process env.
     #[test]
-    fn the_judge_is_pinned_to_the_cpu_and_the_embedder_keeps_the_gpu() {
+    fn the_judge_library_follows_the_fit_calculation() {
         let pin = std::ffi::OsStr::new(judge_server::OLLAMA_LLM_LIBRARY_ENV);
-        let mut on = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut on, true);
-        let pinned: Vec<_> = on.get_envs().filter(|(k, _)| *k == pin).collect();
-        assert_eq!(pinned.len(), 1, "the judge placement is named exactly once");
+
+        let mut gpu = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut gpu, true, Some("cuda_v12"));
+        let entries: Vec<_> = gpu.get_envs().filter(|(k, _)| *k == pin).collect();
         assert_eq!(
-            pinned[0].1,
+            entries.len(),
+            1,
+            "the judge placement is named exactly once"
+        );
+        assert_eq!(
+            entries[0].1,
+            Some(std::ffi::OsStr::new("cuda_v12")),
+            "a GPU placement pins the GPU runner the fit calculation selected"
+        );
+
+        let mut cpu = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut cpu, true, Some(judge_server::OLLAMA_CPU_LIBRARY));
+        assert_eq!(
+            env_of(&cpu, judge_server::OLLAMA_LLM_LIBRARY_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::OLLAMA_CPU_LIBRARY)),
-            "the managed judge runs on the CPU"
+            "a CPU placement pins the CPU runner"
+        );
+
+        // An unprobeable inventory must not fabricate a CPU pin: no value means autodetect.
+        let mut auto = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(&mut auto, true, None);
+        assert!(
+            env_of(&auto, judge_server::OLLAMA_LLM_LIBRARY_ENV).is_none(),
+            "an unverified placement pins nothing"
         );
 
         let mut off = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut off, false);
+        apply_judge_env(&mut off, false, Some("cuda_v12"));
         assert!(
             off.get_envs().all(|(k, value)| k != pin || value.is_none()),
-            "with the gate off the CPU pin is removed, not inherited"
+            "with the gate off the placement is removed, not inherited"
         );
     }
 
-    /// #474: the managed judge's cost knobs ride the same node environment as the CPU pin. Their
+    /// #474: the managed judge's cost knobs ride the same node environment as the placement. Their
     /// names are the ones the runtime reads (Ollama's `envconfig`, llama.cpp's `arg.cpp`), and the
     /// gate-off arm sets neither, so an operator's own values are inherited untouched.
     #[test]
     fn the_managed_judge_carries_its_keep_alive_and_thread_cap() {
         let mut on = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut on, true);
+        apply_judge_env(&mut on, true, Some(judge_server::OLLAMA_CPU_LIBRARY));
         assert_eq!(
             env_of(&on, judge_server::OLLAMA_KEEP_ALIVE_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::OLLAMA_KEEP_ALIVE))
@@ -4176,7 +4406,7 @@ mod tests {
         assert_eq!(judge_server::JUDGE_THREADS, "4");
 
         let mut off = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut off, false);
+        apply_judge_env(&mut off, false, Some(judge_server::OLLAMA_CPU_LIBRARY));
         assert!(
             env_of(&off, judge_server::OLLAMA_KEEP_ALIVE_ENV).is_none(),
             "the gate-off arm must not force a keep-alive on the managed runtime"
@@ -4278,6 +4508,7 @@ mod tests {
             Path::new("/tmp/sage-home"),
             ports,
             RERANK_MAX_CANDIDATES_CPU,
+            None,
         );
         let has = cmd
             .get_envs()
@@ -4300,7 +4531,7 @@ mod tests {
         let mut on = Command::new("/nonexistent/sage-gui");
         on.env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
             .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
-        apply_judge_env(&mut on, true);
+        apply_judge_env(&mut on, true, Some("cuda_v12"));
         assert_eq!(
             env_of(&on, "SAGE_LOCAL_JUDGE_MODEL").as_deref(),
             Some(std::ffi::OsStr::new(jack_sage::judge_server::JUDGE_MODEL))
@@ -4318,7 +4549,7 @@ mod tests {
         )
         .env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
         .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
-        apply_judge_env(&mut off, false);
+        apply_judge_env(&mut off, false, Some("cuda_v12"));
         assert!(
             env_of(&off, "SAGE_LOCAL_JUDGE_MODEL").is_none(),
             "with the switch OFF even an inherited model name must not enable the gate"
@@ -4364,6 +4595,7 @@ mod tests {
             Path::new("/tmp/sage-home"),
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
+            None,
         );
         for key in [
             "SAGE_RERANK_ENABLED",
@@ -4410,6 +4642,7 @@ mod tests {
             Path::new("/tmp/sage-home"),
             test_ports(),
             RERANK_MAX_CANDIDATES_GPU,
+            None,
         );
         let entries: Vec<_> = cmd
             .get_envs()
@@ -4541,6 +4774,7 @@ mod tests {
             &home,
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
+            None,
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
@@ -4609,6 +4843,7 @@ mod tests {
             &home,
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
+            None,
         );
         assert!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),

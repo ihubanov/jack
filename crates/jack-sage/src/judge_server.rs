@@ -66,11 +66,12 @@ pub const LOCAL_JUDGE_MODEL_ENV: &str = "SAGE_LOCAL_JUDGE_MODEL";
 /// so Jack shapes it on `sage-gui` and never patches SAGE.
 pub const OLLAMA_LLM_LIBRARY_ENV: &str = "OLLAMA_LLM_LIBRARY";
 
-/// The library value that keeps the judge on the CPU (#452).
+/// The library value that keeps the judge on the CPU — the **fallback** arm of #505.
 ///
-/// The embedder is the frequent consumer and keeps the GPU; the judge runs once per judged write,
-/// so its CPU cost is paid rarely. Measured on the Jetson with the bundled Ollama 0.34.4:
-/// `library=cpu`, `runner.vram="0 B"`, `/api/ps size_vram: 0`, and ~2 s per real verdict.
+/// #505 places every local model on the GPU first and uses the CPU only for a model that does not
+/// fit in VRAM. This value is therefore chosen by the fit calculation, not pinned unconditionally
+/// as it was under #452. Measured with the bundled Ollama 0.34.4 while the judge was CPU-only:
+/// `runner.vram="0 B"`, `/api/ps size_vram: 0`, and ~2 s per real verdict.
 pub const OLLAMA_CPU_LIBRARY: &str = "cpu";
 
 /// How long the managed Ollama keeps the judge resident after its last call (#474).
@@ -114,7 +115,8 @@ pub const OLLAMA_PID_FILE: &str = "ollamad.pid";
 /// first load fails (`cudaMalloc failed: out of memory`) and every write is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedBackend {
-    /// `OLLAMA_LLM_LIBRARY=cpu` and the #474 cost knobs: the engine is the one Jack's plan describes.
+    /// The engine's runner library matches Jack's PLANNED placement (GPU or CPU, #505) and the
+    /// #474 cost knobs are in place.
     MatchesPlan,
     /// An Ollama engine whose runner library or cost knobs differ from Jack's plan.
     Mismatch,
@@ -123,18 +125,27 @@ pub enum AdoptedBackend {
     Unknown,
 }
 
-/// Decide an adopted engine's backend from its own environment blob.
+/// Decide an adopted engine's backend from its own environment blob and the PLANNED library.
 ///
 /// `/proc/<pid>/environ` is NUL-separated; BSD `ps -E` prints the same variables separated by
 /// whitespace, so both separators are accepted. The names read here never carry spaces, so
 /// splitting on whitespace cannot cut a value this policy reads.
 ///
-/// #474: the plan is the CPU library AND the cost knobs. An engine orphaned before this change has
-/// the library pin but neither `OLLAMA_KEEP_ALIVE=30m` nor the thread cap, so it would keep
-/// reloading every 5m and bursting every core; a missing/different value is therefore a Mismatch,
-/// and SAGE's own `start-ollama` route restarts it with the node's current environment.
+/// #505: `planned_library` is the placement's answer, not a fixed `cpu`. A judge placed on the GPU
+/// by the fit calculation matches an engine launched with that GPU runner, so a healthy GPU Ollama
+/// is **adopted** instead of being restarted towards the CPU (the #452 behaviour that fought the
+/// ruling). `None` means the device inventory was unprobeable: there is no planned library to
+/// enforce, so the engine's own choice is left alone rather than restarted on a guess.
+///
+/// #474: the cost knobs are part of the plan either way. An engine orphaned before that change has
+/// neither `OLLAMA_KEEP_ALIVE=30m` nor the thread cap, so it would keep reloading every 5m and
+/// bursting every core; a missing/different value is therefore a Mismatch, and SAGE's own
+/// `start-ollama` route restarts it with the node's current environment.
 #[must_use]
-pub fn adopted_backend_from_environ(environ: &[u8]) -> AdoptedBackend {
+pub fn adopted_backend_from_environ(
+    environ: &[u8],
+    planned_library: Option<&str>,
+) -> AdoptedBackend {
     let mut managed = false;
     let mut library = None;
     let mut keep_alive = None;
@@ -156,9 +167,13 @@ pub fn adopted_backend_from_environ(environ: &[u8]) -> AdoptedBackend {
     if !managed {
         return AdoptedBackend::Unknown;
     }
-    let matches = library == Some(OLLAMA_CPU_LIBRARY)
-        && keep_alive == Some(OLLAMA_KEEP_ALIVE)
-        && threads == Some(JUDGE_THREADS);
+    let library_matches = match planned_library {
+        Some(planned) => library == Some(planned),
+        // No plan (unprobeable inventory): no basis to force a different backend.
+        None => true,
+    };
+    let matches =
+        library_matches && keep_alive == Some(OLLAMA_KEEP_ALIVE) && threads == Some(JUDGE_THREADS);
     if matches {
         AdoptedBackend::MatchesPlan
     } else {
@@ -644,48 +659,65 @@ mod tests {
         );
     }
 
-    /// #452/#474: an ADOPTED engine's own environment is the cheapest authoritative backend
-    /// witness. The orphan from the #452 defect was a managed engine (`OLLAMA_HOST` set by SAGE's
-    /// `childEnv`) that predated the CPU pin; the #474 orphan predates the cost knobs. Both must
-    /// read as a MISMATCH and not as the plan, so SAGE's `start-ollama` route restarts them.
+    /// #452/#474/#505: an ADOPTED engine's own environment is the cheapest authoritative backend
+    /// witness, compared against the PLANNED library. A GPU engine under a GPU plan is the plan
+    /// (#505 — the Mismatch arm must not drag it back to the CPU); a CPU engine under a GPU plan,
+    /// or the reverse, is a real mismatch. The #474 cost knobs are checked in every arm.
     #[test]
     fn an_adopted_engines_environment_names_its_runner_library_and_cost_knobs() {
         let cpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=30m\0LLAMA_ARG_THREADS=4\0";
         assert_eq!(
-            adopted_backend_from_environ(cpu),
+            adopted_backend_from_environ(cpu, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::MatchesPlan
         );
-        // THE #452 DEFECT: an engine orphaned from a boot without the pin.
-        let gpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0";
-        assert_eq!(adopted_backend_from_environ(gpu), AdoptedBackend::Mismatch);
-        let other = b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cuda_v12\0";
+        // #505: the plan placed the judge on the GPU, and the adopted engine is the GPU runner.
+        // That IS the plan; restarting it towards the CPU would fight the ruling.
+        let gpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cuda_v12\0OLLAMA_KEEP_ALIVE=30m\0LLAMA_ARG_THREADS=4\0";
         assert_eq!(
-            adopted_backend_from_environ(other),
+            adopted_backend_from_environ(gpu, Some("cuda_v12")),
+            AdoptedBackend::MatchesPlan
+        );
+        // The fit calculation placed the judge on the CPU (it does not fit), so the GPU engine is
+        // the defect #452 named: it must be restarted towards the planned backend.
+        assert_eq!(
+            adopted_backend_from_environ(gpu, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::Mismatch
         );
-        // THE #474 DEFECT: the CPU pin alone is not the plan — the engine keeps Ollama's 5m
+        // THE #452 DEFECT on a CPU plan: an engine orphaned from a boot without the pin.
+        let unpinned = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0";
+        assert_eq!(
+            adopted_backend_from_environ(unpinned, Some(OLLAMA_CPU_LIBRARY)),
+            AdoptedBackend::Mismatch
+        );
+        // An unprobeable inventory plans no library: the engine's own choice stands, because
+        // there is no fit calculation to contradict it.
+        assert_eq!(
+            adopted_backend_from_environ(gpu, None),
+            AdoptedBackend::MatchesPlan
+        );
+        // THE #474 DEFECT: the library alone is not the plan — the engine keeps Ollama's 5m
         // default and every core. Each missing/different cost knob is a mismatch.
         let old_keep_alive = b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=5m\0LLAMA_ARG_THREADS=4\0";
         assert_eq!(
-            adopted_backend_from_environ(old_keep_alive),
+            adopted_backend_from_environ(old_keep_alive, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::Mismatch
         );
         let no_threads =
             b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=30m\0";
         assert_eq!(
-            adopted_backend_from_environ(no_threads),
+            adopted_backend_from_environ(no_threads, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::Mismatch
         );
         // Not an engine SAGE launched (a recycled pid): never signal on a guess.
         let foreign = b"PATH=/bin\0OLLAMA_LLM_LIBRARY=cpu\0";
         assert_eq!(
-            adopted_backend_from_environ(foreign),
+            adopted_backend_from_environ(foreign, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::Unknown
         );
         // BSD `ps -E` separates the same variables with whitespace, not NULs.
         let bsd = b"ollama serve OLLAMA_HOST=127.0.0.1:11434 OLLAMA_LLM_LIBRARY=cpu OLLAMA_KEEP_ALIVE=30m LLAMA_ARG_THREADS=4\n";
         assert_eq!(
-            adopted_backend_from_environ(bsd),
+            adopted_backend_from_environ(bsd, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::MatchesPlan
         );
     }

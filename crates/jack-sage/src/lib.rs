@@ -79,6 +79,12 @@ pub mod review;
 // the judge. The gate itself stays OFF by default.
 pub mod judge_server;
 
+// GPU-first placement for every local model (#505): enumerate GPU devices and their free VRAM,
+// give the embedder / reranker / judge an approximate need, and place each on the GPU when it
+// fits, falling back to the CPU per model. Pure and injectable, so the fit-or-fallback rule (and
+// the operator's override) is a unit test rather than a function of the host's graphics card.
+pub mod placement;
+
 mod client;
 mod hooks;
 mod http;
