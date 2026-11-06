@@ -18,7 +18,13 @@
 #   B ACTIVATION  the node's own verdict must become `vendored_agent.state == "ready"` with a
 #                 non-zero `latest_block_height`, and a fact COMMITTED after that must NOT be refused
 #                 by the first-time-setup grace, and must come back from a recall in a separate
-#                 process. `--invoke-tool-commit` is what makes the store a node write: without it
+#                 process. The row runs the node with the memory gate PINNED OFF (`run_jack`): this
+#                 gate grades the node lifecycle and the store, not SAGE's managed judge. With the
+#                 gate at its default ON and no managed Ollama on a CI runner, the node's judge is
+#                 UNAVAILABLE and every write is HELD (`committed: 0, held: 1` — jobs 176118/176905),
+#                 so "committed >= 1" would be unsatisfiable on this host and the red would grade
+#                 the runner's missing model, not #364. A held write is a separate, visible outcome
+#                 (#494), never this gate's "silent drop". `--invoke-tool-commit` is what makes the store a node write: without it
 #                 `remember_fact` only stages on the exiting process's buffer (§13.8), so the recall
 #                 half could never see it. The READ-BACK is a BOUNDED POLL to the recall verdict
 #                 (#414), not a one-shot sample: the commit ACK is jack-layer but recall reads
@@ -184,8 +190,18 @@ status = doc.get("status")
 note = doc.get("content") or ""
 end = doc.get("turn_end") or {}
 committed = end.get("committed")
+held = end.get("held")
+held = held if isinstance(held, int) else 0
 print("  store: status=%s call_note_staged=%s turn_end=%s note=%r"
       % (status, "NOT YET STORED" in note, end, note[:200]))
+# #364/#494: a held row LANDED (the node's read-back saw it as `proposed`); a staged-only row
+# died with its process. They are different outcomes and neither is a durable commit. This row
+# pins the memory gate OFF, so held > 0 here means the pin did not take — still a red, but the
+# trace must never call a landed-and-visible row a silent drop.
+if end.get("status") == "ok" and isinstance(committed, int) and committed == 0 and held > 0:
+    print("  store: the write LANDED but its record is HELD for review by the node's memory gate "
+          "(status proposed, committed=0 held=%d) — this row pins the gate OFF, so a held write "
+          "means the pin did not take; it is NOT a silent drop" % held)
 ok = (status == "ok"
       and end.get("status") == "ok" and isinstance(committed, int) and committed >= 1)
 raise SystemExit(0 if ok else 1)
@@ -549,6 +565,12 @@ PY
     #    and a fail are proven here so the corrected grader is never seen only green.
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0}}' > "$st/store-staged.json"
     expect "staged-only store (committed 0) -> grade_store"        "$(yn grade_store "$st/store-staged.json")" "no"
+    # #364/#494: a held write is a LANDED record, not a dropped stage — but this row pins the
+    # memory gate OFF, so a held result must still be graded RED. The arm exists so a refactor
+    # that starts counting `held` as durable cannot pass unnoticed.
+    printf '%s' '{"tool":"remember_fact","status":"ok","content":"staged","data":{},"turn_end":{"status":"ok","committed":0,"held":1}}' > "$st/store-held.json"
+    expect "held store (committed 0, held 1) -> grade_store"       "$(yn grade_store "$st/store-held.json")" "no"
+    expect "held store -> trace names HELD, not a drop"            "$(grade_store "$st/store-held.json" 2>&1 | grep -c 'HELD for review')" "1"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"NOT YET STORED: setup pending","data":{}}' > "$st/store-no-turn-end.json"
     expect "no turn_end (pre-deferral wire) -> grade_store"        "$(yn grade_store "$st/store-no-turn-end.json")" "no"
     printf '%s' '{"tool":"remember_fact","status":"ok","content":"Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn","data":{},"turn_end":{"status":"ok","committed":1}}' > "$st/store-deferred.json"
@@ -659,15 +681,24 @@ say "jack    $JACK"
 say "sage    $SAGE_BIN"
 say "home    $HOME_DIR (fresh; sentinel $SENTINEL must not pre-exist)"
 say "bound   ${BOUND}s activation, ${TURNS} short run(s), ${TURN_BOUND}s each, ${RECALL_BOUND}s read-back poll"
+say "gate    memory gate OFF for this row (JACK_SAGE_MEMORY_GATE=off): this row grades the node lifecycle and the store, not SAGE's managed judge (see run_jack)"
 [ -e "$SENTINEL" ] && refuse "a sentinel already exists at $SENTINEL — this home is not fresh, so the start path is not the one #364 is about"
 
 # Everything runs in a scrubbed env: no inherited JACK_SAGE_URL/JACK_NODE_* can point the client at
 # a node this row did not start.
+#
+# `JACK_SAGE_MEMORY_GATE=off` is PINNED here (#364). This row grades the node lifecycle and the
+# store; SAGE's managed judge is a separate device concern (#448) and a CI runner has no managed
+# Ollama. With the gate at its default ON the judge is unavailable there, so the node holds every
+# write (`turn_end {'committed': 0, 'held': 1}` in jobs 176118/176905) and "committed >= 1" can
+# never be met — the red would name the runner's missing model, not #364's silent drop. The pin is
+# asserted by the store arm: a held write under this row is still a RED, never counted as durable.
 run_jack() {
     env -i \
         HOME="$HOME_DIR" JACK_CONFIG_DIR="$JACK_CONFIG_DIR" TMPDIR="$TMPDIR_SB" \
         PATH="$(dirname "$JACK"):/usr/bin:/bin:/usr/sbin:/sbin" \
         JACK_SAGE_BIN="$SAGE_BIN" \
+        JACK_SAGE_MEMORY_GATE=off \
         timeout --signal=TERM --kill-after=10 "$TURN_BOUND" "$JACK" "$@"
 }
 
@@ -791,7 +822,17 @@ run_jack --invoke-tool remember_fact --invoke-tool-commit --input "{\"fact\":\"$
 # `--invoke-tool` exits 0 for ANY completed call (#46), so the tool's own `status` is what decides —
 # a rc of 0 with status "error" is a refusal, not a store. The predicate itself lives in
 # `grade_store` so `--self-test` can prove it REJECTS a staged-only result.
-grade_store "$out" || die "B ACTIVATION" "remember_fact did not COMMIT a record after the node reported ready (tool output above) — a staged-but-uncommitted fact is the silent drop #364 reports"
+if ! grade_store "$out"; then
+    # #364/#494: name WHICH store outcome this is before dying. A held row is present in the
+    # node's store (status `proposed`) and recallable; a staged-only row died with its process.
+    # The node's own /ready voter block and mirror row separate "no voter" from "voter ran but the
+    # record is still proposed" — the two shapes the envelope alone cannot tell apart.
+    pv="$(probe_node)"
+    printf '  node.ready: status=%s voter=%s\n' \
+        "$(pfield "$pv" ready_status)" "$(voter_line "$pv")" >&2
+    probe_sage_db
+    die "B ACTIVATION" "remember_fact did not COMMIT a durable record after the node reported ready (tool output and the node's own row above) — this row pins the memory gate OFF, so a held write means the pin did not take; a held row is NOT the silent drop #364 reports"
+fi
 
 # READ-BACK IS A BOUNDED POLL TO THE RECALL VERDICT, NOT A ONE-SHOT SAMPLE (#414).
 #
