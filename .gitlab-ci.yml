@@ -1069,6 +1069,16 @@ fmt-clippy:
     # absent, manufacturing dead-code errors for live interactive-only code. Those are listed on
     # #497 as follow-ups, not silenced here.
     - cargo clippy -p jack-dynmem -p jack-provider -p jack-core --all-targets --features live-transport -- -D warnings
+    # #497, the same blind spot one feature over. `jack-tui`'s `tui` set is off by default, so the
+    # ratatui renderer in `crates/jack-tui/src/tui.rs` is never compiled by either line above —
+    # nine findings (a dead constant, a dead method, a doc-indent, `div_ceil`, a redundant `trim`,
+    # an index loop, a `loop` that is a `while let`, and a `#[tokio::test]` glued onto a doc line
+    # so that test never ran) sat on a green fmt-clippy badge. The namespaced `pkg/feature` form
+    # (resolver 2) enables ONLY jack-tui's `tui` set — deliberately not `jack-cli/tui`, which
+    # implies `live-transport` and would drag the reqwest tree into this job. Same choice as
+    # `msrv-floor`. The remaining jack-cli findings under `live-transport,tui` are follow-ups on
+    # #497, not silenced here.
+    - cargo clippy --workspace --all-targets --features jack-tui/tui -- -D warnings
   artifacts:
     # on_failure: the patch exists only when fmt failed, and a green job has nothing to send.
     when: on_failure
