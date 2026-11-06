@@ -26,6 +26,11 @@
 //! ([`crate::agent::ToolOutput::transcript`] — a document Read's pdf bytes), which is never sent
 //! to the model and whose re-encoding could corrupt the file.
 
+//! ## Declared limits (the `key: value` form)
+//!
+//! A JSON object writes a quoted key — `"password": "x"` — and that is not masked here: it is
+//! neither a YAML mapping key nor a header name. Covering it means treating a quoted key as a
+//! mapping key, which this rule does not attempt.
 use serde_json::Value;
 
 /// The replacement written in place of a scrubbed secret. Left un-prefixed so a reader can see a
@@ -319,7 +324,54 @@ fn scrub_headers(s: &str) -> String {
     scrub_header_keyword(&s, "authorization", true)
 }
 
+/// True when the key sits where a YAML mapping key or an HTTP header name begins its line: only
+/// spaces/tabs before it, a YAML flow/list indicator (`{`, `[`, `,`, `-`, `?`), or a header-name
+/// prefix (`X-Api-Key` carries `api-key`) that itself begins the line.
+///
+/// This is what separates a real `password: hunter2` from prose such as `the password: see the
+/// vault`. Both are word, colon, space, word — the separator alone cannot tell them apart, so the
+/// position of the key has to.
+fn at_line_or_mapping_start(bytes: &[u8], kstart: usize) -> bool {
+    // A header name may carry the key behind a prefix. Walk back over that prefix, but keep it
+    // only when it holds a `-`, so the plain word `the` in `the password` is not taken for one.
+    let mut start = kstart;
+    let mut saw_dash = false;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-') {
+        if bytes[start - 1] == b'-' {
+            saw_dash = true;
+        }
+        start -= 1;
+    }
+    if !saw_dash {
+        start = kstart;
+    }
+    let mut p = start;
+    while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+    if p == 0 {
+        return true;
+    }
+    match bytes[p - 1] {
+        b'\n' | b'\r' => true,
+        b'{' | b'[' => true,
+        // A list/flow indicator counts only when whitespace separates it from the key, so
+        // `- password: x` is an item and `notes - password` stays prose.
+        b',' | b'-' | b'?' => p != start,
+        _ => false,
+    }
+}
+
 fn scrub_kv(s: &str, key: &str) -> String {
+    // `key=value` may appear anywhere: a query string, an env dump, a log line. `key: value` is
+    // only masked where a YAML mapping or a header line puts the key at the start of its line —
+    // otherwise ordinary prose that happens to contain `word: word` would be corrupted, which is
+    // the very failure #500 was filed for.
+    let s = scrub_kv_sep(s, key, b'=', false);
+    scrub_kv_sep(&s, key, b':', true)
+}
+
+fn scrub_kv_sep(s: &str, key: &str, sep: u8, mapping_only: bool) -> String {
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -332,17 +384,39 @@ fn scrub_kv(s: &str, key: &str) -> String {
             search = after_key;
             continue;
         }
+        if mapping_only && !at_line_or_mapping_start(bytes, kstart) {
+            search = after_key;
+            continue;
+        }
         let mut p = skip_spaces(bytes, after_key);
-        if p >= bytes.len() || bytes[p] != b'=' {
+        if p >= bytes.len() || bytes[p] != sep {
             search = after_key;
             continue;
         }
         p = skip_spaces(bytes, p + 1);
         let value_start = p;
-        while p < bytes.len() && !is_value_terminator(bytes[p]) {
+        // Already masked: `MASK` is `[REDACTED]`, whose own `]` is a mapping terminator, so a
+        // second pass would otherwise read `[REDACTED` as the value, mask it again and append a
+        // stray `]`. Recognise the mask whole and step over it.
+        if s[value_start..].starts_with(MASK) {
+            search = value_start + MASK.len();
+            continue;
+        }
+        // A flow mapping closes on `}`/`]`. Those are not delimiters for `key=value` or for a
+        // header value, where widening the stop would leave a tail of the secret in place, so the
+        // mapping form carries its own end-of-value rule rather than changing the shared helper.
+        let closes_mapping = |b: u8| mapping_only && (b == b'}' || b == b']');
+        while p < bytes.len() && !is_value_terminator(bytes[p]) && !closes_mapping(bytes[p]) {
             p += 1;
         }
         let value_end = p;
+        if mapping_only && !ends_the_line_after_value(bytes, value_end) {
+            // `password: see the vault` — a bare word followed by more prose is a sentence, not a
+            // mapping entry. A real entry's value is the last thing on the line (or is followed
+            // only by a `#` comment).
+            search = value_end.max(after_key);
+            continue;
+        }
         let value = &s[value_start..value_end];
         if value_end > value_start && value != MASK {
             out.push_str(&s[cursor..value_start]);
@@ -353,6 +427,18 @@ fn scrub_kv(s: &str, key: &str) -> String {
     }
     out.push_str(&s[cursor..]);
     out
+}
+
+/// True when only spaces/tabs and, optionally, a `#` comment follow `p` before the line ends.
+fn ends_the_line_after_value(bytes: &[u8], p: usize) -> bool {
+    let mut q = p;
+    while q < bytes.len() && (bytes[q] == b' ' || bytes[q] == b'\t') {
+        q += 1;
+    }
+    if q >= bytes.len() {
+        return true;
+    }
+    matches!(bytes[q], b'\n' | b'\r' | b'#' | b',' | b'}' | b']')
 }
 
 const ASSIGNMENT_KEYS: &[&str] = &[
@@ -385,8 +471,8 @@ fn scrub_netrc_password(s: &str) -> String {
     // attributes `login`/`account`/`password` belong to it. So the value is masked only while
     // an entry is open, and the entry closes on the first token that is not a netrc keyword —
     // which is what stops one stray `machine` in prose from masking the rest of a sentence.
-    // `password=value` and `password: value` are not this rule's job: `scrub_kv` owns the
-    // `key=value` form and still runs, so narrowing here does not drop that coverage.
+    // `key=value` and `key: value` are not this rule's job: `scrub_kv` owns both and runs
+    // before this rule, so narrowing here drops neither form.
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -619,6 +705,68 @@ mod tests {
         assert!(!out.contains("s3cretpw"), "{out:?}");
         assert!(out.contains(&format!("alice:{MASK}@")), "{out:?}");
     }
+
+
+// #500 follow-up: `key: value` is a YAML mapping, a config line, or an HTTP header — none of which
+// `scrub_kv` matched before, because it only knew `key=value`. Every one of those is a real leak
+// shape, so they are masked now.
+//
+// The separator alone cannot decide: `password: hunter2` and `the password: see the vault` are the
+// same shape. Two conditions separate them — the key has to begin its line (the way a YAML key or
+// a header name does), and the value has to be the rest of that line.
+#[test]
+fn colon_form_yaml_and_header_values_are_masked() {
+    // A key at the start of the text or of a line, with or without indentation.
+    assert_eq!(redact_secrets("password: hunter2"), format!("password: {MASK}"));
+    assert_eq!(redact_secrets("  api_key: abc123"), format!("  api_key: {MASK}"));
+    // A list item.
+    assert_eq!(redact_secrets("- password: listitem9"), format!("- password: {MASK}"));
+    // A flow mapping.
+    assert_eq!(redact_secrets("{password: flowval1}"), format!("{{password: {MASK}}}"));
+    // A trailing comment is not part of the value.
+    assert_eq!(
+        redact_secrets("password: hunter2  # prod"),
+        format!("password: {MASK}  # prod")
+    );
+    // A header name carries the key behind a prefix.
+    assert_eq!(redact_secrets("X-Api-Key: abc123def"), format!("X-Api-Key: {MASK}"));
+    assert_eq!(redact_secrets("Secret: topsecret9"), format!("Secret: {MASK}"));
+    // A multi-line config: only the credential line is touched, its neighbours are not.
+    let cfg = "database:\n  password: s3cret\n  host: db.internal";
+    let out = redact_secrets(cfg);
+    assert!(!out.contains("s3cret"), "{out:?}");
+    assert!(out.contains("host: db.internal"), "non-secret line lost: {out:?}");
+}
+
+// The prose guard: this must NOT become a false positive, and the same words must stay intact.
+#[test]
+fn colon_form_does_not_mask_prose() {
+    for text in [
+        "the password: see the vault",
+        "password: see the vault",
+        "The account password: rotates monthly",
+        "- password: see the vault",
+        "note that the api_key: never printed",
+        "time: 12:30 and password policy: reviewed",
+    ] {
+        assert_eq!(redact_secrets(text), text, "prose must be untouched: {text:?}");
+    }
+}
+
+// A non-credential key keeps its value even in a perfect YAML position — the rule keys off the
+// field name, not off the shape alone.
+#[test]
+fn colon_form_leaves_ordinary_keys_alone() {
+    for text in ["host: db.internal", "retries: 3", "note: deploys on Friday"] {
+        assert_eq!(redact_secrets(text), text, "non-secret key must be untouched: {text:?}");
+    }
+}
+
+#[test]
+fn colon_form_masking_is_idempotent() {
+    let once = redact_secrets("password: hunter2");
+    assert_eq!(redact_secrets(&once), once, "second pass changed the text");
+}
 
     #[test]
     fn ordinary_text_is_unchanged() {
