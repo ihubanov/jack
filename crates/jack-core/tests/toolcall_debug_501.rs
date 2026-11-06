@@ -248,9 +248,7 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
     let child_line = calls
         .iter()
         .find(|line| line.contains("call_id=child-read-501"))
-        .unwrap_or_else(|| {
-            panic!("a child's tool call left no debug line; saw: {calls:#?}")
-        });
+        .unwrap_or_else(|| panic!("a child's tool call left no debug line; saw: {calls:#?}"));
     assert!(
         child_line.contains(&format!("agent={CHILD_ID}")),
         "a child's tool call must be attributed to the child, got: {child_line}"
