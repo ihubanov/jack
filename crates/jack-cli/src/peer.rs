@@ -292,7 +292,7 @@ mod tests {
             Frame::message(
                 "peerC-yj",
                 "HELLO-FROM-A-PROBE",
-                &format!("uds:{}", own.display())
+                format!("uds:{}", own.display())
             )
         );
 
