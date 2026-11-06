@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.23.23
-SAGE_SHA=96c297521ea5790029f1d0dffca0087db402d6e6
+SAGE_TAG=v11.25.2
+SAGE_SHA=234cfdf7f5a40e9f4a635fe8ba8150f46dd5abc8
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-10-13
-SAGE_PIN_PREVIOUS=v11.23.16 (58812b01) — the value first quoted in #147, stale within a day
+SAGE_PINNED_AT=2026-11-05
+SAGE_PIN_PREVIOUS=v11.25.1 (62723cc3823fcab6867d8dd49ef089054f0f2472) — replaced by the #533 Companion signer fix (42baa47d) and the #534 v17b judge pin (0b5cf0a1)

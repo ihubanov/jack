@@ -1680,7 +1680,10 @@ pub(crate) fn ensure() -> Result<String, String> {
         }
         let embed_record = start_embed();
         embed_up = embed_tier_answered(embed_record.as_ref());
-        if let Err(e) = start_locked(&home) {
+        // #451: the rerank pool cap follows the device tier this run measured (GPU → full ask,
+        // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
+        let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
+        if let Err(e) = start_locked(&home, rerank_max_candidates) {
             // The node never came up: do not leave its embedder running unattached.
             if let Some(server) = take_embed_local() {
                 let _ = server.stop();
@@ -1705,7 +1708,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             match sentinel_addr(&home) {
                 Some(addr) => match prepare_managed_judge(&addr, &home) {
                     Ok(true) => {
-                        if let Err(e) = restart_node_for_judge(&home) {
+                        if let Err(e) = restart_node_for_judge(&home, rerank_max_candidates) {
                             if let Some(server) = take_embed_local() {
                                 let _ = server.stop();
                             }
@@ -2355,7 +2358,7 @@ fn kill_managed(pid: u64) {
 /// start-time identity rule every teardown uses and starts it again. The embedding tier is an
 /// independent server and is deliberately left running, and the reranker is SAGE's managed
 /// sidecar (one per device), so the node restart does not touch it.
-fn restart_node_for_judge(home: &Path) -> Result<(), String> {
+fn restart_node_for_judge(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
     if let Some(v) = read_sentinel_json(home) {
         if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
             let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
@@ -2365,7 +2368,7 @@ fn restart_node_for_judge(home: &Path) -> Result<(), String> {
             }
         }
     }
-    start_locked(home)
+    start_locked(home, rerank_max_candidates)
 }
 
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
@@ -2499,6 +2502,36 @@ fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime:
 
 /// The sentinel key recording the reranker this node serves (#436).
 const RERANK_KEY: &str = "rerank";
+
+/// The node's own stderr, captured at spawn so SAGE's fallback warning is observable (#451).
+///
+/// SAGE's `serve` logger writes to stderr only (`cmd/sage-gui/node.go`,
+/// `zerolog.ConsoleWriter{Out: os.Stderr}`); Jack used to discard it with `Stdio::null()`. A file
+/// redirect keeps the daemon off our pipes (the #404 contract) while retaining the ONE signal that
+/// names a rerank fallback at the control-flow position where SAGE takes it.
+pub(crate) const NODE_LOG: &str = "sage-gui.log";
+
+/// SAGE's own words when a hybrid recall's reranker failed and the store kept RRF order
+/// (`cmd/sage-gui/rerank_fallback_log.go`, v11.25.1). The logger is rate-limited to one line per
+/// minute, so this is a POSITIVE fallback witness: its absence is not proof a rerank completed.
+const RERANK_FALLBACK_LOG_MARKER: &str = "hybrid recall reranker failed; results kept RRF order";
+
+/// The node variable that caps how many fused candidates one rerank call scores (#451,
+/// `internal/embedding/reranker.go` `SAGE_RERANK_MAX_CANDIDATES`, v11.25.1).
+const RERANK_MAX_CANDIDATES_ENV: &str = "SAGE_RERANK_MAX_CANDIDATES";
+
+/// The pool a CPU-class device can score inside SAGE's default 2000 ms budget (#451).
+///
+/// Measured on the Jetson AGX Orin CPU tier: 10 documents p50 779 ms / p95 783 ms (synthetic) and
+/// p50 1443 ms / p95 1446 ms (record-like ~110-token documents); 20 documents already exceeded
+/// 2000 ms. See `docs/provenance/sage/451-rerank-pool.md`.
+const RERANK_MAX_CANDIDATES_CPU: u32 = 10;
+
+/// The pool a GPU-accelerated reranker may score (#451): the full ask Jack can send, 20 (`top_k`)
+/// × 2 (SAGE's default oversample). SAGE's own managed sidecar starts CPU-only today
+/// (`internal/rerankd/rerankd.go` `Start` argv carries no `-ngl`), so this arm applies only when
+/// the recorded device tier is a GPU and the operator's sidecar offloads.
+const RERANK_MAX_CANDIDATES_GPU: u32 = 40;
 
 /// How long the post-start reconciliation may spend on ONE node request. The node is already up;
 /// a health read that cannot answer in this window is reported unverified rather than stalling the
@@ -2682,11 +2715,20 @@ pub(crate) fn judge_unavailable() -> Option<String> {
     JUDGE_UNAVAILABLE.lock().ok().and_then(|slot| slot.clone())
 }
 
-/// A snapshot of the reranker's own log taken BEFORE a recall, so only the lines the node writes
-/// for THIS call are classified (#436).
+/// A snapshot of the two logs that can witness one recall, taken BEFORE it (#436/#451).
+///
+/// * `sidecar` — SAGE's `rerankd.log`: llama.cpp's own slot lines (`Completed`/`Cancelled`).
+/// * `node` — SAGE's `serve` stderr, captured at spawn: SAGE's own words when it FELL BACK
+///   (`RERANK_FALLBACK_LOG_MARKER`), which is the control-flow position where the fallback happens.
+///
+/// The paths are recorded even when they do not exist yet, so the absence of a log becomes a LOUD
+/// `UNVERIFIED` verdict instead of the silent early return that hid every fallback on a device
+/// whose node adopted a sidecar started by another (shared 8082) SAGE home (#451).
 pub(crate) struct RerankWatch {
-    log: PathBuf,
-    offset: u64,
+    sidecar: PathBuf,
+    sidecar_offset: u64,
+    node: PathBuf,
+    node_offset: u64,
     budget_ms: u64,
 }
 
@@ -2695,37 +2737,91 @@ impl RerankWatch {
     pub(crate) fn budget_ms(&self) -> u64 {
         self.budget_ms
     }
+
+    /// A watch over explicit paths, for tests. Production goes through [`rerank_watch_start`].
+    #[cfg(test)]
+    pub(crate) fn for_test(sidecar: PathBuf, node: PathBuf, budget_ms: u64) -> Self {
+        let offset = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        Self {
+            sidecar_offset: offset(&sidecar),
+            node_offset: offset(&node),
+            sidecar,
+            node,
+            budget_ms,
+        }
+    }
 }
 
-/// Take the pre-recall snapshot of SAGE's sidecar log (#436/#451).
+/// Take the pre-recall snapshot of the reranker's evidence (#436/#451).
 ///
-/// `None` when there is nothing to check: no reranker recorded for this node (a remote endpoint
-/// has no local log), or `<SAGE_HOME>/rerankd.log` does not exist yet (the node has not started
-/// its managed sidecar).
+/// `None` only when there is no LOCAL reranker to witness: the sentinel records no managed
+/// reranker (a remote endpoint has no local sidecar). Once a reranker is recorded, this returns a
+/// watch even when today's log files are absent — the witness must be able to say `UNVERIFIED`
+/// loudly rather than skip the check. Reading the two files costs two `stat`s and never makes a
+/// rerank call.
 ///
-/// Since #451 this is taken on EVERY recall, not only under `--debug`: a cancelled rerank leaves
-/// the results RRF-ordered, and that has to be reportable in the turn itself. Reading a log
-/// costs one stat/open and never makes a rerank call.
+/// Since #451 this is taken on EVERY recall, not only under `--debug`: a fallback leaves the
+/// results RRF-ordered, and that has to be reportable in the turn itself.
 pub(crate) fn rerank_watch_start() -> Option<RerankWatch> {
-    let home = sage_home()?;
-    let v = read_sentinel_json(&home)?;
+    rerank_watch_start_at(&sage_home()?)
+}
+
+/// [`rerank_watch_start`] for an explicit data root (the test seam).
+fn rerank_watch_start_at(home: &Path) -> Option<RerankWatch> {
+    let v = read_sentinel_json(home)?;
     let rerank = v.get(RERANK_KEY)?;
     rerank
         .get("url")
         .and_then(serde_json::Value::as_str)
         .filter(|u| !u.is_empty())?;
-    let log = home.join(SIDECAR_LOG);
-    let offset = std::fs::metadata(&log).ok()?.len();
+    // The sentinel's `log` is the path the node's setup report named. The node that owns the
+    // process writes there; when another SAGE home on the same device spawned the shared sidecar
+    // (port 8082), the file is absent here and the witness reports UNVERIFIED — it never guesses
+    // another home's path, and it never reads the retired `rerank-sidecar.log`.
+    let sidecar = rerank
+        .get("log")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| home.join(SIDECAR_LOG), PathBuf::from);
+    let node = home.join(NODE_LOG);
+    let offset = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let budget_ms = rerank_budget_ms() as u64;
     Some(RerankWatch {
-        log,
-        offset,
+        sidecar_offset: offset(&sidecar),
+        node_offset: offset(&node),
+        sidecar,
+        node,
         budget_ms,
     })
 }
 
-/// What the sidecar's own log says happened during [`RerankWatch`]'s window — the node's REAL
-/// rerank call, not a speculative second one.
+/// Read the bytes appended to `path` since `offset` (the window this recall opened).
+fn read_window(path: &Path, offset: u64) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if len < offset {
+        return Err(format!(
+            "{} was truncated under this recall (the process restarted)",
+            path.display()
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What the node's own two logs say happened during [`RerankWatch`]'s window.
+///
+/// A positive signal wins: SAGE's own fallback sentence, then llama.cpp's terminal slot line.
+/// `Err` means the ordering could not be verified (no log to read) — the caller reports that
+/// LOUDLY in `--debug`, but does not turn a client-side gap into a fallback claim.
 ///
 /// The recall has already returned, so the only reason a line can be missing is flush ordering;
 /// poll for [`RERANK_WITNESS_WAIT`] and then report what is there (an in-flight or absent call is
@@ -2733,36 +2829,31 @@ pub(crate) fn rerank_watch_start() -> Option<RerankWatch> {
 pub(crate) fn rerank_witness(
     watch: &RerankWatch,
 ) -> Result<jack_sage::rerank_server::RerankCall, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use jack_sage::rerank_server::RerankCall;
     let deadline = Instant::now() + RERANK_WITNESS_WAIT;
     loop {
-        let mut file =
-            std::fs::File::open(&watch.log).map_err(|e| format!("{}: {e}", watch.log.display()))?;
-        let len = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", watch.log.display()))?
-            .len();
-        if len < watch.offset {
-            return Err(format!(
-                "{} was truncated under this recall (the reranker restarted)",
-                watch.log.display()
-            ));
-        }
-        file.seek(SeekFrom::Start(watch.offset))
-            .map_err(|e| format!("{}: {e}", watch.log.display()))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| format!("{}: {e}", watch.log.display()))?;
-        let call = jack_sage::rerank_server::classify_log(&String::from_utf8_lossy(&bytes));
-        if !matches!(
-            call,
-            jack_sage::rerank_server::RerankCall::NoCall
-                | jack_sage::rerank_server::RerankCall::InFlight
-        ) {
-            return Ok(call);
-        }
-        if Instant::now() >= deadline {
-            return Ok(call);
+        let node = read_window(&watch.node, watch.node_offset);
+        let sidecar = read_window(&watch.sidecar, watch.sidecar_offset);
+        let fell_back = node
+            .as_deref()
+            .is_ok_and(|tail| tail.contains(RERANK_FALLBACK_LOG_MARKER));
+        let call = sidecar
+            .as_deref()
+            .map_or(RerankCall::NoCall, jack_sage::rerank_server::classify_log);
+        let definitive = fell_back
+            || matches!(
+                call,
+                RerankCall::Completed | RerankCall::Cancelled | RerankCall::Mixed
+            );
+        if definitive || Instant::now() >= deadline {
+            return match (fell_back, sidecar.map(|_| call)) {
+                // SAGE said it fell back, and the sidecar also shows a finished call: overlapping
+                // recalls, so which ordering THIS one got is not attributable.
+                (true, Ok(RerankCall::Completed)) => Ok(RerankCall::Mixed),
+                (true, _) => Ok(RerankCall::Cancelled),
+                (false, Ok(call)) => Ok(call),
+                (false, Err(reason)) => Err(reason),
+            };
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -3645,7 +3736,7 @@ fn bind_addr(addr: &str) -> Option<SocketAddr> {
 /// #195: ports are SELECTED FRESH each attempt. Between probing a free port and `sage-gui` binding
 /// it, something else can take it — so a failed start retries with a NEW selection, bounded, and
 /// exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
-fn start_locked(home: &Path) -> Result<(), String> {
+fn start_locked(home: &Path, rerank_max_candidates: u32) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
         format!(
             "Jack's SAGE node binary (sage-gui) was not found: set JACK_SAGE_BIN or run \
@@ -3660,7 +3751,7 @@ fn start_locked(home: &Path) -> Result<(), String> {
     for _ in 0..START_ATTEMPTS {
         let ports = select_ports()?;
         tried = ports.describe();
-        match spawn_and_wait(home, &bin, ports) {
+        match spawn_and_wait(home, &bin, ports, rerank_max_candidates) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
@@ -3729,6 +3820,21 @@ fn apply_judge_env(cmd: &mut Command, enabled: bool) {
         .env_remove("SAGE_HUNCH_INCLUDE_DOMAINS");
 }
 
+/// The rerank pool cap for the device tier this run measured (#451).
+///
+/// A `gpu` embed tier may score the full ask (40 candidates); every other answer — `cpu`,
+/// `remote`, `none`, or no record at all — takes the conservative CPU bound (10), the only value
+/// measured to fit SAGE's 2000 ms default on this fleet's CPU tier.
+fn rerank_max_candidates_for(embed_record: Option<&serde_json::Value>) -> u32 {
+    match embed_record
+        .and_then(|record| record.get("tier"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("gpu") => RERANK_MAX_CANDIDATES_GPU,
+        _ => RERANK_MAX_CANDIDATES_CPU,
+    }
+}
+
 /// Build the `sage-gui serve` command Jack spawns, carrying the FULL environment the node runs
 /// under.
 ///
@@ -3737,7 +3843,7 @@ fn apply_judge_env(cmd: &mut Command, enabled: bool) {
 /// service, and without it every start — and every test run — opens the SAGE dashboard in a browser
 /// tab on the operator's machine. Opening the dashboard can become an explicit user command later,
 /// but a background service must never do it implicitly (#237).
-fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
+fn spawn_command(bin: &Path, home: &Path, ports: NodePorts, rerank_max_candidates: u32) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("serve")
         .env("SAGE_HOME", home)
@@ -3753,10 +3859,20 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
         )
         .env("SAGE_NO_BROWSER", "1");
     apply_judge_env(&mut cmd, judge_server::gate_enabled());
-    // #436 S1: no `SAGE_RERANK_*` is set. The reranker is SAGE's managed sidecar; Jack starts it
-    // through the node's own setup routes after boot (which persist `reranker_managed=1`), and a
-    // stored preference then governs every later boot. Forcing an env switch here would mask that
-    // managed state — and could point the node at an endpoint nothing serves.
+    // #451: the rerank pool cap. Since SAGE v11.25.1 (upstream PR #528) the pool is sized from
+    // the caller's `top_k` × oversample, and `SAGE_RERANK_MAX_CANDIDATES` hard-caps it — the knob
+    // the 100-document pool lacked. Jack sets a DEVICE-AWARE default: 10 documents is what the
+    // Jetson CPU tier scores inside the 2000 ms budget; a GPU tier may score the full ask (40).
+    // An operator's own value in Jack's environment is passed through untouched.
+    if std::env::var_os(RERANK_MAX_CANDIDATES_ENV).is_none() {
+        cmd.env(RERANK_MAX_CANDIDATES_ENV, rerank_max_candidates.to_string());
+    }
+    // #436 S1: no OTHER `SAGE_RERANK_*` is set. The reranker itself is SAGE's managed sidecar;
+    // Jack starts it through the node's setup routes after boot (which persist
+    // `reranker_managed=1`), and a stored preference then governs every later boot. Forcing an
+    // endpoint/enable switch here would mask that managed state — and could point the node at an
+    // endpoint nothing serves. `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement
+    // switch: it cannot start, stop, or redirect the sidecar.
     // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
     // its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never places its key there), and this
     // enrols Jack's separate companion key as an ordinary Member with an owned home domain in one
@@ -3841,16 +3957,38 @@ fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
 /// readiness failure the child is killed and REAPED so the next attempt can re-select ports
 /// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
 /// it when the last attacher exits (#218 item 3).
-fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
+fn spawn_and_wait(
+    home: &Path,
+    bin: &Path,
+    ports: NodePorts,
+    rerank_max_candidates: u32,
+) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
-    let mut node_cmd = spawn_command(bin, home, ports);
-    node_cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut node_cmd = spawn_command(bin, home, ports, rerank_max_candidates);
+    node_cmd.stdin(Stdio::null());
+    // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
+    // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
+    // A FILE is still not our pipe, so the #404 Windows-handle rule is untouched; if the log
+    // cannot be opened the old `null` behaviour is kept rather than failing the start.
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join(NODE_LOG))
+    {
+        Ok(file) => {
+            let err = file
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            node_cmd.stdout(Stdio::from(file)).stderr(err);
+        }
+        Err(_) => {
+            node_cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
     let child =
         spawn_detached(&mut node_cmd).map_err(|e| format!("start {}: {e}", bin.display()))?;
 
@@ -4139,6 +4277,7 @@ mod tests {
             Path::new("/nonexistent/sage-gui"),
             Path::new("/tmp/sage-home"),
             ports,
+            RERANK_MAX_CANDIDATES_CPU,
         );
         let has = cmd
             .get_envs()
@@ -4224,6 +4363,7 @@ mod tests {
             Path::new("/nonexistent/sage-gui"),
             Path::new("/tmp/sage-home"),
             test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
         );
         for key in [
             "SAGE_RERANK_ENABLED",
@@ -4236,6 +4376,84 @@ mod tests {
                 "{key} must be left to SAGE's managed preference"
             );
         }
+    }
+
+    /// #451: the device-aware `SAGE_RERANK_MAX_CANDIDATES` cap is the ONE size knob Jack sets.
+    /// A CPU tier gets the measured 10-document bound; a GPU tier may ask for the full pool
+    /// (20 top_k × SAGE's oversample 2). The env is present in the spawned node exactly once.
+    #[test]
+    fn the_rerank_pool_cap_follows_the_device_tier() {
+        let cpu = serde_json::json!({ "tier": "cpu" });
+        let gpu = serde_json::json!({ "tier": "gpu" });
+        let none = serde_json::json!({ "tier": "none" });
+        assert_eq!(
+            rerank_max_candidates_for(Some(&cpu)),
+            RERANK_MAX_CANDIDATES_CPU
+        );
+        assert_eq!(
+            rerank_max_candidates_for(Some(&gpu)),
+            RERANK_MAX_CANDIDATES_GPU
+        );
+        assert_eq!(
+            rerank_max_candidates_for(Some(&none)),
+            RERANK_MAX_CANDIDATES_CPU,
+            "a device with no local tier takes the conservative CPU bound"
+        );
+        assert_eq!(
+            rerank_max_candidates_for(None),
+            RERANK_MAX_CANDIDATES_CPU,
+            "no record is unknown, never a licence for the larger pool"
+        );
+
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            Path::new("/tmp/sage-home"),
+            test_ports(),
+            RERANK_MAX_CANDIDATES_GPU,
+        );
+        let entries: Vec<_> = cmd
+            .get_envs()
+            .filter(|(k, _)| *k == std::ffi::OsStr::new(RERANK_MAX_CANDIDATES_ENV))
+            .collect();
+        assert_eq!(entries.len(), 1, "the cap is set exactly once");
+        assert_eq!(
+            entries[0].1,
+            Some(std::ffi::OsStr::new("40")),
+            "a GPU tier caps at the full ask"
+        );
+    }
+
+    /// #451: a recorded reranker yields a watch EVEN WHEN today's two logs do not exist. The old
+    /// `metadata(...).ok()?` turned the shared-device shape — the sidecar was spawned by another
+    /// SAGE home on 8082, so `<jack home>/rerankd.log` never appears — into `None`, and the caller
+    /// then returned without writing a line. A watch here forces the loud UNVERIFIED verdict.
+    #[test]
+    fn a_recorded_reranker_yields_a_watch_without_its_logs() {
+        let dir = std::env::temp_dir().join(format!("jack-451-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            sentinel(&dir),
+            serde_json::json!({
+                "addr": "127.0.0.1:1",
+                "rerank": {"url": "http://127.0.0.1:8082", "log": dir.join("rerankd.log")}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let watch = rerank_watch_start_at(&dir).expect("a recorded reranker is watched");
+        assert_eq!(watch.sidecar, dir.join("rerankd.log"));
+        assert_eq!(watch.node, dir.join(NODE_LOG));
+        assert_eq!(watch.sidecar_offset, 0, "an absent log starts at offset 0");
+        assert_eq!(watch.node_offset, 0);
+
+        // With no reranker recorded there is nothing local to witness (a remote endpoint).
+        std::fs::write(
+            sentinel(&dir),
+            serde_json::json!({"addr": "127.0.0.1:1"}).to_string(),
+        )
+        .unwrap();
+        assert!(rerank_watch_start_at(&dir).is_none());
     }
 
     fn test_ports() -> NodePorts {
@@ -4318,7 +4536,12 @@ mod tests {
         }
 
         // The built command carries the genesis-only bootstrap ...
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
+        );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
             Some(companion.as_os_str()),
@@ -4381,7 +4604,12 @@ mod tests {
             "no companion identity is created on a legacy home"
         );
 
-        let cmd = spawn_command(Path::new("/nonexistent/sage-gui"), &home, test_ports());
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
+        );
         assert!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
             "an initialized legacy node must not be re-bootstrapped"

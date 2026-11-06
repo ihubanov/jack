@@ -8,7 +8,7 @@ shim.
 ## 1. Who owns the judge
 
 Nobody on Jack's side (operator ruling 23955). The pinned node builds the gate itself from
-`SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16` at boot; the model lives in the **one managed
+`SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b` at boot; the model lives in the **one managed
 Ollama per device**, on `127.0.0.1:11434`, which SAGE installs, starts, probes and restarts.
 
 Route (b) — a Jack-spawned `llama-server` plus a bundled Hunch service, with a lasting-floor
@@ -27,7 +27,7 @@ default: tasks never reach the judge and lifecycle noise is filtered before writ
 The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
 disables it per device. When it is on, Jack:
 
-1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16`,
+1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b`,
    the CPU placement pin `OLLAMA_LLM_LIBRARY=cpu` (#452), and the cost pair
    `OLLAMA_KEEP_ALIVE=30m` + `LLAMA_ARG_THREADS=4` (#474, §2.1), and
    removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE

@@ -23,8 +23,9 @@
 //! * a dashboard health body without `embedder.reranker` is reported unverified
 //!   ([`a_health_without_the_reranker_block_is_reported_unverified`]).
 //!
-//! Every test also asserts the child environment carries NO `SAGE_RERANK_*`: a launcher's value
-//! must not override SAGE's stored managed preference.
+//! Every test also asserts the child environment carries no placement switch (`SAGE_RERANK_ENABLED`
+//! / `_KIND` / `_URL` / `_MODEL`) — a launcher's value must not override SAGE's stored managed
+//! preference — and that the ONE size knob Jack sets is the device-aware pool cap (#451).
 
 mod common;
 
@@ -47,7 +48,7 @@ url = "http://%s" % addr
 calls_path = os.environ.get("RERANK_TEST_CALLS", "")
 with open(os.environ["RERANK_TEST_ENV"], "w") as f:
     for k in ("SAGE_RERANK_ENABLED", "SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL",
-              "SAGE_RERANK_TIMEOUT_MS"):
+              "SAGE_RERANK_TIMEOUT_MS", "SAGE_RERANK_MAX_CANDIDATES"):
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
 available = os.environ.get("RERANK_TEST_AVAILABLE", "1") == "1"
 running = os.environ.get("RERANK_TEST_RUNNING", "0") == "1"
@@ -259,7 +260,7 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn assert_no_rerank_environment(env_file: &Path, log: &str) {
+fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
     for key in [
         "SAGE_RERANK_ENABLED",
         "SAGE_RERANK_KIND",
@@ -272,6 +273,13 @@ fn assert_no_rerank_environment(env_file: &Path, log: &str) {
             "{key} must be left to SAGE's managed preference; jack.err:\n{log}"
         );
     }
+    // #451: the ONE `SAGE_RERANK_*` Jack sets is the size cap, and with no GPU tier measured in
+    // this harness it is the CPU bound.
+    assert_eq!(
+        env_file_value(env_file, "SAGE_RERANK_MAX_CANDIDATES").as_deref(),
+        Some("10"),
+        "the rerank pool must be capped at the CPU bound; jack.err:\n{log}"
+    );
 }
 
 #[test]
@@ -333,7 +341,7 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
         log.contains("node reports its managed reranker enabled"),
         "jack.err:\n{log}"
     );
-    assert_no_rerank_environment(&env_file, &log);
+    assert_rerank_environment_is_cap_only(&env_file, &log);
 
     let _ = jack.kill();
     let _ = jack.wait();
@@ -372,7 +380,7 @@ fn an_adopted_sidecar_is_not_started_again() {
         Some("managed"),
         "jack.err:\n{log}"
     );
-    assert_no_rerank_environment(&env_file, &log);
+    assert_rerank_environment_is_cap_only(&env_file, &log);
 
     let _ = jack.kill();
     let _ = jack.wait();
@@ -407,7 +415,7 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
         Some(true),
         "jack.err:\n{log}"
     );
-    assert_no_rerank_environment(&env_file, &log);
+    assert_rerank_environment_is_cap_only(&env_file, &log);
 
     let _ = jack.kill();
     let _ = jack.wait();
@@ -437,7 +445,7 @@ fn no_managed_reranker_is_loud() {
         Some("none"),
         "jack.err:\n{log}"
     );
-    assert_no_rerank_environment(&env_file, &log);
+    assert_rerank_environment_is_cap_only(&env_file, &log);
 
     let _ = jack.kill();
     let _ = jack.wait();

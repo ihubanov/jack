@@ -12,7 +12,7 @@
 //! * the first Jack asks the node for the managed runtime when it is absent (`install-ollama`
 //!   once, `start-ollama` once), restarts the node the single time that makes SAGE build the
 //!   judge, and records the NODE's report (`judge.enabled`, never a pid);
-//! * the node is booted with `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16` and with any
+//! * the node is booted with `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b` and with any
 //!   `SAGE_HUNCH_URL`/`_INCLUDE_DOMAINS` removed — route (b)'s judge service can never be selected;
 //! * a SECOND `jack` attaching beside the first calls neither install nor start, reuses the same
 //!   node pid, and adds no judge record of its own;
@@ -550,7 +550,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     );
     assert_eq!(
         judge.get("model").and_then(serde_json::Value::as_str),
-        Some("sage-memory-judge:v16")
+        Some("sage-memory-judge:v17b")
     );
     // Route (a) owns no judge process, so there is no pid to stop with the node.
     assert!(
@@ -594,7 +594,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     assert!(
         node_env
             .lines()
-            .any(|l| l == "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16"),
+            .any(|l| l == "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b"),
         "the node must be told the managed judge model; node env:\n{node_env}"
     );
     assert!(

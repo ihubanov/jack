@@ -4,7 +4,7 @@
 //! # Who owns the judge
 //!
 //! Nobody on Jack's side. SAGE builds the gate itself from
-//! `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v16` at node boot (`cmd/sage-gui/local_judge.go`);
+//! `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b` at node boot (`cmd/sage-gui/local_judge.go`);
 //! the model lives in the one managed Ollama per device, on `127.0.0.1:11434`, which SAGE starts,
 //! probes and restarts. Jack neither serves the model, nor spawns an engine, nor keeps a model
 //! file. It supplies the one environment value that turns the gate on and, at first run, asks the
@@ -51,7 +51,7 @@ pub const GATE_ACTIVE_ENV: &str = "JACK_SAGE_GATE_ACTIVE";
 
 /// The model name that selects SAGE's pinned local judge. SAGE reads this env name at boot
 /// (`cmd/sage-gui/local_judge.go`); Jack only supplies it.
-pub const JUDGE_MODEL: &str = "sage-memory-judge:v16";
+pub const JUDGE_MODEL: &str = "sage-memory-judge:v17b";
 
 /// The env name SAGE reads to build the local judge. Setting it is what turns the gate on; SAGE's
 /// managed Ollama is the backend, so no URL is configured.
@@ -544,7 +544,7 @@ mod tests {
     /// The model string is SAGE's own tag, not a label Jack can drift.
     #[test]
     fn the_local_judge_model_is_sages_pinned_tag() {
-        assert_eq!(JUDGE_MODEL, "sage-memory-judge:v16");
+        assert_eq!(JUDGE_MODEL, "sage-memory-judge:v17b");
         assert_eq!(LOCAL_JUDGE_MODEL_ENV, "SAGE_LOCAL_JUDGE_MODEL");
     }
 

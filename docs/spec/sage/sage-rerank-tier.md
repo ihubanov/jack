@@ -21,7 +21,8 @@ sidecar per device on loopback 8082, shared with the operator's node.
 | file | written by | role |
 |---|---|---|
 | `<SAGE_HOME>/models/bge-reranker-v2-m3-Q8_0.gguf` | SAGE `rerankd` (or the guided `download`) | the pinned GGUF |
-| `<SAGE_HOME>/rerankd.log` | SAGE `rerankd` | the **sidecar log** named by every failure/evidence line |
+| `<SAGE_HOME>/rerankd.log` | SAGE `rerankd` | the **sidecar log** (written by the SAGE home that SPAWNED the sidecar; absent when this node adopted a shared one) |
+| `<SAGE_HOME>/sage-gui.log` | Jack's spawn of the node (stderr redirect, #451) | the **node log**: SAGE's own fallback sentence lands here |
 | `<SAGE_HOME>/rerankd.pid` | SAGE `rerankd` | adopt-or-spawn identity across node restarts |
 | `<config home>/sage/jack-node.json` → `rerank` | Jack's runtime | the **observed** tier: `managed`, URL, model, running, report, sidecar log, and the node's own read-back note |
 
@@ -138,28 +139,40 @@ inside the **hybrid** search, so:
 
 ## 5d. The candidate pool and the RRF fallback (#451)
 
-The pool a rerank scores is **SAGE's** decision, not the recall request's. On a post-v23 node the
-recall handler replaces every caller's `top_k` with its disclosure scan limit
-(`api/rest/memory_handler.go` `appV23DisclosureRecallScanLimit = 100`, applied by
-`disclosureRecallTopK`), and the store sizes the rerank pool from that scan limit
-(`internal/store/sqlite.go` `SearchHybrid`: `requestedTopK × rerankerOversample`, clamped). That is
-why a `top_k=5` recall was measured sending **docs=100** per `/v1/rerank` call — not Jack's request
-and not the probe's ten-document constant. SAGE owns the cap; see the #451 handoff.
+**Pool sizing moved into SAGE, and Jack sets its cap.** Up to v11.23.x the post-v23 recall handler
+replaced every caller's `top_k` with its disclosure scan limit
+(`api/rest/memory_handler.go` `appV23DisclosureRecallScanLimit = 100`), and the store sized the
+rerank pool from that scan limit — which is why a `top_k=5` recall was measured sending **docs=100**
+per `/v1/rerank` call. **SAGE v11.25.1 (upstream PR #528) decouples the two:** the handler passes
+the caller's `top_k` as `RerankTopK` (`api/rest/memory_handler.go` `RerankTopK:
+requestedRecallTopK(req.TopK)`), and `internal/store/sqlite.go` `SearchHybrid` sizes the pool from
+it (`rerankTopK × oversample`), hard-capped by `SAGE_RERANK_MAX_CANDIDATES`
+(`internal/embedding/reranker.go`).
 
 Jack's side is:
 
 - **Cap the ask.** `MAX_RECALL_TOP_K = 20` (`crates/jack-sage/src/wire.rs`), matching the node's own
   dashboard recall clamp. Jack's ordinary recall asks `top_k = 5` (a 10-document pool at SAGE's
   oversample 2).
+- **Set the pool cap, device-aware.** At node spawn Jack exports `SAGE_RERANK_MAX_CANDIDATES` = **10**
+  on a CPU tier (the measured fit for `SAGE_RERANK_TIMEOUT_MS=2000`) and **40** on a GPU tier (the
+  full ask, 20 × oversample 2). An operator's own value in Jack's environment is passed through.
+  SAGE reads it once at boot; an attacher is governed by the running node's value (restart it to
+  apply a new cap). SAGE's managed sidecar currently starts CPU-only (no `-ngl`), so the CPU bound
+  is the default in practice.
 - **Abort what it can.** The recall POST uses a socket deadline of `SAGE_RERANK_TIMEOUT_MS + 10 s`
   rather than the generic 60 s. When it fires the connection is closed, which is the only abort a
   plain HTTP recall can send; the node's request context — and the rerank call it runs under — is
   cancelled by that disconnect. A test holds the node's answer and asserts the peer FIN.
-- **Report the fallback.** The sidecar-log witness is taken on every recall (not only under
-  `--debug`). A witnessed `Cancelled` (the node's own deadline fired), `NoCall`, `InFlight`,
-  `Mixed` or unreadable log sets the envelope's `rerank_note`, which the rendered recall result
-  carries into the turn (`RERANK FALLBACK: … these results are RRF-ordered …`). The first one in a
-  process is also announced on the ordinary screen. A completed rerank adds nothing.
+- **Report the fallback, never silently.** Two logs witness a recall: SAGE's `rerankd.log` (llama.cpp
+  slot lines) and, since #451, the node's own stderr captured to `<SAGE_HOME>/sage-gui.log`. A
+  positive signal wins: SAGE's own sentence `hybrid recall reranker failed; results kept RRF order`
+  (the fallback's control-flow position; rate-limited to 1/min), then the sidecar's terminal line.
+  A witnessed fallback sets the envelope's `rerank_note` and logs `jack-rerank-fallback: RERANK
+  FALLBACK: …` on **every** recall; only the first in a process is also announced on the ordinary
+  screen. A log that cannot be read is reported as `UNVERIFIED` in `--debug` **without** a result
+  note (a missing log is a client-side gap, not proof of RRF order) — and it is never an early,
+  silent return. A completed rerank adds nothing to the turn.
 
 ## 6. Measured, and what is still open
 
@@ -194,15 +207,27 @@ class of device (an even longer document set; #436 note 24242).
 
 Still open:
 
-- **The pool cap is SAGE's to make.** The post-v23 disclosure scan limit (100) sizes the rerank
-  pool regardless of the caller's `top_k`. Jack cannot change it from the request or from any
-  `SAGE_RERANK_*` value; the handoff proposes decoupling the scan from the rerank pool and capping
-  the latter at `top_k × oversample`, device-aware and ≤10 on a CPU tier.
-- **The ON arm of the Jetson A/B is UNMEASURED at product quality.** The pinned node sent
-  **docs=100** per `/v1/rerank` call (not top_k 10 × oversample 2 = 20); every request exceeded the
-  node's 30 s timeout and was cancelled by the client, so there is no paired OFF/ON quality or
-  recall-latency value on that build. No `SAGE_RERANK_TIMEOUT_MS` value is set from an unmeasured
-  p95.
+- **RESOLVED in the pin bump:** SAGE **v11.25.1** (PR #528) sizes the pool from the caller's
+  `top_k × oversample` and honours `SAGE_RERANK_MAX_CANDIDATES`. The pool-cap handoff is closed for
+  this node version; the earlier 100-document measurement stays as the evidence that motivated it.
+- **The sidecar log is only readable when THIS node spawned the sidecar.** On a shared device the
+  operator's SAGE home owns the `8082` sidecar and writes `~/.sage/rerankd.log`; Jack's node
+  adopts it and its own `rerankd.log` never appears. `--debug` then says `UNVERIFIED` unless the
+  node log carries SAGE's fallback sentence — honest, but not a completion proof. SAGE exposing the
+  sidecar log path on `setup/status` (or a `rerank_completed` field on the recall response) would
+  close this; file it with sage-repo-dev if it matters.
+- **A real recall through SAGE v11.25.1 on the Jetson is UNMEASURED.** The pinned `sage-gui` WAS
+  built natively on the Jetson and reports `v11.25.1 (commit 62723cc…)`, and the pinned reranker
+  GGUF was fetched there with its sha256 verified. But a fresh node refused the Root identity for
+  recall ("the node refuses agent enrollment for Root"), and a companion-identity seed wrote
+  **0/12** (a fresh node has no owned/writable domain: `agents`/`domain_registry`/`access_grants`
+  are empty), so recall returned 0 records and SAGE never invoked the reranker for a recall. The
+  supporting number is Jack's own steady **10-document** probe — the shape a `top_k=5` recall
+  sends — through the node's adopted sidecar: **320–367 ms** vs `SAGE_RERANK_TIMEOUT_MS=2000`,
+  pool **10**, completed. That is NOT the recall proof. `SAGE_RERANK_TIMEOUT_MS` is unchanged
+  (no value is set from an unmeasured recall p95).
+- **The v11.23.x ON arm** measured `docs=100` per `/v1/rerank` and was cancelled at the node's
+  timeout; that is the earlier evidence the v11.25.1 pin's PR #528 closes, and it stays as history.
 - **The on/off A/B on Jack's own queries** continues off this laptop; it does not block this slice.
 - **The Metal/GPU tier was not measured** on the earlier host: it answered a Metal OOM while a CI
   job held its memory. The managed sidecar's `-ngl` is SAGE's choice, not Jack's.

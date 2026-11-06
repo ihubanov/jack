@@ -2276,19 +2276,43 @@ fn attach_rerank_witness(
     let Some(watch) = watch else {
         return;
     };
-    let witnessed = crate::sage_node::rerank_witness(watch).map_err(|e| e.to_string());
-    // The witness is consumed twice: the debug line and the result note. `Result<_, String>` is
-    // not `Copy`, so the earlier consumer takes a clone.
-    let note = rerank_fallback_note(witnessed.clone(), watch.budget_ms());
-    jack_provider::debug::log(&rerank_evidence_line(witnessed, watch.budget_ms()));
+    let (evidence, note) = rerank_witness_report(watch);
+    // The evidence line goes to `--debug` on EVERY hybrid recall, whether the reranker finished,
+    // fell back, or could not be read: silence in the debug log is what hid 268 cancelled reranks
+    // on J1 (#451). A missing log is UNVERIFIED, never a fallback claim, so it does not add a
+    // result note.
+    jack_provider::debug::log(&evidence);
     if let Some(note) = note {
+        // #451: every fallback is greppable in `--debug` (not only the first per process); the
+        // pre-screen announcement stays once per process so a long session is not banner-spam.
+        jack_provider::debug::log(&format!("jack-rerank-fallback: {note}"));
         crate::sage_node::announce_rerank_fallback(&note);
         outcome.envelope_mut().rerank_note = Some(note);
     }
 }
 
-/// The loud, result-facing words for a witnessed rerank outcome. `Completed` and "nothing to
-/// witness" are silent; everything else names what ordering the caller actually got.
+/// The debug evidence line plus, for a witnessed fallback, the result-facing note (#451).
+///
+/// Split out of [`attach_rerank_witness`] so a forced cancellation is asserted without the
+/// process-wide debug sink: [`rerank_witness_report`] is the exact value the caller logs.
+fn rerank_witness_report(watch: &crate::sage_node::RerankWatch) -> (String, Option<String>) {
+    let witnessed = crate::sage_node::rerank_witness(watch).map_err(|e| e.to_string());
+    let budget = watch.budget_ms();
+    let evidence = rerank_evidence_line(witnessed.clone(), budget);
+    // `Err` is "no log to read" — a client-side gap, not proof this recall kept RRF order.
+    let note = match &witnessed {
+        Ok(call) => rerank_fallback_note(Ok(*call), budget),
+        Err(_) => None,
+    };
+    (evidence, note)
+}
+
+/// The loud, result-facing words for a witnessed rerank outcome. `Completed` is silent;
+/// everything else names what ordering the caller actually got.
+///
+/// `Err` means no log could be read. [`attach_rerank_witness`] keeps that in `--debug` only: a
+/// client-side gap is UNVERIFIED, never a claim that this recall kept RRF order. The arm is kept
+/// here so the wording is one place if a caller ever wants it in the turn.
 fn rerank_fallback_note(
     outcome: Result<jack_sage::rerank_server::RerankCall, String>,
     budget_ms: u64,
@@ -2603,6 +2627,88 @@ mod tests {
             let l = note(outcome).expect("an unverifiable outcome is reported");
             assert!(l.contains("RERANK UNVERIFIED"), "{l}");
         }
+    }
+
+    /// A `Records` envelope on the hybrid lane — the only shape the reranker orders (#451).
+    fn hybrid_records() -> RecallOutcome {
+        let envelope: jack_sage::RecallEnvelope = serde_json::from_value(json!({
+            "memories": [{
+                "memory_id": "m1", "content": "a remembered line", "confidence": 0.9,
+                "type": "fact", "domain": "d", "status": "committed", "created_at": "",
+                "content_hash": "", "submitting_agent": "", "corroboration_count": 0,
+                "challenge_count": 0, "source_kind": "local_native", "foreign": false,
+                "classification": 0, "trust": "", "evidence_counts_available": true
+            }],
+            "total_count": 1,
+            "confidence_floor": 0.0,
+            "recall_mode": jack_sage::RECALL_MODE_HYBRID
+        }))
+        .expect("a hybrid envelope");
+        RecallOutcome::from_envelope(envelope)
+    }
+
+    /// #451 end-to-end at the recall seam: a fallback SAGE logged DURING this recall is witnessed
+    /// and rendered. The sidecar log is ABSENT — the deployed shared-device shape where another
+    /// SAGE home spawned the 8082 sidecar — so the node's own sentence is the only witness.
+    ///
+    /// Remove the witness (or the node-log capture) and `rerank_witness_report` returns the
+    /// default `NoCall`/empty pair, the result carries no `RERANK FALLBACK`, and this reds.
+    #[test]
+    fn a_node_logged_fallback_is_witnessed_and_rendered() {
+        use std::io::Write as _;
+        let dir = scratch_dir("rerank-fallback-witness");
+        let node = dir.join(crate::sage_node::NODE_LOG);
+        std::fs::write(&node, "0.0 I an earlier node line\n").unwrap();
+        let sidecar = dir.join("rerankd.log"); // deliberately absent (adopted sidecar)
+        let watch = crate::sage_node::RerankWatch::for_test(sidecar, node.clone(), 2000);
+        // The fallback happens DURING the recall: SAGE appends its own warning to the node log.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&node)
+            .unwrap();
+        writeln!(
+            f,
+            "2026-11-04T00:00:00Z WRN hybrid recall reranker failed; results kept RRF order \
+             (lower SAGE_RERANK_MAX_CANDIDATES or raise SAGE_RERANK_TIMEOUT_MS)"
+        )
+        .unwrap();
+        drop(f);
+
+        let (evidence, note) = rerank_witness_report(&watch);
+        let note = note.expect("a node-logged fallback is reported");
+        assert!(note.contains("RERANK FALLBACK"), "{note}");
+        assert!(note.contains("RRF-ordered"), "{note}");
+        assert!(evidence.contains("FALLBACK"), "{evidence}");
+
+        // The turn reads it, not only `--debug`.
+        let mut outcome = hybrid_records();
+        attach_rerank_witness(&mut outcome, Some(&watch));
+        assert!(
+            outcome.render().contains("RERANK FALLBACK"),
+            "{}",
+            outcome.render()
+        );
+    }
+
+    /// #451 regression: a watch with no readable log yields an UNVERIFIED evidence line and NO
+    /// result note. Before the fix `rerank_watch_start` returned `None` when `<home>/rerankd.log`
+    /// was missing (the adopted shared-sidecar case), so `attach_rerank_witness` returned without
+    /// writing a single line — 268 such recalls produced zero `jack-rerank-evidence` records on J1.
+    #[test]
+    fn an_unreadable_log_is_unverified_not_silent() {
+        let dir = scratch_dir("rerank-unverified");
+        let watch = crate::sage_node::RerankWatch::for_test(
+            dir.join("absent-rerankd.log"),
+            dir.join("absent-node.log"),
+            2000,
+        );
+        let (evidence, note) = rerank_witness_report(&watch);
+        assert!(evidence.contains("UNVERIFIED"), "{evidence}");
+        assert!(!evidence.contains("WAS reranked"), "{evidence}");
+        assert!(
+            note.is_none(),
+            "a missing log is a client-side gap, not a fallback claim: {note:?}"
+        );
     }
 
     /// #322 point 1 (fail-before / pass-after): `sage_recall` must be **advertised to the model**
