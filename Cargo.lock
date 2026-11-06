@@ -1089,6 +1089,7 @@ dependencies = [
  "grep",
  "ignore",
  "jack-bridge",
+ "jack-config",
  "jack-perm",
  "jack-provider",
  "jack-sandbox",

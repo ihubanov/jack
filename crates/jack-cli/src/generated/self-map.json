@@ -902,6 +902,7 @@
           "name": "jack-tools",
           "path_deps": [
             "../jack-bridge",
+            "../jack-config",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"

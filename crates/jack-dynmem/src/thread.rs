@@ -1364,7 +1364,7 @@ mod tests {
         );
         assert!(
             body.starts_with("[thread] sid=s1 tid=x "),
-            "thread-line shape: {body:?}"
+            "thread-line shape (#225 prefix first; the #504 `seq=` stamp is TRAILING): {body:?}"
         );
         // No sink => no I/O, no panic.
         log_pins(None, "s1", "x", &pins);

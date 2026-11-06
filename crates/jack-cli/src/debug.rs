@@ -2,7 +2,9 @@
 //!
 //! `--debug [filter]` enables debug mode; `--debug-file <path>` writes the debug log to a
 //! specific file (and implies debug mode). The log line shape is
-//! `<rfc3339-millis>Z [DEBUG] <message>`; Jack writes its own diagnostics in that shape.
+//! `<rfc3339-millis>Z [DEBUG] [#<n>] <message>`; Jack writes its own diagnostics in that shape. The
+//! `[#<n>]` field is #504's per-file sequence number — see [`line`] and [`next_sequence`] for what
+//! it does and does not prove.
 //!
 //! ## Observed contract (`docs/spec/core/observation-sweep-noninteractive.md` §3, #165)
 //!
@@ -26,9 +28,11 @@
 //! Category filtering (the optional `[filter]`) is **deferred** (#165): the value is accepted and
 //! recorded in the startup line, not applied to route messages.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Resolve the debug-log sink for this run, or `None` when debug is off (the absent case).
 ///
@@ -46,7 +50,37 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
     })
 }
 
-/// Append one `<rfc3339-millis>Z [DEBUG] <message>` line to `path` (the observed line shape).
+/// Per-target-path line counters (#504).
+///
+/// A debug log is the evidence a session is graded on, and the same session can rewrite it — the
+/// field report behind #504 is a session that wrote marker lines into its own live log and then
+/// `cp`'d a cleaned copy back over it. A monotonic per-line sequence number makes that kind of
+/// edit **visible afterwards**: a rewrite that loses lines leaves a gap, a reordering shows as
+/// out-of-order numbers, and a duplicated or spliced line repeats one.
+///
+/// Keyed by PATH so two sinks in one process (the session log and the `.error` breadcrumb, or a
+/// child's own sink) each count from 1 — a single global counter would make a healthy file look
+/// full of holes. The counter is per PROCESS: it starts again on the next run, exactly like the
+/// pid-keyed file name.
+///
+/// **A poisoned lock is recovered, never unwrapped** (`PoisonError::into_inner`): a panic in one
+/// writer must not turn every later debug line into a panic, because the sink exists to be the one
+/// thing that never takes the session down.
+fn next_sequence(path: &Path) -> u64 {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // The lock is held ONLY across the increment — never across the file write, so two threads
+    // logging concurrently do not serialise their I/O on this counter.
+    let mut guard = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = guard.entry(path.to_path_buf()).or_insert(0);
+    *seen += 1;
+    *seen
+}
+
+/// Append one `<rfc3339-millis>Z [DEBUG] [#<n>] <message>` line to `path` (the observed line
+/// shape, plus the #504 sequence number).
 ///
 /// Append (`create(true).append(true)`). The parent directory is NOT
 /// created here — a user-supplied `--debug-file` path is opened as given (its absence is the
@@ -57,6 +91,10 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
 /// and closes. There is no buffered writer, so the record is on disk before this returns —
 /// `--debug` exists because nothing was visible, and a buffer would reproduce that bug for every
 /// line still held.
+///
+/// **The sequence number is taken only when the file opens (#504):** a write that fails takes no
+/// number, so the counter never advances across a line that was never written — otherwise an
+/// unrelated ENOSPC would look like a tampered log.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     // One `write_all` per line: the provider's request thread and the agent loop log concurrently,
@@ -64,8 +102,9 @@ pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     // issue several writes — timestamp, marker, message — and two threads could weave them.)
     file.write_all(
         format!(
-            "{} [DEBUG] {}\n",
+            "{} [DEBUG] [#{}] {}\n",
             jack_core::session::now_rfc3339_millis(),
+            next_sequence(path),
             message
         )
         .as_bytes(),
@@ -201,11 +240,113 @@ mod tests {
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2, "append, not truncate: {body:?}");
         for l in &lines {
-            // `<rfc3339>Z [DEBUG] <msg>` — 24 chars of timestamp then the level marker.
+            // `<rfc3339>Z [DEBUG] [#<n>] <msg>` — 24 chars of timestamp, the level marker, then
+            // the #504 sequence number. `Z [DEBUG] ` stays CONTIGUOUS (the observed shape that
+            // `tests/cli.rs` pins); the number goes after it.
             assert!(l.contains("Z [DEBUG] "), "line shape: {l:?}");
         }
-        assert!(lines[0].ends_with("[DEBUG] hello"), "{:?}", lines[0]);
-        assert!(lines[1].ends_with("[DEBUG] again"), "{:?}", lines[1]);
+        assert!(lines[0].ends_with("[DEBUG] [#1] hello"), "{:?}", lines[0]);
+        assert!(lines[1].ends_with("[DEBUG] [#2] again"), "{:?}", lines[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #504: the per-line sequence number ------------------------------------------------
+
+    /// The `[#<n>]` number of every line in `body`, in file order.
+    fn seq_column(body: &str) -> Vec<u64> {
+        body.lines()
+            .map(|l| {
+                let (_, after) = l
+                    .split_once("[DEBUG] [#")
+                    .unwrap_or_else(|| panic!("no sequence field on line {l:?}"));
+                after
+                    .split(']')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap_or_else(|e| panic!("bad sequence field on line {l:?}: {e}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writes_number_1_to_n_and_keep_the_debug_marker() {
+        let dir = scratch("seq");
+        let path = dir.join("x.log");
+        for i in 0..4 {
+            line(&path, &format!("record {i}")).unwrap();
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            seq_column(&body),
+            [1, 2, 3, 4],
+            "1-based and ascending: {body:?}"
+        );
+        // The parity marker must survive on EVERY line — `tests/cli.rs` pins `Z [DEBUG] `.
+        for l in body.lines() {
+            assert!(l.contains("Z [DEBUG] "), "line shape: {l:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_path_counts_from_1_again() {
+        // Per PATH, not global: the session log and its `.error` breadcrumb share a process, and a
+        // single counter would make a healthy file look full of holes.
+        let dir = scratch("two-paths");
+        let a = dir.join("a.log");
+        let b = dir.join("b.log");
+        line(&a, "a1").unwrap();
+        line(&a, "a2").unwrap();
+        line(&b, "b1").unwrap();
+        line(&b, "b2").unwrap();
+        assert_eq!(seq_column(&std::fs::read_to_string(&a).unwrap()), [1, 2]);
+        assert_eq!(seq_column(&std::fs::read_to_string(&b).unwrap()), [1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_and_spliced_record_shows_its_gap() {
+        // THE POINT OF THE FIELD: cut the file back to its first two lines and append a fabricated
+        // line claiming to be number 5 — the hole is legible in the file alone.
+        let dir = scratch("tamper");
+        let path = dir.join("x.log");
+        for i in 0..3 {
+            line(&path, &format!("record {i}")).unwrap();
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = body.lines().take(2).collect();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n2026-11-06T00:00:00.000Z [DEBUG] [#5] fabricated\n",
+                kept[0], kept[1]
+            ),
+        )
+        .unwrap();
+
+        let edited = std::fs::read_to_string(&path).unwrap();
+        let numbers = seq_column(&edited);
+        assert_eq!(numbers, [1, 2, 5], "the gap is visible: {edited:?}");
+        assert!(
+            !numbers.windows(2).all(|w| w[1] == w[0] + 1),
+            "a contiguous record is the only one that reads as intact — this one must read broken"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_write_takes_no_number() {
+        // An OPEN failure consumes no number from that path's counter — otherwise an unrelated
+        // ENOSPC would later look like a hole punched in the record. A DIRECTORY at the log path
+        // makes `open` fail (EISDIR); removing it lets the same path succeed afterwards.
+        let dir = scratch("no-number");
+        let path = dir.join("x.log");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(line(&path, "refused").is_err(), "EISDIR must surface");
+        std::fs::remove_dir(&path).unwrap();
+        line(&path, "first real line").unwrap();
+        assert_eq!(seq_column(&std::fs::read_to_string(&path).unwrap()), [1]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -232,7 +373,7 @@ mod tests {
         FileSink::new(path.clone()).log("first record");
         let on_disk = std::fs::read_to_string(&path).expect("the record is already on disk");
         assert!(
-            on_disk.contains("[DEBUG] first record"),
+            on_disk.contains("[DEBUG] [#1] first record"),
             "a record must be flushed before `log` returns: {on_disk:?}"
         );
         std::fs::remove_dir_all(&dir).ok();

@@ -114,8 +114,8 @@ records what the help text states about each flag.
 | `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:642` / `main.rs:645` — accepted, no-op (#155 bucket A) |
 | `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:608` |
 | `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:599` (Jack's own flag, #143) |
-| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:259` (#165) |
-| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:265` (#165) |
+| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:259` (#165) — the sink line shape is `<rfc3339-millis>Z [DEBUG] [#<n>] <message>` (#504, §3.4) |
+| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:265` (#165); append-mode, one `write_all` per line (#292), per-file sequence field (#504, §3.4) |
 | `--disable-slash-commands` | — | Disable all skills | implemented | `main.rs:274` (#171) — empties the skill registry (`slash-dispatch.md` §1.4); built-ins disabled too as a Jack design choice (§3.5) |
 | `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:323` (kebab long + visible camelCase alias, #164) |
 | `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:363` (#167) |
@@ -330,10 +330,48 @@ request-body field in `provider/request-wire.json`. Provenance:
 the exit-1 rejection, and emits `output_config.effort`; its resolved value is observable via
 `jack --dump-effort`.
 
+### 3.4 `--debug` / `--debug-file` — the sink line shape (#504)
+
+`--debug [filter]` and `--debug-file <path>` are the observed surface (§3 rows, #165). The line
+shape Jack writes is **Jack's own** and carries a per-file sequence field:
+
+```
+<rfc3339-millis>Z [DEBUG] [#<n>] <message>
+```
+
+`Z [DEBUG] ` stays contiguous so the observed reference prefix is unchanged; the number goes
+**after** the level marker. `[#<n>]` is 1-based, monotonic **per sink file**, and restarts with the
+process (the file is pid-keyed, so the counter's lifetime is the file's). A second sink in the same
+process counts from 1 on its own path.
+
+**What the number proves, and what it does not.** It makes a *rewrite of the record* visible
+afterwards, in the file itself, with no external state:
+
+* a **hole** — lines dropped from the middle show a jump (`1, 2, 5`);
+* a **reordering** — the numbers run backwards;
+* a **duplication** — a line appears twice with one number, or two lines share one.
+
+It is **not** a hash chain, a MAC or a signature, and it is not a security boundary. A writer that
+rewrites the **whole** file with a self-consistent counter (`1, 2, 3, …` over the surviving lines)
+leaves no gap, and this field cannot see that. It catches the cheap, common case — a session that
+deleted or spliced a few lines — not a determined forgery.
+
+The dynmem tier's own sink (`<config-home>/debug` family, enabled by the same `--debug`) stamps an
+equivalent **trailing** `seq=<n>` field, because its `[thread] `/`[dynmem] ` prefixes are read
+positionally elsewhere. See `docs/spec/tools/debug-sink-write-guard.md` §4.
+
+**Provenance:** `docs/provenance/core/504-debug-sink-sequence.md` (Jack's own design; reference
+axis `none` — the reference's own `--debug` output has no sequence field and is pinned unmodified
+at `conformance/fixtures/agents/startup-log.txt`).
+
+**Out of scope:** `<config-home>/debug/judge-capture.jsonl`
+(`crates/jack-dynmem/src/judge_capture.rs`) and `<config-home>/debug/sage-write-audit.jsonl`
+(`crates/jack-sage/src/write_audit.rs`) are JSONL diagnostics under the same directory. They are
+**not** sequence-stamped.
+
 ---
 
 ## 4. Commands (subcommands)
-
 `--help` lists the subcommands. Each has its own `--help`:
 
 | Command | Purpose | Disposition | Grounding |
