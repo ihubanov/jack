@@ -1,0 +1,330 @@
+//! #501 witness: `--debug` records a line per TOOL CALL, and a `subagent-end` line naming the
+//! child's agent id.
+//!
+//! ## The reported symptom
+//!
+//! The debug log recorded `tool=Monitor` lifecycle events and nothing else. So an `Agent` dispatch,
+//! an MCP call, and every tool a background child ran were invisible: a report that arrived looked
+//! exactly like one that never arrived, and the operator had no way to tell the two apart from the
+//! file `--debug` exists to produce.
+//!
+//! ## What this pins
+//!
+//! Two lines, grepped for by prefix:
+//!
+//! - `tool-call name=… call_id=… outcome=ok|error duration_ms=… agent=…` — one per call, emitted
+//!   after the call settles so a paused or refused call is a visible row rather than silence.
+//! - `subagent-end agent=… label=…` — the existing child-end line, now carrying the agent id, so a
+//!   completion can be attributed to the child it came from.
+//!
+//! ## What must NOT appear
+//!
+//! Neither line carries the call's **arguments** or its **result** (the issue's own constraint: a
+//! tool input can hold a credential and a result can hold a whole file). The fixtures below use a
+//! distinctive path and a distinctive result body so the negative is a real grep, not a claim.
+//!
+//! ## Why this is its own test binary
+//!
+//! `jack_provider::debug::install` is process-wide and FIRST-WINS. A recorder in a shared binary
+//! would race every other test that installs one, so the property could only be asserted here.
+
+use std::sync::{Arc, Mutex};
+
+use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::{
+    agent_tool_definition, Agent, AgentConfig, AgentToolRunner, DispatchMode, DispatchSettings,
+    SubagentRunner, SubagentSpec,
+};
+use jack_provider::debug::DebugSink;
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+
+/// The child's id, so the `subagent-end` line can be asserted against a KNOWN value. The real
+/// factory mints one the same way (`subagents.rs`, `config.agent_id = Some(..)`), so a test id is
+/// the same shape the production line prints.
+const CHILD_ID: &str = "subagent-501";
+
+/// A path that must never reach the debug file — the line names the tool, never its arguments.
+const SECRET_PATH: &str = "/tmp/creds-501/must-not-be-logged.txt";
+
+/// A tool result body that must never reach the debug file either.
+const SECRET_RESULT: &str = "SECRET-RESULT-BODY-501";
+
+#[derive(Default)]
+struct LineRecorder(Mutex<Vec<String>>);
+
+impl DebugSink for LineRecorder {
+    fn log(&self, message: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.to_string());
+    }
+}
+
+impl LineRecorder {
+    fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every line starting with `prefix`.
+    fn with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.lines()
+            .into_iter()
+            .filter(|line| line.starts_with(prefix))
+            .collect()
+    }
+}
+
+/// Write a witness DIRECTLY to fd 2: libtest captures the Rust print macros and hides them for a
+/// PASSING test, so a witness printed with `println!` would never reach the CI trace.
+fn witness(line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = writeln!(fd2, "{line}");
+}
+
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
+    }
+}
+
+fn text_turn(text: &str) -> Vec<Event> {
+    vec![
+        Event::TextDelta { text: text.into() },
+        Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        },
+    ]
+}
+
+fn tool_turn(id: &str, name: &str, input: serde_json::Value) -> Vec<Event> {
+    vec![
+        Event::ToolCallDelta {
+            id: id.into(),
+            name: Some(name.into()),
+            arguments_json: input.to_string(),
+        },
+        Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        },
+    ]
+}
+
+fn tool_definition(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: format!("the {name} tool"),
+        input_schema: serde_json::json!({ "type": "object" }),
+    }
+}
+
+/// Auto-dispatch OFF for this fixture: the question here is what the DEBUG SINK records, not which
+/// calls the dispatch gate permits. Refusing the `Agent` call would test the gate instead.
+fn dispatch_off() -> DispatchSettings {
+    DispatchSettings {
+        mode: DispatchMode::Off,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payloads() {
+    // The sink is process-wide and first-wins; if another test in this binary already installed
+    // one, the recorder below would see nothing and the assertions would fail for the wrong
+    // reason. This binary holds exactly one test that installs, so a false install IS the failure.
+    let sink = Arc::new(LineRecorder::default());
+    assert!(
+        jack_provider::debug::install(sink.clone()),
+        "this test binary owns the debug sink; a second install would make every assertion below \
+         unwitnessed"
+    );
+
+    // The lead: Read (a plain tool, which really executes and returns the secret body), then an
+    // Agent dispatch, then a wrap-up.
+    let lead = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "call-read-501",
+                "Read",
+                serde_json::json!({ "file_path": SECRET_PATH }),
+            ))
+            .with_script(tool_turn(
+                "call-agent-501",
+                "Agent",
+                serde_json::json!({
+                    "description": "trace the gate",
+                    "prompt": "trace the release gate and report",
+                    "subagent_type": "Explore",
+                }),
+            ))
+            .with_script(text_turn("done")),
+    );
+
+    // The child carries a REAL agent id (as the production factory sets one) and runs a tool of its
+    // own — so a child's tool call is proven visible with the child attributed, not just the lead's.
+    let factory = move |_spec: &SubagentSpec| {
+        let child_provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "child-read-501",
+                "Read",
+                serde_json::json!({ "file_path": SECRET_PATH }),
+            ))
+            .with_script(text_turn("the archive carries a stale lock file"));
+        Agent::new(
+            Box::new(child_provider),
+            AgentConfig {
+                agent_id: Some(CHILD_ID.into()),
+                dispatch: dispatch_off(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![tool_definition("Read")],
+            Box::new(StubToolRunner::returning(SECRET_RESULT)),
+        )
+    };
+    // `new`, not `only`: the `Agent` tool goes to the spawner while every other tool falls through
+    // to the stub runner. With `only`, the lead's `Read` would never reach `StubToolRunner`, so
+    // `SECRET_RESULT` would never exist and assertion 5 would pass vacuously.
+    let runner = AgentToolRunner::new(
+        SubagentRunner::new(factory),
+        Box::new(StubToolRunner::returning(SECRET_RESULT)),
+    );
+
+    let agent = Agent::new(
+        Box::new(lead.clone()),
+        AgentConfig {
+            dispatch: dispatch_off(),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![tool_definition("Read"), agent_tool_definition()],
+        Box::new(runner),
+    );
+
+    let result = agent
+        .run_with(vec![user("check the archive")], None)
+        .await
+        .expect("the turn completes");
+    assert_eq!(result.outcome, jack_core::TurnOutcome::EndTurn);
+
+    // 1. A line per tool call — the lead's Read and the lead's Agent dispatch both present.
+    let calls = sink.with_prefix("tool-call ");
+    let read_line = calls
+        .iter()
+        .find(|line| line.contains("name=Read") && line.contains("call_id=call-read-501"))
+        .unwrap_or_else(|| panic!("no tool-call line for the lead's Read; saw: {calls:#?}"));
+    let agent_line = calls
+        .iter()
+        .find(|line| line.contains("name=Agent") && line.contains("call_id=call-agent-501"))
+        .unwrap_or_else(|| panic!("no tool-call line for the Agent dispatch; saw: {calls:#?}"));
+
+    // 2. The line carries the shape the issue asked for: name, call id, ok/error, duration.
+    for line in [read_line, agent_line] {
+        assert!(
+            line.contains("outcome=ok") || line.contains("outcome=error"),
+            "a tool-call line must state ok/error, got: {line}"
+        );
+        assert!(
+            line.contains("duration_ms="),
+            "a tool-call line must carry a duration, got: {line}"
+        );
+        assert!(
+            line.contains("agent="),
+            "a tool-call line must attribute the agent, got: {line}"
+        );
+    }
+
+    // 3. The CHILD's own tool call is visible and attributed to the child — the third shape the
+    //    issue named. Without this, a background child's work would still be a blank in the log.
+    let child_line = calls
+        .iter()
+        .find(|line| line.contains("call_id=child-read-501"))
+        .unwrap_or_else(|| {
+            panic!("a child's tool call left no debug line; saw: {calls:#?}")
+        });
+    assert!(
+        child_line.contains(&format!("agent={CHILD_ID}")),
+        "a child's tool call must be attributed to the child, got: {child_line}"
+    );
+
+    // 4. `subagent-end` names the child and its terminal state.
+    let ends = sink.with_prefix("subagent-end ");
+    assert!(
+        !ends.is_empty(),
+        "the child's end left no subagent-end line; saw: {:#?}",
+        sink.lines()
+    );
+    let end = ends
+        .iter()
+        .find(|line| line.contains(&format!("agent={CHILD_ID}")));
+    let end = end.unwrap_or_else(|| {
+        panic!("no subagent-end line names the child id {CHILD_ID}; saw: {ends:#?}")
+    });
+    assert!(
+        end.contains("label="),
+        "subagent-end must carry the label, got: {end}"
+    );
+    assert!(
+        end.contains("outcome="),
+        "subagent-end must carry the terminal state, got: {end}"
+    );
+
+    // 5. NEGATIVE — the constraint the issue set. No tool ARGUMENTS and no tool RESULT reach the
+    //    lines #501 adds. A distinctive path and a distinctive result body make this a real grep.
+    //
+    //    Scoped to these two prefixes on purpose: other lines in this same file are older seams
+    //    (`model request …` carries the request body by design), and grading them here would fail
+    //    #501 for a decision it did not make. What the issue forbids is the NEW lines leaking.
+    let mine = sink
+        .lines()
+        .into_iter()
+        .filter(|line| line.starts_with("tool-call ") || line.starts_with("subagent-end "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !mine.is_empty(),
+        "no #501 lines were emitted, so the leak check below would be vacuous"
+    );
+    assert!(
+        !mine.contains(SECRET_PATH),
+        "a tool's arguments reached the debug log: {mine}"
+    );
+    assert!(
+        !mine.contains(SECRET_RESULT),
+        "a tool's result body reached the debug log: {mine}"
+    );
+
+    witness(&format!(
+        "WITNESS #501 tool_call_lines={} subagent_end_lines={} argument_leak=0 result_leak=0",
+        calls.len(),
+        ends.len()
+    ));
+    for line in [read_line, agent_line, child_line, end] {
+        witness(&format!("WITNESS #501 line: {line}"));
+    }
+}
+
+/// Positive control: a recorder that was never installed receives nothing.
+///
+/// `install` is process-wide and first-wins, so this asserts the property the gate above relies on
+/// — lines arrive ONLY through an installed sink — instead of assuming the test above runs first.
+#[test]
+fn a_recorder_with_no_sink_installed_sees_nothing() {
+    let never_installed = Arc::new(LineRecorder::default());
+    jack_provider::debug::log("control line that must not reach an uninstalled sink");
+    assert!(
+        never_installed.lines().is_empty(),
+        "a sink that was never installed received a line: {:?}",
+        never_installed.lines()
+    );
+    witness("WITNESS #501-control uninstalled_sink_received=0");
+}

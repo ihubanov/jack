@@ -2081,7 +2081,7 @@ async fn run_child_for_report(
     observer: Option<&dyn TurnObserver>,
 ) -> Result<RunResult, ProviderError> {
     let first = child.run_with(messages, observer).await?;
-    log_child_end(label, "first", &first);
+    log_child_end(child.config().agent_id.as_deref(), label, "first", &first);
     // #441: a child stopped by the progress bound is finished. A second pass here would be a NEW
     // run with its own bound and a fresh `spawned_at` — and a fresh chance to survey — so the nudge
     // never applies to it. The write-up turn inside that run already asked for the text, and the
@@ -2103,7 +2103,7 @@ async fn run_child_for_report(
     });
     match child.run_with(messages, observer).await {
         Ok(second) => {
-            log_child_end(label, "nudge", &second);
+            log_child_end(child.config().agent_id.as_deref(), label, "nudge", &second);
             Ok(RunResult {
                 turns: first.turns + second.turns,
                 ..second
@@ -2126,10 +2126,11 @@ async fn run_child_for_report(
 
 /// #313: one `--debug` line per child run pass. The final two fields carry the **provider's** own
 /// account of the last turn, so an empty-ended child is never just `final=0 blocks`.
-fn log_child_end(label: &str, pass: &str, result: &RunResult) {
+fn log_child_end(agent_id: Option<&str>, label: &str, pass: &str, result: &RunResult) {
     jack_provider::debug::log(&format!(
-        "subagent-end label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} final={} \
-         stop_reason={} thinking_chars={}",
+        "subagent-end agent={} label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} \
+         final={} stop_reason={} thinking_chars={}",
+        agent_id.unwrap_or("none"),
         result.outcome,
         result.turns,
         last_assistant_text(&result.messages).chars().count(),
