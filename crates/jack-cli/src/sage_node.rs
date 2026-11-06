@@ -432,18 +432,20 @@ impl RerankSetup {
 }
 
 /// The node's **effective** reranker configuration — the surface SAGE's hybrid recall actually
-/// uses (`GET /v1/dashboard/settings/reranker`, `web/handler_reranker.go`).
+/// uses (`GET /v1/dashboard/settings/reranker`; SAGE pin `234cfdf7`:
+/// `web/handler_reranker.go:37-60`).
 ///
-/// `handleGetReranker` starts from `store.RerankerInfo()`, which returns the LIVE attached
-/// `embedding.HTTPReranker`'s model + URL (`internal/store/sqlite.go`), then applies any persisted
-/// `reranker_*` preferences on top — the same order the boot path uses (`cmd/sage-gui/node.go`:
-/// env first, saved preferences override). That is exactly the reranker object `SearchHybrid`
-/// calls, so it reflects an env-adopted endpoint even though the MANAGED sidecar never started.
+/// `handleGetReranker` starts from `store.RerankerInfo()` (`internal/store/sqlite.go:201-207`),
+/// which returns the LIVE attached `embedding.HTTPReranker`'s model + URL, then applies any
+/// persisted `reranker_*` preferences on top — the same order the boot path uses
+/// (`cmd/sage-gui/node.go:549-560` env attach, `:589-610` saved-preferences override). That is
+/// exactly the reranker object `SearchHybrid` calls, so it reflects an env-adopted endpoint even
+/// though the MANAGED sidecar never started.
 ///
 /// `setup/status` is NOT this surface: it reports the managed `rerankd` process (`running` is a
-/// probe of `h.Rerankd.URL()`) and the stored `reranker_managed` flag, so on a fresh node that
-/// adopted `SAGE_RERANK_*` at boot it says `running=false, url=""` and has no idea what the live
-/// reranker is (`web/reranker_setup_handler.go`).
+/// probe of `h.Rerankd.URL()`) and the stored `reranker_managed` flag
+/// (`web/reranker_setup_handler.go:69-80`), so on a fresh node that adopted `SAGE_RERANK_*` at
+/// boot it says `running=false, url=""` and has no idea what the live reranker is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RerankSettings {
     enabled: bool,
