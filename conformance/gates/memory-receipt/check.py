@@ -13,7 +13,8 @@ This gate pins the four invariants that together make that impossible:
   counts     the turn-end `committed`/`held` come from the read-back `Confirmation`;
              `held` is never derived from the review queue's length.
   receipt    `TurnCommit::receipt` tests `held > 0` BEFORE `committed > 0`, and the
-             held branch says HELD FOR REVIEW and never "stored".
+             held branch says "pending consensus at read-back" (a time-scoped observation),
+             uses no review-queue vocabulary, and never says "stored".
   evidence   the behavioural test that pins the held case exists and is named.
   surface    the turn-end debug line spells `held=`, so `held=N committed=0` is
              observable in a session log at all.
@@ -130,7 +131,13 @@ def receipt_branches(text):
 
 
 def check_receipt(memory_text):
-    """The held branch must come first and must say held, never "stored"."""
+    """The held branch comes first, names the read-back state, and never says "stored".
+
+    #488: the branch must describe a TIME-SCOPED observation ("pending consensus at read-back"),
+    not a human review queue, and must not borrow queue vocabulary. The phrase is the contract
+    the model reads; the invariants (held-first, distinguishable from durable, never "stored")
+    are unchanged from #494.
+    """
     order, regions = receipt_branches(memory_text)
     if order is None:
         return ["memory.rs: `TurnCommit::receipt` not found"]
@@ -147,10 +154,16 @@ def check_receipt(memory_text):
     if held is None:
         v.append("memory.rs: the receipt has no `held > 0` branch at all")
     else:
-        if "HELD FOR REVIEW" not in held:
+        if "pending consensus at read-back" not in held:
             v.append(
-                "memory.rs: the held branch does not say HELD FOR REVIEW — the model cannot "
-                "tell a pending write from a durable one"
+                "memory.rs: the held branch does not say 'pending consensus at read-back' — "
+                "the read-back is one snapshot and the model cannot tell a pending write from "
+                "a durable one"
+            )
+        if "held for review" in held.lower():
+            v.append(
+                "memory.rs: the held branch uses review-queue vocabulary ('held for review') — "
+                "the read-back is a time-scoped observation, not a human action item"
             )
         if "stored" in held.lower():
             v.append(
@@ -308,7 +321,13 @@ def _self_test():
     # Perturb only the sentence: the order still holds, the wording lies.
     expect(
         "held branch saying 'stored' -> RED",
-        check_receipt(memory.replace("HELD FOR REVIEW", "stored for review")),
+        check_receipt(memory.replace("pending consensus at read-back", "stored for review")),
+        True,
+    )
+    # #488: drift back to the human-queue vocabulary must also go RED.
+    expect(
+        "held branch using review-queue vocabulary -> RED",
+        check_receipt(memory.replace("pending consensus at read-back", "held for review")),
         True,
     )
     # Perturb only the order: same sentences, committed tested first.

@@ -1626,6 +1626,12 @@ impl HttpSageTransport {
     /// [`HELD_STATUS_FILTER`], and only rows the node really marks `proposed` are appended —
     /// **after** the committed records, and flagged in the envelope's `filter_note`. A failed
     /// second query is stated on the recall; it is never a silent zero.
+    ///
+    /// The held lane is a **ranked top-k window, not an enumeration** (#488): the node returns
+    /// the `top_k` proposed rows that best match this query, so a held memory ranked below the
+    /// window is not visible here even though it is still in the store. The window is
+    /// deliberately widened to the largest `top_k` Jack may ask for, independent of the caller's
+    /// committed `top_k`; the note says so rather than presenting the rows as the whole queue.
     fn merge_held(
         &self,
         request: &RecallRequest,
@@ -1638,6 +1644,11 @@ impl HttpSageTransport {
         // this lane asks with no floor.
         let mut held_request = request.clone();
         held_request.min_confidence = Some(0.0);
+        // #488: the held lane inherited the caller's `top_k`, so a default recall (top_k 5)
+        // could show only five held rows and hide a just-written held fact that ranked sixth.
+        // Ask the node's widest accepted window instead. This widens the ranking window; it
+        // does not make held visibility unconditional.
+        held_request.top_k = Some(MAX_RECALL_TOP_K);
         match self.recall_fetch(&held_request, embedding.to_vec(), space, HELD_STATUS_FILTER) {
             Ok((response, lane, _)) => {
                 let held = response.into_envelope(lane);
@@ -1656,9 +1667,11 @@ impl HttpSageTransport {
                 if added > 0 {
                     envelope.total_count = envelope.memories.len() as i64;
                     let note = format!(
-                        "{added} memory(ies) are HELD FOR REVIEW (status `proposed`), not \
-                         committed knowledge; accept or reject them in the review surface. They \
-                         are listed after the committed records."
+                        "{added} memory(ies) are `proposed` — pending consensus at read-back, \
+                         not committed knowledge. These are only the top-K ranked proposed rows \
+                         for this query, not every proposed row in the store: one that ranks \
+                         below the window is not shown here. They are listed after the committed \
+                         records."
                     );
                     envelope.filter_note = Some(match envelope.filter_note.take() {
                         Some(existing) => format!("{existing} {note}"),
@@ -3364,6 +3377,55 @@ mod egress_tests {
         assert_eq!(recall_top_k(None, 1000), MAX_RECALL_TOP_K);
     }
 
+    /// #488: the held lane asks the node for its widest window instead of inheriting the
+    /// caller's committed `top_k`. With the default configuration a recall asks for 5 committed
+    /// rows; the held lane must ask for [`MAX_RECALL_TOP_K`], so a just-written held fact is not
+    /// hidden merely because it ranked sixth. The envelope note must also say the rows are a
+    /// top-K window, never the whole held queue.
+    #[test]
+    fn the_held_lane_asks_for_the_widest_window_and_says_so() {
+        let held = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m-held","content":"a held fact",
+                 "memory_type":"fact","confidence_score":0.5,"status":"proposed"}],
+                "total_count":1,"filtered":{}}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![held]);
+        let t = transport(&endpoint);
+        let mut envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        let request = RecallRequest::new("the held fact");
+        assert!(
+            request.top_k.is_none(),
+            "the default request must keep the configured top_k"
+        );
+        t.merge_held(&request, &[0.1, 0.2], None, &mut envelope);
+        let seen = seen.lock().unwrap();
+        let body = request_body(&seen[0]);
+        assert_eq!(body["status_filter"], HELD_STATUS_FILTER, "{body}");
+        assert_eq!(
+            body["top_k"],
+            u64::from(MAX_RECALL_TOP_K),
+            "the held lane must not inherit the committed top_k: {body}"
+        );
+        assert_eq!(envelope.memories.len(), 1, "the held row is appended");
+        let note = envelope.filter_note.as_deref().unwrap_or_default();
+        assert!(note.contains("top-K ranked proposed rows"), "{note}");
+        assert!(note.contains("not every proposed row"), "{note}");
+        assert!(
+            !note.contains("HELD FOR REVIEW") && !note.contains("held for review"),
+            "the recall note must not present a human review queue: {note}"
+        );
+    }
+
     /// #451: the recall POST deadline follows SAGE's rerank budget instead of the generic 60 s.
     #[test]
     fn the_recall_deadline_follows_the_rerank_budget() {
@@ -3596,6 +3658,20 @@ mod egress_tests {
         assert!(
             note.contains("NOT YET STORED"),
             "the note must say the record is not stored yet: {note}"
+        );
+        // #488: a later recall is not unconditional — a proposed write surfaces only when it
+        // ranks, and the observation is time-scoped rather than a human action item.
+        assert!(
+            note.contains("top-K proposed rows"),
+            "the note must name the ranking window: {note}"
+        );
+        assert!(
+            note.contains("absence is not proof it was lost"),
+            "the note must not let a missing proposed write read as a loss: {note}"
+        );
+        assert!(
+            !note.contains("held for review") && !note.contains("HELD FOR REVIEW"),
+            "the staging note must not present a human review queue: {note}"
         );
         assert_eq!(
             out["grounding"].as_str(),
