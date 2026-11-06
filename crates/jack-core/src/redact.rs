@@ -706,67 +706,113 @@ mod tests {
         assert!(out.contains(&format!("alice:{MASK}@")), "{out:?}");
     }
 
-
-// #500 follow-up: `key: value` is a YAML mapping, a config line, or an HTTP header — none of which
-// `scrub_kv` matched before, because it only knew `key=value`. Every one of those is a real leak
-// shape, so they are masked now.
-//
-// The separator alone cannot decide: `password: hunter2` and `the password: see the vault` are the
-// same shape. Two conditions separate them — the key has to begin its line (the way a YAML key or
-// a header name does), and the value has to be the rest of that line.
-#[test]
-fn colon_form_yaml_and_header_values_are_masked() {
-    // A key at the start of the text or of a line, with or without indentation.
-    assert_eq!(redact_secrets("password: hunter2"), format!("password: {MASK}"));
-    assert_eq!(redact_secrets("  api_key: abc123"), format!("  api_key: {MASK}"));
-    // A list item.
-    assert_eq!(redact_secrets("- password: listitem9"), format!("- password: {MASK}"));
-    // A flow mapping.
-    assert_eq!(redact_secrets("{password: flowval1}"), format!("{{password: {MASK}}}"));
-    // A trailing comment is not part of the value.
-    assert_eq!(
-        redact_secrets("password: hunter2  # prod"),
-        format!("password: {MASK}  # prod")
-    );
-    // A header name carries the key behind a prefix.
-    assert_eq!(redact_secrets("X-Api-Key: abc123def"), format!("X-Api-Key: {MASK}"));
-    assert_eq!(redact_secrets("Secret: topsecret9"), format!("Secret: {MASK}"));
-    // A multi-line config: only the credential line is touched, its neighbours are not.
-    let cfg = "database:\n  password: s3cret\n  host: db.internal";
-    let out = redact_secrets(cfg);
-    assert!(!out.contains("s3cret"), "{out:?}");
-    assert!(out.contains("host: db.internal"), "non-secret line lost: {out:?}");
-}
-
-// The prose guard: this must NOT become a false positive, and the same words must stay intact.
-#[test]
-fn colon_form_does_not_mask_prose() {
-    for text in [
-        "the password: see the vault",
-        "password: see the vault",
-        "The account password: rotates monthly",
-        "- password: see the vault",
-        "note that the api_key: never printed",
-        "time: 12:30 and password policy: reviewed",
-    ] {
-        assert_eq!(redact_secrets(text), text, "prose must be untouched: {text:?}");
+    // #500 follow-up: `key: value` is a YAML mapping, a config line, or an HTTP header — none of which
+    // `scrub_kv` matched before, because it only knew `key=value`. Every one of those is a real leak
+    // shape, so they are masked now.
+    //
+    // The separator alone cannot decide: `password: hunter2` and `the password: see the vault` are the
+    // same shape. Two conditions separate them — the key has to begin its line (the way a YAML key or
+    // a header name does), and the value has to be the rest of that line.
+    #[test]
+    fn colon_form_yaml_and_header_values_are_masked() {
+        // A key at the start of the text or of a line, with or without indentation.
+        assert_eq!(
+            redact_secrets("password: hunter2"),
+            format!("password: {MASK}")
+        );
+        assert_eq!(
+            redact_secrets("  api_key: abc123"),
+            format!("  api_key: {MASK}")
+        );
+        // A list item.
+        assert_eq!(
+            redact_secrets("- password: listitem9"),
+            format!("- password: {MASK}")
+        );
+        // A flow mapping.
+        assert_eq!(
+            redact_secrets("{password: flowval1}"),
+            format!("{{password: {MASK}}}")
+        );
+        // A trailing comment is not part of the value.
+        assert_eq!(
+            redact_secrets("password: hunter2  # prod"),
+            format!("password: {MASK}  # prod")
+        );
+        // A header name carries the key behind a prefix.
+        assert_eq!(
+            redact_secrets("X-Api-Key: abc123def"),
+            format!("X-Api-Key: {MASK}")
+        );
+        assert_eq!(
+            redact_secrets("Secret: topsecret9"),
+            format!("Secret: {MASK}")
+        );
+        // A multi-line config: only the credential line is touched, its neighbours are not.
+        let cfg = "database:\n  password: s3cret\n  host: db.internal";
+        let out = redact_secrets(cfg);
+        assert!(!out.contains("s3cret"), "{out:?}");
+        assert!(
+            out.contains("host: db.internal"),
+            "non-secret line lost: {out:?}"
+        );
     }
-}
 
-// A non-credential key keeps its value even in a perfect YAML position — the rule keys off the
-// field name, not off the shape alone.
-#[test]
-fn colon_form_leaves_ordinary_keys_alone() {
-    for text in ["host: db.internal", "retries: 3", "note: deploys on Friday"] {
-        assert_eq!(redact_secrets(text), text, "non-secret key must be untouched: {text:?}");
+    // The prose guard: this must NOT become a false positive, and the same words must stay intact.
+    #[test]
+    fn colon_form_does_not_mask_prose() {
+        for text in [
+            "the password: see the vault",
+            "password: see the vault",
+            "The account password: rotates monthly",
+            "- password: see the vault",
+            "note that the api_key: never printed",
+            "time: 12:30 and password policy: reviewed",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "prose must be untouched: {text:?}"
+            );
+        }
     }
-}
 
-#[test]
-fn colon_form_masking_is_idempotent() {
-    let once = redact_secrets("password: hunter2");
-    assert_eq!(redact_secrets(&once), once, "second pass changed the text");
-}
+    // A non-credential key keeps its value even in a perfect YAML position — the rule keys off the
+    // field name, not off the shape alone.
+    #[test]
+    fn colon_form_leaves_ordinary_keys_alone() {
+        for text in ["host: db.internal", "retries: 3", "note: deploys on Friday"] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "non-secret key must be untouched: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_form_masking_is_idempotent() {
+        let once = redact_secrets("password: hunter2");
+        assert_eq!(redact_secrets(&once), once, "second pass changed the text");
+    }
+
+    // "Only when a value token follows": a bare key with no value has nothing to mask, and masking an
+    // empty span would change the text for no reason.
+    #[test]
+    fn colon_form_with_no_value_is_left_alone() {
+        for text in [
+            "password:",
+            "password: ",
+            "api_key:\n  secret:",
+            "password:  # todo",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "empty value must not be masked: {text:?}"
+            );
+        }
+    }
 
     #[test]
     fn ordinary_text_is_unchanged() {
