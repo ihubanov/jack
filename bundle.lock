@@ -30,7 +30,7 @@ HUNCH_SHA=ebf197407efbc2a1b405366d36ae00b3f98d1f56
 HUNCH_LICENCE=MIT
 
 # The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned
-# `sage-memory-judge:v16` is served by SAGE's managed Ollama, which the node installs and starts
+# `sage-memory-judge:v17b` is served by SAGE's managed Ollama, which the node installs and starts
 # on demand. Jack bundles no judge model and no serving engine for it, so there is deliberately
 # no JUDGE_GGUF_* pin here. The Hunch zipapp above is Jack's own dynamic-memory judge
 # (#224/#271), not SAGE's write gate.
