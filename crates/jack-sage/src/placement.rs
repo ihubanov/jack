@@ -627,6 +627,12 @@ fn best_device(
 /// If every probe ran and all were empty, the machine has no usable GPU ([`Inventory::Probed`]); if
 /// no probe ran at all, the surface is unknown ([`Inventory::Unavailable`]).
 ///
+/// The CUDA backend environment is part of the probe, not an optional extra: a bare
+/// `--list-devices` on the operator's MX130 exits 0 with `Available devices:` and **no entry**,
+/// while the same binary with `GGML_BACKEND_PATH`/`LD_LIBRARY_PATH` names the card. See
+/// [`list_devices_command`]; without it this function would report a probed, GPU-less machine on
+/// the exact device #505 was written for.
+///
 /// Jack deliberately does **not** search `PATH`: a `llama-server` there is not provably Jack's,
 /// and launching it just to read a device list would break the "no second engine" contract. The
 /// callers pass explicit, install-owned paths.
@@ -648,18 +654,77 @@ pub fn probe(bins: &[PathBuf]) -> (Vec<GpuDevice>, Inventory) {
     }
 }
 
+/// The `--list-devices` command for one engine, optionally with Ollama's CUDA backend environment.
+///
+/// Ollama launches its engine with the CUDA runner's directory on `LD_LIBRARY_PATH` and
+/// `GGML_BACKEND_PATH` pointing at the backend shared object. A **bare** `--list-devices` prints an
+/// EMPTY list even on a machine with a working GPU (measured on the operator's MX130: bare exits 0
+/// with `Available devices:` and no entry; with the `cuda_v12` environment the same binary names the
+/// card as `CUDA0 … (1995 MiB, 1578 MiB free)`). The probe must reproduce that environment, or it
+/// reports a GPU-less machine and places the judge on the CPU.
+///
+/// `backend` is the variant DIRECTORY (`<engine dir>/cuda_v12`); the env values are derived from
+/// it exactly as Ollama's launcher does. No `PATH` search is involved — the engine path is the
+/// caller's install-owned one.
+fn list_devices_command(bin: &Path, backend: Option<&Path>) -> Command {
+    let mut command = Command::new(bin);
+    command.arg("--list-devices");
+    if let Some(backend) = backend {
+        if let Some(base) = bin.parent() {
+            let paths = [backend.to_path_buf(), base.to_path_buf()];
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("LD_LIBRARY_PATH", joined);
+            }
+        }
+        command.env("GGML_BACKEND_PATH", backend.join("libggml-cuda.so"));
+    }
+    command
+}
+
 /// Run one binary's `--list-devices` and parse its output. `None` means the probe did not produce a
 /// usable device list (missing binary, non-zero exit, or no `Available devices:` block).
+///
+/// Ollama's bundled engine needs the backend environment (see [`list_devices_command`]); a prebuilt
+/// Vulkan/CPU engine enumerates bare. So the attempts are: the CUDA variants newest-first
+/// (`cuda_v13`, then `cuda_v12` — a compute-5.0 card cannot load v13, and its failed load prints
+/// backend errors but leaves the `Available devices:` header intact), then the bare command. The
+/// first NON-EMPTY list wins; if every attempt ran and all were empty, the machine has no usable
+/// GPU.
 fn devices_from(bin: &Path) -> Option<Vec<GpuDevice>> {
-    let output = Command::new(bin).arg("--list-devices").output().ok()?;
-    if !output.status.success() {
-        return None;
+    let mut attempts: Vec<Option<PathBuf>> = Vec::new();
+    if let Some(dir) = bin.parent() {
+        for variant in ["cuda_v13", "cuda_v12"] {
+            let candidate = dir.join(variant);
+            if candidate.join("libggml-cuda.so").is_file() {
+                attempts.push(Some(candidate));
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !text.contains("Available devices:") {
-        return None;
+    attempts.push(None);
+
+    let mut ran = false;
+    for backend in attempts {
+        let Ok(output) = list_devices_command(bin, backend.as_deref()).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !text.contains("Available devices:") {
+            continue;
+        }
+        ran = true;
+        let devices = parse_list_devices(&text);
+        if !devices.is_empty() {
+            return Some(devices);
+        }
     }
-    Some(parse_list_devices(&text))
+    if ran {
+        Some(Vec::new())
+    } else {
+        None
+    }
 }
 
 /// Parse llama.cpp's `--list-devices` text.
@@ -790,6 +855,18 @@ mod tests {
             free_mib: free,
             compute,
         }
+    }
+
+    /// A unique scratch directory for a process-facing test.
+    fn unique_scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("jack-505-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     fn requests() -> Vec<ModelRequest> {
@@ -1064,6 +1141,96 @@ Available devices:
   Vulkan0: AMD Radeon without memory figures
 ";
         assert!(parse_list_devices(text).is_empty());
+    }
+
+    /// The probe COMMAND must carry the same backend environment Ollama gives its engine. Without
+    /// it, a bare `--list-devices` on the operator's MX130 exits 0 with an EMPTY list (#505
+    /// pre-merge catch), which would silently place the judge on the CPU.
+    #[test]
+    fn the_probe_command_carries_the_cuda_backend_environment() {
+        let bin = Path::new("/opt/ollama/llama-server");
+        let backend = Path::new("/opt/ollama/cuda_v12");
+        let command = list_devices_command(bin, Some(backend));
+
+        let env_value = |key: &str| {
+            command.get_envs().find_map(|(name, value)| {
+                if name == std::ffi::OsStr::new(key) {
+                    value.map(std::ffi::OsStr::to_os_string)
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(
+            env_value("GGML_BACKEND_PATH").as_deref(),
+            Some(std::ffi::OsStr::new("/opt/ollama/cuda_v12/libggml-cuda.so"))
+        );
+        let expected = std::env::join_paths([backend, Path::new("/opt/ollama")])
+            .expect("join the backend paths");
+        assert_eq!(env_value("LD_LIBRARY_PATH"), Some(expected));
+
+        // The bare attempt invents no backend environment.
+        let bare = list_devices_command(bin, None);
+        assert!(bare.get_envs().all(|(name, _)| {
+            name != std::ffi::OsStr::new("LD_LIBRARY_PATH")
+                && name != std::ffi::OsStr::new("GGML_BACKEND_PATH")
+        }));
+    }
+
+    /// The real install layout: one engine with `cuda_v13/` and `cuda_v12/` beside it. `v13` is
+    /// tried first and fails to initialise on this compute-5.0 card (backend errors, empty list);
+    /// `v12` then names the card. The probe must return the v12 device, in that order.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_falls_from_cuda_v13_to_cuda_v12_and_names_the_card() {
+        let dir = unique_scratch("probe-layout");
+        for variant in ["cuda_v13", "cuda_v12"] {
+            std::fs::create_dir_all(dir.join(variant)).unwrap();
+            std::fs::write(dir.join(variant).join("libggml-cuda.so"), b"stub").unwrap();
+        }
+        let log = dir.join("probe.log");
+        let engine = dir.join("llama-server");
+        let body = format!(
+            r#"#!/bin/sh
+case "$GGML_BACKEND_PATH" in
+  *cuda_v13*) echo "cuda_v13" >> '{log}'; echo "load_backend: failed to load cuda_v13"; echo "Available devices:"; exit 0 ;;
+  *cuda_v12*) echo "cuda_v12" >> '{log}'; echo "ggml_cuda_init: found 1 CUDA devices:"; echo "  Device 0: NVIDIA GeForce MX130, compute capability 5.0, VMM: yes"; echo "Available devices:"; echo "  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)"; exit 0 ;;
+  *) echo "bare" >> '{log}'; echo "Available devices:"; exit 0 ;;
+esac
+"#,
+            log = log.display()
+        );
+        // Install the stand-in the race-free way the other process tests use: stage the file, make
+        // it executable, then `mv` it into place.
+        let staging = engine.with_extension("tmp-install");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(&body)
+            .arg(&engine)
+            .status()
+            .expect("install the fake engine");
+        assert!(status.success(), "the stand-in installer failed: {status}");
+
+        let devices = devices_from(&engine).expect("at least one attempt ran");
+        assert_eq!(devices.len(), 1, "{devices:?}");
+        assert_eq!(devices[0].backend, Backend::Cuda);
+        assert_eq!(devices[0].compute, Some((5, 0)));
+        assert_eq!(devices[0].free_mib, 1578);
+
+        let order: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            vec!["cuda_v13".to_string(), "cuda_v12".to_string()],
+            "v13 is tried first and v12 wins on compute 5.0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A non-CUDA GPU yields no Ollama CUDA library; autodetect must own that choice.
