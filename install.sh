@@ -809,8 +809,10 @@ EOF
                 # record: the embedder's engines are unchanged, and the CUDA download is only paid
                 # on a host that actually has an NVIDIA device.
                 _rr_engines_json=""
+                _rr_cuda_ok=0
                 if [ "$HOST_SLUG_EMBED" = linux-x64 ] && cuda_device_present; then
                     if fetch_cuda_engine; then
+                        _rr_cuda_ok=1
                         _rr_cuda_entry=$(printf '{"backend":"cuda","path":"lib/jack/llama/%s/cuda/llama-server","sha256":"%s"}' \
                             "$LLAMA_PIN" "$CUDA_ENGINE_SHA256")
                         _rr_engines_json=$_rr_cuda_entry
@@ -824,7 +826,7 @@ EOF
                 _rr_record=$(printf '{"schema":1,"pin":"%s","model":%s,"engines":[%s]}' \
                     "$LLAMA_PIN" "$_rr_model_json" "$_rr_engines_json")
                 if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
-                    say "$PROG install: local reranker installed (engines=$_engines_ok, cuda=$([ -n "$_rr_engines_json" ] && echo yes || echo no)) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
+                    say "$PROG install: local reranker installed (engines=$_engines_ok, cuda=$([ "$_rr_cuda_ok" = 1 ] && echo yes || echo no)) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
                 else
                     say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
                 fi
