@@ -20,6 +20,11 @@
 
 mod common;
 
+/// The reranker tests each spawn processes and pick loopback ports; `free_port` releases the
+/// listener before the child binds, so two concurrent tests can choose the same port. Serialize
+/// them inside this binary. A poisoned lock (a panicked test) must not fail the next one.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use common::{pid_alive, write_executable};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -29,7 +34,7 @@ use std::time::{Duration, Instant};
 /// A fake engine: the MX130 device line for the probe, and llama.cpp's rerank dialect when Jack
 /// launches it. Every launch's argv is appended to `RERANK_TEST_ARGV`.
 const FAKE_ENGINE: &str = r#"#!/usr/bin/env python3
-import json, os, socket, sys
+import json, os, socket, sys, time
 args = sys.argv[1:]
 if "--list-devices" in args:
     sys.stdout.write(
@@ -39,16 +44,28 @@ if "--list-devices" in args:
         "  CUDA0: NVIDIA GeForce MX130 (2048 MiB, 1877 MiB free)\n")
     sys.stdout.flush()
     sys.exit(0)
-open(os.environ["RERANK_TEST_ARGV"], "a").write(" ".join(args) + "\n")
+argvlog = os.environ.get("RERANK_TEST_ARGV")
+if argvlog:
+    # argv[0] identifies WHICH installed engine this launch was, so a test can prove the CUDA
+    # candidate served rather than the Vulkan fallback.
+    open(argvlog, "a").write(sys.argv[0] + " " + " ".join(args) + "\n")
 envlog = os.environ.get("RERANK_TEST_ENGINE_ENV")
 if envlog:
     with open(envlog, "a") as f:
         f.write("LD_LIBRARY_PATH=%s\n" % os.environ.get("LD_LIBRARY_PATH", ""))
         f.write("GGML_BACKEND_PATH=%s\n" % os.environ.get("GGML_BACKEND_PATH", ""))
+# #505 gap 3: model load before the port is bound, so a test can prove session start does not
+# wait for the cold engine.
+cold_ms = int(os.environ.get("RERANK_TEST_COLD_MS", "0") or 0)
+if cold_ms:
+    time.sleep(cold_ms / 1000.0)
 port = int(args[args.index("--port") + 1])
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
+bound = os.environ.get("RERANK_TEST_BOUND")
+if bound:
+    open(bound, "w").write("bound\n")
 s.listen(16)
 while True:
     c, _ = s.accept()
@@ -70,14 +87,21 @@ while True:
         if not chunk:
             break
         body += chunk
-    sys.stderr.write(
-        "0.03.592.154 I slot release: id 2 | task 1 | stop processing: n_tokens = 41, truncated = 0\n")
-    sys.stderr.flush()
     count = 2
     try:
         count = len(json.loads(body.decode("utf-8")).get("documents", []))
     except Exception:
         pass
+    # #505 gap 2: make the warm ten-document probe miss SAGE's budget on purpose. The CUDA
+    # candidate reads its own delay so one test can make ONLY the first engine slow.
+    warm_ms = int(os.environ.get("RERANK_TEST_WARM_MS", "0") or 0)
+    if "cuda" in sys.argv[0]:
+        warm_ms = int(os.environ.get("RERANK_TEST_WARM_MS_CUDA", str(warm_ms)) or 0)
+    if count >= 10 and warm_ms:
+        time.sleep(warm_ms / 1000.0)
+    sys.stderr.write(
+        "0.03.592.154 I slot release: id 2 | task 1 | stop processing: n_tokens = 41, truncated = 0\n")
+    sys.stderr.flush()
     scores = [{"index": i, "relevance_score": (-0.083 if i == 0 else -10.64)}
               for i in range(count)]
     payload = json.dumps({"results": scores}).encode()
@@ -258,7 +282,7 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
 
 /// Copy the built Jack into the scratch prefix and write the reranker install record the way
 /// `install.sh` does (an engine list plus the pinned GGUF), so `locate()` resolves under it.
-fn install_prefix(dir: &Path, engine: &Path) -> PathBuf {
+fn install_prefix(dir: &Path, engines: &[(&str, &Path)]) -> PathBuf {
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("bin dir");
     let jack = bin_dir.join("jack");
@@ -271,11 +295,19 @@ fn install_prefix(dir: &Path, engine: &Path) -> PathBuf {
 
     let etc = dir.join("etc/jack");
     std::fs::create_dir_all(&etc).expect("etc dir");
+    // The record is ordered exactly as the installer writes it: the CUDA engine (if this install
+    // shipped one) first, then Vulkan/Metal, then CPU.
+    let recorded: Vec<serde_json::Value> = engines
+        .iter()
+        .map(|(backend, path)| {
+            serde_json::json!({ "backend": backend, "path": path.display().to_string() })
+        })
+        .collect();
     let record = serde_json::json!({
         "schema": 1,
         "pin": "b11510",
         "model": { "path": gguf.display().to_string(), "sha256": "x", "bytes": 4 },
-        "engines": [ { "backend": "vulkan", "path": engine.display().to_string() } ],
+        "engines": recorded,
     });
     std::fs::write(etc.join("rerank-engine.json"), record.to_string())
         .expect("write the reranker record");
@@ -319,7 +351,13 @@ fn wait_for_jack_record(dir: &Path, jack: &mut std::process::Child) -> serde_jso
                 .get("attachers")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|a| !a.is_empty());
+            // The owner is recorded as WARMING as soon as the engine spawns (#505 gap 3), so wait
+            // for the finisher's terminal verdict — never the provisional row.
+            let terminal = v.get("rerank").is_some_and(|r| {
+                r.get("verified").and_then(serde_json::Value::as_bool) == Some(true)
+            });
             if attached
+                && terminal
                 && v.get("rerank")
                     .and_then(|r| r.get("owner"))
                     .and_then(serde_json::Value::as_str)
@@ -340,10 +378,13 @@ fn wait_for_jack_record(dir: &Path, jack: &mut std::process::Child) -> serde_jso
 
 #[test]
 fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("gpu");
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let jack = install_prefix(&dir, &engine);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
     let env_file = dir.join("node-env");
     let calls = dir.join("calls");
     let argv = dir.join("engine-argv");
@@ -495,10 +536,13 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
 /// endpoint, so Jack must confirm from it and write nothing.
 #[test]
 fn a_fresh_env_adopted_node_confirms_the_effective_settings_and_never_saves() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("fresh");
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let jack = install_prefix(&dir, &engine);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
     let env_file = dir.join("node-env");
     let calls = dir.join("calls");
     let argv = dir.join("engine-argv");
@@ -557,10 +601,13 @@ fn a_fresh_env_adopted_node_confirms_the_effective_settings_and_never_saves() {
 /// must be the verdict.
 #[test]
 fn a_stale_effective_endpoint_triggers_the_operator_save() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("stale-effective");
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let jack = install_prefix(&dir, &engine);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
     let env_file = dir.join("node-env");
     let calls = dir.join("calls");
     let argv = dir.join("engine-argv");
@@ -604,10 +651,13 @@ fn a_stale_effective_endpoint_triggers_the_operator_save() {
 /// server reported as serving. Nothing here is silent.
 #[test]
 fn a_refused_save_falls_back_loudly() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("refused-save");
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let jack = install_prefix(&dir, &engine);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
     let env_file = dir.join("node-env");
     let calls = dir.join("calls");
     let argv = dir.join("engine-argv");
@@ -650,6 +700,9 @@ fn a_refused_save_falls_back_loudly() {
 /// for the 10-document shape vs 2,556 ms on Vulkan on the same MX130.
 #[test]
 fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("cuda-engine");
     // The install record still names the Vulkan prebuilt (it must exist for `locate`), but the
     // CUDA device + Ollama runtime must win.
@@ -662,7 +715,7 @@ fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
         std::fs::write(ollama.join(variant).join("libggml-cuda.so"), b"so").expect("backend so");
     }
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let jack = install_prefix(&dir, &record_engine);
+    let jack = install_prefix(&dir, &[("vulkan", &record_engine)]);
     let env_file = dir.join("node-env");
     let calls = dir.join("calls");
     let argv = dir.join("engine-argv");
@@ -705,6 +758,226 @@ fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
 
     let _ = jack.kill();
     let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 gap 1: on a FRESH home there is no `<SAGE_HOME>/ollama`, so Ollama's `cuda_v12` runner
+/// does not exist yet. The installer-provided `cuda/` engine is the only CUDA backend available
+/// and MUST be chosen; the record's Vulkan prebuilt is present as the fallback but measured
+/// 2430 ms warm on the MX130 (over `SAGE_RERANK_TIMEOUT_MS=2000`).
+#[test]
+fn a_fresh_home_launches_the_shipped_cuda_engine() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("fresh-cuda-engine");
+    let cuda = write_executable(&dir.join("engine/cuda/llama-server"), FAKE_ENGINE);
+    let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("cuda", &cuda), ("vulkan", &vulkan)]);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+
+    let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_jack_record(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("engine").and_then(serde_json::Value::as_str),
+        Some("cuda"),
+        "a fresh home must launch the shipped CUDA engine, not Vulkan; jack.err:\n{log}\n{snap:#}"
+    );
+    let launched = std::fs::read_to_string(&argv).expect("engine argv");
+    // The probe's `--list-devices` runs are in this log too; only the servers carry `--rerank`.
+    let serving: Vec<&str> = launched
+        .lines()
+        .filter(|line| line.contains("--rerank"))
+        .collect();
+    assert!(
+        serving
+            .iter()
+            .any(|line| line.contains("engine/cuda/llama-server")),
+        "the CUDA engine is the one launched: {launched}"
+    );
+    assert!(
+        serving
+            .iter()
+            .all(|line| !line.contains("engine/vulkan/llama-server")),
+        "the Vulkan engine must not be launched while the CUDA engine serves: {launched}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 gap 2: the CUDA engine's warm ten-document probe (here deliberately 1.2 s against a
+/// 300 ms budget) is REJECTED; the next engine in preference order serves and the rejection is
+/// named.
+#[test]
+fn an_over_budget_engine_is_rejected_and_the_next_engine_serves() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("over-budget-walk");
+    let cuda = write_executable(&dir.join("engine/cuda/llama-server"), FAKE_ENGINE);
+    let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("cuda", &cuda), ("vulkan", &vulkan)]);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+
+    let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("RERANK_TEST_WARM_MS_CUDA", "1200")
+        .env("SAGE_RERANK_TIMEOUT_MS", "300")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_jack_record(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("engine").and_then(serde_json::Value::as_str),
+        Some("vulkan"),
+        "the over-budget CUDA engine must be replaced by the next candidate; \
+         jack.err:\n{log}\n{snap:#}"
+    );
+    assert!(
+        log.contains("EXCEEDS SAGE_RERANK_TIMEOUT_MS"),
+        "the rejection names the measured number: jack.err:\n{log}"
+    );
+    assert!(
+        log.contains("rejected cuda:"),
+        "the accepted server's evidence line must carry the rejected candidate: jack.err:\n{log}"
+    );
+    // The walk finished INSIDE the session grace, so the node was spawned with the WINNING
+    // engine's URL (the env triple). The node's own settings read confirms it; no save is needed.
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls.contains("GET /v1/dashboard/settings/reranker"),
+        "the confirmation must read the effective settings; calls:\n{calls}"
+    );
+    assert!(
+        !calls.contains("POST /v1/dashboard/settings/reranker"),
+        "a warm-path winner needs no node-operator save; calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 gap 2: when every installed engine is over budget, the placement FAILS and the loud
+/// managed-sidecar fallback runs. Jack must not keep a server SAGE will time out on.
+#[test]
+fn every_over_budget_engine_falls_back_loudly() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("over-budget-all");
+    let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("RERANK_TEST_WARM_MS", "1200")
+        .env("SAGE_RERANK_TIMEOUT_MS", "300")
+        .spawn()
+        .expect("spawn jack");
+
+    let log = wait_for_log_line(
+        &dir.join("jack.err"),
+        "falling back to SAGE's managed CPU sidecar",
+        &mut jack,
+    );
+    assert!(
+        log.contains("EXCEEDS SAGE_RERANK_TIMEOUT_MS"),
+        "the fallback carries the measured over-budget reason: jack.err:\n{log}"
+    );
+    let snap = sentinel_json(&dir).unwrap_or_default();
+    assert_ne!(
+        snap.get("rerank")
+            .and_then(|r| r.get("verified"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "no over-budget server may be recorded as serving: {snap:#}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 gap 3: a cold engine must not block session start. The fake engine sleeps 8 s before it
+/// even binds its port; the node must already be spawned (its env file written) well before that.
+#[test]
+fn a_cold_engine_does_not_block_the_node_start() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("cold-engine");
+    let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
+    let env_file = dir.join("node-env");
+    let started = Instant::now();
+
+    let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("RERANK_TEST_COLD_MS", "20000")
+        .spawn()
+        .expect("spawn jack");
+
+    // The non-blocking witness: the diagnostic command RETURNS while the engine is still loading
+    // (the fake sleeps 8 s before it even binds). If the start were synchronous, this process
+    // could not exit before then.
+    let log = wait_for_log_line(
+        &dir.join("jack.err"),
+        "session start is not blocked",
+        &mut jack,
+    );
+    assert!(
+        log.contains("is still loading on port"),
+        "the detach must name the bounded grace: jack.err:\n{log}"
+    );
+    // A synchronous start could not return before the 20 s cold load. Bound the command at 15 s:
+    // every engine/probe/teardown path here must fit well inside it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = jack.try_wait().expect("try_wait") {
+            assert!(status.success(), "jack exited {status}; jack.err:\n{log}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!("session start blocked on the cold engine; jack.err:\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        env_file.exists(),
+        "the node was spawned with the env triple while the engine warmed"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "session start waited for the cold engine: {:?}",
+        started.elapsed()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

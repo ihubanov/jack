@@ -183,6 +183,9 @@ if [ "${1:-}" = "--self-test-embed-record" ]; then
     printf '%s\n' '{"schema":0,"pin":"OLD","model":{"path":"../../lib/jack/models/m.gguf"},"engines":[{"backend":"gpu","path":"../../lib/jack/llama/OLD/gpu/llama-server"}]}' >"$_st_dir/stale.json"
     printf '%s\n' '{"model":{"path":"/etc/passwd"},"engines":[{"backend":"gpu","path":"/bin/sh"}]}' >"$_st_dir/abs.json"
     printf '%s\n' '{"model":{"path":"lib/jack/models/nope.gguf"},"engines":[{"backend":"gpu","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/missing.json"
+    mkdir -p "$_st_prefix/lib/jack/llama/PIN/cuda"
+    : >"$_st_prefix/lib/jack/llama/PIN/cuda/llama-server"
+    printf '%s\n' '{"schema":1,"pin":"PIN","model":{"path":"lib/jack/models/m.gguf"},"engines":[{"backend":"cuda","path":"lib/jack/llama/PIN/cuda/llama-server"},{"backend":"vulkan","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/cuda.json"
     : >"$_st_dir/empty.json"
     _st_fail=0
     _st_want() { # name expect(ok|bad) file
@@ -195,6 +198,7 @@ if [ "${1:-}" = "--self-test-embed-record" ]; then
         fi
     }
     _st_want "a record whose paths resolve" ok "$_st_dir/good.json"
+    _st_want "the reranker record with a CUDA engine first" ok "$_st_dir/cuda.json"
     _st_want "the observed ../../ stale record" bad "$_st_dir/stale.json"
     _st_want "an absolute path" bad "$_st_dir/abs.json"
     _st_want "a path that does not exist" bad "$_st_dir/missing.json"
@@ -275,6 +279,18 @@ RERANK_GGUF_NAME=bge-reranker-v2-m3-Q8_0.gguf
 RERANK_GGUF_URL="https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/main/$RERANK_GGUF_NAME"
 RERANK_GGUF_SHA256=a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3
 RERANK_GGUF_BYTES=635676416
+
+# --- CUDA reranker engine for a FRESH SAGE home (#505 gap 1) --------------------------
+# SAGE's bundled Ollama carries the `cuda_v12` runner, but a fresh SAGE home has no Ollama
+# until the node's first boot — and the reranker starts BEFORE the node. The install-record
+# Vulkan engine measured 2430 ms warm on the MX130 (over SAGE_RERANK_TIMEOUT_MS=2000), while
+# this b11510 CUDA 12.8 build is the engine whose backend is present on first start. Digests are
+# the GitHub release's published sha256 (verified locally). linux-x64 only (the measured host);
+# other hosts keep the Vulkan/Metal fallback. Fetched only when an NVIDIA device is visible.
+CUDA_ENGINE_ASSET=llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
+CUDA_ENGINE_SHA256=99551550ff7559886f86d7bf418ad932efe0e827bf5b21e36617fb41426a226c
+CUDART_ASSET=cudart-llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
+CUDART_SHA256=03440e670a7c40baa6e3f31c77d073ecda8e13014dcce91fac1533a2976eb6be
 
 # embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
 embed_host_slug() {
@@ -358,6 +374,111 @@ fetch_engine() {
     }
     printf '%s\n' "$_sha" > "$_dest/.asset-sha256"
     rm -rf "$_work"
+    return 0
+}
+
+# cuda_device_present — is an NVIDIA device visible on this host? The CUDA engine is useless
+# without one, and its download is 164 MiB, so a CPU-only host must not pay for it.
+cuda_device_present() {
+    [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ] || command -v nvidia-smi >/dev/null 2>&1
+}
+
+# cuda_runtime_resolvable — can the dynamic loader already find CUDA 12's runtime + cuBLAS?
+# The llama.cpp CUDA prebuilt links `libcudart.so.12`/`libcublas.so.12` at RUNTIME; when the
+# loader cannot resolve them the install must also ship the release's `cudart` archive.
+cuda_runtime_resolvable() {
+    command -v ldconfig >/dev/null 2>&1 || return 1
+    ldconfig -p 2>/dev/null | grep -q 'libcudart\.so\.12' || return 1
+    ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
+}
+
+# fetch_cuda_engine — install the pinned CUDA prebuilt at
+# `lib/jack/llama/$LLAMA_PIN/cuda`, plus the CUDA runtime archive when the loader cannot resolve
+# it. Any failure is a SKIP (message + non-zero), never a failed install: the runtime's warm
+# budget check then rejects the slower Vulkan engine and falls back loudly.
+fetch_cuda_engine() {
+    _ce_dest="$PREFIX/lib/jack/llama/$LLAMA_PIN/cuda"
+    _ce_need_runtime=0
+    cuda_runtime_resolvable || _ce_need_runtime=1
+    _ce_marker="$_ce_dest/.asset-sha256"
+    _ce_want="$CUDA_ENGINE_SHA256"
+    if [ "$_ce_need_runtime" = 1 ]; then
+        _ce_want="$CUDA_ENGINE_SHA256+$CUDART_SHA256"
+    fi
+    if [ -x "$_ce_dest/llama-server" ] && [ -f "$_ce_marker" ] &&
+        [ "$(cat "$_ce_marker" 2>/dev/null)" = "$_ce_want" ]; then
+        say "$PROG install: CUDA reranker engine already present — skipping"
+        return 0
+    fi
+    _ce_work=$(mktemp -d) || {
+        say "$PROG install: cannot create a temp dir for the CUDA reranker engine — skipping it."
+        return 1
+    }
+    _ce_stage="$_ce_dest.stage.$$"
+    rm -rf "$_ce_stage"
+    mkdir -p "$_ce_stage" "$(dirname -- "$_ce_dest")" || {
+        rm -rf "$_ce_work"; return 1
+    }
+    # 1. The engine itself: verify, unpack, copy the prebuilt directory (llama-server + the
+    #    matching libggml-base/libggml-cuda beside it).
+    if ! fetch "$LLAMA_REL_URL/$CUDA_ENGINE_ASSET" "$_ce_work/cuda.tar.gz"; then
+        say "$PROG install: could not download the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    _ce_got=$(file_sha256 "$_ce_work/cuda.tar.gz") || _ce_got=""
+    if [ "$_ce_got" != "$CUDA_ENGINE_SHA256" ]; then
+        say "$PROG install: checksum mismatch for the CUDA reranker engine — refusing it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    mkdir -p "$_ce_work/x1"
+    if ! tar -xzf "$_ce_work/cuda.tar.gz" -C "$_ce_work/x1"; then
+        say "$PROG install: could not unpack the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    _ce_server=$(find "$_ce_work/x1" -type f -name llama-server 2>/dev/null | head -1)
+    if [ -z "$_ce_server" ]; then
+        say "$PROG install: the CUDA reranker engine has no llama-server — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    ( cd "$(dirname -- "$_ce_server")" && cp -R . "$_ce_stage/" ) || {
+        say "$PROG install: could not install the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    }
+    # 2. The CUDA runtime, only when the loader cannot already resolve it. The release ships
+    #    cuBLAS/cuBLASLt/cudart in a separate archive because it is not part of the binary.
+    if [ "$_ce_need_runtime" = 1 ]; then
+        if ! fetch "$LLAMA_REL_URL/$CUDART_ASSET" "$_ce_work/cudart.tar.gz"; then
+            say "$PROG install: could not download the CUDA runtime for the reranker engine — skipping it."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        _ce_got=$(file_sha256 "$_ce_work/cudart.tar.gz") || _ce_got=""
+        if [ "$_ce_got" != "$CUDART_SHA256" ]; then
+            say "$PROG install: checksum mismatch for the CUDA runtime — refusing it."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        mkdir -p "$_ce_work/x2"
+        if ! tar -xzf "$_ce_work/cudart.tar.gz" -C "$_ce_work/x2"; then
+            say "$PROG install: could not unpack the CUDA runtime — skipping the CUDA engine."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        # The archive's top-level directory holds the shared objects; copy them beside the binary
+        # so the dynamic loader finds them without touching the host's `LD_LIBRARY_PATH`.
+        ( cd "$_ce_work/x2" &&
+            find . -mindepth 2 -maxdepth 2 \( -type f -o -type l \) \
+                -exec cp -a {} "$_ce_stage/" \; ) || {
+            say "$PROG install: could not install the CUDA runtime — skipping the CUDA engine."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        }
+    fi
+    printf '%s\n' "$_ce_want" >"$_ce_stage/.asset-sha256" || {
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    }
+    rm -rf "$_ce_dest"
+    if ! mv "$_ce_stage" "$_ce_dest"; then
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    say "$PROG install: CUDA reranker engine installed at $_ce_dest (runtime bundled: $([ "$_ce_need_runtime" = 1 ] && echo yes || echo no))"
+    rm -rf "$_ce_work"
     return 0
 }
 
@@ -682,12 +803,28 @@ EOF
             RERANK_ENGINE_FILE="$ETCDIR/rerank-engine.json"
             if fetch_pinned_gguf "$RERANK_GGUF_URL" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES" \
                 "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" "local reranker"; then
+                # #505 gap 1: the reranker record alone also carries the CUDA engine, so a FRESH
+                # SAGE home (no `<SAGE_HOME>/ollama` yet) can put the reranker on the card on its
+                # first start instead of the over-budget Vulkan prebuilt. Kept OUT of the embedder
+                # record: the embedder's engines are unchanged, and the CUDA download is only paid
+                # on a host that actually has an NVIDIA device.
+                _rr_engines_json=""
+                if [ "$HOST_SLUG_EMBED" = linux-x64 ] && cuda_device_present; then
+                    if fetch_cuda_engine; then
+                        _rr_cuda_entry=$(printf '{"backend":"cuda","path":"lib/jack/llama/%s/cuda/llama-server","sha256":"%s"}' \
+                            "$LLAMA_PIN" "$CUDA_ENGINE_SHA256")
+                        _rr_engines_json=$_rr_cuda_entry
+                    else
+                        say "$PROG install: CUDA reranker engine unavailable — the Vulkan engine remains, and the runtime's warm budget check falls back loudly if it is too slow."
+                    fi
+                fi
+                _rr_engines_json="${_rr_engines_json:+$_rr_engines_json,}$_engines_json"
                 _rr_model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
                     "lib/jack/models/$RERANK_GGUF_NAME" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES")
                 _rr_record=$(printf '{"schema":1,"pin":"%s","model":%s,"engines":[%s]}' \
-                    "$LLAMA_PIN" "$_rr_model_json" "$_engines_json")
+                    "$LLAMA_PIN" "$_rr_model_json" "$_rr_engines_json")
                 if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
-                    say "$PROG install: local reranker installed (engines=$_engines_ok) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
+                    say "$PROG install: local reranker installed (engines=$_engines_ok, cuda=$([ -n "$_rr_engines_json" ] && echo yes || echo no)) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
                 else
                     say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
                 fi
