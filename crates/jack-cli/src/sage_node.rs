@@ -6083,6 +6083,51 @@ mod tests {
         );
     }
 
+    /// Read one HTTP/1.1 request in FULL — the head plus its `Content-Length` body — so the
+    /// stand-in answers only after the client finished writing and the assertion sees every byte
+    /// however TCP happened to segment the request. Returns what arrived on EOF.
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..sep]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= sep + 4 + len {
+                    return String::from_utf8_lossy(&raw).to_string();
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return String::from_utf8_lossy(&raw).to_string(),
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => return String::from_utf8_lossy(&raw).to_string(),
+            }
+        }
+    }
+
+    /// Write the one complete response the stand-in exists to send, then flush it, so no partial
+    /// frame can reach the client even if the thread is descheduled mid-write.
+    fn write_full_http_response(stream: &mut std::net::TcpStream, body: &str) {
+        use std::io::Write;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
     /// #447, the regression this test exists for: the operator routes reject a request that
     /// carries agent identity — the node's browser arm refuses any `X-Agent-Id`
     /// (`isLoopbackCEREBRUMBrowserRequest`) and `cerebrumBrowserLocalityGate` answers 403 — so the
@@ -6090,29 +6135,23 @@ mod tests {
     /// browser-only 200, the same headers plus `X-Agent-Id` 403, bare unsigned 403.
     #[test]
     fn an_operator_request_carries_the_browser_shape_and_no_agent_identity() {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            let body = r#"{"available":false}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
+            let request = read_full_http_request(&mut stream);
+            write_full_http_response(&mut stream, r#"{"available":false}"#);
             request
         });
+        // The stand-in is a thread in this 273-test binary, so a 2 s read window raced the
+        // scheduler (job 182216: "read response: no header terminator"). This is a deadlock guard,
+        // not a speed assertion; the header checks below are unchanged in strength.
         let got = http_request_operator(
             &addr.to_string(),
             "GET",
             "/v1/dashboard/reranker/setup/status",
             &[],
-            Duration::from_secs(2),
+            Duration::from_secs(30),
         );
         let request = server.join().unwrap();
         let (status, body) = got.expect("the operator request must reach the stand-in");
