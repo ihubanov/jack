@@ -127,6 +127,20 @@ engine: `RerankLocation::probe_bins` puts it in the `--list-devices` list before
 embedder (otherwise the MX130 enumerates as a Vulkan device), and `engine_candidates` prefers it on
 a CUDA placement. A machine without CUDA still selects the Vulkan/Metal engine.
 
+**The install record is independent of the embedder.** Observed on a fresh-prefix bundle install
+with the laptop config `JACK_EMBED_LOCAL=skip` (Jetson embeddings, local reranker): the installer
+printed `skipping the local embedder` and installed **no reranker at all** — no GGUF, no engines,
+no CUDA fetch — because the reranker block was nested inside the embedder branch after the embedder
+GGUF verified. `install.sh` now decides the two tiers separately and fetches the shared prebuilt
+engines once for whichever tiers are on: `JACK_RERANK=skip|fetch` is the reranker's own switch, and
+its `auto` default fetches on a network install or whenever `JACK_EMBED_LOCAL` is set explicitly
+(the remote-embedder + local-reranker configuration). `JACK_RERANK_CUDA=skip` remains a separate
+knob: it writes the Vulkan/CPU engines only and says that no CUDA download or disk is paid. A bare
+offline/tarball install with no `JACK_*` set (the CI `install-smoke` shape) still fetches neither
+tier, so no multi-GB artifact is pulled there. In the `JACK_EMBED_LOCAL=skip` case the installer
+writes only `<prefix>/etc/jack/rerank-engine.json` (CUDA engine first, then Vulkan/CPU) with the
+pinned `lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf`.
+
 **The warm budget is a gate, not a report.** `try_finish_within` (bounded session path) and
 `finish_best` (background) both measure the ten-document call after readiness; if it exceeds the
 budget the child is killed and the NEXT candidate is tried (operator `OLLAMA_LLM_LIBRARY` →
@@ -297,6 +311,15 @@ Still open:
   warm under budget, and a turn that does not wait for the 34 s load) — the operator's rerun is
   the witness. The CI tests use stand-ins (a 1.2–2 s warm probe against a 300–500 ms budget); they
   do not load a model and do not exercise a real CUDA device.
+- **The CUDA cold start is ~34 s on compute 5.0 (#506).** The operator measured CUDA cold
+  readiness at **33,979 ms** against ~775 ms warm on the MX130. Read-only inspection of the shipped
+  b11510 engine: SASS is embedded only for `sm_86`/`sm_89`/`sm_120a`, while PTX is embedded for
+  `sm_50`/`sm_61`/`sm_70`/`sm_75`/`sm_80`/`sm_90` — a compute-5.0 card must JIT the kernel set from
+  the `sm_50` PTX at every module load, which is the likely cost. The driver cache directory
+  (`~/.nv/ComputeCache`) had entries written during the run, but a warm second start and the effect
+  of pinning `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` are UNMEASURED; shipping `sm_50` SASS would be
+  a packaging change. Recall during the window is safe and loud: SAGE's rerank budget expires, RRF
+  order is kept, and the fallback is logged/reported as `RERANK FALLBACK`.
 - **Operator-measured, NOT this branch's (confirmation).** The isolated node's `sage-gui.log`
   carries `hybrid recall reranker enabled … url=http://127.0.0.1:42165` with **no** `setup/start`
   call, yet the old `setup/status` check saw no reranker and fired a needless node-operator save.
