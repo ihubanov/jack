@@ -60,6 +60,7 @@ fn the_reranker_installs_without_the_local_embedder() {
         "CUDA opt-out prints no CUDA size",
         "JACK_EMBED_LOCAL=skip (the laptop case) enables the reranker",
         "a bare offline install skips the reranker",
+        "an offline --from source enables the reranker",
         "JACK_RERANK=skip overrides a network install",
         "JACK_RERANK=fetch enables an offline install",
     ] {

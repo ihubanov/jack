@@ -133,13 +133,20 @@ printed `skipping the local embedder` and installed **no reranker at all** — n
 no CUDA fetch — because the reranker block was nested inside the embedder branch after the embedder
 GGUF verified. `install.sh` now decides the two tiers separately and fetches the shared prebuilt
 engines once for whichever tiers are on: `JACK_RERANK=skip|fetch` is the reranker's own switch, and
-its `auto` default fetches on a network install or whenever `JACK_EMBED_LOCAL` is set explicitly
-(the remote-embedder + local-reranker configuration). `JACK_RERANK_CUDA=skip` remains a separate
-knob: it writes the Vulkan/CPU engines only and says that no CUDA download or disk is paid. A bare
-offline/tarball install with no `JACK_*` set (the CI `install-smoke` shape) still fetches neither
-tier, so no multi-GB artifact is pulled there. In the `JACK_EMBED_LOCAL=skip` case the installer
-writes only `<prefix>/etc/jack/rerank-engine.json` (CUDA engine first, then Vulkan/CPU) with the
-pinned `lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf`.
+its `auto` default fetches on a network install, installs from a LOCAL source's own pinned assets
+(an offline `--from` tarball/directory, or the installer run from an unpacked tarball), or whenever
+`JACK_EMBED_LOCAL` is set explicitly (the remote-embedder + local-reranker configuration).
+`JACK_RERANK_CUDA=skip` remains a separate knob: it writes the Vulkan/CPU engines only and says
+that no CUDA download or disk is paid. A bare offline/tarball install with no `JACK_*` set (the CI
+`install-smoke` shape) still PULLS neither tier: the tier phase resolves the source's own pinned
+archives/GGUF (`<source>/lib/jack/assets/`, `<source>/lib/jack/models/`, or a copied prefix's
+`<source>/lib/jack/llama/<pin>/<backend>/`) and never downloads, so no multi-GB artifact is
+transferred there. A source that carries no asset writes no record and says loudly that NO Jack
+reranker was installed and that recall uses SAGE's managed sidecar on `127.0.0.1:8082` (shared with
+the operator's node), else keeps RRF ordering — never a silent fall-through (#510). An explicit
+`JACK_RERANK=fetch` on a local source opts back into the download. In the `JACK_EMBED_LOCAL=skip`
+case the installer writes only `<prefix>/etc/jack/rerank-engine.json` (CUDA engine first, then
+Vulkan/CPU) with the pinned `lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf`.
 
 **The warm budget is a gate, not a report.** `try_finish_within` (bounded session path) and
 `finish_best` (background) both measure the ten-document call after readiness; if it exceeds the
