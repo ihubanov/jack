@@ -127,13 +127,15 @@ engine: `RerankLocation::probe_bins` puts it in the `--list-devices` list before
 embedder (otherwise the MX130 enumerates as a Vulkan device), and `engine_candidates` prefers it on
 a CUDA placement. A machine without CUDA still selects the Vulkan/Metal engine.
 
-**The warm budget is a gate, not a report.** `WarmingRerank::finish_best` measures the ten-document
-call after readiness; if it exceeds the budget the child is killed and the NEXT candidate is tried
-(operator `OLLAMA_LLM_LIBRARY` → bundled/record CUDA → record Vulkan/Metal; CPU is not a second
-server on a GPU plan). Each rejection is logged as `jack-rerank: engine <name> rejected: warm
-10-doc probe <ms> ms EXCEEDS SAGE_RERANK_TIMEOUT_MS=<budget> — trying the next engine`. When no
-candidate meets the budget the placement FAILS: the reason (with every measured number) goes to
-`report_jack_rerank_failure` and the existing managed-sidecar fallback, and no Jack server is kept.
+**The warm budget is a gate, not a report.** `try_finish_within` (bounded session path) and
+`finish_best` (background) both measure the ten-document call after readiness; if it exceeds the
+budget the child is killed and the NEXT candidate is tried (operator `OLLAMA_LLM_LIBRARY` →
+bundled/record CUDA → record Vulkan/Metal; CPU is not a second server on a GPU plan). Each
+rejection is written to the `jack-rerank:` debug sink as `engine <name> rejected: warm 10-doc probe
+<ms> ms EXCEEDS SAGE_RERANK_TIMEOUT_MS=<budget> — trying the next engine`, and an accepted server's
+evidence line carries `rejected <name>: …`. When no candidate meets the budget the placement FAILS:
+the reason (with every measured number) goes to `report_jack_rerank_failure` and the existing
+managed-sidecar fallback, and no Jack server is kept.
 
 **Cold start is bounded, then off the session's critical path.** The operator measured a CUDA cold
 readiness of **33,979 ms** (first answer, model load and kernel warm-up included) against ~775 ms
@@ -293,8 +295,8 @@ Still open:
   rejects an over-budget engine instead of keeping it, and moves the cold wait off the session's
   critical path. UNMEASURED here: the fresh-home rerun end to end (CUDA chosen on first start,
   warm under budget, and a turn that does not wait for the 34 s load) — the operator's rerun is
-  the witness. The CI tests use stand-ins and a 2 s/500 ms budget pair; they do not load a model
-  and do not exercise a real CUDA device.
+  the witness. The CI tests use stand-ins (a 1.2–2 s warm probe against a 300–500 ms budget); they
+  do not load a model and do not exercise a real CUDA device.
 - **Operator-measured, NOT this branch's (confirmation).** The isolated node's `sage-gui.log`
   carries `hybrid recall reranker enabled … url=http://127.0.0.1:42165` with **no** `setup/start`
   call, yet the old `setup/status` check saw no reranker and fired a needless node-operator save.
