@@ -25,7 +25,17 @@
 #      emitted sha field must equal the declared fixed width, equal that prefix of the full oid, and
 #      be IDENTICAL for both clones — a variable-width implementation yields two different names.
 #
-# A check only ever seen to pass is a claim, not a gate (§6.4.1): `--self-test` shows them RED.
+#   4. ON A TAG ONLY (#431): `release.sh`'s version precedence is --version, else $CI_COMMIT_TAG,
+#      else the derived `v<workspace.version>-g<sha>`. That precedence is CORRECT for the shipped
+#      artifact (the tag IS its version), but it means checks 2 and 3 would test the tag rather
+#      than the derivation path in a tag pipeline. They therefore run with CI_COMMIT_TAG explicitly
+#      UNSET (`env -u`), and the tag gets its own two assertions: `--print-version` must equal
+#      $CI_COMMIT_TAG EXACTLY (string equality, not a substring), and the tag must equal
+#      `v<workspace.version>` (it must name the version it ships). Off a tag this check does not
+#      run at all, so branch/MR/main behaviour is unchanged.
+#
+# A check only ever seen to pass is a claim, not a gate (§6.4.1): `--self-test` shows them RED,
+# including the tag arms (the env is SIMULATED — no tag is created).
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -69,7 +79,9 @@ artifact_sha() { # <root> <short-width>
   cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
   mkdir -p "$tmp/ops"; cp "$root/ops/release.sh" "$tmp/ops/release.sh"
   fake_git "$tmp" "$width"
-  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" bash ops/release.sh --print-version 2>/dev/null || true)"
+  # The sha field is an OFF-TAG property: in a tag pipeline the environment carries CI_COMMIT_TAG,
+  # and release.sh would return the tag instead of deriving a name (the #431 defect). Drop it here.
+  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash ops/release.sh --print-version 2>/dev/null || true)"
   rm -rf "$tmp" 2>/dev/null || true
   case "$got" in *-g*) printf '%s' "${got##*-g}" ;; esac
 }
@@ -103,7 +115,9 @@ check_tree() {
     sed -i "s/^version[[:space:]]*=[[:space:]]*\"[^\"]*\"/version = \"$SENTINEL\"/" "$tmp/Cargo.toml"
     local got=""
     if [ -f "$tmp/Cargo.toml" ]; then
-      got="$(cd "$tmp" && bash ops/release.sh --print-version 2>/dev/null || true)"
+      # Perturbation is an OFF-TAG property (#431): on a tag release.sh returns $CI_COMMIT_TAG and
+      # the sentinel never reaches the output, so the derivation check would not be exercised.
+      got="$(cd "$tmp" && env -u CI_COMMIT_TAG bash ops/release.sh --print-version 2>/dev/null || true)"
     fi
     rm -rf "$tmp" 2>/dev/null || true
     if ! printf '%s' "$got" | grep -q "$SENTINEL"; then
@@ -134,21 +148,57 @@ check_tree() {
     fi
   fi
 
+  # 4. ON A TAG ONLY (#431): the tag IS the shipped version, so it must be exactly what release.sh
+  #    prints and it must name the workspace version it ships. Checks 2 and 3 above deliberately
+  #    run with CI_COMMIT_TAG unset; this arm is what actually measures the tag path.
+  local tagname="${CI_COMMIT_TAG:-}"
+  if [ -n "$tagname" ]; then
+    # 4a. `--print-version` must equal the tag by EXACT string equality. A `-g` substring test (the
+    #     shape checks 2/3 use) could false-positive on a tag whose name contains one.
+    local tgot=""
+    if [ -f "$rel" ]; then
+      tgot="$(cd "$root" && bash ops/release.sh --print-version 2>/dev/null || true)"
+    fi
+    if [ "$tgot" != "$tagname" ]; then
+      echo "FAIL: on tag '$tagname', ops/release.sh --print-version must equal the tag (#431):" >&2
+      echo "      it printed '${tgot:-<no output>}'." >&2
+      echo "      the shipped artifact is named from the tag, so the seam must agree with it." >&2
+      fails=$((fails + 1))
+    fi
+
+    # 4b. The tag must name the workspace version it ships: `v<workspace.version>`.
+    local wv; wv="$(manifest_version "$root/Cargo.toml")"
+    if [ "v$wv" != "$tagname" ]; then
+      echo "FAIL: tag '$tagname' does not match the workspace version it names (#431):" >&2
+      echo "      [workspace.package].version is '${wv:-<unreadable>}', so the tag must be 'v${wv}'." >&2
+      fails=$((fails + 1))
+    fi
+  fi
+
   if [ "$fails" -eq 0 ]; then
-    echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed."
+    if [ -n "$tagname" ]; then
+      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; TAG arm: release.sh --print-version and v<workspace.version> both equal CI_COMMIT_TAG=$tagname."
+    else
+      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; no tag arm (CI_COMMIT_TAG unset)."
+    fi
     return 0
   fi
   return 1
 }
 
-# write a minimal release.sh that DERIVES the version (fixed sha width), LITERALISES it, or derives
-# it with a CLONE-DEPENDENT sha width (the #359 bug), for the self-test.
-fake_release() { # <path> <derive|literal|varshort>
+# write a minimal release.sh that DERIVES the version (fixed sha width), LITERALISES it, derives
+# it with a CLONE-DEPENDENT sha width (the #359 bug), or DERIVES BUT IGNORES the tag (the #431
+# negative control), for the self-test. The derive modes mirror release.sh's precedence: a tag, when
+# present, IS the version; only `notag` deliberately drops that arm so the tag assertion can RED.
+fake_release() { # <path> <derive|literal|varshort|notag>
   local p="$1" mode="$2"
   { printf '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")/.."\n'
     if [ "$mode" = literal ]; then
       printf 'echo "v0.1.0-gself"\n'
     else
+      if [ "$mode" != notag ]; then
+        printf 'if [ -n "${CI_COMMIT_TAG:-}" ]; then printf "%%s\\n" "$CI_COMMIT_TAG"; exit 0; fi\n'
+      fi
       printf 'v="$(sed -n "/^\\[workspace\\.package\\]/,/^\\[/p" Cargo.toml | sed -n "s/^version[[:space:]]*=[[:space:]]*\\"\\(.*\\)\\".*/\\1/p" | head -1)"\n'
       if [ "$mode" = varshort ]; then
         printf 'sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"\n'
@@ -166,7 +216,7 @@ self_test() {
   tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
-  mkroot() { # <dir> <manifest-version> <derive|literal|varshort> <inherit|hardcode>
+  mkroot() { # <dir> <manifest-version> <derive|literal|varshort|notag> <inherit|hardcode>
     mkdir -p "$1/crates/jack-x/ops" "$1/ops"
     printf '[workspace]\nmembers = ["crates/jack-x"]\n[workspace.package]\nversion = "%s"\n' "$2" > "$1/Cargo.toml"
     if [ "$4" = inherit ]; then printf '[package]\nname = "jack-x"\nversion.workspace = true\n' > "$1/crates/jack-x/Cargo.toml"
@@ -174,26 +224,53 @@ self_test() {
     fake_release "$1/ops/release.sh" "$3"
   }
 
+  # --- OFF-TAG arms: CI_COMMIT_TAG UNSET (the existing contract, unchanged). -------------------
   mkroot "$tmp/good" 0.1.0 derive inherit
-  if check_tree "$tmp/good" >/dev/null 2>&1; then ok "good tree PASS"; else bad "good tree expected PASS"; fi
+  if ( unset CI_COMMIT_TAG; check_tree "$tmp/good" ) >/dev/null 2>&1; then ok "off-tag good tree PASS"; else bad "off-tag good tree expected PASS"; fi
 
   mkroot "$tmp/hard" 0.1.0 derive hardcode
-  if out="$(check_tree "$tmp/hard" 2>&1)"; then bad "check 1 expected RED"; else
+  if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/hard" ) 2>&1 )"; then bad "check 1 expected RED"; else
     printf '%s' "$out" | grep -q 'hardcode a version' && ok "hardcoded-crate RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 1 wrong reason: $out"
   fi
 
   mkroot "$tmp/lit" 0.1.0 literal inherit
-  if out="$(check_tree "$tmp/lit" 2>&1)"; then bad "check 2 expected RED"; else
+  if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/lit" ) 2>&1 )"; then bad "check 2 expected RED"; else
     printf '%s' "$out" | grep -q 'does not derive' && ok "literal-release RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 2 wrong reason: $out"
   fi
 
   mkroot "$tmp/var" 0.1.0 varshort inherit
-  if out="$(check_tree "$tmp/var" 2>&1)"; then bad "check 3 expected RED"; else
+  if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/var" ) 2>&1 )"; then bad "check 3 expected RED"; else
     printf '%s' "$out" | grep -q 'not a fixed width' && ok "clone-dependent sha RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 3 wrong reason: $out"
   fi
 
+  # --- TAG arms (#431): the env is SIMULATED, no tag is created. `derive` mirrors release.sh's
+  # precedence, so with CI_COMMIT_TAG exported it prints the tag; `notag` deliberately does not. ----
+  mkroot "$tmp/taggood" 0.1.0 derive inherit
+  if ( export CI_COMMIT_TAG=v0.1.0; check_tree "$tmp/taggood" ) >/dev/null 2>&1; then
+    ok "tag good tree PASS with CI_COMMIT_TAG=v0.1.0 (print-version == tag == v<workspace.version>)"
+  else
+    bad "tag good tree expected PASS with CI_COMMIT_TAG=v0.1.0"
+  fi
+
+  # Negative control for assertion 4a: a release.sh that IGNORES the tag must RED (the shape of the
+  # pre-#431 fixture, whose derivation probe never saw the env that triggers the class).
+  mkroot "$tmp/tagignore" 0.1.0 notag inherit
+  if out="$( ( export CI_COMMIT_TAG=v0.1.0; check_tree "$tmp/tagignore" ) 2>&1 )"; then
+    bad "tag --print-version arm expected RED"
+  else
+    printf '%s' "$out" | grep -q 'must equal the tag' && ok "tag print-version RED (release.sh ignores the tag) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "tag print-version wrong reason: $out"
+  fi
+
+  # Negative control for assertion 4b: a PLANTED tag that does not name the workspace version.
+  mkroot "$tmp/tagmismatch" 0.1.0 derive inherit
+  if out="$( ( export CI_COMMIT_TAG=v0.2.0; check_tree "$tmp/tagmismatch" ) 2>&1 )"; then
+    bad "planted mismatched tag expected RED"
+  else
+    printf '%s' "$out" | grep -q 'does not match the workspace version' && ok "mismatched-tag RED (tag v0.2.0 vs workspace 0.1.0) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "tag mismatch wrong reason: $out"
+  fi
+
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
-  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; GREEN on a clean tree."
+  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; GREEN on a clean tree; TAG arms: PASS with CI_COMMIT_TAG exported, RED when release.sh ignores the tag, RED on a planted mismatched tag."
 }
 
 case "${1:-}" in
