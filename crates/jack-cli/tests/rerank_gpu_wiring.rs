@@ -936,12 +936,14 @@ fn a_cold_engine_does_not_block_the_node_start() {
     let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
     let env_file = dir.join("node-env");
     let engine_bound = dir.join("engine-bound");
+    let engine_argv = dir.join("engine-argv");
     let err_log = dir.join("jack.err");
 
     let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
         .env("RERANK_TEST_MANAGED", "0")
         .env("RERANK_TEST_COLD_MS", "20000")
         .env("RERANK_TEST_BOUND", &engine_bound)
+        .env("RERANK_TEST_ARGV", &engine_argv)
         .spawn()
         .expect("spawn jack");
 
@@ -952,10 +954,12 @@ fn a_cold_engine_does_not_block_the_node_start() {
         "the detach must name the bounded grace: jack.err:\n{log}"
     );
 
-    // Event 2: the node is spawned with the env triple. If session start genuinely waited on the
-    // cold engine, the engine's bound sentinel would already exist here and this fails. The 20 s
-    // cold knob and the 3 s grace leave a wide margin between the two events.
+    // Event 2: the node is spawned with the env triple, and the engine was really launched (the
+    // fake writes its argv before its 20 s cold sleep), while the engine has NOT yet bound. If
+    // session start genuinely waited on the cold engine, the bound sentinel would already exist
+    // here and this fails. The 20 s cold knob and the 3 s grace leave a wide margin.
     wait_for_path(&env_file, Duration::from_secs(60), &mut jack);
+    wait_for_path(&engine_argv, Duration::from_secs(60), &mut jack);
     assert!(
         !engine_bound.exists(),
         "the node was spawned only after the cold engine bound its port — session start waited \
@@ -963,22 +967,26 @@ fn a_cold_engine_does_not_block_the_node_start() {
         std::fs::read_to_string(&err_log).unwrap_or_default()
     );
 
-    // Liveness witness: the engine really does finish its 20 s warm-up, so Event 2's absence is an
-    // ordering result, not a launcher that died before it could bind. Deadlock guard only.
-    wait_for_path(&engine_bound, Duration::from_secs(60), &mut jack);
-
-    // Teardown is not under test here. SIGTERM runs Jack's signal path, which reaps its engine.
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(jack.id().to_string())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while jack.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+    // The start command must return. This is a deadlock guard, never a speed assertion: job
+    // 182214's loaded runner took just over 15 s, and Jack's exit reaps the engine before its
+    // 20 s bind, so the bound sentinel is deliberately not waited for.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = jack.try_wait().expect("try_wait") {
+            assert!(status.success(), "jack exited {status}; jack.err:\n{log}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!(
+                "the start command never returned (deadlock guard); jack.err:\n{}",
+                std::fs::read_to_string(&err_log).unwrap_or_default()
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = jack.kill();
-    let _ = jack.wait();
-    // A forced exit skips the signal path; never leave the stand-in engine behind.
+    // Jack's exit runs its teardown, which reaps the engine; belt-and-braces if it did not.
     if let Some(pid) = sentinel_json(&dir)
         .and_then(|v| v.get("rerank")?.get("pid")?.as_u64())
         .filter(|pid| pid_alive(*pid))
