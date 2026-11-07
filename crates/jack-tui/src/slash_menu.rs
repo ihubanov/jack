@@ -101,10 +101,10 @@ mod tests {
 
     #[test]
     fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
-        // `/e` fuzzily matches BOTH `/effort` and `/help` — an `e` is a subsequence of either. Their
-        // common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown
-        // disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
-        assert_eq!(matches("/e"), vec!["/effort", "/help"]);
+        // `/e` fuzzily matches `/effort`, `/help` AND `/model` — an `e` is a subsequence of each.
+        // Their common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the
+        // dropdown disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
+        assert_eq!(matches("/e"), vec!["/effort", "/help", "/model"]);
         assert_eq!(complete("/e"), None);
         // A longer, unambiguous stem completes outright.
         assert_eq!(complete("/ef").as_deref(), Some("/effort"));
@@ -117,7 +117,9 @@ mod tests {
         // length alone put `/help` (5) over `/effort` (7), so `/e` + Enter ran the wrong command.
         let ranked = matches("/e");
         assert_eq!(ranked.first().copied(), Some("/effort"));
-        assert_eq!(ranked.last().copied(), Some("/help"));
+        // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
+        // `/model` (6).
+        assert_eq!(ranked.last().copied(), Some("/model"));
         // Two prefix hits still fall back to shorter-first.
         assert_eq!(matches("/").first().copied(), Some("/help"));
     }
