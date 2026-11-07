@@ -250,8 +250,8 @@ fn write_managed_config(
 }
 
 /// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
-/// managed config names no endpoint/key — after it removes the agent's `ANTHROPIC_*` / `OPENAI_*` /
-/// `LLM_*` discovery names (#455), so Hunch's own names are the only environment surface left.
+/// managed config names no endpoint/key — after it removes the agent's own provider-discovery
+/// names (#455), so Hunch's own names are the only environment surface left.
 const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
 
