@@ -123,6 +123,29 @@ default:
     # Read-only for every job (see `variables:` above). Exactly one job writes this archive.
     policy: $CACHE_POLICY
 
+# --- the API-route environment shared by `publish`, `publish-route-probe` and `install-smoke` ---
+# BOTH halves are required, and both were measured. The authenticated proxy must be exported from
+# CI_EGRESS_PROXY_*, AND `NO_PROXY` must be cleared of `$CI_SERVER_HOST` (which is the host of
+# `$CI_API_V4_URL`), leaving only loopback. `default: before_script` supplies the first half only;
+# a job with `before_script: []` supplies neither, so it dials directly and gets
+# `curl: (7) Failed to connect … port 443` on a runner with no direct egress — tag pipeline 8941,
+# `publish` job 182733. `gate-verdict` resolves the same pair inside its script for the same
+# reason, and its comment says why the second half is mandatory: a bypass wins even when a proxy
+# is exported. This is an ANCHOR, not a copied block, so the probe executes the exact text publish
+# runs. It must be defined ABOVE every consumer (YAML aliases resolve only forward).
+# NEVER echo `$HTTP_PROXY` or `CI_EGRESS_PROXY_{USER,PASS}`: logs name host and route only.
+.egress-proxy-env:
+  before_script: &egress-proxy-env
+    - |
+      if [ -z "$CI_EGRESS_PROXY_HOST" ]; then
+        echo "egress: CI_EGRESS_PROXY_HOST is unset — refusing to dial with no route" >&2
+        exit 1
+      fi
+      export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
+      export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
+      export NO_PROXY="localhost,127.0.0.1"
+      export no_proxy="$NO_PROXY"
+
 # Always-on smoke job: proves the runner EXECUTES jobs end-to-end. Named `runner-smoke` for what
 # it does — it is NOT a bootstrap check (it installs nothing, touches no bootstrap.sh); a job name
 # that implies a check its script does not perform is its own defect (#115), the same family as the
@@ -2692,7 +2715,13 @@ install-smoke:
   # at all. The anchor is now the single source: that path moved INTO `.release-inputs` (it is a
   # release-surface input) and this job shares build's scope by reference, not by transcription.
   rules: *release-inputs
-  before_script: []
+  # Same class as `publish` (tag pipeline 8941), different subject: `before_script: []` drops the
+  # authenticated egress proxy, so the apt fetch below cannot resolve `deb.debian.org`. Measured on
+  # job 182716 (the tag's own install-smoke): three `W: Failed to fetch … Could not resolve
+  # 'deb.debian.org'` lines, and the job still PASSED — python3 is already in the image and apt
+  # exits 0 on failed index fetches, so "install it" was a silent no-op. The shared anchor makes
+  # the install real; its loopback-only NO_PROXY keeps the local bootstrap download direct.
+  before_script: *egress-proxy-env
   # No compilation here — do not restore the (heavy) default target/ + registry cache.
   cache: { key: "install-smoke", paths: [] }
   script:
@@ -3355,28 +3384,6 @@ m8-evidence-staleness:
       allow_failure: true
   script:
     - python3 ops/m8-evidence-generate.py --check --only artifact
-
-# --- the API-route environment shared by `publish` and `publish-route-probe` --------------------
-# BOTH halves are required, and both were measured. The authenticated proxy must be exported from
-# CI_EGRESS_PROXY_*, AND `NO_PROXY` must be cleared of `$CI_SERVER_HOST` (which is the host of
-# `$CI_API_V4_URL`), leaving only loopback. `default: before_script` supplies the first half only;
-# a job with `before_script: []` supplies neither, so it dials directly and gets
-# `curl: (7) Failed to connect … port 443` on a runner with no direct egress — tag pipeline 8941,
-# `publish` job 182733. `gate-verdict` resolves the same pair inside its script for the same
-# reason, and its comment says why the second half is mandatory: a bypass wins even when a proxy
-# is exported. This is an ANCHOR, not a copied block, so the probe executes the exact text publish
-# runs. NEVER echo `$HTTP_PROXY` or `CI_EGRESS_PROXY_{USER,PASS}`: logs name host and route only.
-.egress-proxy-env:
-  before_script: &egress-proxy-env
-    - |
-      if [ -z "$CI_EGRESS_PROXY_HOST" ]; then
-        echo "egress: CI_EGRESS_PROXY_HOST is unset — refusing to dial with no route" >&2
-        exit 1
-      fi
-      export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
-      export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
-      export NO_PROXY="localhost,127.0.0.1"
-      export no_proxy="$NO_PROXY"
 
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:
