@@ -514,6 +514,88 @@ impl BufRead for ChannelReader {
     }
 }
 
+/// #507: how long the `/model` picker waits for the gateway's model list. Short on purpose — the
+/// list is a convenience for a command the human just typed, and a gateway that is slow to answer
+/// must not leave the composer frozen. A timeout falls back to the configured names.
+pub const MODEL_LIST_TIMEOUT_SECS: u64 = 5;
+
+/// #507: the model ids a gateway advertises at `GET {base_url}/v1/models`.
+///
+/// This is the picker's **source of truth** — the same gateway that serves the session's turns
+/// says which models it can serve. No hard-coded table: a model Jack has never heard of is listed
+/// exactly when the gateway says it is available, and a model the gateway drops disappears.
+///
+/// # Errors
+///
+/// [`ProviderError::Egress`] when the gateway host is denylisted; [`ProviderError::Transport`] for
+/// a client/connect failure, a non-2xx status, a non-JSON body, or a body that advertises no
+/// models. The caller treats any error as "the list is unavailable" and falls back to the
+/// configured names rather than inventing choices.
+pub async fn list_models(base_url: &str) -> Result<Vec<String>, ProviderError> {
+    crate::check_inference(base_url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(MODEL_LIST_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| ProviderError::Transport(format!("model list client: {e}")))?;
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let mut request = client
+        .get(&url)
+        .header("user-agent", concat!("jack/", env!("CARGO_PKG_VERSION")));
+    // The same session credential the wire adapters use. Sent as both headers so the list works
+    // against a Messages-auth proxy and an OpenAI-compatible one; the value never reaches a log.
+    if let Some(key) = jack_config::env_first_set(jack_config::API_KEY_KEYS) {
+        let key = key.trim();
+        if !key.is_empty() {
+            request = request
+                .header("x-api-key", key)
+                .header("authorization", format!("Bearer {key}"));
+        }
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| ProviderError::Transport(format!("model list: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProviderError::Transport(format!(
+            "model list: HTTP {status}"
+        )));
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| ProviderError::Transport(format!("model list: malformed body: {e}")))?;
+    let models = parse_model_ids(&body);
+    if models.is_empty() {
+        return Err(ProviderError::Transport(
+            "model list: the gateway advertised no models".into(),
+        ));
+    }
+    Ok(models)
+}
+
+/// Parse an OpenAI-compatible `/v1/models` body (`{"data":[{"id":"…"},…]}`) into ids, in the
+/// gateway's own order, dropping blanks and duplicates. Pure, so the shape is pinned without a
+/// socket.
+#[must_use]
+pub fn parse_model_ids(body: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(data) = body.get("data").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for entry in data {
+        let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() || out.iter().any(|seen| seen.as_str() == id) {
+            continue;
+        }
+        out.push(id.to_string());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     /// A stand-in for reqwest's layered error: an outer message whose cause sits in `source()`.
@@ -530,6 +612,30 @@ mod tests {
                 .as_deref()
                 .map(|l| l as &(dyn std::error::Error + 'static))
         }
+    }
+
+    /// #507: the `/model` picker's list is parsed from the gateway's own body — the OpenAI shape
+    /// (`data[].id`), in the gateway's order, with blanks and duplicates dropped. Not a hard-coded
+    /// table: an id the gateway serves is a choice; one it does not is absent.
+    #[test]
+    fn the_gateway_model_body_yields_the_models_it_serves() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "model-a", "object": "model"},
+                {"id": "model-b", "object": "model"},
+                {"id": "model-a", "object": "model"},
+                {"id": "   ", "object": "model"},
+                {"object": "model"}
+            ]
+        });
+        assert_eq!(
+            super::parse_model_ids(&body),
+            vec!["model-a".to_string(), "model-b".to_string()],
+            "order preserved, duplicates and blanks dropped, a non-string id skipped"
+        );
+        // A body with no `data` array advertises nothing rather than inventing a name.
+        assert!(super::parse_model_ids(&serde_json::json!({"error": "nope"})).is_empty());
     }
 
     #[test]

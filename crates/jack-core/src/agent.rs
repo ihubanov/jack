@@ -1303,6 +1303,12 @@ struct StopDecision {
 pub struct Agent {
     provider: Box<dyn Provider>,
     config: AgentConfig,
+    /// #507: the mid-session model switch. `None` means "use `config.model`" — every existing
+    /// caller, so the turn path is byte-identical until `/model` writes one. `Some` overrides the
+    /// model for every **subsequent** `run`, which is why the switch is behavioural rather than a
+    /// stored label. Interior-mutable: a turn borrows the agent (`&self`), and the UI loop holds it
+    /// behind an `Arc`, so the switch is written from the driver while turns hold only a borrow.
+    model_override: Mutex<Option<String>>,
     tools: Vec<ToolDefinition>,
     runner: Box<dyn ToolRunner>,
     reports: Option<NotificationChannel>,
@@ -1455,6 +1461,7 @@ impl Agent {
         Self {
             provider,
             config,
+            model_override: Mutex::new(None),
             tools: Vec::new(),
             runner: Box::new(NoToolRunner),
             reports: None,
@@ -1940,6 +1947,28 @@ impl Agent {
         &self.config
     }
 
+    /// #507: switch the model every **subsequent** turn asks for.
+    ///
+    /// This is the live-switch path `/model <name>` uses. The value is read afresh at the start of
+    /// each [`Self::run`] ([`Self::active_model`]) and travels to `stream_turn`'s `Request.model`;
+    /// nothing else about the session (system prompt, judges, adapter) is rebuilt, so the stable
+    /// prefix and the session-scoped judges survive the switch. A blank name clears the override
+    /// and falls back to `config.model` — the launch-time model is never lost.
+    pub fn set_model(&self, model: impl Into<String>) {
+        let model = model.into();
+        *self.model_override.lock_ok() = (!model.trim().is_empty()).then_some(model);
+    }
+
+    /// The model the next turn will ask for: the #507 override when one is set, else the
+    /// launch-time `config.model`.
+    #[must_use]
+    pub fn active_model(&self) -> String {
+        self.model_override
+            .lock_ok()
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone())
+    }
+
     /// Run the loop to a stop, starting from `messages`.
     ///
     /// Each iteration: assemble a [`Request`] (choosing stream vs. non-stream via the
@@ -2181,6 +2210,10 @@ impl Agent {
         cancel: Option<&CancelToken>,
     ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
+        // #507: snapshot the session's model ONCE per turn. A `/model` switch between turns is in
+        // effect for this whole run; a write that lands mid-turn does not change one request shape
+        // halfway through a tool round. This is the value every `stream_turn` below sends.
+        let active_model = self.active_model();
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
@@ -2394,7 +2427,7 @@ impl Agent {
                         selection.as_ref(),
                         streamed,
                         observer,
-                        &self.config.model,
+                        &active_model,
                         cancel,
                     ),
                 )
@@ -2468,7 +2501,7 @@ impl Agent {
                             selection.as_ref(),
                             false,
                             observer,
-                            &self.config.model,
+                            &active_model,
                             cancel,
                         ),
                     )
@@ -3321,8 +3354,9 @@ impl Agent {
 
     /// Stream one turn: build the request for the contexed messages and assemble the frames.
     ///
-    /// `model` is the model id for THIS call — normally `self.config.model`, but the
-    /// `--fallback-model` retry (#167) passes the fallback for the one overload-recovery call.
+    /// `model` is the model id for THIS call — normally the run's `active_model` snapshot
+    /// (`config.model`, or the #507 `/model` override), but the `--fallback-model` retry (#167)
+    /// passes the fallback for the one overload-recovery call.
     /// `attempt` is the 1-based model-call attempt for this request (#292), carried so the debug
     /// log can tag the response status with it.
     // §7 (#305) added the `selection` parameter (the stub block rides on the system prompt), which
@@ -9263,6 +9297,65 @@ mod tests {
         let mut agent = Agent::new(provider, config);
         agent.retry_sleep = |_| {};
         agent
+    }
+
+    /// #507: a `/model` switch is BEHAVIOURAL, not a stored label. The launch-time model is what
+    /// the first turn sends; the next turn after `set_model` sends the picked id on the wire; and a
+    /// blank name restores the launch-time model. Asserted from the RECORDED REQUESTS, because a
+    /// config field that changed while requests kept the old id would be the defect this closes.
+    #[tokio::test]
+    async fn a_model_switch_changes_the_next_turns_request() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::TextDelta { text: "one".into() },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta { text: "two".into() },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "three".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "launch-model".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(agent.active_model(), "launch-model");
+
+        agent.run(vec![]).await.unwrap();
+        agent.set_model("picked-model");
+        assert_eq!(agent.active_model(), "picked-model");
+        agent.run(vec![]).await.unwrap();
+        agent.set_model("");
+        assert_eq!(agent.active_model(), "launch-model");
+        agent.run(vec![]).await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "one request per turn");
+        assert_eq!(requests[0].model, "launch-model");
+        assert_eq!(
+            requests[1].model, "picked-model",
+            "the /model switch must reach the wire, not just the config"
+        );
+        assert_eq!(
+            requests[2].model, "launch-model",
+            "a blank name restores the launch-time model"
+        );
     }
 
     /// #297: the error the SHIPPED Messages decoder raises for a status-less HTML error page —

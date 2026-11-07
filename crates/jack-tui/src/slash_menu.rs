@@ -8,7 +8,11 @@
 
 /// The commands Jack serves, in menu order. Keep in step with the interception in `run_interactive`
 /// and with `turn.rs`'s reported `slash_commands`.
-pub const COMMANDS: &[&str] = &["/help", "/effort", "/quit"];
+///
+/// `/model` (#507) is here because the interactive surface serves it: no argument opens the model
+/// picker, `/model <name>` switches the session's model. A menu entry that did nothing would
+/// re-create the fabrication T-51 closed.
+pub const COMMANDS: &[&str] = &["/help", "/effort", "/model", "/quit"];
 
 /// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
 /// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
@@ -128,5 +132,14 @@ mod tests {
     fn no_match_is_a_noop() {
         assert!(matches("/zzz").is_empty());
         assert_eq!(complete("/zzz"), None);
+    }
+
+    /// #507: `/model` is served and is offered by the menu. `/m` narrows to it (the one command
+    /// whose name starts with `m`), so Enter after `/model` reaches the real dispatch.
+    #[test]
+    fn model_is_on_the_menu() {
+        assert!(COMMANDS.contains(&"/model"));
+        assert_eq!(matches("/m"), vec!["/model"]);
+        assert_eq!(complete("/mo").as_deref(), Some("/model"));
     }
 }

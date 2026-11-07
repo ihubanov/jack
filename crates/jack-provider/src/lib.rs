@@ -38,7 +38,10 @@ pub use event::{
     TopLogprob, TranscriptEvent,
 };
 #[cfg(feature = "live-transport")]
-pub use live::{RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS, MODEL_TIMEOUT_KEYS};
+pub use live::{
+    list_models, parse_model_ids, RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS,
+    MODEL_LIST_TIMEOUT_SECS, MODEL_TIMEOUT_KEYS,
+};
 // The `openai` module is NOT feature-gated (`mod openai;` above), and `build_provider` — which is
 // also ungated — constructs `OpenAiCompat`, so this re-export must be ungated too. Gating it is
 // exactly what produced `E0433: cannot find type OpenAiCompat` on the default build (#206 MR2).

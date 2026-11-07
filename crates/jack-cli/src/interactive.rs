@@ -997,7 +997,7 @@ pub async fn run_interactive(
     let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
         cwd: cwd.clone(),
         config_home: config_home.clone(),
-        layers: settings_layers,
+        layers: settings_layers.clone(),
         model: agent_config.model.clone(),
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp: mcp_instructions,
@@ -1456,6 +1456,27 @@ pub async fn run_interactive(
                 }
                 return ModalRoute::Consumed;
             }
+            // #507: the `/model` picker owns Up/Down/Enter/Esc while it is open. The resolution is
+            // carried to the driver, which applies it (the renderer only reports the row).
+            if modal_ui.modal_is_model() {
+                match code {
+                    crossterm::event::KeyCode::Up => {
+                        modal_ui.model_move(-1);
+                        return ModalRoute::Consumed;
+                    }
+                    crossterm::event::KeyCode::Down => {
+                        modal_ui.model_move(1);
+                        return ModalRoute::Consumed;
+                    }
+                    _ => {}
+                }
+                if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
+                    if let Some(choice) = modal_ui.apply_model_key(k) {
+                        return ModalRoute::Resolved(InputEvent::ModelResolved { choice });
+                    }
+                }
+                return ModalRoute::Consumed;
+            }
             // #431: the `AskUserQuestion` dialog. Its own verbs, so it never borrows the permission
             // prompt's keys: ↑/↓ move, Tab/→ and shift+Tab/← page between questions, Enter selects
             // or toggles, Esc declines. `Receive` here is deliberate: unlike the permission dialog,
@@ -1542,6 +1563,10 @@ pub async fn run_interactive(
     // #247: the checkpoint list backing an OPEN /rewind picker, if any. Set when the picker is
     // rendered; consumed when the key reader resolves it (`RewindResolved`).
     let mut rewind_open: Option<Vec<Checkpoint>> = None;
+    // #507: the model list backing an OPEN `/model` picker, if any. Set when the picker is
+    // rendered; consumed when the key reader resolves it (`ModelResolved`) so a stale resolution
+    // can never switch the model of a picker that is no longer on screen.
+    let mut model_open: Option<jack_tui::ModelPicker> = None;
     // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
     // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
@@ -1783,13 +1808,52 @@ pub async fn run_interactive(
                             // — "no other slash command is built yet" — was a lie the user could
                             // disprove in one keystroke. Name the implemented set AND the refusal
                             // the user will see (#171 adds the skills half of the resolver).
-                            "help" => Some(
-                                "/help — implemented: /help, /effort, /review, /rewind, /quit, \
-                                 /exit, plus loaded skills. Any other /word is refused by Jack \
-                                 (named unimplemented); it is never sent to the model."
-                                    .to_string(),
-                            ),
+                            "help" => Some(crate::slash::HELP_TEXT.to_string()),
                             "effort" => Some(format!("effort: {effort}")),
+                            // #507: `/model` with no argument opens the picker; `/model <name>`
+                            // switches the session's model for the following turns. The choices
+                            // come from the gateway's own `/v1/models` answer (the source of
+                            // truth), with the settings-configured names as an offline fallback.
+                            "model" => {
+                                let rest = cmd.trim_start();
+                                let args = rest[word.len()..].trim();
+                                let current = agent.active_model();
+                                let (choices, list_error) =
+                                    model_choices(&settings_layers, &current).await;
+                                if let Some(reason) = list_error {
+                                    ui.emit(UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
+                                        message: format!(
+                                            "model: could not read the gateway's model list \
+                                             ({reason}); offering the models this session \
+                                             configures"
+                                        ),
+                                    })
+                                    .await;
+                                }
+                                if args.is_empty() {
+                                    model_open = Some(jack_tui::ModelPicker::new(
+                                        current.clone(),
+                                        choices.clone(),
+                                    ));
+                                    ui.render_model(&current, &choices);
+                                    None
+                                } else {
+                                    match choose_model(args, &choices, &current) {
+                                        Ok(name) => {
+                                            // The live-switch path: the agent's next turn reads
+                                            // the new id, and the status line follows.
+                                            agent.set_model(&name);
+                                            ui.set_model(&name);
+                                            Some(format!("model: {name}"))
+                                        }
+                                        Err(message) => {
+                                            ui.emit(UiEvent::Error { message }).await;
+                                            None
+                                        }
+                                    }
+                                }
+                            }
                             // #436 S2: memories the gate holds are decided here, with no dashboard
                             // in the loop — `list`, `accept <id>`, `reject <id>`. A failure is
                             // reported as an error, never as an empty queue.
@@ -2424,6 +2488,34 @@ pub async fn run_interactive(
                     }
                 }
             }
+            // #507: the key reader resolved the OPEN `/model` picker. Apply the chosen row (or
+            // report the cancel). A resolution with no picker open is stray; the take() is what
+            // makes it stray rather than switching a model the user is no longer choosing.
+            InputEvent::ModelResolved { choice } => {
+                if let Some(picker) = model_open.take() {
+                    match choice {
+                        jack_tui::ModelChoice::Chosen { index } => {
+                            if let Some(name) = picker.choices.get(index).cloned() {
+                                agent.set_model(&name);
+                                // The status line is the header row: rewrite its model segment.
+                                ui.set_model(&name);
+                                ui.emit(UiEvent::Notice {
+                                    level: jack_tui::NoticeLevel::Info,
+                                    message: format!("model: {name}"),
+                                })
+                                .await;
+                            }
+                        }
+                        jack_tui::ModelChoice::Cancel => {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: "/model — cancelled".into(),
+                            })
+                            .await;
+                        }
+                    }
+                }
+            }
             // A permission resolution is only meaningful inside the ask arm, which reads it directly;
             // one arriving at the top of the loop is stray (the dialog was not open).
             InputEvent::PermissionResolved { .. } => {}
@@ -2456,6 +2548,67 @@ pub async fn run_interactive(
         capture.record_session_end(reason, None);
     }
     ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
+}
+
+/// #507: the `/model` picker's choices, and the reason the gateway list was unavailable (if it
+/// was).
+///
+/// The **gateway** is the source of truth: `GET {JACK_BASE_URL}/v1/models` is the same service
+/// that serves the session's turns, so it can only list models it will actually accept. When that
+/// query fails (no base URL, unreachable, non-2xx, no models), the settings-configured model
+/// names are the honest fallback — never a hard-coded table. The current model is always present,
+/// so the picker can never open empty.
+async fn model_choices(
+    layers: &jack_config::SettingsLayers,
+    current: &str,
+) -> (Vec<String>, Option<String>) {
+    let mut models = Vec::new();
+    let mut list_error = None;
+    match jack_provider::base_url_from_env() {
+        Ok(base) => match jack_provider::list_models(&base).await {
+            Ok(listed) => models = listed,
+            Err(err) => list_error = Some(err.to_string()),
+        },
+        Err(err) => list_error = Some(err.to_string()),
+    }
+    for model in crate::session_facts::configured_models(layers) {
+        if !models.iter().any(|seen| seen == &model) {
+            models.push(model);
+        }
+    }
+    if !models.iter().any(|seen| seen == current) {
+        models.push(current.to_string());
+    }
+    // The current model leads, so the cursor opens on the value the session is already using.
+    if let Some(at) = models.iter().position(|model| model == current) {
+        let current = models.remove(at);
+        models.insert(0, current);
+    }
+    (models, list_error)
+}
+
+/// #507: validate a `/model <name>` request against the picker's choices.
+///
+/// `Err` is the loud refusal the user sees. The caller does **not** touch the agent on `Err`, so
+/// the old model stays in force — an unknown name is never a silent fallback.
+fn choose_model(requested: &str, available: &[String], current: &str) -> Result<String, String> {
+    let name = requested.trim();
+    if name.is_empty() {
+        return Err(
+            "/model: expected a model name (use /model with no argument to pick one)".into(),
+        );
+    }
+    if available.iter().any(|model| model == name) {
+        return Ok(name.to_string());
+    }
+    Err(format!(
+        "/model: unknown model `{name}` — the session still uses `{current}`. Choose one of: {}",
+        if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        }
+    ))
 }
 
 /// Map the core's [`TurnOutcome`] onto the renderer's [`StopReason`] for the status line.
@@ -4230,5 +4383,37 @@ mod tests {
                 "wire spelling `{wire}` leaked into the status row: {detail}"
             );
         }
+    }
+
+    /// #507 acceptance 3: an unknown name is a LOUD refusal naming the current model, and the
+    /// caller gets no name back — so it cannot switch. A known name is returned verbatim.
+    #[test]
+    fn an_unknown_model_is_refused_and_the_old_model_is_named() {
+        let available = vec!["model-a".to_string(), "model-b".to_string()];
+        assert_eq!(
+            choose_model("model-b", &available, "model-a"),
+            Ok("model-b".to_string())
+        );
+        // Surrounding whitespace is not part of the name a user typed.
+        assert_eq!(
+            choose_model("  model-a ", &available, "model-a"),
+            Ok("model-a".to_string())
+        );
+        let refusal = choose_model("nosuchmodel", &available, "model-a")
+            .expect_err("an unknown name must be refused, never accepted");
+        assert!(
+            refusal.contains("unknown model `nosuchmodel`"),
+            "the refusal must name the bad value: {refusal}"
+        );
+        assert!(
+            refusal.contains("still uses `model-a`"),
+            "the refusal must say the old model is retained: {refusal}"
+        );
+        assert!(
+            refusal.contains("model-b"),
+            "the refusal must list the real choices: {refusal}"
+        );
+        // An empty name is a usage error, not a switch to "".
+        assert!(choose_model("   ", &available, "model-a").is_err());
     }
 }

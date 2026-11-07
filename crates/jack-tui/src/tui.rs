@@ -28,7 +28,10 @@ use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::status::{Row, TurnMetrics, WaitingOn};
 use crate::theme::{Theme, Token};
 use crate::tool_render::{self, Tone};
-use crate::{ComposerKey, InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
+use crate::{
+    ComposerKey, InputEvent, ModelChoice, ModelPicker, PermissionDecision, PermissionRequest, Ui,
+    UiEvent,
+};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::Buffer;
@@ -896,6 +899,12 @@ pub struct TuiUi<B: Backend> {
     pending_mode_confirm: Mutex<Option<PermissionDialog>>,
     /// The `❯` cursor position on the open mode-confirm dialog (1-based).
     mode_confirm_selected: Mutex<usize>,
+    /// The `/model` picker awaiting an answer, if any (#507) — its own slot, per the #247 slot
+    /// discipline: a model choice can never be mistaken for a permission prompt, a rewind picker,
+    /// a question, or the mode opt-in.
+    pending_model: Mutex<Option<ModelPicker>>,
+    /// The `❯` cursor position on the open model picker (1-based).
+    model_selected: Mutex<usize>,
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
@@ -1130,6 +1139,8 @@ impl<B: Backend> TuiUi<B> {
             pending_question: Mutex::new(None),
             pending_mode_confirm: Mutex::new(None),
             mode_confirm_selected: Mutex::new(1),
+            pending_model: Mutex::new(None),
+            model_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
@@ -2341,6 +2352,90 @@ impl<B: Backend> TuiUi<B> {
         drop(pending);
         self.draw();
         Some(accepted)
+    }
+
+    /// Whether the **`/model` picker** is the pending overlay right now (#507).
+    #[must_use]
+    pub fn modal_is_model(&self) -> bool {
+        self.pending_model.lock().unwrap().is_some()
+    }
+
+    /// Build the `/model` picker over `choices`, showing `current`, and draw it as the pending
+    /// overlay (#507), leaving it open — the key reader answers it ([`TuiUi::apply_model_key`]).
+    pub fn render_model(&self, current: &str, choices: &[String]) {
+        *self.pending_model.lock().unwrap() =
+            Some(ModelPicker::new(current.to_string(), choices.to_vec()));
+        *self.model_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Move the open `/model` picker's selection by `delta` rows, clamped to its choice count.
+    pub fn model_move(&self, delta: i32) {
+        let n = self
+            .pending_model
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.choices.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut selected = self.model_selected.lock().unwrap();
+        *selected = (*selected as i32 + delta).clamp(1, n as i32) as usize;
+        drop(selected);
+        self.draw();
+    }
+
+    /// Close the open `/model` picker and redraw.
+    pub fn clear_model(&self) {
+        *self.pending_model.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open `/model` picker (#507), mirroring [`TuiUi::apply_rewind_key`].
+    ///
+    /// Returns the [`ModelChoice`] when the key resolves the picker (confirm/cancel), `None` while
+    /// it only moved the cursor or has no terminal meaning here. On a choice the picker is cleared
+    /// and the frame redrawn.
+    pub fn apply_model_key(&self, key: crate::Key) -> Option<ModelChoice> {
+        use crate::DialogKey;
+        let intent = self.keymap.lock().unwrap().dialog(key)?;
+        // No allow-always / amend / explain meaning in the picker; ignore those intents.
+        if matches!(
+            intent,
+            DialogKey::AllowAlways | DialogKey::Amend | DialogKey::Explain
+        ) {
+            return None;
+        }
+        let selected = *self.model_selected.lock().unwrap();
+        let mut pending = self.pending_model.lock().unwrap();
+        let picker = pending.as_ref()?;
+        let choice = match intent {
+            DialogKey::Cancel => ModelChoice::Cancel,
+            DialogKey::Confirm => picker.resolve(selected),
+            _ => unreachable!("handled above"),
+        };
+        *pending = None;
+        drop(pending);
+        self.draw();
+        Some(choice)
+    }
+
+    /// #507: rewrite the information header's **model** segment after a mid-session switch.
+    ///
+    /// The header is `jack · <model> · <cwd> · <branch>` (#190). Only the model segment changes;
+    /// the cwd/branch the runner captured at launch are left byte-identical, so the status line
+    /// stays the session's own and cannot drift.
+    pub fn set_model(&self, model: &str) {
+        let mut header = self.header.lock().unwrap();
+        let mut parts: Vec<String> = header.split(" \u{b7} ").map(str::to_string).collect();
+        if parts.len() >= 2 {
+            parts[1] = model.to_string();
+        } else {
+            parts = vec!["jack".to_string(), model.to_string()];
+        }
+        *header = parts.join(" \u{b7} ");
+        drop(header);
+        self.draw();
     }
 
     /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
@@ -3856,6 +3951,8 @@ impl<B: Backend> TuiUi<B> {
         let question = self.pending_question.lock().unwrap().clone();
         let mode_confirm = self.pending_mode_confirm.lock().unwrap().clone();
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
+        let model_picker = self.pending_model.lock().unwrap().clone();
+        let model_selected = *self.model_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
         // #472: a frame painted FOR a child update keeps the diff and does NOT erase. An idle lead
@@ -3940,6 +4037,9 @@ impl<B: Backend> TuiUi<B> {
                 }
                 if let Some(rewind) = &rewind {
                     render_rewind_overlay(f, rewind, rewind_selected);
+                }
+                if let Some(picker) = &model_picker {
+                    render_model_overlay(f, picker, model_selected);
                 }
                 // #387: this view has no activity pane, so the previous frame's agent-row click
                 // targets are not on screen — a stale row must not steal the press.
@@ -4580,6 +4680,9 @@ impl<B: Backend> TuiUi<B> {
             if let Some(rewind) = &rewind {
                 render_rewind_overlay(f, rewind, rewind_selected);
             }
+            if let Some(picker) = &model_picker {
+                render_model_overlay(f, picker, model_selected);
+            }
             if let Some(question) = &question {
                 render_question_overlay(f, question);
             }
@@ -4652,6 +4755,12 @@ fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, sele
 /// the ❯ cursor), the always-on-screen untracked note, the flagged untracked paths, and the footer.
 fn render_rewind_overlay(f: &mut ratatui::Frame, dialog: &RewindDialog, selected: usize) {
     render_centered_overlay(f, "rewind", dialog.lines_with_cursor(selected));
+}
+
+/// Draw the `/model` picker (#507) as a centered, bordered overlay — the current model, the
+/// selectable rows with the `❯` cursor, and the key footer.
+fn render_model_overlay(f: &mut ratatui::Frame, picker: &ModelPicker, selected: usize) {
+    render_centered_overlay(f, "model", picker.lines_with_cursor(selected));
 }
 
 /// Draw the `AskUserQuestion` dialog as a centered overlay (#431). The observed frame carried no
@@ -11482,5 +11591,54 @@ mod tests {
             !text.contains("^B bg"),
             "the old key must not be advertised after a rebind:\n{text}"
         );
+    }
+
+    /// #507 acceptance 1: `/model` opens a PICKER — a list of selectable rows over the current
+    /// model, not a free-text prompt. Up/Down move the cursor and Enter resolves the row.
+    #[test]
+    fn the_model_picker_opens_over_the_choices_and_resolves_a_row() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        assert!(!ui.modal_is_model(), "no picker before /model");
+        ui.render_model("model-a", &["model-a".into(), "model-b".into()]);
+        assert!(ui.modal_is_model(), "/model must open the picker");
+        let text = frame(&ui);
+        assert!(text.contains("model: model-a"), "current model: {text}");
+        assert!(text.contains("model-b"), "the choices are listed: {text}");
+        // Down moves the cursor to the second row; Enter resolves it to a 0-based index.
+        ui.model_move(1);
+        assert_eq!(
+            ui.apply_model_key(Key::ENTER),
+            Some(crate::ModelChoice::Chosen { index: 1 })
+        );
+        assert!(!ui.modal_is_model(), "a resolved picker closes");
+    }
+
+    /// #507 acceptance 3: Esc cancels and selects nothing.
+    #[test]
+    fn cancelling_the_model_picker_chooses_nothing() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.render_model("model-a", &["model-a".into(), "model-b".into()]);
+        assert_eq!(
+            ui.apply_model_key(Key::ESC),
+            Some(crate::ModelChoice::Cancel)
+        );
+        assert!(!ui.modal_is_model());
+    }
+
+    /// #507 acceptance 4: the status line follows the switch. Only the header's model segment is
+    /// rewritten; the cwd and branch the runner captured at launch stay byte-identical.
+    #[test]
+    fn the_status_line_reflects_a_model_switch() {
+        let ui = TuiUi::new(TestBackend::new(120, 12));
+        ui.set_header("jack \u{b7} old-model \u{b7} ~/w \u{b7} main");
+        ui.set_model("new-model");
+        let text = frame(&ui);
+        assert!(
+            text.contains("new-model"),
+            "the new model is on the row: {text}"
+        );
+        assert!(!text.contains("old-model"), "the old model is gone: {text}");
+        assert!(text.contains("~/w"), "cwd survives the switch: {text}");
+        assert!(text.contains("main"), "branch survives the switch: {text}");
     }
 }

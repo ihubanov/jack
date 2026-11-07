@@ -55,8 +55,20 @@ pub(crate) const ORCHESTRATE: &str = "orchestrate";
 /// self-map can read it from a default build — a `matches!` arm inside the tui-gated module is
 /// not machine-readable. Non-interactive `-p` deliberately consults **skills only** (see
 /// [`classify`]); this table is the interactive surface's, not the non-interactive one's.
-pub(crate) const INTERACTIVE_BUILTINS: &[&str] =
-    &["quit", "exit", "help", "effort", "rewind", "review"];
+pub(crate) const INTERACTIVE_BUILTINS: &[&str] = &[
+    "quit", "exit", "help", "effort", "model", "rewind", "review",
+];
+
+/// The interactive `/help` reply (#212, #507). It must tell the TRUTH: every name here is
+/// intercepted by the interactive surface, and any other `/word` is refused by Jack rather than
+/// sent to the model (`interactive.rs`). Kept beside the built-in table so the two cannot drift.
+// gated: the reply is only spoken by the interactive (tui) surface; a default-feature build has
+// no caller and `-D warnings` refuses a dead constant. `test` keeps the table's own check.
+#[cfg(any(test, feature = "tui"))]
+pub(crate) const HELP_TEXT: &str = "/help — implemented: /help, /effort, /model, /review, \
+                                    /rewind, /quit, /exit, plus loaded skills. Any other /word \
+                                    is refused by Jack (named unimplemented); it is never sent \
+                                    to the model.";
 
 /// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
 /// (`docs/spec/agents/bundled-commands.md` §5.B; fixture
@@ -162,6 +174,21 @@ mod tests {
     fn a_bare_slash_is_the_usage_line() {
         assert_eq!(classify("/", &[], true), Dispatch::Usage);
         assert_eq!(classify("   /  ", &[], true), Dispatch::Usage);
+    }
+
+    /// #507: `/model` is an interactive built-in and `/help` names it. The menu, the dispatch
+    /// table and the help text are three views of ONE list; a name in one and not the others is
+    /// the fabrication T-51 closed (a suggestion that does nothing, or a command the user cannot
+    /// discover).
+    #[test]
+    fn model_is_a_builtin_and_help_names_it() {
+        assert!(INTERACTIVE_BUILTINS.contains(&"model"));
+        assert!(HELP_TEXT.contains("/model"));
+        // The non-interactive surface still resolves built-ins as skills only (#171 §1.3).
+        assert_eq!(
+            classify("/model", &[], true),
+            Dispatch::Unknown("model".into())
+        );
     }
 
     #[test]

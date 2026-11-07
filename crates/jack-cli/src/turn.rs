@@ -1827,7 +1827,7 @@ fn emit_turn(
     // report the REAL table (the commands `run_interactive` intercepts). Growing it means
     // implementing the command first.
     init.slash_commands = Some(
-        ["/help", "/effort", "/quit", "/exit"]
+        ["/help", "/effort", "/model", "/quit", "/exit"]
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
