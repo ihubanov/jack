@@ -1996,6 +1996,17 @@ pub(crate) fn ensure() -> Result<String, String> {
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
     ATTACHED_EXISTING.store(already_running, Ordering::SeqCst);
+    // The claim is the start lock's LAST act (#505). Everything below is post-attach reranker
+    // work, and it talks HTTP to the node: `read_rerank_setup` alone holds a status read for
+    // `RERANK_STATUS_TIMEOUT` (2 s) against an unresponsive listener, and a first-time
+    // install/download can take minutes. A SIGKILLed owner runs no `Drop`, so a lock still held
+    // here LEAKS, and the next attacher's `acquire_lock` then waits `LOCK_WAIT` (30 s) and gives
+    // up (`LOCK_STALE` is 120 s) — never recording its own claim. Releasing it here is what makes
+    // the claim independent of the reranker: a cold or absent engine may delay THIS process's
+    // reranker, never the next attacher's claim. Concurrent attachers cannot lose each other's
+    // claims either, because the check-then-attach region above is still fully serialised; the
+    // reranker writers below re-read the sentinel before they insert only their own key.
+    drop(_held);
     // #505 / #436 S1: whichever reranker this node serves.
     //
     // * **Jack's GPU server** — spawned before the node, which was handed the env triple. Its
@@ -2016,9 +2027,10 @@ pub(crate) fn ensure() -> Result<String, String> {
     // has nothing for the reranker to rerank, and on the darwin bundle that stream is what held a
     // 1 s turn to its 300 s kill (job 155484).
     //
-    // This runs AFTER `register_attacher`: the reranker record is the last sentinel write, and a
-    // detached finisher is the only later writer, so `write_rerank_value` cannot lose a concurrent
-    // attacher update.
+    // This runs AFTER `register_attacher` and with the start lock RELEASED (above). The reranker
+    // writers re-read the sentinel at write time and insert only their own `rerank` key, so the
+    // provisional `warming: true` record (and the detached finisher that later overwrites it)
+    // cannot mask or replace the `attachers` claim list the next attacher reads.
     if let Some(addr) = sentinel_addr(&home) {
         match jack_rerank.take() {
             // A warm engine finished inside the session grace: the exact pre-async path.
