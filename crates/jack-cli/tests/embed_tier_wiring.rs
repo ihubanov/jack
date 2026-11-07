@@ -284,6 +284,16 @@ fn wait_gone(pid: u64, secs: u64) -> bool {
     !pid_alive(pid)
 }
 
+/// #505: how long a SIGTERMed `jack` may take to EXIT before the test calls it a deadlock.
+///
+/// The teardown is bounded but ADDITIVE against a node that never answers `/ready`: the
+/// vote-settle poll runs for 3 s, the first-setup probe costs up to 400 ms, the start-lock wait is
+/// 2 s, and `stop_pid` waits up to 20 × 150 ms per pid. Under `msrv-floor` load that stack
+/// overran the old 8 s (`everything_fitting_...` red in job 182452, then green on retry at
+/// 4.07 s). This is still a PROCESS-STATE deadline — [`wait_child_exit`] polls `try_wait`; it is
+/// not a sleep, and the assertion still requires that jack actually exited.
+const SIGTERM_EXIT_SECS: u64 = 20;
+
 fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -293,6 +303,13 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// The millisecond value a teardown marker records for `step`, or `None` when it does not name it
+/// with a numeric one (#505).
+fn step_ms(line: &str, step: &str) -> Option<u128> {
+    let rest = line.split(&format!(" {step}=")).nth(1)?;
+    rest.split("ms").next()?.parse().ok()
 }
 
 fn signal(pid: u64, sig: libc::c_int) {
@@ -387,7 +404,7 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     // The last attacher's teardown stops the server WITH the node.
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     assert!(
@@ -446,7 +463,7 @@ fn the_configured_remote_is_the_first_tier_from_the_binary() {
 
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     let _ = remote.kill();
@@ -525,12 +542,58 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
 
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     assert!(
         wait_gone(server_pid, 5),
         "the local embedding server (pid {server_pid}) outlived the node"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505: the SIGNAL teardown names every step it ran with its elapsed milliseconds, so the next
+/// `jack did not exit on SIGTERM` points at the step that ate the time instead of leaving only the
+/// bound to read. The fixture's node never answers `/ready`, so the run really crosses the
+/// first-setup probe, the 3 s vote-settle poll, and `stop` — the additive stack the bound covers.
+///
+/// The line is stderr-gated to the signal path (where this teardown already speaks); a clean exit
+/// stays quiet, so a normal run gains no line. This test drives the ordinary teardown to its end
+/// through that path, so the diagnostic cannot rot silently.
+#[test]
+fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
+    let _serial = serial();
+    let dir = scratch("teardown-marker");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let mut jack = base_command(&dir, &node).spawn().expect("spawn jack");
+    let _snap = wait_attached_with_embed(&dir, &mut jack);
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    assert!(
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        "jack did not exit on SIGTERM"
+    );
+
+    let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let line = err
+        .lines()
+        .find(|l| l.contains("teardown:"))
+        .unwrap_or_else(|| panic!("the teardown must name its steps; jack.err:\n{err}"));
+    for step in ["lock", "first_setup", "vote_settle", "stop"] {
+        assert!(
+            step_ms(line, step).is_some(),
+            "the teardown marker must name `{step}` with a numeric ms value: {line}"
+        );
+    }
+    assert!(
+        step_ms(line, "total").is_some(),
+        "the teardown marker must carry a numeric total: {line}"
+    );
+    // The stack this marker exists to expose is real on this fixture, not a zeroed placeholder:
+    // the poll loop is the dominant step.
+    assert!(
+        step_ms(line, "vote_settle").is_some_and(|ms| ms >= 2_500),
+        "the node never answers /ready, so the vote-settle poll must dominate: {line}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -580,7 +643,7 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
 
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -635,7 +698,7 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
 
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -694,7 +757,7 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
 
     signal(u64::from(jack.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -796,7 +859,7 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     // B leaves first (A is still attached), then A leaves as the last attacher and stops both.
     signal(u64::from(second.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut second, 8),
+        wait_child_exit(&mut second, SIGTERM_EXIT_SECS),
         "the attaching jack did not exit on SIGTERM"
     );
     assert!(
@@ -805,7 +868,7 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     );
     signal(u64::from(first.id()), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut first, 8),
+        wait_child_exit(&mut first, SIGTERM_EXIT_SECS),
         "the owner jack did not exit on SIGTERM"
     );
     assert!(
