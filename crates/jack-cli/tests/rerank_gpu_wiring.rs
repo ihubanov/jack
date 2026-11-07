@@ -921,8 +921,10 @@ fn every_over_budget_engine_falls_back_loudly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #505 gap 3: a cold engine must not block session start. The fake engine sleeps 8 s before it
-/// even binds its port; the node must already be spawned (its env file written) well before that.
+/// #505 gap 3: a cold engine must not block session start. The fake engine sleeps 20 s before it
+/// even binds its port. The witness is the ORDER of two events, never elapsed time: Jack reaches
+/// the non-blocking branch and spawns the node (writing its env file) while the engine has not
+/// yet bound. The only clock is a generous deadlock guard.
 #[test]
 fn a_cold_engine_does_not_block_the_node_start() {
     let _serial = SERIAL
@@ -933,52 +935,77 @@ fn a_cold_engine_does_not_block_the_node_start() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
     let env_file = dir.join("node-env");
-    let started = Instant::now();
+    let engine_bound = dir.join("engine-bound");
+    let err_log = dir.join("jack.err");
 
     let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
         .env("RERANK_TEST_MANAGED", "0")
         .env("RERANK_TEST_COLD_MS", "20000")
+        .env("RERANK_TEST_BOUND", &engine_bound)
         .spawn()
         .expect("spawn jack");
 
-    // The non-blocking witness: the diagnostic command RETURNS while the engine is still loading
-    // (the fake sleeps 8 s before it even binds). If the start were synchronous, this process
-    // could not exit before then.
-    let log = wait_for_log_line(
-        &dir.join("jack.err"),
-        "session start is not blocked",
-        &mut jack,
-    );
+    // Event 1: after the 3 s readiness grace Jack reports the detach and continues.
+    let log = wait_for_log_line(&err_log, "session start is not blocked", &mut jack);
     assert!(
         log.contains("is still loading on port"),
         "the detach must name the bounded grace: jack.err:\n{log}"
     );
-    // A synchronous start could not return before the 20 s cold load. Bound the command at 15 s:
-    // every engine/probe/teardown path here must fit well inside it.
-    let deadline = Instant::now() + Duration::from_secs(15);
+
+    // Event 2: the node is spawned with the env triple. If session start genuinely waited on the
+    // cold engine, the engine's bound sentinel would already exist here and this fails. The 20 s
+    // cold knob and the 3 s grace leave a wide margin between the two events.
+    wait_for_path(&env_file, Duration::from_secs(60), &mut jack);
+    assert!(
+        !engine_bound.exists(),
+        "the node was spawned only after the cold engine bound its port — session start waited \
+         on the engine; jack.err:\n{}",
+        std::fs::read_to_string(&err_log).unwrap_or_default()
+    );
+
+    // Liveness witness: the engine really does finish its 20 s warm-up, so Event 2's absence is an
+    // ordering result, not a launcher that died before it could bind. Deadlock guard only.
+    wait_for_path(&engine_bound, Duration::from_secs(60), &mut jack);
+
+    // Teardown is not under test here. SIGTERM runs Jack's signal path, which reaps its engine.
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(jack.id().to_string())
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while jack.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = jack.kill();
+    let _ = jack.wait();
+    // A forced exit skips the signal path; never leave the stand-in engine behind.
+    if let Some(pid) = sentinel_json(&dir)
+        .and_then(|v| v.get("rerank")?.get("pid")?.as_u64())
+        .filter(|pid| pid_alive(*pid))
+    {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wait for a filesystem event with a generous budget that is a deadlock guard, not a deadline
+/// the assertion depends on.
+fn wait_for_path(path: &Path, budget: Duration, jack: &mut std::process::Child) {
+    let deadline = Instant::now() + budget;
     loop {
-        if let Some(status) = jack.try_wait().expect("try_wait") {
-            assert!(status.success(), "jack exited {status}; jack.err:\n{log}");
-            break;
+        if path.exists() {
+            return;
         }
         if Instant::now() >= deadline {
-            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
             let _ = jack.kill();
             let _ = jack.wait();
-            panic!("session start blocked on the cold engine; jack.err:\n{log}");
+            panic!("{} never appeared", path.display());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        env_file.exists(),
-        "the node was spawned with the env triple while the engine warmed"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(15),
-        "session start waited for the cold engine: {:?}",
-        started.elapsed()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Wait for a line to appear in the child's captured stderr, then return the whole log.
