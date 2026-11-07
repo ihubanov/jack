@@ -314,8 +314,9 @@ Still open:
 - **The CUDA cold start is ~34 s on compute 5.0 (#506).** The operator measured CUDA cold
   readiness at **33,979 ms** against ~775 ms warm on the MX130. Read-only inspection of the shipped
   b11510 engine: SASS is embedded only for `sm_86`/`sm_89`/`sm_120a`, while PTX is embedded for
-  `sm_50`/`sm_61`/`sm_70`/`sm_75`/`sm_80`/`sm_90` — a compute-5.0 card must JIT the kernel set from
-  the `sm_50` PTX at every module load, which is the likely cost. The driver cache directory
+  `sm_50`/`sm_61`/`sm_70`/`sm_75`/`sm_80`/`sm_90` — a compute-5.0 card can only use the `sm_50`
+  PTX, so the driver JIT-compiles the kernel set on module load; that is the likely source of the
+  cost. The driver cache directory
   (`~/.nv/ComputeCache`) had entries written during the run, but a warm second start and the effect
   of pinning `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` are UNMEASURED; shipping `sm_50` SASS would be
   a packaging change. Recall during the window is safe and loud: SAGE's rerank budget expires, RRF
