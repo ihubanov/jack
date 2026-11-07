@@ -4263,6 +4263,10 @@ fn hold_node(home: &Path, v: serde_json::Value, vote_hold_since: Option<u64>) {
 /// minutes (a node boot, SAGE's managed-Ollama install, a reranker download), and a terminating
 /// signal must not be queued behind that. On a timeout the teardown is skipped and the claim ages
 /// out — the same recovery a SIGKILL uses — rather than delaying the process's exit (#239).
+///
+/// #505: each step is timed and the run ends with one compact marker line (see [`teardown_marker`]),
+/// logged to the debug sink always and to stderr on the SIGNAL path only — where this teardown
+/// already speaks — so a test that trips its deadlock bound can name the step that ate the time.
 pub(crate) fn detach_on_exit() {
     if !ATTACHED.swap(false, Ordering::SeqCst) {
         return;
@@ -4270,8 +4274,78 @@ pub(crate) fn detach_on_exit() {
     let Some(home) = sage_home() else {
         return;
     };
+    let clock = detach(&home);
+    let line = clock.line();
+    // #505: the debug sink is absent unless the operator asked for --debug, so this costs a normal
+    // run no I/O. The stderr half goes ONLY where this teardown already speaks — the SIGNAL path
+    // (see the lock-timeout note in `detach`) — so a clean exit stays quiet, and the next
+    // `jack did not exit on SIGTERM` names the step that ate the time instead of only the bound.
+    jack_provider::debug::log(&format!("jack-teardown: {line}"));
+    if FATAL_SIGNAL.load(Ordering::SeqCst) != 0 {
+        eprintln!("jack: {line}");
+    }
+}
+
+/// One teardown step and the milliseconds it took (#505).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TeardownStep {
+    name: &'static str,
+    ms: u128,
+}
+
+/// Render the teardown's one-line marker (#505), e.g.
+/// `teardown: lock=0ms first_setup=401ms vote_settle=3001ms stop=12ms total=3414ms`.
+///
+/// Pure, so the format the next failure is read through is itself testable.
+fn teardown_marker(steps: &[TeardownStep], total_ms: u128) -> String {
+    let mut line = String::from("teardown:");
+    for step in steps {
+        line.push_str(&format!(" {}={}ms", step.name, step.ms));
+    }
+    line.push_str(&format!(" total={total_ms}ms"));
+    line
+}
+
+/// Times the steps of one teardown (#505): `lap` closes the step that just finished, so a step
+/// that never ran is never named. The steps sum to less than `total` only by the instructions
+/// between lapses.
+struct TeardownClock {
+    started: Instant,
+    last: Instant,
+    steps: Vec<TeardownStep>,
+}
+
+impl TeardownClock {
+    fn start() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last: now,
+            steps: Vec::new(),
+        }
+    }
+
+    fn lap(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.steps.push(TeardownStep {
+            name,
+            ms: now.duration_since(self.last).as_millis(),
+        });
+        self.last = now;
+    }
+
+    fn line(&self) -> String {
+        teardown_marker(&self.steps, self.started.elapsed().as_millis())
+    }
+}
+
+/// Carry out [`detach_on_exit`]'s teardown and return its per-step timing (#505). Split out so
+/// every return path still yields one marker line, and so the timing cannot leave a path behind.
+fn detach(home: &Path) -> TeardownClock {
+    let mut clock = TeardownClock::start();
     let lock = home.join("start.lock");
     let Ok(_held) = acquire_lock_within(&lock, TEARDOWN_LOCK_WAIT) else {
+        clock.lap("lock");
         // Best-effort: the age-out path still recovers a stuck node. On the SIGNAL path say so on
         // stderr, because a silent skip is indistinguishable from "there was nothing to do"; a
         // clean exit stays quiet (it shares this function).
@@ -4282,10 +4356,11 @@ pub(crate) fn detach_on_exit() {
                 TEARDOWN_LOCK_WAIT
             );
         }
-        return;
+        return clock;
     };
-    let Some(v) = read_sentinel_json(&home) else {
-        return;
+    clock.lap("lock");
+    let Some(v) = read_sentinel_json(home) else {
+        return clock;
     };
     let me = self_attacher();
     let mut live = live_attachers(&v);
@@ -4297,11 +4372,13 @@ pub(crate) fn detach_on_exit() {
         // the node's own pending-plan pump climbs to activation without a client attached, and the
         // next turn attaches to the same brain. Normal teardown resumes the moment the node reports
         // the companion admitted (or the setup cap expires, or the node stops answering).
-        if first_setup_pending(&home).is_some() {
+        let setup_pending = first_setup_pending(home);
+        clock.lap("first_setup");
+        if setup_pending.is_some() {
             // This process is exiting; the child was spawned stdio-null with no parent-death
             // signal (#260), so it survives on its own until the next attacher's exit.
-            hold_node(&home, v, None);
-            return;
+            hold_node(home, v, None);
+            return clock;
         }
         // #364, the second hold: app-v24 has activated, so the node's OWN memory auto-voter can
         // commit what this turn just stored — but it polls every 2 s, and stopping the node the
@@ -4315,16 +4392,20 @@ pub(crate) fn detach_on_exit() {
         // across a tick before deciding, so a backlog written by THIS turn is seen.
         let now = unix_now();
         let hold_since = v.get("vote_hold_since").and_then(serde_json::Value::as_u64);
-        if hold_for_votes(&home, hold_since, now) {
-            hold_node(&home, v, Some(hold_since.unwrap_or(now)));
-            return;
+        let vote_hold = hold_for_votes(home, hold_since, now);
+        clock.lap("vote_settle");
+        if vote_hold {
+            hold_node(home, v, Some(hold_since.unwrap_or(now)));
+            return clock;
         }
-        stop_locked(&home, &v);
+        stop_locked(home, &v);
+        clock.lap("stop");
     } else {
         let mut obj = into_object(v);
         obj.insert("attachers".into(), serde_json::Value::Array(live));
-        let _ = write_sentinel_json(&home, &serde_json::Value::Object(obj));
+        let _ = write_sentinel_json(home, &serde_json::Value::Object(obj));
     }
+    clock
 }
 
 /// `jack sage stop` — stop Jack's SAGE node and remove its sentinel: the EXPLICIT escape hatch
@@ -5184,6 +5265,34 @@ mod tests {
         );
         // The remote tier has no child, so the record omits pid — it must not invent one.
         assert!(rec["pid"].is_null());
+    }
+
+    /// #505: the teardown marker names every step it ran with a NUMERIC millisecond value on one
+    /// line, so the next `jack did not exit on SIGTERM` says which step ate the time.
+    #[test]
+    fn the_teardown_marker_names_each_step_with_milliseconds() {
+        let steps = [
+            TeardownStep {
+                name: "lock",
+                ms: 0,
+            },
+            TeardownStep {
+                name: "first_setup",
+                ms: 401,
+            },
+            TeardownStep {
+                name: "vote_settle",
+                ms: 3001,
+            },
+            TeardownStep {
+                name: "stop",
+                ms: 12,
+            },
+        ];
+        assert_eq!(
+            teardown_marker(&steps, 3_414),
+            "teardown: lock=0ms first_setup=401ms vote_settle=3001ms stop=12ms total=3414ms"
+        );
     }
 
     /// #505: the per-model debug line names the device and the requested/effective target, and
