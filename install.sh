@@ -41,6 +41,9 @@
 #   JACK_EMBED_LOCAL  fetch|skip the pinned llama.cpp + GGUF (#226). Default: fetch on the
 #                     network install path, skip on an offline/tarball install (so CI's
 #                     install-smoke never pulls a multi-GB artifact).
+#   JACK_RERANK_CUDA  fetch|skip the pinned CUDA reranker engine (#505). Default: fetch on
+#                     linux-x64 when an NVIDIA device is visible; =skip keeps the Vulkan/CPU
+#                     fallback and pays none of the CUDA download/disk.
 #
 # Exit 0 on a verified install; non-zero (with a message on stderr) otherwise.
 
@@ -121,6 +124,8 @@ Usage: install.sh [options]
 Inside an unpacked release tarball the sibling $PROG binary is used with no network. The
 pinned local embedder (llama.cpp + GGUF) is fetched on the network path; set
 JACK_EMBED_LOCAL=fetch to fetch it on an offline/tarball install, or =skip to never fetch.
+The pinned CUDA reranker engine is fetched by default on linux-x64 when an NVIDIA device is
+visible; set JACK_RERANK_CUDA=skip to keep it off (the Vulkan/CPU engine remains).
 EOF
     exit "${1:-0}"
 }
@@ -291,6 +296,13 @@ CUDA_ENGINE_ASSET=llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
 CUDA_ENGINE_SHA256=99551550ff7559886f86d7bf418ad932efe0e827bf5b21e36617fb41426a226c
 CUDART_ASSET=cudart-llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
 CUDART_SHA256=03440e670a7c40baa6e3f31c77d073ecda8e13014dcce91fac1533a2976eb6be
+# Install-size impact, measured (docs/provenance/sage/505-gpu-reranker.md): the engine is
+# +164 MiB download / +213 MiB on disk with a resolvable CUDA 12 runtime; the release's cudart
+# archive adds +567 MiB download / +829 MiB on disk (~1.06 GiB total) when it cannot resolve.
+CUDA_ENGINE_DOWNLOAD_MIB=164
+CUDA_ENGINE_DISK_MIB=213
+CUDART_DOWNLOAD_MIB=567
+CUDART_DISK_MIB=829
 
 # embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
 embed_host_slug() {
@@ -392,6 +404,18 @@ cuda_runtime_resolvable() {
     ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
 }
 
+# rerank_cuda_wanted — is the pinned CUDA reranker engine enabled? JACK_RERANK_CUDA=skip (also
+# 0/no/off/false) skips it entirely and keeps the Vulkan/CPU engine; auto (default), fetch, and
+# 1/yes/on/true keep the normal linux-x64 + NVIDIA gating. Same spelling set as JACK_EMBED_LOCAL.
+rerank_cuda_wanted() {
+    _rcw_mode="${JACK_RERANK_CUDA:-auto}"
+    case "$_rcw_mode" in
+        skip|0|no|off|false) return 1 ;;
+        fetch|1|yes|on|true|auto|"") return 0 ;;
+        *) say "$PROG install: ignoring unknown JACK_RERANK_CUDA=$_rcw_mode (use fetch or skip)"; return 0 ;;
+    esac
+}
+
 # fetch_cuda_engine — install the pinned CUDA prebuilt at
 # `lib/jack/llama/$LLAMA_PIN/cuda`, plus the CUDA runtime archive when the loader cannot resolve
 # it. Any failure is a SKIP (message + non-zero), never a failed install: the runtime's warm
@@ -409,6 +433,14 @@ fetch_cuda_engine() {
         [ "$(cat "$_ce_marker" 2>/dev/null)" = "$_ce_want" ]; then
         say "$PROG install: CUDA reranker engine already present — skipping"
         return 0
+    fi
+    # Say the cost BEFORE the fetch, so a host near its budget can still abort (JACK_RERANK_CUDA
+    # =skip) without paying it. Numbers are the measured #505 pair; the runtime archive is only
+    # needed when the loader cannot resolve libcudart.so.12/libcublas.so.12.
+    if [ "$_ce_need_runtime" = 1 ]; then
+        say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk; the CUDA runtime archive adds +${CUDART_DOWNLOAD_MIB} MiB download / +${CUDART_DISK_MIB} MiB disk (~1.06 GiB total on disk)."
+    else
+        say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk (CUDA 12 runtime already resolvable — no runtime archive)."
     fi
     _ce_work=$(mktemp -d) || {
         say "$PROG install: cannot create a temp dir for the CUDA reranker engine — skipping it."
@@ -481,6 +513,66 @@ fetch_cuda_engine() {
     rm -rf "$_ce_work"
     return 0
 }
+
+# `--self-test-rerank-cuda`: grade the #505 installer promises with no network, device, or
+# artifact: (a) JACK_RERANK_CUDA=skip (and its spellings) really disables the engine while the
+# default keeps it enabled; (b) a checksum mismatch REFUSES the engine with a named message
+# instead of silently accepting it; (c) the size line is printed BEFORE the fetch. `fetch` and
+# `file_sha256` are stubbed, so the real control flow (message + non-zero) runs unchanged.
+if [ "${1:-}" = "--self-test-rerank-cuda" ]; then
+    _stc_fail=0
+    _stc_bad() { printf 'install-rerank-self-test: FAIL %s\n' "$1" >&2; _stc_fail=1; }
+    _stc_ok()  { printf 'install-rerank-self-test: ok   %s\n' "$1"; }
+    # (a) opt-out parsing: every false-y spelling disables it; the default and true-y spellings do not.
+    for _stc_v in skip 0 no off false; do
+        JACK_RERANK_CUDA=$_stc_v
+        if rerank_cuda_wanted; then
+            _stc_bad "JACK_RERANK_CUDA=$_stc_v still enabled the engine"
+        else
+            _stc_ok "JACK_RERANK_CUDA=$_stc_v skipped the engine"
+        fi
+    done
+    for _stc_v in auto fetch 1 yes on true; do
+        JACK_RERANK_CUDA=$_stc_v
+        if rerank_cuda_wanted; then
+            _stc_ok "JACK_RERANK_CUDA=$_stc_v kept the engine enabled"
+        else
+            _stc_bad "JACK_RERANK_CUDA=$_stc_v wrongly skipped the engine"
+        fi
+    done
+    unset JACK_RERANK_CUDA
+    if rerank_cuda_wanted; then
+        _stc_ok "JACK_RERANK_CUDA=<unset> kept the engine enabled"
+    else
+        _stc_bad "JACK_RERANK_CUDA=<unset> wrongly skipped the engine"
+    fi
+    # (b/c) a bad digest must REFUSE loudly, after the size line was printed.
+    _stc_dir=$(mktemp -d) || exit 1
+    PREFIX="$_stc_dir/prefix"
+    fetch() { : > "$2"; return 0; }
+    file_sha256() { printf '0000000000000000000000000000000000000000000000000000000000000000\n'; }
+    if fetch_cuda_engine >"$_stc_dir/out" 2>&1; then
+        _stc_bad "a checksum mismatch was ACCEPTED (it must refuse)"
+    else
+        _stc_ok "a checksum mismatch refused the engine"
+    fi
+    if grep -q 'checksum mismatch for the CUDA reranker engine' "$_stc_dir/out"; then
+        _stc_ok "the refusal is named, not silent"
+    else
+        _stc_bad "the refusal was silent"
+    fi
+    if grep -q 'CUDA rerank engine: +164 MiB download / +213 MiB disk' "$_stc_dir/out"; then
+        _stc_ok "the size is printed before the fetch"
+    else
+        _stc_bad "the size line was not printed before the fetch"
+    fi
+    rm -rf "$_stc_dir"
+    if [ "$_stc_fail" = 0 ]; then
+        printf 'install-rerank-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
 
 # fetch_pinned_gguf <url> <sha256> <bytes> <dest> <what> — download + verify ONE pinned
 # GGUF; non-zero is a SKIP. `what` names the feature in the message ("local embedder",
@@ -807,18 +899,23 @@ EOF
                 # SAGE home (no `<SAGE_HOME>/ollama` yet) can put the reranker on the card on its
                 # first start instead of the over-budget Vulkan prebuilt. Kept OUT of the embedder
                 # record: the embedder's engines are unchanged, and the CUDA download is only paid
-                # on a host that actually has an NVIDIA device.
+                # on a host that actually has an NVIDIA device — or not at all under
+                # JACK_RERANK_CUDA=skip, which leaves the Vulkan/CPU engine in place.
                 _rr_engines_json=""
                 _rr_cuda_ok=0
-                if [ "$HOST_SLUG_EMBED" = linux-x64 ] && cuda_device_present; then
-                    if fetch_cuda_engine; then
-                        _rr_cuda_ok=1
-                        _rr_cuda_entry=$(printf '{"backend":"cuda","path":"lib/jack/llama/%s/cuda/llama-server","sha256":"%s"}' \
-                            "$LLAMA_PIN" "$CUDA_ENGINE_SHA256")
-                        _rr_engines_json=$_rr_cuda_entry
-                    else
-                        say "$PROG install: CUDA reranker engine unavailable — the Vulkan engine remains, and the runtime's warm budget check falls back loudly if it is too slow."
+                if rerank_cuda_wanted; then
+                    if [ "$HOST_SLUG_EMBED" = linux-x64 ] && cuda_device_present; then
+                        if fetch_cuda_engine; then
+                            _rr_cuda_ok=1
+                            _rr_cuda_entry=$(printf '{"backend":"cuda","path":"lib/jack/llama/%s/cuda/llama-server","sha256":"%s"}' \
+                                "$LLAMA_PIN" "$CUDA_ENGINE_SHA256")
+                            _rr_engines_json=$_rr_cuda_entry
+                        else
+                            say "$PROG install: CUDA reranker engine unavailable — the Vulkan engine remains, and the runtime's warm budget check falls back loudly if it is too slow."
+                        fi
                     fi
+                else
+                    say "$PROG install: skipping the CUDA reranker engine (JACK_RERANK_CUDA=${JACK_RERANK_CUDA:-auto}) — the Vulkan/CPU engine remains; no CUDA download or disk is paid."
                 fi
                 _rr_engines_json="${_rr_engines_json:+$_rr_engines_json,}$_engines_json"
                 _rr_model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
