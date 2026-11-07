@@ -16,9 +16,23 @@ return one verdict; it distinguishes:
 
 Since `rules:allow_failure` accepts only a boolean, the two kinds are carried by **two CI jobs**, each
 scoping `--check` with `--only`: `m8-evidence-drift` (`--only git`) BLOCKS everywhere;
-`m8-evidence-staleness` (`--only artifact`) is `allow_failure` off-tag and BLOCKING on a tag (and the
-tags-only publish path). A single job with `allow_failure.exit_codes` was tried and does not work: the
-object is IGNORED when `rules:` is present. `ci_wiring_ok()` gates that wiring.
+`m8-evidence-staleness` (`--only artifact`) REPORTS off-tag (rule-level `allow_failure: true`) and
+BLOCKS on a tag (job-level `allow_failure: false`), where `publish` NEEDS it. A single job with
+`allow_failure.exit_codes` was tried and does not work: the object is IGNORED when `rules:` is
+present. `ci_wiring_ok()` gates that wiring.
+
+**ON A TAG THE COMMITTED ARTIFACT TRIO IS UNSATISFIABLE (#431), so the tag path changes its truth
+source for that axis only.** `derive()` records `artifact_source_sha = $CI_COMMIT_SHA`, and the
+evidence is committed IN that commit — a SHA-1 fixed point no commit can contain; and
+`ops/release.sh` names the tag artifact deterministically but `tar -czf` is not byte-reproducible, so
+`artifact_sha256` cannot be known before the build either. Therefore, on a tag this script compares
+the **git pair against the committed file** (exactly as `--only git` does) and the **three artifact
+keys against the tag's OWN pipeline artifact**: deterministic name vs the tarball `release.sh` wrote,
+the pipeline's sidecar vs the digest recomputed from its bytes, and `$CI_COMMIT_SHA` vs the commit
+the tag ref resolves to. That is five real comparisons, none deleted (`render()` would silently skip
+a key missing from `fields`, which is the vacuity class). Off-tag behaviour is untouched: on the
+default branch, a branch, an MR or a local run the artifact trio is still compared to the committed
+file exactly as before. See `check_tag()`.
 
 **A GREEN LINE THAT ASSERTS A COMPARISON IT DID NOT TAKE IS THE SAME DEFECT CLASS** (on pipeline 5636,
 2026-10-22). Two live instances: `--only git` compared its two keys and still printed "no artifact
@@ -53,6 +67,7 @@ and proves `--check` catches it.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import pathlib
 import re
@@ -226,12 +241,19 @@ def drift(committed: str, fields: dict[str, str]) -> str | None:
 # claim about git and is fixed for free. The ARTIFACT TRIO names an artifact; a disagreement there is
 # the evidence being STALE, not false. They are different wrongs with different remedies (#198 ruling).
 GIT_AXES = ("gate_sha", "gate_runner_sha")
+# The ARTIFACT AXIS, in the only form that is satisfiable on a TAG (#431): the claim is asserted
+# against the pipeline's OWN release product, not the committed trio.
+ART_AXES = ("artifact", "artifact_sha256", "artifact_source_sha")
+# `ops/release.sh`'s default target is x86_64-unknown-linux-musl, whose slug is "linux-x64"
+# (`artifact_slug()` there); `build` is the only release job a tag creates, and it uses that default.
+TAG_ARTIFACT_SLUG = "linux-x64"
 
 # The two CI jobs that carry this check, one per KIND of wrong. A job per kind, because
 # `rules:allow_failure` takes only a boolean and the job-level `allow_failure.exit_codes` object is
 # IGNORED when `rules:` is present (measured on main: the drift job failed with allow_failure=False).
 FALSIFICATION_JOB = "m8-evidence-drift"        # --only git       -> BLOCKING everywhere
 STALENESS_JOB = "m8-evidence-staleness"        # --only artifact  -> allow_failure off-tag; blocks on a tag
+PUBLISH_JOB = "publish"                        # tags-only upload; MUST need the tag artifact gate
 
 
 def classify(committed: str, fields: dict[str, str]) -> tuple[str, str | None]:
@@ -284,6 +306,108 @@ def _artifact_desc(state: str) -> str:
         "partial": "artifact INCOMPLETE (tarball, no .sha256)",
         "absent": "artifact absent",
     }[state]
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _committed_values(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        m = _KEY.match(line)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def _diff_lines(diffs: list[tuple[str, str, str]]) -> str:
+    return "\n".join(f"  {k}: expected {e!r}, observed {o!r}" for k, e, o in diffs)
+
+
+def tag_artifact_claims(
+    root: pathlib.Path, tag: str, commit: str
+) -> tuple[dict[str, str], dict[str, str]]:
+    """`(observed, expected)` for the three ARTIFACT AXES on a TAG (#431).
+
+    `observed` is what the pipeline's own release product says; `expected` is produced
+    INDEPENDENTLY for each key, so agreement is a comparison, not a restatement:
+      * name   — the deterministic `jack-<tag>-linux-x64.tar.gz` vs the tarball `release.sh` wrote;
+      * digest — the tag's own `.sha256` sidecar vs the digest recomputed from the tarball bytes;
+      * source — `$CI_COMMIT_SHA` vs the commit the tag ref resolves to.
+    Raises CalledProcessError when the tag ref is not in the checkout; the caller words that.
+    """
+    tarball = _dist_scan(root)[0][-1]
+    sidecar = root / "dist" / (tarball.name + ".sha256")
+    observed = {
+        "artifact": tarball.name,
+        "artifact_sha256": sidecar.read_text().split()[0],
+        "artifact_source_sha": commit,
+    }
+    expected = {
+        "artifact": f"jack-{tag}-{TAG_ARTIFACT_SLUG}.tar.gz",
+        "artifact_sha256": _sha256_file(tarball),
+        "artifact_source_sha": _sh(root, "rev-parse", f"{tag}^{{commit}}"),
+    }
+    return observed, expected
+
+
+def check_tag(
+    root: pathlib.Path, state: str, tag: str, commit: str, committed: str
+) -> tuple[int, str, str | None]:
+    """The TAG `--check`: the committed file answers for the GIT axis, the pipeline for the ARTIFACT.
+
+    Neither half is optional. The git pair is the one part of the committed evidence a tag CAN
+    honestly satisfy, so it is compared exactly as `m8-evidence-drift` does. The artifact trio
+    cannot be satisfied by any commit (the SHA-1 fixed point, #431: the file committed IN T must
+    contain T), so it is compared to the pipeline's own artifact instead — FIVE keys, none
+    dropped. (`render()` silently skips a key absent from `fields`, which is the vacuity class;
+    this function builds the compared set explicitly and the self-test asserts its size.)
+    """
+    n_git = len(GIT_AXES)
+    values = _committed_values(committed)
+    derived = derive(root, commit, include_artifact=False)
+    git_diffs = [
+        (k, values.get(k, ""), derived.get(k, ""))
+        for k in GIT_AXES
+        if values.get(k, "") != derived.get(k, "")
+    ]
+    if state != "complete":
+        # The git pair WAS still compared. A tag ALWAYS builds (.release-inputs matches every
+        # tag), so zero artifact keys is a broken build, not a skip — `report` owns that cell.
+        code, line = report("artifact", "tag", state, n_git, 0, "DRIFT" if git_diffs else "OK")
+        return code, line, (remedy("DRIFT", _diff_lines(git_diffs)) if git_diffs else None)
+    try:
+        observed, expected = tag_artifact_claims(root, tag, commit)
+    except subprocess.CalledProcessError:
+        return 1, (
+            f"ERROR — {n_git} key(s) compared (git: {n_git}, artifact: 0); artifact present: the "
+            f"tag ref {tag!r} does not resolve in this checkout, so artifact_source_sha cannot be "
+            "checked against the tagged commit"
+        ), None
+    n_art = len(ART_AXES)
+    art_diffs = [(k, expected[k], observed[k]) for k in ART_AXES if expected[k] != observed[k]]
+    if git_diffs or art_diffs:
+        verdict = "DRIFT" if git_diffs else "MISMATCH"
+        code, line = report("artifact", "tag", state, n_git, n_art, verdict)
+        parts = []
+        if git_diffs:
+            parts.append(remedy("DRIFT", _diff_lines(git_diffs)))
+        if art_diffs:
+            parts.append(
+                "MISMATCH (#431): the tag's OWN release artifact does not match the claim this tag\n"
+                "must carry (deterministic name, its sidecar digest, and the tagged commit). The tag\n"
+                "artifact is a PIPELINE PRODUCT: no committed evidence can be edited to clear this —\n"
+                "fix: rebuild the tag's artifact correctly and re-cut the tag.\n"
+                + _diff_lines(art_diffs)
+            )
+        return code, line, "\n".join(parts)
+    code, line = report("artifact", "tag", state, n_git, n_art, "OK")
+    return code, line, None
 
 
 def report(
@@ -378,22 +502,38 @@ def ci_wiring_ok() -> bool:
     """Gate the gate's own wiring (#198 ruling): ONE job per KIND of wrong.
 
     * `m8-evidence-drift` runs `--only git` and BLOCKS everywhere (no `allow_failure: true`).
-    * `m8-evidence-staleness` runs `--only artifact`, is `allow_failure: true` off-tag, and BLOCKS on
-      a tag via its own `$CI_COMMIT_TAG` rule with `allow_failure: false`.
+    * `m8-evidence-staleness` runs `--only artifact` and BLOCKS on a tag: its job-level
+      `allow_failure: false` plus a PLAIN `$CI_COMMIT_TAG` arm (the same item `build` and `publish`
+      carry, so ci-needs-coherence can prove the `publish needs` edge), with `allow_failure: true`
+      on the off-tag `changes` arm so main still REPORTS its expected stale (#197). It must be
+      `interruptible: false`: `publish` now needs it, and a canceled gate SKIPS its dependent, so
+      an interruptible gate could silently un-gate a tag.
+    * `publish` needs that staleness job, so a tag that fails the artifact gate uploads nothing.
     A job whose own wiring cannot be checked is reviewed on a promise (#194)."""
     src = (pathlib.Path(__file__).resolve().parent.parent / ".gitlab-ci.yml").read_text()
     fals = _job_block(src, FALSIFICATION_JOB)
     stale = _job_block(src, STALENESS_JOB)
-    if fals is None or stale is None:
+    pub = _job_block(src, PUBLISH_JOB)
+    if fals is None or stale is None or pub is None:
         return False
     fals_blocking = "--only git" in fals and "allow_failure: true" not in fals
+    job_level = re.search(r"^  allow_failure:\s*(\S+)", stale, re.M)
+    tag_arm_plain = bool(
+        re.search(r"^    - if:\s*['\"]\$CI_COMMIT_TAG['\"]\s*$", stale, re.M)
+    )
+    off_tag_reports = bool(re.search(r"^      allow_failure:\s*true\b", stale, re.M))
     stale_ok = (
         "--only artifact" in stale
-        and "allow_failure: true" in stale
-        and bool(re.search(r"\$CI_COMMIT_TAG", stale))
-        and "allow_failure: false" in stale
+        and job_level is not None
+        and job_level.group(1) == "false"
+        and tag_arm_plain
+        and off_tag_reports
+        and "interruptible: false" in stale
     )
-    return fals_blocking and stale_ok
+    publish_gated = bool(
+        re.search(rf"needs:\s*\[[^\]]*\b{re.escape(STALENESS_JOB)}\b", pub)
+    )
+    return fals_blocking and stale_ok and publish_gated
 
 
 def self_test() -> int:
@@ -758,12 +898,115 @@ def self_test() -> int:
         os.environ.clear()
         os.environ.update(saved)
 
+    # #431 — the TAG path. `pipeline_kind()` is driven from the CI env (the same function `main`
+    # calls), not a stub, and `check_tag` is the real dispatch target for a tag. The committed
+    # artifact trio can never match (SHA-1 fixed point), so on a tag the ARTIFACT axis is named by
+    # the pipeline's own release product. Each of the five compared keys must be REAL: green on a
+    # matching artifact, RED naming the key on a planted mismatch, and the counts must say FIVE.
+    try:
+        td = pathlib.Path(tempfile.mkdtemp())
+        (td / "ops").mkdir()
+        (td / "ops" / "m8_clean_container_gate.py").write_text('DEFAULT_IMAGE = "d"\n')
+        (td / "install.sh").write_text("x\n")
+        (td / "dist").mkdir()
+        art = td / "dist" / "jack-v9.9.9-linux-x64.tar.gz"
+        art.write_bytes(b"a tag's own release artifact\n")
+        digest = _sha256_file(art)
+        sidecar = td / "dist" / (art.name + ".sha256")
+        sidecar.write_text(f"{digest}  {art.name}\n")
+
+        def tg(*a):
+            return subprocess.run(
+                ["git", "-C", str(td), *a], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        tg("init", "-q")
+        tg("config", "user.email", "t@t")
+        tg("config", "user.name", "t")
+        tg("add", "-A")
+        tg("commit", "-qm", "tagged tree")
+        tag_commit = tg("rev-parse", "HEAD")
+        tg("tag", "v9.9.9")
+        tg("tag", "v9.9.8")  # same commit, different tag NAME -> only the name can disagree
+        gvals = derive(td, tag_commit, include_artifact=False)
+        good_tag = (
+            f"{EVIDENCE} placeholder header\n"
+            f"gate_sha: {gvals['gate_sha']}\n"
+            f"artifact: {art.name}\n"
+            f"artifact_sha256: {digest}\n"
+            f"artifact_source_sha: {tag_commit}\n"
+            "container_image: debian@sha256:22\n"
+            f"gate_runner_sha: {gvals['gate_runner_sha']}\n"
+            "nonce: M8-keepme\n"
+        )
+        saved_tag = dict(os.environ)
+        try:
+            for k in ("CI_COMMIT_TAG", "CI_COMMIT_BRANCH", "CI_DEFAULT_BRANCH", "CI", "CI_PIPELINE_SOURCE"):
+                os.environ.pop(k, None)
+            os.environ.update(CI="true", CI_COMMIT_TAG="v9.9.9", CI_COMMIT_SHA=tag_commit)
+            if pipeline_kind() == "tag":
+                ok("simulated tag: pipeline_kind() -> tag from the CI env, not a stub")
+            else:
+                bad(f"simulated tag: pipeline_kind() -> {pipeline_kind()!r}, want 'tag'")
+
+            want_counts = "5 key(s) compared (git: 2, artifact: 3)"
+            code_t, line_t, _ = check_tag(td, "complete", "v9.9.9", tag_commit, good_tag)
+            if code_t == 0 and line_t.startswith("OK —") and want_counts in line_t:
+                ok(f"simulated tag, matching artifact: GREEN — {line_t}")
+            else:
+                bad(f"simulated tag, matching artifact: exit {code_t}, line {line_t!r}")
+
+            # Planted ARTIFACT mismatch: the pipeline's sidecar lies about its own bytes.
+            sidecar.write_text("0" * 64 + f"  {art.name}\n")
+            code_a, line_a, rem_a = check_tag(td, "complete", "v9.9.9", tag_commit, good_tag)
+            if (
+                code_a == 1 and line_a.startswith("MISMATCH —") and want_counts in line_a
+                and rem_a and "artifact_sha256" in rem_a
+            ):
+                ok(f"simulated tag, planted artifact_sha256 mismatch: RED — {line_a}")
+            else:
+                bad(f"planted artifact_sha256 mismatch: exit {code_a}, line {line_a!r}, rem {rem_a!r}")
+            sidecar.write_text(f"{digest}  {art.name}\n")
+
+            # Planted NAME mismatch: a tag whose deterministic name is not the artifact's name.
+            code_n, line_n, rem_n = check_tag(td, "complete", "v9.9.8", tag_commit, good_tag)
+            if (
+                code_n == 1 and line_n.startswith("MISMATCH —") and want_counts in line_n
+                and rem_n and "artifact:" in rem_n and "jack-v9.9.8-linux-x64" in rem_n
+            ):
+                ok(f"simulated tag, planted artifact-name mismatch: RED — {line_n}")
+            else:
+                bad(f"planted artifact-name mismatch: exit {code_n}, line {line_n!r}, rem {rem_n!r}")
+
+            # Planted GIT mismatch: the one axis a tag CAN satisfy is still compared, and a false
+            # git claim keeps the same five-key set (the artifact keys are not dropped).
+            drifted = good_tag.replace(f"gate_sha: {gvals['gate_sha']}", "gate_sha: " + "f" * 40)
+            code_g2, line_g2, rem_g2 = check_tag(td, "complete", "v9.9.9", tag_commit, drifted)
+            if (
+                code_g2 == 1 and line_g2.startswith("DRIFT —") and want_counts in line_g2
+                and rem_g2 and "--write" in rem_g2
+            ):
+                ok(f"simulated tag, planted git-axis drift: RED — {line_g2}")
+            else:
+                bad(f"planted git-axis drift on a tag: exit {code_g2}, line {line_g2!r}")
+
+            # The key SET is the contract: three artifact keys + two git keys, never fewer.
+            if len(ART_AXES) == 3 and len(GIT_AXES) == 2:
+                ok("tag path compares 2 git + 3 artifact keys (none dropped)")
+            else:
+                bad(f"tag key set changed: git={GIT_AXES}, artifact={ART_AXES}")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_tag)
+    except Exception as exc:  # noqa: BLE001 — a self-test infrastructure failure is a FAIL
+        bad(f"tag-path proof errored: {exc}")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s)", file=sys.stderr)
         return 1
     print(
         "SELF-TEST PASS: hand-edit RED; nonce AND container_image preserved; "
-        "no-artifact satisfiable; gate_sha stable."
+        "no-artifact satisfiable; gate_sha stable; tag compares 2 git + 3 artifact keys."
     )
     return 0
 
@@ -819,6 +1062,19 @@ def main() -> int:
             f"(nonce/container_image preserved)"
         )
         return 0
+    # #431: on a TAG the committed artifact trio is unsatisfiable BY CONSTRUCTION — the file
+    # committed IN T must contain T (a SHA-1 fixed point), and `release.sh`'s `tar -czf` is not
+    # byte-reproducible so the digest cannot be pre-committed either. Switch the ARTIFACT axis's
+    # truth source to the pipeline's own release product, while the GIT pair stays compared against
+    # the committed file. `--only git` (the drift job's scope) is untouched.
+    if kind == "tag" and args.only in ("artifact", "both"):
+        code, line, rem = check_tag(
+            root, state, os.environ.get("CI_COMMIT_TAG", ""), commit, committed
+        )
+        print(f"{EVIDENCE}: {line}", file=sys.stderr if code else sys.stdout)
+        if rem:
+            print(rem, file=sys.stderr)
+        return code
     # `check` compares EVERY in-scope axis before it describes the run, so a zero-artifact `--only
     # both` run cannot answer "N/A" over a git drift. WHICH job runs this decides what a failure
     # means (#198 ruling): the FALSIFICATION job (`--only git`) BLOCKS everywhere; the STALENESS job

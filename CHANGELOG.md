@@ -9,6 +9,8 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## [0.2.0] — 2026-10-12
 
+**Release cut 2026-11-07: tag `v0.2.0`** — the first tagged release; ships main at the `v0.2.0` tag.
+
 The release line that carries the **interactive TUI** work, and the first with a single source of
 truth for the version.
 

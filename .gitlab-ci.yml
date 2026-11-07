@@ -3237,6 +3237,16 @@ fresh-node-activation-gate:
 # The artifact-bound fields are derived ONLY on the SHIPPING pipeline (the default branch or a tag,
 # `shipping_pipeline()`): a branch/MR rebuilds the tarball from its own commit, so comparing it to the
 # committed evidence would red every code MR — the same branch-independence wall #196 removed.
+#
+# ON A TAG THE COMMITTED ARTIFACT TRIO IS UNSATISFIABLE BY CONSTRUCTION (#431). `artifact_source_sha`
+# is `$CI_COMMIT_SHA`, and the evidence is committed IN that commit — a SHA-1 fixed point; and
+# `ops/release.sh`'s `tar -czf` is not byte-reproducible, so `artifact_sha256` cannot be pre-committed
+# either. So on a tag the same job compares the GIT pair against the committed file (exactly as
+# `m8-evidence-drift` does) and the three ARTIFACT keys against the tag's OWN pipeline artifact:
+# the deterministic name vs the tarball `release.sh` wrote, the pipeline's sidecar vs the digest
+# recomputed from its bytes, and `$CI_COMMIT_SHA` vs the commit the tag ref resolves to. Five real
+# comparisons; no key is dropped. `publish` NEEDS this job, so a tag that fails it uploads nothing.
+# Off-tag behaviour is unchanged.
 # ONE JOB PER KIND OF WRONG (#198 ruling). A single job cannot split them: `rules:allow_failure`
 # accepts only a boolean, and the job-level `allow_failure.exit_codes` OBJECT is IGNORED when `rules:`
 # is present — measured on main (pipeline 3867), where the drift job failed with `allow_failure=False`.
@@ -3306,14 +3316,27 @@ m8-evidence-drift:
 # still true about THAT artifact. A standing red nobody knows how to read was the actual defect,
 # so: only a fresh A5 gate run AGAINST THIS artifact, recording nonce + container_image from that
 # run, clears it — never a regenerate. On a TAG the same job blocks for real (`allow_failure:
-# false`), because the tag is where the claim ships and there the trio MUST match.
+# false`), because the tag is where the claim ships.
+#
+# ON A TAG THIS JOB IS THE ARTIFACT GATE (#431), and `publish` NEEDS it. The committed trio cannot
+# match a tag (see the block above the `.evidence-shared` template), so on a tag the script compares
+# the git pair against the committed file AND the artifact trio against the tag's own artifact, all
+# five keys, and exits non-zero on any mismatch. NOT interruptible: `publish` has a non-optional
+# `needs:` on this job, and a canceled gate SKIPS its dependent — a silently skipped gate must never
+# be the thing that lets a tag upload.
 m8-evidence-staleness:
   <<: *evidence-shared
-  allow_failure: true
+  # The job default is BLOCKING; report-only off a tag is carried by the `changes` arm below. The
+  # TAG arm is deliberately the SAME rule item `build` and `publish` carry (`if: '$CI_COMMIT_TAG'`,
+  # no extra keys): ci-needs-coherence proves the `publish needs this job` edge off the item text,
+  # and a rule-level `allow_failure:` on the tag arm would make it a different item — the exact
+  # "copy that drifted" failure that gate exists to catch. `rules:allow_failure` is honoured, so
+  # the off-tag arm still reports instead of blocking (#197).
+  allow_failure: false
+  interruptible: false
   cache: { key: "m8-evidence-staleness", paths: [] }
   rules:
     - if: '$CI_COMMIT_TAG'
-      allow_failure: false
     # MUST mirror `.evidence-shared`'s list above: this job replaces the inherited `rules:` wholesale,
     # so a path added there and not here silently stops firing THIS half of the check.
     - changes:
@@ -3329,6 +3352,7 @@ m8-evidence-staleness:
         - "licensing/**/*"
         - "crates/**/*"
         - ".gitlab-ci.yml"
+      allow_failure: true
   script:
     - python3 ops/m8-evidence-generate.py --check --only artifact
 
@@ -3342,7 +3366,11 @@ m8-evidence-staleness:
 publish:
   image: rust:1-bookworm
   stage: build
-  needs: [build]
+  # The artifact gate is a NEED, not a report: on a tag `m8-evidence-staleness` is BLOCKING
+  # (`allow_failure: false`) and, with `--only artifact`, asserts the tag's own artifact (name,
+  # sidecar digest, tagged commit) while still comparing the committed git pair. A tag that fails
+  # it must upload NOTHING (#431).
+  needs: [build, m8-evidence-staleness]
   # NOT interruptible (#150): this UPLOADS release artifacts to the generic package registry. A
   # mid-run cancel could leave a half-published tag (some files uploaded, others not) that a later
   # run would not repair, since the upload loop `continue`s over already-present files. It runs
