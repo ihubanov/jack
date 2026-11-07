@@ -394,6 +394,7 @@ fetch_engine() {
         rm -rf "$_work"; return 1
     }
     printf '%s\n' "$_sha" > "$_dest/.asset-sha256"
+    say "$PROG install: local model engine ($_backend) installed at $_dest"
     rm -rf "$_work"
     return 0
 }
