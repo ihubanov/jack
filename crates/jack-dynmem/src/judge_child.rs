@@ -249,6 +249,50 @@ fn write_managed_config(
     std::fs::write(path, bytes)
 }
 
+/// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
+/// managed config names no endpoint/key — after it removes the agent's `ANTHROPIC_*` / `OPENAI_*` /
+/// `LLM_*` discovery names (#455), so Hunch's own names are the only environment surface left.
+const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
+const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
+
+/// Map **Jack's own** gateway onto the judge child's Hunch backend names (#511).
+///
+/// A fresh install writes a managed config with no `base_url` (`install.sh` writes `{}`), and the
+/// bundled child does not discover the agent's provider on its own — so without this mapping a
+/// fresh v0.2.0 turn's smoke answers `no LLM endpoint` and the gate blocks the turn. Hunch v2
+/// *does* read its own explicit [`HUNCH_BACKEND_URL_ENV`] / [`HUNCH_BACKEND_KEY_ENV`], so the
+/// spawn supplies them from the same variables Jack's own turns use.
+///
+/// Precedence, highest first:
+/// 1. **the managed config file** — `base_url`/`url`/`api_key` (or `backend.*`). The zipapp reads
+///    those and passes them into Hunch explicitly, so the file always wins over any env name;
+/// 2. **an explicit `HUNCH_BACKEND_*` already in the inherited environment** — a deployment that
+///    names its own Hunch backend is never overwritten; only a *missing* name is filled;
+/// 3. **Jack's own `JACK_BASE_URL` / `JACK_API_KEY`** — the fallback added here, so a
+///    fresh-install-shaped environment reaches the same gateway Jack's turns reach.
+///
+/// Only missing names are returned; the caller applies them with [`Command::env`], which leaves
+/// every inherited value — including an explicit `HUNCH_BACKEND_*` — untouched.
+#[must_use]
+fn inherited_backend_env(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let named = |key: &str| get(key).filter(|value| !value.trim().is_empty());
+    let mut mapped = Vec::new();
+    if named(HUNCH_BACKEND_URL_ENV).is_none() {
+        if let Some(url) = jack_config::first_set(&get, jack_config::BASE_URL_KEYS) {
+            let url = url.trim_end_matches('/');
+            if !url.is_empty() {
+                mapped.push((HUNCH_BACKEND_URL_ENV, url.to_string()));
+            }
+        }
+    }
+    if named(HUNCH_BACKEND_KEY_ENV).is_none() {
+        if let Some(key) = jack_config::first_set(&get, jack_config::API_KEY_KEYS) {
+            mapped.push((HUNCH_BACKEND_KEY_ENV, key));
+        }
+    }
+    mapped
+}
+
 /// The transport's **shared** state: the warm child and the last spawn failure.
 ///
 /// #443: this is the half that must exist **once per session**, not once per transport handle. The
@@ -399,15 +443,22 @@ impl LibraryTransport {
         // `jack-local` may export it for its own Hunch use; that value must never leak into this
         // child. Provisioning's managed-config `mode`, when present, still governs — the zipapp
         // sets `HUNCH_MODE` from that file after this scrub.
-        let mut child = match Command::new(child_path)
+        let mut command = Command::new(child_path);
+        command
             .env_remove("HUNCH_MODE")
             .arg("--config")
             .arg(config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        // #511: a fresh install's managed config names no endpoint. Hunch never discovers the
+        // agent's provider, but it DOES read its own `HUNCH_BACKEND_*`; supply them from Jack's
+        // own gateway only where the deployment left them unset (see the precedence on
+        // [`inherited_backend_env`]). `Command::env` leaves an inherited explicit value alone.
+        for (name, value) in inherited_backend_env(|key| std::env::var(key).ok()) {
+            command.env(name, value);
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
                 self.record_spawn_attempt(Some(format!("spawn: {err}")));
@@ -862,6 +913,47 @@ done"#
         );
     }
 
+    /// The tests that exercise the spawn's environment are serialized: the process environment is
+    /// global, and two of them set/restore the same names.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Run `f` with exactly `vars` applied to the process environment, then restore every value.
+    /// The whole window is under [`ENV_LOCK`], so a peer test never observes a half-set env.
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved: Vec<(String, Option<String>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var(*key).ok()))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let result = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        result
+    }
+
+    /// A pure lookup over a fixed pair list, so an environment can be described without touching
+    /// the process environment.
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|pair| pair.0 == key)
+                .map(|pair| pair.1.to_string())
+        }
+    }
+
     fn cfg() -> JudgeConfig {
         JudgeConfig {
             url: DEFAULT_JUDGE_URL.to_string(),
@@ -1223,6 +1315,183 @@ done"#
         assert_eq!(
             observed, "unset",
             "a parent-exported HUNCH_MODE must not leak into the judge child (#454)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #511 precedence at its pure core: Jack's own gateway fills only the names the deployment
+    /// left unset. A fresh-install shape (JACK_* only) reaches Hunch; an explicit HUNCH_BACKEND_*
+    /// is never overwritten, and a mixed environment fills just the missing half.
+    #[test]
+    fn jack_backend_fills_only_names_the_deployment_left_unset() {
+        // The A/B's before-shape: Jack's names only, no Hunch backend named.
+        let fresh = [
+            ("JACK_BASE_URL", "http://127.0.0.1:8100/"),
+            ("JACK_API_KEY", "jack-key"),
+        ];
+        assert_eq!(
+            inherited_backend_env(env_from(&fresh)),
+            vec![
+                (HUNCH_BACKEND_URL_ENV, "http://127.0.0.1:8100".to_string()),
+                (HUNCH_BACKEND_KEY_ENV, "jack-key".to_string()),
+            ],
+            "a JACK_*-only environment must still name Hunch's backend (#511)"
+        );
+
+        // A deployment's explicit value wins: nothing is added over it.
+        let explicit = [
+            ("HUNCH_BACKEND_URL", "http://deployment:9000"),
+            ("HUNCH_BACKEND_KEY", "deployment-key"),
+            ("JACK_BASE_URL", "http://jack:8100"),
+            ("JACK_API_KEY", "jack-key"),
+        ];
+        assert!(
+            inherited_backend_env(env_from(&explicit)).is_empty(),
+            "an explicit HUNCH_BACKEND_* must never be overwritten (#511)"
+        );
+
+        // Mixed: the missing half is filled, the named half is left alone.
+        let mixed = [
+            ("HUNCH_BACKEND_URL", "http://deployment:9000"),
+            ("JACK_BASE_URL", "http://jack:8100"),
+            ("JACK_API_KEY", "jack-key"),
+        ];
+        assert_eq!(
+            inherited_backend_env(env_from(&mixed)),
+            vec![(HUNCH_BACKEND_KEY_ENV, "jack-key".to_string())],
+            "only the unset name is mapped"
+        );
+
+        // Blank is absent, the same rule every Jack env chain follows.
+        let blank = [
+            ("HUNCH_BACKEND_URL", "   "),
+            ("JACK_BASE_URL", "http://jack:8100"),
+        ];
+        assert_eq!(
+            inherited_backend_env(env_from(&blank)),
+            vec![(HUNCH_BACKEND_URL_ENV, "http://jack:8100".to_string())],
+            "a blank HUNCH_BACKEND_URL is not a deployment value"
+        );
+    }
+
+    /// #511 primary fix, at the spawn: a fresh-install-shaped environment (`JACK_*` only, no
+    /// `HUNCH_BACKEND_*`, managed config with no endpoint) still yields a **smoke verdict**.
+    /// The fake child is the A/B's discriminator: with no `HUNCH_BACKEND_URL` in its environment it
+    /// answers the child's real v2.1.0 failure (`no LLM endpoint` -> no verdict); with the mapping
+    /// it answers the smoke check. Before the spawn mapped the names, this was Unavailable.
+    #[test]
+    fn a_jack_only_environment_yields_a_smoke_verdict() {
+        let dir = temp_dir("backend-inherit");
+        let seen_url = dir.join("seen-url");
+        let seen_key = dir.join("seen-key");
+        let body = r#"printf '%s' "${HUNCH_BACKEND_URL-unset}" > '__URL__'
+printf '%s' "${HUNCH_BACKEND_KEY-unset}" > '__KEY__'
+if [ "${HUNCH_BACKEND_URL-unset}" = unset ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":\"invalid_request\",\"message\":\"no LLM endpoint\"}}"
+  done
+else
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"smoke\":{\"p_yes\":1.0}}}}"
+  done
+fi"#
+            .replace("__URL__", &seen_url.display().to_string())
+            .replace("__KEY__", &seen_key.display().to_string());
+        let child = child_script(&dir, &body);
+        let sink = dir.join("debug.log");
+
+        // The fresh-install shape: the config test writes `{}` and the spawn adds model/mode only;
+        // the ONLY endpoint information is Jack's own environment.
+        std::fs::write(dir.join("managed.json"), "{}\n").unwrap();
+        let health = with_env(
+            &[
+                ("JACK_BASE_URL", Some("http://127.0.0.1:8100")),
+                ("JACK_API_KEY", Some("jack-key")),
+                ("HUNCH_BACKEND_URL", None),
+                ("HUNCH_BACKEND_KEY", None),
+            ],
+            || {
+                let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+                let health =
+                    crate::thread_judge::startup_smoke(&transport, Some(&sink), ANSWER_CEILING_MS);
+                drop(transport);
+                health
+            },
+        );
+
+        assert_eq!(
+            health,
+            crate::thread_judge::JudgeHealth::Available,
+            "a JACK_*-only environment must reach a smoke verdict (#511); the pre-fix child \
+             answers `no LLM endpoint`"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&seen_url).unwrap_or_default(),
+            "http://127.0.0.1:8100",
+            "the child inherited Jack's endpoint as HUNCH_BACKEND_URL"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&seen_key).unwrap_or_default(),
+            "jack-key",
+            "the child inherited Jack's key as HUNCH_BACKEND_KEY"
+        );
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("startup smoke: judge AVAILABLE"),
+            "the smoke verdict must be legible on Jack's sink: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #511 precedence at the spawn: an explicit deployment `HUNCH_BACKEND_*` is passed to the
+    /// child unchanged, even though Jack's own `JACK_BASE_URL`/`JACK_API_KEY` are set differently.
+    #[test]
+    fn an_explicit_hunch_backend_is_not_overwritten_by_jacks_own() {
+        let dir = temp_dir("backend-explicit");
+        let seen_url = dir.join("seen-url");
+        let seen_key = dir.join("seen-key");
+        let body = r#"printf '%s' "${HUNCH_BACKEND_URL-unset}" > '__URL__'
+printf '%s' "${HUNCH_BACKEND_KEY-unset}" > '__KEY__'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"smoke\":{\"p_yes\":0.9}}}}"
+done"#
+            .replace("__URL__", &seen_url.display().to_string())
+            .replace("__KEY__", &seen_key.display().to_string());
+        let child = child_script(&dir, &body);
+
+        std::fs::write(dir.join("managed.json"), "{}\n").unwrap();
+        let verdict = with_env(
+            &[
+                ("HUNCH_BACKEND_URL", Some("http://deployment:9000")),
+                ("HUNCH_BACKEND_KEY", Some("deployment-key")),
+                ("JACK_BASE_URL", Some("http://jack:8100")),
+                ("JACK_API_KEY", Some("jack-key")),
+            ],
+            || {
+                let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+                let verdict = transport.judge(
+                    &json!({"turn": "precedence"}),
+                    &checks(),
+                    None,
+                    ANSWER_CEILING_MS,
+                );
+                drop(transport);
+                verdict
+            },
+        );
+        assert!(verdict.is_some(), "the child must answer");
+        assert_eq!(
+            std::fs::read_to_string(&seen_url).unwrap_or_default(),
+            "http://deployment:9000",
+            "the deployment's HUNCH_BACKEND_URL wins over JACK_BASE_URL (#511)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&seen_key).unwrap_or_default(),
+            "deployment-key",
+            "the deployment's HUNCH_BACKEND_KEY wins over JACK_API_KEY (#511)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
