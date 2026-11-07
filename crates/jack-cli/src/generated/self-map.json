@@ -97,6 +97,7 @@
         "exit",
         "help",
         "effort",
+        "model",
         "rewind",
         "review"
       ],

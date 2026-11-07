@@ -8,7 +8,11 @@
 
 /// The commands Jack serves, in menu order. Keep in step with the interception in `run_interactive`
 /// and with `turn.rs`'s reported `slash_commands`.
-pub const COMMANDS: &[&str] = &["/help", "/effort", "/quit"];
+///
+/// `/model` (#507) is here because the interactive surface serves it: no argument opens the model
+/// picker, `/model <name>` switches the session's model. A menu entry that did nothing would
+/// re-create the fabrication T-51 closed.
+pub const COMMANDS: &[&str] = &["/help", "/effort", "/model", "/quit"];
 
 /// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
 /// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
@@ -97,10 +101,10 @@ mod tests {
 
     #[test]
     fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
-        // `/e` fuzzily matches BOTH `/effort` and `/help` — an `e` is a subsequence of either. Their
-        // common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown
-        // disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
-        assert_eq!(matches("/e"), vec!["/effort", "/help"]);
+        // `/e` fuzzily matches `/effort`, `/help` AND `/model` — an `e` is a subsequence of each.
+        // Their common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the
+        // dropdown disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
+        assert_eq!(matches("/e"), vec!["/effort", "/help", "/model"]);
         assert_eq!(complete("/e"), None);
         // A longer, unambiguous stem completes outright.
         assert_eq!(complete("/ef").as_deref(), Some("/effort"));
@@ -113,7 +117,9 @@ mod tests {
         // length alone put `/help` (5) over `/effort` (7), so `/e` + Enter ran the wrong command.
         let ranked = matches("/e");
         assert_eq!(ranked.first().copied(), Some("/effort"));
-        assert_eq!(ranked.last().copied(), Some("/help"));
+        // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
+        // `/model` (6).
+        assert_eq!(ranked.last().copied(), Some("/model"));
         // Two prefix hits still fall back to shorter-first.
         assert_eq!(matches("/").first().copied(), Some("/help"));
     }
@@ -128,5 +134,14 @@ mod tests {
     fn no_match_is_a_noop() {
         assert!(matches("/zzz").is_empty());
         assert_eq!(complete("/zzz"), None);
+    }
+
+    /// #507: `/model` is served and is offered by the menu. `/m` narrows to it (the one command
+    /// whose name starts with `m`), so Enter after `/model` reaches the real dispatch.
+    #[test]
+    fn model_is_on_the_menu() {
+        assert!(COMMANDS.contains(&"/model"));
+        assert_eq!(matches("/m"), vec!["/model"]);
+        assert_eq!(complete("/mo").as_deref(), Some("/model"));
     }
 }

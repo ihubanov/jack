@@ -78,6 +78,28 @@ fn resolved_setting(layers: &SettingsLayers, key: &str) -> Option<Value> {
     None
 }
 
+/// #507: every model id the settings layers configure, in the established precedence order
+/// (local > project > user), de-duplicated.
+///
+/// This is the **fallback** half of the `/model` picker's list: the gateway's own `/v1/models`
+/// answer is the primary source, and when it is unreachable these are the names Jack can still
+/// honestly offer — the ones its own config already names. The managed layer's only half is not
+/// consulted, matching [`resolved_setting`] and the `--dump-config` surface.
+#[cfg(any(test, feature = "tui"))]
+pub(crate) fn configured_models(layers: &SettingsLayers) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in [&layers.local, &layers.project, &layers.user] {
+        if let Ok(Some(value)) = read_layer(path) {
+            if let Some(model) = value.get("model").and_then(value_str) {
+                if !out.iter().any(|seen| seen == &model) {
+                    out.push(model);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// #390: the trial config's enforcement-gate switch (`autoDispatchGate`), resolved through the
 /// established settings precedence (local > project > user). `None` when no layer names it, so the
 /// environment and then the library default (`false`) apply. This is the seam the measured run
@@ -307,6 +329,39 @@ mod tests {
             project: PathBuf::from("/nonexistent/project.json"),
             local: PathBuf::from("/nonexistent/local.json"),
         }
+    }
+
+    /// #507: the picker's fallback list is every model the settings layers configure, in the
+    /// established precedence order, each once. A blank `model` is not a choice.
+    #[test]
+    fn configured_models_are_listed_once_in_precedence_order() {
+        let dir = std::env::temp_dir().join(format!("jack-507-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let layers = SettingsLayers {
+            managed: dir.join("managed.json"),
+            user: dir.join("user.json"),
+            project: dir.join("project.json"),
+            local: dir.join("local.json"),
+        };
+        std::fs::write(&layers.user, r#"{"model":"from-user"}"#).unwrap();
+        std::fs::write(&layers.project, r#"{"model":"from-project"}"#).unwrap();
+        std::fs::write(&layers.local, r#"{"model":"from-local"}"#).unwrap();
+        assert_eq!(
+            configured_models(&layers),
+            vec!["from-local", "from-project", "from-user"]
+        );
+        // A duplicate collapses and a blank is skipped.
+        std::fs::write(&layers.local, r#"{"model":"from-user"}"#).unwrap();
+        assert_eq!(
+            configured_models(&layers),
+            vec!["from-user", "from-project"]
+        );
+        std::fs::write(&layers.local, r#"{"model":"   "}"#).unwrap();
+        assert_eq!(
+            configured_models(&layers),
+            vec!["from-project", "from-user"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With nothing configured, every conditional fact is empty/off — the "identical when off"

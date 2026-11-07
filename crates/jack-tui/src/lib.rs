@@ -44,6 +44,7 @@ pub mod headless;
 pub mod herdr;
 pub mod highlight;
 pub mod keymap;
+pub mod model_picker;
 pub mod path_complete;
 pub mod permission_dialog;
 pub mod question_dialog;
@@ -64,6 +65,7 @@ pub use herdr::HerdrPublisher;
 pub use keymap::{
     composer_key, dialog_key, ComposerKey, DialogKey, Key, KeyCode, Keymap, PermMode,
 };
+pub use model_picker::ModelPicker;
 pub use permission_dialog::PermissionDialog;
 pub use question_dialog::{
     DialogChoice, DialogQuestion, QuestionDialog, QuestionKey, QuestionOutcome,
@@ -537,6 +539,13 @@ pub enum InputEvent {
         /// The answers, a decline, or a free-text reply.
         outcome: QuestionOutcome,
     },
+    /// The open **`/model` picker** was resolved by a keystroke (#507): carries the chosen model
+    /// index (into the choices the driver handed the picker) or a cancel to the driver, which
+    /// applies the switch and updates the status line.
+    ModelResolved {
+        /// The pick, or `Cancel`.
+        choice: ModelChoice,
+    },
     /// The **permissive-mode opt-in dialog** was resolved by a keystroke (T-41). `accepted: true`
     /// means the human confirmed entering the most permissive mode (`bypassPermissions`); `false`
     /// cancels and the session stays in its current mode.
@@ -552,6 +561,19 @@ pub enum InputEvent {
         /// The cause of the failure.
         reason: String,
     },
+}
+
+/// What the `/model` picker returned (#507): one of the presented choices, or a cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelChoice {
+    /// The chosen row, as a **0-based index** into the choices the picker was given.
+    Chosen {
+        /// Index into the choice list.
+        index: usize,
+    },
+    /// The human dismissed the picker; the session keeps its current model.
+    Cancel,
 }
 
 /// #329: the interactive session's exit status.
