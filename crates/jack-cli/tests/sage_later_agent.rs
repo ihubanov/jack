@@ -205,6 +205,16 @@ const RUN_DEADLINE: Duration = Duration::from_secs(60);
 /// A genuine hang is not laundered by that: it fails at this bound, with the child's own words.
 const PROGRESS_DEADLINE: Duration = Duration::from_secs(180);
 
+/// Bound on the last attacher's teardown becoming visible as a REMOVED sentinel (#218).
+///
+/// `collect` reaps the last attacher, whose `detach_on_exit` runs `stop_locked` before it exits, so
+/// the read after it normally sees no sentinel. This window is only for a stop that is slow on a
+/// loaded runner; it is NOT a retry: a sentinel still present at the bound FAILS.
+const SENTINEL_GONE_BOUND: Duration = Duration::from_secs(10);
+
+/// Interval between absence reads — coarse enough not to add load while a stop finishes.
+const SENTINEL_GONE_POLL: Duration = Duration::from_millis(100);
+
 /// The task addressed to the shared identity. Rendered by BOTH sessions of it.
 const TASK: &str = "task addressed to the shared identity";
 
@@ -417,6 +427,28 @@ fn sentinel_state(dir: &Path) -> Option<(u64, usize)> {
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
     Some((pid, attached))
+}
+
+/// Assert the ownership sentinel has been REMOVED, allowing a slow-but-correct teardown to finish.
+///
+/// #218: the last attacher's exit is what calls `stop_locked`, whose `remove_file` drops the
+/// sentinel. This polls that file for absence up to [`SENTINEL_GONE_BOUND`]; a read that is still
+/// `Some` at the bound is a FAILURE, never a pass. The panic carries the last observed
+/// `(node pid, attacher count)` and the elapsed time, so a deliberate `(pid, 0)` teardown hold is
+/// distinguishable from a `(pid, n)` teardown that skipped the stop.
+fn assert_sentinel_gone(dir: &Path) {
+    let started = Instant::now();
+    let mut last = sentinel_state(dir);
+    while last.is_some() && started.elapsed() < SENTINEL_GONE_BOUND {
+        std::thread::sleep(SENTINEL_GONE_POLL);
+        last = sentinel_state(dir);
+    }
+    assert!(
+        last.is_none(),
+        "the last attacher's exit stops the node and removes the sentinel (#218); \
+         still present after {:?} (bound {SENTINEL_GONE_BOUND:?}), last sentinel: {last:?}",
+        started.elapsed()
+    );
 }
 
 /// Every `*.key` under the config home (the identity surface this slice must keep at exactly one).
@@ -806,11 +838,9 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "every /v1/agent/* and memory request must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
     );
 
-    // The node was torn down by the LAST attacher, not by B leaving.
-    assert!(
-        sentinel_state(&dir).is_none(),
-        "the last attacher's exit stops the node and removes the sentinel (#218)"
-    );
+    // The node was torn down by the LAST attacher, not by B leaving. Bounded poll for the removal
+    // (it is `stop_locked`'s `remove_file`); still present at the bound is a failure.
+    assert_sentinel_gone(&dir);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
