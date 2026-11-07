@@ -23,9 +23,11 @@
 //! * a dashboard health body without `embedder.reranker` is reported unverified
 //!   ([`a_health_without_the_reranker_block_is_reported_unverified`]).
 //!
-//! Every test also asserts the child environment carries no placement switch (`SAGE_RERANK_ENABLED`
-//! / `_KIND` / `_URL` / `_MODEL`) — a launcher's value must not override SAGE's stored managed
-//! preference — and that the ONE size knob Jack sets is the device-aware pool cap (#451).
+//! Every test also asserts the child environment carries NO endpoint switch (`_KIND` / `_URL` /
+//! `_MODEL`) and an explicit `SAGE_RERANK_ENABLED=0` on this managed path — a launcher's stale
+//! value must not point the node at an endpoint nothing serves (#505; a stored
+//! `reranker_managed=1` still wins and starts SAGE's sidecar) — and that the ONE size knob Jack
+//! sets is the device-aware pool cap (#451).
 
 mod common;
 
@@ -261,12 +263,14 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
 }
 
 fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
-    for key in [
-        "SAGE_RERANK_ENABLED",
-        "SAGE_RERANK_KIND",
-        "SAGE_RERANK_URL",
-        "SAGE_RERANK_MODEL",
-    ] {
+    // #505: the managed path writes an EXPLICIT off, so an inherited launcher value cannot point
+    // the node at a stale endpoint. No endpoint switch is sent.
+    assert_eq!(
+        env_file_value(env_file, "SAGE_RERANK_ENABLED").as_deref(),
+        Some("0"),
+        "the managed path must switch the reranker off explicitly; jack.err:\n{log}"
+    );
+    for key in ["SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL"] {
         assert_eq!(
             env_file_value(env_file, key).as_deref(),
             Some(""),

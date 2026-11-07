@@ -88,9 +88,13 @@
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
-use jack_sage::placement::{self, Inventory, ModelKind, Overrides, Plan as PlacementPlan, Target};
+use jack_sage::placement::{
+    self, Inventory, ModelKind, ModelRequest, Overrides, Plan as PlacementPlan, Target,
+};
 use jack_sage::rerank_server::{
-    HttpRerankProbe, RerankProbe, MANAGED_MODEL, MANAGED_PORT, SIDECAR_LOG,
+    post_reranker_settings, HttpRerankProbe, LocalRerankServer, RerankLocation, RerankProbe,
+    TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT, READY_GRACE,
+    SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -260,6 +264,11 @@ static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// `stop` (kill + wait) the server with the node, and a reaped `Child` cannot become a zombie.
 static EMBED_LOCAL: Mutex<Option<LocalServer>> = Mutex::new(None);
 
+/// Jack's own GPU reranker THIS process started (#505). Like [`EMBED_LOCAL`], only the process
+/// that STARTED the node holds one, so its teardown can `stop` (kill + wait) exactly its own child;
+/// an attacher adopts the URL recorded in the sentinel and never spawns a second server.
+static RERANK_LOCAL: Mutex<Option<LocalRerankServer>> = Mutex::new(None);
+
 /// The one-line judge notice the session prints before the TUI takes the screen. `None` when the
 /// gate is off, the node reports it ON **and its judge answered the health probe**; a gate that
 /// could not be prepared, that the node does not report as on, or whose judge cannot load says so
@@ -385,9 +394,12 @@ fn judge_placement_description(judge_library: Option<&str>) -> String {
 /// The node's own report of its managed reranker
 /// (`GET /v1/dashboard/reranker/setup/status`, `web/reranker_setup_handler.go`).
 ///
-/// `running` is the node's REAL rerank probe of loopback 8082, not a pid: SAGE adopts a sidecar
-/// orphaned by a node restart, so a pid check would be wrong across boots. `managed` says whether a
-/// stored `reranker_managed=1` preference will bring the sidecar back at the next boot.
+/// `running` is the node's real rerank probe of the MANAGED `rerankd` sidecar (`h.Rerankd`), not
+/// a pid: SAGE adopts a sidecar orphaned by a node restart, so a pid check would be wrong across
+/// boots. `url` is that sidecar's URL (empty when it never started; its default is 8082).
+/// `managed` is the stored `reranker_managed` preference — `true` means SAGE brings its CPU
+/// sidecar back at the next boot. This surface says NOTHING about an env-adopted manual endpoint;
+/// [`RerankSettings`] is the effective-config witness (#505 defect 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RerankSetup {
     available: bool,
@@ -418,6 +430,109 @@ impl RerankSetup {
             self.model.clone()
         }
     }
+}
+
+/// The node's **effective** reranker configuration — the surface SAGE's hybrid recall actually
+/// uses (`GET /v1/dashboard/settings/reranker`; SAGE pin `234cfdf7`:
+/// `web/handler_reranker.go:37-60`).
+///
+/// `handleGetReranker` starts from `store.RerankerInfo()` (`internal/store/sqlite.go:201-207`),
+/// which returns the LIVE attached `embedding.HTTPReranker`'s model + URL, then applies any
+/// persisted `reranker_*` preferences on top — the same order the boot path uses
+/// (`cmd/sage-gui/node.go:549-560` env attach, `:589-610` saved-preferences override). That is
+/// exactly the reranker object `SearchHybrid` calls, so it reflects an env-adopted endpoint even
+/// though the MANAGED sidecar never started.
+///
+/// `setup/status` is NOT this surface: it reports the managed `rerankd` process (`running` is a
+/// probe of `h.Rerankd.URL()`) and the stored `reranker_managed` flag
+/// (`web/reranker_setup_handler.go:69-80`), so on a fresh node that adopted `SAGE_RERANK_*` at
+/// boot it says `running=false, url=""` and has no idea what the live reranker is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RerankSettings {
+    enabled: bool,
+    url: String,
+}
+
+impl RerankSettings {
+    /// Whether this is Jack's endpoint. Trailing slashes are not significant; SAGE stores and
+    /// echoes the URL verbatim (`handleSaveReranker` only trims spaces).
+    fn is_endpoint(&self, target: &RerankTarget) -> bool {
+        self.enabled && self.url.trim_end_matches('/') == target.url.trim_end_matches('/')
+    }
+}
+
+/// The endpoint Jack's own reranker serves, handed to the node at spawn (the env triple) and to
+/// the dashboard's manual-save route after boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RerankTarget {
+    /// Base URL, no `/v1/rerank` path (`SAGE_RERANK_URL`).
+    url: String,
+    /// Model label (`SAGE_RERANK_MODEL`).
+    model: String,
+}
+
+impl RerankTarget {
+    fn from_server(server: &LocalRerankServer) -> Self {
+        Self {
+            url: server.url().to_string(),
+            model: server.model().to_string(),
+        }
+    }
+
+    /// The endpoint a just-spawned (not yet ready) engine serves. The URL is final as soon as the
+    /// child is spawned, so the node can be pointed at it without waiting for the model load.
+    fn from_warming(warming: &WarmingRerank) -> Self {
+        Self {
+            url: warming.url().to_string(),
+            model: warming.model().to_string(),
+        }
+    }
+}
+
+/// The reranker this start produced (#505 gap 3).
+///
+/// A warm engine (the common case) is already accepted and goes through the exact pre-async
+/// reconcile/record path. A genuinely cold one is still loading: its URL is handed to the node
+/// now and a background thread finishes readiness, the budget walk, and the node read-back.
+enum PlannedRerank {
+    /// Ready within the session grace: reconcile/record synchronously after the node is up.
+    Ready(LocalRerankServer),
+    /// Still loading: keep the child and finish in the background.
+    Warming(WarmingRerank),
+}
+
+impl PlannedRerank {
+    /// The endpoint handed to the node at spawn (`SAGE_RERANK_URL`/`_MODEL`).
+    fn target(&self) -> RerankTarget {
+        match self {
+            Self::Ready(server) => RerankTarget::from_server(server),
+            Self::Warming(warming) => RerankTarget::from_warming(warming),
+        }
+    }
+
+    /// Stop the child (teardown / a node that never came up).
+    fn stop(self) {
+        match self {
+            Self::Ready(server) => {
+                let _ = server.stop();
+            }
+            Self::Warming(warming) => warming.stop(),
+        }
+    }
+}
+
+/// What the node's own report says about the manual endpoint Jack just configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JackRerankVerdict {
+    /// The node reports the reranker enabled and (from setup status) unmanaged at Jack's URL.
+    Confirmed,
+    /// The manual save was accepted but the report could not confirm it; the server stays up
+    /// because stopping it would create the dead endpoint this work exists to avoid.
+    Unverified,
+    /// The node demonstrably is not using Jack's endpoint: it reports the reranker OFF or still
+    /// managed, or the node-operator save was refused/failed so the stored preference cannot be
+    /// cleared. Stop our server and return to SAGE's managed CPU sidecar.
+    Fallback,
 }
 
 // --- #239 lifecycle: shut the node down on a TERMINATING SIGNAL, not only on a clean exit. ---
@@ -803,6 +918,17 @@ fn client_key_path(home: &Path) -> PathBuf {
     } else {
         companion_key_path(home)
     }
+}
+
+/// The **node-operator** key: `<SAGE_HOME>/agent.key`, the node's own CEREBRUM Root identity.
+///
+/// `POST /v1/dashboard/settings/reranker` accepts only `isCEREBRUMOperatorRequest`, whose
+/// `X-Agent-ID` must equal the node's `NodeOperatorAgentID` (`cmd/sage-gui/node.go`). On the #335
+/// layout the node mints this key itself; Jack only READS it (it never writes the file) to sign
+/// that one route. Jack's companion key is an ordinary agent and is refused 403. On a legacy home
+/// this is the same file Jack already signs with.
+fn node_operator_key_path(home: &Path) -> PathBuf {
+    home.join("agent.key")
 }
 
 /// The first-party companion's home domain in the genesis-only bootstrap (#335). The node grants
@@ -1697,6 +1823,12 @@ pub(crate) fn ensure() -> Result<String, String> {
     // #505: the fit decision this process made (or, for an attacher, recomputed from the same
     // devices). It lives to the end of `ensure` so the judge verdict can name the PLANNED backend.
     let placement_plan: PlacementPlan;
+    // #505: the Jack-owned GPU reranker this process spawned, if the fit granted it a device and
+    // the install record names a launchable engine. A warm engine is already READY; a genuinely
+    // cold one is still WARMING and finishes in a background thread after the node is up, so the
+    // cold load cannot stall session start. `None` falls back to SAGE's managed CPU sidecar (the
+    // shipped behaviour).
+    let mut jack_rerank: Option<PlannedRerank> = None;
     // The EMBEDDER is Jack's: it runs before the node because the node reads the remote/local
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
     // lives in the node's own sentinel file, which does not exist until the node is up.
@@ -1709,13 +1841,24 @@ pub(crate) fn ensure() -> Result<String, String> {
                 sentinel(&home).display()
             ));
         }
-        // #505: enumerate the devices ONCE, then place the models Jack controls by VRAM fit. This
-        // MR covers the judge and the embedder; the reranker is SAGE's managed, CPU-only sidecar
-        // and is deliberately NOT placed here (the GPU-reranker follow-up is in the MR body). The
-        // boot plan includes the embedder because its tier is chosen before the node starts.
+        // #505: enumerate the devices ONCE, then place EVERY local model Jack can launch by VRAM
+        // fit. Engine availability is an input: with no reranker install record there is nothing to
+        // launch, so its request is CPU-only and the plan does not reserve its 392 MiB. The boot
+        // plan includes the embedder because its tier is chosen before the node starts, and the
+        // reranker because its server starts before the node too (the node reads the env triple and
+        // its stored preference at boot).
         let (devices, inventory) = probe_devices(&home);
         let overrides = Overrides::from_env();
-        let boot_requests = [ModelKind::Judge.request(), ModelKind::Embed.request()];
+        let rerank_location = RerankLocation::locate();
+        let rerank_request = ModelRequest {
+            gpu_capable: rerank_location.is_ok(),
+            ..ModelKind::Rerank.request()
+        };
+        let boot_requests = [
+            ModelKind::Judge.request(),
+            ModelKind::Embed.request(),
+            rerank_request,
+        ];
         let boot_plan = placement::plan(&boot_requests, &devices, inventory.clone(), &overrides);
         let embed_record = start_embed(boot_plan.target(ModelKind::Embed));
         embed_up = embed_tier_answered(embed_record.as_ref());
@@ -1735,21 +1878,29 @@ pub(crate) fn ensure() -> Result<String, String> {
                  falls back to the CPU (#452 safety arm)",
             );
         }
-        placement_plan = placement::plan(
-            &[ModelKind::Judge.request()],
-            &devices,
-            inventory,
-            &judge_overrides,
-        );
+        placement_plan = placement::plan(&boot_requests, &devices, inventory, &judge_overrides);
         log_placement(&placement_plan, &boot_plan, embed_record.as_ref());
+        // #505: a server recorded by a PREVIOUS node is stopped before this run starts its own —
+        // its port belongs to a node that is gone, and leaving it alive would be a second server.
+        stop_stale_jack_rerank(&home);
+        jack_rerank = start_planned_rerank(&home, &placement_plan, rerank_location);
+        let rerank_target = jack_rerank.as_ref().map(PlannedRerank::target);
         // #451: the rerank pool cap follows the device tier this run measured (GPU → full ask,
         // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
         let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
         let judge_library = placement_plan.judge_library();
-        if let Err(e) = start_locked(&home, rerank_max_candidates, judge_library) {
-            // The node never came up: do not leave its embedder running unattached.
+        if let Err(e) = start_locked(
+            &home,
+            rerank_max_candidates,
+            judge_library,
+            rerank_target.as_ref(),
+        ) {
+            // The node never came up: do not leave its embedder (or reranker) running unattached.
             if let Some(server) = take_embed_local() {
                 let _ = server.stop();
+            }
+            if let Some(server) = jack_rerank.take() {
+                server.stop();
             }
             return Err(e);
         }
@@ -1771,11 +1922,17 @@ pub(crate) fn ensure() -> Result<String, String> {
             match sentinel_addr(&home) {
                 Some(addr) => match prepare_managed_judge(&addr, &home, judge_library) {
                     Ok(true) => {
-                        if let Err(e) =
-                            restart_node_for_judge(&home, rerank_max_candidates, judge_library)
-                        {
+                        if let Err(e) = restart_node_for_judge(
+                            &home,
+                            rerank_max_candidates,
+                            judge_library,
+                            rerank_target.as_ref(),
+                        ) {
                             if let Some(server) = take_embed_local() {
                                 let _ = server.stop();
+                            }
+                            if let Some(server) = jack_rerank.take() {
+                                server.stop();
                             }
                             return Err(e);
                         }
@@ -1812,8 +1969,16 @@ pub(crate) fn ensure() -> Result<String, String> {
         // starts nothing), but naming the planned backend is what makes `reconcile_judge`'s line
         // true instead of a hardcoded "CPU".
         let (devices, inventory) = probe_devices(&home);
+        let rerank_request = ModelRequest {
+            gpu_capable: RerankLocation::locate().is_ok(),
+            ..ModelKind::Rerank.request()
+        };
         placement_plan = placement::plan(
-            &[ModelKind::Judge.request()],
+            &[
+                ModelKind::Judge.request(),
+                ModelKind::Embed.request(),
+                rerank_request,
+            ],
             &devices,
             inventory,
             &Overrides::from_env(),
@@ -1821,23 +1986,6 @@ pub(crate) fn ensure() -> Result<String, String> {
         for line in placement_plan.debug_lines() {
             placement_debug(&line);
         }
-    }
-    // #436 S1: the RERANKER is SAGE's own managed sidecar (one per device on loopback 8082,
-    // shared with the operator's node). Jack does NOT spawn it. Now that the node is up, Jack asks
-    // its setup routes — status → (install-engine / download) → start — and `start` adopts a
-    // healthy sidecar, so a shared reranker is never double-spawned. `start` also persists
-    // `reranker_managed=1`, and SAGE brings the sidecar back at each boot from then on. Every
-    // later Jack run re-probes it and calls `start` again if it is down: SAGE never restarts a
-    // dead sidecar by itself.
-    // #448: the reranker's status read, the adoption of a running sidecar and the loud report of
-    // what happened are NOT semantic-recall work — they are how the session tells the truth about
-    // the node, so they must not depend on the embed tier (an operator's healthy sidecar is
-    // adopted even on a keyword-only install). Only the long FIRST-TIME downloads are tier-gated:
-    // a keyword-only install has nothing for the reranker to rerank, so the pinned engine and its
-    // model can never be used, and on the darwin bundle that stream is what held a 1 s turn to
-    // its 300 s kill (job 155484).
-    if let Some(addr) = sentinel_addr(&home) {
-        ensure_managed_rerank(&home, &addr, embed_up != Some(false));
     }
     // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
     // the owner just started the node, an attacher joined one — and never infer it from the env
@@ -1848,6 +1996,66 @@ pub(crate) fn ensure() -> Result<String, String> {
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
     ATTACHED_EXISTING.store(already_running, Ordering::SeqCst);
+    // The claim is the start lock's LAST act (#505). Everything below is post-attach reranker
+    // work, and it talks HTTP to the node: `read_rerank_setup` alone holds a status read for
+    // `RERANK_STATUS_TIMEOUT` (2 s) against an unresponsive listener, and a first-time
+    // install/download can take minutes. A SIGKILLed owner runs no `Drop`, so a lock still held
+    // here LEAKS, and the next attacher's `acquire_lock` then waits `LOCK_WAIT` (30 s) and gives
+    // up (`LOCK_STALE` is 120 s) — never recording its own claim. Releasing it here is what makes
+    // the claim independent of the reranker: a cold or absent engine may delay THIS process's
+    // reranker, never the next attacher's claim. Concurrent attachers cannot lose each other's
+    // claims either, because the check-then-attach region above is still fully serialised; the
+    // reranker writers below re-read the sentinel before they insert only their own key.
+    drop(_held);
+    // #505 / #436 S1: whichever reranker this node serves.
+    //
+    // * **Jack's GPU server** — spawned before the node, which was handed the env triple. Its
+    //   readiness and warm budget probe finish OFF the session's critical path in a background
+    //   thread (the measured cold CUDA first answer was 33,979 ms). The stored preference may
+    //   still be managed=1 and override the env; the thread writes the node-operator save and
+    //   VERIFIES it from the node's own report. A node demonstrably on the managed sidecar stops
+    //   the server and falls back, so a 392 MiB idle allocation is not left behind. A server whose
+    //   warm probe exceeds `SAGE_RERANK_TIMEOUT_MS` is never accepted: the thread tries the next
+    //   installed engine and, if none meets it, reuses this loud fallback.
+    // * **Managed CPU sidecar** — the shipped fallback (status → install-engine/download → start).
+    //   An attacher that joined a node serving Jack's endpoint verifies it instead of calling the
+    //   managed routes (which would persist `reranker_managed=1` behind the running node).
+    //
+    // #448: the status read, the adoption of a running sidecar and the loud report are NOT
+    // semantic-recall work — they describe what the node actually serves — so they do not depend
+    // on the embed tier. Only the long FIRST-TIME downloads are tier-gated: a keyword-only install
+    // has nothing for the reranker to rerank, and on the darwin bundle that stream is what held a
+    // 1 s turn to its 300 s kill (job 155484).
+    //
+    // This runs AFTER `register_attacher` and with the start lock RELEASED (above). The reranker
+    // writers re-read the sentinel at write time and insert only their own `rerank` key, so the
+    // provisional `warming: true` record (and the detached finisher that later overwrites it)
+    // cannot mask or replace the `attachers` claim list the next attacher reads.
+    if let Some(addr) = sentinel_addr(&home) {
+        match jack_rerank.take() {
+            // A warm engine finished inside the session grace: the exact pre-async path.
+            Some(PlannedRerank::Ready(server)) => {
+                finish_accepted_rerank(
+                    &home,
+                    &addr,
+                    server,
+                    rerank_budget_ms(),
+                    embed_up != Some(false),
+                );
+            }
+            Some(PlannedRerank::Warming(warming)) => {
+                record_pending_jack_rerank(&home, &warming);
+                let home = home.clone();
+                let budget = rerank_budget_ms();
+                let allow_downloads = embed_up != Some(false);
+                std::thread::spawn(move || {
+                    finish_planned_rerank(home, addr, warming, budget, allow_downloads);
+                });
+            }
+            None if sentinel_rerank_is_jacks(&home) => verify_jack_rerank(&home, &addr),
+            None => ensure_managed_rerank(&home, &addr, embed_up != Some(false)),
+        }
+    }
     Ok(node_url(&home))
 }
 
@@ -1913,8 +2121,11 @@ fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
 /// Deliberately NOT `PATH`: a `llama-server` there is not provably Jack's, and launching it just to
 /// read a device list would break the "no second engine" contract (see
 /// `tests/judge_single_instance.rs`). SAGE's bundled Ollama engine goes first (it is the engine the
-/// judge runs under, and it carries the CUDA backend), then the embedder's own prebuilt engine,
-/// then the install record's GPU engine. [`placement::probe`] takes the first NON-EMPTY list.
+/// judge runs under, and it carries the CUDA backend), then the reranker install record's engines —
+/// its CUDA prebuilt is the only CUDA backend a FRESH home has, before SAGE installs Ollama — and
+/// the embedder's own prebuilt engine last. [`placement::probe`] takes the first NON-EMPTY list, so
+/// the reranker's CUDA engine must come BEFORE the Vulkan embedder or the MX130 enumerates as a
+/// Vulkan device and the over-budget Vulkan engine is chosen (#505 gap 1).
 fn device_probe_bins(home: &Path) -> Vec<PathBuf> {
     let mut bins: Vec<PathBuf> = Vec::new();
     bins.push(
@@ -1928,6 +2139,9 @@ fn device_probe_bins(home: &Path) -> Vec<PathBuf> {
         if !path.as_os_str().is_empty() {
             bins.push(path);
         }
+    }
+    if let Ok(location) = RerankLocation::locate() {
+        bins.extend(location.probe_bins());
     }
     if let Ok(location) = jack_sage::embed_server::ServerLocation::locate() {
         bins.push(location.bin);
@@ -2535,12 +2749,14 @@ fn kill_managed(pid: u64) {
 /// The node's own restart route requires the operator's key, which Jack does not hold; the
 /// process that STARTED the node owns its lifecycle, so it stops the node by the same pid +
 /// start-time identity rule every teardown uses and starts it again. The embedding tier is an
-/// independent server and is deliberately left running, and the reranker is SAGE's managed
-/// sidecar (one per device), so the node restart does not touch it.
+/// independent server and is deliberately left running; so is Jack's own reranker (its endpoint
+/// and `owner: "jack"` record survive the node restart, and the restart carries the same env
+/// triple). SAGE's managed sidecar is untouched either way.
 fn restart_node_for_judge(
     home: &Path,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     if let Some(v) = read_sentinel_json(home) {
         if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
@@ -2551,7 +2767,7 @@ fn restart_node_for_judge(
             }
         }
     }
-    start_locked(home, rerank_max_candidates, judge_library)
+    start_locked(home, rerank_max_candidates, judge_library, rerank)
 }
 
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
@@ -2804,11 +3020,10 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
                 return;
             }
         }
-        // #505 (NOT in this MR): a GPU reranker is a follow-up. SAGE's managed `rerankd` is
-        // CPU-only by design (`internal/rerankd/install.go` pins CPU builds; it spawns llama.cpp
-        // with no `-ngl`), and the only GPU path is SAGE's bring-your-own llama-server. See the
-        // MR body for the exact configuration and its exclusivity hazard. This MR places the
-        // judge and the embedder only; it neither launches a reranker nor stops the managed one.
+        // #505: this is the MANAGED/CPU path only. Jack's own GPU server is started before the
+        // node ([`start_planned_rerank`]) and reconciled through the node-operator settings route,
+        // so it never reaches `setup/start` (which would persist `reranker_managed=1` and displace
+        // it). On a fresh node the env triple therefore wins with no HTTP write at all.
         if let Err(reason) = post_rerank_setup(addr, "start", RERANK_START_TIMEOUT) {
             report_rerank_failure(home, &log_path, &format!("start: {reason}"));
             return;
@@ -2844,21 +3059,20 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
         );
         return;
     }
-    let ready_ms = probe_started.elapsed().as_millis();
+    let cold_ms = probe_started.elapsed().as_millis();
+    // The readiness pair above is the discarded warm-up; this ten-document call is the steady shape
+    // and the ONLY number presented as the budget check (#505).
     let steady_started = Instant::now();
     let steady = probe.rerank_many(&url, &model);
     let steady_ms = steady_started.elapsed().as_millis();
     let budget = rerank_budget_ms();
     let steady_line = match steady {
-        Ok(_) if steady_ms > budget => {
-            format!("10-doc probe {steady_ms} ms EXCEEDS SAGE_RERANK_TIMEOUT_MS={budget}")
-        }
-        Ok(_) => format!("10-doc probe {steady_ms} ms vs SAGE_RERANK_TIMEOUT_MS={budget}"),
-        Err(reason) => format!("10-doc probe failed ({reason})"),
+        Ok(_) => jack_sage::rerank_server::warm_budget_line(steady_ms, budget),
+        Err(reason) => format!("warm 10-doc probe failed ({reason})"),
     };
     let line = format!(
-        "jack: managed reranker at {url} (model {model}) — ready in {ready_ms} ms, {steady_line}; \
-         sidecar log {}",
+        "jack: managed reranker at {url} (model {model}) — cold readiness {cold_ms} ms, \
+         {steady_line}; sidecar log {}",
         log_path.display()
     );
     rerank_line(line.clone());
@@ -2877,6 +3091,562 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
         }),
     );
     record_node_rerank(home, addr);
+}
+
+/// Spawn Jack's own GPU reranker when (and only when) the fit granted it a device and the install
+/// record names a launchable engine.
+///
+/// A CPU/`Unverified` placement is NOT a licence to start a CPU server: the managed sidecar is
+/// SAGE's CPU answer and starting a second one would duplicate a process nobody asked for. A GPU
+/// plan whose first engine cannot even be spawned returns `None`, so the caller falls back to that
+/// managed sidecar instead of leaving a half-started endpoint.
+///
+/// This only SPAWNS. Readiness, the warm budget probe, and the engine walk are [`finish_planned_rerank`]
+/// in a background thread: the measured cold CUDA answer was 33,979 ms, and a slow cold start must
+/// not stall a turn (#505 gap 3).
+fn start_planned_rerank(
+    home: &Path,
+    plan: &PlacementPlan,
+    location: Result<RerankLocation, String>,
+) -> Option<PlannedRerank> {
+    let target = plan.target(ModelKind::Rerank);
+    let log = home.join(JACK_SIDECAR_LOG);
+    match (target, location) {
+        (Target::Gpu, Ok(location)) => {
+            // #505 defect 2: prefer Ollama's bundled engine with its CUDA backend when the fit
+            // placed the reranker on a CUDA device; the record's CUDA prebuilt is the FRESH-home
+            // answer, the record's Vulkan engine the last GPU fallback. The operator's
+            // OLLAMA_LLM_LIBRARY override wins inside `engine_candidates`.
+            let location = location.with_ollama_dir(home);
+            let cuda_variant = plan.rerank_cuda_library();
+            let override_library = plan.runner_library();
+            if let Some(variant) = cuda_variant {
+                jack_provider::debug::log(&format!(
+                    "jack-rerank: CUDA device placed the reranker; engine preference {} -> \
+                     record cuda -> Vulkan -> CPU (override {})",
+                    variant,
+                    override_library.unwrap_or("none")
+                ));
+            }
+            match WarmingRerank::spawn_first(
+                &location,
+                EmbedTier::Gpu,
+                cuda_variant,
+                override_library,
+                &log,
+            ) {
+                Ok(warming) => {
+                    let launched = warming.engine();
+                    let port = warming.port();
+                    let budget_ms = rerank_budget_ms();
+                    let budget = Duration::from_millis(budget_ms.min(u128::from(u64::MAX)) as u64);
+                    match warming.try_finish_within(&HttpRerankProbe, budget, READY_GRACE, |note| {
+                        jack_provider::debug::log(&format!("jack-rerank: {note}"));
+                    }) {
+                        TryFinish::Ready(Ok(server)) => {
+                            jack_provider::debug::log(&format!(
+                                "jack-rerank: engine {launched} on dynamic port {port} answered \
+                                 within the {READY_GRACE:?} session grace ({})",
+                                server.report()
+                            ));
+                            Some(PlannedRerank::Ready(server))
+                        }
+                        TryFinish::Ready(Err(reason)) => {
+                            report_jack_rerank_failure(
+                                home,
+                                &format!("the GPU reranker did not become ready: {reason}"),
+                            );
+                            None
+                        }
+                        TryFinish::Warming(warming) => {
+                            rerank_line(format!(
+                                "jack: GPU reranker [engine {launched}] is still loading on port \
+                                 {port} after {READY_GRACE:?} — session start is not blocked; \
+                                 readiness and the warm budget probe continue in the background \
+                                 (log {})",
+                                warming.log().display()
+                            ));
+                            Some(PlannedRerank::Warming(warming))
+                        }
+                    }
+                }
+                Err(reason) => {
+                    report_jack_rerank_failure(
+                        home,
+                        &format!("the GPU reranker could not be launched: {reason}"),
+                    );
+                    None
+                }
+            }
+        }
+        (Target::Gpu, Err(reason)) => {
+            report_jack_rerank_failure(home, &reason);
+            None
+        }
+        (Target::Cpu | Target::Unverified, location) => {
+            // The ordinary CPU fallback. Say it when a GPU engine EXISTS (an operator with a
+            // launchable reranker will wonder why it is idle); an install without the record is
+            // the shipped managed path and gets a debug line only.
+            let reason = plan
+                .placement(ModelKind::Rerank)
+                .map(|p| p.reason.clone())
+                .unwrap_or_else(|| "the plan did not place the reranker".to_string());
+            if location.is_ok() {
+                rerank_line(format!(
+                    "jack: Jack's GPU reranker was not started ({reason}) — SAGE's managed CPU \
+                     sidecar is used instead"
+                ));
+            }
+            jack_provider::debug::log(&format!(
+                "jack-rerank: GPU reranker not started: effective={} — {reason}",
+                target.as_str()
+            ));
+            None
+        }
+    }
+}
+
+/// Finish a Jack-owned reranker start OFF the session's critical path (#505 gap 3).
+///
+/// Runs in a background thread spawned after the node is up and its sentinel is written. It waits
+/// for the engine's first real answer, measures the warm ten-document probe, walks the installed
+/// engines while that probe exceeds `SAGE_RERANK_TIMEOUT_MS`, then points the node at the winning
+/// endpoint. The common path changes nothing in the node: the env triple already names the first
+/// engine, and a fresh-node confirmation is a read. Only when a LATER engine replaced a rejected
+/// first one does this path need the node-operator save (the supported hot-swap). If no engine
+/// meets the budget, every child is stopped and the existing loud managed-sidecar fallback runs.
+fn finish_planned_rerank(
+    home: PathBuf,
+    addr: String,
+    warming: WarmingRerank,
+    budget_ms: u128,
+    allow_downloads: bool,
+) {
+    let budget = Duration::from_millis(budget_ms.min(u128::from(u64::MAX)) as u64);
+    let probe = HttpRerankProbe;
+    let outcome = warming.finish_best(&probe, STARTUP_TIMEOUT, budget, |note| {
+        jack_provider::debug::log(&format!("jack-rerank: {note}"));
+    });
+    // A teardown that began while the engine was loading must not restart a managed sidecar or
+    // write a sentinel for a node that is already being stopped.
+    if !ATTACHED.load(Ordering::SeqCst) {
+        if let Ok(server) = outcome {
+            let _ = server.stop();
+        }
+        return;
+    }
+    match outcome {
+        Ok(server) => finish_accepted_rerank(&home, &addr, server, budget_ms, allow_downloads),
+        Err(reason) => {
+            report_jack_rerank_failure(&home, &reason);
+            ensure_managed_rerank(&home, &addr, allow_downloads);
+        }
+    }
+}
+
+/// Point the node at the accepted engine and record it. The node's own effective configuration is
+/// still the witness; a Fallback stops the server and reuses the managed sidecar path.
+fn finish_accepted_rerank(
+    home: &Path,
+    addr: &str,
+    mut server: LocalRerankServer,
+    budget_ms: u128,
+    allow_downloads: bool,
+) {
+    let target = RerankTarget::from_server(&server);
+    let verdict = reconcile_jack_rerank(home, addr, &target);
+    // A 2 GB card can hold the managed sidecar and Jack's server together only transiently; if
+    // Jack's child OOMed during the node boot, its endpoint is dead NOW. Treat that as a fallback
+    // rather than recording a server the node cannot reach.
+    let exited = server.exited();
+    if let Some(status) = exited.as_ref() {
+        report_jack_reconcile(
+            home,
+            &format!("Jack's reranker exited during the node boot ({status})"),
+        );
+    }
+    match verdict {
+        JackRerankVerdict::Confirmed | JackRerankVerdict::Unverified if exited.is_none() => {
+            record_jack_rerank(home, &server, verdict == JackRerankVerdict::Confirmed);
+            let rejected = if server.rejected().is_empty() {
+                String::new()
+            } else {
+                format!("; rejected {}", server.rejected().join("; "))
+            };
+            let line = format!(
+                "jack: GPU reranker (model {}) on dynamic port {} [engine {}, tier {}] — {}; \
+                 {}{}; log {}",
+                server.model(),
+                server.port(),
+                server.engine(),
+                server.tier(),
+                server.report(),
+                jack_sage::rerank_server::warm_budget_line(server.warm().as_millis(), budget_ms),
+                rejected,
+                server.log().display()
+            );
+            rerank_line(line.clone());
+            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            if let Ok(mut slot) = RERANK_LOCAL.lock() {
+                *slot = Some(server);
+            }
+        }
+        _ => {
+            let _ = server.stop();
+            if ATTACHED.load(Ordering::SeqCst) {
+                ensure_managed_rerank(home, addr, allow_downloads);
+            }
+        }
+    }
+}
+
+/// Report Jack's GPU reranker as not serving and that recall keeps RRF ordering until the managed
+/// fallback answers. A fallback that says nothing is the silent-dead-endpoint defect this work is
+/// about, so every arm of [`start_planned_rerank`] funnels here.
+fn report_jack_rerank_failure(home: &Path, reason: &str) {
+    let line = format!(
+        "jack: Jack's GPU reranker is not serving — falling back to SAGE's managed CPU sidecar; \
+         recall keeps RRF ordering if that also fails: {reason} (sidecar log {})",
+        home.join(JACK_SIDECAR_LOG).display()
+    );
+    rerank_line(line.clone());
+    jack_provider::debug::log(&format!("jack-rerank: {line}"));
+    set_rerank_notice(Some(format!(
+        "Jack: the GPU reranker did not start — using SAGE's managed CPU sidecar ({reason})"
+    )));
+}
+
+/// Hand the node the endpoint Jack's server serves. `None` writes the explicit OFF switch so an
+/// inherited launcher value (`SAGE_RERANK_ENABLED=1` + a stale URL) cannot point the node at an
+/// endpoint nothing serves; a stored `reranker_managed=1` preference still wins and starts SAGE's
+/// managed sidecar, which is the fallback we want.
+fn apply_rerank_env(cmd: &mut Command, target: Option<&RerankTarget>) {
+    match target {
+        Some(target) => {
+            cmd.env("SAGE_RERANK_ENABLED", "1")
+                .env("SAGE_RERANK_KIND", jack_sage::rerank_server::KIND_LLAMACPP)
+                .env("SAGE_RERANK_URL", &target.url)
+                .env("SAGE_RERANK_MODEL", &target.model);
+        }
+        None => {
+            cmd.env("SAGE_RERANK_ENABLED", "0")
+                .env_remove("SAGE_RERANK_KIND")
+                .env_remove("SAGE_RERANK_URL")
+                .env_remove("SAGE_RERANK_MODEL");
+        }
+    }
+}
+
+/// Does the node sentinel say this node serves a reranker Jack owns?
+fn sentinel_rerank_is_jacks(home: &Path) -> bool {
+    read_sentinel_json(home)
+        .as_ref()
+        .and_then(|v| v.get(RERANK_KEY))
+        .and_then(|r| r.get("owner"))
+        .and_then(serde_json::Value::as_str)
+        == Some("jack")
+}
+
+/// Record what Jack's server is (not a claim that the node uses it — [`reconcile_jack_rerank`]
+/// carries the node's own read-back separately).
+fn record_jack_rerank(home: &Path, server: &LocalRerankServer, verified: bool) {
+    let pid = server.pid().map(u64::from);
+    write_rerank_value(
+        home,
+        serde_json::json!({
+            "tier": server.tier(),
+            "engine": server.engine(),
+            "owner": "jack",
+            "url": server.url(),
+            "port": server.port(),
+            "model": server.model(),
+            "pid": pid,
+            "starttime": pid.and_then(proc_starttime),
+            "managed": false,
+            "running": true,
+            "verified": verified,
+            "report": server.report(),
+            "log": server.log().display().to_string(),
+        }),
+    );
+}
+
+/// Record a just-spawned engine as Jack's, marked WARMING. Written before the background finisher
+/// so an attacher that joins while the model loads does not race into the managed-sidecar fallback
+/// (which would persist `reranker_managed=1` behind a running node). The finisher overwrites this
+/// with the measured record, or with `tier: none` if the placement fails.
+fn record_pending_jack_rerank(home: &Path, warming: &WarmingRerank) {
+    let pid = warming.pid().map(u64::from);
+    write_rerank_value(
+        home,
+        serde_json::json!({
+            "tier": warming.tier(),
+            "engine": warming.engine(),
+            "owner": "jack",
+            "url": warming.url(),
+            "port": warming.port(),
+            "model": warming.model(),
+            "pid": pid,
+            "starttime": pid.and_then(proc_starttime),
+            "managed": false,
+            "running": false,
+            "warming": true,
+            "verified": false,
+            "report": "warming — readiness and the warm budget probe run in the background",
+            "log": warming.log().display().to_string(),
+        }),
+    );
+}
+
+/// Did the node's own reports confirm it serves Jack's endpoint?
+///
+/// The authoritative witness is the node's **effective** reranker configuration
+/// ([`read_rerank_settings`]): the live attached reranker with persisted preferences applied, i.e.
+/// the object SAGE's hybrid recall actually calls. On a fresh node SAGE adopts the `SAGE_RERANK_*`
+/// env at boot (`cmd/sage-gui/node.go` `ResolveRerankerConfig` → `SetReranker`), so the settings
+/// route already names our URL and no write is needed. `setup/status` is deliberately NOT used:
+/// it describes only the MANAGED `rerankd` sidecar and reports `running=false, url=""` on that
+/// same node (`web/reranker_setup_handler.go`), which is the false negative this check fixes.
+///
+/// `/v1/dashboard/health` remains the fallback for a build without the settings route. It reports
+/// `embedder.reranker {enabled, model}` from the same live store state and Jack's model label is
+/// distinct from SAGE's managed display name, so `enabled` with our label is evidence the env was
+/// adopted — weaker than the URL match (no URL on the public route), never the first witness.
+fn jack_rerank_confirmed(addr: &str, target: &RerankTarget) -> bool {
+    if let Ok(settings) = read_rerank_settings(addr) {
+        return settings.is_endpoint(target);
+    }
+    matches!(
+        read_node_rerank(addr),
+        NodeRerankRead::Reported(node) if node.enabled && node.model == target.model
+    )
+}
+
+/// Point the node at Jack's endpoint as the **manual/unmanaged** reranker and verify it.
+///
+/// On a FRESH node nothing needs writing: only `POST …/setup/start` writes
+/// `reranker_managed=1`, so the unmanaged path must never call it and the env triple wins. This
+/// function is entered only when the node's own report does NOT already confirm the unmanaged
+/// endpoint, i.e. an EXISTING stored preference overrides the environment.
+///
+/// The dashboard settings route is the supported headless clear: it probes the URL, writes
+/// `reranker_managed=0` and stops the managed sidecar. Its check is `isCEREBRUMOperatorRequest`,
+/// so the POST is signed with the node's own `NodeOperatorAgentID` (the CEREBRUM Root key at
+/// `<SAGE_HOME>/agent.key`), never with Jack's companion key. The verdict is always the node's own
+/// report, never "we posted it", and a refused/failed save stops Jack's server (`Fallback`) so no
+/// dead endpoint is left behind.
+fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> JackRerankVerdict {
+    if jack_rerank_confirmed(addr, target) {
+        rerank_line(format!(
+            "Jack: the node reports Jack's reranker enabled (model {}) at {} — verified",
+            target.model, target.url
+        ));
+        return JackRerankVerdict::Confirmed;
+    }
+    rerank_line(format!(
+        "Jack: the node's effective reranker settings do not name Jack's endpoint at {} — a stored \
+         preference overrides SAGE_RERANK_*; writing the node-operator save",
+        target.url
+    ));
+    // The route's check is `isCEREBRUMOperatorRequest`: X-Agent-ID must be the node's own
+    // `NodeOperatorAgentID`, i.e. the CEREBRUM Root key at `<SAGE_HOME>/agent.key`. Jack's
+    // COMPANION key (`agents/jack/agent.key`) is an ordinary agent and is refused 403, so signing
+    // with it is never a fallback: that would fake an identity the node demonstrably rejects.
+    let key = node_operator_key_path(home);
+    if !key.is_file() {
+        report_jack_reconcile(
+            home,
+            &format!(
+                "the node's operator key is absent at {} — Jack holds its companion identity \
+                 (agents/jack/agent.key), which isCEREBRUMOperatorRequest rejects; refusing to \
+                 fake an operator save",
+                key.display()
+            ),
+        );
+        return JackRerankVerdict::Fallback;
+    }
+    match post_reranker_settings(
+        addr,
+        &key,
+        true,
+        Some((target.url.as_str(), target.model.as_str())),
+        RERANK_PROBE_TIMEOUT,
+    ) {
+        Ok((status, _)) if (200..300).contains(&status) => {}
+        Ok((status, body)) => {
+            report_jack_reconcile(
+                home,
+                &format!(
+                    "the node-operator save was refused (HTTP {status}{}) — stopping Jack's \
+                     server and returning to the managed sidecar",
+                    if body.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", body.trim())
+                    }
+                ),
+            );
+            return JackRerankVerdict::Fallback;
+        }
+        Err(reason) => {
+            report_jack_reconcile(
+                home,
+                &format!(
+                    "the node-operator save could not be sent ({reason}) — stopping Jack's server \
+                     and returning to the managed sidecar"
+                ),
+            );
+            return JackRerankVerdict::Fallback;
+        }
+    }
+    if jack_rerank_confirmed(addr, target) {
+        rerank_line(format!(
+            "Jack: cleared the stored managed preference; the node reports Jack's reranker \
+             enabled at {}",
+            target.url
+        ));
+        return JackRerankVerdict::Confirmed;
+    }
+    // Diagnose the disagreement so the fallback decision is argued from a report, not a guess.
+    // The effective settings are the surface the save is supposed to change, so a still-stale URL
+    // or an OFF reranker here is a demonstrated fallback, not an ambiguous read.
+    if let Ok(settings) = read_rerank_settings(addr) {
+        if !settings.enabled {
+            report_jack_reconcile(
+                home,
+                "the node's effective settings report the reranker OFF after the manual save — \
+                 stopping Jack's server and returning to the managed sidecar",
+            );
+            return JackRerankVerdict::Fallback;
+        }
+        if !settings.is_endpoint(target) {
+            report_jack_reconcile(
+                home,
+                &format!(
+                    "the node's effective settings still name {} after the manual save — \
+                     stopping Jack's server and returning to the managed sidecar",
+                    if settings.url.trim().is_empty() {
+                        "(no endpoint)".to_string()
+                    } else {
+                        settings.url.clone()
+                    }
+                ),
+            );
+            return JackRerankVerdict::Fallback;
+        }
+    }
+    let setup = read_rerank_setup(addr).ok();
+    match read_node_rerank(addr) {
+        NodeRerankRead::Reported(node) if !node.enabled => {
+            report_jack_reconcile(
+                home,
+                "the node reports the reranker OFF after the manual save — stopping Jack's server \
+                 and returning to the managed sidecar",
+            );
+            JackRerankVerdict::Fallback
+        }
+        NodeRerankRead::Reported(_) if setup.as_ref().is_some_and(|s| s.managed) => {
+            report_jack_reconcile(
+                home,
+                "the node still reports a MANAGED reranker after the manual save — stopping \
+                 Jack's server and returning to the managed sidecar",
+            );
+            JackRerankVerdict::Fallback
+        }
+        _ => {
+            report_jack_reconcile(
+                home,
+                "the node's report could not confirm the manual endpoint; leaving Jack's server \
+                 up (stopping it could create the dead endpoint this work avoids)",
+            );
+            JackRerankVerdict::Unverified
+        }
+    }
+}
+
+/// The loud line for a manual-save outcome that is not a silent success.
+fn report_jack_reconcile(home: &Path, reason: &str) {
+    let line = format!(
+        "jack: could not confirm Jack's GPU reranker — {reason} (sidecar log {})",
+        home.join(JACK_SIDECAR_LOG).display()
+    );
+    rerank_line(line.clone());
+    jack_provider::debug::log(&format!("jack-rerank: {line}"));
+    set_rerank_notice(Some(format!(
+        "Jack: the GPU reranker is not confirmed — recall may keep RRF ordering ({reason})"
+    )));
+    write_rerank_node_note(home, &line);
+}
+
+/// An attacher joined a node whose sentinel says it serves Jack's reranker. It must not spawn a
+/// second server; it probes the recorded endpoint and reports the truth loudly either way.
+fn verify_jack_rerank(home: &Path, addr: &str) {
+    let Some(record) = read_sentinel_json(home)
+        .as_ref()
+        .and_then(|v| v.get(RERANK_KEY))
+        .cloned()
+    else {
+        return;
+    };
+    let url = record
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let model = record
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(MANAGED_MODEL);
+    let pid = record.get("pid").and_then(serde_json::Value::as_u64);
+    let starttime = record.get("starttime").and_then(serde_json::Value::as_u64);
+    if pid.is_some_and(|pid| !process_matches(pid, starttime)) {
+        let line = format!(
+            "jack: the recorded Jack reranker (pid {}) is gone — recall keeps RRF ordering; the \
+             next node start replaces it. Log {}",
+            pid.unwrap_or(0),
+            home.join(JACK_SIDECAR_LOG).display()
+        );
+        rerank_line(line.clone());
+        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+        set_rerank_notice(Some(
+            "Jack: the recorded GPU reranker is not running — recall keeps RRF ordering"
+                .to_string(),
+        ));
+        write_rerank_node_note(home, &line);
+        return;
+    }
+    match HttpRerankProbe.rerank(url, model) {
+        Ok(_) => {
+            let line = format!("Jack: adopted Jack's reranker at {url} (model {model})");
+            rerank_line(line.clone());
+            write_rerank_node_note(home, &line);
+        }
+        Err(reason) => {
+            let line = format!(
+                "jack: Jack's recorded reranker at {url} did not answer: {reason} — recall keeps \
+                 RRF ordering (log {})",
+                home.join(JACK_SIDECAR_LOG).display()
+            );
+            rerank_line(line.clone());
+            jack_provider::debug::log(&format!("jack-rerank: {line}"));
+            set_rerank_notice(Some(format!(
+                "Jack: the GPU reranker at {url} is not answering — recall keeps RRF ordering"
+            )));
+            write_rerank_node_note(home, &line);
+        }
+    }
+    record_node_rerank(home, addr);
+}
+
+/// Stop a Jack-owned reranker recorded by a PREVIOUS node before this run starts its own.
+fn stop_stale_jack_rerank(home: &Path) {
+    if let Some(v) = read_sentinel_json(home) {
+        stop_rerank_locked(&v);
+    }
+}
+
+/// Take (if any) the reranker child THIS process started.
+fn take_rerank_local() -> Option<LocalRerankServer> {
+    RERANK_LOCAL.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Remember the judge notice for the session's pre-screen print, replacing any earlier one.
@@ -3147,6 +3917,38 @@ fn parse_rerank_setup(body: &[u8]) -> Result<RerankSetup, String> {
             .get("managed")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+    })
+}
+
+/// Read the node's EFFECTIVE reranker configuration (`GET /v1/dashboard/settings/reranker`).
+///
+/// This is the confirmation surface, not `setup/status`: the route reports the live attached
+/// reranker (`store.RerankerInfo()` → `embedding.HTTPReranker.Model()/URL()`) with persisted
+/// preferences applied — the exact object hybrid recall reorders with — so an env-adopted node
+/// answers with our `SAGE_RERANK_URL` even though its managed sidecar never ran.
+///
+/// The route is in the dashboard's authenticated group but is NOT operator-gated
+/// (`web/handler.go` registers it without `cerebrumOperatorGate`), so the same-origin loopback
+/// shape `http_request_operator` already uses for `setup/status` is sufficient when encryption is
+/// off. A non-200 is a named reason, never "unconfirmed by assumption".
+fn read_rerank_settings(addr: &str) -> Result<RerankSettings, String> {
+    let (status, body) =
+        http_request_operator(addr, "GET", SETTINGS_PATH, &[], RERANK_STATUS_TIMEOUT)?;
+    if status != 200 {
+        return Err(operator_refusal(status, "the node's reranker settings"));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("the node's reranker settings were not JSON: {e}"))?;
+    Ok(RerankSettings {
+        enabled: v
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        url: v
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -3721,9 +4523,10 @@ fn stop_locked(home: &Path, v: &serde_json::Value) {
         }
     }
     stop_embed_locked(v);
-    // The RERANKER is SAGE's managed sidecar on 8082, shared with the operator's node. Stopping
-    // this node must not take a sidecar another node (or a later boot) is using: SAGE owns its
-    // lifecycle and re-adopts it on the next start.
+    // #505: Jack's OWN GPU reranker is reaped with this node. SAGE's managed sidecar is still
+    // untouchable: it lives on 8082, is shared with the operator's node, and `owner` is what tells
+    // the two apart.
+    stop_rerank_locked(v);
     // #436 S3 route (a): the judge and its Ollama are SAGE's, shared per device with the
     // operator's own node. Jack never stops them; SAGE owns their lifecycle and probes/restarts
     // the managed runtime itself.
@@ -3746,6 +4549,32 @@ fn stop_embed_locked(v: &serde_json::Value) {
         return;
     }
     match take_embed_local().filter(|s| u64::from(s.pid().unwrap_or(0)) == pid) {
+        Some(server) => {
+            let _ = server.stop();
+        }
+        None => stop_pid(pid, None),
+    }
+}
+
+/// Stop Jack's OWN reranker recorded in `v` (#505), under the same pid + start-time rule.
+///
+/// Only a record whose `owner` is `"jack"` is touched. SAGE's managed sidecar (loopback 8082,
+/// shared with the operator's node) has no such record and must never be signalled here.
+fn stop_rerank_locked(v: &serde_json::Value) {
+    let Some(rerank) = v.get(RERANK_KEY) else {
+        return;
+    };
+    if rerank.get("owner").and_then(serde_json::Value::as_str) != Some("jack") {
+        return;
+    }
+    let Some(pid) = rerank.get("pid").and_then(serde_json::Value::as_u64) else {
+        return;
+    };
+    let starttime = rerank.get("starttime").and_then(serde_json::Value::as_u64);
+    if !process_matches(pid, starttime) {
+        return;
+    }
+    match take_rerank_local().filter(|s| u64::from(s.pid().unwrap_or(0)) == pid) {
         Some(server) => {
             let _ = server.stop();
         }
@@ -3927,6 +4756,7 @@ fn start_locked(
     home: &Path,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
         format!(
@@ -3942,7 +4772,14 @@ fn start_locked(
     for _ in 0..START_ATTEMPTS {
         let ports = select_ports()?;
         tried = ports.describe();
-        match spawn_and_wait(home, &bin, ports, rerank_max_candidates, judge_library) {
+        match spawn_and_wait(
+            home,
+            &bin,
+            ports,
+            rerank_max_candidates,
+            judge_library,
+            rerank,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
@@ -4046,6 +4883,7 @@ fn spawn_command(
     ports: NodePorts,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    rerank: Option<&RerankTarget>,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("serve")
@@ -4070,12 +4908,14 @@ fn spawn_command(
     if std::env::var_os(RERANK_MAX_CANDIDATES_ENV).is_none() {
         cmd.env(RERANK_MAX_CANDIDATES_ENV, rerank_max_candidates.to_string());
     }
-    // #436 S1: no OTHER `SAGE_RERANK_*` is set. The reranker itself is SAGE's managed sidecar;
-    // Jack starts it through the node's setup routes after boot (which persist
-    // `reranker_managed=1`), and a stored preference then governs every later boot. Forcing an
-    // endpoint/enable switch here would mask that managed state — and could point the node at an
-    // endpoint nothing serves. `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement
-    // switch: it cannot start, stop, or redirect the sidecar.
+    // #505 / #436 S1: the reranker endpoint. With Jack's GPU server running, the node is told the
+    // env triple; without one it gets an explicit OFF so an inherited launcher value cannot point
+    // it at a stale URL. On a FRESH node the env triple wins outright: nothing writes
+    // `reranker_managed=1` except `POST …/setup/start`, which the unmanaged path never calls. An
+    // EXISTING stored preference overrides the env, so the node-operator save (signed with the
+    // node's own Root key) clears it after boot, and the node's report decides the outcome.
+    // `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement switch.
+    apply_rerank_env(&mut cmd, rerank);
     // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
     // its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never places its key there), and this
     // enrols Jack's separate companion key as an ordinary Member with an owned home domain in one
@@ -4166,12 +5006,20 @@ fn spawn_and_wait(
     ports: NodePorts,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
-    let mut node_cmd = spawn_command(bin, home, ports, rerank_max_candidates, judge_library);
+    let mut node_cmd = spawn_command(
+        bin,
+        home,
+        ports,
+        rerank_max_candidates,
+        judge_library,
+        rerank,
+    );
     node_cmd.stdin(Stdio::null());
     // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
     // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
@@ -4311,6 +5159,8 @@ fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Test-only: production reaches the label through `LocalRerankServer::model()`.
+    use jack_sage::rerank_server::JACK_MODEL;
 
     #[test]
     fn jack_node_fallback_address_is_its_own_port() {
@@ -4561,6 +5411,7 @@ mod tests {
             ports,
             RERANK_MAX_CANDIDATES_CPU,
             None,
+            None,
         );
         let has = cmd
             .get_envs()
@@ -4640,26 +5491,56 @@ mod tests {
         );
     }
 
+    /// With no Jack-owned GPU reranker the node gets an EXPLICIT OFF, not a silent absence: an
+    /// inherited launcher value (`SAGE_RERANK_ENABLED=1` + a stale URL) must not point the node at
+    /// an endpoint nothing serves. A stored `reranker_managed=1` still wins and starts SAGE's
+    /// managed sidecar, which is the intended CPU fallback.
     #[test]
-    fn spawned_node_sets_no_rerank_environment() {
-        let cmd = spawn_command(
-            Path::new("/nonexistent/sage-gui"),
-            Path::new("/tmp/sage-home"),
-            test_ports(),
-            RERANK_MAX_CANDIDATES_CPU,
-            None,
+    fn the_managed_fallback_spawns_the_node_with_the_reranker_off() {
+        let mut cmd = Command::new("/nonexistent/sage-gui");
+        cmd.env("SAGE_RERANK_ENABLED", "1")
+            .env("SAGE_RERANK_KIND", "llamacpp")
+            .env("SAGE_RERANK_URL", "http://127.0.0.1:9999")
+            .env("SAGE_RERANK_MODEL", "stale");
+        apply_rerank_env(&mut cmd, None);
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_ENABLED").as_deref(),
+            Some(std::ffi::OsStr::new("0"))
         );
-        for key in [
-            "SAGE_RERANK_ENABLED",
-            "SAGE_RERANK_KIND",
-            "SAGE_RERANK_URL",
-            "SAGE_RERANK_MODEL",
-        ] {
+        for key in ["SAGE_RERANK_KIND", "SAGE_RERANK_URL", "SAGE_RERANK_MODEL"] {
             assert!(
                 env_of(&cmd, key).is_none(),
-                "{key} must be left to SAGE's managed preference"
+                "{key} must be removed, not inherited"
             );
         }
+    }
+
+    /// With Jack's GPU server running, the node gets the full endpoint triple the reranker tier
+    /// reads at boot, so its first recall can be reranked rather than falling back silently.
+    #[test]
+    fn the_gpu_endpoint_spawns_the_node_with_the_full_rerank_triple() {
+        let target = RerankTarget {
+            url: "http://127.0.0.1:9501".to_string(),
+            model: JACK_MODEL.to_string(),
+        };
+        let mut cmd = Command::new("/nonexistent/sage-gui");
+        apply_rerank_env(&mut cmd, Some(&target));
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_ENABLED").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_KIND").as_deref(),
+            Some(std::ffi::OsStr::new("llamacpp"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_URL").as_deref(),
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9501"))
+        );
+        assert_eq!(
+            env_of(&cmd, "SAGE_RERANK_MODEL").as_deref(),
+            Some(std::ffi::OsStr::new(JACK_MODEL))
+        );
     }
 
     /// #451: the device-aware `SAGE_RERANK_MAX_CANDIDATES` cap is the ONE size knob Jack sets.
@@ -4694,6 +5575,7 @@ mod tests {
             Path::new("/tmp/sage-home"),
             test_ports(),
             RERANK_MAX_CANDIDATES_GPU,
+            None,
             None,
         );
         let entries: Vec<_> = cmd
@@ -4827,6 +5709,7 @@ mod tests {
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
             None,
+            None,
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").as_deref(),
@@ -4895,6 +5778,7 @@ mod tests {
             &home,
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
+            None,
             None,
         );
         assert!(
@@ -5531,5 +6415,463 @@ mod tests {
             into_object(serde_json::json!({ "pid": 7 })).get("pid"),
             Some(&serde_json::json!(7))
         );
+    }
+
+    /// #505: the reranker is placed by the same fit, but engine availability is the caller's
+    /// input. No record means no GPU claim; an unprobeable inventory means `Unverified`, which the
+    /// runtime must not turn into a Jack server start.
+    #[test]
+    fn the_reranker_joins_the_plan_only_when_an_engine_is_launchable() {
+        use jack_sage::placement::{Backend, GpuDevice};
+        let devices = [GpuDevice {
+            index: 0,
+            name: "test-gpu".to_string(),
+            backend: Backend::Cuda,
+            total_mib: 2048,
+            free_mib: 2048,
+            compute: Some((5, 0)),
+        }];
+        let launchable = ModelRequest {
+            gpu_capable: true,
+            ..ModelKind::Rerank.request()
+        };
+        let no_engine = ModelRequest {
+            gpu_capable: false,
+            ..ModelKind::Rerank.request()
+        };
+        let gpu = placement::plan(
+            std::slice::from_ref(&launchable),
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(gpu.target(ModelKind::Rerank), Target::Gpu);
+        let cpu = placement::plan(
+            std::slice::from_ref(&no_engine),
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(cpu.target(ModelKind::Rerank), Target::Cpu);
+        let unknown = placement::plan(
+            &[launchable],
+            &[],
+            Inventory::Unavailable,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            unknown.target(ModelKind::Rerank),
+            Target::Unverified,
+            "no inventory is not a licence to launch a Jack reranker"
+        );
+    }
+
+    /// The runtime's start decision: only a GPU plan AND a launchable record starts Jack's server.
+    /// A CPU plan with a record present is still refused (SAGE's managed CPU sidecar owns that
+    /// shape); a GPU plan with no record is refused loudly by `start_planned_rerank`.
+    #[test]
+    fn a_cpu_plan_or_a_missing_engine_never_starts_jacks_reranker() {
+        use jack_sage::placement::{Backend, GpuDevice};
+        let devices = [GpuDevice {
+            index: 0,
+            name: "test-gpu".to_string(),
+            backend: Backend::Cuda,
+            total_mib: 2048,
+            free_mib: 2048,
+            compute: Some((5, 0)),
+        }];
+        let home = temp_home("rerank-start-decision");
+        let cpu_plan = placement::plan(
+            &[ModelRequest {
+                gpu_capable: false,
+                ..ModelKind::Rerank.request()
+            }],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let location = RerankLocation::new("/nonexistent/llama-server", "/nonexistent/bge.gguf");
+        assert!(
+            start_planned_rerank(&home, &cpu_plan, Ok(location.clone())).is_none(),
+            "a CPU placement must use SAGE's managed sidecar, not a second Jack server"
+        );
+        let gpu_plan = placement::plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert!(
+            start_planned_rerank(&home, &gpu_plan, Err("no local reranker record".into()))
+                .is_none(),
+            "a GPU placement without an engine must not start anything"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn rerank_target() -> RerankTarget {
+        RerankTarget {
+            url: "http://127.0.0.1:9501".to_string(),
+            model: JACK_MODEL.to_string(),
+        }
+    }
+
+    /// The node-operator save is the write; the node's own report is the witness. The stub starts
+    /// MANAGED and accepts the settings call ONLY when X-Agent-Id is the node's operator id (the
+    /// Root key at `<home>/agent.key`) with the four signature headers. The home also carries a
+    /// companion key to prove the save is not signed with the ordinary agent identity.
+    #[test]
+    fn the_operator_save_clears_the_managed_pref_and_the_nodes_report_confirms_it() {
+        let target = rerank_target();
+        let home = temp_home("rerank-reconcile");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
+        std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, enabled, requests) =
+            rerank_node_stub(&target, true, Some(operator.clone()), false, false);
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Confirmed
+        );
+        assert!(enabled.load(Ordering::SeqCst), "the operator save applied");
+        let requests = requests.lock().unwrap();
+        let save = requests
+            .iter()
+            .find(|line| line.starts_with("settings "))
+            .expect("the settings save was posted");
+        assert!(
+            save.contains(&format!("agent={operator}")),
+            "the save must be signed by the node operator, not the companion: {save}"
+        );
+        assert!(save.contains("signed=true"), "{save}");
+        let companion = id_of(&[4u8; 32]);
+        assert!(!save.contains(&companion), "{save}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #505 defect 1: a FRESH node adopted `SAGE_RERANK_*` at boot, so its `setup/status` is
+    /// stale/empty (`running=false, url=""`, the managed sidecar never started) while the
+    /// EFFECTIVE settings route already names our endpoint. The old check read only the stale
+    /// status and fired a needless node-operator save; the effective surface must win and the
+    /// save must not be posted at all.
+    #[test]
+    fn a_fresh_env_adopted_node_confirms_from_the_effective_settings_without_a_save() {
+        let target = rerank_target();
+        let home = temp_home("rerank-fresh-effective");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, _applied, requests) =
+            rerank_node_stub(&target, true, Some(operator), false, true);
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Confirmed
+        );
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|line| line == "GET settings"),
+            "the effective settings surface must be read: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|line| line.starts_with("settings ")),
+            "a fresh env-adopted node must NEVER receive the node-operator save: {requests:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A home with no node-operator key: Jack holds only its companion identity, which the route
+    /// rejects. Do not fake it and do not post — fall back loudly so the caller stops Jack's server
+    /// (no dead endpoint).
+    #[test]
+    fn a_missing_operator_key_is_not_faked_and_falls_back() {
+        let target = rerank_target();
+        let home = temp_home("rerank-no-operator");
+        std::fs::create_dir_all(companion_key_dir(&home)).unwrap();
+        std::fs::write(companion_key_path(&home), [4u8; 32]).unwrap();
+        let (addr, enabled, requests) = rerank_node_stub(&target, true, None, false, false);
+        std::fs::write(
+            home.join("jack-node.json"),
+            serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Fallback
+        );
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.starts_with("settings ")),
+            "the companion must never be posted as the operator"
+        );
+        let note = read_sentinel_json(&home).unwrap()["rerank"]["node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(note.contains("operator key is absent"), "{note}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The node refuses the operator save (403 / encryption). The verdict is `Fallback` — the
+    /// caller stops Jack's server and returns to the managed sidecar, never a silent dead endpoint.
+    #[test]
+    fn a_refused_manual_save_falls_back_instead_of_leaving_a_dead_endpoint() {
+        let target = rerank_target();
+        let home = temp_home("rerank-fallback");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, enabled, requests) =
+            rerank_node_stub(&target, true, Some(operator), true, false);
+        std::fs::write(
+            home.join("jack-node.json"),
+            serde_json::json!({"addr": addr, "rerank": {}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile_jack_rerank(&home, &addr, &target),
+            JackRerankVerdict::Fallback
+        );
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("settings ")),
+            "the operator save was attempted before falling back"
+        );
+        let note = read_sentinel_json(&home).unwrap()["rerank"]["node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            note.contains("refused"),
+            "the fallback must be loud: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Teardown's ownership rule: SAGE's managed sidecar (8082) has no `owner: "jack"` record and
+    /// is left alone; Jack's own server is stopped by pid + start-time identity.
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_sidecar_is_never_stopped_but_jacks_own_server_is() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("spawn a stand-in server");
+        let pid = u64::from(child.id());
+        let starttime = proc_starttime(pid);
+        stop_rerank_locked(&serde_json::json!({
+            "rerank": { "owner": "managed", "pid": pid, "starttime": starttime }
+        }));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "SAGE's managed sidecar must never be signalled by Jack's teardown"
+        );
+        stop_rerank_locked(&serde_json::json!({
+            "rerank": { "owner": "jack", "pid": pid, "starttime": starttime }
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("Jack's recorded reranker was not stopped");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A minimal node answering the routes the reconcile reads/writes. State starts MANAGED,
+    /// unless `fresh_env` models a node whose boot adopted `SAGE_RERANK_*`: its setup/status is
+    /// then STALE/EMPTY (`running=false, url=""` — the managed sidecar never started) while its
+    /// effective settings already name our endpoint, exactly the false negative that fired a
+    /// needless save before this fix.
+    ///
+    /// `GET /v1/dashboard/settings/reranker` is the EFFECTIVE surface and is NOT operator-gated
+    /// (`web/handler.go`), so it answers the browser-shaped read; `POST` models the real gate
+    /// (`isCEREBRUMOperatorRequest`): accepted only when `expected_operator` is present,
+    /// `X-Agent-Id` equals it, and all four signature headers are present. `refuse_save` answers
+    /// 403 even then. `apply_save` models a node that honours an accepted save; `false` models one
+    /// that accepts but ignores it. Captured request lines are returned so the surface and the
+    /// identity are asserted from the wire, not inferred.
+    fn rerank_node_stub(
+        target: &RerankTarget,
+        apply_save: bool,
+        expected_operator: Option<String>,
+        refuse_save: bool,
+        fresh_env: bool,
+    ) -> (
+        String,
+        std::sync::Arc<AtomicBool>,
+        std::sync::Arc<Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stand-in node");
+        let addr = listener.local_addr().unwrap();
+        let enabled = std::sync::Arc::new(AtomicBool::new(fresh_env));
+        let flag = enabled.clone();
+        let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let url = target.url.clone();
+        let model = target.model.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut scratch = [0u8; 4096];
+                let mut head_end = None;
+                let mut body_len = 0usize;
+                while raw.len() < 64 * 1024 {
+                    match stream.read(&mut scratch) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&scratch[..n]),
+                    }
+                    if head_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(pos + 4);
+                            body_len = raw[..pos]
+                                .split(|b| *b == b'\n')
+                                .find_map(|line| {
+                                    let line = String::from_utf8_lossy(line);
+                                    line.strip_prefix("Content-Length:")
+                                        .or_else(|| line.strip_prefix("content-length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                        }
+                    }
+                    if let Some(end) = head_end {
+                        if raw.len() >= end + body_len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                let request_line = head.lines().next().unwrap_or_default();
+                let method = request_line.split_whitespace().next().unwrap_or("GET");
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+                let header = |name: &str| {
+                    head.lines().skip(1).find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_string())
+                    })
+                };
+                let (status, reply) = match (path, method) {
+                    ("/v1/dashboard/health", _) => {
+                        let on = fresh_env || flag.load(Ordering::SeqCst);
+                        (
+                            200,
+                            serde_json::json!({
+                                "embedder": { "reranker": {
+                                    "enabled": on,
+                                    "model": model.clone(),
+                                }}
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("/v1/dashboard/reranker/setup/status", _) => {
+                        let on = flag.load(Ordering::SeqCst);
+                        if fresh_env {
+                            // The MANAGED sidecar never started: stale/empty status while the
+                            // effective (settings) surface already names our endpoint.
+                            (
+                                200,
+                                serde_json::json!({
+                                    "available": true,
+                                    "running": false,
+                                    "managed": false,
+                                    "url": "",
+                                    "model_name": MANAGED_MODEL,
+                                    "engine_installed": true,
+                                    "install_supported": true,
+                                    "model_ready": true,
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "available": true,
+                                    "running": true,
+                                    "managed": !on,
+                                    "url": if on { url.clone() } else { format!("http://127.0.0.1:{MANAGED_PORT}") },
+                                    "model_name": model.clone(),
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("/v1/dashboard/settings/reranker", "GET") => {
+                        requests.lock().unwrap().push("GET settings".to_string());
+                        // The EFFECTIVE surface: the live attached reranker with prefs applied.
+                        // A fresh env-adopted node is ours from boot; a stored preference that
+                        // the save has not cleared still names the managed sidecar.
+                        let endpoint = if fresh_env || flag.load(Ordering::SeqCst) {
+                            (url.clone(), model.clone())
+                        } else {
+                            (
+                                format!("http://127.0.0.1:{MANAGED_PORT}"),
+                                MANAGED_MODEL.to_string(),
+                            )
+                        };
+                        (
+                            200,
+                            serde_json::json!({
+                                "enabled": true,
+                                "url": endpoint.0,
+                                "model": endpoint.1,
+                                "kind": "llamacpp",
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("/v1/dashboard/settings/reranker", _) => {
+                        let agent = header("X-Agent-Id").unwrap_or_default();
+                        let signed = ["X-Nonce", "X-Timestamp", "X-Signature"]
+                            .iter()
+                            .all(|name| header(name).is_some());
+                        let operator_ok = expected_operator
+                            .as_deref()
+                            .is_some_and(|expected| agent == expected);
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push(format!("settings agent={agent} signed={signed}"));
+                        if refuse_save || !operator_ok || !signed {
+                            (
+                                403,
+                                "This CEREBRUM resource requires operator authority".to_string(),
+                            )
+                        } else {
+                            if apply_save && body.contains("\"enabled\":true") {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                            (200, "{\"ok\":true}".to_string())
+                        }
+                    }
+                    _ => (404, "{}".to_string()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (addr.to_string(), enabled, captured)
     }
 }

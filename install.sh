@@ -41,6 +41,14 @@
 #   JACK_EMBED_LOCAL  fetch|skip the pinned llama.cpp + GGUF (#226). Default: fetch on the
 #                     network install path, skip on an offline/tarball install (so CI's
 #                     install-smoke never pulls a multi-GB artifact).
+#   JACK_RERANK       fetch|skip the pinned local reranker (GGUF + the shared prebuilt engines,
+#                     #436/#505). INDEPENDENT of JACK_EMBED_LOCAL: a remote-embedder host
+#                     (JACK_EMBED_LOCAL=skip) still gets the local GPU reranker. Default: fetch
+#                     on the network path or when JACK_EMBED_LOCAL is set explicitly; a bare
+#                     offline/tarball install skips it (the same CI switch as the embedder).
+#   JACK_RERANK_CUDA  fetch|skip the pinned CUDA reranker engine (#505). Default: fetch on
+#                     linux-x64 when an NVIDIA device is visible; =skip keeps the Vulkan/CPU
+#                     fallback and pays none of the CUDA download/disk.
 #
 # Exit 0 on a verified install; non-zero (with a message on stderr) otherwise.
 
@@ -121,6 +129,12 @@ Usage: install.sh [options]
 Inside an unpacked release tarball the sibling $PROG binary is used with no network. The
 pinned local embedder (llama.cpp + GGUF) is fetched on the network path; set
 JACK_EMBED_LOCAL=fetch to fetch it on an offline/tarball install, or =skip to never fetch.
+The pinned local reranker (GGUF + the same prebuilt engines) is independent of the embedder:
+it is fetched on the network path, or on an offline/tarball install when JACK_EMBED_LOCAL is
+set explicitly (e.g. =skip for a remote embedder) — set JACK_RERANK=fetch to force it, or
+JACK_RERANK=skip to never fetch it. The pinned CUDA reranker engine is fetched by default on
+linux-x64 when an NVIDIA device is visible; set JACK_RERANK_CUDA=skip to keep it off (the
+Vulkan/CPU engine remains).
 EOF
     exit "${1:-0}"
 }
@@ -183,6 +197,9 @@ if [ "${1:-}" = "--self-test-embed-record" ]; then
     printf '%s\n' '{"schema":0,"pin":"OLD","model":{"path":"../../lib/jack/models/m.gguf"},"engines":[{"backend":"gpu","path":"../../lib/jack/llama/OLD/gpu/llama-server"}]}' >"$_st_dir/stale.json"
     printf '%s\n' '{"model":{"path":"/etc/passwd"},"engines":[{"backend":"gpu","path":"/bin/sh"}]}' >"$_st_dir/abs.json"
     printf '%s\n' '{"model":{"path":"lib/jack/models/nope.gguf"},"engines":[{"backend":"gpu","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/missing.json"
+    mkdir -p "$_st_prefix/lib/jack/llama/PIN/cuda"
+    : >"$_st_prefix/lib/jack/llama/PIN/cuda/llama-server"
+    printf '%s\n' '{"schema":1,"pin":"PIN","model":{"path":"lib/jack/models/m.gguf"},"engines":[{"backend":"cuda","path":"lib/jack/llama/PIN/cuda/llama-server"},{"backend":"vulkan","path":"lib/jack/llama/PIN/gpu/llama-server"}]}' >"$_st_dir/cuda.json"
     : >"$_st_dir/empty.json"
     _st_fail=0
     _st_want() { # name expect(ok|bad) file
@@ -195,6 +212,7 @@ if [ "${1:-}" = "--self-test-embed-record" ]; then
         fi
     }
     _st_want "a record whose paths resolve" ok "$_st_dir/good.json"
+    _st_want "the reranker record with a CUDA engine first" ok "$_st_dir/cuda.json"
     _st_want "the observed ../../ stale record" bad "$_st_dir/stale.json"
     _st_want "an absolute path" bad "$_st_dir/abs.json"
     _st_want "a path that does not exist" bad "$_st_dir/missing.json"
@@ -276,6 +294,25 @@ RERANK_GGUF_URL="https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve
 RERANK_GGUF_SHA256=a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3
 RERANK_GGUF_BYTES=635676416
 
+# --- CUDA reranker engine for a FRESH SAGE home (#505 gap 1) --------------------------
+# SAGE's bundled Ollama carries the `cuda_v12` runner, but a fresh SAGE home has no Ollama
+# until the node's first boot — and the reranker starts BEFORE the node. The install-record
+# Vulkan engine measured 2430 ms warm on the MX130 (over SAGE_RERANK_TIMEOUT_MS=2000), while
+# this b11510 CUDA 12.8 build is the engine whose backend is present on first start. Digests are
+# the GitHub release's published sha256 (verified locally). linux-x64 only (the measured host);
+# other hosts keep the Vulkan/Metal fallback. Fetched only when an NVIDIA device is visible.
+CUDA_ENGINE_ASSET=llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
+CUDA_ENGINE_SHA256=99551550ff7559886f86d7bf418ad932efe0e827bf5b21e36617fb41426a226c
+CUDART_ASSET=cudart-llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
+CUDART_SHA256=03440e670a7c40baa6e3f31c77d073ecda8e13014dcce91fac1533a2976eb6be
+# Install-size impact, measured (docs/provenance/sage/505-gpu-reranker.md): the engine is
+# +164 MiB download / +213 MiB on disk with a resolvable CUDA 12 runtime; the release's cudart
+# archive adds +567 MiB download / +829 MiB on disk (~1.06 GiB total) when it cannot resolve.
+CUDA_ENGINE_DOWNLOAD_MIB=164
+CUDA_ENGINE_DISK_MIB=213
+CUDART_DOWNLOAD_MIB=567
+CUDART_DISK_MIB=829
+
 # embed_host_slug — non-fatal host→engine mapping; empty when this host has no pinned prebuilt.
 embed_host_slug() {
     _os=$(uname -s 2>/dev/null || echo unknown)
@@ -324,42 +361,253 @@ fetch_engine() {
     _dest="$PREFIX/lib/jack/llama/$LLAMA_PIN/$_backend"
     if [ -x "$_dest/llama-server" ] && [ -f "$_dest/.asset-sha256" ] &&
        [ "$(cat "$_dest/.asset-sha256" 2>/dev/null)" = "$_sha" ]; then
-        say "$PROG install: local embedder engine ($_backend) already present — skipping"
+        say "$PROG install: local model engine ($_backend) already present — skipping"
         return 0
     fi
     _work=$(mktemp -d) || {
-        say "$PROG install: cannot create a temp dir for the ($_backend) engine — skipping the local embedder."
+        say "$PROG install: cannot create a temp dir for the ($_backend) engine — skipping the local model tier."
         return 1
     }
     if ! fetch "$LLAMA_REL_URL/$_asset" "$_work/$_asset"; then
-        say "$PROG install: could not download the ($_backend) llama.cpp prebuilt — skipping the local embedder tier."
+        say "$PROG install: could not download the ($_backend) llama.cpp prebuilt — skipping the local model tier."
         rm -rf "$_work"; return 1
     fi
     _got=$(file_sha256 "$_work/$_asset") || _got=""
     if [ "$_got" != "$_sha" ]; then
-        say "$PROG install: checksum mismatch for the ($_backend) llama.cpp prebuilt — refusing it and skipping the local embedder tier."
+        say "$PROG install: checksum mismatch for the ($_backend) llama.cpp prebuilt — refusing it and skipping the local model tier."
         rm -rf "$_work"; return 1
     fi
     mkdir -p "$_work/x"
     if ! tar -xzf "$_work/$_asset" -C "$_work/x"; then
-        say "$PROG install: could not unpack the ($_backend) llama.cpp prebuilt — skipping the local embedder tier."
+        say "$PROG install: could not unpack the ($_backend) llama.cpp prebuilt — skipping the local model tier."
         rm -rf "$_work"; return 1
     fi
     _server=$(find "$_work/x" -type f -name llama-server 2>/dev/null | head -1)
     if [ -z "$_server" ]; then
-        say "$PROG install: the ($_backend) prebuilt has no llama-server — skipping the local embedder tier."
+        say "$PROG install: the ($_backend) prebuilt has no llama-server — skipping the local model tier."
         rm -rf "$_work"; return 1
     fi
     _srcdir=$(dirname -- "$_server")
     rm -rf "$_dest"; mkdir -p "$_dest" || { rm -rf "$_work"; return 1; }
     ( cd "$_srcdir" && cp -R . "$_dest/" ) || {
-        say "$PROG install: could not install the ($_backend) engine to $_dest — skipping the local embedder tier."
+        say "$PROG install: could not install the ($_backend) engine to $_dest — skipping the local model tier."
         rm -rf "$_work"; return 1
     }
     printf '%s\n' "$_sha" > "$_dest/.asset-sha256"
+    say "$PROG install: local model engine ($_backend) installed at $_dest"
     rm -rf "$_work"
     return 0
 }
+
+# cuda_device_present — is an NVIDIA device visible on this host? The CUDA engine is useless
+# without one, and its download is 164 MiB, so a CPU-only host must not pay for it.
+cuda_device_present() {
+    [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ] || command -v nvidia-smi >/dev/null 2>&1
+}
+
+# cuda_runtime_resolvable — can the dynamic loader already find CUDA 12's runtime + cuBLAS?
+# The llama.cpp CUDA prebuilt links `libcudart.so.12`/`libcublas.so.12` at RUNTIME; when the
+# loader cannot resolve them the install must also ship the release's `cudart` archive.
+cuda_runtime_resolvable() {
+    command -v ldconfig >/dev/null 2>&1 || return 1
+    ldconfig -p 2>/dev/null | grep -q 'libcudart\.so\.12' || return 1
+    ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
+}
+
+# rerank_cuda_wanted — is the pinned CUDA reranker engine enabled? JACK_RERANK_CUDA=skip (also
+# 0/no/off/false) skips it entirely and keeps the Vulkan/CPU engine; auto (default), fetch, and
+# 1/yes/on/true keep the normal linux-x64 + NVIDIA gating. Same spelling set as JACK_EMBED_LOCAL.
+rerank_cuda_wanted() {
+    _rcw_mode="${JACK_RERANK_CUDA:-auto}"
+    case "$_rcw_mode" in
+        skip|0|no|off|false) return 1 ;;
+        fetch|1|yes|on|true|auto|"") return 0 ;;
+        *) say "$PROG install: ignoring unknown JACK_RERANK_CUDA=$_rcw_mode (use fetch or skip)"; return 0 ;;
+    esac
+}
+
+# rerank_wanted — is the local reranker (pinned GGUF + the shared prebuilt engines) installed?
+# INDEPENDENT of JACK_EMBED_LOCAL (#505): a host with a remote embedder (`JACK_EMBED_LOCAL=skip`)
+# still wants the GPU reranker, and the old nesting inside the embedder branch gave it nothing.
+#   skip|0|no|off|false  never fetch it, even on a network install.
+#   fetch|1|yes|on|true  fetch it (subject to the host/tool checks in the caller).
+#   auto (default)       fetch on a network install, or whenever JACK_EMBED_LOCAL is set
+#                        EXPLICITLY (the laptop config: remote embedder + local reranker).
+#                        A bare offline/tarball install skips it — the CI switch, because
+#                        install-smoke runs the tarball's installer under `env -i` and must not
+#                        pull the multi-GB engines + GGUF.
+# An unknown value is a SKIP (never a surprise download), the same as JACK_EMBED_LOCAL.
+rerank_wanted() {
+    case "${JACK_RERANK:-auto}" in
+        skip|0|no|off|false) return 1 ;;
+        fetch|1|yes|on|true) return 0 ;;
+        auto|"")
+            [ "${NETWORK_INSTALL:-0}" = 1 ] && return 0
+            [ -n "${JACK_EMBED_LOCAL:-}" ] && return 0
+            return 1 ;;
+        *)
+            say "$PROG install: ignoring unknown JACK_RERANK=${JACK_RERANK:-} (use fetch or skip)"
+            return 1 ;;
+    esac
+}
+
+# fetch_cuda_engine — install the pinned CUDA prebuilt at
+# `lib/jack/llama/$LLAMA_PIN/cuda`, plus the CUDA runtime archive when the loader cannot resolve
+# it. Any failure is a SKIP (message + non-zero), never a failed install: the runtime's warm
+# budget check then rejects the slower Vulkan engine and falls back loudly.
+fetch_cuda_engine() {
+    _ce_dest="$PREFIX/lib/jack/llama/$LLAMA_PIN/cuda"
+    _ce_need_runtime=0
+    cuda_runtime_resolvable || _ce_need_runtime=1
+    _ce_marker="$_ce_dest/.asset-sha256"
+    _ce_want="$CUDA_ENGINE_SHA256"
+    if [ "$_ce_need_runtime" = 1 ]; then
+        _ce_want="$CUDA_ENGINE_SHA256+$CUDART_SHA256"
+    fi
+    if [ -x "$_ce_dest/llama-server" ] && [ -f "$_ce_marker" ] &&
+        [ "$(cat "$_ce_marker" 2>/dev/null)" = "$_ce_want" ]; then
+        say "$PROG install: CUDA reranker engine already present — skipping"
+        return 0
+    fi
+    # Say the cost BEFORE the fetch, so a host near its budget can still abort (JACK_RERANK_CUDA
+    # =skip) without paying it. Numbers are the measured #505 pair; the runtime archive is only
+    # needed when the loader cannot resolve libcudart.so.12/libcublas.so.12.
+    if [ "$_ce_need_runtime" = 1 ]; then
+        say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk; the CUDA runtime archive adds +${CUDART_DOWNLOAD_MIB} MiB download / +${CUDART_DISK_MIB} MiB disk (~1.06 GiB total on disk)."
+    else
+        say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk (CUDA 12 runtime already resolvable — no runtime archive)."
+    fi
+    _ce_work=$(mktemp -d) || {
+        say "$PROG install: cannot create a temp dir for the CUDA reranker engine — skipping it."
+        return 1
+    }
+    _ce_stage="$_ce_dest.stage.$$"
+    rm -rf "$_ce_stage"
+    mkdir -p "$_ce_stage" "$(dirname -- "$_ce_dest")" || {
+        rm -rf "$_ce_work"; return 1
+    }
+    # 1. The engine itself: verify, unpack, copy the prebuilt directory (llama-server + the
+    #    matching libggml-base/libggml-cuda beside it).
+    if ! fetch "$LLAMA_REL_URL/$CUDA_ENGINE_ASSET" "$_ce_work/cuda.tar.gz"; then
+        say "$PROG install: could not download the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    _ce_got=$(file_sha256 "$_ce_work/cuda.tar.gz") || _ce_got=""
+    if [ "$_ce_got" != "$CUDA_ENGINE_SHA256" ]; then
+        say "$PROG install: checksum mismatch for the CUDA reranker engine — refusing it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    mkdir -p "$_ce_work/x1"
+    if ! tar -xzf "$_ce_work/cuda.tar.gz" -C "$_ce_work/x1"; then
+        say "$PROG install: could not unpack the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    _ce_server=$(find "$_ce_work/x1" -type f -name llama-server 2>/dev/null | head -1)
+    if [ -z "$_ce_server" ]; then
+        say "$PROG install: the CUDA reranker engine has no llama-server — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    ( cd "$(dirname -- "$_ce_server")" && cp -R . "$_ce_stage/" ) || {
+        say "$PROG install: could not install the CUDA reranker engine — skipping it."
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    }
+    # 2. The CUDA runtime, only when the loader cannot already resolve it. The release ships
+    #    cuBLAS/cuBLASLt/cudart in a separate archive because it is not part of the binary.
+    if [ "$_ce_need_runtime" = 1 ]; then
+        if ! fetch "$LLAMA_REL_URL/$CUDART_ASSET" "$_ce_work/cudart.tar.gz"; then
+            say "$PROG install: could not download the CUDA runtime for the reranker engine — skipping it."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        _ce_got=$(file_sha256 "$_ce_work/cudart.tar.gz") || _ce_got=""
+        if [ "$_ce_got" != "$CUDART_SHA256" ]; then
+            say "$PROG install: checksum mismatch for the CUDA runtime — refusing it."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        mkdir -p "$_ce_work/x2"
+        if ! tar -xzf "$_ce_work/cudart.tar.gz" -C "$_ce_work/x2"; then
+            say "$PROG install: could not unpack the CUDA runtime — skipping the CUDA engine."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        fi
+        # The archive's top-level directory holds the shared objects; copy them beside the binary
+        # so the dynamic loader finds them without touching the host's `LD_LIBRARY_PATH`.
+        ( cd "$_ce_work/x2" &&
+            find . -mindepth 2 -maxdepth 2 \( -type f -o -type l \) \
+                -exec cp -a {} "$_ce_stage/" \; ) || {
+            say "$PROG install: could not install the CUDA runtime — skipping the CUDA engine."
+            rm -rf "$_ce_work" "$_ce_stage"; return 1
+        }
+    fi
+    printf '%s\n' "$_ce_want" >"$_ce_stage/.asset-sha256" || {
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    }
+    rm -rf "$_ce_dest"
+    if ! mv "$_ce_stage" "$_ce_dest"; then
+        rm -rf "$_ce_work" "$_ce_stage"; return 1
+    fi
+    say "$PROG install: CUDA reranker engine installed at $_ce_dest (runtime bundled: $([ "$_ce_need_runtime" = 1 ] && echo yes || echo no))"
+    rm -rf "$_ce_work"
+    return 0
+}
+
+# `--self-test-rerank-cuda`: grade the #505 installer promises with no network, device, or
+# artifact: (a) JACK_RERANK_CUDA=skip (and its spellings) really disables the engine while the
+# default keeps it enabled; (b) a checksum mismatch REFUSES the engine with a named message
+# instead of silently accepting it; (c) the size line is printed BEFORE the fetch. `fetch` and
+# `file_sha256` are stubbed, so the real control flow (message + non-zero) runs unchanged.
+if [ "${1:-}" = "--self-test-rerank-cuda" ]; then
+    _stc_fail=0
+    _stc_bad() { printf 'install-rerank-self-test: FAIL %s\n' "$1" >&2; _stc_fail=1; }
+    _stc_ok()  { printf 'install-rerank-self-test: ok   %s\n' "$1"; }
+    # (a) opt-out parsing: every false-y spelling disables it; the default and true-y spellings do not.
+    for _stc_v in skip 0 no off false; do
+        JACK_RERANK_CUDA=$_stc_v
+        if rerank_cuda_wanted; then
+            _stc_bad "JACK_RERANK_CUDA=$_stc_v still enabled the engine"
+        else
+            _stc_ok "JACK_RERANK_CUDA=$_stc_v skipped the engine"
+        fi
+    done
+    for _stc_v in auto fetch 1 yes on true; do
+        JACK_RERANK_CUDA=$_stc_v
+        if rerank_cuda_wanted; then
+            _stc_ok "JACK_RERANK_CUDA=$_stc_v kept the engine enabled"
+        else
+            _stc_bad "JACK_RERANK_CUDA=$_stc_v wrongly skipped the engine"
+        fi
+    done
+    unset JACK_RERANK_CUDA
+    if rerank_cuda_wanted; then
+        _stc_ok "JACK_RERANK_CUDA=<unset> kept the engine enabled"
+    else
+        _stc_bad "JACK_RERANK_CUDA=<unset> wrongly skipped the engine"
+    fi
+    # (b/c) a bad digest must REFUSE loudly, after the size line was printed.
+    _stc_dir=$(mktemp -d) || exit 1
+    PREFIX="$_stc_dir/prefix"
+    fetch() { : > "$2"; return 0; }
+    file_sha256() { printf '0000000000000000000000000000000000000000000000000000000000000000\n'; }
+    if fetch_cuda_engine >"$_stc_dir/out" 2>&1; then
+        _stc_bad "a checksum mismatch was ACCEPTED (it must refuse)"
+    else
+        _stc_ok "a checksum mismatch refused the engine"
+    fi
+    if grep -q 'checksum mismatch for the CUDA reranker engine' "$_stc_dir/out"; then
+        _stc_ok "the refusal is named, not silent"
+    else
+        _stc_bad "the refusal was silent"
+    fi
+    if grep -q 'CUDA rerank engine: +164 MiB download / +213 MiB disk' "$_stc_dir/out"; then
+        _stc_ok "the size is printed before the fetch"
+    else
+        _stc_bad "the size line was not printed before the fetch"
+    fi
+    rm -rf "$_stc_dir"
+    if [ "$_stc_fail" = 0 ]; then
+        printf 'install-rerank-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
 
 # fetch_pinned_gguf <url> <sha256> <bytes> <dest> <what> — download + verify ONE pinned
 # GGUF; non-zero is a SKIP. `what` names the feature in the message ("local embedder",
@@ -396,6 +644,208 @@ fetch_pinned_gguf() {
 fetch_gguf() {
     fetch_pinned_gguf "$GGUF_URL" "$GGUF_SHA256" "$GGUF_BYTES" "$GGUF_DEST" "local embedder"
 }
+
+# install_local_tiers <slug> <embed:0|1> <rerank:0|1> — fetch the SHARED prebuilt engines once,
+# then write each requested feature's OWN install record. The two features are independent
+# (#505): the reranker must install when the embedder is skipped, a failed reranker download
+# must never make the embedder record lie, and vice versa. Every failure is a loud SKIP —
+# nothing here may fail an offline or declined install.
+install_local_tiers() {
+    _lt_slug=$1; _lt_embed=$2; _lt_rerank=$3
+    _lt_engines_ok=0
+    _lt_engines_json=""
+    while read -r _lt_backend _lt_asset _lt_sha; do
+        [ -n "$_lt_backend" ] || continue
+        if fetch_engine "$_lt_backend" "$_lt_asset" "$_lt_sha"; then
+            _lt_engines_ok=$((_lt_engines_ok + 1))
+            _lt_entry=$(printf '{"backend":"%s","path":"%s","sha256":"%s"}' \
+                "$_lt_backend" "lib/jack/llama/$LLAMA_PIN/$_lt_backend/llama-server" "$_lt_sha")
+            if [ -z "$_lt_engines_json" ]; then
+                _lt_engines_json=$_lt_entry
+            else
+                _lt_engines_json="$_lt_engines_json,$_lt_entry"
+            fi
+        fi
+    done <<EOF
+$(llama_assets "$_lt_slug")
+EOF
+
+    # --- the embedding tier's own record (#226 / #386) ---------------------------------
+    if [ "$_lt_embed" = 1 ]; then
+        if [ "$_lt_engines_ok" -gt 0 ] && fetch_gguf; then
+            ETCDIR="$PREFIX/etc/jack"
+            EMBED_ENGINE_FILE="$ETCDIR/embed-engine.json"
+            if ! mkdir -p "$ETCDIR"; then
+                say "$PROG install: cannot create $ETCDIR — local embedder record not written."
+            else
+                _model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
+                    "lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
+                _record=$(printf '{"schema":1,"pin":"%s","dim":%s,"model":%s,"engines":[%s]}' \
+                    "$LLAMA_PIN" "$EMBED_DIM" "$_model_json" "$_lt_engines_json")
+                # #386: ALWAYS write. A reinstall must not inherit the record an older installer
+                # wrote; validate any existing one only to SAY WHY it is being replaced.
+                if [ -e "$EMBED_ENGINE_FILE" ]; then
+                    if embed_record_paths_ok "$PREFIX" "$EMBED_ENGINE_FILE"; then
+                        say "$PROG install: rewriting the existing local-embedder record at $EMBED_ENGINE_FILE (its paths resolve)."
+                    else
+                        say "$PROG install: replacing a STALE local-embedder record at $EMBED_ENGINE_FILE — its paths do not resolve under $PREFIX (#386)."
+                    fi
+                fi
+                if write_embed_engine_record "$EMBED_ENGINE_FILE" "$_record"; then
+                    say "$PROG install: local embedder installed (engines=$_lt_engines_ok) with the pinned GGUF; record at $EMBED_ENGINE_FILE"
+                else
+                    say "$PROG install: failed to write $EMBED_ENGINE_FILE — local embedder record not written."
+                fi
+            fi
+        else
+            say "$PROG install: local embedder incomplete (engines=$_lt_engines_ok, GGUF not verified) — no record written; SAGE uses the remote embedder if configured, else keyword recall."
+        fi
+    fi
+
+    # --- the reranker's own record (#436 S1 / #505) ------------------------------------
+    # NOT nested in the embedder branch: a remote-embedder host still gets the GPU reranker.
+    if [ "$_lt_rerank" = 1 ]; then
+        RERANK_ENGINE_FILE="$PREFIX/etc/jack/rerank-engine.json"
+        if [ "$_lt_engines_ok" -gt 0 ] && fetch_pinned_gguf "$RERANK_GGUF_URL" \
+            "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES" \
+            "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" "local reranker"; then
+            if ! mkdir -p "$PREFIX/etc/jack"; then
+                say "$PROG install: cannot create $PREFIX/etc/jack — local reranker record not written."
+            else
+                # #505 gap 1: the reranker record alone also carries the CUDA engine, so a FRESH
+                # SAGE home (no `<SAGE_HOME>/ollama` yet) can put the reranker on the card on its
+                # first start instead of the over-budget Vulkan prebuilt. Kept OUT of the embedder
+                # record: the embedder's engines are unchanged, and the CUDA download is only paid
+                # on a host that actually has an NVIDIA device — or not at all under
+                # JACK_RERANK_CUDA=skip, which leaves the Vulkan/CPU engine in place.
+                _rr_engines_json=""
+                _rr_cuda_ok=0
+                if rerank_cuda_wanted; then
+                    if [ "$_lt_slug" = linux-x64 ] && cuda_device_present; then
+                        if fetch_cuda_engine; then
+                            _rr_cuda_ok=1
+                            _rr_cuda_entry=$(printf '{"backend":"cuda","path":"lib/jack/llama/%s/cuda/llama-server","sha256":"%s"}' \
+                                "$LLAMA_PIN" "$CUDA_ENGINE_SHA256")
+                            _rr_engines_json=$_rr_cuda_entry
+                        else
+                            say "$PROG install: CUDA reranker engine unavailable — the Vulkan engine remains, and the runtime's warm budget check falls back loudly if it is too slow."
+                        fi
+                    fi
+                else
+                    say "$PROG install: skipping the CUDA reranker engine (JACK_RERANK_CUDA=${JACK_RERANK_CUDA:-auto}) — the Vulkan/CPU engine remains; no CUDA download or disk is paid."
+                fi
+                _rr_engines_json="${_rr_engines_json:+$_rr_engines_json,}$_lt_engines_json"
+                _rr_model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
+                    "lib/jack/models/$RERANK_GGUF_NAME" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES")
+                _rr_record=$(printf '{"schema":1,"pin":"%s","model":%s,"engines":[%s]}' \
+                    "$LLAMA_PIN" "$_rr_model_json" "$_rr_engines_json")
+                if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
+                    say "$PROG install: local reranker installed (engines=$_lt_engines_ok, cuda=$([ "$_rr_cuda_ok" = 1 ] && echo yes || echo no)) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
+                else
+                    say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
+                fi
+            fi
+        else
+            say "$PROG install: local reranker incomplete (engines=$_lt_engines_ok, GGUF not verified) — no record written; recall keeps RRF ordering."
+        fi
+    fi
+    return 0
+}
+
+# `--self-test-install-matrix`: grade the DECOUPLED install with no network, device, or artifact.
+# Only the download/device layer is stubbed (`fetch_engine`, `fetch_pinned_gguf`,
+# `fetch_cuda_engine`, `cuda_device_present`); the real record shapes and control flow run
+# unchanged. The Rust CI test `the_reranker_installs_without_the_local_embedder` runs this mode.
+if [ "${1:-}" = "--self-test-install-matrix" ]; then
+    _im_dir=$(mktemp -d) || exit 1
+    _im_fail=0
+    _im_bad() { printf 'install-matrix-self-test: FAIL %s\n' "$1" >&2; _im_fail=1; }
+    _im_ok()  { printf 'install-matrix-self-test: ok   %s\n' "$1"; }
+    _im_file() { # name path want(present|absent)
+        if [ -e "$2" ]; then _im_got=present; else _im_got=absent; fi
+        if [ "$_im_got" = "$3" ]; then _im_ok "$1"; else _im_bad "$1 (wanted $3, got $_im_got)"; fi
+    }
+    _im_has() { # name file fixed-string
+        if grep -qF "$3" "$2"; then _im_ok "$1"; else _im_bad "$1 (missing: $3)"; fi
+    }
+    _im_lacks() { # name file fixed-string
+        if grep -qF "$3" "$2"; then _im_bad "$1 (unexpected: $3)"; else _im_ok "$1"; fi
+    }
+    # Stub ONLY the network/device boundary; every message and record shape stays the real code's.
+    fetch_engine() {
+        _d="$PREFIX/lib/jack/llama/$LLAMA_PIN/$1"
+        mkdir -p "$_d" && : >"$_d/llama-server"
+    }
+    fetch_pinned_gguf() { mkdir -p "$(dirname -- "$4")" && : >"$4"; }
+    fetch_cuda_engine() {
+        _d="$PREFIX/lib/jack/llama/$LLAMA_PIN/cuda"
+        mkdir -p "$_d" && : >"$_d/llama-server"
+    }
+    cuda_device_present() { return 0; }
+    _im_arm() { # name embed rerank
+        PREFIX="$_im_dir/$1"
+        GGUF_DEST="$PREFIX/lib/jack/models/$GGUF_NAME"
+        install_local_tiers linux-x64 "$2" "$3" >"$_im_dir/$1.out" 2>&1
+    }
+    _im_rec() { printf '%s/etc/jack/rerank-engine.json' "$PREFIX"; }
+
+    # 1. embedder local + reranker on: both records, CUDA first in the rerank record.
+    _im_arm both 1 1
+    _im_file "embedder local + reranker on installs the embed record" "$PREFIX/etc/jack/embed-engine.json" present
+    _im_file "embedder local + reranker on installs the rerank record" "$(_im_rec)" present
+    _im_file "reranker on writes the pinned rerank GGUF" "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" present
+    _im_has "reranker on puts the CUDA engine first" "$(_im_rec)" '"engines":[{"backend":"cuda"'
+    _im_has "reranker on reports cuda=yes" "$_im_dir/both.out" "local reranker installed (engines=2, cuda=yes)"
+
+    # 2. THE FAILING CASE (#505): the embedder is skipped, the reranker must still install.
+    _im_arm remote-embed 0 1
+    _im_file "embedder skipped + reranker on installs NO embed record" "$PREFIX/etc/jack/embed-engine.json" absent
+    _im_file "embedder skipped + reranker on installs the rerank record" "$(_im_rec)" present
+    _im_file "embedder skipped + reranker on installs the rerank GGUF" "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" present
+    _im_file "embedder skipped + reranker on installs a shared engine" "$PREFIX/lib/jack/llama/$LLAMA_PIN/cpu/llama-server" present
+    _im_has "the skipped-embedder arm says the reranker installed" "$_im_dir/remote-embed.out" "local reranker installed (engines=2, cuda=yes)"
+
+    # 3. reranker off: the embedder installs alone; no rerank record and no rerank GGUF.
+    _im_arm embed-only 1 0
+    _im_file "embedder local + reranker off installs the embed record" "$PREFIX/etc/jack/embed-engine.json" present
+    _im_file "embedder local + reranker off installs NO rerank record" "$(_im_rec)" absent
+    _im_file "embedder local + reranker off installs NO rerank GGUF" "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" absent
+
+    # 4. JACK_RERANK_CUDA=skip with the reranker on: Vulkan/CPU only; no CUDA size line.
+    JACK_RERANK_CUDA=skip
+    _im_arm cuda-opt-out 0 1
+    unset JACK_RERANK_CUDA
+    _im_file "CUDA opt-out still installs the rerank record" "$(_im_rec)" present
+    _im_lacks "CUDA opt-out writes no CUDA engine entry" "$(_im_rec)" '"backend":"cuda"'
+    _im_has "CUDA opt-out keeps the Vulkan engine" "$(_im_rec)" '"backend":"vulkan"'
+    _im_has "CUDA opt-out says what it did" "$_im_dir/cuda-opt-out.out" "skipping the CUDA reranker engine (JACK_RERANK_CUDA=skip)"
+    _im_lacks "CUDA opt-out prints no CUDA size" "$_im_dir/cuda-opt-out.out" "CUDA rerank engine: +"
+
+    # 5. Mode selection: the laptop case is the one the old nesting got wrong.
+    unset JACK_RERANK JACK_EMBED_LOCAL
+    NETWORK_INSTALL=1
+    if rerank_wanted; then _im_ok "a network install enables the reranker"; else _im_bad "a network install skipped the reranker"; fi
+    NETWORK_INSTALL=0
+    if rerank_wanted; then _im_bad "a bare offline install enabled the reranker"; else _im_ok "a bare offline install skips the reranker"; fi
+    JACK_EMBED_LOCAL=skip
+    if rerank_wanted; then _im_ok "JACK_EMBED_LOCAL=skip (the laptop case) enables the reranker"; else _im_bad "JACK_EMBED_LOCAL=skip wrongly skipped the reranker"; fi
+    JACK_EMBED_LOCAL=fetch
+    if rerank_wanted; then _im_ok "an explicit JACK_EMBED_LOCAL=fetch enables the reranker"; else _im_bad "an explicit embedder fetch skipped the reranker"; fi
+    unset JACK_EMBED_LOCAL
+    JACK_RERANK=skip
+    NETWORK_INSTALL=1
+    if rerank_wanted; then _im_bad "JACK_RERANK=skip still enabled the reranker"; else _im_ok "JACK_RERANK=skip overrides a network install"; fi
+    JACK_RERANK=fetch
+    NETWORK_INSTALL=0
+    if rerank_wanted; then _im_ok "JACK_RERANK=fetch enables an offline install"; else _im_bad "JACK_RERANK=fetch wrongly skipped the reranker"; fi
+    unset JACK_RERANK
+    rm -rf "$_im_dir"
+    if [ "$_im_fail" = 0 ]; then
+        printf 'install-matrix-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
 
 # Always succeed: a false `[ -n "$TMP" ]` here would become the script's exit status.
 cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
@@ -602,18 +1052,20 @@ if [ -n "$SAGE_SRC" ]; then
     fi
 fi
 
-# --- 2b-local-embed. the pinned local embedder (#226 / #227) ---------------------------
-# Fetch the pinned prebuilt llama.cpp engines (Linux: Vulkan + CPU; macOS: Metal) and
-# the pinned GGUF into the install prefix, so the node can run the local embedding tier with no
-# laptop build. The runtime finds them through <prefix>/etc/jack/embed-engine.json (fields:
-# schema, pin, dim, model{path,sha256,bytes}, engines[{backend,path,sha256}]; every path is
-# relative to the prefix and resolved from <exe_dir>/..). It is written only when BOTH the GGUF
-# and at least one engine verified. Any failure is a plain SKIP — an offline or declined install
-# must never fail.
+# --- 2b-local. the pinned local model tiers (#226 / #227 / #436 / #505) ---------------
+# Fetch the pinned prebuilt llama.cpp engines (Linux: Vulkan + CPU; macOS: Metal) into the
+# install prefix so each tier runs with no laptop build, then write a record per feature:
+# <prefix>/etc/jack/embed-engine.json and <prefix>/etc/jack/rerank-engine.json (schema, pin,
+# model{path,sha256,bytes}, engines[{backend,path,sha256}]; every path is prefix-relative and
+# resolved from <exe_dir>/..). A record is written only when BOTH its GGUF and at least one
+# engine verified. Any failure is a plain SKIP — an offline or declined install must never fail.
 #
-# Default is fetch on the NETWORK install path and skip on an offline/tarball install, which is
-# also the CI switch: install-smoke runs the tarball's installer with a sibling binary, so it
-# never pulls a multi-GB artifact. JACK_EMBED_LOCAL=fetch overrides that; =skip always skips.
+# The tiers are INDEPENDENT (#505): the reranker is NOT nested in the embedder branch, so a
+# remote-embedder host (JACK_EMBED_LOCAL=skip) still gets the local GPU reranker. The defaults
+# differ only in what opts a bare install in: both fetch on the network path, and the reranker
+# also fetches when JACK_EMBED_LOCAL is set explicitly (see rerank_wanted); JACK_RERANK_CUDA is
+# its own knob. This is also the CI switch: install-smoke runs the tarball's installer under
+# `env -i` (offline, no JACK_* set), so neither tier pulls a multi-GB artifact there.
 # Computed HERE, after --prefix parsing: the earlier function block runs before the args.
 GGUF_DEST="$PREFIX/lib/jack/models/$GGUF_NAME"
 EMBED_LOCAL_MODE="${JACK_EMBED_LOCAL:-auto}"
@@ -624,79 +1076,32 @@ case "$EMBED_LOCAL_MODE" in
     auto|"") [ "$NETWORK_INSTALL" = 1 ] && _do_local=1 || _do_local=0 ;;
     *) say "$PROG install: ignoring unknown JACK_EMBED_LOCAL=$EMBED_LOCAL_MODE (use fetch or skip)"; _do_local=0 ;;
 esac
+_do_rerank=0
+if rerank_wanted; then _do_rerank=1; fi
+
 if [ "$_do_local" = 0 ]; then
     say "$PROG install: skipping the local embedder — SAGE uses the remote embedder if configured, else keyword recall."
-elif [ -z "$(embed_host_slug 2>/dev/null)" ]; then
-    say "$PROG install: no pinned llama.cpp prebuilt for this host — skipping the local embedder."
-elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    say "$PROG install: neither curl nor wget is on PATH — skipping the local embedder."
-elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-    say "$PROG install: no sha256 tool on PATH — skipping the local embedder (cannot verify a download)."
-else
-    HOST_SLUG_EMBED=$(embed_host_slug)
-    _engines_ok=0
-    _engines_json=""
-    while read -r _backend _asset _sha; do
-        [ -n "$_backend" ] || continue
-        if fetch_engine "$_backend" "$_asset" "$_sha"; then
-            _engines_ok=$((_engines_ok + 1))
-            _entry=$(printf '{"backend":"%s","path":"%s","sha256":"%s"}' \
-                "$_backend" "lib/jack/llama/$LLAMA_PIN/$_backend/llama-server" "$_sha")
-            if [ -z "$_engines_json" ]; then
-                _engines_json=$_entry
-            else
-                _engines_json="$_engines_json,$_entry"
-            fi
-        fi
-    done <<EOF
-$(llama_assets "$HOST_SLUG_EMBED")
-EOF
-    if [ "$_engines_ok" -gt 0 ] && fetch_gguf; then
-        ETCDIR="$PREFIX/etc/jack"
-        EMBED_ENGINE_FILE="$ETCDIR/embed-engine.json"
-        if ! mkdir -p "$ETCDIR"; then
-            say "$PROG install: cannot create $ETCDIR — local embedder record not written."
-        else
-            _model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
-                "lib/jack/models/$GGUF_NAME" "$GGUF_SHA256" "$GGUF_BYTES")
-            _record=$(printf '{"schema":1,"pin":"%s","dim":%s,"model":%s,"engines":[%s]}' \
-                "$LLAMA_PIN" "$EMBED_DIM" "$_model_json" "$_engines_json")
-            # #386: ALWAYS write. A reinstall must not inherit the record an older installer
-            # wrote; validate any existing one only to SAY WHY it is being replaced.
-            if [ -e "$EMBED_ENGINE_FILE" ]; then
-                if embed_record_paths_ok "$PREFIX" "$EMBED_ENGINE_FILE"; then
-                    say "$PROG install: rewriting the existing local-embedder record at $EMBED_ENGINE_FILE (its paths resolve)."
-                else
-                    say "$PROG install: replacing a STALE local-embedder record at $EMBED_ENGINE_FILE — its paths do not resolve under $PREFIX (#386)."
-                fi
-            fi
-            if write_embed_engine_record "$EMBED_ENGINE_FILE" "$_record"; then
-                say "$PROG install: local embedder installed (engines=$_engines_ok) with the pinned GGUF; record at $EMBED_ENGINE_FILE"
-            else
-                say "$PROG install: failed to write $EMBED_ENGINE_FILE — local embedder record not written."
-            fi
-            # #436 S1: the SAME prebuilt engines serve a second llama-server for the reranker
-            # (`--embedding --pooling rank --rerank`); only the GGUF differs. Its own record keeps
-            # the two features independently skippable — a failed reranker download never makes
-            # the embedder record lie, and vice versa.
-            RERANK_ENGINE_FILE="$ETCDIR/rerank-engine.json"
-            if fetch_pinned_gguf "$RERANK_GGUF_URL" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES" \
-                "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" "local reranker"; then
-                _rr_model_json=$(printf '{"path":"%s","sha256":"%s","bytes":%s}' \
-                    "lib/jack/models/$RERANK_GGUF_NAME" "$RERANK_GGUF_SHA256" "$RERANK_GGUF_BYTES")
-                _rr_record=$(printf '{"schema":1,"pin":"%s","model":%s,"engines":[%s]}' \
-                    "$LLAMA_PIN" "$_rr_model_json" "$_engines_json")
-                if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
-                    say "$PROG install: local reranker installed (engines=$_engines_ok) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
-                else
-                    say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
-                fi
-            else
-                say "$PROG install: local reranker incomplete — no record written; recall keeps RRF ordering."
-            fi
-        fi
+fi
+if [ "$_do_rerank" = 0 ]; then
+    say "$PROG install: skipping the local reranker — recall keeps RRF ordering; set JACK_RERANK=fetch to install the pinned GGUF and the shared engines."
+fi
+
+if [ "$_do_local" = 1 ] || [ "$_do_rerank" = 1 ]; then
+    _tiers="the local embedder"
+    if [ "$_do_local" = 1 ] && [ "$_do_rerank" = 1 ]; then
+        _tiers="the local embedder and reranker"
+    elif [ "$_do_rerank" = 1 ]; then
+        _tiers="the local reranker"
+    fi
+    _tier_slug=$(embed_host_slug 2>/dev/null) || _tier_slug=""
+    if [ -z "$_tier_slug" ]; then
+        say "$PROG install: no pinned llama.cpp prebuilt for this host — skipping $_tiers."
+    elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        say "$PROG install: neither curl nor wget is on PATH — skipping $_tiers."
+    elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        say "$PROG install: no sha256 tool on PATH — skipping $_tiers (cannot verify a download)."
     else
-        say "$PROG install: local embedder incomplete (engines=$_engines_ok, GGUF not verified) — no record written; SAGE uses the remote embedder if configured, else keyword recall."
+        install_local_tiers "$_tier_slug" "$_do_local" "$_do_rerank"
     fi
 fi
 

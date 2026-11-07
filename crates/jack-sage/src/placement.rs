@@ -21,19 +21,35 @@
 //! with this fit calculation. The #452 guarantee that matters is preserved elsewhere: the judge
 //! never lands on a GPU that cannot hold it, because the fit is checked first.
 //!
+//! # Integrated devices are not VRAM
+//!
+//! `--list-devices` carries no device-type field. A Vulkan enumeration on the operator's laptop
+//! prints the Intel UHD iGPU with ~8430 MiB "free" — shared system RAM — beside a discrete MX130.
+//! The fit therefore treats a recognised integrated device ([`GpuDevice::is_integrated`]) as
+//! ineligible: a discrete card is always preferred, an iGPU cannot satisfy the automatic fit, and
+//! an iGPU-only machine falls back to the CPU. An operator's explicit GPU override still wins and
+//! can place a model on the iGPU when it is the only device.
+//!
 //! # Unknown inventory
 //!
 //! If no device list can be probed, every model is [`Target::Unverified`]: no library is pinned and
 //! the engine's own GPU-first autodetection applies. Treating an unprobeable device as "no GPU"
 //! would silently undo GPU support on every install without a local embedding binary.
 //!
-//! # The reranker is out of scope for the #505 MR that introduced this module
+//! # The reranker, when Jack owns the server
 //!
 //! SAGE's `internal/rerankd` launches its llama.cpp sidecar with no `-ngl`, i.e. CPU-only, and no
-//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. The policy
-//! therefore knows the reranker (392 MiB on the measured card) but keeps
-//! [`ModelKind::gpu_capable`] `false` for it, and the node's runtime plan omits it — this module
-//! is the extension point the follow-up builds on, not a reranker implementation.
+//! env or flag makes it offload; the only GPU path is SAGE's bring-your-own endpoint. Jack
+//! therefore owns a GPU reranker when (and only when) the install record
+//! (`<prefix>/etc/jack/rerank-engine.json`) names a launchable engine and GGUF. The runtime then
+//! starts that server itself ([`crate::rerank_server`]) on a dynamic loopback port and points the
+//! node at it. This policy places the reranker (392 MiB on the measured card) by the same fit as
+//! every other model.
+//!
+//! The *caller* carries engine availability in [`ModelRequest::gpu_capable`]: a request built from
+//! [`ModelKind::Rerank::request`] is GPU-capable, while an install with no reranker record passes
+//! `gpu_capable: false` so the plan reports the CPU fallback instead of claiming a device nothing
+//! can launch.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,14 +113,18 @@ impl ModelKind {
         }
     }
 
-    /// Whether the engine Jack ships for this model can run on a GPU **today**.
+    /// Whether the engine Jack launches for this model can run on a GPU **today**.
     ///
-    /// The embedder and the judge are GPU-capable. The reranker is not: SAGE's `rerankd` starts
-    /// its llama.cpp sidecar without `-ngl`, so a "GPU" placement would be a lie until SAGE (or a
-    /// Jack-supplied sidecar) launches a GPU-capable engine. See the module docs.
+    /// All three are, once their engine is installed. The reranker's engine is the same prebuilt
+    /// llama.cpp the installer already ships; SAGE's managed `rerankd` is CPU-only, but Jack's own
+    /// server passes `-ngl` ([`crate::rerank_server`]). An install with no reranker record has no
+    /// launchable engine, and its caller passes that as `gpu_capable: false` in the request rather
+    /// than weakening this answer.
     #[must_use]
     pub fn gpu_capable(self) -> bool {
-        !matches!(self, Self::Rerank)
+        match self {
+            Self::Embed | Self::Rerank | Self::Judge => true,
+        }
     }
 
     /// This model's default placement request.
@@ -122,10 +142,13 @@ impl ModelKind {
     }
 }
 
-/// One model's placement request: what it needs and whether its shipped engine can use a GPU.
+/// One model's placement request: what it needs and whether Jack has a launchable GPU engine for
+/// it **on this install**.
 ///
-/// A struct rather than fields on [`ModelKind`] so a test (or a future GPU reranker) can ask a
-/// different question — "what if this model were GPU-capable?" — without changing the policy.
+/// A struct rather than fields on [`ModelKind`] because engine availability is a runtime input: the
+/// reranker is GPU-capable in principle, but an install with no `rerank-engine.json` record has
+/// nothing to launch, and its caller passes `gpu_capable: false` so the plan does not reserve VRAM
+/// for a model that will not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelRequest {
     /// Which model.
@@ -166,6 +189,31 @@ pub struct GpuDevice {
     pub free_mib: u64,
     /// `compute capability` for a CUDA device, when the engine printed it.
     pub compute: Option<(u32, u32)>,
+}
+
+impl GpuDevice {
+    /// Whether this device's memory is **shared system RAM**, not dedicated VRAM.
+    ///
+    /// `--list-devices` carries no explicit device-type field. Measured on the operator's laptop:
+    /// the CUDA backend names only `CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)`, while
+    /// the Vulkan enumeration also prints the Intel UHD iGPU with ~8430 MiB "free" — that number is
+    /// shared system RAM, and counting it as VRAM made the 1,948 MiB embedder land on the iGPU
+    /// (#505). The model name is the only type signal the output gives, so this is a deliberately
+    /// conservative name rule: Intel UHD/HD/Iris (but not Intel Arc), AMD Radeon-APU/Vega (but not
+    /// Radeon RX/Pro), and Apple's unified-memory silicon are integrated.
+    #[must_use]
+    pub fn is_integrated(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        let intel_igpu = name.contains("intel")
+            && (name.contains("uhd") || name.contains("hd graphics") || name.contains("iris"))
+            && !name.contains("arc");
+        let amd_apu = name.contains("radeon")
+            && (name.contains("graphics") || name.contains("vega"))
+            && !name.contains("rx ")
+            && !name.contains("pro ");
+        let apple_unified = name.starts_with("apple m");
+        intel_igpu || amd_apu || apple_unified
+    }
 }
 
 /// Did the device probe actually run?
@@ -409,6 +457,34 @@ impl Plan {
         }
     }
 
+    /// The operator's engine-library override (`OLLAMA_LLM_LIBRARY`), if any. It selects the
+    /// runner for EVERY engine Jack launches through Ollama's bundled runtime — the judge and,
+    /// since #505, the reranker — so the reranker inherits the same "bypass autodetection" knob.
+    #[must_use]
+    pub fn runner_library(&self) -> Option<&str> {
+        self.overrides.judge_library()
+    }
+
+    /// The CUDA runner variant the **reranker** should use, or `None` when it is not placed on a
+    /// CUDA device (Vulkan/Metal keeps its record engine and an unverified/CPU plan starts no
+    /// Jack-owned server at all).
+    ///
+    /// This is the input to [`crate::rerank_server::RerankLocation::choose_engine`]: the engine
+    /// choice belongs to the runtime, which knows whether Ollama's bundled runtime is installed;
+    /// this only says which variant the device needs (`cuda_v12` below compute capability 7.5,
+    /// `cuda_v13` above it).
+    #[must_use]
+    pub fn rerank_cuda_library(&self) -> Option<&'static str> {
+        let placement = self.placement(ModelKind::Rerank)?;
+        if placement.effective != Target::Gpu {
+            return None;
+        }
+        let device = placement
+            .device
+            .and_then(|index| self.devices.iter().find(|d| d.index == index));
+        device.and_then(gpu_library_for)
+    }
+
     /// One `--debug` line per placed model, naming its device and requested vs effective target.
     #[must_use]
     pub fn debug_lines(&self) -> Vec<String> {
@@ -481,7 +557,7 @@ fn place(
     let override_target = overrides.for_model(model);
 
     // An explicit operator choice beats the fit calculation. There is still no GPU to place on if
-    // the machine has none, and the reranker has no launch path Jack owns yet.
+    // the machine has none, and a model whose engine is not launchable stays on the CPU.
     if let Some(target) = override_target {
         match target {
             Target::Cpu => {
@@ -502,8 +578,8 @@ fn place(
                         effective: Target::Cpu,
                         device: None,
                         vram_mib: request.vram_mib,
-                        reason: "operator requested the GPU, but the shipped engine is CPU-only \
-                                 (GPU-reranker follow-up)"
+                        reason: "operator requested the GPU, but this install has no GPU-capable \
+                                 engine for the model"
                             .to_string(),
                     };
                 }
@@ -547,7 +623,7 @@ fn place(
             effective: Target::Cpu,
             device: None,
             vram_mib: request.vram_mib,
-            reason: "the shipped engine is CPU-only (GPU-reranker follow-up)".to_string(),
+            reason: "this install has no GPU-capable engine for the model".to_string(),
         };
     }
 
@@ -581,6 +657,16 @@ fn place(
                 vram_mib: request.vram_mib,
                 reason: "no GPU device was enumerated".to_string(),
             },
+            None if devices.iter().all(GpuDevice::is_integrated) => Placement {
+                model,
+                requested: Target::Gpu,
+                effective: Target::Cpu,
+                device: None,
+                vram_mib: request.vram_mib,
+                reason: "only integrated GPU(s) were enumerated; their memory is shared system \
+                         RAM, not VRAM, and cannot satisfy the fit"
+                    .to_string(),
+            },
             None => Placement {
                 model,
                 requested: Target::Gpu,
@@ -588,25 +674,48 @@ fn place(
                 device: None,
                 vram_mib: request.vram_mib,
                 reason: format!(
-                    "does not fit: {} MiB needed, {} MiB free in total",
+                    "does not fit: {} MiB needed, {} MiB free across the discrete GPU(s)",
                     request.vram_mib,
-                    remaining.iter().sum::<u64>()
+                    devices
+                        .iter()
+                        .zip(remaining)
+                        .filter(|(device, _)| !device.is_integrated())
+                        .map(|(_, free)| *free)
+                        .sum::<u64>()
                 ),
             },
         },
     }
 }
 
-/// The device slot to use. With `require_fit`, only a device whose remaining VRAM covers the need
-/// is eligible; without it, the device with the most remaining VRAM is chosen (a best-fit scan
-/// would otherwise privilege a device with less headroom than the smallest fit).
+/// The device slot to use. With `require_fit`, only a DISCRETE device whose remaining VRAM covers
+/// the need is eligible; without it (an operator's explicit GPU override), discrete devices are
+/// still preferred but an integrated one may be used when no discrete device exists.
+///
+/// An integrated device reports shared system RAM as "free MiB". It therefore never satisfies the
+/// automatic fit — preferring it over a smaller discrete card is exactly the #505 defect where the
+/// 1,948 MiB embedder landed on the Intel UHD iGPU while the 2 GB MX130 held the reranker and
+/// judge. An iGPU-only machine falls back to the CPU, while an explicit operator override can
+/// still place a model there (the override wins).
 fn best_device(
     devices: &[GpuDevice],
     remaining: &[u64],
     need: u64,
     require_fit: bool,
 ) -> Option<usize> {
-    let mut candidates: Vec<usize> = (0..devices.len()).collect();
+    let discrete: Vec<usize> = (0..devices.len())
+        .filter(|&slot| !devices[slot].is_integrated())
+        .collect();
+    if require_fit && discrete.is_empty() {
+        return None;
+    }
+    // Prefer discrete devices whenever any exist; fall back to the full list only for an explicit
+    // override on an iGPU-only machine.
+    let mut candidates = if discrete.is_empty() {
+        (0..devices.len()).collect()
+    } else {
+        discrete
+    };
     if require_fit {
         candidates.retain(|&slot| remaining[slot] >= need);
         // Best fit: the smallest sufficient device first, so a large card stays available for a
@@ -869,6 +978,19 @@ mod tests {
         dir
     }
 
+    /// The operator's laptop shape: an Intel UHD iGPU (shared memory, reported as 8430 MiB free)
+    /// at index 0 and the discrete MX130 at index 1.
+    fn intel_igpu(index: u32, total: u64, free: u64) -> GpuDevice {
+        GpuDevice {
+            index,
+            name: "Intel(R) UHD Graphics".to_string(),
+            backend: Backend::Vulkan,
+            total_mib: total,
+            free_mib: free,
+            compute: None,
+        }
+    }
+
     fn requests() -> Vec<ModelRequest> {
         vec![
             ModelKind::Embed.request(),
@@ -881,17 +1003,7 @@ mod tests {
     #[test]
     fn everything_fits_places_every_gpu_capable_model_on_the_gpu() {
         let devices = [device(0, 8192, 8192, Some((8, 9)))];
-
-        // The reranker's shipped engine is CPU-only (the seam); ask "what if it were GPU-capable"
-        // so this arm exercises the policy rather than today's engine limitation.
-        let requests = vec![
-            ModelKind::Embed.request(),
-            ModelRequest {
-                gpu_capable: true,
-                ..ModelKind::Rerank.request()
-            },
-            ModelKind::Judge.request(),
-        ];
+        let requests = requests();
         let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
         for model in [ModelKind::Embed, ModelKind::Rerank, ModelKind::Judge] {
             let placement = plan.placement(model).expect("every request is placed");
@@ -911,14 +1023,7 @@ mod tests {
     #[test]
     fn a_partial_fit_puts_the_small_models_on_the_gpu_and_the_embedder_on_the_cpu() {
         let devices = [device(0, 2048, 2048, Some((5, 0)))];
-        let requests = vec![
-            ModelKind::Embed.request(),
-            ModelRequest {
-                gpu_capable: true,
-                ..ModelKind::Rerank.request()
-            },
-            ModelKind::Judge.request(),
-        ];
+        let requests = requests();
         let plan = plan(&requests, &devices, Inventory::Probed, &Overrides::none());
 
         assert_eq!(plan.target(ModelKind::Rerank), Target::Gpu);
@@ -1015,10 +1120,11 @@ mod tests {
     #[test]
     fn an_unavailable_inventory_leaves_the_engine_to_autodetect() {
         let plan = plan(&requests(), &[], Inventory::Unavailable, &Overrides::none());
-        // The GPU-capable models autodetect; the reranker stays the declared CPU seam.
+        // Nothing is pinned: the engines autodetect. The caller must NOT launch a Jack reranker
+        // on `Unverified` (there is no fit to grant it a device); that gate lives in the runtime.
         assert_eq!(plan.target(ModelKind::Judge), Target::Unverified);
         assert_eq!(plan.target(ModelKind::Embed), Target::Unverified);
-        assert_eq!(plan.target(ModelKind::Rerank), Target::Cpu);
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Unverified);
         assert_eq!(plan.judge_library(), None);
     }
 
@@ -1032,14 +1138,17 @@ mod tests {
         assert_eq!(plan.judge_library(), Some("cpu"));
     }
 
-    /// The reranker's shipped engine is CPU-only: the plan says so in both columns, rather than
-    /// claiming a GPU device it cannot use. When the engine becomes GPU-capable the placement
-    /// already knows what to do (see `everything_fits_...`).
+    /// A reranker with no Jack-owned engine is NOT a GPU claim: the plan reports the CPU fallback
+    /// in both columns and consumes no VRAM, so the judge still fits.
     #[test]
-    fn the_shipped_reranker_reports_requested_gpu_but_effective_cpu() {
+    fn a_reranker_without_a_launchable_engine_stays_on_the_cpu() {
         let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let no_engine = ModelRequest {
+            gpu_capable: false,
+            ..ModelKind::Rerank.request()
+        };
         let plan = plan(
-            &[ModelKind::Rerank.request()],
+            std::slice::from_ref(&no_engine),
             &devices,
             Inventory::Probed,
             &Overrides::none(),
@@ -1048,18 +1157,64 @@ mod tests {
         assert_eq!(placement.requested, Target::Gpu);
         assert_eq!(placement.effective, Target::Cpu);
         assert!(
-            placement.reason.contains("follow-up"),
+            placement.reason.contains("no GPU-capable engine"),
             "{}",
             placement.reason
         );
         // It consumed no VRAM, so the judge still fits.
         let judge = super::plan(
-            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &[no_engine, ModelKind::Judge.request()],
             &devices,
             Inventory::Probed,
             &Overrides::none(),
         );
         assert_eq!(judge.target(ModelKind::Judge), Target::Gpu);
+    }
+
+    /// The measured laptop shape with a launchable Jack reranker: 392 MiB fits beside the 982 MiB
+    /// judge, and both land on the 2 GB card. The 1,948 MiB embedder does not.
+    #[test]
+    fn a_launchable_reranker_fits_beside_the_judge_on_the_measured_card() {
+        let devices = [device(0, 2048, 2048, Some((5, 0)))];
+        let plan = plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let placement = plan.placement(ModelKind::Rerank).expect("rerank");
+        assert_eq!(placement.requested, Target::Gpu);
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(placement.device, Some(0));
+        assert_eq!(placement.vram_mib, RERANK_VRAM_MIB);
+        assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
+        assert_eq!(
+            plan.rerank_cuda_library(),
+            Some(OLLAMA_GPU_LIBRARY_PRE_TURING),
+            "the measured MX130 is compute 5.0, so the reranker's bundled engine is cuda_v12"
+        );
+    }
+
+    /// A Vulkan device yields NO CUDA runner: the runtime keeps the record's Vulkan engine. The
+    /// variant rule must never pin a CUDA name on a backend that cannot load it.
+    #[test]
+    fn a_vulkan_device_yields_no_cuda_runner_for_the_reranker() {
+        let vulkan = GpuDevice {
+            index: 0,
+            name: "AMD Radeon RX 6600".to_string(),
+            backend: Backend::Vulkan,
+            total_mib: 4096,
+            free_mib: 4096,
+            compute: None,
+        };
+        let plan = plan(
+            &[ModelKind::Rerank.request()],
+            &[vulkan],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(plan.target(ModelKind::Rerank), Target::Gpu);
+        assert_eq!(plan.rerank_cuda_library(), None);
     }
 
     /// Every model gets exactly one `--debug` line naming its device and requested/effective
@@ -1109,6 +1264,127 @@ mod tests {
         assert_eq!(plan.target(ModelKind::Embed), Target::Gpu);
         assert_eq!(
             plan.placement(ModelKind::Embed).and_then(|p| p.device),
+            Some(1)
+        );
+    }
+
+    /// #505: the operator's laptop enumerated TWO devices — the Intel UHD iGPU (8430 MiB "free"
+    /// = shared system RAM) at index 0 and the discrete 2 GB MX130 at index 1. The iGPU must not
+    /// win the 1,948 MiB embedder: that fit is not real VRAM, so the embedder falls back to the CPU
+    /// while the reranker and judge take the discrete card.
+    #[test]
+    fn a_discrete_card_is_preferred_over_an_integrated_one_reporting_shared_ram() {
+        let devices = [
+            intel_igpu(0, 8430, 8430),
+            device(1, 1995, 1841, Some((5, 0))),
+        ];
+        let plan = plan(&requests(), &devices, Inventory::Probed, &Overrides::none());
+        assert_eq!(
+            plan.target(ModelKind::Embed),
+            Target::Cpu,
+            "the iGPU's shared RAM must not satisfy the 1,948 MiB embedder: {plan:#?}"
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Rerank).and_then(|p| p.device),
+            Some(1),
+            "the reranker must take the discrete card, not the iGPU"
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Judge).and_then(|p| p.device),
+            Some(1),
+            "the judge must take the discrete card, not the iGPU"
+        );
+    }
+
+    /// #505: an iGPU-only machine is a CPU fallback. Its "free MiB" is system RAM.
+    #[test]
+    fn an_integrated_only_machine_falls_back_to_the_cpu() {
+        let devices = [intel_igpu(0, 8430, 8430)];
+        let plan = plan(&requests(), &devices, Inventory::Probed, &Overrides::none());
+        for placement in plan.placements() {
+            assert_eq!(
+                placement.effective,
+                Target::Cpu,
+                "an integrated device cannot satisfy a VRAM fit: {placement:?}"
+            );
+        }
+        assert!(
+            plan.placement(ModelKind::Embed)
+                .expect("embed")
+                .reason
+                .contains("shared system RAM"),
+            "{:?}",
+            plan.placement(ModelKind::Embed)
+        );
+    }
+
+    /// #505: an operator's explicit GPU override still wins on an iGPU-only machine; the policy
+    /// only ranks integrated devices below discrete ones.
+    #[test]
+    fn an_operator_override_can_use_an_integrated_device() {
+        let devices = [intel_igpu(0, 8430, 8430)];
+        let overrides = Overrides::none().set(ModelKind::Rerank, Target::Gpu);
+        let plan = plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &overrides,
+        );
+        let placement = plan.placement(ModelKind::Rerank).expect("rerank");
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(placement.device, Some(0));
+        assert!(
+            placement.reason.contains("operator override"),
+            "{}",
+            placement.reason
+        );
+    }
+
+    /// #505: a discrete CUDA device and an Intel iGPU in one list — the iGPU must never win, even
+    /// when it reports far more "free" memory.
+    #[test]
+    fn a_discrete_cuda_device_wins_over_an_intel_igpu() {
+        let devices = [
+            intel_igpu(0, 8430, 8430),
+            device(1, 4096, 4096, Some((7, 5))),
+        ];
+        let plan = plan(
+            &[ModelKind::Embed.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let placement = plan.placement(ModelKind::Embed).expect("embed");
+        assert_eq!(placement.effective, Target::Gpu);
+        assert_eq!(
+            placement.device,
+            Some(1),
+            "the discrete CUDA device must win over the iGPU: {placement:?}"
+        );
+    }
+
+    /// The parser keeps the Vulkan iGPU as a device with the name the type rule reads; the plan
+    /// then ranks it below the discrete entry. The output carries no `type` field, so the name is
+    /// the discriminator (measured: `Vulkan0: Intel(R) UHD Graphics (8430 MiB, 8430 MiB free)`).
+    #[test]
+    fn a_vulkan_igpu_line_is_parsed_and_ranked_below_the_discrete_card() {
+        let text = "\
+Available devices:
+  Vulkan0: Intel(R) UHD Graphics (8430 MiB, 8430 MiB free)
+  Vulkan1: NVIDIA GeForce MX130 (1995 MiB, 1841 MiB free)
+";
+        let devices = parse_list_devices(text);
+        assert_eq!(devices.len(), 2, "{devices:?}");
+        assert!(devices[0].is_integrated(), "{:?}", devices[0]);
+        assert!(!devices[1].is_integrated(), "{:?}", devices[1]);
+        let plan = super::plan(
+            &[ModelKind::Rerank.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            plan.placement(ModelKind::Rerank).and_then(|p| p.device),
             Some(1)
         );
     }

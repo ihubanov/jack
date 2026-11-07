@@ -39,6 +39,7 @@ fn install_rewrites_a_stale_embed_record() {
     // shape cannot leave this green: the stale shape MUST be rejected and the rewrite MUST land.
     for want in [
         "install-self-test: OK",
+        "the reranker record with a CUDA engine first (ok)",
         "the observed ../../ stale record (bad)",
         "an absolute path (bad)",
         "a path that does not exist (bad)",

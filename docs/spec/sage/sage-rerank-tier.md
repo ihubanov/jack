@@ -24,10 +24,13 @@ sidecar per device on loopback 8082, shared with the operator's node.
 | `<SAGE_HOME>/rerankd.log` | SAGE `rerankd` | the **sidecar log** (written by the SAGE home that SPAWNED the sidecar; absent when this node adopted a shared one) |
 | `<SAGE_HOME>/sage-gui.log` | Jack's spawn of the node (stderr redirect, #451) | the **node log**: SAGE's own fallback sentence lands here |
 | `<SAGE_HOME>/rerankd.pid` | SAGE `rerankd` | adopt-or-spawn identity across node restarts |
+| `<SAGE_HOME>/jack-rerankd.log` | Jack's own server (#505) | the **GPU** sidecar log the recall witness reads; the sentinel's `rerank.log` names it |
+| `<prefix>/etc/jack/rerank-engine.json` | `install.sh` | the pinned engine list + reranker GGUF Jack launches on the GPU path (§2b) |
 | `<config home>/sage/jack-node.json` → `rerank` | Jack's runtime | the **observed** tier: `managed`, URL, model, running, report, sidecar log, and the node's own read-back note |
 
-Pinned model (SAGE's own `internal/rerankd` pins; the installer may ship the same file for the
-"place the files and call start" alternative, but the runtime path does not read that record):
+Pinned model (SAGE's own `internal/rerankd` pins; `install.sh` also writes the same pinned GGUF
+and engine list into `<prefix>/etc/jack/rerank-engine.json`, which the **#505 GPU path reads** —
+the managed path still does not):
 
 ```
 bge-reranker-v2-m3-Q8_0.gguf
@@ -51,13 +54,42 @@ operator's node shares it, and SAGE re-adopts it on the next boot.
 
 ## 3. First run and the health check — the setup routes
 
-The guided setup is `web/reranker_setup_handler.go`, inside the dashboard router's protected
-group. Its operator authority is the dashboard SPA's **browser shape only** — `Origin` equal to
-the request authority plus `Sec-Fetch-Site: same-origin` — and **no agent identity**. Jack signs
-nothing here. The node's browser arm (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) rejects
-any request carrying `X-Agent-Id` outright, and `cerebrumBrowserLocalityGate` answers a signed
-non-operator with **403** even when both browser headers are present. Measured on a scratch node
-(#447): browser-only **200**, the same headers plus `X-Agent-Id` **403**, bare unsigned **403**.
+## 2b. Jack's own GPU reranker (#505)
+
+**Operator ruling (2026-11-06, #505):** every local model goes on the GPU first. SAGE's managed
+`rerankd` is CPU-only by design, so the GPU path is Jack's own server, started **only** when the
+placement's fit calculation grants the reranker its 392 MiB on an enumerated device AND
+`<prefix>/etc/jack/rerank-engine.json` names a launchable engine + the pinned GGUF. The record is
+written by `install.sh` with the same verified engines as the embedder; no new pin is introduced.
+
+| step | what Jack does |
+|---|---|
+| fit | includes the reranker in the same ascending-VRAM plan as the judge and the embedder. No record ⇒ the request is `gpu_capable: false` and the plan says CPU. No inventory ⇒ `Unverified`, and Jack does **not** start a GPU reranker. |
+| start | `llama-server --embedding --pooling rank --rerank -ngl 99 -c 2048 --host 127.0.0.1 --port <dynamic>`, with the pinned reranker GGUF. **Engine order:** on a device the fit placed as CUDA, Ollama's bundled `<SAGE_HOME>/ollama/lib/ollama/llama-server` with that backend's environment (`LD_LIBRARY_PATH=<variant>:<dir>`, `GGML_BACKEND_PATH=<variant>/libggml-cuda.so`, the same shape `placement::list_devices_command` uses); then the install record's `cuda/` engine (the FRESH-home case: it is the only CUDA backend before the node installs Ollama); otherwise the install record's Vulkan/Metal prebuilt; CPU last. An operator's `OLLAMA_LLM_LIBRARY` wins (`cpu`, or an explicit `cuda_v*` runner). Measured by the operator on the MX130: the bundled CUDA engine ~750 ms warm for the 10-document shape vs 2,556 ms on the Vulkan engine (over the 2000 ms budget) — the reason for the preference; a fresh-home CUDA start measured 775 ms warm. The port is chosen at start (`0`-bind), recorded in the sentinel, and **never 8082**. Readiness is a real two-document `/v1/rerank` ranking probe; the child is killed and reaped if it fails. Spawning and finishing are separate (see §2c): the URL is handed to the node as soon as the process is spawned. |
+| point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). On a **fresh** node this is sufficient and NO HTTP write may happen: SAGE adopts the env at boot, nothing writes `reranker_managed=1` except `POST …/setup/start` (which the unmanaged path must never call), and the effective settings route already names our endpoint. The save is posted **only** when that effective config reports a genuinely stale preference (a different URL, or the reranker OFF). On such a node the supported headless clear is a **node-operator** save (`isCEREBRUMOperatorRequest`): `X-Agent-ID` must equal the node's own `NodeOperatorAgentID` — the CEREBRUM Root key at `<SAGE_HOME>/agent.key` — with a valid SAGE signature. The body is `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`; it probes the URL (2-doc rerank, 6 s), writes `reranker_managed=0`, and stops the managed sidecar. Jack's **companion** key is an ordinary agent and is refused 403, so it is never used as a fallback. |
+| verify | the node's **effective** configuration, never the fact that Jack posted: `GET /v1/dashboard/settings/reranker` → `enabled && url == ours` (`web/handler_reranker.go`; it reports the live `store.RerankerInfo()` = the attached `embedding.HTTPReranker` with persisted prefs applied, i.e. what hybrid recall calls). `/v1/dashboard/health` → `embedder.reranker.enabled` with our distinct label is the fallback for a build without the settings route. `setup/status` is **not** a confirmation surface: it describes only the MANAGED `rerankd` sidecar (`web/reranker_setup_handler.go`), so on a fresh node that adopted `SAGE_RERANK_*` at boot it says `running=false, url=""`. |
+| stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
+
+Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure ⇒
+SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose
+effective settings still name another endpoint (or report OFF), ⇒ `Fallback`: Jack stops its
+server and returns to the managed sidecar. If
+the save is accepted but the node's report cannot be read, Jack leaves its server up and reports
+`UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. A home with
+no node-operator key (only the companion) is reported rather than faked, and falls back. The recall
+fallback (`RERANK FALLBACK`) is unchanged: Jack's server writes `<SAGE_HOME>/jack-rerankd.log`, and
+the sentinel's `rerank.log` points the witness at it.
+
+The guided setup routes (`setup/status`, `install-engine`, `download`, `start`) are
+`web/reranker_setup_handler.go`, inside the dashboard router's protected group. Their operator
+authority is the dashboard SPA's **browser shape** — `Origin` equal to the request authority plus
+`Sec-Fetch-Site: same-origin` — and **no agent identity**. Jack signs nothing here. The node's
+browser arm (`web/handler.go` `isLoopbackCEREBRUMBrowserRequest`) rejects any request carrying
+`X-Agent-Id` outright, and `cerebrumBrowserLocalityGate` answers a signed non-operator with
+**403** even when both browser headers are present. Measured on a scratch node (#447): browser-only
+**200**, the same headers plus `X-Agent-Id` **403**, bare unsigned **403**. SAGE notes the header
+pair is not identity and only works with vault encryption off; the settings save above does NOT
+use it.
 
 | route | what Jack does |
 |---|---|
@@ -77,6 +109,60 @@ only recovery, because SAGE will not restart a dead sidecar on its own.
 Timeouts bound a wedged node, not the operator's first install: status **2 s**, start **160 s**
 (the route blocks up to 150 s loading the model), install-engine **15 min**, download **60 min**.
 
+## 2c. First start on a fresh home, the warm-budget rejection, and cold start (#505 gaps 1–3)
+
+A fresh SAGE home has **no** `<SAGE_HOME>/ollama`: the node installs Ollama on its first boot, but
+Jack spawns the reranker *before* the node and points it at the endpoint at node boot. On that home
+the only engines are the install record's. The Vulkan prebuilt is not an acceptable first-start
+engine: the operator measured it at **2,430 ms warm** for the ten-document shape (second run
+1,505 ms), over `SAGE_RERANK_TIMEOUT_MS=2000`. `install.sh` therefore also fetches the pinned
+**llama.cpp b11510 CUDA 12.8** prebuilt into `lib/jack/llama/<pin>/cuda/` (linux-x64, and only when
+an NVIDIA device is visible) and writes it FIRST in `rerank-engine.json`; it is not added to the
+embedder's record. The CUDA prebuilt links `libcudart.so.12`/`libcublas.so.12` at runtime, so when
+the loader cannot resolve them the installer also ships the release's `cudart` archive beside the
+binary. Install-size impact: **+164 MiB** download / 213 MiB on disk with a system CUDA 12 runtime;
+the runtime archive adds **+567 MiB** download / +829 MiB on disk (≈1.06 GiB total) when the loader
+cannot resolve CUDA 12. The runtime must recognise that
+engine: `RerankLocation::probe_bins` puts it in the `--list-devices` list before the Vulkan
+embedder (otherwise the MX130 enumerates as a Vulkan device), and `engine_candidates` prefers it on
+a CUDA placement. A machine without CUDA still selects the Vulkan/Metal engine.
+
+**The install record is independent of the embedder.** Observed on a fresh-prefix bundle install
+with the laptop config `JACK_EMBED_LOCAL=skip` (Jetson embeddings, local reranker): the installer
+printed `skipping the local embedder` and installed **no reranker at all** — no GGUF, no engines,
+no CUDA fetch — because the reranker block was nested inside the embedder branch after the embedder
+GGUF verified. `install.sh` now decides the two tiers separately and fetches the shared prebuilt
+engines once for whichever tiers are on: `JACK_RERANK=skip|fetch` is the reranker's own switch, and
+its `auto` default fetches on a network install or whenever `JACK_EMBED_LOCAL` is set explicitly
+(the remote-embedder + local-reranker configuration). `JACK_RERANK_CUDA=skip` remains a separate
+knob: it writes the Vulkan/CPU engines only and says that no CUDA download or disk is paid. A bare
+offline/tarball install with no `JACK_*` set (the CI `install-smoke` shape) still fetches neither
+tier, so no multi-GB artifact is pulled there. In the `JACK_EMBED_LOCAL=skip` case the installer
+writes only `<prefix>/etc/jack/rerank-engine.json` (CUDA engine first, then Vulkan/CPU) with the
+pinned `lib/jack/models/bge-reranker-v2-m3-Q8_0.gguf`.
+
+**The warm budget is a gate, not a report.** `try_finish_within` (bounded session path) and
+`finish_best` (background) both measure the ten-document call after readiness; if it exceeds the
+budget the child is killed and the NEXT candidate is tried (operator `OLLAMA_LLM_LIBRARY` →
+bundled/record CUDA → record Vulkan/Metal; CPU is not a second server on a GPU plan). Each
+rejection is written to the `jack-rerank:` debug sink as `engine <name> rejected: warm 10-doc probe
+<ms> ms EXCEEDS SAGE_RERANK_TIMEOUT_MS=<budget> — trying the next engine`, and an accepted server's
+evidence line carries `rejected <name>: …`. When no candidate meets the budget the placement FAILS:
+the reason (with every measured number) goes to `report_jack_rerank_failure` and the existing
+managed-sidecar fallback, and no Jack server is kept.
+
+**Cold start is bounded, then off the session's critical path.** The operator measured a CUDA cold
+readiness of **33,979 ms** (first answer, model load and kernel warm-up included) against ~775 ms
+warm. The start is split: `spawn_first` picks the port and spawns the engine (milliseconds), then
+`try_finish_within` gets a **3 s grace** (`READY_GRACE`). A warm-cache engine answers inside the
+grace and takes the exact pre-async
+reconcile/record path; a genuinely cold one is returned alive, the node still receives the URL in
+its env triple, and `finish_planned_rerank` runs readiness + the warm budget walk in a background
+thread after the node is up. A turn therefore waits at most the 3 s grace, never for the 34 s load;
+a recall that races the load falls back to RRF, which SAGE logs. The provisional sentinel record is
+`warming: true`, so an attacher does not mistake the load window for "no reranker" and start the
+managed sidecar behind a running node.
+
 ## 4. Evidence — Jack's own probe, not just "the node said so"
 
 Once the status says the sidecar runs, Jack sends two real `POST /v1/rerank` calls to the reported
@@ -87,16 +173,20 @@ URL (default 8082):
   or answering for another model is rejected with the reason. Scores are raw cross-encoder
   **logits**, not probabilities (measured: `-0.083` / `-10.64`; a real list spans `-11.0 … 10.65`),
   so only finiteness is required, not a `[0,1]` range.
-- a ten-document **steady** probe — the shape a real hybrid recall sends (`top_k = 5` × SAGE's
-  oversample 2). Its measured cost is printed beside the **`SAGE_RERANK_TIMEOUT_MS`** budget
-  (default 2000 ms) and flagged when it exceeds it.
+- a ten-document **warm** probe — the shape a real hybrid recall sends (`top_k = 5` × SAGE's
+  oversample 2). The two-document readiness call above is the discarded warm-up; only this warm
+  ten-document cost is printed beside the **`SAGE_RERANK_TIMEOUT_MS`** budget (default 2000 ms)
+  and flagged when it exceeds it. A cold first answer (measured 5,463 ms on the Vulkan engine,
+  model load/engine warm-up included) is labelled `cold readiness` and is never presented as the
+  budget check.
 
-The evidence line names the URL, model, first-answer latency, the ten-document cost, and **SAGE's
-sidecar log path**:
+The evidence line names the URL, model, the **cold** first-answer latency, the **warm**
+ten-document cost, and **SAGE's sidecar log path**:
 
 ```
-jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — ready in
-<ms> ms, 10-doc probe <ms> ms vs SAGE_RERANK_TIMEOUT_MS=<budget>; sidecar log <SAGE_HOME>/rerankd.log
+jack: managed reranker at http://127.0.0.1:8082 (model bge-reranker-v2-m3 (Q8_0)) — cold
+readiness <ms> ms, warm 10-doc probe <ms> ms vs SAGE_RERANK_TIMEOUT_MS=<budget>; sidecar log
+<SAGE_HOME>/rerankd.log
 ```
 
 The node's own dashboard health (`embedder.reranker`) is read **after** the probe as a read-back,
@@ -116,8 +206,10 @@ A reranker line that arrives AFTER the interactive TUI takes the screen adds no 
 to the `jack-rerank:` debug sink only. The screen keeps its frame, and the outcome stays visible
 through the pre-screen notice, `/status`, and the sentinel record.
 
-Teardown does **not** touch the reranker. The embedder is stopped by identity with the node; the
-managed sidecar is SAGE's, is shared with the operator's node, and is re-adopted on the next boot.
+Teardown does **not** touch SAGE's managed reranker. The embedder is stopped by identity with the
+node; the managed sidecar is SAGE's, is shared with the operator's node, and is re-adopted on the
+next boot. Jack's **own** GPU server (§2b) is different: its sentinel record carries
+`owner: "jack"`, and the last attacher's teardown stops it by pid + start time.
 
 ## 5b. The recall route the reranker actually orders (S1b)
 
@@ -207,6 +299,33 @@ class of device (an even longer document set; #436 note 24242).
 
 Still open:
 
+- **Operator-measured, NOT this branch's (engine preference).** The isolated MX130 run measured the
+  prebuilt Vulkan b11510 engine at cold readiness **4,318 ms** and warm 10-doc **2,556 ms** (over
+  `SAGE_RERANK_TIMEOUT_MS=2000`), while Ollama's bundled `llama-server` with `cuda_v12` did
+  **~750 ms warm** for the same 10 documents on the same card. The **fresh-home** run then found
+  the recursion in that preference: with no `<SAGE_HOME>/ollama` yet, the reranker fell to the
+  Vulkan prebuilt and Jack accepted its **2,430 ms** warm (second run 1,505 ms) while CUDA cold
+  readiness was **33,979 ms**. This branch ships the pinned CUDA engine in the rerank record,
+  rejects an over-budget engine instead of keeping it, and moves the cold wait off the session's
+  critical path. UNMEASURED here: the fresh-home rerun end to end (CUDA chosen on first start,
+  warm under budget, and a turn that does not wait for the 34 s load) — the operator's rerun is
+  the witness. The CI tests use stand-ins (a 1.2–2 s warm probe against a 300–500 ms budget); they
+  do not load a model and do not exercise a real CUDA device.
+- **The CUDA cold start is ~34 s on compute 5.0 (#506).** The operator measured CUDA cold
+  readiness at **33,979 ms** against ~775 ms warm on the MX130. Read-only inspection of the shipped
+  b11510 engine: SASS is embedded only for `sm_86`/`sm_89`/`sm_120a`, while PTX is embedded for
+  `sm_50`/`sm_61`/`sm_70`/`sm_75`/`sm_80`/`sm_90` — a compute-5.0 card can only use the `sm_50`
+  PTX, so the driver JIT-compiles the kernel set on module load; that is the likely source of the
+  cost. The driver cache directory
+  (`~/.nv/ComputeCache`) had entries written during the run, but a warm second start and the effect
+  of pinning `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` are UNMEASURED; shipping `sm_50` SASS would be
+  a packaging change. Recall during the window is safe and loud: SAGE's rerank budget expires, RRF
+  order is kept, and the fallback is logged/reported as `RERANK FALLBACK`.
+- **Operator-measured, NOT this branch's (confirmation).** The isolated node's `sage-gui.log`
+  carries `hybrid recall reranker enabled … url=http://127.0.0.1:42165` with **no** `setup/start`
+  call, yet the old `setup/status` check saw no reranker and fired a needless node-operator save.
+  The effective settings route is now the witness; the fresh/stale/refused arms are tested against
+  stand-ins, not the laptop.
 - **RESOLVED in the pin bump:** SAGE **v11.25.1** (PR #528) sizes the pool from the caller's
   `top_k × oversample` and honours `SAGE_RERANK_MAX_CANDIDATES`. The pool-cap handoff is closed for
   this node version; the earlier 100-document measurement stays as the evidence that motivated it.

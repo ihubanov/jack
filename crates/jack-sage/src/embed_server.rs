@@ -160,6 +160,23 @@ pub(crate) struct EngineEntry {
     pub(crate) path: String,
 }
 
+impl EngineEntry {
+    /// The launch profile this engine was built for (`vulkan`, `metal`, `cpu`, …).
+    pub(crate) fn backend(&self) -> &str {
+        &self.backend
+    }
+}
+
+/// Whether a record `backend` names a GPU launch profile. The installer's ORDER is not the
+/// contract — the backend name is, so a record that lists `cpu` first is still tried on the GPU
+/// before it falls back.
+pub(crate) fn is_gpu_backend(backend: &str) -> bool {
+    matches!(
+        backend.to_ascii_lowercase().as_str(),
+        "vulkan" | "metal" | "gpu" | "cuda" | "rocm"
+    )
+}
+
 /// Where the local embedding server and its model live, once found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLocation {
@@ -785,15 +802,9 @@ pub(crate) fn pick_engines(
     engines: &[EngineEntry],
     prefix: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let is_gpu = |backend: &str| {
-        matches!(
-            backend.to_ascii_lowercase().as_str(),
-            "vulkan" | "metal" | "gpu" | "cuda" | "rocm"
-        )
-    };
     let gpu = engines
         .iter()
-        .find(|e| is_gpu(&e.backend))
+        .find(|e| is_gpu_backend(e.backend()))
         .or_else(|| engines.first())
         .ok_or_else(|| "the local embedder record names no engine".to_string())?;
     let cpu = engines
