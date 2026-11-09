@@ -35,6 +35,11 @@ use jack_dynmem::{
 };
 use serde_json::{json, Value};
 
+/// The two end-to-end tests share one process environment: the second sets/restores `JACK_*` and
+/// `HUNCH_BACKEND_*` for the spawn's inherited-backend mapping, so both take this lock. Serializing
+/// them also keeps a spawn in the first test from racing a mutation in the second.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 /// `ln(0.9)` — the p_yes the stub encodes in the Y token's logprob.
 const STUB_LOGPROB_YES: f64 = -0.105_360_515_657_826_28;
 const STUB_YES: f64 = 0.9;
@@ -142,6 +147,9 @@ fn checks() -> BTreeMap<String, YesNoCheck> {
 #[test]
 #[ignore = "needs a built hunch.pyz via JACK_HUNCH_E2E; CI runs it explicitly"]
 fn the_bundled_hunch_answers_a_judge_call_through_the_library_transport() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let bundle = std::env::var("JACK_HUNCH_E2E")
         .expect("JACK_HUNCH_E2E must name a built hunch.pyz — this test fails rather than skips");
     let bundle = PathBuf::from(bundle);
@@ -216,6 +224,118 @@ fn the_bundled_hunch_answers_a_judge_call_through_the_library_transport() {
         1,
         "stub saw {} requests, expected exactly 1",
         seen.len()
+    );
+
+    drop(transport);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #511: a **fresh-install-shaped** environment reaches the real bundled child.
+///
+/// The managed config names no endpoint (what `install.sh` writes), and the only endpoint
+/// information is Jack's own `JACK_BASE_URL` / `JACK_API_KEY`. The spawn must map those onto
+/// Hunch's `HUNCH_BACKEND_*`. This is the A/B's discriminator on the real path: the real v2.1.0
+/// child answers `no LLM endpoint` when only `JACK_*` is exported, and one calibrated verdict when
+/// the spawn adds `HUNCH_BACKEND_*`.
+#[test]
+#[ignore = "needs a built hunch.pyz via JACK_HUNCH_E2E; CI runs it explicitly"]
+fn a_jack_only_environment_reaches_the_bundled_hunch() {
+    let bundle = std::env::var("JACK_HUNCH_E2E")
+        .expect("JACK_HUNCH_E2E must name a built hunch.pyz — this test fails rather than skips");
+    let bundle = PathBuf::from(bundle);
+    assert!(
+        bundle.is_file(),
+        "JACK_HUNCH_E2E points at {}, which is not a file",
+        bundle.display()
+    );
+
+    let (base_url, seen) = serve_stub();
+
+    let dir = std::env::temp_dir().join(format!("jack-hunch-e2e-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let managed = dir.join("managed.json");
+    // A fresh install writes no endpoint; the spawn adds the model and mode, never a `base_url`.
+    std::fs::write(&managed, json!({"mode": "one_token"}).to_string())
+        .expect("write managed config");
+
+    let cfg = JudgeConfig {
+        url: DEFAULT_JUDGE_URL.to_string(),
+        model: Some("stub-model".to_string()),
+        api_key: None,
+        mode: JudgeMode::Library,
+        mode_explicit: true,
+    };
+    let provision = JudgeProvision {
+        child: Some(bundle),
+        managed_config: Some(managed.clone()),
+        manifest: None,
+    };
+
+    // The process environment is global; keep the mutation window closed and always restore.
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Jack's own names come from the generated self-map's source constants, never a second literal
+    // (a new `"JACK_…"` string here would drift the committed self-map).
+    let jack_url = jack_config::BASE_URL_KEYS[0];
+    let jack_key = jack_config::API_KEY_KEYS[0];
+    let names = [jack_url, jack_key, "HUNCH_BACKEND_URL", "HUNCH_BACKEND_KEY"];
+    let saved: Vec<(String, Option<String>)> = names
+        .iter()
+        .map(|name| ((*name).to_string(), std::env::var(name).ok()))
+        .collect();
+    std::env::set_var(jack_url, &base_url);
+    std::env::set_var(jack_key, "stub-key");
+    std::env::remove_var("HUNCH_BACKEND_URL");
+    std::env::remove_var("HUNCH_BACKEND_KEY");
+
+    let transport = LibraryTransport::new(cfg, provision);
+    let verdict = transport.judge(
+        &json!({"turn": "a fresh install reaches Jack's own gateway"}),
+        &checks(),
+        Some(Effort::High),
+        30_000,
+    );
+
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(&name, value),
+            None => std::env::remove_var(&name),
+        }
+    }
+    drop(_guard);
+
+    let verdict = verdict.expect(
+        "a JACK_*-only environment must reach the real bundled hunch (#511): before the spawn \
+         mapped Jack's endpoint onto HUNCH_BACKEND_URL the child answered `no LLM endpoint`",
+    );
+    let p_yes = *verdict
+        .get("pin")
+        .unwrap_or_else(|| panic!("verdict was {verdict:?}, expected a p_yes"));
+    assert!(
+        (p_yes - STUB_YES).abs() < 1e-6,
+        "p_yes was {p_yes}, expected {STUB_YES}"
+    );
+
+    // A real request reached the stub through the inherited endpoint: this is not a cached or
+    // fallback answer.
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "stub saw {} requests, expected exactly 1",
+        seen.len()
+    );
+    drop(seen);
+
+    // The managed config still names no endpoint: the file is not where the fix lives.
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&managed).expect("read managed config"))
+            .expect("managed config is JSON");
+    assert!(
+        written.get("base_url").is_none(),
+        "the fix is the inherited env, not a written endpoint: {written}"
     );
 
     drop(transport);

@@ -122,6 +122,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_API_KEY",
+          "path": "crates/jack-dynmem/src/judge_child.rs"
+        },
+        {
           "name": "JACK_AUTODISPATCH",
           "path": "crates/jack-core/src/dispatch.rs"
         },
@@ -200,6 +204,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-core/tests/provider_wire_turn.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-dynmem/src/judge_child.rs"
         },
         {
           "name": "JACK_CHILD_MAX_TOOL_CALLS",
