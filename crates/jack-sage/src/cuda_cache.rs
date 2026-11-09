@@ -155,7 +155,12 @@ mod tests {
     #[test]
     fn the_cache_pair_carries_the_measured_values() {
         let mut cmd = Command::new("/nonexistent/llama-server");
-        apply_cuda_cache_env(&mut cmd, Some(Path::new("/home/u/.jack/cuda-cache")), None, None);
+        apply_cuda_cache_env(
+            &mut cmd,
+            Some(Path::new("/home/u/.jack/cuda-cache")),
+            None,
+            None,
+        );
         assert_eq!(
             env_of(&cmd, CUDA_CACHE_MAXSIZE_ENV).as_deref(),
             Some(OsStr::new(CUDA_CACHE_MAXSIZE))
