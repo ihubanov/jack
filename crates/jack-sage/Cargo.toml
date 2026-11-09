@@ -23,6 +23,10 @@ jack-sandbox.workspace = true
 # so the wire reads the same single source of truth as every other knob — never a vendor-shared
 # name (#207).
 jack-config.workspace = true
+# The process-wide `--debug` sink (#292). The node's `ignored_fields` report is known only at this
+# wire (#500 note 26915), and the sink is the same seam every layer below the CLI writes through.
+# The `debug` module is always compiled; `live-transport` stays optional and off here.
+jack-provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
