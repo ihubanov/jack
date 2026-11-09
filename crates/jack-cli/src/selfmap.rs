@@ -738,7 +738,7 @@ fn skills_section() -> Value {
 
 fn commands_section() -> Value {
     json!({
-        "interactive_builtins": crate::slash::INTERACTIVE_BUILTINS,
+        "interactive_builtins": crate::slash::interactive_builtins().collect::<Vec<_>>(),
         "non_interactive": {
             "builtins": Vec::<String>::new(),
             "rule": "skills only",

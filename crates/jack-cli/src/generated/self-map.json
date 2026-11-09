@@ -93,13 +93,13 @@
         "orchestrate"
       ],
       "interactive_builtins": [
-        "quit",
-        "exit",
         "help",
         "effort",
         "model",
+        "review",
         "rewind",
-        "review"
+        "quit",
+        "exit"
       ],
       "non_interactive": {
         "builtins": [],

@@ -1,18 +1,67 @@
-//! Tab-completion for slash commands (#213, T-52/T-53/T-55).
+//! Tab-completion for slash commands (#213, T-52/T-53/T-55) and the ONE command registry (#512).
 //!
-//! **Scope:** slash commands only — file paths and `@` are later (T-54). The list is the REAL one:
-//! a menu can never offer a command Jack does not serve, or it re-creates the fabrication T-51
-//! closed (a suggestion that does nothing).
+//! **Scope:** slash commands only — file paths and `@` are a later seam (T-54). [`COMMANDS`] is
+//! the **single source of truth** for every surface that names or offers a command: the completion
+//! menu ([`matches`]), the `/help` reply, and the interactive interception table (both read
+//! [`COMMANDS`] through `jack-cli`'s `slash` module). A command added here appears in all three,
+//! and a menu can never offer a command Jack does not serve (T-51's fabrication) or withhold one
+//! Jack does serve (#512 — the menu withheld three commands `/help` advertised because each
+//! surface kept its own hand-maintained list).
 //!
 //! **Operator-specified, not observed** (`docs/TUI_ARCHITECTURE_SPEC.md` §12).
 
-/// The commands Jack serves, in menu order. Keep in step with the interception in `run_interactive`
-/// and with `turn.rs`'s reported `slash_commands`.
+/// One command Jack serves: the name as typed (with the leading `/`) and a one-line description.
 ///
-/// `/model` (#507) is here because the interactive surface serves it: no argument opens the model
-/// picker, `/model <name>` switches the session's model. A menu entry that did nothing would
-/// re-create the fabrication T-51 closed.
-pub const COMMANDS: &[&str] = &["/help", "/effort", "/model", "/quit"];
+/// The reference's suggestion source is fuzzy-indexed by name **and** description (§12), so the
+/// description travels with the name in the one registry rather than in a second table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    /// The command as typed, including the leading `/` (e.g. `/help`).
+    pub name: &'static str,
+    /// A one-line description of what the command does.
+    pub description: &'static str,
+}
+
+/// The commands Jack serves, in the order `/help` advertises them. THE single registry: the
+/// completion menu, the `/help` reply, and the interactive interception table all derive from it.
+///
+/// `/model` (#507) is served: no argument opens the model picker, `/model <name>` switches the
+/// session's model.
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "/help",
+        description: "show the commands Jack serves",
+    },
+    Command {
+        name: "/effort",
+        description: "show the session's reasoning effort",
+    },
+    Command {
+        name: "/model",
+        description: "pick or switch the session model",
+    },
+    Command {
+        name: "/review",
+        description: "list and decide memories the gate holds",
+    },
+    Command {
+        name: "/rewind",
+        description: "restore the files of an earlier turn",
+    },
+    Command {
+        name: "/quit",
+        description: "end the session",
+    },
+    Command {
+        name: "/exit",
+        description: "end the session (same as /quit)",
+    },
+];
+
+/// The command names in registry order, leading `/` included.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().map(|command| command.name)
+}
 
 /// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
 /// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
@@ -26,10 +75,8 @@ pub fn matches(input: &str) -> Vec<&'static str> {
         return Vec::new();
     };
     let needle: Vec<char> = rest.chars().flat_map(|c| c.to_lowercase()).collect();
-    let mut out: Vec<&'static str> = COMMANDS
-        .iter()
-        .copied()
-        .filter(|cmd| is_subsequence(&needle, cmd))
+    let mut out: Vec<&'static str> = names()
+        .filter(|&cmd| is_subsequence(&needle, cmd))
         .collect();
     out.sort_by_key(|c| (!c.starts_with(input), c.len(), *c));
     out
@@ -96,15 +143,20 @@ mod tests {
         // Tab cannot extend `/`: it is already the longest common prefix of every command, so it
         // must leave the composer alone. The menu disambiguates instead.
         assert_eq!(complete("/"), None);
-        assert_eq!(longest_common_prefix(COMMANDS).as_deref(), Some("/"));
+        let all: Vec<&str> = names().collect();
+        assert_eq!(longest_common_prefix(&all).as_deref(), Some("/"));
     }
 
     #[test]
     fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
-        // `/e` fuzzily matches `/effort`, `/help` AND `/model` — an `e` is a subsequence of each.
-        // Their common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the
-        // dropdown disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
-        assert_eq!(matches("/e"), vec!["/effort", "/help", "/model"]);
+        // `/e` fuzzily matches every command whose name contains an `e` as a subsequence:
+        // `/effort`, `/exit`, `/help`, `/model`, `/review` and `/rewind`. Their common prefix is
+        // just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown disambiguates).
+        // This is the subsequence matcher's behaviour, not prefix matching.
+        assert_eq!(
+            matches("/e"),
+            vec!["/exit", "/effort", "/help", "/model", "/review", "/rewind"]
+        );
         assert_eq!(complete("/e"), None);
         // A longer, unambiguous stem completes outright.
         assert_eq!(complete("/ef").as_deref(), Some("/effort"));
@@ -116,12 +168,12 @@ mod tests {
         // must rank above any command it merely fuzzy-matches — even a shorter one. Ranking by
         // length alone put `/help` (5) over `/effort` (7), so `/e` + Enter ran the wrong command.
         let ranked = matches("/e");
-        assert_eq!(ranked.first().copied(), Some("/effort"));
+        assert_eq!(ranked.first().copied(), Some("/exit"));
         // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
-        // `/model` (6).
-        assert_eq!(ranked.last().copied(), Some("/model"));
-        // Two prefix hits still fall back to shorter-first.
-        assert_eq!(matches("/").first().copied(), Some("/help"));
+        // `/model` (6) before `/review`/`/rewind` (7).
+        assert_eq!(ranked.last().copied(), Some("/rewind"));
+        // Two prefix hits still fall back to shorter-first (`/exit` before `/effort`).
+        assert_eq!(matches("/").first().copied(), Some("/exit"));
     }
 
     #[test]
@@ -140,8 +192,21 @@ mod tests {
     /// whose name starts with `m`), so Enter after `/model` reaches the real dispatch.
     #[test]
     fn model_is_on_the_menu() {
-        assert!(COMMANDS.contains(&"/model"));
+        assert!(COMMANDS.iter().any(|command| command.name == "/model"));
         assert_eq!(matches("/m"), vec!["/model"]);
         assert_eq!(complete("/mo").as_deref(), Some("/model"));
+    }
+
+    /// #512: the menu offers EVERY command the registry serves — the direction that was broken
+    /// (`/review`, `/rewind` and `/exit` were served and advertised but absent from the menu).
+    #[test]
+    fn the_menu_offers_every_registered_command() {
+        assert_eq!(matches("/").len(), names().count());
+        for name in names() {
+            assert!(
+                matches("/").contains(&name),
+                "the menu withholds the served command {name}"
+            );
+        }
     }
 }
