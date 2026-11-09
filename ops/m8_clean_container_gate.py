@@ -171,6 +171,44 @@ def assert_installed(path_output: str) -> None:
         raise GateFail("installed `jack` did not resolve on PATH after the installer ran")
 
 
+def assert_host_python_absent(text: str) -> None:
+    """A6 (#516): the gate image is python-free, so the judge can only run on the BUNDLED runtime.
+
+    This is what makes the clean-container run evidence of self-containedness: if the image ever
+    supplies python3, the run would no longer prove that the bundle's judge needs no host
+    interpreter, so a host interpreter is a FAIL here rather than a convenience.
+    """
+    got = text.strip()
+    if got != "ABSENT":
+        raise GateFail(
+            f"the gate image has a host python3 at {got!r}; #516 requires the M8 image to stay "
+            "python-free so the run proves the bundle is self-contained"
+        )
+
+
+def assert_bundled_python(marker: str, version: str) -> None:
+    """A6 (#516): the installed bundle carries its own RUNNABLE CPython."""
+    if marker.strip() != "yes":
+        raise GateFail(
+            "the installed bundle carries no runnable bundled Python at "
+            "lib/jack/python/bin/python3 (#516)"
+        )
+    if not version.strip():
+        raise GateFail("the bundled Python printed no --version output (#516)")
+
+
+def assert_judge_available(exit_text: str, output: str) -> None:
+    """A6 (#516): the installed judge ANSWERS through that interpreter — not merely exit 0."""
+    status = exit_text.strip()
+    if status != "0":
+        raise GateFail(
+            f"the installed jack-hunch failed (exit {status or '?'}); the judge is NOT available: "
+            f"{output[:200]!r}"
+        )
+    if not output.strip():
+        raise GateFail("jack-hunch --selftest printed nothing: an available judge answers")
+
+
 # --------------------------------------------------------------------------------------
 # Artifact validation (A1) -- the M5 zero-byte lesson
 # --------------------------------------------------------------------------------------
@@ -279,8 +317,22 @@ def run_self_test() -> int:
     # (a nonce inside other text passed), so it is removed, not merely supplemented.
     assert_nonce("M8-abc123\n", "M8-abc123")
     assert_installed("/work/prefix/bin/jack\n")
+    # A6 (#516): the judge must be AVAILABLE with NO host python3, through the bundle's own
+    # interpreter. Positive samples first, then every wrong shape.
+    assert_host_python_absent("ABSENT\n")
+    assert_bundled_python("yes\n", "Python 3.12.16\n")
+    assert_judge_available("0\n", "selftest: judge answered yes to a calibrated question\n")
+    check(True, "judge-availability positive samples pass (#516)")
     check(True, "version/nonce/installed positive samples pass")
     expect_fail(lambda: assert_version("error: no such option\n"), "non-version output is rejected")
+    expect_fail(lambda: assert_host_python_absent("/usr/bin/python3\n"),
+                "a HOST python3 in the gate image is rejected (#516)")
+    expect_fail(lambda: assert_bundled_python("no\n", ""),
+                "a bundle without its own runnable interpreter is rejected (#516)")
+    expect_fail(lambda: assert_judge_available("127\n", "no interpreter\n"),
+                "a judge that cannot run is rejected (#516)")
+    expect_fail(lambda: assert_judge_available("0\n", "\n"),
+                "a SILENT judge (exit 0, no answer) is rejected (#516)")
     expect_fail(lambda: assert_nonce("hello M8-zzz999", "M8-abc123"), "a mutated nonce is rejected")
     # #122 — a turn that CONTAINS the prompt (or the nonce inside any other text) must NOT satisfy
     # A5. Mirrors M7's #107 "prefix-only echo does NOT satisfy the full probe". Samples are the
@@ -564,6 +616,28 @@ export PATH="$PREFIX/bin:$PATH"
 command -v jack > out/jack.path 2>&1
 jack --version > out/version.txt 2>&1
 
+# --- #516: the judge must be AVAILABLE with NO host python3 in this image ---------------
+# Record the host lookup (this image must say ABSENT), then run the INSTALLED shim, which must
+# select the bundle's OWN interpreter and get an answer out of the judge. All judgement is on
+# the host; here we only record what happened, including a nonzero shim status.
+if p="$(command -v python3 2>/dev/null)"; then
+  printf '%s\n' "$p" > out/host_python.txt
+else
+  printf 'ABSENT\n' > out/host_python.txt
+fi
+BUNDLED_PY="$PREFIX/lib/jack/python/bin/python3"
+if [ -x "$BUNDLED_PY" ] && "$BUNDLED_PY" --version > out/bundled_python.txt 2>&1; then
+  printf 'yes\n' > out/bundled_python.marker
+else
+  printf 'no\n' > out/bundled_python.marker
+  : > out/bundled_python.txt
+fi
+if "$PREFIX/bin/jack-hunch" --selftest > out/judge.txt 2>&1; then
+  printf '0\n' > out/judge.exit
+else
+  printf '%s\n' "$?" > out/judge.exit
+fi
+
 # --- the turn needs a model endpoint; refuse a blank var (would be a silent no-op) -------
 [ -n "${JACK_BASE_URL:-}" ] || { echo "ENDPOINT_UNSET" >&2; exit 31; }
 echo "endpoint_set=yes" > out/endpoint.txt
@@ -665,6 +739,16 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
             f"{proc.returncode}; turn.err tail: {tail})"
         )
     assert_nonce(read("turn.txt"), nonce)                   # A5
+
+    # A6 (#516): the judge is AVAILABLE, running on the bundle's interpreter, in an image with
+    # no host python3. "Installer exit 0" alone is not this assertion.
+    assert_host_python_absent(read("host_python.txt"))
+    assert_bundled_python(read("bundled_python.marker"), read("bundled_python.txt"))
+    assert_judge_available(read("judge.exit"), read("judge.txt"))
+    print(
+        "judge: AVAILABLE via bundled "
+        f"{read('bundled_python.txt').strip()} (host python3 ABSENT, #516)"
+    )
 
     info.update(engine=engine, image=image, image_digest=digest, nonce=nonce)
     return info

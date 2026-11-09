@@ -26,8 +26,10 @@
 # complete stack — `jack` + `sage-gui` + a prebuilt `hunch.pyz` judge + the shipped
 # `ops/{bundle-pin-check,bundle-health-check}.sh`. In that shape all three components are
 # installed, every pin is checked, the health check runs, and ANY drift or missing piece is a
-# hard failure (never the old "could not verify manually" note). The Hunch zipapp needs
-# `python3 >= 3.10` on the host — checked and FAILED loudly, not warned, when absent.
+# hard failure (never the old "could not verify manually" note). The linux-x64 bundle carries its
+# OWN pinned CPython (`python-runtime.tar.gz`), extracted to `<prefix>/lib/jack/python`; the Hunch
+# zipapp runs under it, and the host's `python3 >= 3.10` is used only when that tree is absent.
+# With neither interpreter the install FAILS loudly, never warns (#272 / #516).
 # An artifact without `bundle.lock` (the legacy jack / sage-only shape) installs exactly as
 # before: no new hard requirements.
 #
@@ -1256,6 +1258,13 @@ if [ -n "$BUNDLE_LOCK" ]; then
     for c in jack sage-gui hunch.pyz; do
         [ -s "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but $c is missing or empty — refusing an incomplete bundle (#269 A1/S2)"
     done
+    # The judge's interpreter is a member too when the lock names one (#516). Refusing here (rather
+    # than discovering it at 2c) keeps the #82 fail-clean promise: no partial prefix is written.
+    PY_RT_PIN="$(sed -n 's/^PYTHON_RUNTIME_URL=//p' "$BUNDLE_LOCK" | head -1)"
+    if [ -n "$PY_RT_PIN" ]; then
+        [ -s "$BUNDLE_ROOT/python-runtime.tar.gz" ] ||
+            die "the bundle names a pinned Python runtime but python-runtime.tar.gz is missing or empty — refusing an incomplete bundle (#516)"
+    fi
 fi
 
 # --- 2. install -----------------------------------------------------------------------
@@ -1441,10 +1450,13 @@ fi
 # The offline resolution is scoped to the tier phase; later fetches (if any) are the network path.
 OFFLINE_TIERS=0
 
-# --- 2c. the bundled Hunch judge (#269 A2 / #272) --------------------------------------
-# Hunch ships as a prebuilt zipapp (`hunch.pyz`): no pip, no network, no daemon. Its stated host
-# prerequisite is python3 >= 3.10 — FAIL loudly, never warn, because a silently-missing judge
-# degrades every memory decision without telling anyone (#224's env-only trap in another form).
+# --- 2c. the bundled Hunch judge and its interpreter (#269 A2 / #272 / #516) ------------
+# Hunch ships as a prebuilt zipapp (`hunch.pyz`): no pip, no network, no daemon. Before #516 the
+# stated prerequisite was the HOST's python3 >= 3.10 — which debian:bookworm-slim does not have,
+# so the M8 clean-container install died fail-closed. The linux-x64 bundle now carries its OWN
+# pinned CPython (`python-runtime.tar.gz`, extracted to `<prefix>/lib/jack/python`); the host's
+# python3 is only a fallback. FAIL loudly, never warn, when neither exists: a silently-missing
+# judge degrades every memory decision without telling anyone (#224's env-only trap in another form).
 HUNCH_SRC=""
 if [ -n "${JACK_HUNCH_SRC:-}" ] && [ -f "$JACK_HUNCH_SRC" ]; then
     HUNCH_SRC="$JACK_HUNCH_SRC"
@@ -1453,26 +1465,74 @@ elif [ -n "$SRCDIR" ] && [ -f "$SRCDIR/hunch.pyz" ]; then
 elif [ -n "${TMP:-}" ] && [ -f "$TMP/unpacked/hunch.pyz" ]; then
     HUNCH_SRC="$TMP/unpacked/hunch.pyz"
 fi
+# The bundled interpreter travels as the pinned python-build-standalone install_only tarball.
+PYTHON_RUNTIME_SRC=""
+if [ -n "${JACK_PYTHON_RUNTIME_SRC:-}" ] && [ -f "$JACK_PYTHON_RUNTIME_SRC" ]; then
+    PYTHON_RUNTIME_SRC="$JACK_PYTHON_RUNTIME_SRC"
+elif [ -n "$SRCDIR" ] && [ -f "$SRCDIR/python-runtime.tar.gz" ]; then
+    PYTHON_RUNTIME_SRC="$SRCDIR/python-runtime.tar.gz"
+elif [ -n "${TMP:-}" ] && [ -f "$TMP/unpacked/python-runtime.tar.gz" ]; then
+    PYTHON_RUNTIME_SRC="$TMP/unpacked/python-runtime.tar.gz"
+fi
 if [ -n "$HUNCH_SRC" ]; then
-    command -v python3 >/dev/null 2>&1 ||
-        die "the bundle carries hunch.pyz but python3 was not found on PATH — Hunch requires python3 >= 3.10 (fail, not warn: an absent judge silently degrades memory)"
-    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-        PVER="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo unknown)"
-        die "the bundle carries hunch.pyz but python3 on PATH is $PVER — Hunch requires python3 >= 3.10"
-    fi
     LIBDIR="$PREFIX/lib/jack"
     mkdir -p "$LIBDIR" || die "cannot create $LIBDIR"
+    HUNCH_PY=""
+    if [ -n "$PYTHON_RUNTIME_SRC" ]; then
+        # Verify the pin BEFORE extracting, so a moved asset cannot become a runnable interpreter.
+        PY_WANT=""
+        if [ -n "$BUNDLE_LOCK" ]; then
+            PY_WANT="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$BUNDLE_LOCK" | head -1)"
+        fi
+        [ -n "$PY_WANT" ] ||
+            die "the bundle carries a python runtime but names no PYTHON_RUNTIME_SHA256 — refusing an unverifiable interpreter (#516)"
+        PY_GOT="$(file_sha256 "$PYTHON_RUNTIME_SRC")" ||
+            die "neither sha256sum nor shasum is on PATH — cannot verify the bundled python runtime"
+        [ "$PY_GOT" = "$PY_WANT" ] ||
+            die "the bundled python runtime does not match the pinned sha256 (want $PY_WANT, got $PY_GOT) — refusing to install a drifting bundle (#516)"
+        tar -xzf "$PYTHON_RUNTIME_SRC" -C "$LIBDIR" ||
+            die "failed to extract the bundled python runtime ($PYTHON_RUNTIME_SRC)"
+        [ -x "$LIBDIR/python/bin/python3" ] ||
+            die "the bundled python runtime did not provide python/bin/python3"
+        HUNCH_PY="$LIBDIR/python/bin/python3"
+        PY_INST_KB="$(du -sk "$LIBDIR/python" 2>/dev/null | awk '{print $1}')"
+        say "$PROG install: installed the bundled Python runtime to $LIBDIR/python (${PY_INST_KB:-?} KiB installed)"
+    fi
+    if [ -z "$HUNCH_PY" ]; then
+        command -v python3 >/dev/null 2>&1 ||
+            die "the bundle carries hunch.pyz but has no bundled python runtime and no python3 on PATH — Hunch requires python3 >= 3.10 (fail, not warn: an absent judge silently degrades memory; #516/#272)"
+        HUNCH_PY="$(command -v python3)"
+    fi
+    if ! "$HUNCH_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        PVER="$("$HUNCH_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo unknown)"
+        die "the bundle carries hunch.pyz but its interpreter ($HUNCH_PY) is $PVER — Hunch requires python3 >= 3.10"
+    fi
     install -m 0644 "$HUNCH_SRC" "$LIBDIR/hunch.pyz" || die "failed to install hunch.pyz to $LIBDIR/hunch.pyz"
-    # The shim resolves the zipapp relative to ITSELF, so a relocated prefix keeps working.
+    # The shim resolves the zipapp and interpreter relative to ITSELF, so a relocated prefix keeps
+    # working. #516: the bundled interpreter is preferred; the host's python3 is only a fallback.
+    # With neither it FAILS loudly instead of exec'ing a nonexistent program.
     cat > "$DESTDIR/jack-hunch" <<'SHIM'
 #!/bin/sh
-# jack-hunch — run the bundled Hunch judge (#269 A2). Installed by install.sh.
+# jack-hunch — run the bundled Hunch judge (#269 A2 / #516). Installed by install.sh.
+# Resolve the prefix with shell BUILTINS only. The #516 no-host-interpreter proof runs this shim
+# with a PATH holding nothing but this directory, so an external `dirname` cannot be assumed.
 SELF=$0
 case "$SELF" in
-  */*) DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd) ;;
-  *)   DIR=$(CDPATH= cd -- "$(dirname -- "$(command -v -- "$SELF")")" && pwd) ;;
+  */*) DIR=${SELF%/*} ;;
+  *)   DIR=$(command -v -- "$SELF") || { echo "jack-hunch: cannot locate itself ($SELF)" >&2; exit 127; }
+       case "$DIR" in */*) DIR=${DIR%/*} ;; *) DIR=. ;; esac ;;
 esac
-exec python3 "$DIR/../lib/jack/hunch.pyz" "$@"
+[ -n "$DIR" ] || DIR=.
+ZIP="$DIR/../lib/jack/hunch.pyz"
+BUNDLED="$DIR/../lib/jack/python/bin/python3"
+if [ -x "$BUNDLED" ]; then
+    exec "$BUNDLED" "$ZIP" "$@"
+fi
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$ZIP" "$@"
+fi
+echo "jack-hunch: no interpreter: the bundled Python runtime is missing and no python3 is on PATH (Hunch needs python3 >= 3.10; #516/#272)" >&2
+exit 127
 SHIM
     chmod 0755 "$DESTDIR/jack-hunch" || die "failed to make $DESTDIR/jack-hunch executable"
     say "$PROG install: installed the bundled Hunch judge (hunch.pyz) to $LIBDIR/hunch.pyz"

@@ -28,6 +28,15 @@ jack-<version>-linux-x64.tar.gz.sha256 # its digest (sha256sum format)
 | `jack` | the statically-linked Linux x86-64 binary |
 | `install.sh` | the installer (same file as repo-root `install.sh`) |
 | `LICENSE`, `NOTICE` | included when present at the repo root |
+| `sage-gui` | the pinned SAGE node |
+| `hunch.pyz` | the Hunch dynmem judge (a Python zipapp) |
+| `python-runtime.tar.gz` | the judge's own pinned CPython (`python-build-standalone` `install_only`, #516) |
+| `bundle.lock`, `sage-version.lock`, `ops/*` | the shipped pins and their check scripts |
+
+The judge's interpreter is a release asset pinned by full URL + sha256 in `bundle.lock`
+(`PYTHON_RUNTIME_*`); `install.sh` verifies the digest, extracts it to
+`<prefix>/lib/jack/python`, and `jack-hunch` prefers it. The **host's** `python3` is only a
+fallback for legacy artifacts — the linux-x64 bundle neither needs nor touches it (#516).
 
 ### 1.2 Static-linkage contract
 

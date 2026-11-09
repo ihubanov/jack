@@ -35,11 +35,22 @@ BUNDLE_LOCK="$ROOT/bundle.lock"
 
 read_pin() { sed -n "s/^$2=//p" "$1" | head -1; }
 
-# hunch_exec <path> [args...] — a zipapp is run through python3; an installed shim is run as-is.
+# hunch_python — the interpreter the judge runs under (#516). The bundle's OWN pinned CPython is
+# preferred; the host python3 is only a fallback for legacy artifacts. Empty output means neither.
+hunch_python() {
+    local bundled="${PREFIX:-}/lib/jack/python/bin/python3"
+    if [ -x "$bundled" ]; then printf '%s\n' "$bundled"; return 0; fi
+    command -v python3 2>/dev/null || return 1
+}
+
+# hunch_exec <path> [args...] — a zipapp is run through the selected interpreter; an installed shim
+# is run as-is (it selects the interpreter itself).
 hunch_exec() {
-    local bin="$1"; shift
+    local bin="$1" py; shift
     case "$bin" in
-        *.pyz) python3 "$bin" "$@" ;;
+        *.pyz)
+            py="$(hunch_python)" || { say "FAIL: judge — no interpreter: the bundled Python runtime is absent and no python3 is on PATH (#516)"; return 1; }
+            "$py" "$bin" "$@" ;;
         *)     "$bin" "$@" ;;
     esac
 }
