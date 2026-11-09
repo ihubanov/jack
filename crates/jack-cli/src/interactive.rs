@@ -1974,10 +1974,15 @@ pub async fn run_interactive(
                 let observer = LiveObserver {
                     turn,
                     tx: ui_tx.clone(),
-                    journal: session.as_ref().map(|session| TurnJournal {
-                        session: Arc::clone(session),
-                        written: Arc::clone(&written),
-                        abandoned: Arc::clone(&abandoned),
+                    journal: session.as_ref().map(|session| {
+                        // #520: start each turn with no model; the provider names this turn's.
+                        let mut journaled = session.lock_ok();
+                        journaled.set_effective_model(None);
+                        TurnJournal {
+                            session: Arc::clone(session),
+                            written: Arc::clone(&written),
+                            abandoned: Arc::clone(&abandoned),
+                        }
                     }),
                     // #388: the interactive lead fires and enforces the same `PreToolUse` /
                     // `PostToolUse` pair the `-p` driver arms. Before this, a plugin guard was
@@ -2349,6 +2354,9 @@ pub async fn run_interactive(
                         let detail = result.outcome.failure_detail(result.turns);
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock_ok();
+                            // #520: the provider's model for this turn, so the rows the observer
+                            // has not already journaled carry it too.
+                            session.set_effective_model(result.last_turn.model.as_deref());
                             // The observer already journaled every completed tool round; resume at
                             // its high-water mark so nothing is written twice. A user turn's
                             // opening message was written by `record_prompt` (at `start`), so its
@@ -2905,6 +2913,15 @@ impl jack_core::TurnObserver for LiveObserver {
     // SAGE call with no bound on how long the bridge takes.
     fn turn_settled(&self, _ok: bool) {
         self.send(UiEvent::TurnSettled { turn: self.turn });
+    }
+
+    // #520: the provider named the model serving this call. Record it on the journaled session so
+    // the assistant rows this turn writes carry the effective model (after any `/model` switch).
+    fn provider_model(&self, model: &str) {
+        if let Some(journal) = &self.journal {
+            let mut session = journal.session.lock_ok();
+            session.set_effective_model(Some(model));
+        }
     }
 
     fn text_delta(&self, text: &str) {

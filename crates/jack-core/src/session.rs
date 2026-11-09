@@ -405,6 +405,10 @@ pub struct Session {
     version: String,
     git_branch: String,
     prompt_id: String,
+    /// #520: the model id the provider reported for the turn currently being recorded. Stamped
+    /// into every assistant row written from it, so the transcript shows what actually served the
+    /// turn (after any `/model` switch). `None` leaves the row without a `model`, as before.
+    effective_model: Option<String>,
 }
 
 impl std::fmt::Debug for Session {
@@ -449,6 +453,7 @@ impl Session {
             version: "unknown".to_string(),
             git_branch,
             prompt_id: new_session_id(),
+            effective_model: None,
         })
     }
 
@@ -511,6 +516,17 @@ impl Session {
         Ok(())
     }
 
+    /// #520: set the model id the provider reported for the turn about to be recorded, so every
+    /// assistant row written from it carries `message.model` — the **effective** model after any
+    /// `/model` switch, not a config value read at startup. Pass `None` (or a blank id) to leave
+    /// subsequent assistant rows without a `model`.
+    pub fn set_effective_model(&mut self, model: Option<&str>) {
+        self.effective_model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+    }
+
     /// Append one loop-produced message: an `assistant` record, a plain `user` text record, or a
     /// tool-result `user` record (spec §4).
     ///
@@ -522,6 +538,9 @@ impl Session {
             Role::Assistant => {
                 let uuid = new_session_id();
                 let mut record = self.envelope("assistant", message);
+                if let Some(model) = &self.effective_model {
+                    record["message"]["model"] = json!(model);
+                }
                 record["uuid"] = json!(uuid);
                 self.link_and_write(&record)?;
                 self.last_assistant_uuid = Some(uuid);
@@ -592,6 +611,7 @@ impl Session {
             version: self.version.clone(),
             git_branch: self.git_branch.clone(),
             prompt_id: new_session_id(),
+            effective_model: self.effective_model.clone(),
         })
     }
 

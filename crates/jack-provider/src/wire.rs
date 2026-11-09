@@ -332,9 +332,16 @@ impl<R: BufRead> SseDecoder<R> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                // #520: the provider's own model id for this turn. It follows any `/model` switch,
+                // so the transcript records what served the turn rather than what was configured.
+                let model = parsed["message"]["model"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|m| !m.trim().is_empty());
                 self.pending.push_back(Ok(Event::MessageStart {
                     id,
                     role: Role::Assistant,
+                    model,
                 }));
             }
             "content_block_start" => {

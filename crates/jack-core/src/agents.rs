@@ -4460,6 +4460,7 @@ mod report_313_tests {
             last_turn: crate::agent::LastTurnFacts {
                 stop_reason: Some(StopReason::MaxTokens),
                 thinking_chars: 910,
+                model: None,
             },
             ..result(messages, TurnOutcome::EndTurn, turns)
         }
@@ -4495,6 +4496,7 @@ mod report_313_tests {
             last_turn: crate::agent::LastTurnFacts {
                 stop_reason: Some(StopReason::EndTurn),
                 thinking_chars: 400,
+                model: None,
             },
             ..result(
                 vec![user("task"), assistant(vec![])],

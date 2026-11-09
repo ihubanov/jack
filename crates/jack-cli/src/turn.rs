@@ -308,6 +308,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // synchronous `git` subprocess; keeping it off the session-write path means a slow or
             // stalled scan can never prevent the reply from being recorded (a --continue/--resume
             // would then reload the prompt but lose the reply). The scan stays best-effort.
+            // #520: stamp the assistant rows with the model the provider reported for this turn.
+            if let Some(session) = prep.session.as_mut() {
+                session.set_effective_model(result.last_turn.model.as_deref());
+            }
             if let Err(err) = finish_turn(
                 prep.session.as_mut(),
                 &prep.hooks,
@@ -392,6 +396,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // An autonomous turn has no user prompt to record (`record_prompt`), so only its
                 // messages are appended — the same shape the interactive driver journals.
                 if let Some(session) = prep.session.as_mut() {
+                    // #520: the provider's model for the relay turn, not the configured one.
+                    session.set_effective_model(relay.last_turn.model.as_deref());
                     for message in &relay.messages[start..] {
                         if let Err(err) = session.record_message(message) {
                             eprintln!("error: session: {err}");
@@ -760,6 +766,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // --continue/--resume would then reload the prompt but lose the reply). The scan
                 // stays best-effort.
                 if let Some(session) = prep.session.as_mut() {
+                    // #520: the provider's model for this turn, not the configured one.
+                    session.set_effective_model(result.last_turn.model.as_deref());
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
                             eprintln!("error: session: {err}");

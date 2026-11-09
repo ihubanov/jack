@@ -26,6 +26,8 @@ pub struct Usage {
 pub struct AssistantTurn {
     /// The message id, if [`Event::MessageStart`] supplied one.
     pub message_id: Option<String>,
+    /// #520: the model id the provider reported for this turn, if its wire carried one.
+    pub model: Option<String>,
     /// The assistant content — text and tool calls — in emission order.
     pub blocks: Vec<ContentBlock>,
     /// Why the turn ended, if a [`Event::MessageStop`] was seen.
@@ -71,6 +73,7 @@ enum Acc {
 #[derive(Debug, Default)]
 pub struct TurnAssembler {
     message_id: Option<String>,
+    model: Option<String>,
     blocks: Vec<Acc>,
     text: String,
     stop_reason: Option<StopReason>,
@@ -88,8 +91,9 @@ impl TurnAssembler {
     /// Fold one streamed frame into the turn under construction.
     pub fn push(&mut self, event: &Event) {
         match event {
-            Event::MessageStart { id, role: _ } => {
+            Event::MessageStart { id, role: _, model } => {
                 self.message_id = Some(id.clone());
+                self.model = model.clone();
             }
             Event::TextDelta { text } => self.text.push_str(text),
             // Thinking is display-only (#T-24): it is streamed straight to the observer and is
@@ -206,6 +210,7 @@ impl TurnAssembler {
         let marker_only_reply = !has_tool_use && crate::markup::is_bare_marker_reply(&visible_text);
         AssistantTurn {
             message_id: self.message_id,
+            model: self.model,
             blocks,
             stop_reason: self.stop_reason,
             usage: self.usage,
@@ -256,6 +261,7 @@ mod tests {
         Event::MessageStart {
             id: "msg_1".into(),
             role: Role::Assistant,
+            model: None,
         }
     }
 
