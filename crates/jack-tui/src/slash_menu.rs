@@ -12,8 +12,9 @@
 
 /// One command Jack serves: the name as typed (with the leading `/`) and a one-line description.
 ///
-/// The reference's suggestion source is fuzzy-indexed by name **and** description (§12), so the
-/// description travels with the name in the one registry rather than in a second table.
+/// The suggestion source is fuzzy-indexed by name **and** description (`docs/TUI_ARCHITECTURE_SPEC.md`
+/// §12), so the description travels with the name in the one registry rather than in a second
+/// table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
     /// The command as typed, including the leading `/` (e.g. `/help`).
