@@ -57,10 +57,14 @@ use std::time::{Duration, Instant};
 /// * binds the REST address Jack chose and serves each connection on its own thread, so two
 ///   sessions can be held at once;
 /// * answers `GET /v1/memory/tasks` with the tasks seeded for the request's `X-Agent-Id`;
-/// * when `JACK260_RELEASE` is set, HOLDS the enrollment RPC and every board read until that file
-///   exists (keeps A attached while B joins). The enrollment hold is what keeps a session visible:
-///   #436 made the board local, so a later session's only node call is its enrollment — a hold on
-///   board reads alone would let both sessions bolt before a second attacher could be observed;
+/// * when `JACK260_RELEASE` is set, HOLDS every board read until that file exists; when
+///   `JACK260_RELEASE_DIR` is set, HOLDS each enrollment RPC until `<dir>/<ordinal>` exists, where
+///   the ordinal is the connection's `/v1/agent/register` arrival order. A's enrollment is the
+///   first register after the record reset, so it is ordinal 1 and B's is ordinal 2 — the test uses
+///   this to release ONE session at a time and give the teardown a single, known last attacher
+///   (#218). The enrollment hold is what keeps a session visible: #436 made the board local, so a
+///   later session's only node call is its enrollment — a hold on board reads alone would let both
+///   sessions bolt before a second attacher could be observed;
 /// * accepts a write-shaped `POST` and stores its content under the submitting id (the current wire
 ///   never sends one — see the module docs);
 /// * appends one line per HTTP request — `METHOD PATH X-Agent-Id` — to `JACK260_RECORD`; a bare
@@ -82,14 +86,31 @@ seed_path = os.environ.get("JACK260_SEED", "")
 record_path = os.environ.get("JACK260_RECORD", "")
 addr_path = os.environ.get("JACK260_ADDR", "")
 release_path = os.environ.get("JACK260_RELEASE", "")
+release_dir = os.environ.get("JACK260_RELEASE_DIR", "")
 created = {}
+# Ordinal of each `/v1/agent/register`, assigned BEFORE the request is recorded so a visible
+# register line in the record means its ordinal is already claimed (no window in which a later
+# connection could take it). The test spawns session B only after A's register line is visible.
+reg_lock = threading.Lock()
+reg_seq = [0]
 
-def wait_release():
-    if not release_path:
+def wait_for_path(path):
+    if not path:
         return
     deadline = time.time() + 60
-    while not os.path.exists(release_path) and time.time() < deadline:
+    while not os.path.exists(path) and time.time() < deadline:
         time.sleep(0.02)
+
+def wait_release():
+    wait_for_path(release_path)
+
+def next_register_gate():
+    if not release_dir:
+        return ""
+    with reg_lock:
+        reg_seq[0] += 1
+        n = reg_seq[0]
+    return os.path.join(release_dir, str(n))
 
 def log_err(msg):
     # The node's stderr is Stdio::null() in sage_node.rs, so an exception here is INVISIBLE to
@@ -132,16 +153,21 @@ def handle(c):
                 k, _, v = line.partition(b":")
                 headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
         agent = headers.get("x-agent-id", "")
+        is_register = path == "/v1/agent/register"
+        # Claim the ordinal BEFORE the record line: once the test can see the line, this ordinal is
+        # already taken, so no later connection can steal it.
+        register_gate = next_register_gate() if is_register else ""
         if record_path:
             with open(record_path, "a") as f:
                 f.write("%s %s %s\n" % (method, path, agent or "<none>"))
-        if path == "/v1/agent/register":
+        if is_register:
             # #322: enrollment is its own RPC. Answer it explicitly so it is not mistaken for a
             # task write (which would put an empty task on the board this test reads).
             # #436: with the board local this is a session's ONLY node call, so the hold belongs
             # here — holding only the board GET would hold nobody, and both sessions would exit
-            # before the sentinel could ever show two live attachers.
-            wait_release()
+            # before the sentinel could ever show two live attachers. The per-ordinal gate lets the
+            # test release B first and A last (#218), instead of racing both detaches.
+            wait_for_path(register_gate)
             resp = b'{"tx_hash":"stub","nonce":1,"committed":true,"message":"ok"}'
             head = ("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: "
                     + str(len(resp)) + "\r\nConnection: close\r\n\r\n")
@@ -205,16 +231,6 @@ const RUN_DEADLINE: Duration = Duration::from_secs(60);
 /// A genuine hang is not laundered by that: it fails at this bound, with the child's own words.
 const PROGRESS_DEADLINE: Duration = Duration::from_secs(180);
 
-/// Bound on the last attacher's teardown becoming visible as a REMOVED sentinel (#218).
-///
-/// `collect` reaps the last attacher, whose `detach_on_exit` runs `stop_locked` before it exits, so
-/// the read after it normally sees no sentinel. This window is only for a stop that is slow on a
-/// loaded runner; it is NOT a retry: a sentinel still present at the bound FAILS.
-const SENTINEL_GONE_BOUND: Duration = Duration::from_secs(10);
-
-/// Interval between absence reads — coarse enough not to add load while a stop finishes.
-const SENTINEL_GONE_POLL: Duration = Duration::from_millis(100);
-
 /// The task addressed to the shared identity. Rendered by BOTH sessions of it.
 const TASK: &str = "task addressed to the shared identity";
 
@@ -235,15 +251,20 @@ struct NodeIo {
     record: PathBuf,
     addr: PathBuf,
     release: PathBuf,
+    /// Per-enrollment gate files `<ordinal>`, so the test can release one session at a time.
+    release_dir: PathBuf,
 }
 
 impl NodeIo {
     fn in_dir(dir: &Path) -> Self {
+        let release_dir = dir.join("release.d");
+        let _ = std::fs::create_dir_all(&release_dir);
         Self {
             seed: dir.join("seed.json"),
             record: dir.join("agent-ids.txt"),
             addr: dir.join("node.addr"),
             release: dir.join("release"),
+            release_dir,
         }
     }
 }
@@ -262,6 +283,7 @@ fn jack_cmd(dir: &Path, node: &Path, io: &NodeIo, hold_board: bool) -> Command {
         .env("JACK260_ADDR", &io.addr);
     if hold_board {
         cmd.env("JACK260_RELEASE", &io.release);
+        cmd.env("JACK260_RELEASE_DIR", &io.release_dir);
     }
     cmd
 }
@@ -429,25 +451,23 @@ fn sentinel_state(dir: &Path) -> Option<(u64, usize)> {
     Some((pid, attached))
 }
 
-/// Assert the ownership sentinel has been REMOVED, allowing a slow-but-correct teardown to finish.
+/// Assert the ownership sentinel has been REMOVED by the time the LAST attacher's `collect`
+/// returned.
 ///
-/// #218: the last attacher's exit is what calls `stop_locked`, whose `remove_file` drops the
-/// sentinel. This polls that file for absence up to [`SENTINEL_GONE_BOUND`]; a read that is still
-/// `Some` at the bound is a FAILURE, never a pass. The panic carries the last observed
-/// `(node pid, attacher count)` and the elapsed time, so a deliberate `(pid, 0)` teardown hold is
-/// distinguishable from a `(pid, n)` teardown that skipped the stop.
+/// #218: `detach_on_exit` runs in the child's `main` BEFORE the child exits, and its
+/// `stop_locked`/`remove_file(sentinel)` is synchronous, so `collect` (an OS wait/join on that
+/// child) IS the completion event — the read after it needs no time budget. The test releases the
+/// sessions one at a time so this last child is unambiguous: session A, the node's owner, exits
+/// after session B has been reaped. A sentinel still present here is therefore a real contract
+/// failure, not a loaded-runner timing miss. The panic carries the last observed
+/// `(node pid, attacher count)` so a `(pid, 0)` teardown hold stays distinguishable from a
+/// `(pid, n)` stale claim.
 fn assert_sentinel_gone(dir: &Path) {
-    let started = Instant::now();
-    let mut last = sentinel_state(dir);
-    while last.is_some() && started.elapsed() < SENTINEL_GONE_BOUND {
-        std::thread::sleep(SENTINEL_GONE_POLL);
-        last = sentinel_state(dir);
-    }
+    let last = sentinel_state(dir);
     assert!(
         last.is_none(),
         "the last attacher's exit stops the node and removes the sentinel (#218); \
-         still present after {:?} (bound {SENTINEL_GONE_BOUND:?}), last sentinel: {last:?}",
-        started.elapsed()
+         still present after that child's `collect` returned, last sentinel: {last:?}"
     );
 }
 
@@ -601,6 +621,35 @@ fn wait_sentinel_within(
     }
 }
 
+/// Wait until the stand-in's request record contains `needle`, failing at once if the child exits.
+///
+/// The stand-in claims a register ordinal BEFORE it writes the record line, so once the line is
+/// visible the ordinal is taken. Waiting for session A's line here is what makes A ordinal 1 and
+/// the later-spawned B ordinal 2, which is the ordering the deterministic teardown relies on
+/// (#218).
+fn wait_record_line(child: &mut Child, record: &Path, needle: &str, what: &str) {
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        let raw = std::fs::read_to_string(record).unwrap_or_default();
+        if raw.lines().any(|line| line.contains(needle)) {
+            return;
+        }
+        if let Some(status) = child.try_wait().expect("poll child") {
+            panic!(
+                "{what} never reached the stand-in: the child exited ({status:?}) first; \
+                 record:\n{raw}\n{}",
+                child_report(child)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; record:\n{raw}\n{}",
+            child_report(child)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// §5.2: a later session joins the SAME brain, as the same identity, without re-running setup.
 #[test]
 fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
@@ -686,6 +735,15 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     };
     // 3. Session B joins LATER while A is still attached: plain `--dump-tasks`, no setup re-run.
     let (a_pid, _) = wait_sentinel(&mut session_a, &dir, |_, n| n >= 1, "session A to attach");
+    // A's enrollment is the FIRST `/v1/agent/register` after the record reset (B is not spawned
+    // yet) and the stand-in records the line only after claiming the ordinal, so A is gate 1 and
+    // B can only be gate 2. That makes the teardown order below deterministic (#218).
+    wait_record_line(
+        &mut session_a,
+        &io.record,
+        "/v1/agent/register",
+        "session A's enrollment",
+    );
     let mut session_b = {
         let mut cmd = jack_cmd(&dir, &node, &io, true);
         cmd.arg("--dump-tasks");
@@ -716,10 +774,24 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     );
 
     // Both sessions are held at their enrollment (#436: their only node call, the board being
-    // local); release them and let them finish.
-    std::fs::write(&io.release, b"go").expect("release the held enrollments");
-    let out_a = collect(session_a);
+    // local). Release them ONE AT A TIME: B first (the later, non-owning session) is released and
+    // reaped while A is still attached, then A — the session that STARTED the node — is released
+    // as the sole, last attacher. A's `detach_on_exit` reaps the node and removes the sentinel
+    // synchronously before it exits, so `collect(session_a)` is the completion event the final
+    // assertion waits on (#218) — no wall-clock. The shared `release` file is written first only
+    // to unblock the stand-in's GET gates used by the teardown probes.
+    std::fs::write(&io.release, b"go").expect("release the stand-in's GET gates");
+    std::fs::write(io.release_dir.join("2"), b"go").expect("release session B's enrollment");
     let out_b = collect(session_b);
+    let after_b = sentinel_state(&dir);
+    assert_eq!(
+        after_b.map(|(_, n)| n),
+        Some(1),
+        "a non-last attacher must leave the node up and record the remaining attacher; \
+         saw {after_b:?}"
+    );
+    std::fs::write(io.release_dir.join("1"), b"go").expect("release session A's enrollment");
+    let out_a = collect(session_a);
 
     // A (the first session) read the board addressed to the identity.
     assert_eq!(
@@ -838,8 +910,9 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "every /v1/agent/* and memory request must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
     );
 
-    // The node was torn down by the LAST attacher, not by B leaving. Bounded poll for the removal
-    // (it is `stop_locked`'s `remove_file`); still present at the bound is a failure.
+    // The node was torn down by the LAST attacher (A, released only after B was reaped), not by B
+    // leaving. `collect(session_a)` already waited for that child, whose `detach_on_exit` removed
+    // the sentinel before exiting — so this read is synchronous, not a wall-clock poll.
     assert_sentinel_gone(&dir);
 
     let _ = std::fs::remove_dir_all(&dir);
