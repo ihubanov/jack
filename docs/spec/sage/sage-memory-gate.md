@@ -31,9 +31,19 @@ disables it per device. When it is on, Jack:
    the CPU placement pin `OLLAMA_LLM_LIBRARY=cpu` (#452), and the cost pair
    `OLLAMA_KEEP_ALIVE=30m` + `LLAMA_ARG_THREADS=4` (#474, §2.1), and
    removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
-   prefer a judge *service* over its managed judge). With the switch off the model name and the
-   CPU pin are removed and the cost pair is not set, so a launch environment cannot enable the
-   gate behind Jack's back;
+   prefer a judge *service* over its managed judge). The node environment also carries the
+   shared CUDA JIT cache pair — `CUDA_CACHE_PATH=<config home>/cuda-cache` and
+   `CUDA_CACHE_MAXSIZE=4294967296` (#506) — which SAGE's managed Ollama (and its `llama-server`
+   runner) inherits; an operator's own value wins and a missing half is still supplied. With the
+   switch off the model name and the CPU pin are removed and the cost pair is not set, so a launch
+   environment cannot enable the gate behind Jack's back; the cache pair is set either way because
+   Jack's reranker engine (a separate consumer) needs it too. A true first-ever cold JIT (~145 s
+   in the supervisor's probe) is outside Ollama's 30 s discovery watchdog, so on a cold cache the
+   judge is UNAVAILABLE for that session: writes are HELD (fail-closed, #272) with the loud
+   notice, never silently accepted. The cache pair changes only the JIT time: the supervisor's
+   2026-11-09 measurement with the reranker resident found Ollama's auto-fit offloaded **8 of 26**
+   judge layers (≈ 18/26 on the CPU). This change does not alter that fit, so it does NOT claim
+   the judge is on the GPU: it remains partially offloaded, 8/26 layers as measured;
 2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting the dashboard SPA's
    **browser shape only** — `Origin` equal to the request authority plus
    `Sec-Fetch-Site: same-origin` — and **no agent identity**. The node rejects any request

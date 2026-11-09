@@ -56,6 +56,11 @@
 // into the live recall path is a follow-up so this slice cannot churn the recall envelope.
 pub mod embed_tier;
 
+// The CUDA JIT cache shared by every `llama-server` Jack launches (#506): one persistent
+// directory under the config home plus a 4 GiB cap, so a warm kernel set loads inside Ollama's
+// 30 s discovery watchdog after a true first cold JIT (~145 s in the supervisor's probe).
+pub mod cuda_cache;
+
 // The **process** half of the same tier (#227): locate the installed llama-server + GGUF,
 // spawn it on loopback with the operator's measured flags, fall back GPU → CPU by probe, and
 // kill+wait it so it cannot outlive Jack. [`embed_server::start_tiered`] is the node-start

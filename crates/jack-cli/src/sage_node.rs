@@ -103,6 +103,7 @@
 //! device's sidecar/engine to be shared with the operator's own SAGE node — whose record lives
 //! under the operator's SAGE home, not necessarily under Jack's.
 
+use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
@@ -893,6 +894,24 @@ fn config_home_from(dir: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
         Some(dir) => Some(PathBuf::from(dir)),
         None => home.map(|home| jack_config::resolve_config_home(None, home)),
     }
+}
+
+/// Jack's shared CUDA JIT cache directory (#506): `<config home>/cuda-cache`.
+///
+/// The same directory is supplied to the node (and therefore to the managed Ollama's runner) and
+/// to Jack's own reranker engine, so the first of the two to load `libggml-cuda` warms the cache
+/// for the other. Derived from the one config-home rule, never a `$HOME` constant.
+fn jack_cuda_cache_dir() -> Option<PathBuf> {
+    config_home().map(|home| cuda_cache::cache_dir_under(&home))
+}
+
+/// Apply the shared CUDA JIT cache pair to the node spawn (#506).
+///
+/// An operator's own `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` wins (the child inherits it); only the
+/// missing half is supplied, so a partial override does not disable the shared cache. When the
+/// config home is unresolvable the path is omitted and the driver's default cache stands.
+fn apply_cuda_cache_env(cmd: &mut Command) {
+    cuda_cache::apply_cuda_cache_env_from_process(cmd, jack_cuda_cache_dir().as_deref());
 }
 
 /// The user's home directory for the config home: `$HOME` on Unix. With `JACK_CONFIG_DIR` set,
@@ -5219,6 +5238,12 @@ fn spawn_command(
         )
         .env("SAGE_NO_BROWSER", "1");
     apply_judge_env(&mut cmd, judge_server::gate_enabled(), judge_library);
+    // #506: the CUDA JIT cache. The managed Ollama (the judge) inherits the NODE's environment, so
+    // this pair reaches its `llama-server` runner; Jack's own reranker engine sets the same pair
+    // from the same directory. A warm kernel set loads in ~10 s (inside Ollama's 30 s discovery
+    // watchdog); a true first cold JIT is ~145 s and is covered by the fail-closed first-run path,
+    // not by this env alone. An operator's own value is left untouched.
+    apply_cuda_cache_env(&mut cmd);
     // #451: the rerank pool cap. Since SAGE v11.25.1 (upstream PR #528) the pool is sized from
     // the caller's `top_k` × oversample, and `SAGE_RERANK_MAX_CANDIDATES` hard-caps it — the knob
     // the 100-document pool lacked. Jack sets a DEVICE-AWARE default: 10 documents is what the
@@ -5328,6 +5353,15 @@ fn spawn_and_wait(
     rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
+    // #506: create the shared JIT cache before the node starts. `spawn_command` stays a pure
+    // command builder (its unit tests never touch the operator's disk); the directory is made
+    // here, at the one place a real child is about to be spawned. An operator's own
+    // CUDA_CACHE_PATH is not ours to create.
+    let cache_dir = jack_cuda_cache_dir()
+        .filter(|_| std::env::var_os(cuda_cache::CUDA_CACHE_PATH_ENV).is_none());
+    if let Some(dir) = cache_dir.as_deref() {
+        cuda_cache::ensure_cache_dir(dir);
+    }
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = first_init(home).then(unix_now);
