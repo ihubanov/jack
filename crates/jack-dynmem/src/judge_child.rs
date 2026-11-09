@@ -29,6 +29,18 @@
 //! read error, a timeout, malformed JSON, an id mismatch, or a JSON-RPC `error` — returns `None`.
 //! The call sites already run the judge off the session runtime, and both the active-thread tier
 //! and the report-back gate treat `None` as "don't act".
+//!
+//! # A timeout is not a desync (#514)
+//!
+//! A judgement timeout used to drop the child, so every later judge site paid a fresh cold start
+//! (the zipapp's startup, measured at 3.4 s idle and longer under load) inside its own judgement
+//! budget; the site that landed last lost its turn. Now a **timeout keeps the child**: replies are
+//! matched by JSON-RPC id, so a late reply is discarded instead of mistaken for the next request's,
+//! and only `MAX_CONSECUTIVE_TIMEOUTS` in a row drop a wedged child. A cold child's first answer
+//! gets its **own** [`DEFAULT_SPAWN_TIMEOUT_MS`], capped by the caller's judgement budget so it can
+//! never consume the judgement timeout (nor overrun the caller's ceiling); exceeding it is recorded
+//! and reported as a cold-start failure, distinct from a slow judgement. `transport_mode` likewise
+//! names the transport actually in effect, not the default `cfg.mode`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -36,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -293,6 +305,24 @@ fn inherited_backend_env(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static 
     mapped
 }
 
+/// The **separate** budget for bringing a cold child to its first answer (#514).
+///
+/// The first exchange with a freshly spawned child includes the zipapp's own startup — measured at
+/// 3.4 s idle and longer under load. That startup must not be spent out of the caller's judgement
+/// budget, or one cold call loses the whole [`crate::judge::DEFAULT_JUDGE_TIMEOUT_MS`] and fails
+/// open. So a **cold** child's exchange budget is this one, capped by the caller's judgement budget
+/// so a call never runs past the caller's own ceiling; a warm child's is exactly the judgement
+/// budget. Exceeding it is reported as a cold-start failure, not as a slow judgement (see
+/// [`LibraryTransport::judge`]).
+pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 10_000;
+
+/// How many **consecutive** timed-out exchanges a kept child may accumulate before it is treated as
+/// wedged and dropped (#514). A timeout is not a desync: a slow model leaves the child usable, so
+/// the child (and a possibly in-flight request) is kept. But keeping it forever would let requests
+/// pile up until the child's stdin pipe fills, so the second consecutive timeout drops it and the
+/// next call respawns from a clean state.
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
+
 /// The transport's **shared** state: the warm child and the last spawn failure.
 ///
 /// #443: this is the half that must exist **once per session**, not once per transport handle. The
@@ -335,6 +365,10 @@ pub struct LibraryTransport {
     /// #455: where each request is captured for the bundled-Hunch replay, resolved once per
     /// transport. `None` (capture off) does no I/O at all; see [`crate::judge_capture`].
     capture: Option<PathBuf>,
+    /// #514: the bound for a **cold** child's first answer, capped by the caller's judgement
+    /// budget. Defaults to [`DEFAULT_SPAWN_TIMEOUT_MS`]; a test (or an embedding host with a
+    /// measured startup) may set it. Warm calls never use it.
+    spawn_timeout_ms: u64,
 }
 
 impl LibraryTransport {
@@ -354,7 +388,18 @@ impl LibraryTransport {
             // #455: resolve the env activation now so a transport built without
             // `with_debug_sink` (a caller with no session) still honours JACK_JUDGE_CAPTURE.
             capture: crate::judge_capture::capture_path(false),
+            spawn_timeout_ms: DEFAULT_SPAWN_TIMEOUT_MS,
         }
+    }
+
+    /// Set the **cold-start** budget (#514). It is the cold child's own bound, capped by the
+    /// caller's judgement budget (see [`LibraryTransport::judge`]), so a cold child's zipapp
+    /// startup cannot consume the judgement timeout nor overrun the caller's ceiling. Production
+    /// uses [`DEFAULT_SPAWN_TIMEOUT_MS`]; this is a seam for a measured deployment and for tests.
+    #[must_use]
+    pub fn with_spawn_timeout_ms(mut self, spawn_timeout_ms: u64) -> Self {
+        self.spawn_timeout_ms = spawn_timeout_ms;
+        self
     }
 
     /// Carry the session's configured model (#272). The record's decision is *"model from the
@@ -383,11 +428,23 @@ impl LibraryTransport {
         self
     }
 
-    /// Jack's **transport** mode, for diagnostics (#443) — `library` here, always, because this
-    /// transport is the library one. It is NOT the child's Hunch judging mode: that lives in the
-    /// managed config file as `mode` and is owned by provisioning.
+    /// The transport **actually in effect**, for diagnostics (#443, #514).
+    ///
+    /// `cfg.mode` is what was *configured*; it defaults to `http` when no knob named a mode. The
+    /// transport this handle speaks to is selected by the same policy as
+    /// `thread_judge::effective_mode`: an explicit mode wins, otherwise an available provision
+    /// selects the in-process library child. Printing `cfg.mode` made the spawn line say
+    /// `transport=http` for a process that is in fact the bundled child — which sent #514's
+    /// investigation at the HTTP judge service first.
+    ///
+    /// It is NOT the child's Hunch judging mode: that lives in the managed config file as `mode`
+    /// and is owned by provisioning (#443's naming collision).
     fn transport_mode(&self) -> &'static str {
-        self.cfg.mode.as_str()
+        if !self.cfg.mode_explicit && self.provision.is_available() {
+            crate::judge::JudgeMode::Library.as_str()
+        } else {
+            self.cfg.mode.as_str()
+        }
     }
 
     /// Append one line to the debug sink, fail-open (#443). A diagnostic can never affect a turn.
@@ -506,6 +563,8 @@ impl LibraryTransport {
             stdin,
             lines,
             next_id: 0,
+            warm: false,
+            consecutive_timeouts: 0,
         })
     }
 }
@@ -546,40 +605,92 @@ impl JudgeTransport for LibraryTransport {
             self.emit(&format!("verdict: FAILED to have a child: {cause}"));
             return None;
         };
+        // #514: a cold child's first answer includes the zipapp's startup. Give that startup its
+        // OWN bound (`spawn_timeout_ms`), capped by the caller's judgement budget so a call never
+        // runs past the ceiling the caller asked for; a warm child gets exactly the judgement
+        // budget. The cold start and the judgement are therefore never serialised into one window:
+        // exceeding the cold bound is a loud cold-start failure, not a judgement timeout.
+        let was_warm = handle.warm;
+        let budget_ms = if was_warm {
+            timeout_ms
+        } else {
+            timeout_ms.min(self.spawn_timeout_ms)
+        };
         // The exchange runs under the lock on purpose: it serialises the protocol, and it is what
         // stops a second site spawning a second child through the empty-slot window.
-        let outcome = handle.exchange(context, checks, effort, timeout_ms, self.capture.as_deref());
-        let in_sync = !matches!(outcome, Err(()));
+        let outcome = handle.exchange(context, checks, effort, budget_ms, self.capture.as_deref());
+        let mut failure: Option<String> = None;
         let verdict = match outcome {
             Ok(Some(verdict)) => {
                 // A warm child goes back: the session keeps ONE child across every site.
+                handle.mark_answered();
+                // The child answered, so any earlier cold-start cause no longer describes it.
+                self.record_spawn_attempt(None);
                 *slot = Some(handle);
                 Some(verdict)
             }
             // A well-correlated JSON-RPC `error`: the child is still in sync, so it is kept.
             Ok(None) => {
+                handle.mark_answered();
+                self.record_spawn_attempt(None);
                 *slot = Some(handle);
                 None
             }
-            // A timeout, IO error, or desync: the child is out of sync. Leaving the slot empty drops
-            // this handle (killing the child) and the next call respawns from a clean state.
-            Err(()) => None,
+            // #514: a timeout is NOT a desync. A slow model leaves the child usable, so keep it and
+            // let the next call send a fresh request; `exchange` matches replies by id, so the late
+            // reply is discarded rather than mistaken for the next call's. Only after
+            // `MAX_CONSECUTIVE_TIMEOUTS` in a row is the child treated as wedged.
+            Err(ExchangeFailure::Timeout) => {
+                handle.consecutive_timeouts += 1;
+                if handle.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                    failure = Some(format!(
+                        "verdict: FAILED (timeout after {budget_ms} ms, {} in a row; child is wedged \
+                         and was dropped, respawns on the next call) checks={}",
+                        handle.consecutive_timeouts,
+                        check_ids(checks)
+                    ));
+                    None
+                } else {
+                    if was_warm {
+                        failure = Some(format!(
+                            "verdict: FAILED (timeout after {timeout_ms} ms; child kept for the next \
+                             call, a late reply is matched away by its id) checks={}",
+                            check_ids(checks)
+                        ));
+                    } else {
+                        let cause = format!(
+                            "cold start: no first answer within {budget_ms} ms (spawn budget {} ms, \
+                             judgement {timeout_ms} ms)",
+                            self.spawn_timeout_ms
+                        );
+                        self.record_spawn_attempt(Some(cause.clone()));
+                        failure = Some(format!(
+                            "verdict: FAILED ({cause}; child kept, a late reply is matched away by \
+                             its id) checks={}",
+                            check_ids(checks)
+                        ));
+                    }
+                    *slot = Some(handle);
+                    None
+                }
+            }
+            // An IO error, a closed pipe, or a malformed/uncorrelated reply: the child is out of
+            // sync. Drop it and respawn from a clean state on the next call.
+            Err(ExchangeFailure::Desync(cause)) => {
+                failure = Some(format!(
+                    "verdict: FAILED (desync: {cause}; child dropped and respawns on the next call) \
+                     checks={}",
+                    check_ids(checks)
+                ));
+                None
+            }
         };
         drop(slot);
         // Emitted after the lock is released, so a slow sink can never hold the judge.
         if let Some(verdict) = &verdict {
             self.emit_verdict(verdict);
-        } else if in_sync {
-            self.emit(&format!(
-                "verdict: FAILED (child answered with a JSON-RPC error) checks={}",
-                check_ids(checks)
-            ));
-        } else {
-            self.emit(&format!(
-                "verdict: FAILED (timeout/desync after {timeout_ms} ms, child dropped and respawns \
-                 on the next call) checks={}",
-                check_ids(checks)
-            ));
+        } else if let Some(line) = failure {
+            self.emit(&line);
         }
         verdict
     }
@@ -627,20 +738,36 @@ struct ChildHandle {
     stdin: ChildStdin,
     lines: Receiver<String>,
     next_id: u64,
+    /// #514: whether this child has answered at least one request. A cold child's exchange gets the
+    /// separate spawn budget on top of the judgement budget.
+    warm: bool,
+    /// #514: consecutive timed-out exchanges. One keeps the child; `MAX_CONSECUTIVE_TIMEOUTS`
+    /// treats it as wedged and drops it.
+    consecutive_timeouts: u32,
+}
+
+/// Why one exchange failed (#514). A **timeout** is a slow model — the child is still usable, so
+/// the caller keeps it. A **desync** is an IO error, a closed pipe, or a malformed/uncorrelated
+/// reply — the child is unusable, so the caller drops it and the next call respawns.
+enum ExchangeFailure {
+    /// No matching reply within the budget. The request may still be in flight.
+    Timeout,
+    /// The child cannot be trusted to answer the next request; the string names the step.
+    Desync(&'static str),
 }
 
 impl ChildHandle {
     /// One request/response exchange. `Ok(None)` is a well-correlated JSON-RPC `error` (the child is
-    /// still in sync, so it is kept); `Err(())` is a timeout, IO error, or desync (the caller drops
-    /// the child).
+    /// still in sync, so it is kept). `Err(Timeout)` means the budget expired — the child may simply
+    /// be slow. `Err(Desync)` means IO/EOF/malformed/uncorrelated output; the caller drops it.
     fn exchange(
         &mut self,
         context: &Value,
         checks: &BTreeMap<String, YesNoCheck>,
         effort: Option<Effort>,
-        timeout_ms: u64,
+        budget_ms: u64,
         capture: Option<&Path>,
-    ) -> Result<Option<BTreeMap<String, f64>>, ()> {
+    ) -> Result<Option<BTreeMap<String, f64>>, ExchangeFailure> {
         self.next_id += 1;
         let id = self.next_id;
         let request = request_value(id, context, checks, effort);
@@ -651,30 +778,59 @@ impl ChildHandle {
             let record = crate::judge_capture::request_record(Some(id), params);
             crate::judge_capture::append(capture, &record);
         }
-        let mut line = serde_json::to_string(&request).map_err(|_| ())?;
+        let mut line =
+            serde_json::to_string(&request).map_err(|_| ExchangeFailure::Desync("serialize"))?;
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
             .and_then(|()| self.stdin.flush())
-            .map_err(|_| ())?;
-        let raw = self
-            .lines
-            .recv_timeout(Duration::from_millis(timeout_ms))
-            .map_err(|_| ())?;
-        let response: Value = serde_json::from_str(&raw).map_err(|_| ())?;
-        if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Err(());
+            .map_err(|_| ExchangeFailure::Desync("write"))?;
+        // #514: loop rather than a single receive. A reply to an *earlier* timed-out request can
+        // still be in the channel; match by id and discard it instead of killing a warm child for
+        // an out-of-order line (`response` ids are sequential, so the stale reply always arrives
+        // first and the current one still follows within the budget).
+        let deadline = Instant::now() + Duration::from_millis(budget_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ExchangeFailure::Timeout);
+            }
+            let raw = match self.lines.recv_timeout(remaining) {
+                Ok(raw) => raw,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(ExchangeFailure::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ExchangeFailure::Desync(
+                        "reader thread ended (child exited)",
+                    ))
+                }
+            };
+            let response: Value = serde_json::from_str(&raw)
+                .map_err(|_| ExchangeFailure::Desync("malformed reply"))?;
+            if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return Err(ExchangeFailure::Desync("reply is not JSON-RPC 2.0"));
+            }
+            let Some(response_id) = response.get("id").and_then(Value::as_u64) else {
+                return Err(ExchangeFailure::Desync("reply has no numeric id"));
+            };
+            if response_id != id {
+                // A late reply to a request whose budget already expired. Not a desync: drop the
+                // line and keep waiting for this request's own reply.
+                continue;
+            }
+            if response.get("error").is_some() {
+                return Ok(None);
+            }
+            let Some(result) = response.get("result") else {
+                return Err(ExchangeFailure::Desync("reply has no result"));
+            };
+            return Ok(parse_yes_no_results(result));
         }
-        if response.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(());
-        }
-        if response.get("error").is_some() {
-            return Ok(None);
-        }
-        let Some(result) = response.get("result") else {
-            return Err(());
-        };
-        Ok(parse_yes_no_results(result))
+    }
+
+    /// #514: the child answered, so it is warm and its timeout streak ends.
+    fn mark_answered(&mut self) {
+        self.warm = true;
+        self.consecutive_timeouts = 0;
     }
 }
 
@@ -1525,27 +1681,226 @@ done"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn spawn_count(spawn_log: &Path) -> usize {
+        std::fs::read_to_string(spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
     #[test]
     fn a_timeout_is_fail_open_and_drops_the_child() {
         let dir = temp_dir("timeout");
         let spawn_log = dir.join("spawns");
-        let body = format!(
-            "/bin/echo spawn >> '{}'\nwhile IFS= read -r line; do sleep 2; done",
-            spawn_log.display()
-        );
+        // First request answers immediately, so the child is WARM; later requests sleep past the
+        // 100 ms judgement budget. This is the #514 shape: a warm judgement times out.
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
+first=1
+while IFS= read -r line; do
+  if [ "$first" = 1 ]; then
+    first=0
+  else
+    sleep 2
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
         let child = child_script(&dir, &body);
-        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let transport =
+            LibraryTransport::new(cfg(), provision(&dir, &child, None)).with_spawn_timeout_ms(2000);
+        // Warm the child: a generous budget and an immediate first answer.
+        assert!(
+            transport
+                .judge(&json!({}), &checks(), None, 5_000)
+                .is_some(),
+            "the first request warms the child"
+        );
+        assert_eq!(spawn_count(&spawn_log), 1);
+
+        // #514: a warm timeout KEEPS the child (a slow model is not a desync).
         let started = std::time::Instant::now();
         let verdict = transport.judge(&json!({}), &checks(), None, 100);
         let elapsed = started.elapsed();
         assert!(verdict.is_none());
         assert!(elapsed < Duration::from_millis(1_500));
+        assert_eq!(
+            spawn_count(&spawn_log),
+            1,
+            "one timeout must not evict the child (#514)"
+        );
         // #279: a genuine deadline expiry still names the CEILING through the same helper.
         let cause = transport.spawn_failure();
+        assert!(
+            cause.is_none(),
+            "a warm timeout is not a spawn failure: {cause:?}"
+        );
         let message = failure_explanation(elapsed, 100, &spawn_log, cause.as_deref());
         assert!(
             message.contains("CEILING"),
             "a real timeout must name the ceiling: {message}"
+        );
+
+        // #514: the second consecutive timeout drops the wedged child, and the call after that
+        // spawns a fresh one — the streak is bounded so a wedged child cannot accumulate requests.
+        assert!(transport.judge(&json!({}), &checks(), None, 100).is_none());
+        assert_eq!(
+            spawn_count(&spawn_log),
+            1,
+            "the wedged child is dropped, not respawned inside the same call"
+        );
+        assert!(
+            transport
+                .judge(&json!({}), &checks(), None, 5_000)
+                .is_some(),
+            "the call after a wedged child spawns a fresh one, which answers"
+        );
+        assert_eq!(
+            spawn_count(&spawn_log),
+            2,
+            "the call after a wedged child respawns once"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #514 primary: one slow judgement must not make every later call pay a cold child start.
+    /// The child is slow ONLY on its first request; the call times out, but the child is kept, so
+    /// the next call answers from the SAME child (one spawn) instead of spawning cold inside its
+    /// judgement budget. The late first reply is matched away by its id, not mistaken for the
+    /// second call's.
+    #[test]
+    fn a_slow_judgement_times_out_without_evicting_the_child() {
+        let dir = temp_dir("slow-once");
+        let spawn_log = dir.join("spawns");
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
+first=1
+while IFS= read -r line; do
+  if [ "$first" = 1 ]; then
+    first=0
+    sleep 1
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
+        let child = child_script(&dir, &body);
+        // The cold budget is `min(judgement, spawn)`; 2 s of spawn budget comfortably covers this
+        // child's 1 s first answer once the caller gives it room.
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_spawn_timeout_ms(2_000);
+
+        // First call: a 100 ms judgement budget caps the cold window, so it times out before the
+        // child's 1 s first answer.
+        let started = std::time::Instant::now();
+        let first = transport.judge(&json!({"turn": "first"}), &checks(), None, 100);
+        assert!(first.is_none(), "the slow child times out, fail-open");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the timeout is bounded by the cold budget, not the child's 1 s: {:?}",
+            started.elapsed()
+        );
+
+        // Second call: SAME child. With a 5 s judgement budget its cold window is the 2 s spawn
+        // budget; it catches the late first reply (discarded by id), then answers its own request.
+        let second = transport.judge(&json!({"turn": "second"}), &checks(), None, 5_000);
+        assert!(
+            second.is_some(),
+            "the child kept after a timeout must answer the next call"
+        );
+        assert_eq!(
+            spawn_count(&spawn_log),
+            1,
+            "one slow judgement must not evict the warm child and force a cold start (#514)"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #514: a cold start gets its **own** explicit bound, smaller than (and separate from) the
+    /// caller's judgement budget, and exceeding it fails LOUDLY. A child that never answers its
+    /// first request is cut at the spawn budget even though the caller allowed 5 s of judgement;
+    /// the cause names both numbers, and the child is kept (a slow start is not a desync).
+    #[test]
+    fn a_cold_start_is_bounded_separately_and_fails_loudly() {
+        let dir = temp_dir("cold-budget");
+        let spawn_log = dir.join("spawns");
+        let sink = dir.join("debug.log");
+        let body = format!(
+            "/bin/echo spawn >> '{}'\nwhile IFS= read -r line; do sleep 60; done",
+            spawn_log.display()
+        );
+        let child = child_script(&dir, &body);
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_spawn_timeout_ms(50)
+            .with_debug_sink(Some(sink.clone()));
+
+        let started = std::time::Instant::now();
+        let verdict = transport.judge(&json!({}), &checks(), None, 5_000);
+        let elapsed = started.elapsed();
+        assert!(verdict.is_none());
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "the cold budget (50 ms) was actually spent: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "the cold budget is the spawn bound (50 ms), not the 5 s judgement: {elapsed:?}"
+        );
+
+        let cause = transport
+            .spawn_failure()
+            .expect("a cold-start failure must be recorded, not inferred");
+        assert!(cause.contains("cold start"), "{cause}");
+        assert!(
+            cause.contains("within 50 ms"),
+            "names the cold budget: {cause}"
+        );
+        assert!(cause.contains("spawn budget 50 ms"), "{cause}");
+        assert!(cause.contains("judgement 5000 ms"), "{cause}");
+
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("cold start: no first answer within 50 ms"),
+            "a cold-start failure must be LOUD on the sink: {log}"
+        );
+        assert!(
+            log.contains("child kept"),
+            "a slow start is not a desync: the child is kept: {log}"
+        );
+        assert_eq!(spawn_count(&spawn_log), 1);
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #514 second defect: the spawn line names the transport **actually in effect**, not
+    /// `cfg.mode`. The installed case has no mode knob (`mode_explicit=false`), so `cfg.mode` is
+    /// the default `http` while `effective_mode` selects the in-process library child. The log must
+    /// say `library`; saying `http` sent #514's investigation at the HTTP judge service first.
+    #[test]
+    fn the_spawn_line_names_the_effective_transport() {
+        let dir = temp_dir("transport-line");
+        let spawn_log = dir.join("spawns");
+        let sink = dir.join("debug.log");
+        let child = answering_child(&dir, &spawn_log);
+        let cfg = JudgeConfig {
+            mode: JudgeMode::Http,
+            mode_explicit: false,
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None))
+            .with_debug_sink(Some(sink.clone()));
+        assert!(transport
+            .judge(&json!({}), &checks(), None, ANSWER_CEILING_MS)
+            .is_some());
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("transport=library"),
+            "the spawn line must name the actual transport (#514): {log}"
+        );
+        assert!(
+            !log.contains("transport=http"),
+            "`cfg.mode` is not the transport in effect: {log}"
         );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1619,7 +1974,10 @@ done"#
         let mut perms = std::fs::metadata(&child).unwrap().permissions();
         perms.set_mode(0o644);
         std::fs::set_permissions(&child, perms).unwrap();
-        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        // #514: the spawn failure is also written LOUDLY to the debug sink, not merely recorded.
+        let sink = dir.join("debug.log");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_debug_sink(Some(sink.clone()));
 
         let started = std::time::Instant::now();
         let verdict = transport.judge(&json!({}), &checks(), None, ANSWER_CEILING_MS);
@@ -1636,6 +1994,11 @@ done"#
         assert!(
             cause.starts_with("spawn:"),
             "the captured cause names the spawn step: {cause}"
+        );
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        assert!(
+            log.contains("spawn: failed:"),
+            "a spawn failure must be LOUD on the sink, not silent: {log}"
         );
         let message =
             failure_explanation(elapsed, ANSWER_CEILING_MS, &spawn_log, Some(cause.as_str()));
