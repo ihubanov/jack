@@ -82,8 +82,8 @@ pub struct Facts {
     /// **P-12** — memory / persistent-instruction files in scope, in precedence order, injected
     /// verbatim. Empty → the memory section is absent.
     pub memory_files: Vec<MemoryFile>,
-    /// **P-14** — a configured **non-default** response language. Empty means the default (English),
-    /// so the `# Language` section is absent.
+    /// **P-14** — a configured **non-default** response language. Empty means the default (English);
+    /// the `# Language` anchor is always rendered and states that default explicitly (#515).
     pub language: String,
     /// **P-15** — the **active** output style's name. Empty or `default` → no section.
     pub output_style: String,
@@ -770,8 +770,9 @@ mod tests {
             shell: "/bin/bash".into(),
             model: "jack-1".into(),
             knowledge_cutoff: "2026-01".into(),
-            // The six conditional sections are OFF in the golden fixture, so the assembled bytes
-            // are unchanged by their addition — the golden test pins that.
+            // The five remaining conditional sections are OFF in the golden fixture, so the
+            // assembled bytes are unchanged by their addition — the golden test pins that. The P-14
+            // language anchor is always on (#515), so the golden expectation carries it explicitly.
             ..Default::default()
         }
     }
@@ -840,9 +841,11 @@ mod tests {
     /// applied**: each §2 section is its fence byte-for-byte except the stand-ins, in the spec's
     /// assembly order (§1) — the document's eight static sections plus Jack's own two overlays
     /// (`self_description`, `operating_discipline`), then the §2.9 `# Session-specific guidance`
-    /// section, then the `# Environment` block, then the always-on §2.12 summarize reminder (P-19).
-    /// `want` is READ from the document, so the two can never drift, and a section that stops
-    /// tracking the document — or a stray section added to the registry — is caught here.
+    /// section, then the `# Environment` block, then the always-on `# Language` anchor (P-14, #515),
+    /// then the always-on §2.12 summarize reminder (P-19). Every fence-derived part of `want` is READ
+    /// from the document, so the two can never drift; Jack's own overlays and the language anchor are
+    /// pinned literally. A section that stops tracking the document — or a stray section added to the
+    /// registry — is caught here.
     #[test]
     fn golden_assembled_prompt_bytes() {
         let got = assemble(&facts());
@@ -854,11 +857,16 @@ mod tests {
             .collect();
         statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
         statics.push(SPEC_OPERATING_DISCIPLINE.to_string()); // #391, the always-on overlay
+
+        // P-14 (#515): the language anchor is ALWAYS on. It is Jack's own one-line prose, not a
+        // doc fence, so the golden expectation pins its exact bytes rather than reading them back.
+        let language_anchor = "# Language\n\nRespond in English.";
         let want = format!(
-            "{}\n\n{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}\n\n{}",
             statics.join("\n\n"),
             spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
+            language_anchor,
             apply_voice(&spec_fence_dedented(
                 "- **summarize-tool-results reminder**"
             )),
@@ -1137,13 +1145,13 @@ mod tests {
     }
 
     /// Every conditional section is ABSENT in the assembled output when its condition is off — the
-    /// "identical when the feature is off" property the register asks to *prove*.
+    /// "identical when the feature is off" property the register asks to *prove*. P-14 `# Language`
+    /// is NOT in this list any more (#515): its anchor is always on, asserted present below.
     #[test]
     fn the_conditional_sections_are_absent_in_the_assembled_prompt_when_off() {
         let got = assemble(&facts());
         for marker in [
             "Contents of ",
-            "# Language",
             "# Output Style:",
             "# MCP Server Instructions",
             "# Scratchpad Directory",
@@ -1157,8 +1165,31 @@ mod tests {
         }
     }
 
-    /// Every conditional section is PRESENT in the assembled output when its condition holds, and
-    /// in the spec's order (P-12, then Environment, then P-14..P-18).
+    /// P-14 (#515): the `# Language` anchor is ALWAYS present. A default session states English
+    /// explicitly instead of relying on the model's own default; a configured language is still
+    /// named. This is the behavior the #515 diagnosis changes.
+    #[test]
+    fn the_language_anchor_is_always_present() {
+        let got = assemble(&Facts::default());
+        assert!(
+            got.contains("# Language\n\nRespond in English."),
+            "the default session must state English explicitly:\n{got}"
+        );
+
+        let french = Facts {
+            language: "French".into(),
+            ..Default::default()
+        };
+        let got = assemble(&french);
+        assert!(
+            got.contains("# Language\n\nRespond in French."),
+            "a configured language must be named:\n{got}"
+        );
+    }
+
+    /// Every conditional section is PRESENT in the assembled output when its condition holds (and
+    /// the always-on P-14 anchor is present too), in the spec's order (P-12, then Environment, then
+    /// P-14..P-18).
     #[test]
     fn the_conditional_sections_appear_in_the_assembled_prompt_when_on() {
         let facts = Facts {
