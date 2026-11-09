@@ -12,12 +12,12 @@
 # target is what produced THREE staleness events in one hour on 2026-10-14 — see #198 for the
 # generate-and-drift-check design, and #196/#197 for why a stale value could not be fixed at all.
 #
-gate_sha: 67684fa56235f9c2efe0749418da9b586eddac93
+gate_sha: 5e223cb1aa336813b2d96e81c45c59c3eee449d4
 artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
 artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
 artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
-gate_runner_sha: e14664344699a10e75a594e7dee51cbf788b9b58
+gate_runner_sha: 5e223cb1aa336813b2d96e81c45c59c3eee449d4
 nonce: M8-b5dc2da1742b
 # Notes (why this PASS is honest):
 # - RE-RUN ON THIS BRANCH under the #193 gate runner. This MR CHANGES ops/m8_clean_container_gate.py,
