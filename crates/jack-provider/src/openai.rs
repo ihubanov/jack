@@ -551,9 +551,16 @@ impl<R: BufRead> OpenAiDecoder<R> {
         if let Some(id) = value["id"].as_str() {
             if !self.started {
                 self.started = true;
+                // #520: the OpenAI wire carries the served model id on the response/chunk. Record
+                // that, not the requested id, so a `/model` switch is visible in the transcript.
+                let model = value["model"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|m| !m.trim().is_empty());
                 self.pending.push_back(Ok(Event::MessageStart {
                     id: id.to_string(),
                     role: Role::Assistant,
+                    model,
                 }));
             }
         }

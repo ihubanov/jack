@@ -228,6 +228,13 @@ pub trait TurnObserver: Send + Sync {
     ///
     /// Defaulted to a no-op so existing observers compile unchanged.
     fn model_call_start(&self) {}
+    /// #520: the provider named the model that serves this model call, when its wire carries one.
+    /// Fired as soon as the response's `MessageStart` frame arrives, so a durable-round observer
+    /// can stamp the assistant rows it journals with the **effective** model (the one after any
+    /// `/model` switch), not a config value read at startup.
+    ///
+    /// Defaulted to a no-op so existing observers compile unchanged.
+    fn provider_model(&self, _model: &str) {}
     /// A chunk of streamed assistant text, in arrival order.
     fn text_delta(&self, text: &str);
     /// The assistant's streamed text for the current model call is complete.
@@ -1077,6 +1084,11 @@ pub struct LastTurnFacts {
     pub stop_reason: Option<StopReason>,
     /// Characters of hidden reasoning the turn streamed.
     pub thinking_chars: usize,
+    /// #520: the model id the provider itself reported for the run's final model call, when its
+    /// wire carried one. A `/model` switch changes the request id; this is what the provider said
+    /// actually served the turn, so the transcript records the effective model rather than a
+    /// config value read at startup.
+    pub model: Option<String>,
 }
 
 impl LastTurnFacts {
@@ -2601,6 +2613,7 @@ impl Agent {
             last_turn = LastTurnFacts {
                 stop_reason: turn.stop_reason.clone(),
                 thinking_chars: turn.thinking_chars,
+                model: turn.model.clone(),
             };
             // #313 follow-up: the live main-loop shape — the cap landed inside hidden reasoning, so
             // the turn carries thinking and `max_tokens` but no text. Ending the run there leaves an
@@ -5856,6 +5869,14 @@ async fn drive(
                     saw_tool_call = true;
                 }
                 if let Some(obs) = observer {
+                    // #520: name the effective model as soon as the provider does, so a journaling
+                    // observer stamps this call's assistant rows with what actually served it.
+                    if let Event::MessageStart {
+                        model: Some(model), ..
+                    } = &event
+                    {
+                        obs.provider_model(model);
+                    }
                     if let Event::ThinkingDelta { text } = &event {
                         obs.thinking_delta(text);
                         saw_thinking = true;
@@ -9358,6 +9379,106 @@ mod tests {
         );
     }
 
+    /// #520: the transcript must show which model served each assistant turn, so a `/model`
+    /// switch is confirmable from the transcript alone. The row records the **provider's own**
+    /// response id, not the requested/configured one: the stub deliberately answers with a
+    /// different alias per turn, and the row must carry the alias, not the request id.
+    #[tokio::test]
+    async fn a_model_switch_is_visible_in_the_transcript_rows() {
+        let home = std::env::temp_dir().join(format!("jack-520-transcript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let store = crate::session::SessionStore::new(home.clone(), home.join("cwd"));
+        let session_id = "s520";
+        let mut session = store.create(session_id).expect("create transcript");
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::MessageStart {
+                        id: "m1".into(),
+                        role: Role::Assistant,
+                        model: Some("served-before".into()),
+                    },
+                    Event::TextDelta {
+                        text: "before".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                .with_script(vec![
+                    Event::MessageStart {
+                        id: "m2".into(),
+                        role: Role::Assistant,
+                        model: Some("served-after".into()),
+                    },
+                    Event::TextDelta {
+                        text: "after".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "launch-model".into(),
+                ..Default::default()
+            },
+        );
+
+        // Turn one at the launch model.
+        let first = agent.run(vec![]).await.expect("first turn");
+        session.set_effective_model(first.last_turn.model.as_deref());
+        for message in &first.messages {
+            session.record_message(message).expect("record first turn");
+        }
+
+        // `/model` switch: the next turn asks for a different id, and the provider reports which
+        // alias actually served it.
+        agent.set_model("picked-model");
+        let second = agent.run(vec![]).await.expect("second turn");
+        assert_eq!(
+            second.last_turn.model.as_deref(),
+            Some("served-after"),
+            "the run must carry the provider's model id for its final call"
+        );
+        session.set_effective_model(second.last_turn.model.as_deref());
+        for message in &second.messages {
+            session.record_message(message).expect("record second turn");
+        }
+
+        // The switch reached the wire...
+        let requests = provider.requests();
+        assert_eq!(requests[0].model, "launch-model");
+        assert_eq!(requests[1].model, "picked-model");
+
+        // ...and each transcript assistant row carries the model the provider reported for its
+        // own turn, so the pre-switch row keeps the old id and the post-switch row shows the new.
+        let raw =
+            std::fs::read_to_string(store.transcript_path(session_id)).expect("read transcript");
+        let models: Vec<String> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| row.get("type").and_then(|t| t.as_str()) == Some("assistant"))
+            .map(|row| {
+                row["message"]["model"]
+                    .as_str()
+                    .unwrap_or("<missing>")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec!["served-before".to_string(), "served-after".to_string()],
+            "each assistant row must record the provider-served model, so a /model switch is \
+             visible in the transcript"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// #297: the error the SHIPPED Messages decoder raises for a status-less HTML error page —
     /// the exact shape a `200`-then-HTML gateway swap produces.
     ///
@@ -9443,6 +9564,7 @@ mod tests {
                 Event::MessageStart {
                     id: "m1".into(),
                     role: Role::Assistant,
+                    model: None,
                 },
                 Event::TextDelta {
                     text: "Let me read the file.".into(),
@@ -10662,6 +10784,7 @@ mod tests {
                     Ok(Event::MessageStart {
                         id: "msg_stall".into(),
                         role: Role::Assistant,
+                        model: None,
                     }),
                     Ok(Event::Usage {
                         input_tokens: 42,
@@ -14776,6 +14899,7 @@ mod tests {
             Event::MessageStart {
                 id: "m1".into(),
                 role: Role::Assistant,
+                model: None,
             },
             Event::TextDelta {
                 text: "acknowledged".into(),
@@ -14842,6 +14966,7 @@ mod tests {
             Event::MessageStart {
                 id: "m1".into(),
                 role: Role::Assistant,
+                model: None,
             },
             Event::TextDelta {
                 text: "child report".into(),

@@ -209,6 +209,11 @@ pub enum Event {
         id: String,
         /// Role of the message being streamed.
         role: Role,
+        /// #520: the model id the provider reports for this turn, when its wire carries one. This
+        /// is the **effective** model after any `/model` switch — not the id the request asked
+        /// for — so a transcript row can record what actually served it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// A delta of streamed text.
     TextDelta {
