@@ -122,6 +122,23 @@ with a throwaway `0.0.0-smoke` package, under #115
 (`docs/provenance/ci/115-registry-roundtrip.md`); `install-smoke` continues to prove only the
 **local-layout** path.
 
+**First run in a directory: trust it once.** A successful install does not touch trust, so the
+first turn refuses in a directory Jack has not been told to trust — deliberately, since the session
+is not started until that directory is trusted. On an interactive terminal the first run asks
+(default **no**); a non-interactive run (`-p`, or no terminal) prints the named refusal and exits
+without reading stdin. Record the current directory and exit:
+
+```
+cd <your-project> && jack --trust-workspace
+```
+
+Trust is stored in Jack's config home — `$HOME/.jack/trusted-workspaces.json` by default — so a
+fresh `HOME` starts empty. That is exactly the shape of an isolated clean-install verification:
+every directory it runs a turn in needs this line first. It is a **trust decision about that
+directory** (Jack may read, edit and execute files there), not an install step — run it per
+workspace, deliberately, and never from a shell profile or installer that would trust future
+directories unreviewed.
+
 ## 4. Digest handoff to #97
 
 The gate consumes exactly:
