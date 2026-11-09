@@ -143,19 +143,38 @@ exists in SAGE's managed Ollama:
   sends `{"model": "<new tag>", "from": "<source>", "parameters": {"num_gpu": 99, "num_ctx":
   4096}}` (captured from that client against a loopback mock), and the same server requires `from`
   or `files`; Jack sends that structured body, not the deprecated whole-Modelfile string form.
-* existence is checked with `GET /api/tags`, so an existing tag is **not** recreated and costs no
-  model load. The first boot always carries the stock tag, so applying the derivative is the single
-  node restart this step may request.
+* existence is checked with `GET /api/tags`. A tag whose **name** matches is not trusted on its
+  name: Jack then `POST`s the runtime's own `/api/show` (the bundled client sends the tag in `name`;
+  `parameters` comes back as the Modelfile's PARAMETER lines in one string, e.g.
+  `num_gpu 99\nnum_ctx 4096`), and recreates the tag only when `num_gpu`/`num_ctx` differ or cannot
+  be read. An up-to-date tag costs two reads and no model load; a stale derivative cannot survive
+  behind a matching name. The first boot always carries the stock tag, so applying the derivative is
+  the single node restart this step may request.
 
 The ordering is fixed: the first boot keeps `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b`; once
 the managed Ollama answers, Jack checks/creates the derivative and restarts the node once with
 `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b-gpu`. The node is never booted onto a tag that does
 not exist.
 
-**Every other arm keeps SAGE's stock tag and logs why.** A CPU placement (the judge does not fit)
-and an unprobeable device inventory (`Target::Unverified`, where the engine's own GPU-first
-autodetect applies) do not derive a model: forcing `num_gpu 99` on a CPU plan or an unknown device
-would ask for a GPU that is not there. Any `/api/tags` or `/api/create` failure falls back to the
+**The placement need is COMPUTED from measured buffers, not a table.** `placement::judge_vram_mib`
+sums the derived model's GPU-resident terms measured on the MX130 and rounds up:
+weights `784.52 MiB` + KV at `num_ctx` (`48.00 MiB` at 4096 cells) + recurrent state `19.27 MiB` +
+compute buffer `90.01 MiB` = **941.80 MiB → 942 MiB**, which reproduces the measured whole-model
+`size_vram` of 987,548,875 B. Only the KV term scales with the context. The context is the Ollama
+runtime's **effective default of 4096 cells**, measured from a judge `/api/generate` request that
+carried only `num_predict` (`llama_kv_cache … (4096 cells, 6 layers)`), i.e. SAGE sends no
+`num_ctx`. SAGE's `cmd/sage-gui/local_judge.go` is **not vendored in this repo**, so the fit cannot
+read a value from SAGE's configuration; it uses the runtime's measured default, and the derived
+Modelfile pins the same 4096 so the fit and the load agree. An operator's explicit
+`OLLAMA_LLM_LIBRARY` GPU override deliberately bypasses the fit ("fit not required"); its OOM risk
+is the operator's explicit choice.
+
+**Every other arm keeps SAGE's stock tag and says why on the NORMAL line.** A CPU placement (the
+judge does not fit) and an unprobeable device inventory (`Target::Unverified`, where the engine's
+own GPU-first autodetect applies) do not derive a model: forcing `num_gpu 99` on a CPU plan or an
+unknown device would ask for a GPU that is not there. The gate-ON placement line — a `judge_line`,
+visible without `--debug` — carries the fallback reason (the computed need and the shortage, or the
+unprobeable inventory). Any `/api/tags`, `/api/show`, or `/api/create` failure falls back to the
 stock tag with a loud reason; it never fails session start. The health probe and the sentinel's
 `judge.model` name the tag the node was actually booted with, so a probe never loads a second ~1 GB
 model.

@@ -417,6 +417,34 @@ fn judge_placement_description(judge_library: Option<&str>) -> String {
     }
 }
 
+/// The normal (non-`--debug`) gate-ON placement line (#505).
+///
+/// For a STOCK fallback it carries the reason the derived tag was not used — the CPU fit's numeric
+/// story or the unprobeable-inventory reason — so the operator sees it without `--debug`. A derived
+/// tag needs no suffix: the placement description already says GPU, and the create/failure lines
+/// report the derivative separately.
+fn judge_placement_line(
+    judge_library: Option<&str>,
+    judge_choice: &judge_server::JudgeModelChoice,
+) -> String {
+    let reason = if judge_choice.model == judge_server::JudgeModel::Stock
+        && !judge_choice.reason.is_empty()
+    {
+        format!(" — {}", judge_choice.reason)
+    } else {
+        String::new()
+    };
+    format!(
+        "jack: SAGE's memory judge is placed on {}, verdicts via the managed Ollama model {} at \
+         {}{}{}",
+        judge_placement_description(judge_library),
+        judge_choice.name(),
+        judge_server::DEFAULT_OLLAMA_URL,
+        judge_server::JUDGE_CHAT_PATH,
+        reason
+    )
+}
+
 /// The node's own report of its managed reranker
 /// (`GET /v1/dashboard/reranker/setup/status`, `web/reranker_setup_handler.go`).
 ///
@@ -1927,12 +1955,14 @@ pub(crate) fn ensure() -> Result<String, String> {
     // failed install/start is never replaced by a later green read without a trace. An attacher
     // prepares nothing (it joins the node's own judge), so its arm is `Ok`.
     let mut judge_prep: Result<(), String> = Ok(());
-    // #505 judge half: the tag the node was last told to build. The FIRST boot always carries
-    // SAGE's stock tag (the managed Ollama has not answered yet, so the derived tag cannot be
-    // known to exist); `prepare_managed_judge` may create the derived tag and ask for one restart
-    // onto it. The health probe and the sentinel record below use the SAME tag, so they never
-    // measure a model the node is not serving.
-    let mut judge_model = judge_server::JudgeModel::Stock;
+    // #505 judge half: the tag the node was last told to build AND the reason that tag won. The
+    // FIRST boot always carries SAGE's stock tag (the managed Ollama has not answered yet, so the
+    // derived tag cannot be known to exist); `prepare_managed_judge` may create the derived tag and
+    // ask for one restart onto it. The health probe and the sentinel record below use the SAME tag,
+    // so they never measure a model the node is not serving; the reason is carried into the normal
+    // gate line (not only --debug) for the fallback arms. Both the owner branch and the attacher
+    // branch assign this before any read, so it needs no initial value.
+    let mut judge_choice: judge_server::JudgeModelChoice;
     // #448: did this process MEASURE that recall has a semantic tier? `None` is "no record" (an
     // attacher joined a node whose sentinel predates the embed record); then the shipped
     // provisioning behaviour is kept rather than inventing a verdict.
@@ -2012,11 +2042,17 @@ pub(crate) fn ensure() -> Result<String, String> {
         // with nothing to load. `prepare_managed_judge` creates/verifies the derivative once the
         // engine answers and asks for the single restart that applies it.
         let judge_intent = judge_server::judge_model_choice(&placement_plan);
+        // The first boot carries the stock tag; keep the plan's reason so the normal gate line
+        // explains a non-GPU fallback even when the derived tag is never attempted.
+        judge_choice = judge_server::JudgeModelChoice {
+            model: judge_server::JudgeModel::Stock,
+            reason: judge_intent.reason.clone(),
+        };
         if let Err(e) = start_locked(
             &home,
             rerank_max_candidates,
             judge_library,
-            judge_model.name(),
+            judge_choice.model.name(),
             rerank_target.as_ref(),
         ) {
             // The node never came up: do not leave its embedder (or reranker) running unattached.
@@ -2047,7 +2083,7 @@ pub(crate) fn ensure() -> Result<String, String> {
                 Some(addr) => {
                     match prepare_managed_judge(&addr, &home, judge_library, &judge_intent) {
                         Ok(setup) => {
-                            judge_model = setup.model;
+                            judge_choice.model = setup.model;
                             if setup.restart {
                                 if let Err(e) = restart_node_for_judge(
                                     &home,
@@ -2117,8 +2153,19 @@ pub(crate) fn ensure() -> Result<String, String> {
         }
         // #505 judge half: an attacher starts and provisions nothing, but its health probe must
         // ask for the tag the OWNER's node was booted with, not this process's plan. The sentinel
-        // records the owner's choice; an absent/older record reads as the stock tag.
-        judge_model = recorded_judge_model(&home);
+        // records the owner's choice; an absent/older record reads as the stock tag. The plan's
+        // reason is usable only when that recomputed plan agrees with the recorded tag; otherwise
+        // it would explain a choice this process did not make.
+        let recorded = recorded_judge_model(&home);
+        let planned = judge_server::judge_model_choice(&placement_plan);
+        judge_choice = if planned.model == recorded {
+            planned
+        } else {
+            judge_server::JudgeModelChoice {
+                model: recorded,
+                reason: String::new(),
+            }
+        };
     }
     // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
     // the owner just started the node, an attacher joined one — and never infer it from the env
@@ -2129,7 +2176,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             &addr,
             judge_prep,
             placement_plan.judge_library(),
-            judge_model,
+            &judge_choice,
         );
     }
     register_attacher(&home)?;
@@ -2839,11 +2886,12 @@ fn managed_judge_url(home: &Path) -> String {
 /// #505 judge half: make sure the node's next boot can build the derived GPU-first judge model.
 ///
 /// Only a GPU placement wants the derivative. Every other arm — a CPU fit, an unprobeable device
-/// inventory — keeps SAGE's stock tag and records the reason. When the derivative is wanted, the
-/// tag is checked against the managed Ollama's own `/api/tags` and created only when absent; an
-/// existing tag is not recreated. A create/verify FAILURE is never fatal to the session: it falls
-/// back to the stock tag with a loud line, because a stock judge that runs beats a derived judge
-/// that stops the turn from starting.
+/// inventory — keeps SAGE's stock tag and records the reason (carried into the normal gate line by
+/// [`judge_placement_line`]). When the derivative is wanted, the tag is checked against the
+/// managed Ollama's own `/api/tags`, then its `/api/show` parameters; an existing tag is recreated
+/// only when its `num_gpu`/`num_ctx` differ. A create/verify FAILURE is never fatal to the session:
+/// it falls back to the stock tag with a loud line, because a stock judge that runs beats a derived
+/// judge that stops the turn from starting.
 fn ensure_judge_model(home: &Path, intent: &judge_server::JudgeModelChoice) -> JudgeSetup {
     if intent.model != judge_server::JudgeModel::Derived {
         judge_debug(&format!(
@@ -2890,8 +2938,8 @@ fn ensure_judge_model(home: &Path, intent: &judge_server::JudgeModelChoice) -> J
         }
         Err(reason) => {
             judge_line(format!(
-                "jack: could not create the GPU-first judge model {} in SAGE's managed Ollama \
-                 ({reason}); keeping SAGE's stock judge model {} (auto-fit) — {}",
+                "jack: could not create or verify the GPU-first judge model {} in SAGE's managed \
+                 Ollama ({reason}); keeping SAGE's stock judge model {} (auto-fit) — {}",
                 judge_server::JUDGE_GPU_MODEL,
                 judge_server::JUDGE_MODEL,
                 intent.reason
@@ -3155,8 +3203,9 @@ fn reconcile_judge(
     addr: &str,
     prep: Result<(), String>,
     judge_library: Option<&str>,
-    judge_model: judge_server::JudgeModel,
+    judge_choice: &judge_server::JudgeModelChoice,
 ) {
+    let judge_model = judge_choice.model;
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
@@ -3186,15 +3235,10 @@ fn reconcile_judge(
         // #505: the placement is a contract, so it is REPORTED, not inferred from a log. The
         // embedder's own device is on the `embedding tier …` line printed at start; this is the
         // judge half: the backend the fit calculation chose (GPU runner, CPU fallback, or the
-        // engine's own autodetect when the inventory was unprobeable) AND the tag SAGE builds.
-        judge_line(format!(
-            "jack: SAGE's memory judge is placed on {}, verdicts via the managed Ollama model {} \
-             at {}{}",
-            judge_placement_description(judge_library),
-            judge_model.name(),
-            judge_server::DEFAULT_OLLAMA_URL,
-            judge_server::JUDGE_CHAT_PATH
-        ));
+        // engine's own autodetect when the inventory was unprobeable), the tag SAGE builds, and —
+        // for the fallback arms — WHY the derived tag was not used. This is a `judge_line`, so the
+        // reason is visible without `--debug`.
+        judge_line(judge_placement_line(judge_library, judge_choice));
     } else if let Some(reason) = &outcome.unavailable {
         judge_debug(&format!(
             "the SAGE node reports its memory gate configured, but its judge is UNAVAILABLE \
@@ -5813,6 +5857,65 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("effective=remote device=none")),
             "{remote:?}"
+        );
+    }
+
+    /// #505 review fix 3/4: the CPU-fit fallback's REASON rides the normal gate line (a
+    /// `judge_line`), not only `--debug`. This is the exact string `reconcile_judge` prints.
+    #[test]
+    fn the_normal_gate_line_carries_the_cpu_fit_reason() {
+        use jack_sage::placement::{self, Backend, GpuDevice, Inventory, ModelKind, Overrides};
+        let devices = [GpuDevice {
+            index: 0,
+            name: "test-gpu".to_string(),
+            backend: Backend::Cuda,
+            total_mib: 512,
+            free_mib: 512,
+            compute: Some((5, 0)),
+        }];
+        let plan = placement::plan(
+            &[ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let choice = judge_server::judge_model_choice(&plan);
+        assert_eq!(choice.model, judge_server::JudgeModel::Stock);
+        let line = judge_placement_line(Some(judge_server::OLLAMA_CPU_LIBRARY), &choice);
+        assert!(
+            line.contains("off the GPU") && line.contains("does not fit"),
+            "the normal line must carry the CPU-fit reason: {line}"
+        );
+        assert!(
+            line.contains(judge_server::JUDGE_MODEL),
+            "the normal line must name the stock tag it fell back to: {line}"
+        );
+        assert!(
+            line.contains("942 MiB needed"),
+            "the reason must name the COMPUTED need, not a table: {line}"
+        );
+    }
+
+    /// #505 review fix 3/4: the unprobeable-inventory reason also rides the normal gate line.
+    #[test]
+    fn the_normal_gate_line_carries_the_unprobeable_reason() {
+        use jack_sage::placement::{self, Inventory, ModelKind, Overrides};
+        let plan = placement::plan(
+            &[ModelKind::Judge.request()],
+            &[],
+            Inventory::Unavailable,
+            &Overrides::none(),
+        );
+        let choice = judge_server::judge_model_choice(&plan);
+        assert_eq!(choice.model, judge_server::JudgeModel::Stock);
+        let line = judge_placement_line(None, &choice);
+        assert!(
+            line.contains("could not be probed"),
+            "the normal line must carry the unprobeable reason: {line}"
+        );
+        assert!(
+            line.contains("autodetect"),
+            "the normal line must still say the engine autodetects: {line}"
         );
     }
 

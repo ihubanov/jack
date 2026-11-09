@@ -6,9 +6,10 @@
 //!
 //! This module is the **pure** decision: enumerate candidate devices, give each model an
 //! approximate VRAM need, and place greedily, per model. It is deliberately not all-or-nothing:
-//! the measured 2 GB MX130 holds the reranker (392 MiB) and the judge (982 MiB) together, so
-//! "one model fits => everything on the GPU" and "the total does not fit => everything on the
-//! CPU" are both wrong. Each model is placed on its own.
+//! the measured 2 GB MX130 holds the reranker (392 MiB) and the judge (942 MiB, computed from its
+//! measured terms in [`judge_vram_mib`]) together, so "one model fits => everything on the GPU"
+//! and "the total does not fit => everything on the CPU" are both wrong. Each model is placed on
+//! its own.
 //!
 //! # Order: smallest need first
 //!
@@ -61,8 +62,43 @@ pub const EMBED_VRAM_MIB: u64 = 1948;
 /// Approximate resident VRAM the reranker needs, measured on the 2 GB MX130 (#505).
 pub const RERANK_VRAM_MIB: u64 = 392;
 
-/// Approximate resident VRAM the memory judge needs, measured on the 2 GB MX130 (#505, v17b).
-pub const JUDGE_VRAM_MIB: u64 = 982;
+/// The GPU-resident **weights** of the derived judge (`sage-memory-judge:v17b-gpu`), measured on
+/// the 2 GB MX130: llama.cpp reported `CUDA0 model buffer size = 784.52 MiB`, and the whole
+/// model's `size_vram` was 987,548,875 B.
+pub const JUDGE_WEIGHTS_MIB: f64 = 784.52;
+
+/// llama.cpp's KV cache for a 4096-cell judge context, measured on the MX130:
+/// `llama_kv_cache: CUDA0 KV buffer size = 48.00 MiB`.
+pub const JUDGE_KV_MIB_PER_4096_CTX: f64 = 48.00;
+
+/// The recurrent-state allocation measured beside the judge's KV cache (`19.27 MiB`, at 4096).
+pub const JUDGE_RECURRENT_MIB: f64 = 19.27;
+
+/// llama.cpp's compute buffer for the judge, measured on the MX130:
+/// `sched_reserve: CUDA0 compute buffer size = 90.01 MiB`.
+pub const JUDGE_COMPUTE_MIB: f64 = 90.01;
+
+/// The judge's `num_ctx` for the VRAM fit: the Ollama runtime's **effective default**, measured at
+/// **4096 cells** for a judge `/api/generate` request that carried only `num_predict`. SAGE sends
+/// no `num_ctx` of its own, and SAGE's `cmd/sage-gui/local_judge.go` is **not vendored in this
+/// repo**, so this is the runtime's measured effective default rather than a value read from
+/// SAGE's configuration. The derived Modelfile pins the same 4096
+/// ([`crate::judge_server::JUDGE_GPU_NUM_CTX`]), so the fit and the load agree.
+pub const JUDGE_FIT_NUM_CTX: u32 = 4096;
+
+/// The GPU VRAM the **derived** judge needs, as a sum of measured terms (pure):
+/// weights + KV at `num_ctx` + recurrent state + compute buffer, rounded **up** to whole MiB.
+///
+/// At [`JUDGE_FIT_NUM_CTX`] the terms total 941.80 MiB -> **942 MiB**, which reproduces the
+/// measured whole-model `size_vram` of 987,548,875 B (941.80 MiB). The KV term scales with the
+/// context; the recurrent and compute allocations are the same 4096-cell measurement. An operator's
+/// explicit `OLLAMA_LLM_LIBRARY` GPU override deliberately bypasses this fit ("fit not required");
+/// the override's OOM risk is the operator's explicit choice.
+#[must_use]
+pub fn judge_vram_mib(num_ctx: u32) -> u64 {
+    let kv = JUDGE_KV_MIB_PER_4096_CTX * f64::from(num_ctx.max(1)) / f64::from(JUDGE_FIT_NUM_CTX);
+    (JUDGE_WEIGHTS_MIB + kv + JUDGE_RECURRENT_MIB + JUDGE_COMPUTE_MIB).ceil() as u64
+}
 
 /// `LLAMA_ARG_NGL` — llama.cpp's environment form of `-ngl` (`common/arg.cpp`). An operator sets
 /// it to force the **embedder's** placement: `0` means CPU-only, a positive value means GPU.
@@ -135,7 +171,7 @@ impl ModelKind {
             vram_mib: match self {
                 Self::Embed => EMBED_VRAM_MIB,
                 Self::Rerank => RERANK_VRAM_MIB,
-                Self::Judge => JUDGE_VRAM_MIB,
+                Self::Judge => judge_vram_mib(JUDGE_FIT_NUM_CTX),
             },
             gpu_capable: self.gpu_capable(),
         }
@@ -583,6 +619,9 @@ fn place(
                             .to_string(),
                     };
                 }
+                // An explicit operator GPU override deliberately bypasses the fit ("fit not
+                // required"): the operator asked for the GPU even when `judge_vram_mib` exceeds
+                // free VRAM, and the engine reports the OOM if it does not fit.
                 if let Some(slot) = best_device(devices, remaining, request.vram_mib, false) {
                     return Placement {
                         model,
@@ -999,6 +1038,29 @@ mod tests {
         ]
     }
 
+    /// #505 review fix 1: the judge's need is a sum of MEASURED terms, not a fixed number, and the
+    /// KV term scales with the context. At the measured default (4096 cells) the sum reproduces
+    /// the measured whole-model `size_vram` of 987,548,875 B (941.80 MiB).
+    #[test]
+    fn the_judge_need_is_the_measured_buffers_summed() {
+        let all_terms =
+            JUDGE_WEIGHTS_MIB + JUDGE_KV_MIB_PER_4096_CTX + JUDGE_RECURRENT_MIB + JUDGE_COMPUTE_MIB;
+        assert!(
+            (all_terms - 941.80).abs() < 0.01,
+            "the 4096-cell terms must reproduce size_vram 987,548,875 B = 941.80 MiB; got {all_terms}"
+        );
+        assert_eq!(judge_vram_mib(JUDGE_FIT_NUM_CTX), 942);
+        // Doubling the context adds exactly one more KV allocation; nothing else moves.
+        assert_eq!(judge_vram_mib(8192) - judge_vram_mib(4096), 48);
+        // A zero context is clamped to one cell, never under-counted to the weights alone.
+        assert_eq!(judge_vram_mib(0), 894);
+        // The DEFAULT request uses the computed value, not a copied constant.
+        assert_eq!(
+            ModelKind::Judge.request().vram_mib,
+            judge_vram_mib(JUDGE_FIT_NUM_CTX)
+        );
+    }
+
     /// Deliverable #3, arm 1: everything fits -> every GPU-capable model lands on the GPU.
     #[test]
     fn everything_fits_places_every_gpu_capable_model_on_the_gpu() {
@@ -1031,7 +1093,7 @@ mod tests {
         assert_eq!(
             plan.target(ModelKind::Embed),
             Target::Cpu,
-            "1948 MiB does not fit beside 392 + 982"
+            "1948 MiB does not fit beside 392 + 942"
         );
         // The measured card is compute 5.0: CUDA 13 dropped it, so the judge must use cuda_v12.
         assert_eq!(plan.judge_library(), Some(OLLAMA_GPU_LIBRARY_PRE_TURING));
@@ -1171,7 +1233,7 @@ mod tests {
         assert_eq!(judge.target(ModelKind::Judge), Target::Gpu);
     }
 
-    /// The measured laptop shape with a launchable Jack reranker: 392 MiB fits beside the 982 MiB
+    /// The measured laptop shape with a launchable Jack reranker: 392 MiB fits beside the 942 MiB
     /// judge, and both land on the 2 GB card. The 1,948 MiB embedder does not.
     #[test]
     fn a_launchable_reranker_fits_beside_the_judge_on_the_measured_card() {
@@ -1234,7 +1296,7 @@ mod tests {
             .find(|line| line.starts_with("model judge "))
             .expect("judge line");
         assert!(judge.contains("device=gpu0"), "{judge}");
-        assert!(judge.contains("vram=982MiB"), "{judge}");
+        assert!(judge.contains("vram=942MiB"), "{judge}");
         let embed = lines
             .iter()
             .find(|line| line.starts_with("model embed "))
@@ -1259,7 +1321,7 @@ mod tests {
         assert_eq!(
             plan.placement(ModelKind::Judge).and_then(|p| p.device),
             Some(0),
-            "982 MiB fits the 1024 MiB card and must not consume the 8192 MiB one"
+            "942 MiB fits the 1024 MiB card and must not consume the 8192 MiB one"
         );
         assert_eq!(plan.target(ModelKind::Embed), Target::Gpu);
         assert_eq!(

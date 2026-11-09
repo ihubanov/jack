@@ -77,6 +77,11 @@ pub const OLLAMA_TAGS_PATH: &str = "/api/tags";
 /// Ollama's model-creation route (`POST`).
 pub const OLLAMA_CREATE_PATH: &str = "/api/create";
 
+/// Ollama's model-details route. It is a **`POST`** in this runtime: the bundled 0.34.4 client
+/// sends the tag in `name` (captured from the client against a loopback mock), so the review's
+/// `GET /api/show` spelling does not match the verified wire.
+pub const OLLAMA_SHOW_PATH: &str = "/api/show";
+
 /// The env name SAGE reads to build the local judge. Setting it is what turns the gate on; SAGE's
 /// managed Ollama is the backend, so no URL is configured.
 pub const LOCAL_JUDGE_MODEL_ENV: &str = "SAGE_LOCAL_JUDGE_MODEL";
@@ -497,19 +502,97 @@ pub fn tags_has_model(body: &Value, model: &str) -> bool {
         })
 }
 
+/// The `/api/show` body for the derived tag.
+///
+/// Captured from the bundled 0.34.4 client: `ollama show <tag>` sends the tag in `name` and leaves
+/// `model` empty. Both keys carry the tag here, so the request is exact for this deployment's
+/// server and still names the model for a server that reads `model`.
+#[must_use]
+pub fn gpu_judge_show_body() -> Value {
+    serde_json::json!({
+        "name": JUDGE_GPU_MODEL,
+        "model": JUDGE_GPU_MODEL,
+    })
+}
+
+/// The `PARAMETER` map from an `/api/show` body, if the body carries one.
+///
+/// This runtime returns `parameters` as the Modelfile's PARAMETER lines in ONE string
+/// (`"num_gpu 99\nnum_ctx 4096\n"`, verified by feeding that body to the bundled client's
+/// `ollama show`); a newer shape may return an object. The `modelfile` string is a fallback when
+/// `parameters` is absent or empty. Names are lowercased; values are kept as text.
+#[must_use]
+pub fn show_parameters(body: &Value) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(raw) = body.get("parameters") {
+        if let Some(text) = raw.as_str() {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
+                    out.insert(key.to_ascii_lowercase(), value.to_string());
+                }
+            }
+        } else if let Some(map) = raw.as_object() {
+            for (key, value) in map {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                out.insert(key.to_ascii_lowercase(), text);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(modelfile) = body.get("modelfile").and_then(Value::as_str) {
+            for line in modelfile.lines() {
+                let mut parts = line.split_whitespace();
+                if parts
+                    .next()
+                    .is_some_and(|directive| directive.eq_ignore_ascii_case("PARAMETER"))
+                {
+                    if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
+                        out.insert(key.to_ascii_lowercase(), value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether a `/api/show` body's parameters match the derived definition.
+///
+/// A body with no readable parameters does **not** match: the name alone is not the definition, and
+/// the caller recreates the tag so a stale derivative cannot survive behind a matching name.
+#[must_use]
+pub fn show_parameters_match(body: &Value) -> bool {
+    let Some(parameters) = show_parameters(body) else {
+        return false;
+    };
+    let matches = |name: &str, expected: u32| {
+        parameters
+            .get(name)
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            == Some(expected)
+    };
+    matches("num_gpu", JUDGE_GPU_LAYERS) && matches("num_ctx", JUDGE_GPU_NUM_CTX)
+}
+
 /// Ensure the derived GPU judge tag exists in the managed Ollama at `base_url`, a
 /// `http://host:port` endpoint.
 ///
 /// `Ok(true)` means the tag was created now; `Ok(false)` means it was already present and nothing
 /// was written. `Err` is a named reason the caller reports before keeping SAGE's stock model — a
-/// create failure is never fatal to the session. The check is a `/api/tags` read, so an existing
-/// tag costs no model load and no re-create, and the create itself is the runtime's own
+/// create failure is never fatal to the session. The check is a `/api/tags` read plus, when the tag
+/// exists, a `/api/show` parameter comparison, so an existing tag costs no model load and is
+/// recreated only when its definition is stale. The create itself is the runtime's own
 /// `POST /api/create` (never a Jack-side file or engine).
 pub fn ensure_gpu_judge_model(base_url: &str, timeout: Duration) -> Result<bool, String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("the managed-Ollama URL is empty".to_string());
     }
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
 
     let tags_url = format!("{base}{OLLAMA_TAGS_PATH}");
     let tags = crate::http::request_timeout(&tags_url, "GET", &[], b"", timeout)
@@ -524,12 +607,29 @@ pub fn ensure_gpu_judge_model(base_url: &str, timeout: Duration) -> Result<bool,
     let listed: Value = serde_json::from_slice(&tags.body)
         .map_err(|e| format!("GET {OLLAMA_TAGS_PATH} was not JSON: {e}"))?;
     if tags_has_model(&listed, JUDGE_GPU_MODEL) {
-        return Ok(false);
+        // A matching NAME is not a matching DEFINITION: an older derivative, or one another tool
+        // created, must not survive unseen. Compare the parameters and recreate when they differ.
+        let show_url = format!("{base}{OLLAMA_SHOW_PATH}");
+        let show_body = serde_json::to_vec(&gpu_judge_show_body())
+            .map_err(|e| format!("serialize the {JUDGE_GPU_MODEL} show request: {e}"))?;
+        let shown = crate::http::request_timeout(&show_url, "POST", &headers, &show_body, timeout)
+            .map_err(|e| format!("POST {OLLAMA_SHOW_PATH}: {e}"))?;
+        if shown.status != 200 {
+            return Err(format!(
+                "POST {OLLAMA_SHOW_PATH} answered HTTP {}: {}",
+                shown.status,
+                snippet(&shown.body_text())
+            ));
+        }
+        let details: Value = serde_json::from_slice(&shown.body)
+            .map_err(|e| format!("POST {OLLAMA_SHOW_PATH} was not JSON: {e}"))?;
+        if show_parameters_match(&details) {
+            return Ok(false);
+        }
     }
 
     let body = serde_json::to_vec(&gpu_judge_create_body())
         .map_err(|e| format!("serialize the {JUDGE_GPU_MODEL} Modelfile: {e}"))?;
-    let headers = [("Content-Type".to_string(), "application/json".to_string())];
     let create_url = format!("{base}{OLLAMA_CREATE_PATH}");
     let created = crate::http::request_timeout(&create_url, "POST", &headers, &body, timeout)
         .map_err(|e| format!("POST {OLLAMA_CREATE_PATH}: {e}"))?;
@@ -1007,7 +1107,7 @@ mod tests {
             choice.reason
         );
 
-        // 982 MiB of judge does not fit a 512 MiB card.
+        // 942 MiB of judge does not fit a 512 MiB card.
         let cpu = judge_plan(
             &[gpu_device(0, 512, 512)],
             crate::placement::Inventory::Probed,
@@ -1148,23 +1248,139 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    /// #505: an existing derived tag costs ONE read and writes nothing.
+    /// The parameter parser reads this runtime's newline string, an object, and the Modelfile
+    /// fallback; a body with none of them is unverifiable, never "matches".
     #[test]
-    fn an_existing_gpu_judge_tag_is_not_recreated() {
-        let (url, seen) = serve_many(vec![http_response(
-            "200 OK",
-            r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
-        )]);
+    fn the_show_parameters_are_read_from_every_shape_this_runtime_produces() {
+        let params = show_parameters(&json!({
+            "parameters": "num_gpu 99\nnum_ctx 4096\n"
+        }))
+        .expect("the client-verified string shape");
+        assert_eq!(params.get("num_gpu").map(String::as_str), Some("99"));
+        assert_eq!(params.get("num_ctx").map(String::as_str), Some("4096"));
+
+        let params = show_parameters(&json!({
+            "parameters": { "num_gpu": 99, "num_ctx": 4096 }
+        }))
+        .expect("an object shape");
+        assert_eq!(params.get("num_gpu").map(String::as_str), Some("99"));
+
+        let params = show_parameters(&json!({
+            "modelfile": "FROM sage-memory-judge:v17b\nPARAMETER num_gpu 99\nPARAMETER num_ctx 4096\n"
+        }))
+        .expect("the Modelfile fallback");
+        assert_eq!(params.get("num_ctx").map(String::as_str), Some("4096"));
+
+        assert!(show_parameters(&json!({})).is_none());
+        assert!(!show_parameters_match(&json!({})));
+        assert!(show_parameters_match(&json!({
+            "parameters": "num_gpu 99\nnum_ctx 4096\n"
+        })));
+        assert!(!show_parameters_match(&json!({
+            "parameters": "num_gpu 8\nnum_ctx 4096\n"
+        })));
+        assert!(!show_parameters_match(&json!({
+            "parameters": "num_gpu 99\n"
+        })));
+    }
+
+    /// #505 review fix 2: an existing tag with the CURRENT parameters costs one tags read and one
+    /// tags/details read, and writes nothing.
+    #[test]
+    fn a_matching_gpu_judge_tag_is_not_recreated() {
+        let (url, seen) = serve_many(vec![
+            http_response(
+                "200 OK",
+                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+            ),
+            http_response("200 OK", r#"{"parameters":"num_gpu 99\nnum_ctx 4096\n"}"#),
+        ]);
         assert_eq!(
             ensure_gpu_judge_model(&url, Duration::from_secs(5)),
             Ok(false)
         );
         let requests = seen.lock().expect("request log").clone();
-        assert_eq!(requests.len(), 1, "no create call for an existing tag");
+        assert_eq!(requests.len(), 2, "tags read + show; no create");
+        assert!(requests[0].starts_with("GET /api/tags "));
         assert!(
-            requests[0].starts_with("GET /api/tags "),
-            "the check is a tags read: {:?}",
-            requests[0]
+            requests[1].starts_with("POST /api/show "),
+            "{:?}",
+            requests[1]
+        );
+        let show_body = requests[1]
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .expect("the show request carries a body");
+        let show_body: Value = serde_json::from_str(show_body).expect("the show body is JSON");
+        assert_eq!(
+            show_body.get("name").and_then(Value::as_str),
+            Some(JUDGE_GPU_MODEL),
+            "the bundled client sends the tag in `name`"
+        );
+    }
+
+    /// #505 review fix 2: a same-named tag with DIFFERENT parameters is recreated, so the
+    /// derivative cannot go stale.
+    #[test]
+    fn a_stale_gpu_judge_tag_is_recreated() {
+        let (url, seen) = serve_many(vec![
+            http_response(
+                "200 OK",
+                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+            ),
+            http_response("200 OK", r#"{"parameters":"num_gpu 8\nnum_ctx 4096\n"}"#),
+            http_response("200 OK", r#"{"status":"success"}"#),
+        ]);
+        assert_eq!(
+            ensure_gpu_judge_model(&url, Duration::from_secs(5)),
+            Ok(true)
+        );
+        let requests = seen.lock().expect("request log").clone();
+        assert_eq!(requests.len(), 3, "tags, show, then create");
+        assert!(requests[0].starts_with("GET /api/tags "));
+        assert!(requests[1].starts_with("POST /api/show "));
+        assert!(
+            requests[2].starts_with("POST /api/create "),
+            "{:?}",
+            requests[2]
+        );
+    }
+
+    /// A same-named tag whose definition cannot be read is recreated, not trusted.
+    #[test]
+    fn a_gpu_judge_tag_with_no_readable_parameters_is_recreated() {
+        let (url, seen) = serve_many(vec![
+            http_response(
+                "200 OK",
+                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+            ),
+            http_response("200 OK", r#"{}"#),
+            http_response("200 OK", r#"{"status":"success"}"#),
+        ]);
+        assert_eq!(
+            ensure_gpu_judge_model(&url, Duration::from_secs(5)),
+            Ok(true)
+        );
+        assert_eq!(seen.lock().expect("request log").len(), 3);
+    }
+
+    /// A failed details read is a named error, never "the tag exists".
+    #[test]
+    fn a_failed_gpu_judge_show_is_an_error() {
+        let (url, seen) = serve_many(vec![
+            http_response(
+                "200 OK",
+                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+            ),
+            http_response("500 Internal Server Error", r#"{"error":"no such model"}"#),
+        ]);
+        let error = ensure_gpu_judge_model(&url, Duration::from_secs(5))
+            .expect_err("a failed show must not read as an up-to-date tag");
+        assert!(error.contains("no such model"), "{error}");
+        assert_eq!(
+            seen.lock().expect("request log").len(),
+            2,
+            "a failed show must not fall through to a create"
         );
     }
 
