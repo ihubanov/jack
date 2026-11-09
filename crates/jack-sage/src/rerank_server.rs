@@ -45,6 +45,12 @@ pub const MANAGED_PORT: u16 = 8082;
 /// The sidecar log SAGE writes under its own home (`<SAGE_HOME>/rerankd.log`).
 pub const SIDECAR_LOG: &str = "rerankd.log";
 
+/// The pid record SAGE's `rerankd` writes under its own home (`<SAGE_HOME>/rerankd.pid`) when it
+/// **spawns** the managed sidecar. It is the adopt-or-spawn identity across node restarts, and it
+/// is the ownership witness: a sidecar another install started has no live record under THIS
+/// SAGE home (#509).
+pub const RERANK_PID_FILE: &str = "rerankd.pid";
+
 /// The log Jack's own reranker writes under the node's home. Separate from [`SIDECAR_LOG`]:
 /// SAGE's and Jack's servers can both exist on a shared device (SAGE's on 8082 for the operator's
 /// node), and the recall witness must read the one that belongs to THIS node.

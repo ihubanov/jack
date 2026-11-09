@@ -14,8 +14,12 @@
 //!   rerank probe (not an HTTP ping) is the evidence, and the sentinel names the managed tier, the
 //!   sidecar log, and the measured 10-document cost
 //!   ([`a_down_sidecar_is_started_through_the_nodes_setup_route`]);
-//! * a healthy, already-managed sidecar is ADOPTED — `start` is never called, so an operator's
-//!   running reranker is not disturbed ([`an_adopted_sidecar_is_not_started_again`]);
+//! * a healthy, already-managed sidecar **recorded under this install's SAGE home** is ADOPTED —
+//!   `start` is never called, so an operator's running reranker is not disturbed
+//!   ([`an_adopted_sidecar_is_not_started_again`]);
+//! * a sidecar that answers the shared port but has NO live `rerankd.pid` under this install's
+//!   SAGE home belongs to ANOTHER instance: it is ignored LOUDLY and recall keeps RRF
+//!   ([`a_sidecar_owned_by_another_instance_is_not_adopted`], #509);
 //! * a running sidecar with no managed preference is started once so SAGE will bring it back at
 //!   the next boot ([`a_running_unmanaged_sidecar_is_marked_managed`]);
 //! * a node without the managed reranker is reported LOUDLY and recall falls back to RRF
@@ -56,6 +60,15 @@ available = os.environ.get("RERANK_TEST_AVAILABLE", "1") == "1"
 running = os.environ.get("RERANK_TEST_RUNNING", "0") == "1"
 managed = os.environ.get("RERANK_TEST_MANAGED", "0") == "1"
 health_block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
+pidfile = os.environ.get("RERANK_TEST_PIDFILE", "")
+owned = os.environ.get("RERANK_TEST_OWNED", "1") == "1"
+
+# #509: SAGE's `rerankd` writes `<SAGE_HOME>/rerankd.pid` when it SPAWNS a sidecar. The stand-in is
+# both manager and sidecar, so its own pid is the live record. `RERANK_TEST_OWNED=0` models a port
+# answered by ANOTHER install's sidecar, which has no record under this home.
+if pidfile and owned:
+    with open(pidfile, "w") as f:
+        f.write(str(os.getpid()))
 
 def record(method, path):
     if calls_path:
@@ -167,6 +180,11 @@ while True:
     elif path == "/v1/dashboard/reranker/setup/start":
         running = True
         managed = True
+        # `start` SPAWNS (and writes the record) when nothing answers; when it instead adopts a
+        # process another install started, SAGE writes no record here and the product must refuse.
+        if pidfile:
+            with open(pidfile, "w") as f:
+                f.write(str(os.getpid()))
         respond(c, 200, json.dumps({"ok": True, "url": url}).encode())
     elif path == "/v1/dashboard/health" and health_block:
         respond(c, 200, json.dumps({"embedder": {"reranker": {
@@ -215,6 +233,8 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
         .env("RERANK_TEST_ENV", env_file)
+        // SAGE's own record, under THIS install's SAGE data root (`JACK_CONFIG_DIR=dir`).
+        .env("RERANK_TEST_PIDFILE", dir.join("sage").join("rerankd.pid"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -351,8 +371,13 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let _ = jack.wait();
 }
 
-/// An operator's (or a previous boot's) healthy sidecar is already on 8082 and already managed:
-/// Jack must adopt it and must NOT call `start` again.
+/// An operator's (or a previous boot's) healthy sidecar is already on 8082 and already managed,
+/// and its `rerankd.pid` record is under THIS install's SAGE home: Jack must adopt it and must NOT
+/// call `start` again.
+///
+/// This is also the ISOLATED-install-owns-its-service arm (#509): the scratch `HOME` /
+/// `JACK_CONFIG_DIR` is a separate instance, and the sidecar is provably its own because the
+/// record lives under that instance's data root.
 #[test]
 fn an_adopted_sidecar_is_not_started_again() {
     let dir = scratch("adopt");
@@ -384,6 +409,71 @@ fn an_adopted_sidecar_is_not_started_again() {
         Some("managed"),
         "jack.err:\n{log}"
     );
+    assert!(
+        !log.contains("owned by another instance"),
+        "a sidecar recorded under this isolated home is provably ours; jack.err:\n{log}"
+    );
+    assert_rerank_environment_is_cap_only(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
+/// #509 J1: the node's `running` is its probe of the DEVICE-WIDE port, so a fresh isolated
+/// install sees another instance's sidecar and used to adopt it as its own. With no live
+/// `rerankd.pid` under THIS SAGE home the answer is refused: a loud "owned by another instance"
+/// line, `tier: none`, and NO `start` route (which would have adopted and persisted it).
+#[test]
+fn a_sidecar_owned_by_another_instance_is_not_adopted() {
+    let dir = scratch("foreign");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        .env("RERANK_TEST_RUNNING", "1")
+        .env("RERANK_TEST_MANAGED", "1")
+        // No record under this home: the answering sidecar is the host instance's.
+        .env("RERANK_TEST_OWNED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let seen = calls(&dir);
+
+    assert!(
+        log.contains("owned by another instance"),
+        "the refused adoption must be loud and say WHY; jack.err:\n{log}"
+    );
+    assert!(
+        log.contains("SAGE's managed reranker")
+            && log.contains("rerankd.pid")
+            && log.contains("SAGE data root"),
+        "the line must name the service and the missing ownership record; jack.err:\n{log}"
+    );
+    assert!(
+        !seen.contains(&"POST /v1/dashboard/reranker/setup/start".to_string()),
+        "start would adopt another instance's sidecar; saw:\n{seen:?}"
+    );
+    assert!(
+        !seen.contains(&"POST /v1/rerank".to_string()),
+        "a foreign sidecar must not be probed/adopted as this install's tier; saw:\n{seen:?}"
+    );
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("tier").and_then(serde_json::Value::as_str),
+        Some("none"),
+        "sentinel:\n{snap:#}\njack.err:\n{log}"
+    );
+    let reason = rerank
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        reason.contains("owned by another instance"),
+        "the sentinel must carry the same reason; got: {reason:?}"
+    );
     assert_rerank_environment_is_cap_only(&env_file, &log);
 
     let _ = jack.kill();
@@ -391,7 +481,8 @@ fn an_adopted_sidecar_is_not_started_again() {
 }
 
 /// A running sidecar with no managed preference will NOT survive the next node boot. `start`
-/// adopts it and persists `reranker_managed=1`; it does not disturb the process.
+/// adopts it and persists `reranker_managed=1`; it does not disturb the process. Its record is
+/// under this home, so it is provably this install's (the normal shared-service case).
 #[test]
 fn a_running_unmanaged_sidecar_is_marked_managed() {
     let dir = scratch("persist");

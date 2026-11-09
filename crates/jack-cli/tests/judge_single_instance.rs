@@ -53,6 +53,8 @@ routes = os.environ["JUDGE_TEST_ROUTES"]
 adopt = os.path.exists(os.path.join(os.path.dirname(routes), "adopt-mode"))
 ollama_addr = os.environ.get("JUDGE_TEST_OLLAMA_ADDR", "")
 ollama_pidfile = os.environ.get("JUDGE_TEST_OLLAMA_PIDFILE", "")
+owner_pid = os.environ.get("JUDGE_TEST_OWNER_PID", "")
+gate_on = os.environ.get("JUDGE_TEST_GATE_ON", "0") == "1"
 
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
     for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
@@ -183,12 +185,19 @@ def handle(c):
         record("start")
         if adopt:
             spawn_managed_ollama()
-        respond(c, b'{"ok":true,"url":"http://127.0.0.1:11434"}')
+        elif ollama_pidfile and owner_pid:
+            # #509: SAGE's `Manager.Start` writes `<SAGE_HOME>/ollamad.pid` for the engine it
+            # SPAWNED. The engine outlives a node restart, so the stand-in nails the record to the
+            # TEST process (alive for the whole test) rather than to this node.
+            with open(ollama_pidfile, "w") as f:
+                f.write(owner_pid)
+        url = ("http://%s" % ollama_addr) if ollama_addr else os.environ["JUDGE_TEST_OLLAMA_URL"]
+        respond(c, json.dumps({"ok": True, "url": url}).encode())
     elif path == "/v1/dashboard/health":
         record("health")
         body = json.dumps({
             "status": "healthy",
-            "memory_gate": {"enabled": asked("start"), "judges": 1,
+            "memory_gate": {"enabled": gate_on or asked("start"), "judges": 1,
                             "judge_version": "local:test"},
         }).encode()
         respond(c, body)
@@ -384,6 +393,20 @@ fn base_command(
         .env("JUDGE_TEST_ROUTES", routes)
         .env("JUDGE_TEST_NODE_ENV", env_record)
         .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
+        // #509: SAGE's ownership record under THIS install's SAGE data root. The engine outlives a
+        // node restart, so the stand-in writes the TEST process's pid (alive for the whole test),
+        // never the node's — a node pid would read as dead after the judge restart.
+        .env(
+            "JUDGE_TEST_OLLAMA_PIDFILE",
+            dir.join("sage").join("ollamad.pid"),
+        )
+        .env("JUDGE_TEST_OWNER_PID", std::process::id().to_string())
+        // A scratch-loopback endpoint for the health probe: nothing listens there, so the probe is
+        // refused instead of touching the host's 11434. Adopt tests override this with their engine.
+        .env(
+            "JUDGE_TEST_OLLAMA_ADDR",
+            format!("127.0.0.1:{}", free_port()),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -716,6 +739,94 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #509 J1: the node's `ollama_running` is its probe of the DEVICE-WIDE port, so a fresh isolated
+/// install sees the HOST's Ollama and used to adopt it as its judge. With no live `ollamad.pid`
+/// under THIS SAGE home the engine is ignored LOUDLY: no install/start route, no health probe of
+/// 11434, no gate-ON banner — only the node's own report, now marked unverified.
+///
+/// `adopt-mode` makes the stand-in report an engine that was ALREADY running before this boot. The
+/// test deliberately leaves the pid record absent: that is exactly another instance's engine.
+#[test]
+fn an_engine_owned_by_another_instance_is_not_adopted() {
+    let dir = scratch("foreign-judge");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    // The port answers, but it was started before this install: no record under this home.
+    std::fs::write(dir.join("adopt-mode"), b"").expect("adopt mode");
+    let unreachable_embed = "http://127.0.0.1:1/v1/embeddings";
+
+    let mut jack = {
+        let mut cmd = base_command(
+            &dir,
+            "jack-foreign.err",
+            &routes,
+            &env_record,
+            unreachable_embed,
+        );
+        // The node still builds a gate (it may even reach the foreign engine) — Jack must not
+        // dress that up as this install's healthy judge.
+        cmd.env("JUDGE_TEST_GATE_ON", "1");
+        cmd.spawn().expect("spawn jack")
+    };
+
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-foreign.err"]);
+    let log = std::fs::read_to_string(dir.join("jack-foreign.err")).unwrap_or_default();
+    let seen = lines(&routes);
+
+    assert!(
+        log.contains("owned by another instance"),
+        "the ignored engine must be named loudly; jack stderr:\n{log}"
+    );
+    assert!(
+        log.contains("SAGE's managed Ollama")
+            && log.contains("ollamad.pid")
+            && log.contains("SAGE data root"),
+        "the line must name the service and the missing ownership record; jack stderr:\n{log}"
+    );
+    assert_eq!(
+        count(&routes, "install"),
+        0,
+        "an engine that already answers must not be installed; routes:\n{}",
+        seen.join("\n")
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        0,
+        "start would adopt another instance's engine; routes:\n{}",
+        seen.join("\n")
+    );
+    assert!(
+        !log.contains("SAGE's memory judge is placed on"),
+        "a foreign engine must never produce the healthy gate-ON banner; jack stderr:\n{log}"
+    );
+    let judge = snap.get("judge").expect("judge report");
+    assert_eq!(
+        judge.get("enabled").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the NODE's report is still carried; got:\n{snap:#}"
+    );
+    let runtime = judge
+        .get("runtime")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        runtime.contains("owned by another instance"),
+        "the sentinel must record why the judge is unverified; got: {runtime:?}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-foreign.err")).unwrap_or_default()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #452/#505: an engine whose backend differs from the PLACEMENT is restarted; one that matches
 /// is adopted.
 ///
@@ -837,6 +948,14 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
             .and_then(serde_json::Value::as_bool),
         Some(true),
         "the node's report is still the witness; got:\n{snap:#}"
+    );
+    // #509: the scratch home is an ISOLATED install, and this engine's pid record IS under it, so
+    // the engine is provably ours — it must never be reported as another instance's.
+    assert!(
+        !std::fs::read_to_string(dir.join("jack-adopt.err"))
+            .unwrap_or_default()
+            .contains("owned by another instance"),
+        "an engine recorded under this isolated home must be adopted, not refused"
     );
 
     // THE ASSERTIONS THIS TEST EXISTS FOR.
@@ -1004,6 +1123,14 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     };
     let _ = attached;
     std::thread::sleep(Duration::from_millis(250));
+
+    // #509: this ISOLATED scratch home holds the engine's pid record, so adoption is permitted.
+    assert!(
+        !std::fs::read_to_string(dir.join("jack-adopt-gpu.err"))
+            .unwrap_or_default()
+            .contains("owned by another instance"),
+        "an engine recorded under this isolated home must be adopted, not refused"
+    );
 
     let engine_env = lines(&record);
     assert!(

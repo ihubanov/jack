@@ -84,6 +84,24 @@
 //! A tier that cannot start is never fatal — the node still serves the board, and the mode report
 //! says so (`semantic_degraded` + `jack_sage::EMBED_DOWN_ENV`), instead of claiming a semantic
 //! tier nothing measured (#217 class).
+//!
+//! ## Shared loopback services belong to an INSTALL, not to the machine (#509)
+//!
+//! SAGE's managed reranker (`127.0.0.1:8082`) and managed Ollama (`127.0.0.1:11434`) bind fixed
+//! device-wide ports, and SAGE's own managers adopt **anything healthy** answering there. So a
+//! probe that only asks "does something answer?" lets a fresh install with its own `HOME`/
+//! `JACK_CONFIG_DIR` silently use the HOST's services.
+//!
+//! **Only an isolated install** applies the ownership rule ([`install_is_isolated`]): if its
+//! config home is not the OS user's own default (`<real home>/.jack`), then the device-wide
+//! service is presumed to belong to another instance unless SAGE's record for it — the
+//! `<SAGE_HOME>/rerankd.pid` sidecar record or the `<SAGE_HOME>/ollamad.pid` engine record — names
+//! a live process under THIS install's data root. Without that record the service is IGNORED
+//! loudly (the service, the address and the missing record are named) and Jack falls back to RRF /
+//! the node's own gate report rather than adopting or restarting another instance's process.
+//! A **normal** install keeps its shipped shared-service adoption, because the design intends the
+//! device's sidecar/engine to be shared with the operator's own SAGE node — whose record lives
+//! under the operator's SAGE home, not necessarily under Jack's.
 
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
@@ -94,7 +112,7 @@ use jack_sage::placement::{
 use jack_sage::rerank_server::{
     post_reranker_settings, HttpRerankProbe, LocalRerankServer, RerankLocation, RerankProbe,
     TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT, READY_GRACE,
-    SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
+    RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -279,6 +297,13 @@ static JUDGE_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 /// when the judge answered (or the gate was not consulted), so a healthy turn gains no line.
 static JUDGE_UNAVAILABLE: Mutex<Option<String>> = Mutex::new(None);
 
+/// The endpoint the node's own `start-ollama` route reported for the managed engine (#509).
+///
+/// The pinned node serves it on `127.0.0.1:11434`, but the route is the node's own answer, so the
+/// health probe follows it instead of a Jack-side constant. `None` (an attacher, or a node that
+/// answered without a URL) keeps [`judge_server::DEFAULT_OLLAMA_URL`].
+static MANAGED_OLLAMA_URL: Mutex<Option<String>> = Mutex::new(None);
+
 /// #386: the one-line embedding-tier notice the session prints before the TUI takes the screen,
 /// set while the tier is chosen (or while adopting a running node's record). The bug was silent:
 /// a stale `embed-engine.json` made both local tiers fail, Jack fell to remote, and NOTHING on the
@@ -396,7 +421,10 @@ fn judge_placement_description(judge_library: Option<&str>) -> String {
 ///
 /// `running` is the node's real rerank probe of the MANAGED `rerankd` sidecar (`h.Rerankd`), not
 /// a pid: SAGE adopts a sidecar orphaned by a node restart, so a pid check would be wrong across
-/// boots. `url` is that sidecar's URL (empty when it never started; its default is 8082).
+/// boots. Ownership is a SEPARATE question (#509): the probe answers for any device-wide sidecar,
+/// so [`ensure_managed_rerank`] additionally requires a live `<SAGE_HOME>/rerankd.pid` under THIS
+/// install's data root before it adopts what `running` reports. `url` is that sidecar's URL (empty
+/// when it never started; its default is 8082).
 /// `managed` is the stored `reranker_managed` preference — `true` means SAGE brings its CPU
 /// sidecar back at the next boot. This surface says NOTHING about an env-adopted manual endpoint;
 /// [`RerankSettings`] is the effective-config witness (#505 defect 1).
@@ -883,6 +911,70 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+/// Whether this process is an **isolated install** — the #509 predicate.
+///
+/// An install is isolated when its config home is NOT the operating-system user's own default
+/// (`<real home>/.jack`): a scratch `HOME` (the J1 reproduction and every `env -i HOME=…` test), or
+/// an explicit `JACK_CONFIG_DIR` naming a different instance. The ordinary install — `HOME` is the
+/// user's account home and the config home is the default — keeps the existing **shared-service**
+/// behaviour: the device's managed sidecar/engine may have been started by the operator's own SAGE
+/// node, and the spec says Jack's node adopts it.
+///
+/// The comparison reads the OS user record, not `$HOME`: an overridden `$HOME` is exactly the
+/// isolation being detected. When that record cannot be read, the answer is `false` (not isolated)
+/// so an unusual host keeps the shipped behaviour instead of losing its services on a guess.
+fn install_is_isolated() -> bool {
+    let Some(config) = config_home() else {
+        return false;
+    };
+    let Some(real_home) = real_user_home() else {
+        return false;
+    };
+    install_is_isolated_from(&config, &real_home)
+}
+
+/// The pure half of [`install_is_isolated`], so the rule is a test rather than an OS assumption.
+fn install_is_isolated_from(config_home: &Path, real_home: &Path) -> bool {
+    config_home != jack_config::resolve_config_home(None, real_home)
+}
+
+/// The operating-system user's home from its own account record, independent of `$HOME`.
+#[cfg(unix)]
+fn real_user_home() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `getpwuid_r` writes into `pw`/`buf` and points `result` at `pw` on success. Every
+    // pointer is null-checked before dereference, and the C string is copied out while `buf` is
+    // still alive.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    Some(PathBuf::from(<OsStr as OsStrExt>::from_bytes(
+        dir.to_bytes(),
+    )))
+}
+
+/// Windows has no portable `getpwuid_r`; `%USERPROFILE%` is its home. As on Unix, an unreadable
+/// value means "not isolated" — the shipped behaviour is the default.
+#[cfg(not(unix))]
+fn real_user_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
 }
 
 /// Jack's own SAGE data root: `<config home>/sage` (e.g. `~/.jack/sage`). Never `~/.sage`.
@@ -2508,6 +2600,17 @@ fn prepare_managed_judge(
     ));
     match judge_prep(status) {
         JudgePrep::Nothing => {
+            // #509: `ollama_running` is the node's probe of the DEVICE-WIDE loopback port, so it
+            // answers true for an engine another install started. SAGE's `Manager.Start` writes
+            // `<SAGE_HOME>/ollamad.pid` only for an engine it SPAWNED; for an ISOLATED install no
+            // live record here means the engine belongs to another instance. Never adopt it, and
+            // never restart it — it is not ours to signal. Report and fall back to the node's own
+            // gate report. A NORMAL install keeps the shipped shared-service adoption.
+            if service_is_foreign(install_is_isolated(), managed_ollama_pid(home)) {
+                let reason = foreign_managed_ollama_reason(home);
+                judge_debug(&reason);
+                return Err(reason);
+            }
             // #452/#505: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy
             // loopback API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned by
             // an earlier node survives this boot with the environment it was launched under.
@@ -2546,8 +2649,8 @@ fn prepare_managed_judge(
                 (judge_server::AdoptedBackend::Unknown, _)
                 | (judge_server::AdoptedBackend::Mismatch, None) => {
                     judge_debug(
-                        "could not verify the adopted managed Ollama's backend (no live pid \
-                         record or an unreadable environment); leaving it running",
+                        "could not verify the adopted managed Ollama's backend (an unreadable \
+                         environment); leaving it running",
                     );
                     return Ok(false);
                 }
@@ -2608,7 +2711,7 @@ fn prepare_managed_judge(
 /// `OLLAMA_LLM_LIBRARY` from [`apply_judge_env`], so a spawned engine is the engine the fit
 /// calculation placed (#505).
 fn start_managed_ollama(addr: &str) -> Result<(), String> {
-    let (code, _) =
+    let (code, body) =
         http_post_operator_stream(addr, judge_server::OLLAMA_START_PATH, JUDGE_START_TIMEOUT)
             .ok_or_else(|| {
                 format!(
@@ -2619,7 +2722,39 @@ fn start_managed_ollama(addr: &str) -> Result<(), String> {
     if code != 200 {
         return Err(operator_refusal(code, judge_server::OLLAMA_START_PATH));
     }
+    // #509: the health probe follows the endpoint the NODE reported, not a Jack-side constant. A
+    // body without a URL (an older node) keeps the pinned default.
+    if let Some(url) = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+    {
+        if let Ok(mut slot) = MANAGED_OLLAMA_URL.lock() {
+            *slot = Some(url);
+        }
+    }
     Ok(())
+}
+
+/// The managed-Ollama endpoint the judge health probe uses (#509).
+///
+/// The URL the node's own `start-ollama` route reported for THIS process wins; an attacher then
+/// uses the URL the owner recorded in the sentinel's `judge` block; otherwise the pinned loopback
+/// default. A node route answer is better evidence than a Jack-side constant, and it keeps an
+/// attacher's probe on the owner's engine rather than whatever happens to answer 11434.
+fn managed_judge_url(home: &Path) -> String {
+    if let Some(url) = MANAGED_OLLAMA_URL.lock().ok().and_then(|slot| slot.clone()) {
+        return url;
+    }
+    read_sentinel_json(home)
+        .and_then(|v| v.get(JUDGE_KEY)?.get("url")?.as_str().map(str::to_string))
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| judge_server::DEFAULT_OLLAMA_URL.to_string())
 }
 
 /// #452/#505: the backend the ADOPTED managed Ollama is actually running, read from its own
@@ -2650,9 +2785,70 @@ fn adopted_ollama_backend(
 
 /// The pid SAGE recorded for its managed Ollama, if that process is alive right now.
 fn managed_ollama_pid(home: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(home.join(judge_server::OLLAMA_PID_FILE)).ok()?;
+    live_pid_record(&home.join(judge_server::OLLAMA_PID_FILE))
+}
+
+/// The pid SAGE's `rerankd` recorded for the managed sidecar it **spawned**, if that process is
+/// alive right now.
+///
+/// This record is the ownership witness (#509). SAGE writes it under the SAGE home that spawned the
+/// sidecar; an install with its own `HOME`/`JACK_CONFIG_DIR` therefore has no record for a sidecar
+/// the host's instance started, even though the shared loopback port answers.
+fn managed_rerank_pid(home: &Path) -> Option<u64> {
+    live_pid_record(&home.join(RERANK_PID_FILE))
+}
+
+/// One SAGE pid record (`<SAGE_HOME>/<name>.pid`), read as a pid, only if that process is alive.
+fn live_pid_record(path: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let pid = raw.trim().parse::<u64>().ok()?;
     is_alive(pid).then_some(pid)
+}
+
+/// #509: the one refusal decision, pure so both arms are a test.
+///
+/// Only an **isolated** install requires an ownership record. A normal install keeps the shipped
+/// shared-service adoption even when the record lives under the operator's SAGE home rather than
+/// Jack's (the spec intends the device's sidecar/engine to be shared with the operator's node).
+fn service_is_foreign(isolated: bool, recorded_pid: Option<u64>) -> bool {
+    isolated && recorded_pid.is_none()
+}
+
+/// #509: the loud reason an ISOLATED install ignores a service because the record under THIS
+/// install's SAGE data root does not prove it is ours.
+///
+/// "Isolated" has no dedicated flag in this repo; [`install_is_isolated`] keys it on the config
+/// home being different from the OS user's own default (`<real home>/.jack`) — a scratch `HOME` or
+/// an explicit `JACK_CONFIG_DIR`. Both managed services probe a fixed device-wide port, so
+/// "something answers" is not ownership, and the install's own record (`rerankd.pid`,
+/// `ollamad.pid`) is the only thing that proves the process was started for it.
+fn foreign_service_reason(service: &str, url: &str, pid_file: &Path, home: &Path) -> String {
+    format!(
+        "ignoring {service} at {url} — it is owned by another instance: no live pid record at {} \
+         under this install's SAGE data root {}",
+        pid_file.display(),
+        home.display()
+    )
+}
+
+/// #509: the managed Ollama answers on the shared loopback port but has no live record here.
+fn foreign_managed_ollama_reason(home: &Path) -> String {
+    foreign_service_reason(
+        "SAGE's managed Ollama",
+        judge_server::DEFAULT_OLLAMA_URL,
+        &home.join(judge_server::OLLAMA_PID_FILE),
+        home,
+    )
+}
+
+/// #509: the managed reranker answers on the shared loopback port but has no live record here.
+fn foreign_managed_rerank_reason(home: &Path, url: &str) -> String {
+    foreign_service_reason(
+        "SAGE's managed reranker",
+        url,
+        &home.join(RERANK_PID_FILE),
+        home,
+    )
 }
 
 /// One process's environment. procfs is authoritative where it exists; BSD `ps -E` is the same
@@ -2789,7 +2985,7 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_libr
         .map(|body| judge_server::gate_report(&body));
     // Only a running gate is worth probing. `Ready` is the unused placeholder for the other arms.
     let health = match report {
-        Some(judge_server::GateReport::On) => managed_judge_health(),
+        Some(judge_server::GateReport::On) => managed_judge_health(home),
         _ => judge_server::JudgeHealth::Ready,
     };
     let outcome = judge_server::judge_outcome(report, asked, prep.clone(), health);
@@ -2842,12 +3038,25 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_libr
     );
 }
 
-/// Ask the managed judge to prove it can load. SAGE's managed Ollama is pinned to its one loopback
-/// port (`internal/ollamad`, `DefaultPort`), and the node scrubs any inherited `OLLAMA_HOST`, so
-/// this needs no status read — which also keeps the setup route counts exact (#447).
-fn managed_judge_health() -> judge_server::JudgeHealth {
+/// Ask the managed judge to prove it can load — but only an engine this install can prove is its
+/// own (#509).
+///
+/// SAGE's managed Ollama is pinned to its one loopback port (`internal/ollamad`, `DefaultPort`),
+/// so "something answers on 11434" is not ownership: an isolated install would probe the HOST's
+/// engine and report its answer as this install's judge. For an ISOLATED install the ownership
+/// witness is the live pid record SAGE writes under THIS SAGE home when it starts the engine;
+/// without one the engine is another instance's and is reported ignored, never probed (#509). A
+/// NORMAL install keeps the shipped shared-service behaviour and probes the managed engine. With a
+/// record, the probe follows the endpoint the node's own `start-ollama` route reported, else the
+/// pinned default.
+fn managed_judge_health(home: &Path) -> judge_server::JudgeHealth {
+    if service_is_foreign(install_is_isolated(), managed_ollama_pid(home)) {
+        let reason = foreign_managed_ollama_reason(home);
+        judge_debug(&reason);
+        return judge_server::JudgeHealth::Unavailable(reason);
+    }
     judge_server::probe_judge(
-        judge_server::DEFAULT_OLLAMA_URL,
+        &managed_judge_url(home),
         judge_server::JUDGE_MODEL,
         JUDGE_HEALTH_TIMEOUT,
     )
@@ -2885,6 +3094,9 @@ fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime:
                     judge_server::OLLAMA_CPU_LIBRARY
                 )),
             );
+            // #509: the endpoint the owner measured, so an attacher probes the same engine instead
+            // of falling back to a Jack-side constant that another instance may be serving.
+            map.insert("url".into(), serde_json::json!(managed_judge_url(home)));
         }
         if let Some(note) = notice {
             map.insert("report".into(), serde_json::json!(note));
@@ -2975,6 +3187,21 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
         );
         return;
     }
+    // #509: `running` is the node's own probe of the DEVICE-WIDE loopback port, so it answers true
+    // for a sidecar another install started. For an ISOLATED install SAGE's `rerankd` writes
+    // `<SAGE_HOME>/rerankd.pid` only for a sidecar it SPAWNED; no live record here means the
+    // process on 8082 belongs to another instance. Refuse it loudly and fall back to RRF — never
+    // call `start`, which would ADOPT the foreign sidecar and persist `reranker_managed=1` against
+    // another instance's service. A NORMAL install keeps the shipped shared-service adoption (the
+    // device sidecar may be the operator's own SAGE node's, as the spec intends).
+    if setup.running && service_is_foreign(install_is_isolated(), managed_rerank_pid(home)) {
+        report_rerank_failure(
+            home,
+            &log_path,
+            &foreign_managed_rerank_reason(home, &setup.base_url()),
+        );
+        return;
+    }
     // The node's `running` field is its own REAL rerank probe of loopback 8082, not a pid. When it
     // is false, install/download if needed and start. When it is true but `managed` is false, the
     // sidecar will NOT survive the next boot, so start once: the route ADOPTS the live process and
@@ -3043,6 +3270,17 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
                 return;
             }
         };
+        // #509: `start` ADOPTS a healthy sidecar already on the port instead of spawning one. In
+        // an isolated install, one from another instance answering the race wrote no record here;
+        // refuse it rather than bank the foreign answer as this node's tier.
+        if service_is_foreign(install_is_isolated(), managed_rerank_pid(home)) {
+            report_rerank_failure(
+                home,
+                &log_path,
+                &foreign_managed_rerank_reason(home, &setup.base_url()),
+            );
+            return;
+        }
     }
     // The node's probe says something answers. Jack's own probe is the load-bearing evidence: the
     // two-document ranking check says it is THIS service, and the ten-document call is the shape a
@@ -6395,6 +6633,44 @@ mod tests {
         // Relative paths only: an absolute `/home/...` here trips the redaction scanner.
         let cfg = Path::new(".jack");
         assert_eq!(sage_home_for(cfg), PathBuf::from(".jack/sage"));
+    }
+
+    /// #509: "isolated" is the config home NOT being the OS user's own default. The normal arm is
+    /// what keeps the shipped shared-service adoption; the scratch arm is the J1/M8/`env -i`
+    /// shape. Relative paths only (the redaction scanner).
+    #[test]
+    fn only_a_non_default_config_home_is_an_isolated_install() {
+        let real = Path::new("home-u");
+        assert!(
+            !install_is_isolated_from(Path::new("home-u/.jack"), real),
+            "the user's own default config home is a normal install"
+        );
+        assert!(
+            install_is_isolated_from(Path::new("scratch-home/.jack"), real),
+            "a scratch HOME is isolated"
+        );
+        assert!(
+            install_is_isolated_from(Path::new("home-u/other-config"), real),
+            "an explicit JACK_CONFIG_DIR naming another instance is isolated"
+        );
+    }
+
+    /// #509: the refusal is scoped to an isolated install. A NORMAL install keeps the shipped
+    /// shared-service adoption even with no record under its own SAGE home (the design shares the
+    /// device sidecar/engine with the operator's node). An isolated install with its own live
+    /// record is likewise not refused.
+    #[test]
+    fn only_an_isolated_install_demands_an_ownership_record() {
+        assert!(
+            !service_is_foreign(false, None),
+            "a normal install must keep adopting the shared device service"
+        );
+        assert!(service_is_foreign(true, None), "isolated + no record");
+        assert!(
+            !service_is_foreign(true, Some(4242)),
+            "isolated + a live record for THIS install is ours"
+        );
+        assert!(!service_is_foreign(false, Some(4242)));
     }
 
     /// #377: an explicit `JACK_CONFIG_DIR` must survive an **unset** `$HOME`. The pre-fix rule
