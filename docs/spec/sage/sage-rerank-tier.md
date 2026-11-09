@@ -69,6 +69,7 @@ written by `install.sh` with the same verified engines as the embedder; no new p
 | point SAGE | spawn env `SAGE_RERANK_ENABLED=1`, `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=http://127.0.0.1:<port>`, `SAGE_RERANK_MODEL=BAAI/bge-reranker-v2-m3` (deliberately distinct from SAGE's managed display name, so the node's health report can tell the two servers apart). On a **fresh** node this is sufficient and NO HTTP write may happen: SAGE adopts the env at boot, nothing writes `reranker_managed=1` except `POST …/setup/start` (which the unmanaged path must never call), and the effective settings route already names our endpoint. The save is posted **only** when that effective config reports a genuinely stale preference (a different URL, or the reranker OFF). On such a node the supported headless clear is a **node-operator** save (`isCEREBRUMOperatorRequest`): `X-Agent-ID` must equal the node's own `NodeOperatorAgentID` — the CEREBRUM Root key at `<SAGE_HOME>/agent.key` — with a valid SAGE signature. The body is `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}`; it probes the URL (2-doc rerank, 6 s), writes `reranker_managed=0`, and stops the managed sidecar. Jack's **companion** key is an ordinary agent and is refused 403, so it is never used as a fallback. |
 | verify | the node's **effective** configuration, never the fact that Jack posted: `GET /v1/dashboard/settings/reranker` → `enabled && url == ours` (`web/handler_reranker.go`; it reports the live `store.RerankerInfo()` = the attached `embedding.HTTPReranker` with persisted prefs applied, i.e. what hybrid recall calls). `/v1/dashboard/health` → `embedder.reranker.enabled` with our distinct label is the fallback for a build without the settings route. `setup/status` is **not** a confirmation surface: it describes only the MANAGED `rerankd` sidecar (`web/reranker_setup_handler.go`), so on a fresh node that adopted `SAGE_RERANK_*` at boot it says `running=false, url=""`. |
 | stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
+| cache (#506) | both launch environments — Jack's own engine **and** the node (which passes it to SAGE's managed Ollama and its runner) — carry `CUDA_CACHE_PATH=<config home>/cuda-cache` and `CUDA_CACHE_MAXSIZE=4294967296`. The directory is created by the spawn path, not by the pure command builder. An operator's own `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` always wins; the un-overridden half is still supplied. |
 
 Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure ⇒
 SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose
@@ -157,6 +158,33 @@ rejection is written to the `jack-rerank:` debug sink as `engine <name> rejected
 evidence line carries `rejected <name>: …`. When no candidate meets the budget the placement FAILS:
 the reason (with every measured number) goes to `report_jack_rerank_failure` and the existing
 managed-sidecar fallback, and no Jack server is kept.
+
+**The shared JIT cache and the true first run (#506).** The shipped `libggml-cuda` embeds SASS
+only for some architectures; a compute-5.0 card uses only `sm_50` PTX, so the driver JIT-compiles
+the kernel set at module load. The supervisor's host probe measured **144.8 s** from spawn to
+`/health==200` with an EMPTY dedicated cache, **9.8 s** on the second start, and 11.2 s / 9.1 s
+with the host's already-populated default cache — the last arm was not a true cold control. So a
+warm cache is inside Ollama's hard-coded 30 s discovery watchdog and a true first-ever cold is
+outside every deadline, which is why the env pair is only half the answer. **Ordering in the
+code:** `sage_node::ensure` spawns Jack's reranker (`start_planned_rerank`) BEFORE the node
+(`start_locked` → `spawn_and_wait`), so the reranker's load reaches the shared cache first; on a
+warm home it launches Ollama's bundled engine (the same `libggml-cuda` the judge uses), so the
+judge's later load finds the kernel set warm. **What the first-ever run still does:** if no warmed
+cache exists yet (fresh install, first boot, cache evicted), the judge's own load is still a true
+cold JIT. Its liveness probe (`JUDGE_HEALTH_TIMEOUT`, 60 s) times out or Ollama's 30 s watchdog
+fails the runner, so `reconcile_judge` reports the judge **UNAVAILABLE** for that session: writes
+are HELD (fail-closed, #272), the loud notice names the reason, and no gate-ON banner is printed.
+It is never silent and never a fake accept. A warm home (the cache persisted from the previous
+run) is the ~10 s path.
+
+**The cache does NOT make the judge a full GPU model.** The supervisor's 2026-11-09 measurement,
+with the reranker resident on the MX130, found Ollama's auto-fit offloaded only **8 of 26** judge
+layers (≈ 18/26 on the CPU). `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` change only the JIT time; they
+do not change the fit calculation or the offload decision. This change therefore does **not** claim
+the judge is on the GPU (and must not be described as "GPU-first" on its account): it remains
+**partially** offloaded, **8/26 layers** as measured, with the rest on the CPU. Jack does not set
+`-ngl` on SAGE's managed Ollama, and this change does not tune the offload count. A stub cannot
+prove a device offload; the 8/26 number is the supervisor's device measurement, quoted as such.
 
 **Cold start is bounded, then off the session's critical path.** The operator measured a CUDA cold
 readiness of **33,979 ms** (first answer, model load and kernel warm-up included) against ~775 ms

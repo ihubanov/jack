@@ -36,6 +36,7 @@ use common::{pid_alive, write_executable};
 // The gate's env NAME comes from the product, not a second literal: the generated self-map scans
 // every `JACK_` string literal in `crates/**` (integration tests included), so a copied spelling
 // here would drift the conformance artifact (#448).
+use jack_sage::cuda_cache;
 use jack_sage::judge_server::GATE_ENV;
 // #489: the embedder knob's NAME, taken from the product for the same reason as `GATE_ENV` above.
 use jack_sage::EMBED_URL_ENV;
@@ -62,6 +63,9 @@ if envfile:
     with open(envfile, "w", encoding="utf-8") as f:
         f.write("OLLAMA_LLM_LIBRARY=%s\n" % os.environ.get("OLLAMA_LLM_LIBRARY", ""))
         f.write("SAGE_LOCAL_JUDGE_MODEL=%s\n" % os.environ.get("SAGE_LOCAL_JUDGE_MODEL", ""))
+        # #506: the CUDA JIT cache pair the managed Ollama inherits through the node.
+        f.write("CUDA_CACHE_PATH=%s\n" % os.environ.get("CUDA_CACHE_PATH", ""))
+        f.write("CUDA_CACHE_MAXSIZE=%s\n" % os.environ.get("CUDA_CACHE_MAXSIZE", ""))
 # `EMBED_TEST_RERANKER=down` answers the managed-reranker status as a build that HAS the
 # reranker but has neither installed its engine nor downloaded its model, with nothing running.
 # That is the shape whose guided setup would stream a 15-minute install plus a 636 MB model.
@@ -533,6 +537,26 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
             jack_sage::judge_server::JUDGE_MODEL
         )),
         "the gate is on, so SAGE must be told to build its judge:\n{node_env}"
+    );
+    // #506: the managed Ollama's runner inherits the node environment, so the shared CUDA JIT
+    // cache is set here with the config home this run resolved (JACK_CONFIG_DIR = the scratch dir).
+    let cache_dir = cuda_cache::cache_dir_under(&dir);
+    assert!(
+        node_env.contains(&format!(
+            "{}={}",
+            cuda_cache::CUDA_CACHE_PATH_ENV,
+            cache_dir.display()
+        )),
+        "the node must carry the shared CUDA JIT cache path {}:\n{node_env}",
+        cache_dir.display()
+    );
+    assert!(
+        node_env.contains(&format!(
+            "{}={}",
+            cuda_cache::CUDA_CACHE_MAXSIZE_ENV,
+            cuda_cache::CUDA_CACHE_MAXSIZE
+        )),
+        "the node must carry the CUDA JIT cache cap:\n{node_env}"
     );
     let server_pid = embed
         .get("pid")

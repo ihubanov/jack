@@ -54,6 +54,9 @@ if envlog:
     with open(envlog, "a") as f:
         f.write("LD_LIBRARY_PATH=%s\n" % os.environ.get("LD_LIBRARY_PATH", ""))
         f.write("GGML_BACKEND_PATH=%s\n" % os.environ.get("GGML_BACKEND_PATH", ""))
+        # #506: the shared CUDA JIT cache Jack sets on its own engine.
+        f.write("CUDA_CACHE_PATH=%s\n" % os.environ.get("CUDA_CACHE_PATH", ""))
+        f.write("CUDA_CACHE_MAXSIZE=%s\n" % os.environ.get("CUDA_CACHE_MAXSIZE", ""))
 # #505 gap 3: model load before the port is bound, so a test can prove session start does not
 # wait for the cold engine.
 cold_ms = int(os.environ.get("RERANK_TEST_COLD_MS", "0") or 0)
@@ -754,6 +757,26 @@ fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
     assert!(
         engine_env.contains("LD_LIBRARY_PATH=") && engine_env.contains("cuda_v12"),
         "the CUDA backend dir must be on LD_LIBRARY_PATH; env:\n{engine_env}"
+    );
+    // #506: Jack's own engine carries the same persistent JIT cache as the node's managed Ollama,
+    // so whichever loads first warms the other. JACK_CONFIG_DIR is the scratch dir this run set.
+    let cache_dir = jack_sage::cuda_cache::cache_dir_under(&dir);
+    assert!(
+        engine_env.contains(&format!(
+            "{}={}",
+            jack_sage::cuda_cache::CUDA_CACHE_PATH_ENV,
+            cache_dir.display()
+        )),
+        "the reranker must carry the shared CUDA JIT cache path {}:\n{engine_env}",
+        cache_dir.display()
+    );
+    assert!(
+        engine_env.contains(&format!(
+            "{}={}",
+            jack_sage::cuda_cache::CUDA_CACHE_MAXSIZE_ENV,
+            jack_sage::cuda_cache::CUDA_CACHE_MAXSIZE
+        )),
+        "the reranker must carry the CUDA JIT cache cap:\n{engine_env}"
     );
 
     let _ = jack.kill();

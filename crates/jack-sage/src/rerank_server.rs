@@ -1248,6 +1248,18 @@ fn spawn(engine: &RerankEngine, gguf: &Path, port: u16, log: &Path) -> Result<Ch
             .env("LD_LIBRARY_PATH", library_path)
             .env("GGML_BACKEND_PATH", backend_path);
     }
+    // #506: the same persistent JIT cache the managed Ollama (judge) uses. On a true first run the
+    // reranker is spawned BEFORE the node (sage_node::ensure), so its load compiles the shared
+    // `libggml-cuda` kernel set into this directory first; a later judge load finds it warm. An
+    // operator's own CUDA_CACHE_* value is left untouched.
+    let cache_dir = crate::cuda_cache::cuda_cache_dir();
+    crate::cuda_cache::apply_cuda_cache_env_from_process(&mut command, cache_dir.as_deref());
+    if let Some(dir) = cache_dir
+        .as_deref()
+        .filter(|_| std::env::var_os(crate::cuda_cache::CUDA_CACHE_PATH_ENV).is_none())
+    {
+        crate::cuda_cache::ensure_cache_dir(dir);
+    }
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
