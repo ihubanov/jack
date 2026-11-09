@@ -44,8 +44,11 @@
 #   JACK_RERANK       fetch|skip the pinned local reranker (GGUF + the shared prebuilt engines,
 #                     #436/#505). INDEPENDENT of JACK_EMBED_LOCAL: a remote-embedder host
 #                     (JACK_EMBED_LOCAL=skip) still gets the local GPU reranker. Default: fetch
-#                     on the network path or when JACK_EMBED_LOCAL is set explicitly; a bare
-#                     offline/tarball install skips it (the same CI switch as the embedder).
+#                     on the network path or when JACK_EMBED_LOCAL is set explicitly. An offline
+#                     --from source installs it from the source's OWN pinned assets (see below);
+#                     when the source carries none, the install says loudly that no Jack reranker
+#                     was installed and that recall uses SAGE's managed sidecar on 8082 (#510).
+#                     =fetch on a local --from source opts back into the network download.
 #   JACK_RERANK_CUDA  fetch|skip the pinned CUDA reranker engine (#505). Default: fetch on
 #                     linux-x64 when an NVIDIA device is visible; =skip keeps the Vulkan/CPU
 #                     fallback and pays none of the CUDA download/disk.
@@ -65,6 +68,12 @@ TMP=""
 BINARY=""
 PRINT_SLUG=0
 NETWORK_INSTALL=0
+# #510: a LOCAL source — `--from <path>` or running the installer from inside an unpacked
+# tarball — may carry the pinned model tiers. OFFLINE_SOURCE is its root; OFFLINE_TIERS makes
+# the tier phase resolve assets there and NEVER touch the network (the CI install-smoke shape).
+LOCAL_SOURCE=0
+OFFLINE_SOURCE=""
+OFFLINE_TIERS=0
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "$PROG install: $*"; exit 1; }
@@ -132,9 +141,14 @@ JACK_EMBED_LOCAL=fetch to fetch it on an offline/tarball install, or =skip to ne
 The pinned local reranker (GGUF + the same prebuilt engines) is independent of the embedder:
 it is fetched on the network path, or on an offline/tarball install when JACK_EMBED_LOCAL is
 set explicitly (e.g. =skip for a remote embedder) — set JACK_RERANK=fetch to force it, or
-JACK_RERANK=skip to never fetch it. The pinned CUDA reranker engine is fetched by default on
-linux-x64 when an NVIDIA device is visible; set JACK_RERANK_CUDA=skip to keep it off (the
-Vulkan/CPU engine remains).
+JACK_RERANK=skip to never fetch it. On a local --from source the reranker is installed from the
+source's own pinned assets when it carries them: put the pinned GGUF and the llama.cpp archives
+(and optionally the CUDA archive) under <source>/lib/jack/assets/, or stage an installed
+prefix's lib/jack/llama/<pin>/<backend>/ + lib/jack/models/ under <source>/. When the source
+carries none, the install says loudly that NO Jack reranker was installed and that recall uses
+SAGE's managed sidecar on 127.0.0.1:8082 — set JACK_RERANK=fetch to download it instead. The
+pinned CUDA reranker engine is fetched by default on linux-x64 when an NVIDIA device is visible;
+set JACK_RERANK_CUDA=skip to keep it off (the Vulkan/CPU engine remains).
 EOF
     exit "${1:-0}"
 }
@@ -257,8 +271,37 @@ unpack() {
     fi
 }
 
+# offline_asset <name> — the path in the local source that carries this pinned file, or failure.
+# Three shapes are accepted (#510): the raw download under <source>/lib/jack/assets/, a copied
+# install prefix's <source>/lib/jack/models/ (GGUF only), or the file dropped at the root.
+offline_asset() {
+    [ -n "${OFFLINE_SOURCE:-}" ] || return 1
+    for _oa in \
+        "$OFFLINE_SOURCE/lib/jack/assets/$1" \
+        "$OFFLINE_SOURCE/lib/jack/models/$1" \
+        "$OFFLINE_SOURCE/$1"; do
+        if [ -f "$_oa" ]; then
+            printf '%s\n' "$_oa"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # fetch <url> <dest> — curl or wget, non-fatal (used for the optional .sha256).
+# #510 OFFLINE: during the tier phase of a LOCAL-source install, resolve the asset's basename in
+# the source instead and never touch the network. The size/sha256 verification in every caller
+# then runs unchanged, so an offline tier is the SAME verified install as the online one.
 fetch() {
+    if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+        _f_name=${1##*/}
+        if _f_src=$(offline_asset "$_f_name"); then
+            cp "$_f_src" "$2" || return 1
+            return 0
+        fi
+        say "$PROG install: the offline source carries no $_f_name — not fetching it from the network."
+        return 1
+    fi
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
@@ -364,12 +407,35 @@ fetch_engine() {
         say "$PROG install: local model engine ($_backend) already present — skipping"
         return 0
     fi
+    # #510 OFFLINE: a source that is a copied install prefix carries the unpacked engine. Its
+    # `.asset-sha256` marker is the SAME pin the archive verification compares, so reusing it
+    # keeps "unchanged unless it corresponds to the pin" true.
+    if [ "${OFFLINE_TIERS:-0}" = 1 ] && [ -n "${OFFLINE_SOURCE:-}" ]; then
+        _src="$OFFLINE_SOURCE/lib/jack/llama/$LLAMA_PIN/$_backend"
+        if [ -x "$_src/llama-server" ]; then
+            if [ -f "$_src/.asset-sha256" ] &&
+               [ "$(cat "$_src/.asset-sha256" 2>/dev/null)" = "$_sha" ]; then
+                rm -rf "$_dest"; mkdir -p "$_dest" || return 1
+                ( cd "$_src" && cp -R . "$_dest/" ) || {
+                    say "$PROG install: could not copy the offline ($_backend) engine to $_dest — skipping the local model tier."
+                    return 1
+                }
+                say "$PROG install: local model engine ($_backend) installed from the offline source at $_dest"
+                return 0
+            fi
+            say "$PROG install: the offline source's ($_backend) engine has no matching .asset-sha256 — not using it."
+        fi
+    fi
     _work=$(mktemp -d) || {
         say "$PROG install: cannot create a temp dir for the ($_backend) engine — skipping the local model tier."
         return 1
     }
     if ! fetch "$LLAMA_REL_URL/$_asset" "$_work/$_asset"; then
-        say "$PROG install: could not download the ($_backend) llama.cpp prebuilt — skipping the local model tier."
+        if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+            say "$PROG install: the offline source carries no ($_backend) llama.cpp engine archive ($_asset) — skipping the local model tier."
+        else
+            say "$PROG install: could not download the ($_backend) llama.cpp prebuilt — skipping the local model tier."
+        fi
         rm -rf "$_work"; return 1
     fi
     _got=$(file_sha256 "$_work/$_asset") || _got=""
@@ -394,7 +460,11 @@ fetch_engine() {
         rm -rf "$_work"; return 1
     }
     printf '%s\n' "$_sha" > "$_dest/.asset-sha256"
-    say "$PROG install: local model engine ($_backend) installed at $_dest"
+    if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+        say "$PROG install: local model engine ($_backend) installed from the offline source at $_dest (sha256 verified)"
+    else
+        say "$PROG install: local model engine ($_backend) installed at $_dest"
+    fi
     rm -rf "$_work"
     return 0
 }
@@ -431,11 +501,12 @@ rerank_cuda_wanted() {
 # still wants the GPU reranker, and the old nesting inside the embedder branch gave it nothing.
 #   skip|0|no|off|false  never fetch it, even on a network install.
 #   fetch|1|yes|on|true  fetch it (subject to the host/tool checks in the caller).
-#   auto (default)       fetch on a network install, or whenever JACK_EMBED_LOCAL is set
-#                        EXPLICITLY (the laptop config: remote embedder + local reranker).
-#                        A bare offline/tarball install skips it — the CI switch, because
-#                        install-smoke runs the tarball's installer under `env -i` and must not
-#                        pull the multi-GB engines + GGUF.
+#   auto (default)       fetch on a network install, install from a LOCAL source's own assets
+#                        (--from PATH / an unpacked tarball), or whenever JACK_EMBED_LOCAL is
+#                        set EXPLICITLY (the laptop config: remote embedder + local reranker).
+#                        The local path NEVER downloads: install_local_tiers resolves the assets
+#                        in the source (OFFLINE_TIERS), and says loudly when it carries none —
+#                        the CI switch is "no multi-GB pull", not "silently no reranker" (#510).
 # An unknown value is a SKIP (never a surprise download), the same as JACK_EMBED_LOCAL.
 rerank_wanted() {
     case "${JACK_RERANK:-auto}" in
@@ -443,6 +514,7 @@ rerank_wanted() {
         fetch|1|yes|on|true) return 0 ;;
         auto|"")
             [ "${NETWORK_INSTALL:-0}" = 1 ] && return 0
+            [ -n "${OFFLINE_SOURCE:-}" ] && return 0
             [ -n "${JACK_EMBED_LOCAL:-}" ] && return 0
             return 1 ;;
         *)
@@ -469,10 +541,32 @@ fetch_cuda_engine() {
         say "$PROG install: CUDA reranker engine already present — skipping"
         return 0
     fi
+    # #510 OFFLINE: a copied install prefix carries the unpacked CUDA engine; its marker is the
+    # same pin the archive path verifies. A marker that does not match falls through to the
+    # archive instead of being silently accepted.
+    if [ "${OFFLINE_TIERS:-0}" = 1 ] && [ -n "${OFFLINE_SOURCE:-}" ]; then
+        _src="$OFFLINE_SOURCE/lib/jack/llama/$LLAMA_PIN/cuda"
+        if [ -x "$_src/llama-server" ]; then
+            if [ -f "$_src/.asset-sha256" ] &&
+               [ "$(cat "$_src/.asset-sha256" 2>/dev/null)" = "$_ce_want" ]; then
+                rm -rf "$_ce_dest"; mkdir -p "$(dirname -- "$_ce_dest")" || return 1
+                ( cd "$_src" && cp -R . "$_ce_dest/" ) || {
+                    say "$PROG install: could not copy the offline CUDA reranker engine to $_ce_dest — skipping it."
+                    return 1
+                }
+                say "$PROG install: CUDA reranker engine installed from the offline source at $_ce_dest"
+                return 0
+            fi
+            say "$PROG install: the offline source's CUDA engine has no matching .asset-sha256 — not using it."
+        fi
+    fi
     # Say the cost BEFORE the fetch, so a host near its budget can still abort (JACK_RERANK_CUDA
     # =skip) without paying it. Numbers are the measured #505 pair; the runtime archive is only
-    # needed when the loader cannot resolve libcudart.so.12/libcublas.so.12.
-    if [ "$_ce_need_runtime" = 1 ]; then
+    # needed when the loader cannot resolve libcudart.so.12/libcublas.so.12. In offline mode the
+    # cost is disk only: nothing is downloaded.
+    if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+        say "$PROG install: CUDA rerank engine from the offline source: +${CUDA_ENGINE_DISK_MIB} MiB disk (no download)."
+    elif [ "$_ce_need_runtime" = 1 ]; then
         say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk; the CUDA runtime archive adds +${CUDART_DOWNLOAD_MIB} MiB download / +${CUDART_DISK_MIB} MiB disk (~1.06 GiB total on disk)."
     else
         say "$PROG install: CUDA rerank engine: +${CUDA_ENGINE_DOWNLOAD_MIB} MiB download / +${CUDA_ENGINE_DISK_MIB} MiB disk (CUDA 12 runtime already resolvable — no runtime archive)."
@@ -489,7 +583,11 @@ fetch_cuda_engine() {
     # 1. The engine itself: verify, unpack, copy the prebuilt directory (llama-server + the
     #    matching libggml-base/libggml-cuda beside it).
     if ! fetch "$LLAMA_REL_URL/$CUDA_ENGINE_ASSET" "$_ce_work/cuda.tar.gz"; then
-        say "$PROG install: could not download the CUDA reranker engine — skipping it."
+        if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+            say "$PROG install: the offline source carries no CUDA reranker engine archive ($CUDA_ENGINE_ASSET) — the Vulkan/CPU engine remains; placement decides (an over-budget engine is rejected loudly at runtime)."
+        else
+            say "$PROG install: could not download the CUDA reranker engine — skipping it."
+        fi
         rm -rf "$_ce_work" "$_ce_stage"; return 1
     fi
     _ce_got=$(file_sha256 "$_ce_work/cuda.tar.gz") || _ce_got=""
@@ -515,7 +613,11 @@ fetch_cuda_engine() {
     #    cuBLAS/cuBLASLt/cudart in a separate archive because it is not part of the binary.
     if [ "$_ce_need_runtime" = 1 ]; then
         if ! fetch "$LLAMA_REL_URL/$CUDART_ASSET" "$_ce_work/cudart.tar.gz"; then
-            say "$PROG install: could not download the CUDA runtime for the reranker engine — skipping it."
+            if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+                say "$PROG install: the offline source carries no CUDA runtime archive ($CUDART_ASSET) — skipping the CUDA engine; the Vulkan/CPU engine remains and placement decides."
+            else
+                say "$PROG install: could not download the CUDA runtime for the reranker engine — skipping it."
+            fi
             rm -rf "$_ce_work" "$_ce_stage"; return 1
         fi
         _ce_got=$(file_sha256 "$_ce_work/cudart.tar.gz") || _ce_got=""
@@ -627,22 +729,42 @@ fetch_pinned_gguf() {
     fi
     _fg_part="$_fg_dest.part"
     if ! fetch "$_fg_url" "$_fg_part"; then
-        say "$PROG install: could not download the pinned GGUF for the $_fg_what — skipping it."
+        if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+            say "$PROG install: the offline source carries no pinned $_fg_what GGUF (${_fg_url##*/}) — skipping it."
+        else
+            say "$PROG install: could not download the pinned GGUF for the $_fg_what — skipping it."
+        fi
         rm -f "$_fg_part"; return 1
     fi
     _fg_got=$(file_sha256 "$_fg_part") || _fg_got=""
     if [ "$_fg_got" != "$_fg_sha" ]; then
-        say "$PROG install: checksum mismatch for the pinned $_fg_what GGUF — refusing it and skipping the $_fg_what."
+        if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+            say "$PROG install: checksum mismatch for the offline source's $_fg_what GGUF — refusing it and skipping the $_fg_what."
+        else
+            say "$PROG install: checksum mismatch for the pinned $_fg_what GGUF — refusing it and skipping the $_fg_what."
+        fi
         rm -f "$_fg_part"; return 1
     fi
     mv "$_fg_part" "$_fg_dest" || { rm -f "$_fg_part"; return 1; }
-    say "$PROG install: fetched the pinned $_fg_what GGUF to $_fg_dest (sha256 verified)"
+    if [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+        say "$PROG install: installed the pinned $_fg_what GGUF from the offline source to $_fg_dest (sha256 verified)"
+    else
+        say "$PROG install: fetched the pinned $_fg_what GGUF to $_fg_dest (sha256 verified)"
+    fi
     return 0
 }
 
 # fetch_gguf — the pinned EMBEDDING GGUF (#227).
 fetch_gguf() {
     fetch_pinned_gguf "$GGUF_URL" "$GGUF_SHA256" "$GGUF_BYTES" "$GGUF_DEST" "local embedder"
+}
+
+# rerank_absent_note <reason> — the #510 loud statement. The old bare "skipping the local
+# reranker" left the operator with two unlinked facts: no Jack reranker, and recall actually
+# using SAGE's managed sidecar on 8082. Say both, once, and name the port.
+rerank_absent_note() {
+    say "$PROG install: $1 — NO Jack reranker record was written."
+    say "$PROG install: recall will use SAGE's managed reranker on 127.0.0.1:8082 when it is serving (shared with the operator's node), else keep RRF ordering. That sidecar is SAGE's, not Jack's."
 }
 
 # install_local_tiers <slug> <embed:0|1> <rerank:0|1> — fetch the SHARED prebuilt engines once,
@@ -730,6 +852,8 @@ EOF
                         else
                             say "$PROG install: CUDA reranker engine unavailable — the Vulkan engine remains, and the runtime's warm budget check falls back loudly if it is too slow."
                         fi
+                    elif [ "${OFFLINE_TIERS:-0}" = 1 ]; then
+                        say "$PROG install: no CUDA reranker engine for this host in the offline source — the record carries the Vulkan/CPU engine; placement decides (an over-budget engine is rejected loudly at runtime)."
                     fi
                 else
                     say "$PROG install: skipping the CUDA reranker engine (JACK_RERANK_CUDA=${JACK_RERANK_CUDA:-auto}) — the Vulkan/CPU engine remains; no CUDA download or disk is paid."
@@ -742,11 +866,11 @@ EOF
                 if write_embed_engine_record "$RERANK_ENGINE_FILE" "$_rr_record"; then
                     say "$PROG install: local reranker installed (engines=$_lt_engines_ok, cuda=$([ "$_rr_cuda_ok" = 1 ] && echo yes || echo no)) with the pinned GGUF; record at $RERANK_ENGINE_FILE"
                 else
-                    say "$PROG install: failed to write $RERANK_ENGINE_FILE — recall keeps RRF ordering."
+                    rerank_absent_note "could not write $RERANK_ENGINE_FILE"
                 fi
             fi
         else
-            say "$PROG install: local reranker incomplete (engines=$_lt_engines_ok, GGUF not verified) — no record written; recall keeps RRF ordering."
+            rerank_absent_note "local reranker incomplete (engines=$_lt_engines_ok, GGUF not verified)"
         fi
     fi
     return 0
@@ -827,6 +951,9 @@ if [ "${1:-}" = "--self-test-install-matrix" ]; then
     if rerank_wanted; then _im_ok "a network install enables the reranker"; else _im_bad "a network install skipped the reranker"; fi
     NETWORK_INSTALL=0
     if rerank_wanted; then _im_bad "a bare offline install enabled the reranker"; else _im_ok "a bare offline install skips the reranker"; fi
+    OFFLINE_SOURCE="/some/offline/source"
+    if rerank_wanted; then _im_ok "an offline --from source enables the reranker"; else _im_bad "an offline --from source wrongly skipped the reranker"; fi
+    OFFLINE_SOURCE=""
     JACK_EMBED_LOCAL=skip
     if rerank_wanted; then _im_ok "JACK_EMBED_LOCAL=skip (the laptop case) enables the reranker"; else _im_bad "JACK_EMBED_LOCAL=skip wrongly skipped the reranker"; fi
     JACK_EMBED_LOCAL=fetch
@@ -842,6 +969,156 @@ if [ "${1:-}" = "--self-test-install-matrix" ]; then
     rm -rf "$_im_dir"
     if [ "$_im_fail" = 0 ]; then
         printf 'install-matrix-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
+
+# `--self-test-offline-rerank`: grade #510's offline `--from` path with no network and no real
+# multi-GB asset. The subject is the REAL control flow (`install_local_tiers` + `fetch` under
+# OFFLINE_TIERS=1); only the pins are pointed at tiny stand-in archives whose actual digests are
+# used, so the same size/sha256 verification the online path runs decides. The Rust CI test
+# `the_offline_source_installs_the_reranker` runs this mode, so the fix is graded in CI.
+if [ "${1:-}" = "--self-test-offline-rerank" ]; then
+    _of_dir=$(mktemp -d) || exit 1
+    _of_fail=0
+    _of_bad() { printf 'install-offline-self-test: FAIL %s\n' "$1" >&2; _of_fail=1; }
+    _of_ok()  { printf 'install-offline-self-test: ok   %s\n' "$1"; }
+    _of_has() { if grep -qF "$3" "$2"; then _of_ok "$1"; else _of_bad "$1 (missing: $3)"; fi; }
+    _of_lacks() { if grep -qF "$3" "$2"; then _of_bad "$1 (unexpected: $3)"; else _of_ok "$1"; fi; }
+    _of_file() { # name path want(present|absent)
+        if [ -e "$2" ]; then _of_got=present; else _of_got=absent; fi
+        if [ "$_of_got" = "$3" ]; then _of_ok "$1"; else _of_bad "$1 (wanted $3, got $_of_got)"; fi
+    }
+    _of_mkengine() { # dest — a tiny archive whose top level has bin/llama-server
+        _of_e=$(mktemp -d) || return 1
+        mkdir -p "$_of_e/bin"
+        printf '#!/bin/sh\nexit 0\n' >"$_of_e/bin/llama-server"
+        chmod +x "$_of_e/bin/llama-server"
+        tar -czf "$1" -C "$_of_e" bin && rm -rf "$_of_e"
+    }
+
+    _of_src="$_of_dir/source"
+    mkdir -p "$_of_src/lib/jack/assets"
+    _of_mkengine "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-vulkan-x64.tar.gz" || exit 1
+    _of_mkengine "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-x64.tar.gz" || exit 1
+    printf 'offline reranker gguf stand-in\n' >"$_of_src/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf"
+    _of_vsha=$(file_sha256 "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-vulkan-x64.tar.gz")
+    _of_csha=$(file_sha256 "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-x64.tar.gz")
+    _of_gsha=$(file_sha256 "$_of_src/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf")
+    _of_gbytes=$(wc -c <"$_of_src/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf" | tr -d ' ')
+    # Pin the tier to the stand-ins: the verification code is UNCHANGED, only the expected
+    # digests/sizes are the fixtures'.
+    llama_assets() {
+        printf 'vulkan %s %s\n' 'llama-b11510-bin-ubuntu-vulkan-x64.tar.gz' "$_of_vsha"
+        printf 'cpu %s %s\n'    'llama-b11510-bin-ubuntu-x64.tar.gz'        "$_of_csha"
+    }
+    RERANK_GGUF_SHA256=$_of_gsha
+    RERANK_GGUF_BYTES=$_of_gbytes
+    # The test stands in for a host with an NVIDIA device, and a resolvable CUDA runtime, so the
+    # CUDA arm needs only the engine archive.
+    cuda_device_present() { return 0; }
+    cuda_runtime_resolvable() { return 0; }
+
+    # _of_run <name> <source-dir> — install the reranker tier from that source, offline.
+    _of_run() {
+        OFFLINE_TIERS=1
+        OFFLINE_SOURCE="$2"
+        PREFIX="$_of_dir/prefix-$1"
+        install_local_tiers linux-x64 0 1 >"$_of_dir/$1.out" 2>&1
+        OFFLINE_TIERS=0
+        OFFLINE_SOURCE=""
+    }
+    _of_rec() { printf '%s/etc/jack/rerank-engine.json' "$PREFIX"; }
+
+    # 1. The source carries the engines + GGUF, no CUDA: the reranker installs, CPU/GPU tier only.
+    _of_run complete "$_of_src"
+    _of_file "source with engines + GGUF installs the record" "$(_of_rec)" present
+    _of_file "source with engines + GGUF installs the GGUF" "$PREFIX/lib/jack/models/$RERANK_GGUF_NAME" present
+    _of_file "the Vulkan engine is installed from the source" "$PREFIX/lib/jack/llama/$LLAMA_PIN/vulkan/llama-server" present
+    _of_file "the CPU engine is installed from the source" "$PREFIX/lib/jack/llama/$LLAMA_PIN/cpu/llama-server" present
+    _of_has "the record keeps the Vulkan engine" "$(_of_rec)" '"backend":"vulkan"'
+    _of_has "the record keeps the CPU engine" "$(_of_rec)" '"backend":"cpu"'
+    _of_lacks "the record does NOT claim CUDA when the source carries none" "$(_of_rec)" '"backend":"cuda"'
+    _of_has "the reranker reports cuda=no" "$_of_dir/complete.out" "local reranker installed (engines=2, cuda=no)"
+    _of_has "the GGUF is named as coming from the offline source" "$_of_dir/complete.out" "installed the pinned local reranker GGUF from the offline source"
+    _of_has "a missing CUDA engine leaves the placement to decide" "$_of_dir/complete.out" "the offline source carries no CUDA reranker engine archive"
+    _of_has "the missing CUDA engine keeps the Vulkan/CPU record" "$_of_dir/complete.out" "the Vulkan/CPU engine remains; placement decides"
+    _of_lacks "the offline arm never downloads" "$_of_dir/complete.out" "could not download"
+
+    # 2. The source also carries the CUDA engine: it is written FIRST, as the online path does.
+    _of_mkengine "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz" || exit 1
+    CUDA_ENGINE_ASSET=llama-b11510-bin-ubuntu-cuda-12.8-x64.tar.gz
+    CUDA_ENGINE_SHA256=$(file_sha256 "$_of_src/lib/jack/assets/$CUDA_ENGINE_ASSET")
+    _of_run cuda "$_of_src"
+    _of_file "the CUDA engine is installed from the source" "$PREFIX/lib/jack/llama/$LLAMA_PIN/cuda/llama-server" present
+    _of_has "the CUDA engine is written first" "$(_of_rec)" '"engines":[{"backend":"cuda"'
+    _of_has "the reranker reports cuda=yes" "$_of_dir/cuda.out" "local reranker installed (engines=2, cuda=yes)"
+
+    # 2b. A copied install-prefix layout (unpacked engines + models/) is accepted too.
+    _of_src_pref="$_of_dir/source-prefix"
+    mkdir -p "$_of_src_pref/lib/jack/llama/$LLAMA_PIN/vulkan" \
+             "$_of_src_pref/lib/jack/llama/$LLAMA_PIN/cpu" \
+             "$_of_src_pref/lib/jack/models"
+    for _of_b in vulkan cpu; do
+        printf '#!/bin/sh\nexit 0\n' >"$_of_src_pref/lib/jack/llama/$LLAMA_PIN/$_of_b/llama-server"
+        chmod +x "$_of_src_pref/lib/jack/llama/$LLAMA_PIN/$_of_b/llama-server"
+    done
+    printf '%s\n' "$_of_vsha" >"$_of_src_pref/lib/jack/llama/$LLAMA_PIN/vulkan/.asset-sha256"
+    printf '%s\n' "$_of_csha" >"$_of_src_pref/lib/jack/llama/$LLAMA_PIN/cpu/.asset-sha256"
+    cp "$_of_src/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf" "$_of_src_pref/lib/jack/models/"
+    _of_run prefix "$_of_src_pref"
+    _of_file "a copied prefix layout installs the record" "$(_of_rec)" present
+    _of_file "a copied prefix layout installs the Vulkan engine" "$PREFIX/lib/jack/llama/$LLAMA_PIN/vulkan/llama-server" present
+    _of_has "a copied prefix layout is named as the source" "$_of_dir/prefix.out" "installed from the offline source at"
+
+    # 3. Engines but no GGUF: no record, and the 8082 consequence is NAMED, not silent.
+    _of_src_nogguf="$_of_dir/source-no-gguf"
+    mkdir -p "$_of_src_nogguf/lib/jack/assets"
+    cp "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-vulkan-x64.tar.gz" "$_of_src_nogguf/lib/jack/assets/"
+    cp "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-x64.tar.gz" "$_of_src_nogguf/lib/jack/assets/"
+    _of_run no-gguf "$_of_src_nogguf"
+    _of_file "engines without the GGUF write NO record" "$(_of_rec)" absent
+    _of_has "the missing GGUF is named" "$_of_dir/no-gguf.out" "the offline source carries no pinned local reranker GGUF"
+    _of_has "the no-record consequence is named" "$_of_dir/no-gguf.out" "NO Jack reranker record was written"
+    _of_has "the shared SAGE sidecar is named" "$_of_dir/no-gguf.out" "SAGE's managed reranker on 127.0.0.1:8082"
+
+    # 4. GGUF but no engines: no record, same loud 8082 consequence.
+    _of_src_noeng="$_of_dir/source-no-engines"
+    mkdir -p "$_of_src_noeng/lib/jack/assets"
+    cp "$_of_src/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf" "$_of_src_noeng/lib/jack/assets/"
+    _of_run no-engines "$_of_src_noeng"
+    _of_file "the GGUF without engines writes NO record" "$(_of_rec)" absent
+    _of_has "the missing engine archive is named" "$_of_dir/no-engines.out" "the offline source carries no (vulkan) llama.cpp engine archive"
+    _of_has "the no-engine arm names the shared SAGE sidecar" "$_of_dir/no-engines.out" "SAGE's managed reranker on 127.0.0.1:8082"
+
+    # 5. An empty source: loud, named, and no network.
+    _of_empty="$_of_dir/source-empty"
+    mkdir -p "$_of_empty"
+    _of_run empty "$_of_empty"
+    _of_file "an empty source writes NO record" "$(_of_rec)" absent
+    _of_has "an empty source says it will not fetch" "$_of_dir/empty.out" "not fetching it from the network"
+    _of_has "an empty source names the shared SAGE sidecar" "$_of_dir/empty.out" "SAGE's managed reranker on 127.0.0.1:8082"
+
+    # 6. A GGUF that does not match the pin is REFUSED, not installed.
+    _of_src_bad="$_of_dir/source-bad-gguf"
+    mkdir -p "$_of_src_bad/lib/jack/assets"
+    cp "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-vulkan-x64.tar.gz" "$_of_src_bad/lib/jack/assets/"
+    cp "$_of_src/lib/jack/assets/llama-b11510-bin-ubuntu-x64.tar.gz" "$_of_src_bad/lib/jack/assets/"
+    printf 'not the pinned bytes\n' >"$_of_src_bad/lib/jack/assets/bge-reranker-v2-m3-Q8_0.gguf"
+    _of_run bad-gguf "$_of_src_bad"
+    _of_file "a mismatched offline GGUF writes NO record" "$(_of_rec)" absent
+    _of_has "the mismatch is named" "$_of_dir/bad-gguf.out" "checksum mismatch for the offline source's local reranker GGUF"
+
+    # 7. Mode wiring: a local source opts the reranker in, without a network install.
+    OFFLINE_SOURCE="$_of_src"; NETWORK_INSTALL=0
+    unset JACK_RERANK JACK_EMBED_LOCAL
+    if rerank_wanted; then _of_ok "an offline --from source enables the reranker"; else _of_bad "an offline --from source wrongly skipped the reranker"; fi
+    OFFLINE_SOURCE=""
+
+    rm -rf "$_of_dir"
+    if [ "$_of_fail" = 0 ]; then
+        printf 'install-offline-self-test: OK\n'
         exit 0
     fi
     exit 1
@@ -893,6 +1170,21 @@ if [ -n "$FROM" ]; then
         *)
             if [ -x "$FROM" ] && [ ! -d "$FROM" ]; then
                 BINARY=$FROM
+                # The sibling tree may carry the pinned model assets (#510).
+                LOCAL_SOURCE=1
+                OFFLINE_SOURCE=$(CDPATH= cd -- "$(dirname -- "$FROM")" && pwd)
+            elif [ -d "$FROM" ]; then
+                # An unpacked tree, not just a tarball: install the binary AND any assets it
+                # carries without staging a copy (#510).
+                LOCAL_SOURCE=1
+                OFFLINE_SOURCE=$(CDPATH= cd -- "$FROM" && pwd)
+                if [ -x "$FROM/$PROG" ]; then
+                    BINARY="$FROM/$PROG"
+                elif [ -x "$FROM/bin/$PROG" ]; then
+                    BINARY="$FROM/bin/$PROG"
+                else
+                    die "--from $FROM is a directory with no $PROG binary (tried $FROM/$PROG and $FROM/bin/$PROG)"
+                fi
             else
                 TMP=$(mktemp -d)
                 if [ -f "$FROM.sha256" ]; then
@@ -902,11 +1194,15 @@ if [ -n "$FROM" ]; then
                     cp "$FROM" "$TMP/artifact.tar.gz"
                     unpack "$TMP/artifact.tar.gz"
                 fi
+                LOCAL_SOURCE=1
+                OFFLINE_SOURCE="$TMP/unpacked"
             fi
             ;;
     esac
 elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/$PROG" ] && [ ! -d "$SRCDIR/$PROG" ]; then
     BINARY="$SRCDIR/$PROG"
+    LOCAL_SOURCE=1
+    OFFLINE_SOURCE="$SRCDIR"
 elif [ -n "$VERSION" ]; then
     require_base_url
     NETWORK_INSTALL=1
@@ -1064,8 +1360,10 @@ fi
 # remote-embedder host (JACK_EMBED_LOCAL=skip) still gets the local GPU reranker. The defaults
 # differ only in what opts a bare install in: both fetch on the network path, and the reranker
 # also fetches when JACK_EMBED_LOCAL is set explicitly (see rerank_wanted); JACK_RERANK_CUDA is
-# its own knob. This is also the CI switch: install-smoke runs the tarball's installer under
-# `env -i` (offline, no JACK_* set), so neither tier pulls a multi-GB artifact there.
+# its own knob. The CI switch is "no multi-GB PULL": install-smoke runs the tarball's installer
+# under `env -i` (offline, no JACK_* set), so OFFLINE_TIERS resolves the pinned assets in the
+# tarball tree and never downloads. A local source that carries no reranker assets reports that
+# loudly (#510) instead of silently leaving recall on SAGE's 8082 sidecar.
 # Computed HERE, after --prefix parsing: the earlier function block runs before the args.
 GGUF_DEST="$PREFIX/lib/jack/models/$GGUF_NAME"
 EMBED_LOCAL_MODE="${JACK_EMBED_LOCAL:-auto}"
@@ -1076,6 +1374,14 @@ case "$EMBED_LOCAL_MODE" in
     auto|"") [ "$NETWORK_INSTALL" = 1 ] && _do_local=1 || _do_local=0 ;;
     *) say "$PROG install: ignoring unknown JACK_EMBED_LOCAL=$EMBED_LOCAL_MODE (use fetch or skip)"; _do_local=0 ;;
 esac
+# #510: a LOCAL source (--from PATH or an unpacked tarball) resolves the tiers from its own
+# assets. An explicit =fetch for either tier means "download", so it opts back into the network.
+OFFLINE_TIERS=0
+if [ "$LOCAL_SOURCE" = 1 ] && [ "$NETWORK_INSTALL" = 0 ]; then
+    OFFLINE_TIERS=1
+    case "${JACK_EMBED_LOCAL:-auto}" in fetch|1|yes|on|true) OFFLINE_TIERS=0 ;; esac
+    case "${JACK_RERANK:-auto}" in fetch|1|yes|on|true) OFFLINE_TIERS=0 ;; esac
+fi
 _do_rerank=0
 if rerank_wanted; then _do_rerank=1; fi
 
@@ -1083,7 +1389,8 @@ if [ "$_do_local" = 0 ]; then
     say "$PROG install: skipping the local embedder — SAGE uses the remote embedder if configured, else keyword recall."
 fi
 if [ "$_do_rerank" = 0 ]; then
-    say "$PROG install: skipping the local reranker — recall keeps RRF ordering; set JACK_RERANK=fetch to install the pinned GGUF and the shared engines."
+    rerank_absent_note "skipping the local reranker (JACK_RERANK=${JACK_RERANK:-auto})"
+    say "$PROG install: set JACK_RERANK=fetch to install the pinned GGUF and the shared engines."
 fi
 
 if [ "$_do_local" = 1 ] || [ "$_do_rerank" = 1 ]; then
@@ -1094,16 +1401,45 @@ if [ "$_do_local" = 1 ] || [ "$_do_rerank" = 1 ]; then
         _tiers="the local reranker"
     fi
     _tier_slug=$(embed_host_slug 2>/dev/null) || _tier_slug=""
+    _tier_sha_ok=0
+    if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+        _tier_sha_ok=1
+    fi
     if [ -z "$_tier_slug" ]; then
-        say "$PROG install: no pinned llama.cpp prebuilt for this host — skipping $_tiers."
+        if [ "$_do_rerank" = 1 ]; then
+            rerank_absent_note "no pinned llama.cpp prebuilt for this host"
+        else
+            say "$PROG install: no pinned llama.cpp prebuilt for this host — skipping $_tiers."
+        fi
+    elif [ "$OFFLINE_TIERS" = 1 ]; then
+        # Offline needs NO downloader: only a sha256 tool to verify the assets the source carries.
+        if [ "$_tier_sha_ok" = 0 ]; then
+            if [ "$_do_rerank" = 1 ]; then
+                rerank_absent_note "no sha256 tool on PATH (cannot verify the offline source's assets)"
+            else
+                say "$PROG install: no sha256 tool on PATH — skipping $_tiers (cannot verify the offline source's assets)."
+            fi
+        else
+            install_local_tiers "$_tier_slug" "$_do_local" "$_do_rerank"
+        fi
     elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        say "$PROG install: neither curl nor wget is on PATH — skipping $_tiers."
-    elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-        say "$PROG install: no sha256 tool on PATH — skipping $_tiers (cannot verify a download)."
+        if [ "$_do_rerank" = 1 ]; then
+            rerank_absent_note "neither curl nor wget is on PATH — cannot download the pinned assets"
+        else
+            say "$PROG install: neither curl nor wget is on PATH — skipping $_tiers."
+        fi
+    elif [ "$_tier_sha_ok" = 0 ]; then
+        if [ "$_do_rerank" = 1 ]; then
+            rerank_absent_note "no sha256 tool on PATH — cannot verify a download"
+        else
+            say "$PROG install: no sha256 tool on PATH — skipping $_tiers (cannot verify a download)."
+        fi
     else
         install_local_tiers "$_tier_slug" "$_do_local" "$_do_rerank"
     fi
 fi
+# The offline resolution is scoped to the tier phase; later fetches (if any) are the network path.
+OFFLINE_TIERS=0
 
 # --- 2c. the bundled Hunch judge (#269 A2 / #272) --------------------------------------
 # Hunch ships as a prebuilt zipapp (`hunch.pyz`): no pip, no network, no daemon. Its stated host
