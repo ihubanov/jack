@@ -2765,6 +2765,12 @@ impl HttpSageTransport {
         let mut retries = 0usize;
         loop {
             let (status, parsed) = self.submit_once(&url, &body)?;
+            // #500 note 26915: the node reports top-level keys it dropped (v11.25.3+, PR #536).
+            // A silent drop is the supersession confusion this log line exists to make visible;
+            // the list is the node's own, so it is quoted, never reconstructed.
+            if let Some(line) = Self::submit_ignored_fields_line(tool, &parsed) {
+                jack_provider::debug::log(&line);
+            }
             match classify_submit(status, &parsed) {
                 // 2xx, not indeterminate (or an empty/200 body): the write committed.
                 SubmitClass::Ok => return Ok(parsed),
@@ -2808,6 +2814,29 @@ impl HttpSageTransport {
                 }
             }
         }
+    }
+
+    /// The `--debug` line for a submit answer that names dropped top-level keys (#500 note 26915).
+    ///
+    /// The node reports `ignored_fields` on `POST /v1/memory/submit` from v11.25.3 (upstream PR
+    /// #536): keys it decoded past and did NOT apply. Jack must not silently discard that report —
+    /// a request field that took no effect is exactly the confusion the node added the field for.
+    /// `None` when the field is absent, empty, or carries no string entries, so a normal submit
+    /// adds no debug line.
+    fn submit_ignored_fields_line(tool: &str, response: &Value) -> Option<String> {
+        let fields: Vec<&str> = response
+            .get("ignored_fields")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if fields.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "jack-sage: {tool} submit ignored_fields={} (the node did not apply them)",
+            fields.join(",")
+        ))
     }
 
     /// One `POST /v1/memory/submit` round-trip: the raw status and the parsed body (for the
@@ -5615,5 +5644,51 @@ mod agent_key_tests {
             "the identity seed signs every write; keep it owner-only"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #500 note 26915: the node's own `ignored_fields` report must reach `--debug`, and a submit
+/// without one must add no line. The log call is a one-liner over this pure helper, so the
+/// classifier of the node's answer is what this test can hold to the wire shape.
+#[cfg(test)]
+mod ignored_fields_tests {
+    use super::*;
+
+    #[test]
+    fn the_nodes_ignored_fields_report_becomes_one_debug_line() {
+        let line = HttpSageTransport::submit_ignored_fields_line(
+            "sage_remember",
+            &json!({"memory_id": "m1", "ignored_fields": ["replaces_memory_id", "future_key"]}),
+        )
+        .expect("a non-empty report must surface");
+        assert!(
+            line.starts_with("jack-sage: sage_remember submit ignored_fields="),
+            "the line must be greppable and name the route: {line}"
+        );
+        assert!(
+            line.contains("replaces_memory_id,future_key"),
+            "the node's list is quoted in its own order: {line}"
+        );
+        assert!(
+            line.contains("did not apply"),
+            "the line must say the fields took no effect: {line}"
+        );
+    }
+
+    #[test]
+    fn a_submit_without_a_report_adds_no_debug_line() {
+        for body in [
+            json!({"memory_id": "m1"}),
+            json!({"ignored_fields": []}),
+            json!({"ignored_fields": "replaces_memory_id"}),
+            json!({"ignored_fields": [1, 2]}),
+            Value::Null,
+        ] {
+            assert_eq!(
+                HttpSageTransport::submit_ignored_fields_line("sage_remember", &body),
+                None,
+                "no line for an absent, empty, or non-string report: {body}"
+            );
+        }
     }
 }
