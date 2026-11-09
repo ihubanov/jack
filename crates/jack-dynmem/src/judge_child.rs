@@ -36,7 +36,7 @@
 //! (the zipapp's startup, measured at 3.4 s idle and longer under load) inside its own judgement
 //! budget; the site that landed last lost its turn. Now a **timeout keeps the child**: replies are
 //! matched by JSON-RPC id, so a late reply is discarded instead of mistaken for the next request's,
-//! and only [`MAX_CONSECUTIVE_TIMEOUTS`] in a row drop a wedged child. A cold child's first answer
+//! and only `MAX_CONSECUTIVE_TIMEOUTS` in a row drop a wedged child. A cold child's first answer
 //! gets its **own** [`DEFAULT_SPAWN_TIMEOUT_MS`], capped by the caller's judgement budget so it can
 //! never consume the judgement timeout (nor overrun the caller's ceiling); exceeding it is recorded
 //! and reported as a cold-start failure, distinct from a slow judgement. `transport_mode` likewise
@@ -741,7 +741,7 @@ struct ChildHandle {
     /// #514: whether this child has answered at least one request. A cold child's exchange gets the
     /// separate spawn budget on top of the judgement budget.
     warm: bool,
-    /// #514: consecutive timed-out exchanges. One keeps the child; [`MAX_CONSECUTIVE_TIMEOUTS`]
+    /// #514: consecutive timed-out exchanges. One keeps the child; `MAX_CONSECUTIVE_TIMEOUTS`
     /// treats it as wedged and drops it.
     consecutive_timeouts: u32,
 }
