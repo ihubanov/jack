@@ -246,7 +246,12 @@ _ART = re.compile(
 # The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
 # non-comparison, same class as the banner. Both sides render exactly one such row; collapsing it
 # to a marker keeps a side that renders none a divergence.
-_HINTS = re.compile(r"\? for shortcuts|↑↓ scroll|esc to interrupt|\? for help")
+#
+# #513: Jack's status row says `starting…` instead of the key hints between its first paint and
+# the instant its key reader is live. That is the SAME product-copy row (the hints it replaces are
+# already masked here), so it collapses to the same marker. The pattern is row-anchored so a
+# transcript reply that merely contains the word "starting" is still compared as content.
+_HINTS = re.compile(r"\? for shortcuts|↑↓ scroll|esc to interrupt|\? for help|^starting…$")
 # Jack right-aligns a permission-MODE chip (measured: `default`) on the composer row the reference
 # leaves bare. Same class as the hint copy. The tail must be a known mode word so typed text with
 # runs of spaces is never mistaken for a chip; an unlisted chip makes the gate RED rather than
@@ -1465,10 +1470,17 @@ def self_test():
         # Python 3.12 (PEP 701), and the CI gate image runs 3.11.
         bad(f"NBSP pad must normalise to a space: {nbsp_pad}")
     if normalise("  ? for shortcuts                ● high ·") == ["<HINTS>"] and \
-            normalise("↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit") == ["<HINTS>"]:
+            normalise("↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit") == ["<HINTS>"] and \
+            normalise("starting…") == ["<HINTS>"]:
         ok("normalise collapses the composer hint/status row to one marker")
     else:
         bad("the hint/status row must collapse to <HINTS>")
+    # #513: the starting marker is ROW-anchored — a reply that merely mentions "starting" is
+    # elsewhere on the grid and must stay content, not be swallowed as chrome.
+    if normalise("jack ▸ Starting the server now") == ["jack ▸ Starting the server now"]:
+        ok("the `starting…` marker does not mask transcript content")
+    else:
+        bad("row-anchored `starting…` masking caught transcript content")
     if diff_steps([("paint", "❯\n────────\n  ? for shortcuts")],
                   [("paint", "❯\n────────\n  ↑↓ scroll")], None, None) == []:
         ok("two different hint rows with the same composer row are parity")

@@ -400,6 +400,22 @@ impl Row {
         }
     }
 
+    /// #513: the status row between the first paint and the instant the key reader is live. No
+    /// key hints are advertised — a binding the tty cannot yet deliver is exactly the dead-key
+    /// class #145/T-50 bans — so the row says `starting…` in the hint token instead. The renderer
+    /// chooses this row only while its input is inert.
+    #[must_use]
+    pub fn starting() -> Self {
+        Row::Idle {
+            hints: vec![Segment {
+                text: "starting…".to_string(),
+                token: Token::Hint,
+            }],
+            monitors: 0,
+            background_tasks: 0,
+        }
+    }
+
     /// The working row: the verb is fixed by `turn`, the numbers come from `metrics`, and the
     /// interrupt hint comes from the caller's live keymap (#295 U4).
     #[must_use]
@@ -798,6 +814,16 @@ mod tests {
         let segs = Row::idle("enter submits · ^C interrupt").segments();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "enter submits · ^C interrupt");
+        assert_eq!(segs[0].token, Token::Hint);
+    }
+
+    /// #513: the pre-input row says `starting…` and advertises NO key binding — the screen is not
+    /// ready to accept keys, so a hint naming one would be the dead-key class (#145/T-50).
+    #[test]
+    fn starting_row_names_the_inert_state_and_no_binding() {
+        let segs = Row::starting().segments();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "starting…");
         assert_eq!(segs[0].token, Token::Hint);
     }
 
