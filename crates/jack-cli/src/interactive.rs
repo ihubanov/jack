@@ -1781,9 +1781,11 @@ pub async fn run_interactive(
                     // intercepted — Jack's system prompt tells the model to invoke user skills
                     // with the Skill tool. Its `<command-message>` expansion is #177's contract,
                     // not re-observed here.
-                    // #314: the table lives in the ungated `slash` module so the generated
-                    // self-map can read it; this site is its consumer, not a second copy.
-                    let is_builtin = crate::slash::INTERACTIVE_BUILTINS.contains(&word);
+                    // #314/#512: the table is DERIVED from the one command registry in the ungated
+                    // `slash` module (itself fed by `jack_tui::slash_menu`), so the generated
+                    // self-map, the menu and `/help` all read the same source; this site is a
+                    // consumer, not a second copy.
+                    let is_builtin = crate::slash::interactive_builtins().any(|name| name == word);
                     let is_skill = slash_skills.iter().any(|s| s.as_str() == word);
                     if is_builtin || !is_skill {
                         // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
@@ -1808,7 +1810,7 @@ pub async fn run_interactive(
                             // — "no other slash command is built yet" — was a lie the user could
                             // disprove in one keystroke. Name the implemented set AND the refusal
                             // the user will see (#171 adds the skills half of the resolver).
-                            "help" => Some(crate::slash::HELP_TEXT.to_string()),
+                            "help" => Some(crate::slash::help_text()),
                             "effort" => Some(format!("effort: {effort}")),
                             // #507: `/model` with no argument opens the picker; `/model <name>`
                             // switches the session's model for the following turns. The choices

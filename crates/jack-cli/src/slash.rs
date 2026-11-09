@@ -50,25 +50,32 @@ pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
 /// The bundled command this module can expand (#177).
 pub(crate) const ORCHESTRATE: &str = "orchestrate";
 
-/// The interactive built-in command table (#314): the names the interactive surface intercepts
-/// BEFORE loaded skills (`interactive.rs`). Kept here, in an ungated module, so the generated
-/// self-map can read it from a default build — a `matches!` arm inside the tui-gated module is
-/// not machine-readable. Non-interactive `-p` deliberately consults **skills only** (see
-/// [`classify`]); this table is the interactive surface's, not the non-interactive one's.
-pub(crate) const INTERACTIVE_BUILTINS: &[&str] = &[
-    "quit", "exit", "help", "effort", "model", "rewind", "review",
-];
+/// The interactive built-in names (no leading `/`) — DERIVED from the one command registry in
+/// `jack_tui::slash_menu::COMMANDS` (#512). The interception table can never name a command the
+/// completion menu omits, or vice versa: there is no second list to drift. Kept in this ungated
+/// module so the generated self-map can read it from a default build.
+///
+/// Non-interactive `-p` deliberately consults **skills only** (see [`classify`]); this is the
+/// interactive surface's table, not the non-interactive one's.
+pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
+    jack_tui::slash_menu::names().map(|name| name.trim_start_matches('/'))
+}
 
-/// The interactive `/help` reply (#212, #507). It must tell the TRUTH: every name here is
-/// intercepted by the interactive surface, and any other `/word` is refused by Jack rather than
-/// sent to the model (`interactive.rs`). Kept beside the built-in table so the two cannot drift.
+/// The interactive `/help` reply (#212, #507, #512), DERIVED from the same registry as the menu so
+/// the advertised list and the offered list cannot disagree. It must tell the TRUTH: every name
+/// here is intercepted by the interactive surface, and any other `/word` is refused by Jack rather
+/// than sent to the model (`interactive.rs`).
 // gated: the reply is only spoken by the interactive (tui) surface; a default-feature build has
-// no caller and `-D warnings` refuses a dead constant. `test` keeps the table's own check.
+// no caller and `-D warnings` refuses a dead function. `test` keeps the registry check.
 #[cfg(any(test, feature = "tui"))]
-pub(crate) const HELP_TEXT: &str = "/help — implemented: /help, /effort, /model, /review, \
-                                    /rewind, /quit, /exit, plus loaded skills. Any other /word \
-                                    is refused by Jack (named unimplemented); it is never sent \
-                                    to the model.";
+pub(crate) fn help_text() -> String {
+    let names: Vec<&str> = jack_tui::slash_menu::names().collect();
+    format!(
+        "/help — implemented: {}, plus loaded skills. Any other /word is refused by Jack \
+         (named unimplemented); it is never sent to the model.",
+        names.join(", ")
+    )
+}
 
 /// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
 /// (`docs/spec/agents/bundled-commands.md` §5.B; fixture
@@ -176,14 +183,14 @@ mod tests {
         assert_eq!(classify("   /  ", &[], true), Dispatch::Usage);
     }
 
-    /// #507: `/model` is an interactive built-in and `/help` names it. The menu, the dispatch
-    /// table and the help text are three views of ONE list; a name in one and not the others is
-    /// the fabrication T-51 closed (a suggestion that does nothing, or a command the user cannot
-    /// discover).
+    /// #507/#512: `/model` is an interactive built-in and `/help` names it. The menu, the dispatch
+    /// table and the help text are three views of ONE registry (`jack_tui::slash_menu::COMMANDS`);
+    /// a name in one and not the others is the fabrication T-51 closed (a suggestion that does
+    /// nothing, or a command the user cannot discover).
     #[test]
     fn model_is_a_builtin_and_help_names_it() {
-        assert!(INTERACTIVE_BUILTINS.contains(&"model"));
-        assert!(HELP_TEXT.contains("/model"));
+        assert!(interactive_builtins().any(|name| name == "model"));
+        assert!(help_text().contains("/model"));
         // The non-interactive surface still resolves built-ins as skills only (#171 §1.3).
         assert_eq!(
             classify("/model", &[], true),
@@ -287,6 +294,41 @@ Example: /orchestrate find all API endpoints and document their authentication m
         assert_eq!(
             classify("/orchestrate list the files", &[], false),
             Dispatch::Unknown(ORCHESTRATE.into())
+        );
+    }
+
+    /// #512: the completion menu and the `/help` reply name the SAME set, and the interactive
+    /// interception table agrees with both — all three derive from the one registry in
+    /// `jack_tui::slash_menu`. The help half is PARSED from the prose the user actually sees (not
+    /// read back from the registry), so a help string that stopped deriving from the registry
+    /// would fail here; that is exactly the drift this test exists to catch.
+    #[test]
+    fn the_menu_and_help_name_the_same_commands() {
+        use std::collections::BTreeSet;
+
+        let menu: BTreeSet<String> = jack_tui::slash_menu::matches("/")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let help = help_text();
+        let listed = help
+            .split_once("implemented:")
+            .and_then(|(_, rest)| rest.split_once(", plus loaded"))
+            .map(|(names, _)| names)
+            .expect("the /help reply names its implemented commands");
+        let advertised: BTreeSet<String> = listed
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .collect();
+        // Every surface that talks about commands must agree with the menu — the menu offered 4
+        // while `/help` advertised 7 before #512.
+        assert_eq!(menu, advertised, "the menu and /help disagree: {help}");
+        let builtins: BTreeSet<String> = interactive_builtins()
+            .map(|name| format!("/{name}"))
+            .collect();
+        assert_eq!(
+            menu, builtins,
+            "the menu and the interception table disagree"
         );
     }
 }
