@@ -1296,7 +1296,7 @@ impl<B: Backend> TuiUi<B> {
         // (e.g. a path source), the full match set behaves exactly as before.
         let prefixed: Vec<String> = ms
             .iter()
-            .filter(|candidate| candidate.starts_with(&token))
+            .filter(|candidate| candidate.starts_with(token))
             .cloned()
             .collect();
         let ms = if prefixed.is_empty() { ms } else { prefixed };
