@@ -1885,7 +1885,12 @@ mod tests {
         )
         .expect("config blob");
         let corrupt = blobs.join(blob_name(&weights_digest).expect("weights digest"));
-        std::fs::write(&corrupt, b"tampered").expect("corrupt blob");
+        // SAME SIZE, different bytes: the refusal must come from the SHA-256 check, not the size.
+        std::fs::write(&corrupt, b"weightz").expect("corrupt blob");
+        assert_eq!(
+            std::fs::metadata(&corrupt).expect("corrupt metadata").len(),
+            weights.len() as u64
+        );
         let manifest = json!({
             "schemaVersion": 2,
             "config": {"digest": config_digest, "size": config.len()},
