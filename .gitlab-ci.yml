@@ -2436,7 +2436,7 @@ build:
         exit 1
       }
       echo "build: fetching python runtime $PY_URL"
-      curl -fsSL --retry 3 --retry-delay 2 -o python-runtime.tar.gz "$PY_URL"
+      curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
       echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -
       echo "build: python runtime $(wc -c <python-runtime.tar.gz) bytes, sha256 verified"
     - bash ops/release.sh --out dist --sage-gui sage-gui --require-sage-bundle --hunch hunch.pyz --python-runtime python-runtime.tar.gz
