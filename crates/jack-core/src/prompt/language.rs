@@ -1,9 +1,9 @@
 //! **P-14 — `# Language`.**
 //!
-//! Present **only when a non-default response language is configured** (P-14). Jack's default is
-//! English, and English is the model's own default, so a "default" (or unset) language renders
-//! **nothing** — announcing "respond in English" would be a no-op line at best and a cache-churning
-//! one at worst.
+//! **Always present**, including at the default. The anchor is one short line naming the session's
+//! response language — the configured language, or **English** at the default — so the language is
+//! **stated, not assumed**. A model's own language prior is not guaranteed to match the harness's
+//! default, and an unanchored session can drift into that prior (#515).
 //!
 //! The **heading `# Language` is load-bearing** (a model keys off it; `docs/HARNESS_AGENT_PROMPTS.md`
 //! §2.12 pins it). The body is Jack's own prose carrying the same instruction; per the register's §1
@@ -14,18 +14,19 @@
 
 use super::Facts;
 
-/// Render the language section, or empty when the default language is in force.
+/// The response language named when no non-default language is configured.
+const DEFAULT_LANGUAGE: &str = "English";
+
+/// Render the always-on, one-line language anchor (#515).
 #[must_use]
 pub fn render(f: &Facts) -> String {
-    let language = f.language.trim();
-    if language.is_empty() {
-        return String::new();
-    }
-    format!(
-        "# Language\n\nRespond in {language}. Use {language} for explanations, comments, and \
-         everything you say to the user. Keep technical terms and code identifiers in their \
-         original form."
-    )
+    let configured = f.language.trim();
+    let language = if configured.is_empty() {
+        DEFAULT_LANGUAGE
+    } else {
+        configured
+    };
+    format!("# Language\n\nRespond in {language}.")
 }
 
 #[cfg(test)]
@@ -34,24 +35,29 @@ mod tests {
     use crate::prompt::Facts;
 
     #[test]
-    fn absent_at_the_default_language() {
-        assert_eq!(render(&Facts::default()), "");
+    fn the_anchor_is_always_present_and_names_english_at_the_default() {
+        assert_eq!(
+            render(&Facts::default()),
+            "# Language\n\nRespond in English."
+        );
         let blank = Facts {
             language: "   ".into(),
             ..Default::default()
         };
-        assert_eq!(render(&blank), "");
+        assert_eq!(render(&blank), "# Language\n\nRespond in English.");
     }
 
     #[test]
-    fn present_and_names_the_language_when_configured() {
+    fn the_anchor_names_a_configured_language() {
         let facts = Facts {
             language: "French".into(),
             ..Default::default()
         };
         let got = render(&facts);
+        assert_eq!(
+            got, "# Language\n\nRespond in French.",
+            "the anchor names the configured language: {got}"
+        );
         assert!(got.starts_with("# Language\n"), "heading is pinned: {got}");
-        assert!(got.contains("Respond in French."));
-        assert!(got.contains("technical terms and code identifiers"));
     }
 }
