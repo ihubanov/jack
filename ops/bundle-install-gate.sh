@@ -287,13 +287,29 @@ CHK
     # requires -x on it). `omit` removes exactly ONE shipped piece, so a refusal is attributable
     # to that omission rather than to a broken fixture.
     make_shipped_artifact() {
-        local d="$1" omit="${2:-}" m
+        local d="$1" omit="${2:-}" m pysha
         mkdir -p "$d/ops"
         cp "$SELF_ROOT/install.sh" "$d/install.sh"
         cp "$SELF_ROOT/bundle.lock" "$d/bundle.lock"
         cp "$SELF_ROOT/ops/bundle-pin-check.sh" "$d/ops/bundle-pin-check.sh"
         cp "$SELF_ROOT/ops/bundle-health-check.sh" "$d/ops/bundle-health-check.sh"
         for m in jack sage-gui hunch.pyz; do printf 'fixture-member\n' > "$d/$m"; done
+        # #516: the SHIPPED lock names the judge's interpreter, so a COMPLETE bundle must carry
+        # `python-runtime.tar.gz` with the pinned digest. Build a tiny stand-in with the real
+        # member layout (`python/bin/python3`) and pin ITS digest into this fixture's lock, so the
+        # preflight and extraction are exercised for real without shipping 68 MB into a self-test.
+        mkdir -p "$d/.pyfix/python/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$d/.pyfix/python/bin/python3"
+        chmod 0755 "$d/.pyfix/python/bin/python3"
+        tar -czf "$d/python-runtime.tar.gz" -C "$d/.pyfix" python
+        rm -rf "$d/.pyfix"
+        if command -v sha256sum >/dev/null 2>&1; then
+            pysha="$(sha256sum "$d/python-runtime.tar.gz" | cut -d' ' -f1)"
+        else
+            pysha="$(shasum -a 256 "$d/python-runtime.tar.gz" | cut -d' ' -f1)"
+        fi
+        sed "s/^PYTHON_RUNTIME_SHA256=.*/PYTHON_RUNTIME_SHA256=$pysha/" \
+            "$d/bundle.lock" > "$d/bundle.lock.new" && mv "$d/bundle.lock.new" "$d/bundle.lock"
         chmod +x "$d/jack" "$d/sage-gui"
         [ -n "$omit" ] && rm -f "$d/$omit"
         return 0
