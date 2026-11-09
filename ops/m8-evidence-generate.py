@@ -67,7 +67,9 @@ and proves `--check` catches it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import os
 import pathlib
 import re
@@ -1034,6 +1036,59 @@ def self_test() -> int:
                 ok("tag path compares 2 git + 3 artifact keys (none dropped)")
             else:
                 bad(f"tag key set changed: git={GIT_AXES}, artifact={ART_AXES}")
+
+            # #431 — MAIN()'S TAG DISPATCH, not only its destination. Every arm above calls
+            # `check_tag()` directly, so the branch in `main()` that SELECTS it (`kind == "tag" and
+            # --only artifact|both`) had no test, and the first real tag would be its first
+            # execution. Drive the real `main()` against this same tree twice, swapping only the
+            # simulated CI environment: a tag MUST take the tag path (five keys), a branch MUST NOT
+            # (the staleness job derives zero artifact keys there). No tag is created outside this
+            # throwaway repo.
+            evpath = td / EVIDENCE
+            evpath.parent.mkdir(parents=True, exist_ok=True)
+            evpath.write_text(good_tag)
+            saved_argv = sys.argv
+            saved_file = globals().get("__file__")
+            try:
+                # `main()` derives `root` from `__file__`; point it at this throwaway tree.
+                globals()["__file__"] = str(td / "ops" / "m8-evidence-generate.py")
+
+                def drive(env_extra: dict[str, str]) -> tuple[int, str]:
+                    for k in (
+                        "CI_COMMIT_TAG", "CI_COMMIT_BRANCH", "CI_DEFAULT_BRANCH",
+                        "CI", "CI_PIPELINE_SOURCE",
+                    ):
+                        os.environ.pop(k, None)
+                    os.environ.update(CI="true", CI_COMMIT_SHA=tag_commit, **env_extra)
+                    sys.argv = ["m8-evidence-generate.py", "--check", "--only", "artifact"]
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = main()
+                    return rc, out.getvalue() + err.getvalue()
+
+                rc_tag, out_tag = drive({"CI_COMMIT_TAG": "v9.9.9"})
+                if rc_tag == 0 and want_counts in out_tag:
+                    ok("main() dispatch: a simulated tag takes the TAG path (5 keys compared)")
+                else:
+                    bad(
+                        f"main() dispatch: simulated tag did not reach the tag path — "
+                        f"exit {rc_tag}, out {out_tag!r}"
+                    )
+
+                rc_br, out_br = drive({"CI_COMMIT_BRANCH": "feat", "CI_DEFAULT_BRANCH": "main"})
+                if want_counts not in out_br and "N/A — 0 key(s) compared" in out_br:
+                    ok("main() dispatch: a branch does NOT take the tag path")
+                else:
+                    bad(
+                        f"main() off-tag: a branch took the tag path or wrong line — "
+                        f"exit {rc_br}, out {out_br!r}"
+                    )
+            finally:
+                sys.argv = saved_argv
+                if saved_file is None:
+                    globals().pop("__file__", None)
+                else:
+                    globals()["__file__"] = saved_file
         finally:
             os.environ.clear()
             os.environ.update(saved_tag)
