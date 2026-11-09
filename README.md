@@ -76,6 +76,21 @@ one from an artifact you built or downloaded yourself. Windows support covers bu
 only for now — supply an OpenAI-compatible model endpoint. The bundled judge is not in the macOS
 or Windows artifact yet.
 
+**First run: trust the workspace once.** A session starts only in a directory recorded as trusted.
+On an interactive terminal the first `jack` run in an untrusted directory asks — default **no**;
+without a terminal (or under `-p`) it does not ask, it refuses, naming the directory and the fix.
+To record the current directory as trusted and exit:
+
+```bash
+cd <your-project> && jack --trust-workspace
+```
+
+The record lives in Jack's config home — `$HOME/.jack/trusted-workspaces.json` by default — so a
+fresh `HOME` starts with an empty list, and every directory an isolated install runs a first turn
+in needs this line first. It is a **trust decision about that directory** (Jack can read, edit and
+execute files there): make it deliberately, per workspace, and do not add it to a shell profile or
+an install script that would trust every future directory without review.
+
 ## Security
 
 Command confinement is **opt-in and Linux-only**. `JACK_SANDBOX=1` (or `true`/`yes`/`on`) confines
