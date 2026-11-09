@@ -1,0 +1,18 @@
+# Provenance — sage — #523: a fresh node's first memory write is `403 principal_pending_review`
+
+The J1 run's first memory write was refused `HTTP 403 reason_code=principal_pending_review` with
+the remedy *"Approve the agent's enrollment and assign its role and named profile"*, and nothing
+had told the user. The diagnosis on the issue (note 27329, read-only) established that the pinned
+node answers a **newly** registered principal with **201** + `approval_required: true` /
+`status: "pending_review"`, and that the genesis-only companion bootstrap seeds an Active
+enrollment only on the serve that creates the chain. Jack had two defects: it read any 2xx as
+success, and it gated the bootstrap on `config.yaml` rather than the chain's genesis.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-09 | **A 201 register answer with `approval_required: true` or `status: "pending_review"` is `PendingReview`, never `Registered`.** `register_agent` reads the body before classifying. The already-observed 202 success, a repeat 409, the `403 root-not-agent` body, and any other refusal keep their existing classes. | Issue #523's J1 repro (the `principal_pending_review` 403 + its remedy line); the answer shape is the issue's read-only diagnosis note 27329. The parse rule is asserted directly (no node) by `crates/jack-sage/src/wire.rs` unit tests `a_201_pending_body_is_pending_review_not_registered` and `the_root_refusal_and_other_refusals_keep_their_classes`, plus the scripted-mock test `register_agent_reads_the_201_pending_body_as_pending_review`. **A live 201 body from the pinned node is UNMEASURED here.** | `docs/spec/sage/sage-client.md` §3 | — |
+| 2026-11-09 | **`enroll` surfaces the pending posture once, plainly**, naming `principal_pending_review` and the approval + role/profile remedy. It is NOT swallowed by the startup-grace arm on a node this install did not initialize; during our OWN freshly-seeded node's pre-activation wait the grace line is used instead (approval would be the wrong remedy). Registered stays silent. | The rule is a pure function, asserted by `crates/jack-cli/src/sage.rs` test `a_pending_enrollment_is_surfaced_and_grace_never_swallows_it_on_a_foreign_node` (one warning line; grace substitution; registered silent). **The printed line on a live node is UNMEASURED.** | `docs/spec/sage/sage-client.md` §3 | — |
+| 2026-11-09 | **The companion genesis bootstrap follows the node's GENESIS, not `config.yaml`.** `config.yaml` can be written by an installer (or prepared as an input) before the chain exists; SAGE creates the chain and consumes `SAGE_VENDORED_AGENT_*` only while `data/cometbft/config/genesis.json` is absent. The bootstrap is sent on that serve, whichever path wrote `config.yaml`; once a genesis exists it is never re-sent, and a pre-#335 legacy home is still left alone. No auto-approve is added: this is the node's supported genesis path. | The diagnosis note 27329 (genesis-only seed; `config.yaml` written after genesis on a Jack-made chain); the decision is asserted directly (no node) by `crates/jack-cli/src/sage_node.rs` test `the_bootstrap_follows_the_genesis_not_the_config_file` (prepared `config.yaml` without genesis → env present; genesis present → env absent; legacy home → env absent). **End to end on a real installer-prepared home is UNMEASURED**: no live node was launched, so "the companion becomes Active and the first write commits" is still the operator's run to witness. | `docs/spec/sage/sage-setup.md` §2.2 | — |
+
+The first-wire-write path is unchanged and was re-read for reference only: turn-end
+`commit_staged` → `POST /v1/memory/submit`.

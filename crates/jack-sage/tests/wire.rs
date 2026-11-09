@@ -723,6 +723,27 @@ fn register_agent_accepts_the_observed_202_and_a_repeat_409() {
     }
 }
 
+/// #523: the pinned node answers a NEWLY registered principal with **201 Created** and
+/// `{"status":"pending_review","approval_required":true}`. That is not admission: it must parse
+/// to `PendingReview` so `enroll` can state the approval remedy instead of staying silent.
+#[test]
+fn register_agent_reads_the_201_pending_body_as_pending_review() {
+    let body = r#"{"status":"pending_review","approval_required":true,"agent_id":"1adbefc9","message":"awaiting approval"}"#;
+    let endpoint = spawn_mock(vec![Route {
+        path: "/v1/agent/register",
+        status: 201,
+        body,
+    }]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    assert_eq!(
+        t.register_agent("jack", None).unwrap(),
+        Enrollment::PendingReview {
+            detail: body.to_string()
+        },
+        "a 201 pending body must NOT read as Registered"
+    );
+}
+
 /// #322: the node's refusal for its genesis admin is its OWN classified outcome, not a generic
 /// rejection — the remedy is identity separation, not a retry.
 #[test]
