@@ -990,6 +990,45 @@ def self_test() -> int:
             else:
                 bad(f"planted git-axis drift on a tag: exit {code_g2}, line {line_g2!r}")
 
+            # Planted `artifact_source_sha` mismatch: `$CI_COMMIT_SHA` must be the commit the tag ref
+            # resolves to. A different observed source REDs and the remedy must NAME this key — the
+            # key-set assertion below proves only that three keys are compared, never that the
+            # comparison found a disagreement (the same vacuity class the gate exists to catch).
+            code_src, line_src, rem_src = check_tag(
+                td, "complete", "v9.9.9", "f" * 40, good_tag
+            )
+            if (
+                code_src == 1 and line_src.startswith("MISMATCH —") and want_counts in line_src
+                and rem_src and "artifact_source_sha: expected" in rem_src
+            ):
+                ok(f"simulated tag, planted artifact_source_sha mismatch: RED — {line_src}")
+            else:
+                bad(
+                    f"planted artifact_source_sha mismatch: exit {code_src}, "
+                    f"line {line_src!r}, rem {rem_src!r}"
+                )
+
+            # Planted `gate_runner_sha` mismatch: the second GIT axis. `gate_sha` still agrees, so
+            # this proves the runner key is compared on its OWN — a length/count assertion would
+            # pass with the key silently dropped, and the remedy must name it.
+            drifted_runner = good_tag.replace(
+                f"gate_runner_sha: {gvals['gate_runner_sha']}",
+                "gate_runner_sha: " + "e" * 40,
+            )
+            code_r, line_r, rem_r = check_tag(
+                td, "complete", "v9.9.9", tag_commit, drifted_runner
+            )
+            if (
+                code_r == 1 and line_r.startswith("DRIFT —") and want_counts in line_r
+                and rem_r and "gate_runner_sha: expected" in rem_r
+            ):
+                ok(f"simulated tag, planted gate_runner_sha mismatch: RED — {line_r}")
+            else:
+                bad(
+                    f"planted gate_runner_sha mismatch: exit {code_r}, "
+                    f"line {line_r!r}, rem {rem_r!r}"
+                )
+
             # The key SET is the contract: three artifact keys + two git keys, never fewer.
             if len(ART_AXES) == 3 and len(GIT_AXES) == 2:
                 ok("tag path compares 2 git + 3 artifact keys (none dropped)")
