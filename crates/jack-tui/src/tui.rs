@@ -908,6 +908,11 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
+    /// #513: whether the key reader is live. `false` from [`TuiUi::new_starting`] until the
+    /// interactive launch spawns its reader, so a composer that cannot yet accept keys paints
+    /// inert (muted prompt, a `starting…` status hint) instead of looking ready. Defaults to
+    /// `true` for [`TuiUi::new`] — the scripted/test seam never has a startup window to show.
+    input_live: Mutex<bool>,
     /// The information header (#190): `jack · <model> · ~/cwd · branch ✱`. Set once at session
     /// start by the runner ([`TuiUi::set_header`]) — the only code that knows the model and cwd.
     header: Mutex<String>,
@@ -1076,8 +1081,21 @@ impl<B: Backend> TuiUi<B> {
     /// fragment is gone before it can be read as content.
     pub const ERASE_CADENCE: Duration = Duration::from_secs(1);
 
-    /// A renderer drawing to `backend`.
+    /// A renderer drawing to `backend`, with the composer live from its first frame.
     pub fn new(backend: B) -> Self {
+        Self::build(backend, true)
+    }
+
+    /// #513: a renderer whose composer starts INERT. The interactive launch calls this (via
+    /// [`TuiUi::crossterm`]) because its SAGE/hunch/tool setup runs before the key reader is
+    /// spawned; until [`TuiUi::set_input_live`] is called with `true` the frame must not look
+    /// ready to type into. A scripted/test renderer uses [`TuiUi::new`], which has no startup
+    /// window.
+    pub fn new_starting(backend: B) -> Self {
+        Self::build(backend, false)
+    }
+
+    fn build(backend: B, input_live: bool) -> Self {
         let mut terminal = Terminal::new(backend).expect("terminal init");
         // Erase before the first write (#132): ratatui's first `draw` diffs against a default
         // buffer and skips blank cells, so any content already on the primary screen (the shell
@@ -1142,6 +1160,7 @@ impl<B: Backend> TuiUi<B> {
             pending_model: Mutex::new(None),
             model_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
+            input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
             markdown_cache: Mutex::new(MarkdownCache::default()),
@@ -1207,6 +1226,21 @@ impl<B: Backend> TuiUi<B> {
         // completion dropdown is recomputed from the new text in one place for all of them.
         self.refresh_slash_menu();
         self.draw();
+    }
+
+    /// #513: mark whether the key reader is live and repaint. While `false` the composer paints
+    /// inert (muted `❯`, a `starting…` status hint) so the operator is told the screen cannot yet
+    /// take input; the interactive launch calls `set_input_live(true)` once the reader is spawned.
+    pub fn set_input_live(&self, live: bool) {
+        *self.input_live.lock().unwrap() = live;
+        self.draw();
+    }
+
+    /// #513: whether the key reader is live (the last value passed to
+    /// [`TuiUi::set_input_live`], or the constructor's choice).
+    #[must_use]
+    pub fn input_live(&self) -> bool {
+        *self.input_live.lock().unwrap()
     }
 
     /// Set the composer's permission-mode indicator and redraw (**T-40**). The interactive key
@@ -3964,6 +3998,9 @@ impl<B: Backend> TuiUi<B> {
         let model_picker = self.pending_model.lock().unwrap().clone();
         let model_selected = *self.model_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
+        // #513: until the key reader is live the composer is inert — neither the prompt nor the
+        // idle key hints may claim the screen is ready to type into.
+        let input_live = *self.input_live.lock().unwrap();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
         // #472: a frame painted FOR a child update keeps the diff and does NOT erase. An idle lead
         // is idle for the whole life of its children, so the `working.is_none()` test below was
@@ -4494,7 +4531,15 @@ impl<B: Backend> TuiUi<B> {
             // signals it by changing colour. The chevron GLYPH stays `❯` — the M5 liveness needle
             // and the #132 prompt assertions read it — so the mode is carried by colour alone;
             // there are no side borders to recolour (#173: selectable content is never boxed).
-            let prompt_color = composer_prompt_color(&composer, &theme);
+            //
+            // #513: before the key reader is live the prompt is muted to the hint colour. The
+            // glyph stays `❯` (the M5 liveness needle and the #132 prompt assertions read it);
+            // only the colour says "not yet live", joined by the `starting…` status hint below.
+            let prompt_color = if input_live {
+                composer_prompt_color(&composer, &theme)
+            } else {
+                theme.resolve(Token::Hint)
+            };
             let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
             for (i, l) in c_lines.iter().enumerate() {
                 let lead = if i == 0 {
@@ -4642,6 +4687,10 @@ impl<B: Backend> TuiUi<B> {
                             .with_tool_running(tool_running)
                             .with_waiting(self.waiting_on())
                     }
+                    // #513: before the key reader is live the idle row says so. The key hints
+                    // would advertise bindings the tty cannot deliver yet, which is exactly the
+                    // "screen looks ready" defect: the operator types and nothing echoes.
+                    None if !input_live => Row::starting(),
                     None => {
                         let tasks = self.task_count();
                         let keymap = self.keymap.lock().unwrap();
@@ -4853,8 +4902,12 @@ impl TuiUi<CrosstermBackend<SharedWriter>> {
     /// Attach to the real terminal via the crossterm backend.
     pub fn crossterm() -> std::io::Result<Self> {
         let writer = SharedWriter::new(std::io::stdout());
-        // The initial frame inside `new` paints before the deferral handle exists; attach it after.
-        let mut ui = Self::new(CrosstermBackend::new(writer.clone()));
+        // #513: the FIRST frame paints before the launch has spawned its key reader, so it must
+        // not advertise a composer that cannot yet accept keys. `new_starting` draws the inert
+        // state; the launch clears it with `set_input_live(true)` once the reader is running.
+        // The initial frame inside the constructor paints before the deferral handle exists;
+        // attach it after.
+        let mut ui = Self::new_starting(CrosstermBackend::new(writer.clone()));
         ui.idle_erase = Some(writer);
         // #478: a real terminal now pays for every frame it is handed, so hold streamed deltas to
         // ~60 fps. A `TestBackend` keeps `None` and paints every event.
@@ -6533,6 +6586,73 @@ mod tests {
     fn witness(line: &str) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// #513: the FIRST frame on the real terminal paints before the launch has spawned its key
+    /// reader (the SAGE/hunch/tool setup runs in between). It must render the composer INERT with
+    /// a `starting…` status hint, not the live key hints — otherwise the screen looks ready while
+    /// every keystroke sits in the tty buffer. The same frame, once the reader is live, must carry
+    /// the idle hints again. Both assertions read the drawn `TestBackend` buffer, so they witness
+    /// what an operator would see rather than a private flag.
+    #[test]
+    fn composer_paints_starting_until_the_key_reader_is_live() {
+        let ui = TuiUi::new_starting(TestBackend::new(80, 24));
+        assert!(!ui.input_live(), "a starting renderer must begin inert");
+
+        let inert = frame(&ui);
+        witness(&format!(
+            "#513 inert status row: {:?}",
+            inert.lines().last().unwrap_or("")
+        ));
+        assert!(
+            inert.contains("starting\u{2026}"),
+            "the inert frame must say `starting…`:\n{inert}"
+        );
+        assert!(
+            !inert.contains("\u{2191}\u{2193} scroll"),
+            "the inert frame must NOT advertise live key bindings:\n{inert}"
+        );
+
+        // The launch calls this once `spawn_key_reader` has started owning the tty.
+        ui.set_input_live(true);
+        assert!(ui.input_live(), "the reader is live after the clear");
+
+        let live = frame(&ui);
+        witness(&format!(
+            "#513 live status row: {:?}",
+            live.lines().last().unwrap_or("")
+        ));
+        assert!(
+            !live.contains("starting\u{2026}"),
+            "the `starting…` hint must clear when input goes live:\n{live}"
+        );
+        assert!(
+            live.contains("\u{2191}\u{2193} scroll"),
+            "the live frame must draw the idle key hints:\n{live}"
+        );
+    }
+
+    /// #513: the state is a toggle, not a one-way constructor option — `set_input_live(false)`
+    /// repaints the inert composer. This is the round trip the transition relies on: the launch
+    /// clears the state, and a test (or a future restart path) can set it again.
+    #[test]
+    fn set_input_live_repaints_both_states() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        assert!(ui.input_live(), "an ordinary renderer is live from `new`");
+
+        ui.set_input_live(false);
+        let inert = frame(&ui);
+        assert!(
+            inert.contains("starting\u{2026}") && !inert.contains("\u{2191}\u{2193} scroll"),
+            "setting input inert must repaint the starting state:\n{inert}"
+        );
+
+        ui.set_input_live(true);
+        let live = frame(&ui);
+        assert!(
+            live.contains("\u{2191}\u{2193} scroll") && !live.contains("starting\u{2026}"),
+            "setting input live must restore the idle hints:\n{live}"
+        );
     }
 
     /// #395: a transcript row that SHRINKS between frames must not leave the tail of the longer

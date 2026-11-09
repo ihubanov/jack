@@ -1557,6 +1557,10 @@ pub async fn run_interactive(
         move || background_list_ui.toggle_background_tasks(),
         move || background_list_query.background_list_open(),
     );
+    // #513: the reader thread now owns the tty. Everything from the first paint to here — the
+    // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
+    // inert; clear that state so the screen stops saying `starting…` the instant keys are read.
+    ui.set_input_live(true);
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
