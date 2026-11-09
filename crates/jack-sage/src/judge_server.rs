@@ -16,7 +16,11 @@
 //! * the first-run provisioning calls (`/v1/dashboard/embeddings/{install-ollama,start-ollama}`),
 //!   issued against the node Jack started, so the managed runtime exists before the gate needs it;
 //! * the **verification**, read from the node's OWN report (`/v1/dashboard/health` →
-//!   `memory_gate.enabled`, see [`gate_report`]) rather than from a model probe or an assumption.
+//!   `memory_gate.enabled`, see [`gate_report`]) rather than from a model probe or an assumption;
+//! * the first-start **model seed** (#522): when a local Ollama store already holds the pinned
+//!   judge manifest and its blobs, [`seed_judge_model_store`] places them in THIS install's store
+//!   (hardlink on one filesystem, verified copy otherwise) before the node's first boot, so
+//!   `EnsureJudgeModel` does not start a redundant 833 MB download that a turn's end can cancel.
 //!
 //! The gate's decision behaviour is SAGE's own: accept, hold for review, or reject. There is no
 //! intervening shim: a held memory is surfaced by the review/recall path; a rejected one is
@@ -24,6 +28,8 @@
 //! task reaches the judge) and lifecycle observations are filtered before write; an operator can
 //! still disable it per device with `JACK_SAGE_MEMORY_GATE=off`.
 
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -52,6 +58,32 @@ pub const GATE_ACTIVE_ENV: &str = "JACK_SAGE_GATE_ACTIVE";
 /// The model name that selects SAGE's pinned local judge. SAGE reads this env name at boot
 /// (`cmd/sage-gui/local_judge.go`); Jack only supplies it.
 pub const JUDGE_MODEL: &str = "sage-memory-judge:v17b";
+
+/// The directory, under the SAGE home, SAGE's managed Ollama serves models from
+/// (`OLLAMA_MODELS`).
+///
+/// The shipped install leaves exactly this layout on disk:
+/// `manifests/<registry>/<namespace>/<name>/<tag>` for tags and `blobs/sha256-<digest>` for the
+/// content-addressed blobs a manifest references. It is this install's OWN store (#509): seeding
+/// writes here and nowhere else, and never repoints `OLLAMA_MODELS` at another instance's store.
+pub const MANAGED_MODEL_DIR: &str = "ollama-models";
+
+/// The manifest tree inside a model store.
+const MANIFESTS_DIR: &str = "manifests";
+
+/// The content-addressed blob tree inside a model store.
+const BLOBS_DIR: &str = "blobs";
+
+/// Ollama's default registry for a bare `name:tag` (`sage-memory-judge:v17b`).
+const DEFAULT_REGISTRY: &str = "registry.ollama.ai";
+
+/// Ollama's default namespace for a bare `name:tag`.
+const DEFAULT_NAMESPACE: &str = "library";
+
+/// How deep the source-manifest scan walks. A store lays a manifest out as
+/// `manifests/<registry>/<namespace>/<name>/<tag>`; only the pinned `<name>/<tag>` tail is fixed,
+/// because the registry/namespace prefix is the runtime's.
+const MANIFEST_SCAN_DEPTH: usize = 8;
 
 /// Jack's GPU-first derivative of [`JUDGE_MODEL`] (#505).
 ///
@@ -767,6 +799,359 @@ pub fn ollama_status(body: &Value) -> OllamaStatus {
     }
 }
 
+/// What [`seed_judge_model_store`] found or did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeSeed {
+    /// The pinned manifest and every blob it references are already in this install's store.
+    Present,
+    /// The pinned entry was placed from `source`; `linked` blobs were hardlinked, `copied` copied.
+    Seeded {
+        /// The source store the entry was placed from.
+        source: PathBuf,
+        /// Blobs hardlinked into this install's store.
+        linked: usize,
+        /// Blobs copied into this install's store (the cross-filesystem fallback).
+        copied: usize,
+    },
+    /// No local source store held the pinned manifest.
+    NoSource,
+    /// A source held the manifest but its blobs were missing, truncated or failed their digest, so
+    /// nothing from that source was linked. SAGE's own download remains the fallback.
+    Unusable {
+        /// The source store that could not be used.
+        source: PathBuf,
+        /// What failed in that source (missing/truncated blob, digest mismatch).
+        reason: String,
+    },
+}
+
+/// One content-addressed blob a model manifest references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlobRef {
+    digest: String,
+    size: u64,
+}
+
+/// How one blob got into the install store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobAction {
+    Kept,
+    Linked,
+    Copied,
+}
+
+/// This install's managed-Ollama model store (`<SAGE_HOME>/ollama-models`).
+#[must_use]
+pub fn judge_model_store(home: &Path) -> PathBuf {
+    home.join(MANAGED_MODEL_DIR)
+}
+
+/// Seed the pinned judge model into THIS install's managed-Ollama store before the node's first
+/// boot (#522).
+///
+/// SAGE's `EnsureJudgeModel` runs at node boot and, when the pinned tag is absent from the managed
+/// store, starts a network pull. On a fresh install that pull is redundant when any local store
+/// already holds the same content-addressed blobs — and it never finishes inside one turn, so a
+/// shutdown cancels it and the judge is lost. This places the pinned entry locally first.
+///
+/// * `Present`: the canonical manifest and every referenced blob (by declared size) are already
+///   in this install's store; nothing is read from a source and nothing is written.
+/// * Otherwise each `source` is tried in order. The first whose manifest and blobs are all
+///   complete AND whose blobs pass their SHA-256 check is used: blobs are written before the
+///   manifest (a reader never sees a manifest pointing at a missing blob), and a source blob
+///   whose digest does not match its name is never linked or copied.
+/// * Hardlink is attempted first (one filesystem, no second 833 MB copy); a cross-filesystem or
+///   otherwise refused link falls back to a copy whose size is re-checked.
+///
+/// Only the pinned `model` entry is written. Source stores are READ ONLY: nothing under them is
+/// created, modified or deleted (a hardlink adds a name in the install store, not content).
+#[must_use]
+pub fn seed_judge_model_store(install_home: &Path, sources: &[PathBuf], model: &str) -> JudgeSeed {
+    let store = judge_model_store(install_home);
+    if store_entry_complete(&store, model) {
+        return JudgeSeed::Present;
+    }
+    let mut unusable: Option<(PathBuf, String)> = None;
+    for source in sources {
+        if source == &store {
+            continue;
+        }
+        let Some(manifest) = source_manifest(source, model) else {
+            continue;
+        };
+        match seed_from_source(source, &manifest, &store, model) {
+            Ok((linked, copied)) => {
+                return JudgeSeed::Seeded {
+                    source: source.clone(),
+                    linked,
+                    copied,
+                }
+            }
+            Err(reason) => unusable = Some((source.clone(), reason)),
+        }
+    }
+    match unusable {
+        Some((source, reason)) => JudgeSeed::Unusable { source, reason },
+        None => JudgeSeed::NoSource,
+    }
+}
+
+/// The canonical on-disk manifest path for `model` inside `store`.
+fn manifest_path(store: &Path, model: &str) -> Option<PathBuf> {
+    let (name, tag) = model.split_once(':')?;
+    let (name, tag) = (name.trim(), tag.trim());
+    if name.is_empty() || tag.is_empty() {
+        return None;
+    }
+    Some(
+        store
+            .join(MANIFESTS_DIR)
+            .join(DEFAULT_REGISTRY)
+            .join(DEFAULT_NAMESPACE)
+            .join(name)
+            .join(tag),
+    )
+}
+
+/// The blob file name for a `sha256:<hex>` digest (`sha256-<hex>`).
+fn blob_name(digest: &str) -> Option<String> {
+    let (algo, hex) = digest.split_once(':')?;
+    if algo != "sha256" || hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("sha256-{hex}"))
+}
+
+/// The blob path for a digest inside `store`.
+fn blob_path(store: &Path, digest: &str) -> Option<PathBuf> {
+    blob_name(digest).map(|name| store.join(BLOBS_DIR).join(name))
+}
+
+/// The blobs a manifest references: its config plus every layer.
+fn parse_manifest(bytes: &[u8]) -> Result<Vec<BlobRef>, String> {
+    let doc: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("manifest is not JSON: {e}"))?;
+    let mut refs: Vec<BlobRef> = Vec::new();
+    let mut push = |entry: &Value| -> Result<(), String> {
+        let digest = entry
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a manifest entry has no digest".to_string())?;
+        if blob_name(digest).is_none() {
+            return Err(format!("unsupported blob digest {digest}"));
+        }
+        let size = entry
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("blob {digest} has no size"))?;
+        refs.push(BlobRef {
+            digest: digest.to_string(),
+            size,
+        });
+        Ok(())
+    };
+    if let Some(config) = doc.get("config") {
+        push(config)?;
+    }
+    if let Some(layers) = doc.get("layers").and_then(Value::as_array) {
+        for layer in layers {
+            push(layer)?;
+        }
+    }
+    if refs.is_empty() {
+        return Err("the manifest references no blobs".to_string());
+    }
+    refs.sort_by(|a, b| a.digest.cmp(&b.digest));
+    refs.dedup_by(|a, b| a.digest == b.digest);
+    Ok(refs)
+}
+
+/// Whether `store` already holds the pinned entry: the canonical manifest parses and every blob it
+/// references exists with the declared size.
+///
+/// The size check is the cheap no-op witness. Blobs are content-addressed and written only after a
+/// digest check (below), so re-hashing an 833 MB blob on every start would buy nothing; a
+/// same-size corrupt file is still rejected by the digest check the next time the entry is seeded.
+fn store_entry_complete(store: &Path, model: &str) -> bool {
+    let Some(path) = manifest_path(store, model) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(refs) = parse_manifest(&bytes) else {
+        return false;
+    };
+    refs.iter().all(|blob| {
+        blob_path(store, &blob.digest)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| meta.is_file() && meta.len() == blob.size)
+    })
+}
+
+/// Find a manifest under `dir` whose path ends with `suffix` (`<name>/<tag>`).
+fn find_manifest(dir: &Path, suffix: &Path, depth: usize) -> Option<PathBuf> {
+    if depth > MANIFEST_SCAN_DEPTH {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_manifest(&path, suffix, depth + 1) {
+                return Some(found);
+            }
+        } else if path.ends_with(suffix) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The pinned model's manifest inside `store`, matched by its `<name>/<tag>` tail.
+fn source_manifest(store: &Path, model: &str) -> Option<PathBuf> {
+    let (name, tag) = model.split_once(':')?;
+    let (name, tag) = (name.trim(), tag.trim());
+    if name.is_empty() || tag.is_empty() {
+        return None;
+    }
+    find_manifest(&store.join(MANIFESTS_DIR), &Path::new(name).join(tag), 0)
+}
+
+/// Lowercase hex for a digest.
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// The SHA-256 of a file, streamed (an 833 MB blob must not be read into memory).
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        ctx.update(&buf[..read]);
+    }
+    Ok(hex_lower(ctx.finish().as_ref()))
+}
+
+/// A source blob that exists, has the declared size, and hashes to its digest.
+fn verified_source_blob(source: &Path, blob: &BlobRef) -> Result<PathBuf, String> {
+    let path = blob_path(source, &blob.digest)
+        .ok_or_else(|| format!("unsupported blob digest {}", blob.digest))?;
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("missing blob {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("blob {} is not a regular file", path.display()));
+    }
+    if meta.len() != blob.size {
+        return Err(format!(
+            "blob {} is {} bytes, the manifest declares {}",
+            path.display(),
+            meta.len(),
+            blob.size
+        ));
+    }
+    let actual = sha256_file(&path)?;
+    let expected = blob
+        .digest
+        .split_once(':')
+        .map(|(_, hex)| hex)
+        .unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "blob {} has sha256 {actual}, the manifest declares {expected}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Put one verified blob in the install store: kept when already complete, else hardlinked, else
+/// copied.
+fn place_blob(source: &Path, dest: &Path, blob: &BlobRef) -> Result<BlobAction, String> {
+    let src = verified_source_blob(source, blob)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::metadata(dest) {
+        if meta.is_file() && meta.len() == blob.size {
+            return Ok(BlobAction::Kept);
+        }
+        // A partial/truncated blob from an interrupted earlier seed: replace it.
+        std::fs::remove_file(dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
+    }
+    match std::fs::hard_link(&src, dest) {
+        Ok(()) => Ok(BlobAction::Linked),
+        Err(_) => {
+            std::fs::copy(&src, dest)
+                .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dest.display()))?;
+            let copied = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+            if copied != blob.size {
+                return Err(format!(
+                    "copy {} left {copied} of {} bytes",
+                    dest.display(),
+                    blob.size
+                ));
+            }
+            Ok(BlobAction::Copied)
+        }
+    }
+}
+
+/// Place the pinned entry (blobs, then the manifest last) from one source.
+fn seed_from_source(
+    source: &Path,
+    source_manifest: &Path,
+    store: &Path,
+    model: &str,
+) -> Result<(usize, usize), String> {
+    let bytes = std::fs::read(source_manifest)
+        .map_err(|e| format!("read {}: {e}", source_manifest.display()))?;
+    let refs = parse_manifest(&bytes)?;
+    let mut linked = 0usize;
+    let mut copied = 0usize;
+    for blob in &refs {
+        let dest = blob_path(store, &blob.digest)
+            .ok_or_else(|| format!("unsupported blob digest {}", blob.digest))?;
+        match place_blob(source, &dest, blob)? {
+            BlobAction::Kept => {}
+            BlobAction::Linked => linked += 1,
+            BlobAction::Copied => copied += 1,
+        }
+    }
+    // The manifest goes LAST and atomically, so a reader never sees a tag whose blobs are missing.
+    let dest_manifest =
+        manifest_path(store, model).ok_or_else(|| format!("{model} is not a name:tag"))?;
+    if let Some(parent) = dest_manifest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut staging = dest_manifest.clone().into_os_string();
+    staging.push(format!(".tmp-{}", std::process::id()));
+    let staging = PathBuf::from(staging);
+    std::fs::write(&staging, &bytes).map_err(|e| format!("write {}: {e}", staging.display()))?;
+    std::fs::rename(&staging, &dest_manifest).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        format!(
+            "rename {} -> {}: {e}",
+            staging.display(),
+            dest_manifest.display()
+        )
+    })?;
+    Ok((linked, copied))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,5 +1811,215 @@ mod tests {
         let error = ensure_gpu_judge_model(&url, Duration::from_secs(5))
             .expect_err("a 500 must not read as a created tag");
         assert!(error.contains("disk full"), "{error}");
+    }
+
+    // --- #522: seeding the pinned judge model into this install's store -------------------------
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SEED_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch_seed(tag: &str) -> PathBuf {
+        let n = NEXT_SEED_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jack522-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(bytes);
+        hex_lower(ctx.finish().as_ref())
+    }
+
+    /// Write a complete store entry for `model`, returning its manifest path. `note` makes the
+    /// bytes differ while the manifest stays valid.
+    fn write_store_entry(
+        store: &Path,
+        model: &str,
+        config: &[u8],
+        weights: &[u8],
+        note: Option<&str>,
+    ) -> PathBuf {
+        let config_digest = format!("sha256:{}", sha256_hex(config));
+        let weights_digest = format!("sha256:{}", sha256_hex(weights));
+        let blobs = store.join(BLOBS_DIR);
+        std::fs::create_dir_all(&blobs).expect("blobs dir");
+        std::fs::write(
+            blobs.join(blob_name(&config_digest).expect("config digest")),
+            config,
+        )
+        .expect("config blob");
+        std::fs::write(
+            blobs.join(blob_name(&weights_digest).expect("weights digest")),
+            weights,
+        )
+        .expect("weights blob");
+        let mut manifest = json!({
+            "schemaVersion": 2,
+            "config": {"digest": config_digest, "size": config.len()},
+            "layers": [{"digest": weights_digest, "size": weights.len()}],
+        });
+        if let Some(note) = note {
+            manifest["note"] = json!(note);
+        }
+        let path = manifest_path(store, model).expect("a name:tag");
+        std::fs::create_dir_all(path.parent().expect("manifest parent")).expect("manifest dir");
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("serialise")).expect("manifest");
+        path
+    }
+
+    /// Write a manifest that declares the real digest of `weights`, but put different bytes in the
+    /// blob file. Returns `(manifest, corrupt blob path)`.
+    fn write_corrupt_store_entry(store: &Path, model: &str) -> (PathBuf, PathBuf) {
+        let config = b"config";
+        let weights = b"weights";
+        let config_digest = format!("sha256:{}", sha256_hex(config));
+        let weights_digest = format!("sha256:{}", sha256_hex(weights));
+        let blobs = store.join(BLOBS_DIR);
+        std::fs::create_dir_all(&blobs).expect("blobs dir");
+        std::fs::write(
+            blobs.join(blob_name(&config_digest).expect("config digest")),
+            config,
+        )
+        .expect("config blob");
+        let corrupt = blobs.join(blob_name(&weights_digest).expect("weights digest"));
+        std::fs::write(&corrupt, b"tampered").expect("corrupt blob");
+        let manifest = json!({
+            "schemaVersion": 2,
+            "config": {"digest": config_digest, "size": config.len()},
+            "layers": [{"digest": weights_digest, "size": weights.len()}],
+        });
+        let path = manifest_path(store, model).expect("a name:tag");
+        std::fs::create_dir_all(path.parent().expect("manifest parent")).expect("manifest dir");
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("serialise")).expect("manifest");
+        (path, corrupt)
+    }
+
+    /// #522: a complete local source places the pinned entry (config + every layer) in this
+    /// install's store, and only that entry.
+    #[test]
+    fn a_complete_local_source_seeds_only_the_pinned_entry() {
+        let source = scratch_seed("source");
+        let home = scratch_seed("home");
+        let src_manifest = write_store_entry(&source, JUDGE_MODEL, b"config", b"weights", None);
+        // A different model in the same source must not be copied.
+        write_store_entry(&source, "other-model:v1", b"other-c", b"other-w", None);
+
+        let outcome = seed_judge_model_store(&home, std::slice::from_ref(&source), JUDGE_MODEL);
+        let store = judge_model_store(&home);
+        let (linked, copied) = match outcome {
+            JudgeSeed::Seeded {
+                source: from,
+                linked,
+                copied,
+            } => {
+                assert_eq!(from, source, "the outcome names the store it seeded from");
+                (linked, copied)
+            }
+            other => panic!("a complete source must seed, got {other:?}"),
+        };
+        assert_eq!(linked + copied, 2, "the config and the model layer");
+        // The scratch source and the install live on one filesystem, so the seed must LINK.
+        #[cfg(unix)]
+        assert_eq!(copied, 0, "one filesystem must hardlink, not copy");
+
+        let installed = manifest_path(&store, JUDGE_MODEL).expect("canonical manifest");
+        assert_eq!(
+            std::fs::read(&installed).expect("installed manifest"),
+            std::fs::read(&src_manifest).expect("source manifest"),
+            "the pinned manifest is placed byte-for-byte"
+        );
+        for bytes in [b"config".as_slice(), b"weights".as_slice()] {
+            let digest = format!("sha256:{}", sha256_hex(bytes));
+            let path = blob_path(&store, &digest).expect("blob path");
+            assert_eq!(std::fs::read(&path).expect("installed blob"), bytes);
+        }
+        assert!(
+            !manifest_path(&store, "other-model:v1")
+                .expect("canonical path")
+                .exists(),
+            "only the pinned entry is seeded"
+        );
+        assert!(
+            !std::fs::read(&src_manifest)
+                .expect("source manifest")
+                .is_empty(),
+            "the source store is left intact"
+        );
+        // A second start is a no-op.
+        assert_eq!(
+            seed_judge_model_store(&home, &[source], JUDGE_MODEL),
+            JudgeSeed::Present
+        );
+    }
+
+    /// #522: an already-complete install store is not touched, even when a different source exists.
+    #[test]
+    fn an_already_seeded_store_is_not_touched() {
+        let home = scratch_seed("present-home");
+        let store = judge_model_store(&home);
+        let seeded = write_store_entry(&store, JUDGE_MODEL, b"config", b"weights", None);
+        let before = std::fs::read(&seeded).expect("seeded manifest");
+
+        let source = scratch_seed("present-source");
+        write_store_entry(
+            &source,
+            JUDGE_MODEL,
+            b"different-config",
+            b"different-weights",
+            Some("a second store must not replace the first"),
+        );
+        assert_eq!(
+            seed_judge_model_store(&home, &[source], JUDGE_MODEL),
+            JudgeSeed::Present
+        );
+        assert_eq!(
+            std::fs::read(&seeded).expect("manifest after"),
+            before,
+            "a complete entry is a no-op"
+        );
+    }
+
+    /// #522: a source blob whose bytes do not hash to its name is NEVER linked or copied, and no
+    /// manifest is written (so the fallback is SAGE's own download, not a broken tag).
+    #[test]
+    fn a_corrupt_source_blob_is_never_linked() {
+        let source = scratch_seed("corrupt-source");
+        let home = scratch_seed("corrupt-home");
+        write_corrupt_store_entry(&source, JUDGE_MODEL);
+
+        let outcome = seed_judge_model_store(&home, &[source], JUDGE_MODEL);
+        let store = judge_model_store(&home);
+        assert!(
+            matches!(outcome, JudgeSeed::Unusable { .. }),
+            "a corrupt source is reported unusable, got {outcome:?}"
+        );
+        assert!(
+            !manifest_path(&store, JUDGE_MODEL)
+                .expect("canonical path")
+                .exists(),
+            "a manifest must never point at an unverified blob"
+        );
+        // The corrupt blob's destination is absent: it was never placed.
+        let digest = format!("sha256:{}", sha256_hex(b"weights"));
+        assert!(
+            !blob_path(&store, &digest).expect("blob path").exists(),
+            "a blob that fails its digest must not appear in this install's store"
+        );
+    }
+
+    /// #522: a source with no manifest for the pinned tag is `NoSource`, not an error.
+    #[test]
+    fn a_source_without_the_pinned_tag_is_no_source() {
+        let source = scratch_seed("absent-source");
+        write_store_entry(&source, "other-model:v1", b"config", b"weights", None);
+        let home = scratch_seed("absent-home");
+        assert_eq!(
+            seed_judge_model_store(&home, &[source], JUDGE_MODEL),
+            JudgeSeed::NoSource
+        );
+        assert!(!judge_model_store(&home).join(MANIFESTS_DIR).exists());
     }
 }

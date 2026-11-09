@@ -96,6 +96,36 @@ def asked(line):
     except FileNotFoundError:
         return False
 
+# #522: SAGE's `EnsureJudgeModel` pulls the pinned tag at node boot when its managed store lacks
+# it. This stand-in models that pull as a recorded line, so a test can assert the entry was
+# seeded into THIS install's store BEFORE the first boot. The check is the store layout contract:
+# manifests/registry.ollama.ai/library/sage-memory-judge/v17b plus every blob it names.
+def judge_model_present():
+    store = os.environ.get("JUDGE_TEST_MODEL_STORE", "")
+    if not store:
+        return True
+    manifest = os.path.join(store, "manifests", "registry.ollama.ai", "library",
+                            "sage-memory-judge", "v17b")
+    try:
+        with open(manifest) as f:
+            doc = json.load(f)
+        entries = [doc.get("config") or {}] + list(doc.get("layers") or [])
+        if not entries:
+            return False
+        for entry in entries:
+            digest = entry.get("digest", "")
+            if not digest.startswith("sha256:"):
+                return False
+            blob = os.path.join(store, "blobs", "sha256-" + digest.split(":", 1)[1])
+            if not os.path.isfile(blob) or os.path.getsize(blob) != entry.get("size", -1):
+                return False
+        return True
+    except Exception:
+        return False
+
+if not judge_model_present():
+    record("judge-download")
+
 def read_request(c):
     c.settimeout(2.0)
     data = b""
@@ -393,6 +423,13 @@ fn base_command(
         .env("JUDGE_TEST_ROUTES", routes)
         .env("JUDGE_TEST_NODE_ENV", env_record)
         .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
+        // #522: the stand-in records a `judge-download` at boot when THIS install's store lacks
+        // the pinned manifest/blobs — SAGE's own EnsureJudgeModel pull. A seeded first start must
+        // never produce that line.
+        .env(
+            "JUDGE_TEST_MODEL_STORE",
+            dir.join("sage").join("ollama-models"),
+        )
         // #509: SAGE's ownership record under THIS install's SAGE data root. The engine outlives a
         // node restart, so the stand-in writes the TEST process's pid (alive for the whole test),
         // never the node's — a node pid would read as dead after the judge restart.
@@ -1169,6 +1206,192 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     let _ = wait_child_exit(&mut jack, 8);
     signal(orphan_pid, libc::SIGKILL);
     let _ = orphan_reaper.join();
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- #522: the pinned judge model is seeded before the first boot ------------------------------
+
+const JUDGE_FAKE_CONFIG: &[u8] = b"fake judge config blob";
+const JUDGE_FAKE_CONFIG_SHA: &str =
+    "19b34153a39501dce904e626b91a0c819a120ca3ee38f0df6cb97c7c9a9bb3ed";
+const JUDGE_FAKE_MODEL: &[u8] = b"fake judge model blob";
+const JUDGE_FAKE_MODEL_SHA: &str =
+    "c61b7e4c753ae3b62357b22fe4a6081fcdbcdddabbd2db84ed294e17936f0abc";
+
+/// Write a complete pinned `sage-memory-judge:v17b` entry into an Ollama model store, following
+/// the shipped layout (`manifests/registry.ollama.ai/library/<name>/<tag>` + `blobs/sha256-<hex>`).
+/// `note` makes the manifest bytes differ while every referenced blob stays valid and identical.
+fn write_judge_store(store: &Path, note: Option<&str>) -> PathBuf {
+    let blobs = store.join("blobs");
+    std::fs::create_dir_all(&blobs).expect("blobs dir");
+    std::fs::write(
+        blobs.join(format!("sha256-{JUDGE_FAKE_CONFIG_SHA}")),
+        JUDGE_FAKE_CONFIG,
+    )
+    .expect("config blob");
+    std::fs::write(
+        blobs.join(format!("sha256-{JUDGE_FAKE_MODEL_SHA}")),
+        JUDGE_FAKE_MODEL,
+    )
+    .expect("model blob");
+    let mut manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {
+            "mediaType": "application/vnd.docker.container.image.v1+json",
+            "digest": format!("sha256:{JUDGE_FAKE_CONFIG_SHA}"),
+            "size": JUDGE_FAKE_CONFIG.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.ollama.image.model",
+            "digest": format!("sha256:{JUDGE_FAKE_MODEL_SHA}"),
+            "size": JUDGE_FAKE_MODEL.len(),
+        }],
+    });
+    if let Some(note) = note {
+        manifest["note"] = serde_json::json!(note);
+    }
+    let path = store
+        .join("manifests")
+        .join("registry.ollama.ai")
+        .join("library")
+        .join("sage-memory-judge")
+        .join("v17b");
+    std::fs::create_dir_all(path.parent().expect("manifest parent")).expect("manifest dir");
+    std::fs::write(&path, serde_json::to_vec(&manifest).expect("serialise")).expect("manifest");
+    path
+}
+
+/// #522: a fresh install with the pinned model in a local source store must place it in THIS
+/// install's managed store BEFORE the node's first boot, so SAGE's boot-time `EnsureJudgeModel`
+/// never starts the 833 MB pull that a turn's end cancels.
+#[test]
+fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
+    let dir = scratch("seed-judge-model");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    // The operator/shared store under the scratch `$HOME`. `JACK_CONFIG_DIR` is the install's own
+    // home, so `<dir>/.jack/sage/ollama-models` is a SOURCE, not the install store
+    // (`<dir>/sage/ollama-models`).
+    let source = dir.join(".jack").join("sage").join("ollama-models");
+    let source_manifest = write_judge_store(&source, None);
+    let source_bytes = std::fs::read(&source_manifest).expect("source manifest");
+
+    let mut jack = base_command(&dir, "jack-seed.err", &routes, &env_record, &embed_url)
+        .spawn()
+        .expect("spawn jack");
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed.err"]);
+
+    let install = dir.join("sage").join("ollama-models");
+    let installed = install
+        .join("manifests")
+        .join("registry.ollama.ai")
+        .join("library")
+        .join("sage-memory-judge")
+        .join("v17b");
+    assert_eq!(
+        std::fs::read(&installed).expect("seeded manifest"),
+        source_bytes,
+        "the pinned manifest must be in THIS install's store"
+    );
+    for (sha, bytes) in [
+        (JUDGE_FAKE_CONFIG_SHA, JUDGE_FAKE_CONFIG),
+        (JUDGE_FAKE_MODEL_SHA, JUDGE_FAKE_MODEL),
+    ] {
+        let blob = install.join("blobs").join(format!("sha256-{sha}"));
+        assert_eq!(
+            std::fs::read(&blob).expect("seeded blob"),
+            bytes,
+            "every referenced blob must be seeded"
+        );
+    }
+    // The source store is READ ONLY: its manifest is byte-identical after the seed.
+    assert_eq!(
+        std::fs::read(&source_manifest).expect("source manifest after"),
+        source_bytes
+    );
+    // THE ASSERTION THIS TEST EXISTS FOR: the node's boot-time pull never ran.
+    assert_eq!(
+        count(&routes, "judge-download"),
+        0,
+        "the first boot must not attempt a network pull; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-seed.err")).unwrap_or_default();
+    assert!(
+        log.contains("seeded SAGE's managed judge model sage-memory-judge:v17b"),
+        "the seed must be named on the normal stream; stderr:\n{log}"
+    );
+    assert!(
+        log.contains(&install.display().to_string()),
+        "the line must name THIS install's store; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-seed.err")).unwrap_or_default()
+        );
+    }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #522: an already-complete install store is a no-op. A DIFFERENT valid source entry for the
+/// same tag proves the seed path did not run: re-seeding would replace the manifest bytes.
+#[test]
+fn an_already_seeded_judge_store_is_not_reseeded() {
+    let dir = scratch("seed-judge-noop");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let install = dir.join("sage").join("ollama-models");
+    let installed = write_judge_store(&install, None);
+    let before = std::fs::read(&installed).expect("pre-seeded manifest");
+
+    let source = dir.join(".jack").join("sage").join("ollama-models");
+    write_judge_store(&source, Some("a different store must not overwrite this"));
+
+    let mut jack = base_command(&dir, "jack-seed-noop.err", &routes, &env_record, &embed_url)
+        .spawn()
+        .expect("spawn jack");
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-noop.err"]);
+
+    assert_eq!(
+        std::fs::read(&installed).expect("manifest after"),
+        before,
+        "an already-complete store must be a no-op"
+    );
+    assert_eq!(
+        count(&routes, "judge-download"),
+        0,
+        "a complete store needs no pull; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-seed-noop.err")).unwrap_or_default();
+    assert!(
+        !log.contains("seeded SAGE's managed judge model"),
+        "no seed line for an already-present entry; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-seed-noop.err")).unwrap_or_default()
+        );
+    }
     reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
