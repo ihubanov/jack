@@ -53,6 +53,30 @@ pub const GATE_ACTIVE_ENV: &str = "JACK_SAGE_GATE_ACTIVE";
 /// (`cmd/sage-gui/local_judge.go`); Jack only supplies it.
 pub const JUDGE_MODEL: &str = "sage-memory-judge:v17b";
 
+/// Jack's GPU-first derivative of [`JUDGE_MODEL`] (#505).
+///
+/// Ollama's auto-fit decides the offload count at load time; with the reranker resident on the
+/// measured 2 GB MX130 it loaded the stock judge as **8 of 26** layers (403.27 MiB CUDA vs
+/// 638.90 MiB CPU-mapped). A model derived from the same tag with an explicit `num_gpu 99` loads
+/// **26 of 26** layers (1397 MiB used of 2048, `size_vram` 987548875 B) and does not OOM. The
+/// Ollama log line — `common_fit_params: failed to fit params to free device memory: n_gpu_layers
+/// already set by user to 99, abort` — is the runtime's own statement that the explicit PARAMETER
+/// beats auto-fit. This is an Ollama model tag in SAGE's managed runtime, not a Jack-side engine
+/// or a bundled weight file.
+pub const JUDGE_GPU_MODEL: &str = "sage-memory-judge:v17b-gpu";
+
+/// Ollama's `num_gpu` PARAMETER for "put every layer on the GPU" (#505).
+pub const JUDGE_GPU_LAYERS: u32 = 99;
+
+/// The context window the derived judge is created with (#505).
+pub const JUDGE_GPU_NUM_CTX: u32 = 4096;
+
+/// Ollama's local-model listing route (`GET`); used to check the derived tag without loading it.
+pub const OLLAMA_TAGS_PATH: &str = "/api/tags";
+
+/// Ollama's model-creation route (`POST`).
+pub const OLLAMA_CREATE_PATH: &str = "/api/create";
+
 /// The env name SAGE reads to build the local judge. Setting it is what turns the gate on; SAGE's
 /// managed Ollama is the backend, so no URL is configured.
 pub const LOCAL_JUDGE_MODEL_ENV: &str = "SAGE_LOCAL_JUDGE_MODEL";
@@ -340,6 +364,190 @@ fn snippet(text: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Which judge model SAGE should build at its next boot (#505).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeModel {
+    /// SAGE's stock tag; its managed Ollama auto-fits the offload count.
+    Stock,
+    /// Jack's derived tag with an explicit `num_gpu 99`.
+    Derived,
+}
+
+impl JudgeModel {
+    /// The tag, which is the value of [`LOCAL_JUDGE_MODEL_ENV`].
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stock => JUDGE_MODEL,
+            Self::Derived => JUDGE_GPU_MODEL,
+        }
+    }
+
+    /// Read a tag back. Anything that is not [`JUDGE_GPU_MODEL`] reads as the stock model, so an
+    /// absent or unknown recorded value never makes the health probe ask for a tag nobody built.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        if name.trim() == JUDGE_GPU_MODEL {
+            Self::Derived
+        } else {
+            Self::Stock
+        }
+    }
+}
+
+/// The pure #505 judge-model decision: which tag and why. The reason is carried into the log line
+/// when Jack keeps the stock model, so "stock" is never an unexplained default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeModelChoice {
+    /// The tag SAGE should build.
+    pub model: JudgeModel,
+    /// Why that tag won.
+    pub reason: String,
+}
+
+impl JudgeModelChoice {
+    /// The `SAGE_LOCAL_JUDGE_MODEL` value this choice selects.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.model.name()
+    }
+}
+
+/// Decide the judge model from the #505 placement plan (pure).
+///
+/// Only an effective **GPU** placement derives the explicit-offload model. A CPU placement and an
+/// unprobeable inventory both keep SAGE's stock tag: they are the arms where the engine's own
+/// behaviour is either correct (CPU) or the only honest answer (autodetect), and forcing
+/// `num_gpu 99` there would ask a CPU-only engine — or an unknown device — for a GPU.
+#[must_use]
+pub fn judge_model_choice(plan: &crate::placement::Plan) -> JudgeModelChoice {
+    use crate::placement::{ModelKind, Target};
+
+    let detail = plan.placement(ModelKind::Judge).map_or_else(
+        || "the plan carries no judge placement".to_string(),
+        |p| p.reason.clone(),
+    );
+    match plan.target(ModelKind::Judge) {
+        Target::Gpu => JudgeModelChoice {
+            model: JudgeModel::Derived,
+            reason: format!("the #505 fit places the judge on the GPU ({detail})"),
+        },
+        Target::Cpu => JudgeModelChoice {
+            model: JudgeModel::Stock,
+            reason: format!("the #505 fit keeps the judge off the GPU ({detail})"),
+        },
+        Target::Unverified => JudgeModelChoice {
+            model: JudgeModel::Stock,
+            reason: format!(
+                "the GPU inventory could not be probed ({detail}), so the engine's own autodetect \
+                 decides"
+            ),
+        },
+    }
+}
+
+/// The Modelfile that defines [`JUDGE_GPU_MODEL`] (#505).
+///
+/// This is the product definition, kept beside the tag and the create body so the three cannot
+/// drift; the wire body below is the same definition in the shape the runtime accepts.
+#[must_use]
+pub fn gpu_judge_modelfile() -> String {
+    format!(
+        "FROM {JUDGE_MODEL}\nPARAMETER num_gpu {JUDGE_GPU_LAYERS}\nPARAMETER num_ctx {JUDGE_GPU_NUM_CTX}\n"
+    )
+}
+
+/// The `POST /api/create` body for [`JUDGE_GPU_MODEL`].
+///
+/// The shape is the one the bundled Ollama 0.34.4 client itself sends for `ollama create`, captured
+/// from that binary against a loopback mock: `model` names the new tag, `from` the source model,
+/// and `parameters` an object of `PARAMETER` names to values. The same runtime's server requires
+/// `from` or `files` ("neither 'from' or 'files' was specified"), so the deprecated whole-Modelfile
+/// string form is deliberately not used; [`gpu_judge_modelfile`] remains the definition and the
+/// unit-test witness for these values.
+#[must_use]
+pub fn gpu_judge_create_body() -> Value {
+    serde_json::json!({
+        "model": JUDGE_GPU_MODEL,
+        "from": JUDGE_MODEL,
+        "parameters": { "num_gpu": JUDGE_GPU_LAYERS, "num_ctx": JUDGE_GPU_NUM_CTX },
+        "stream": false,
+    })
+}
+
+/// Whether an Ollama `/api/tags` body lists `model`.
+///
+/// Both the modern and legacy shapes name a model: current Ollama writes `name`, older bodies also
+/// carry `model`. Either exact match is a hit; a near-miss tag is not.
+#[must_use]
+pub fn tags_has_model(body: &Value, model: &str) -> bool {
+    body.get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|entry| {
+                ["name", "model"].iter().any(|key| {
+                    entry
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.trim() == model)
+                })
+            })
+        })
+}
+
+/// Ensure the derived GPU judge tag exists in the managed Ollama at `base_url`, a
+/// `http://host:port` endpoint.
+///
+/// `Ok(true)` means the tag was created now; `Ok(false)` means it was already present and nothing
+/// was written. `Err` is a named reason the caller reports before keeping SAGE's stock model — a
+/// create failure is never fatal to the session. The check is a `/api/tags` read, so an existing
+/// tag costs no model load and no re-create, and the create itself is the runtime's own
+/// `POST /api/create` (never a Jack-side file or engine).
+pub fn ensure_gpu_judge_model(base_url: &str, timeout: Duration) -> Result<bool, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("the managed-Ollama URL is empty".to_string());
+    }
+
+    let tags_url = format!("{base}{OLLAMA_TAGS_PATH}");
+    let tags = crate::http::request_timeout(&tags_url, "GET", &[], b"", timeout)
+        .map_err(|e| format!("GET {OLLAMA_TAGS_PATH}: {e}"))?;
+    if tags.status != 200 {
+        return Err(format!(
+            "GET {OLLAMA_TAGS_PATH} answered HTTP {}: {}",
+            tags.status,
+            snippet(&tags.body_text())
+        ));
+    }
+    let listed: Value = serde_json::from_slice(&tags.body)
+        .map_err(|e| format!("GET {OLLAMA_TAGS_PATH} was not JSON: {e}"))?;
+    if tags_has_model(&listed, JUDGE_GPU_MODEL) {
+        return Ok(false);
+    }
+
+    let body = serde_json::to_vec(&gpu_judge_create_body())
+        .map_err(|e| format!("serialize the {JUDGE_GPU_MODEL} Modelfile: {e}"))?;
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
+    let create_url = format!("{base}{OLLAMA_CREATE_PATH}");
+    let created = crate::http::request_timeout(&create_url, "POST", &headers, &body, timeout)
+        .map_err(|e| format!("POST {OLLAMA_CREATE_PATH}: {e}"))?;
+    if !(200..300).contains(&created.status) {
+        return Err(format!(
+            "POST {OLLAMA_CREATE_PATH} answered HTTP {}: {}",
+            created.status,
+            snippet(&created.body_text())
+        ));
+    }
+    // `stream: false` returns one JSON object. A 2xx carrying an `error` is still a failed create:
+    // Ollama reports some failures in-band rather than through the status code.
+    if let Ok(reply) = serde_json::from_slice::<Value>(&created.body) {
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
+            return Err(format!("POST {OLLAMA_CREATE_PATH} failed: {error}"));
+        }
+    }
+    Ok(true)
 }
 
 /// What the startup reconciliation must say and do about the memory gate.
@@ -722,6 +930,147 @@ mod tests {
         );
     }
 
+    /// #505: the derived tag is a PRODUCT definition — source, explicit offload, context — and the
+    /// wire body is the same definition in the shape the bundled Ollama client sends.
+    #[test]
+    fn the_gpu_judge_definition_names_the_stock_source_and_explicit_parameters() {
+        assert_ne!(
+            JUDGE_GPU_MODEL, JUDGE_MODEL,
+            "the derivative must not shadow SAGE's stock tag"
+        );
+        assert_eq!(
+            gpu_judge_modelfile(),
+            "FROM sage-memory-judge:v17b\nPARAMETER num_gpu 99\nPARAMETER num_ctx 4096\n"
+        );
+        assert_eq!(
+            gpu_judge_create_body(),
+            json!({
+                "model": "sage-memory-judge:v17b-gpu",
+                "from": "sage-memory-judge:v17b",
+                "parameters": { "num_gpu": 99, "num_ctx": 4096 },
+                "stream": false,
+            })
+        );
+        assert_eq!(JUDGE_GPU_LAYERS, 99);
+        assert_eq!(JUDGE_GPU_NUM_CTX, 4096);
+    }
+
+    #[test]
+    fn only_the_derived_tag_reads_back_as_derived() {
+        assert_eq!(JudgeModel::from_name(JUDGE_GPU_MODEL), JudgeModel::Derived);
+        assert_eq!(
+            JudgeModel::from_name(" sage-memory-judge:v17b-gpu "),
+            JudgeModel::Derived
+        );
+        assert_eq!(JudgeModel::from_name(JUDGE_MODEL), JudgeModel::Stock);
+        assert_eq!(JudgeModel::from_name("something-else"), JudgeModel::Stock);
+        assert_eq!(JudgeModel::from_name(""), JudgeModel::Stock);
+    }
+
+    fn gpu_device(index: u32, total_mib: u64, free_mib: u64) -> crate::placement::GpuDevice {
+        crate::placement::GpuDevice {
+            index,
+            name: format!("test-gpu-{index}"),
+            backend: crate::placement::Backend::Cuda,
+            total_mib,
+            free_mib,
+            compute: Some((5, 0)),
+        }
+    }
+
+    fn judge_plan(
+        devices: &[crate::placement::GpuDevice],
+        inventory: crate::placement::Inventory,
+    ) -> crate::placement::Plan {
+        crate::placement::plan(
+            &[crate::placement::ModelKind::Judge.request()],
+            devices,
+            inventory,
+            &crate::placement::Overrides::none(),
+        )
+    }
+
+    /// #505: a GPU fit derives the explicit-offload tag; a CPU fit and an unprobeable inventory
+    /// keep SAGE's stock tag, each with the reason that made it so.
+    #[test]
+    fn the_judge_model_follows_the_placement_fit() {
+        let gpu = judge_plan(
+            &[gpu_device(0, 2048, 2048)],
+            crate::placement::Inventory::Probed,
+        );
+        let choice = judge_model_choice(&gpu);
+        assert_eq!(choice.model, JudgeModel::Derived);
+        assert_eq!(choice.name(), JUDGE_GPU_MODEL);
+        assert!(
+            choice.reason.contains("GPU"),
+            "the GPU reason must name the placement: {}",
+            choice.reason
+        );
+
+        // 982 MiB of judge does not fit a 512 MiB card.
+        let cpu = judge_plan(
+            &[gpu_device(0, 512, 512)],
+            crate::placement::Inventory::Probed,
+        );
+        let choice = judge_model_choice(&cpu);
+        assert_eq!(choice.model, JudgeModel::Stock);
+        assert_eq!(choice.name(), JUDGE_MODEL);
+        assert!(
+            choice.reason.contains("off the GPU"),
+            "the CPU reason must say why stock won: {}",
+            choice.reason
+        );
+
+        let unknown = judge_plan(&[], crate::placement::Inventory::Unavailable);
+        let choice = judge_model_choice(&unknown);
+        assert_eq!(choice.model, JudgeModel::Stock);
+        assert!(
+            choice.reason.contains("could not be probed"),
+            "the unprobeable reason must name the missing inventory: {}",
+            choice.reason
+        );
+    }
+
+    #[test]
+    fn an_operator_gpu_override_also_derives_the_tag() {
+        let plan = crate::placement::plan(
+            &[crate::placement::ModelKind::Judge.request()],
+            &[gpu_device(0, 512, 512)],
+            crate::placement::Inventory::Probed,
+            &crate::placement::Overrides::none().set(
+                crate::placement::ModelKind::Judge,
+                crate::placement::Target::Gpu,
+            ),
+        );
+        let choice = judge_model_choice(&plan);
+        assert_eq!(
+            choice.model,
+            JudgeModel::Derived,
+            "an explicit GPU placement is a GPU placement: {}",
+            choice.reason
+        );
+    }
+
+    #[test]
+    fn the_tags_body_matches_the_tag_exactly() {
+        assert!(tags_has_model(
+            &json!({ "models": [{ "name": JUDGE_GPU_MODEL }] }),
+            JUDGE_GPU_MODEL
+        ));
+        // Older bodies name the entry with `model`.
+        assert!(tags_has_model(
+            &json!({ "models": [{ "model": JUDGE_GPU_MODEL }] }),
+            JUDGE_GPU_MODEL
+        ));
+        assert!(!tags_has_model(&json!({ "models": [] }), JUDGE_GPU_MODEL));
+        assert!(!tags_has_model(&json!({}), JUDGE_GPU_MODEL));
+        // A near-miss tag is not the derived model.
+        assert!(!tags_has_model(
+            &json!({ "models": [{ "name": "sage-memory-judge:v17b-gpu2" }] }),
+            JUDGE_GPU_MODEL
+        ));
+    }
+
     /// A JSON HTTP response with the body's own `Content-Length`.
     fn http_response(status: &str, body: &str) -> String {
         format!(
@@ -747,5 +1096,119 @@ mod tests {
             let _ = sock.flush();
         });
         format!("http://{addr}")
+    }
+
+    /// Serve `responses.len()` requests in order and return the loopback base URL plus every
+    /// request the stub saw (head and body), so the wire body is asserted, not assumed.
+    fn serve_many(
+        responses: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a judge stub");
+        let addr = listener.local_addr().expect("stub address");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..sep]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= sep + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                recorded
+                    .lock()
+                    .expect("stub request log")
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                drop(sock);
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// #505: an existing derived tag costs ONE read and writes nothing.
+    #[test]
+    fn an_existing_gpu_judge_tag_is_not_recreated() {
+        let (url, seen) = serve_many(vec![http_response(
+            "200 OK",
+            r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+        )]);
+        assert_eq!(
+            ensure_gpu_judge_model(&url, Duration::from_secs(5)),
+            Ok(false)
+        );
+        let requests = seen.lock().expect("request log").clone();
+        assert_eq!(requests.len(), 1, "no create call for an existing tag");
+        assert!(
+            requests[0].starts_with("GET /api/tags "),
+            "the check is a tags read: {:?}",
+            requests[0]
+        );
+    }
+
+    /// #505: an absent tag is created with the exact body the bundled Ollama client sends.
+    #[test]
+    fn a_missing_gpu_judge_tag_is_created_with_the_derived_parameter_body() {
+        let (url, seen) = serve_many(vec![
+            http_response("200 OK", r#"{"models":[]}"#),
+            http_response("200 OK", r#"{"status":"success"}"#),
+        ]);
+        assert_eq!(
+            ensure_gpu_judge_model(&url, Duration::from_secs(5)),
+            Ok(true)
+        );
+        let requests = seen.lock().expect("request log").clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /api/tags "));
+        assert!(
+            requests[1].starts_with("POST /api/create "),
+            "{:?}",
+            requests[1]
+        );
+        let body = requests[1]
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .expect("the create request carries a body");
+        let body: Value = serde_json::from_str(body).expect("the create body is JSON");
+        assert_eq!(body, gpu_judge_create_body());
+        assert_eq!(
+            body.get("parameters").and_then(|p| p.get("num_gpu")),
+            Some(&json!(99)),
+            "the explicit PARAMETER is the point of the derivative"
+        );
+    }
+
+    /// A failed create is a named error, never a silent "the tag exists".
+    #[test]
+    fn a_failed_gpu_judge_create_is_an_error() {
+        let (url, _) = serve_many(vec![
+            http_response("200 OK", r#"{"models":[]}"#),
+            http_response("500 Internal Server Error", r#"{"error":"disk full"}"#),
+        ]);
+        let error = ensure_gpu_judge_model(&url, Duration::from_secs(5))
+            .expect_err("a 500 must not read as a created tag");
+        assert!(error.contains("disk full"), "{error}");
     }
 }

@@ -183,8 +183,11 @@ layers (≈ 18/26 on the CPU). `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` change onl
 do not change the fit calculation or the offload decision. This change therefore does **not** claim
 the judge is on the GPU (and must not be described as "GPU-first" on its account): it remains
 **partially** offloaded, **8/26 layers** as measured, with the rest on the CPU. Jack does not set
-`-ngl` on SAGE's managed Ollama, and this change does not tune the offload count. A stub cannot
-prove a device offload; the 8/26 number is the supervisor's device measurement, quoted as such.
+`-ngl` on SAGE's managed Ollama, and the CUDA-cache change does not tune the offload count. The
+separate #505 judge-half model (`docs/spec/sage/sage-memory-gate.md` §2.2) does: a GPU placement
+derives a tag with an explicit `PARAMETER num_gpu 99`, measured at 26/26 layers. A stub cannot
+prove a device offload; the 8/26 and 26/26 numbers are the supervisor's device measurements,
+quoted as such.
 
 **Cold start is bounded, then off the session's critical path.** The operator measured a CUDA cold
 readiness of **33,979 ms** (first answer, model load and kernel warm-up included) against ~775 ms

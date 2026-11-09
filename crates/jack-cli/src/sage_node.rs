@@ -1927,6 +1927,12 @@ pub(crate) fn ensure() -> Result<String, String> {
     // failed install/start is never replaced by a later green read without a trace. An attacher
     // prepares nothing (it joins the node's own judge), so its arm is `Ok`.
     let mut judge_prep: Result<(), String> = Ok(());
+    // #505 judge half: the tag the node was last told to build. The FIRST boot always carries
+    // SAGE's stock tag (the managed Ollama has not answered yet, so the derived tag cannot be
+    // known to exist); `prepare_managed_judge` may create the derived tag and ask for one restart
+    // onto it. The health probe and the sentinel record below use the SAME tag, so they never
+    // measure a model the node is not serving.
+    let mut judge_model = judge_server::JudgeModel::Stock;
     // #448: did this process MEASURE that recall has a semantic tier? `None` is "no record" (an
     // attacher joined a node whose sentinel predates the embed record); then the shipped
     // provisioning behaviour is kept rather than inventing a verdict.
@@ -2000,10 +2006,17 @@ pub(crate) fn ensure() -> Result<String, String> {
         // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
         let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
         let judge_library = placement_plan.judge_library();
+        // #505 judge half: what the fit wants the node to build. The first boot below deliberately
+        // carries the STOCK tag: the managed Ollama has not answered yet, so a derived tag cannot
+        // be known to exist, and booting onto a missing tag would leave SAGE's `EnsureJudgeModel`
+        // with nothing to load. `prepare_managed_judge` creates/verifies the derivative once the
+        // engine answers and asks for the single restart that applies it.
+        let judge_intent = judge_server::judge_model_choice(&placement_plan);
         if let Err(e) = start_locked(
             &home,
             rerank_max_candidates,
             judge_library,
+            judge_model.name(),
             rerank_target.as_ref(),
         ) {
             // The node never came up: do not leave its embedder (or reranker) running unattached.
@@ -2031,27 +2044,32 @@ pub(crate) fn ensure() -> Result<String, String> {
             && may_provision_judge(embed_up, judge_server::gate_requested())
         {
             match sentinel_addr(&home) {
-                Some(addr) => match prepare_managed_judge(&addr, &home, judge_library) {
-                    Ok(true) => {
-                        if let Err(e) = restart_node_for_judge(
-                            &home,
-                            rerank_max_candidates,
-                            judge_library,
-                            rerank_target.as_ref(),
-                        ) {
-                            if let Some(server) = take_embed_local() {
-                                let _ = server.stop();
+                Some(addr) => {
+                    match prepare_managed_judge(&addr, &home, judge_library, &judge_intent) {
+                        Ok(setup) => {
+                            judge_model = setup.model;
+                            if setup.restart {
+                                if let Err(e) = restart_node_for_judge(
+                                    &home,
+                                    rerank_max_candidates,
+                                    judge_library,
+                                    setup.model.name(),
+                                    rerank_target.as_ref(),
+                                ) {
+                                    if let Some(server) = take_embed_local() {
+                                        let _ = server.stop();
+                                    }
+                                    if let Some(server) = jack_rerank.take() {
+                                        server.stop();
+                                    }
+                                    return Err(e);
+                                }
                             }
-                            if let Some(server) = jack_rerank.take() {
-                                server.stop();
-                            }
-                            return Err(e);
+                            Ok(())
                         }
-                        Ok(())
+                        Err(reason) => Err(reason),
                     }
-                    Ok(false) => Ok(()),
-                    Err(reason) => Err(reason),
-                },
+                }
                 None => Err("the node sentinel carries no address".to_string()),
             }
         } else {
@@ -2097,12 +2115,22 @@ pub(crate) fn ensure() -> Result<String, String> {
         for line in placement_plan.debug_lines() {
             placement_debug(&line);
         }
+        // #505 judge half: an attacher starts and provisions nothing, but its health probe must
+        // ask for the tag the OWNER's node was booted with, not this process's plan. The sentinel
+        // records the owner's choice; an absent/older record reads as the stock tag.
+        judge_model = recorded_judge_model(&home);
     }
     // #436 S3: the gate is whatever the NODE reports it built at boot. Read it in every case —
     // the owner just started the node, an attacher joined one — and never infer it from the env
     // Jack supplied. A node that reports the gate off while Jack asked for it gets a loud line.
     if let Some(addr) = sentinel_addr(&home) {
-        reconcile_judge(&home, &addr, judge_prep, placement_plan.judge_library());
+        reconcile_judge(
+            &home,
+            &addr,
+            judge_prep,
+            placement_plan.judge_library(),
+            judge_model,
+        );
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
@@ -2540,6 +2568,14 @@ const JUDGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 /// `start-ollama` waits for `/api/tags` inside the node; SAGE's own handler budgets 75 s.
 const JUDGE_START_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The create budget for Jack's derived GPU-first judge tag (#505).
+///
+/// `POST /api/create` copies the source model's layers into a new manifest; the measured
+/// create+first-load was 18.6 s (10.0 s as a second process's first call, 1.2 s warm), so this is
+/// a runaway bound rather than the expected duration. A timeout is a fallback to the stock model,
+/// never a failed session.
+const JUDGE_CREATE_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// What one managed-Ollama status read asks Jack to do next (#436 S3 route (a)).
 ///
 /// `Nothing` is the second-Jack arm, and the one that keeps the judge singular: a status that
@@ -2573,6 +2609,16 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
     }
 }
 
+/// What the judge prep leaves the caller: the tag the node should build and whether the boot it
+/// is currently running must be repeated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JudgeSetup {
+    /// The model the next boot should build.
+    model: judge_server::JudgeModel,
+    /// Whether the node must be restarted for `model` (and/or the runtime change) to take effect.
+    restart: bool,
+}
+
 /// Ask the node to prepare SAGE's managed Ollama (#436 S3 route (a)).
 ///
 /// Called ONLY by the process that started the node (the `!already_running` branch of
@@ -2580,10 +2626,13 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
 /// function. That, plus [`JudgePrep::Nothing`], is what makes the judge one instance per device:
 /// no later Jack can install or start a second one.
 ///
-/// `Ok(true)` means the runtime had to be installed, started, or **restarted with the planned
-/// backend** NOW, so the node's boot predates that change and must be repeated for SAGE's
-/// `EnsureJudgeModel` to run. `Ok(false)` means the managed runtime was already in place. `Err` is
-/// a named reason the gate cannot be prepared; the caller reports it and keeps the node running.
+/// `Ok(JudgeSetup)` means the runtime is ready and names the model the node should build plus
+/// whether its current boot must be repeated. `restart` is true both when the runtime had to be
+/// installed, started, or **restarted with the planned backend** NOW (the node's boot predates the
+/// change) and when the derived GPU-first tag is ready but the boot in progress carries the stock
+/// tag. `Err` is a named reason the gate cannot be prepared; the caller reports it and keeps the
+/// node running. A failed derived-model create is deliberately NOT that error — it must never fail
+/// session start — so the setup falls back to the stock model with a loud reason.
 ///
 /// #452/#505: "in place" is not the same as "the engine Jack planned". SAGE's `Start` adopts any
 /// healthy loopback API, so an orphaned engine keeps its old environment; a `Nothing` prep is
@@ -2595,7 +2644,8 @@ fn prepare_managed_judge(
     addr: &str,
     home: &Path,
     judge_library: Option<&str>,
-) -> Result<bool, String> {
+    intent: &judge_server::JudgeModelChoice,
+) -> Result<JudgeSetup, String> {
     let (code, body) = http_request_operator(
         addr,
         "GET",
@@ -2617,6 +2667,7 @@ fn prepare_managed_judge(
         status.running,
         status.install_supported
     ));
+    let mut runtime_changed = false;
     match judge_prep(status) {
         JudgePrep::Nothing => {
             // #509: `ollama_running` is the node's probe of the DEVICE-WIDE loopback port, so it
@@ -2645,7 +2696,6 @@ fn prepare_managed_judge(
                          ({}); no install/start",
                         planned_library_name(judge_library)
                     ));
-                    return Ok(false);
                 }
                 (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
                     judge_debug(&format!(
@@ -2663,7 +2713,7 @@ fn prepare_managed_judge(
                         "managed Ollama restarted with the planned backend and cost knobs; the \
                          node will be restarted once so SAGE builds its judge",
                     );
-                    return Ok(true);
+                    runtime_changed = true;
                 }
                 (judge_server::AdoptedBackend::Unknown, _)
                 | (judge_server::AdoptedBackend::Mismatch, None) => {
@@ -2671,56 +2721,66 @@ fn prepare_managed_judge(
                         "could not verify the adopted managed Ollama's backend (an unreadable \
                          environment); leaving it running",
                     );
-                    return Ok(false);
                 }
             }
         }
         JudgePrep::Unsupported => {
             return Err("this node build does not support a managed Ollama runtime".to_string())
         }
-        JudgePrep::Install | JudgePrep::Start => {}
-    }
-    if !status.engine_installed {
-        judge_debug(&format!(
-            "installing SAGE's managed Ollama through {}",
-            judge_server::OLLAMA_INSTALL_PATH
-        ));
-        let (code, body) = http_post_operator_stream(
-            addr,
-            judge_server::OLLAMA_INSTALL_PATH,
-            JUDGE_INSTALL_TIMEOUT,
-        )
-        .ok_or_else(|| {
-            format!(
-                "the node did not answer {}",
-                judge_server::OLLAMA_INSTALL_PATH
-            )
-        })?;
-        if code != 200 {
-            return Err(operator_refusal(code, judge_server::OLLAMA_INSTALL_PATH));
-        }
-        if !body.lines().any(|line| line.trim() == "done: 0") {
-            let reason = body
-                .lines()
-                .rev()
-                .find(|line| line.starts_with("error:"))
-                .unwrap_or("the stream ended without `done: 0`");
-            return Err(format!(
-                "the managed-Ollama install did not finish: {reason}"
+        JudgePrep::Install | JudgePrep::Start => {
+            if !status.engine_installed {
+                judge_debug(&format!(
+                    "installing SAGE's managed Ollama through {}",
+                    judge_server::OLLAMA_INSTALL_PATH
+                ));
+                let (code, body) = http_post_operator_stream(
+                    addr,
+                    judge_server::OLLAMA_INSTALL_PATH,
+                    JUDGE_INSTALL_TIMEOUT,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "the node did not answer {}",
+                        judge_server::OLLAMA_INSTALL_PATH
+                    )
+                })?;
+                if code != 200 {
+                    return Err(operator_refusal(code, judge_server::OLLAMA_INSTALL_PATH));
+                }
+                if !body.lines().any(|line| line.trim() == "done: 0") {
+                    let reason = body
+                        .lines()
+                        .rev()
+                        .find(|line| line.starts_with("error:"))
+                        .unwrap_or("the stream ended without `done: 0`");
+                    return Err(format!(
+                        "the managed-Ollama install did not finish: {reason}"
+                    ));
+                }
+                judge_debug("the managed Ollama install finished (`done: 0`)");
+            }
+            // Install and Start both need the engine running; `Nothing` did not come through here,
+            // so this cannot start a second engine.
+            judge_debug(&format!(
+                "starting SAGE's managed Ollama through {}",
+                judge_server::OLLAMA_START_PATH
             ));
+            start_managed_ollama(addr)?;
+            judge_debug(
+                "managed Ollama started; the node will be restarted once so SAGE builds its judge",
+            );
+            runtime_changed = true;
         }
-        judge_debug("the managed Ollama install finished (`done: 0`)");
     }
-    // Both remaining arms reach the start call: a fresh install needs the engine started, and
-    // `Start` means it is installed but down. `Nothing` returned above, so this cannot start a
-    // second engine.
-    judge_debug(&format!(
-        "starting SAGE's managed Ollama through {}",
-        judge_server::OLLAMA_START_PATH
-    ));
-    start_managed_ollama(addr)?;
-    judge_debug("managed Ollama started; the node will be restarted once so SAGE builds its judge");
-    Ok(true)
+    // The managed engine answers in every arm now (`Nothing`) or was just started (Install/Start),
+    // so the derived tag can be checked/created. #505: the derived model is attempted only after
+    // the engine is reachable, and a failure falls back to the stock tag loudly rather than
+    // failing the session.
+    let setup = ensure_judge_model(home, intent);
+    Ok(JudgeSetup {
+        model: setup.model,
+        restart: runtime_changed || setup.restart,
+    })
 }
 
 /// Ask the node to spawn its managed Ollama (the route first-run provisioning already uses).
@@ -2774,6 +2834,91 @@ fn managed_judge_url(home: &Path) -> String {
         .and_then(|v| v.get(JUDGE_KEY)?.get("url")?.as_str().map(str::to_string))
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| judge_server::DEFAULT_OLLAMA_URL.to_string())
+}
+
+/// #505 judge half: make sure the node's next boot can build the derived GPU-first judge model.
+///
+/// Only a GPU placement wants the derivative. Every other arm — a CPU fit, an unprobeable device
+/// inventory — keeps SAGE's stock tag and records the reason. When the derivative is wanted, the
+/// tag is checked against the managed Ollama's own `/api/tags` and created only when absent; an
+/// existing tag is not recreated. A create/verify FAILURE is never fatal to the session: it falls
+/// back to the stock tag with a loud line, because a stock judge that runs beats a derived judge
+/// that stops the turn from starting.
+fn ensure_judge_model(home: &Path, intent: &judge_server::JudgeModelChoice) -> JudgeSetup {
+    if intent.model != judge_server::JudgeModel::Derived {
+        judge_debug(&format!(
+            "jack: keeping SAGE's stock judge model {} — {}",
+            judge_server::JUDGE_MODEL,
+            intent.reason
+        ));
+        return JudgeSetup {
+            model: judge_server::JudgeModel::Stock,
+            restart: false,
+        };
+    }
+
+    let url = managed_judge_url(home);
+    match judge_server::ensure_gpu_judge_model(&url, JUDGE_CREATE_TIMEOUT) {
+        Ok(created) => {
+            if created {
+                judge_line(format!(
+                    "jack: created the GPU-first judge model {} in SAGE's managed Ollama ({}); it \
+                     forces num_gpu={} and num_ctx={} — {}",
+                    judge_server::JUDGE_GPU_MODEL,
+                    url,
+                    judge_server::JUDGE_GPU_LAYERS,
+                    judge_server::JUDGE_GPU_NUM_CTX,
+                    intent.reason
+                ));
+            } else {
+                judge_debug(&format!(
+                    "jack: the GPU-first judge model {} is already present in SAGE's managed \
+                     Ollama; not recreating it",
+                    judge_server::JUDGE_GPU_MODEL
+                ));
+            }
+            judge_debug(&format!(
+                "jack: restarting the SAGE node once so it builds {}",
+                judge_server::JUDGE_GPU_MODEL
+            ));
+            JudgeSetup {
+                model: judge_server::JudgeModel::Derived,
+                // The first boot always carried the stock tag; applying the derivative IS the
+                // restart's purpose.
+                restart: true,
+            }
+        }
+        Err(reason) => {
+            judge_line(format!(
+                "jack: could not create the GPU-first judge model {} in SAGE's managed Ollama \
+                 ({reason}); keeping SAGE's stock judge model {} (auto-fit) — {}",
+                judge_server::JUDGE_GPU_MODEL,
+                judge_server::JUDGE_MODEL,
+                intent.reason
+            ));
+            JudgeSetup {
+                model: judge_server::JudgeModel::Stock,
+                restart: false,
+            }
+        }
+    }
+}
+
+/// The judge tag the OWNER told the running node to build, from the sentinel's `judge` record
+/// (#505).
+///
+/// An attacher did not boot the node, so its own placement plan cannot answer this: the owner
+/// recorded the choice it applied. An absent record (an older build, or a node that has not
+/// reported yet) reads as the stock tag, which is what those nodes were booted with.
+fn recorded_judge_model(home: &Path) -> judge_server::JudgeModel {
+    read_sentinel_json(home)
+        .and_then(|v| {
+            v.get(JUDGE_KEY)?
+                .get("model")?
+                .as_str()
+                .map(judge_server::JudgeModel::from_name)
+        })
+        .unwrap_or(judge_server::JudgeModel::Stock)
 }
 
 /// #452/#505: the backend the ADOPTED managed Ollama is actually running, read from its own
@@ -2971,6 +3116,7 @@ fn restart_node_for_judge(
     home: &Path,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    judge_model: &str,
     rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     if let Some(v) = read_sentinel_json(home) {
@@ -2982,7 +3128,13 @@ fn restart_node_for_judge(
             }
         }
     }
-    start_locked(home, rerank_max_candidates, judge_library, rerank)
+    start_locked(
+        home,
+        rerank_max_candidates,
+        judge_library,
+        judge_model,
+        rerank,
+    )
 }
 
 /// Read the node's OWN gate report and make this process's state match it (#436 S3).
@@ -2998,13 +3150,21 @@ fn restart_node_for_judge(
 /// `prep` is what the first-run provisioning (`prepare_managed_judge`) did. It is carried into the
 /// sentinel even when the node's report is ON: "no judge line in --debug" was exactly how a real
 /// install's 403 stayed invisible (#447), so every setup outcome now has a witness.
-fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_library: Option<&str>) {
+fn reconcile_judge(
+    home: &Path,
+    addr: &str,
+    prep: Result<(), String>,
+    judge_library: Option<&str>,
+    judge_model: judge_server::JudgeModel,
+) {
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
     // Only a running gate is worth probing. `Ready` is the unused placeholder for the other arms.
+    // #505: probe the SAME tag the node was booted with; asking for the stock tag while it serves
+    // the derivative would load a second ~1 GB model and report the wrong engine.
     let health = match report {
-        Some(judge_server::GateReport::On) => managed_judge_health(home),
+        Some(judge_server::GateReport::On) => managed_judge_health(home, judge_model),
         _ => judge_server::JudgeHealth::Ready,
     };
     let outcome = judge_server::judge_outcome(report, asked, prep.clone(), health);
@@ -3021,15 +3181,17 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_libr
     if outcome.banner {
         judge_debug(&format!(
             "the SAGE node reports its memory gate ON (managed-ollama {})",
-            judge_server::JUDGE_MODEL
+            judge_model.name()
         ));
         // #505: the placement is a contract, so it is REPORTED, not inferred from a log. The
         // embedder's own device is on the `embedding tier …` line printed at start; this is the
         // judge half: the backend the fit calculation chose (GPU runner, CPU fallback, or the
-        // engine's own autodetect when the inventory was unprobeable).
+        // engine's own autodetect when the inventory was unprobeable) AND the tag SAGE builds.
         judge_line(format!(
-            "jack: SAGE's memory judge is placed on {}, verdicts via the managed Ollama {}{}",
+            "jack: SAGE's memory judge is placed on {}, verdicts via the managed Ollama model {} \
+             at {}{}",
             judge_placement_description(judge_library),
+            judge_model.name(),
             judge_server::DEFAULT_OLLAMA_URL,
             judge_server::JUDGE_CHAT_PATH
         ));
@@ -3054,6 +3216,7 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_libr
         outcome.active,
         outcome.notice.as_deref(),
         outcome.runtime.as_deref(),
+        judge_model,
     );
 }
 
@@ -3068,7 +3231,10 @@ fn reconcile_judge(home: &Path, addr: &str, prep: Result<(), String>, judge_libr
 /// NORMAL install keeps the shipped shared-service behaviour and probes the managed engine. With a
 /// record, the probe follows the endpoint the node's own `start-ollama` route reported, else the
 /// pinned default.
-fn managed_judge_health(home: &Path) -> judge_server::JudgeHealth {
+fn managed_judge_health(
+    home: &Path,
+    judge_model: judge_server::JudgeModel,
+) -> judge_server::JudgeHealth {
     if service_is_foreign(install_is_isolated(), managed_ollama_pid(home)) {
         let reason = foreign_managed_ollama_reason(home);
         judge_debug(&reason);
@@ -3076,7 +3242,7 @@ fn managed_judge_health(home: &Path) -> judge_server::JudgeHealth {
     }
     judge_server::probe_judge(
         &managed_judge_url(home),
-        judge_server::JUDGE_MODEL,
+        judge_model.name(),
         JUDGE_HEALTH_TIMEOUT,
     )
 }
@@ -3087,14 +3253,22 @@ fn managed_judge_health(home: &Path) -> judge_server::JudgeHealth {
 /// `runtime` is the full provisioning/health outcome, kept even when the report is ON, so a
 /// silent 403 on install/start (#447) or an unloadable judge (#448) cannot disappear behind a
 /// later green read. `None` is the healthy `prepare ok`.
-fn write_judge_report(home: &Path, enabled: bool, notice: Option<&str>, runtime: Option<&str>) {
+fn write_judge_report(
+    home: &Path,
+    enabled: bool,
+    notice: Option<&str>,
+    runtime: Option<&str>,
+    judge_model: judge_server::JudgeModel,
+) {
     let Some(v) = read_sentinel_json(home) else {
         return;
     };
     let mut object = into_object(v);
     let mut record = serde_json::json!({
         "mode": "managed-ollama",
-        "model": judge_server::JUDGE_MODEL,
+        // #505: the tag the node was ACTUALLY booted with, so an attacher's health probe asks for
+        // the model being served and a later reader never sees a hardcoded stock tag.
+        "model": judge_model.name(),
         "enabled": enabled,
     });
     if let Some(map) = record.as_object_mut() {
@@ -5094,6 +5268,7 @@ fn start_locked(
     home: &Path,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    judge_model: &str,
     rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
@@ -5116,6 +5291,7 @@ fn start_locked(
             ports,
             rerank_max_candidates,
             judge_library,
+            judge_model,
             rerank,
         ) {
             Ok(()) => return Ok(()),
@@ -5149,6 +5325,13 @@ fn start_locked(
 /// inherited by the managed Ollama (`internal/ollamad.childEnv` preserves it). With the gate off
 /// the variable is REMOVED, so a launch environment cannot pin a judge behind Jack's back.
 ///
+/// `judge_model` is the tag SAGE should build: [`judge_server::JUDGE_MODEL`] (auto-fit) on the
+/// first boot and whenever the judge is not placed on a GPU, or
+/// [`judge_server::JUDGE_GPU_MODEL`] after the derived explicit-offload tag has been created and
+/// the node is restarted onto it (#505). It is an input because the restart path must carry the
+/// choice; the FIRST boot always carries the stock tag, since the managed Ollama has not answered
+/// yet and the derived tag may not exist.
+///
 /// #474 — the judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only what
 /// the node passes down to them. Two knobs, verified in the sources that read them:
 /// `OLLAMA_KEEP_ALIVE=30m` (Ollama's server default would unload the ~1 GB judge after 5m, and
@@ -5159,20 +5342,22 @@ fn start_locked(
 /// node-environment knob, so a SAGE-managed reranker that THIS node spawns (a llama.cpp sidecar,
 /// `internal/rerankd`) also inherits the cap; a reranker already running as the device's shared
 /// sidecar keeps the environment it was launched with.
-fn apply_judge_env(cmd: &mut Command, enabled: bool, judge_library: Option<&str>) {
+fn apply_judge_env(
+    cmd: &mut Command,
+    enabled: bool,
+    judge_library: Option<&str>,
+    judge_model: &str,
+) {
     if enabled {
-        cmd.env(
-            judge_server::LOCAL_JUDGE_MODEL_ENV,
-            judge_server::JUDGE_MODEL,
-        )
-        .env(
-            judge_server::OLLAMA_KEEP_ALIVE_ENV,
-            judge_server::OLLAMA_KEEP_ALIVE,
-        )
-        .env(
-            judge_server::LLAMA_ARG_THREADS_ENV,
-            judge_server::JUDGE_THREADS,
-        );
+        cmd.env(judge_server::LOCAL_JUDGE_MODEL_ENV, judge_model)
+            .env(
+                judge_server::OLLAMA_KEEP_ALIVE_ENV,
+                judge_server::OLLAMA_KEEP_ALIVE,
+            )
+            .env(
+                judge_server::LLAMA_ARG_THREADS_ENV,
+                judge_server::JUDGE_THREADS,
+            );
         match judge_library {
             Some(library) => {
                 cmd.env(judge_server::OLLAMA_LLM_LIBRARY_ENV, library);
@@ -5221,6 +5406,7 @@ fn spawn_command(
     ports: NodePorts,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    judge_model: &str,
     rerank: Option<&RerankTarget>,
 ) -> Command {
     let mut cmd = Command::new(bin);
@@ -5237,7 +5423,12 @@ fn spawn_command(
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
-    apply_judge_env(&mut cmd, judge_server::gate_enabled(), judge_library);
+    apply_judge_env(
+        &mut cmd,
+        judge_server::gate_enabled(),
+        judge_library,
+        judge_model,
+    );
     // #506: the CUDA JIT cache. The managed Ollama (the judge) inherits the NODE's environment, so
     // this pair reaches its `llama-server` runner; Jack's own reranker engine sets the same pair
     // from the same directory. A warm kernel set loads in ~10 s (inside Ollama's 30 s discovery
@@ -5350,6 +5541,7 @@ fn spawn_and_wait(
     ports: NodePorts,
     rerank_max_candidates: u32,
     judge_library: Option<&str>,
+    judge_model: &str,
     rerank: Option<&RerankTarget>,
 ) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
@@ -5371,6 +5563,7 @@ fn spawn_and_wait(
         ports,
         rerank_max_candidates,
         judge_library,
+        judge_model,
         rerank,
     );
     node_cmd.stdin(Stdio::null());
@@ -5633,7 +5826,7 @@ mod tests {
         let pin = std::ffi::OsStr::new(judge_server::OLLAMA_LLM_LIBRARY_ENV);
 
         let mut gpu = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut gpu, true, Some("cuda_v12"));
+        apply_judge_env(&mut gpu, true, Some("cuda_v12"), judge_server::JUDGE_MODEL);
         let entries: Vec<_> = gpu.get_envs().filter(|(k, _)| *k == pin).collect();
         assert_eq!(
             entries.len(),
@@ -5647,7 +5840,12 @@ mod tests {
         );
 
         let mut cpu = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut cpu, true, Some(judge_server::OLLAMA_CPU_LIBRARY));
+        apply_judge_env(
+            &mut cpu,
+            true,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            judge_server::JUDGE_MODEL,
+        );
         assert_eq!(
             env_of(&cpu, judge_server::OLLAMA_LLM_LIBRARY_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::OLLAMA_CPU_LIBRARY)),
@@ -5656,17 +5854,49 @@ mod tests {
 
         // An unprobeable inventory must not fabricate a CPU pin: no value means autodetect.
         let mut auto = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut auto, true, None);
+        apply_judge_env(&mut auto, true, None, judge_server::JUDGE_MODEL);
         assert!(
             env_of(&auto, judge_server::OLLAMA_LLM_LIBRARY_ENV).is_none(),
             "an unverified placement pins nothing"
         );
 
         let mut off = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut off, false, Some("cuda_v12"));
+        apply_judge_env(&mut off, false, Some("cuda_v12"), judge_server::JUDGE_MODEL);
         assert!(
             off.get_envs().all(|(k, value)| k != pin || value.is_none()),
             "with the gate off the placement is removed, not inherited"
+        );
+    }
+
+    /// #505 judge half: `SAGE_LOCAL_JUDGE_MODEL` is the CHOSEN tag, not a constant. The first boot
+    /// and every non-GPU plan carry SAGE's stock tag; the restart onto the derivative carries the
+    /// derived name. The gate-off arm still removes the variable entirely (asserted above).
+    #[test]
+    fn the_node_carries_the_chosen_judge_model_tag() {
+        let mut derived = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(
+            &mut derived,
+            true,
+            Some("cuda_v12"),
+            judge_server::JUDGE_GPU_MODEL,
+        );
+        assert_eq!(
+            env_of(&derived, judge_server::LOCAL_JUDGE_MODEL_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::JUDGE_GPU_MODEL)),
+            "the restart must boot the node onto the derived GPU-first tag"
+        );
+
+        let mut stock = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(
+            &mut stock,
+            true,
+            Some("cuda_v12"),
+            judge_server::JUDGE_MODEL,
+        );
+        assert_eq!(
+            env_of(&stock, judge_server::LOCAL_JUDGE_MODEL_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::JUDGE_MODEL)),
+            "a non-GPU plan keeps SAGE's stock tag"
         );
     }
 
@@ -5676,7 +5906,12 @@ mod tests {
     #[test]
     fn the_managed_judge_carries_its_keep_alive_and_thread_cap() {
         let mut on = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut on, true, Some(judge_server::OLLAMA_CPU_LIBRARY));
+        apply_judge_env(
+            &mut on,
+            true,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            judge_server::JUDGE_MODEL,
+        );
         assert_eq!(
             env_of(&on, judge_server::OLLAMA_KEEP_ALIVE_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::OLLAMA_KEEP_ALIVE))
@@ -5689,7 +5924,12 @@ mod tests {
         assert_eq!(judge_server::JUDGE_THREADS, "4");
 
         let mut off = Command::new("/nonexistent/sage-gui");
-        apply_judge_env(&mut off, false, Some(judge_server::OLLAMA_CPU_LIBRARY));
+        apply_judge_env(
+            &mut off,
+            false,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            judge_server::JUDGE_MODEL,
+        );
         assert!(
             env_of(&off, judge_server::OLLAMA_KEEP_ALIVE_ENV).is_none(),
             "the gate-off arm must not force a keep-alive on the managed runtime"
@@ -5792,6 +6032,7 @@ mod tests {
             ports,
             RERANK_MAX_CANDIDATES_CPU,
             None,
+            judge_server::JUDGE_MODEL,
             None,
         );
         let has = cmd
@@ -5815,7 +6056,7 @@ mod tests {
         let mut on = Command::new("/nonexistent/sage-gui");
         on.env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
             .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
-        apply_judge_env(&mut on, true, Some("cuda_v12"));
+        apply_judge_env(&mut on, true, Some("cuda_v12"), judge_server::JUDGE_MODEL);
         assert_eq!(
             env_of(&on, "SAGE_LOCAL_JUDGE_MODEL").as_deref(),
             Some(std::ffi::OsStr::new(jack_sage::judge_server::JUDGE_MODEL))
@@ -5833,7 +6074,7 @@ mod tests {
         )
         .env("SAGE_HUNCH_URL", "http://127.0.0.1:12401")
         .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts");
-        apply_judge_env(&mut off, false, Some("cuda_v12"));
+        apply_judge_env(&mut off, false, Some("cuda_v12"), judge_server::JUDGE_MODEL);
         assert!(
             env_of(&off, "SAGE_LOCAL_JUDGE_MODEL").is_none(),
             "with the switch OFF even an inherited model name must not enable the gate"
@@ -5957,6 +6198,7 @@ mod tests {
             test_ports(),
             RERANK_MAX_CANDIDATES_GPU,
             None,
+            judge_server::JUDGE_MODEL,
             None,
         );
         let entries: Vec<_> = cmd
@@ -6090,6 +6332,7 @@ mod tests {
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
             None,
+            judge_server::JUDGE_MODEL,
             None,
         );
         assert_eq!(
@@ -6160,6 +6403,7 @@ mod tests {
             test_ports(),
             RERANK_MAX_CANDIDATES_CPU,
             None,
+            judge_server::JUDGE_MODEL,
             None,
         );
         assert!(

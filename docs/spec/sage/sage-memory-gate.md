@@ -27,23 +27,26 @@ default: tasks never reach the judge and lifecycle noise is filtered before writ
 The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
 disables it per device. When it is on, Jack:
 
-1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b`,
-   the CPU placement pin `OLLAMA_LLM_LIBRARY=cpu` (#452), and the cost pair
-   `OLLAMA_KEEP_ALIVE=30m` + `LLAMA_ARG_THREADS=4` (#474, §2.1), and
-   removes any inherited `SAGE_HUNCH_URL` / `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE
-   prefer a judge *service* over its managed judge). The node environment also carries the
-   shared CUDA JIT cache pair — `CUDA_CACHE_PATH=<config home>/cuda-cache` and
-   `CUDA_CACHE_MAXSIZE=4294967296` (#506) — which SAGE's managed Ollama (and its `llama-server`
-   runner) inherits; an operator's own value wins and a missing half is still supplied. With the
-   switch off the model name and the CPU pin are removed and the cost pair is not set, so a launch
-   environment cannot enable the gate behind Jack's back; the cache pair is set either way because
-   Jack's reranker engine (a separate consumer) needs it too. A true first-ever cold JIT (~145 s
-   in the supervisor's probe) is outside Ollama's 30 s discovery watchdog, so on a cold cache the
-   judge is UNAVAILABLE for that session: writes are HELD (fail-closed, #272) with the loud
-   notice, never silently accepted. The cache pair changes only the JIT time: the supervisor's
-   2026-11-09 measurement with the reranker resident found Ollama's auto-fit offloaded **8 of 26**
-   judge layers (≈ 18/26 on the CPU). This change does not alter that fit, so it does NOT claim
-   the judge is on the GPU: it remains partially offloaded, 8/26 layers as measured;
+1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL` naming the tag the
+   #505 placement chose (§2.2), the placement's runner pin `OLLAMA_LLM_LIBRARY` (a CUDA runner by
+   compute capability for a GPU placement, `cpu` when the judge does not fit, or absent when the
+   inventory is unprobeable), and the cost pair `OLLAMA_KEEP_ALIVE=30m` +
+   `LLAMA_ARG_THREADS=4` (#474, §2.1), and removes any inherited `SAGE_HUNCH_URL` /
+   `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE prefer a judge *service* over its managed
+   judge). The FIRST boot always carries SAGE's stock tag; after the managed Ollama answers, a GPU
+   placement creates/verifies the derived tag and restarts the node once onto it (§2.2). The node
+   environment also carries the shared CUDA JIT cache pair —
+   `CUDA_CACHE_PATH=<config home>/cuda-cache` and `CUDA_CACHE_MAXSIZE=4294967296` (#506) — which
+   SAGE's managed Ollama (and its `llama-server` runner) inherits; an operator's own value wins and
+   a missing half is still supplied. With the switch off the model name and the runner pin are
+   removed and the cost pair is not set, so a launch environment cannot enable the gate behind
+   Jack's back; the cache pair is set either way because Jack's reranker engine (a separate
+   consumer) needs it too. A true first-ever cold JIT (~145 s in the supervisor's probe) is
+   outside Ollama's 30 s discovery watchdog, so on a cold cache the judge is UNAVAILABLE for that
+   session: writes are HELD (fail-closed, #272) with the loud notice, never silently accepted. The
+   cache pair changes only the JIT time; the offload count is the separate §2.2 model, and the
+   supervisor's 2026-11-09 measurement with the reranker resident found Ollama's auto-fit offloaded
+   only **8 of 26** judge layers (≈ 18/26 on the CPU) — the reason the derivative exists;
 2. reads the node's `GET /v1/dashboard/embeddings/status`, presenting the dashboard SPA's
    **browser shape only** — `Origin` equal to the request authority plus
    `Sec-Fetch-Site: same-origin` — and **no agent identity**. The node rejects any request
@@ -81,11 +84,11 @@ disables it per device. When it is on, Jack:
    sentinel under `judge` as `{mode: "managed-ollama", model, enabled, runtime}` — a report, never
    a pid.
 
-### 2.1 The CPU judge's cost (#474)
+### 2.1 The managed judge's cost (#474)
 
-The judge runs on the CPU (#452), so its reloads and its thread fan-out are the cost the operator
-sees. Jack tunes the managed Ollama through the node environment only; SAGE still owns the engine,
-the model and every restart.
+Whether the judge is on the GPU or the CPU, its reloads and its thread fan-out are the cost the
+operator sees. Jack tunes the managed Ollama through the node environment only; SAGE still owns the
+engine, the model and every restart.
 
 * `OLLAMA_KEEP_ALIVE=30m` — Ollama's server default is 5m (`envconfig/config.go`,
   `server/sched.go:518`), and SAGE's judge request (`internal/hunch/local.go`,
@@ -119,6 +122,43 @@ of a judge setup that did not happen.
 
 The restart is a first-run cost only. A failure to prepare the runtime is never fatal: the node
 keeps running and the notice says the gate is off.
+
+### 2.2 The GPU-first derived judge model (#505)
+
+Ollama's auto-fit decides the judge's offload count at load time. Measured on the 2 GB MX130 with
+the 8082 reranker resident, the stock `sage-memory-judge:v17b` loaded **8 of 26** layers
+(403.27 MiB CUDA vs 638.90 MiB CPU-mapped). A model derived from it with an explicit
+`num_gpu 99` loaded **26 of 26** layers, 1397 MiB used of 2048, `size_vram` 987548875 B, no OOM;
+one judge call was 18.6 s on a fresh create+load, 10.0 s as a second process's first call, and
+1.2 s warm. Ollama's own log line —
+`common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user
+to 99, abort` — is the runtime stating that the explicit PARAMETER beats auto-fit.
+
+When the #505 placement's effective target for the judge is **GPU**, Jack ensures a derived tag
+exists in SAGE's managed Ollama:
+
+* tag `sage-memory-judge:v17b-gpu`, from SAGE's stock `sage-memory-judge:v17b`;
+* Modelfile `FROM sage-memory-judge:v17b`, `PARAMETER num_gpu 99`, `PARAMETER num_ctx 4096`;
+* created through the managed Ollama's own `POST /api/create`. The bundled 0.34.4 runtime's client
+  sends `{"model": "<new tag>", "from": "<source>", "parameters": {"num_gpu": 99, "num_ctx":
+  4096}}` (captured from that client against a loopback mock), and the same server requires `from`
+  or `files`; Jack sends that structured body, not the deprecated whole-Modelfile string form.
+* existence is checked with `GET /api/tags`, so an existing tag is **not** recreated and costs no
+  model load. The first boot always carries the stock tag, so applying the derivative is the single
+  node restart this step may request.
+
+The ordering is fixed: the first boot keeps `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b`; once
+the managed Ollama answers, Jack checks/creates the derivative and restarts the node once with
+`SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b-gpu`. The node is never booted onto a tag that does
+not exist.
+
+**Every other arm keeps SAGE's stock tag and logs why.** A CPU placement (the judge does not fit)
+and an unprobeable device inventory (`Target::Unverified`, where the engine's own GPU-first
+autodetect applies) do not derive a model: forcing `num_gpu 99` on a CPU plan or an unknown device
+would ask for a GPU that is not there. Any `/api/tags` or `/api/create` failure falls back to the
+stock tag with a loud reason; it never fails session start. The health probe and the sentinel's
+`judge.model` name the tag the node was actually booted with, so a probe never loads a second ~1 GB
+model.
 
 ### One judge per device
 
