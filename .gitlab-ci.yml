@@ -3461,7 +3461,7 @@ publish-route-probe:
       url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages?per_page=1"
       hdr=$(mktemp); body=$(mktemp)
       set +e
-      code=$(curl --silent --show-error --dump-header "$hdr" --output "$body" \
+      code=$(curl --silent --show-error --max-time 15 --dump-header "$hdr" --output "$body" \
         --write-out '%{http_code}' --header "JOB-TOKEN: $CI_JOB_TOKEN" "$url")
       rc=$?
       set -e
@@ -3484,7 +3484,14 @@ publish-route-probe:
         echo "publish-route-probe: FAIL the planted direct dial ALSO returned 200 — direct egress exists, so the proxy route is not discriminated" >&2
         exit 1
       fi
-      echo "publish-route-probe: RED-CONTROL direct dial refused (curl exit $neg_rc${neg:+, HTTP $neg}) — the 200 requires the proxy route"
+      # Word the control for WHAT IT MEASURED: `curl` 7 / HTTP 000 is a direct-dial FAILURE with no
+      # HTTP response at all; anything else in `neg` is a real HTTP response that merely was not 200.
+      # Calling a proxy 407/502 "refused" would mislabel the route this probe exists to prove.
+      if [ "$neg_rc" -eq 7 ] || [ "$neg" = "000" ]; then
+        echo "publish-route-probe: RED-CONTROL direct dial FAILED (curl exit $neg_rc${neg:+, HTTP $neg}) — no HTTP response; the 200 requires the proxy route"
+      else
+        echo "publish-route-probe: RED-CONTROL direct dial answered HTTP ${neg:-none} (curl exit $neg_rc) — a non-200 HTTP response, NOT a refusal; the 200 requires the proxy route"
+      fi
 
 # Gate verdict (#217) — read the JOB INVENTORY, not the pipeline badge.
 #
