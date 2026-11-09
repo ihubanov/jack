@@ -1021,6 +1021,13 @@ fn acknowledge_noop_flags(cli: &Cli) {
     );
 }
 
+/// #517: whether `--debug`/`--debug-file` may publish its path as `JACK_DYN_MEM_DEBUG_FILE`.
+/// An explicit non-empty value already in the environment wins; the flag fills only an unset or
+/// empty slot. An empty value counts as unset — the same rule `jack_config::first_set` applies.
+fn debug_file_env_is_unset(current: Option<&str>) -> bool {
+    current.is_none_or(str::is_empty)
+}
+
 fn main() -> ExitCode {
     // #396: the runtime is built by hand (not `#[tokio::main]`) so its teardown is BOUNDED. On ^D
     // the process used to block forever joining a worker stuck reading a pipe a background agent's
@@ -1376,7 +1383,15 @@ async fn run(cli: Cli) -> ExitCode {
         //
         // Safe here: this runs before the first turn and the TUI is not yet up; the only `set_var`
         // hazard is one racing a concurrent reader, and no thread reads it before this point.
-        std::env::set_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0], &path);
+        //
+        // #517: an explicit `JACK_DYN_MEM_DEBUG_FILE` wins over the flag-derived path — the flag
+        // only fills an unset or empty value. `env_first_set` already skips empty, so a resolved
+        // value here is a non-empty operator choice and must not be overwritten.
+        if debug_file_env_is_unset(
+            jack_config::env_first_set(jack_config::DYN_MEM_DEBUG_FILE_KEYS).as_deref(),
+        ) {
+            std::env::set_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0], &path);
+        }
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is
@@ -2214,6 +2229,29 @@ mod effort_tests {
             effort_error("bogus"),
             "error: option '--effort <level>' argument 'bogus' is invalid. \
              It must be one of: low, medium, high, max"
+        );
+    }
+}
+
+#[cfg(test)]
+mod debug_env_tests {
+    use super::debug_file_env_is_unset;
+
+    /// #517: an explicit non-empty `JACK_DYN_MEM_DEBUG_FILE` wins over the `--debug`-derived
+    /// path; the flag fills only an unset or empty slot.
+    #[test]
+    fn explicit_wins_and_only_an_unset_or_empty_slot_is_filled() {
+        assert!(
+            !debug_file_env_is_unset(Some("/tmp/operator.log")),
+            "an explicit non-empty value must be preserved"
+        );
+        assert!(
+            debug_file_env_is_unset(None),
+            "an unset value must be filled"
+        );
+        assert!(
+            debug_file_env_is_unset(Some("")),
+            "an empty value must be filled"
         );
     }
 }
