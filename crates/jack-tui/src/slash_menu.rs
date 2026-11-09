@@ -168,7 +168,14 @@ mod tests {
         // This is the subsequence matcher's behaviour, not prefix matching.
         assert_eq!(
             matches("/e"),
-            vec!["/exit", "/effort", "/help", "/model", "/rewind", "/review-queue"]
+            vec![
+                "/exit",
+                "/effort",
+                "/help",
+                "/model",
+                "/rewind",
+                "/review-queue"
+            ]
         );
         assert_eq!(complete("/e"), None);
         // A longer, unambiguous stem completes outright.
