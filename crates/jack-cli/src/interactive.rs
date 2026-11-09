@@ -1859,7 +1859,10 @@ pub async fn run_interactive(
                             // #436 S2: memories the gate holds are decided here, with no dashboard
                             // in the loop — `list`, `accept <id>`, `reject <id>`. A failure is
                             // reported as an error, never as an empty queue.
-                            "review" => {
+                            // #519: the built-in is `/review-queue`; `/review` is left to the
+                            // bundled diff-review skill, which a built-in of that name silently
+                            // shadowed (built-ins resolve before skills).
+                            "review-queue" => {
                                 // `cmd` may carry leading spaces (`/ review`), so slice the word
                                 // off its own start rather than the raw offset.
                                 let rest = cmd.trim_start();

@@ -1290,6 +1290,16 @@ impl<B: Backend> TuiUi<B> {
         }
         let text = self.composer.lock().unwrap().clone();
         let token = trailing_token(&text);
+        // Tab EXTENDS the token, so prefer the candidates the token is an actual prefix of; a
+        // fuzzy-but-not-prefix match must not block a real completion. This keeps `/q` → `/quit`
+        // now that `/review-queue` contains a `q` (#519). When no candidate shares the prefix
+        // (e.g. a path source), the full match set behaves exactly as before.
+        let prefixed: Vec<String> = ms
+            .iter()
+            .filter(|candidate| candidate.starts_with(token))
+            .cloned()
+            .collect();
+        let ms = if prefixed.is_empty() { ms } else { prefixed };
         let repl = match ms.as_slice() {
             [only] => only.clone(),
             many => {
@@ -10483,7 +10493,8 @@ mod tests {
     fn slash_dropdown_tracks_the_composer_and_accepts() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
         ui.set_composer("/q");
-        assert_eq!(ui.slash_menu_matches(), vec!["/quit"]);
+        // `/review-queue` also contains a `q`, so it is offered too; the first row is `/quit`.
+        assert_eq!(ui.slash_menu_matches(), vec!["/quit", "/review-queue"]);
         assert_eq!(ui.slash_accept().as_deref(), Some("/quit"));
         ui.set_composer("hello");
         assert!(
@@ -10510,7 +10521,10 @@ mod tests {
         assert_eq!(ui.slash_accept().as_deref(), Some("@src/"));
         // The command source is unaffected by a set cwd.
         ui.set_composer("/q");
-        assert_eq!(ui.slash_menu_matches(), vec!["/quit".to_string()]);
+        assert_eq!(
+            ui.slash_menu_matches(),
+            vec!["/quit".to_string(), "/review-queue".to_string()]
+        );
         // Accept replaces ONLY the trailing token, keeping the prose before it.
         ui.set_composer("look @Car");
         assert_eq!(ui.slash_accept().as_deref(), Some("look @Cargo.toml"));

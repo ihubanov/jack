@@ -2002,7 +2002,7 @@ pub(crate) fn review_decide(
     let id = memory_id.trim();
     if id.is_empty() {
         return Err(format!(
-            "review: a memory id is required — copy it from /review, e.g. /review {} <id>",
+            "review-queue: a memory id is required — copy it from /review-queue, e.g. /review-queue {} <id>",
             decision.as_str()
         ));
     }
@@ -2012,18 +2012,18 @@ pub(crate) fn review_decide(
     let note = receipt.note.trim();
     Ok(if note.is_empty() {
         format!(
-            "review: {} recorded for {}",
+            "review-queue: {} recorded for {}",
             receipt.decision, receipt.memory_id
         )
     } else {
         format!(
-            "review: {} recorded for {} — {note}",
+            "review-queue: {} recorded for {} — {note}",
             receipt.decision, receipt.memory_id
         )
     })
 }
 
-/// `/review [list | accept <id> [note] | reject <id> [note]]` — the whole operator surface in one
+/// `/review-queue [list | accept <id> [note] | reject <id> [note]]` — the whole operator surface in one
 /// place, so the TUI and the hidden `--sage-review` CLI cannot drift apart (#436 S2).
 ///
 /// # Errors
@@ -2040,7 +2040,8 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
     }
 }
 
-/// One parsed `/review` invocation, split from the I/O so the wording is testable without a node.
+/// One parsed `/review-queue` invocation, split from the I/O so the wording is testable without a
+/// node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReviewAction {
     /// Show the queue.
@@ -2056,7 +2057,7 @@ enum ReviewAction {
     },
 }
 
-/// Parse `/review`'s arguments. Pure: it never reaches the node.
+/// Parse `/review-queue`'s arguments. Pure: it never reaches the node.
 fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
     let mut words = args.split_whitespace();
     match words.next() {
@@ -2069,7 +2070,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             };
             let memory_id = words.next().ok_or_else(|| {
                 format!(
-                    "review: a memory id is required — copy it from /review, e.g. /review {} <id>",
+                    "review-queue: a memory id is required — copy it from /review-queue, e.g. /review-queue {} <id>",
                     decision.as_str()
                 )
             })?;
@@ -2080,7 +2081,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             })
         }
         Some(other) => Err(format!(
-            "review: unknown subcommand `{other}` — use `list`, `accept <id> [note]`, or \
+            "review-queue: unknown subcommand `{other}` — use `list`, `accept <id> [note]`, or \
              `reject <id> [note]`"
         )),
     }
@@ -2101,7 +2102,7 @@ pub(crate) fn review_notice() -> Option<String> {
             let n = queue.count.max(queue.items.len());
             let noun = if n == 1 { "memory is" } else { "memories are" };
             Some(format!(
-                "{n} {noun} held for review — type /review to see{}",
+                "{n} {noun} held for review — type /review-queue to see{}",
                 if queue.has_more() {
                     " them (more remain on the node)"
                 } else {
@@ -2112,7 +2113,7 @@ pub(crate) fn review_notice() -> Option<String> {
         Ok(_) => None,
         Err(err) => Some(format!(
             "warning: could not read the memory-review queue — {err}. Memories held by the gate \
-             will NOT read as none; type /review to retry."
+             will NOT read as none; type /review-queue to retry."
         )),
     }
 }
@@ -2121,11 +2122,11 @@ pub(crate) fn review_notice() -> Option<String> {
 /// commands that decide it.
 fn render_review_queue(queue: &jack_sage::ReviewQueue) -> String {
     if !queue.holds_any() {
-        return "review: no memories are held for review".to_string();
+        return "review-queue: no memories are held for review".to_string();
     }
     let n = queue.count.max(queue.items.len());
     let noun = if n == 1 { "memory" } else { "memories" };
-    let mut out = format!("review: {n} {noun} held for review");
+    let mut out = format!("review-queue: {n} {noun} held for review");
     if queue.has_more() {
         out.push_str(" (more remain on the node; this page is limited)");
     }
@@ -2170,7 +2171,7 @@ fn render_held_item(item: &jack_sage::HeldItem) -> String {
          \x20     {body}\n\
          \x20     why: {reason}\n\
          \x20     judge p_yes: {}\n\
-         \x20     /review accept {id}   ·   /review reject {id}",
+         \x20     /review-queue accept {id}   ·   /review-queue reject {id}",
         // #436 S3: the RAW `lasting` probability, never clamped or hidden. It is the number the
         // decision is actually about; a floor shim makes a different value decide, which is
         // exactly why the raw one must stay visible here.
@@ -3164,7 +3165,7 @@ mod tests {
         assert_eq!(evidence_body(&blank, true).unwrap(), None);
     }
 
-    /// `/review`'s grammar is parsed without a node: the default page, the two decisions, a
+    /// `/review-queue`'s grammar is parsed without a node: the default page, the two decisions, a
     /// free-text note, and the refusals (#436 S2).
     #[test]
     fn review_arguments_parse_into_the_three_shapes() {
@@ -3220,8 +3221,8 @@ mod tests {
         assert!(text.contains("a fact that needs a decision"), "{text}");
         assert!(text.contains("why: below the yes threshold"), "{text}");
         assert!(text.contains("judge p_yes: 0.37"), "{text}");
-        assert!(text.contains("/review accept mem-1"), "{text}");
-        assert!(text.contains("/review reject mem-1"), "{text}");
+        assert!(text.contains("/review-queue accept mem-1"), "{text}");
+        assert!(text.contains("/review-queue reject mem-1"), "{text}");
     }
 
     /// #436 S3 recovery path: a memory held because the judge was UNAVAILABLE is listed with the
@@ -3244,14 +3245,14 @@ mod tests {
             text.contains("a fact written while the judge was down"),
             "{text}"
         );
-        assert!(text.contains("/review accept mem-u"), "{text}");
-        assert!(text.contains("/review reject mem-u"), "{text}");
+        assert!(text.contains("/review-queue accept mem-u"), "{text}");
+        assert!(text.contains("/review-queue reject mem-u"), "{text}");
     }
 
     #[test]
     fn an_empty_queue_says_so_in_words() {
         let text = render_review_queue(&jack_sage::ReviewQueue::default());
-        assert_eq!(text, "review: no memories are held for review");
+        assert_eq!(text, "review-queue: no memories are held for review");
     }
 
     /// A locked payload is named as unreadable — the node refuses a decision on it — rather than

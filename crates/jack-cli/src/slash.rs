@@ -65,6 +65,10 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 /// the advertised list and the offered list cannot disagree. It must tell the TRUTH: every name
 /// here is intercepted by the interactive surface, and any other `/word` is refused by Jack rather
 /// than sent to the model (`interactive.rs`).
+///
+/// #519: the memory queue was renamed `/review` → `/review-queue` because the old name silently
+/// shadowed the bundled `review` skill. The one-line hint keeps the old name discoverable and says
+/// where it now goes.
 // gated: the reply is only spoken by the interactive (tui) surface; a default-feature build has
 // no caller and `-D warnings` refuses a dead function. `test` keeps the registry check.
 #[cfg(any(test, feature = "tui"))]
@@ -72,7 +76,8 @@ pub(crate) fn help_text() -> String {
     let names: Vec<&str> = jack_tui::slash_menu::names().collect();
     format!(
         "/help — implemented: {}, plus loaded skills. Any other /word is refused by Jack \
-         (named unimplemented); it is never sent to the model.",
+         (named unimplemented); it is never sent to the model. The memory review queue is \
+         /review-queue (formerly /review); /review now runs the bundled review skill.",
         names.join(", ")
     )
 }
@@ -200,10 +205,38 @@ mod tests {
 
     #[test]
     fn built_in_names_do_not_exist_on_the_noninteractive_surface() {
-        for name in ["help", "model", "clear", "exit", "quit"] {
+        for name in ["help", "model", "review-queue", "clear", "exit", "quit"] {
             let input = format!("/{name}");
             assert_eq!(classify(&input, &[], true), Dispatch::Unknown(name.into()));
         }
+    }
+
+    /// #519: the memory queue is `/review-queue`, NOT `/review`. The old name silently shadowed
+    /// the bundled `review` skill (the interactive resolver consults built-ins before skills), so
+    /// `/review` must resolve to the skill; the `/help` reply keeps a hint for the old name.
+    #[test]
+    fn the_memory_queue_is_review_queue_not_review() {
+        assert!(interactive_builtins().any(|name| name == "review-queue"));
+        assert!(!interactive_builtins().any(|name| name == "review"));
+        assert!(help_text().contains("/review-queue"));
+        assert!(help_text().contains("formerly /review"));
+    }
+
+    /// #519: the registry-level guard. A built-in whose name equals a bundled skill's silently
+    /// shadows that skill, because `interactive.rs` resolves `built-ins ∪ skills` with built-ins
+    /// first. Keeping the two name sets disjoint is what makes every bundled skill reachable by
+    /// the obvious `/name`.
+    #[test]
+    fn no_interactive_builtin_shadows_a_bundled_skill() {
+        use std::collections::BTreeSet;
+
+        let builtins: BTreeSet<&str> = interactive_builtins().collect();
+        let bundled: BTreeSet<&str> = jack_skills::bundled_names().into_iter().collect();
+        let collisions: Vec<&&str> = builtins.intersection(&bundled).collect();
+        assert!(
+            collisions.is_empty(),
+            "an interactive built-in shadows a bundled skill of the same name: {collisions:?}"
+        );
     }
 
     #[test]

@@ -202,7 +202,7 @@ flip rate of 0.
 **A timeout is an unavailable judge, never a verdict.** If the node's managed judge does not answer
 within its budget, the memory stays `proposed` and is listed with the node's reason ("judge
 unavailable") — it is not rejected, not lost, and not auto-accepted; §4's recall path shows it and
-`/review accept|reject` decides it. Jack does not re-ask the judge on its own: the node owns the
+`/review-queue accept|reject` decides it. Jack does not re-ask the judge on its own: the node owns the
 judge call and its Hunch retry budget (CI mirrors `timeout_s = 120`, `retries = 1`). The hold has
 no TTL, so it waits for the operator. The qualification bench treats the same event the same way:
 a timed-out item is retried once, then named `UNMEASURED` and excluded from the metrics; it is
@@ -213,7 +213,7 @@ never reported as a NOT-QUALIFIED verdict, and a run with too many unmeasured it
 
 There is no lasting-floor shim. A low score holds or rejects exactly as SAGE decides. The shim,
 `ops/hunch-zipapp-main.py`'s `shim`/`shim-selftest` subcommands, and the `JACK_JUDGE_FLOOR_SHIM`
-env are deleted from the branch and from CI. A held memory is recoverable through `/review`; a
+env are deleted from the branch and from CI. A held memory is recoverable through `/review-queue`; a
 rejected one is not, which is what the review surface and the loud unjudged-facts line exist to
 make visible.
 

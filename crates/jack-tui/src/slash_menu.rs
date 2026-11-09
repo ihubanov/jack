@@ -42,8 +42,8 @@ pub const COMMANDS: &[Command] = &[
         description: "pick or switch the session model",
     },
     Command {
-        name: "/review",
-        description: "list and decide memories the gate holds",
+        name: "/review-queue",
+        description: "list and decide memories the gate holds (formerly /review)",
     },
     Command {
         name: "/rewind",
@@ -98,10 +98,20 @@ fn is_subsequence(needle: &[char], cmd: &str) -> bool {
 /// change it: the sole match, or the longest common prefix of several — but only when that prefix
 /// is longer than `input` (otherwise Tab would do nothing and should be a no-op). `None` means
 /// "leave the composer alone".
+///
+/// Tab **extends** what was typed, so the actual-prefix matches are preferred: a command the input
+/// merely fuzzy-matches must not block a real prefix completion. This is what keeps `/q` → `/quit`
+/// now that `/review-queue` contains a `q` (#519); the fuzzy matches still populate the dropdown.
 #[must_use]
 pub fn complete(input: &str) -> Option<String> {
     let ms = matches(input);
-    match ms.as_slice() {
+    let prefixed: Vec<&'static str> = ms
+        .iter()
+        .copied()
+        .filter(|command| command.starts_with(input))
+        .collect();
+    let candidates = if prefixed.is_empty() { ms } else { prefixed };
+    match candidates.as_slice() {
         [] => None,
         [only] => Some((*only).to_string()),
         many => {
@@ -132,7 +142,9 @@ mod tests {
 
     #[test]
     fn q_tab_resolves_to_quit() {
-        assert_eq!(matches("/q"), vec!["/quit"]);
+        // `/review-queue` contains a `q`, so it is a fuzzy match too — but Tab must still extend
+        // `/q` to the command it is a prefix of (#519).
+        assert_eq!(matches("/q"), vec!["/quit", "/review-queue"]);
         assert_eq!(complete("/q").as_deref(), Some("/quit"));
     }
 
@@ -151,12 +163,19 @@ mod tests {
     #[test]
     fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
         // `/e` fuzzily matches every command whose name contains an `e` as a subsequence:
-        // `/effort`, `/exit`, `/help`, `/model`, `/review` and `/rewind`. Their common prefix is
-        // just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown disambiguates).
+        // `/effort`, `/exit`, `/help`, `/model`, `/review-queue` and `/rewind`. Their common prefix
+        // is just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown disambiguates).
         // This is the subsequence matcher's behaviour, not prefix matching.
         assert_eq!(
             matches("/e"),
-            vec!["/exit", "/effort", "/help", "/model", "/review", "/rewind"]
+            vec![
+                "/exit",
+                "/effort",
+                "/help",
+                "/model",
+                "/rewind",
+                "/review-queue"
+            ]
         );
         assert_eq!(complete("/e"), None);
         // A longer, unambiguous stem completes outright.
@@ -171,8 +190,8 @@ mod tests {
         let ranked = matches("/e");
         assert_eq!(ranked.first().copied(), Some("/exit"));
         // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
-        // `/model` (6) before `/review`/`/rewind` (7).
-        assert_eq!(ranked.last().copied(), Some("/rewind"));
+        // `/model` (6) before `/rewind` (7) before `/review-queue` (13).
+        assert_eq!(ranked.last().copied(), Some("/review-queue"));
         // Two prefix hits still fall back to shorter-first (`/exit` before `/effort`).
         assert_eq!(matches("/").first().copied(), Some("/exit"));
     }
@@ -199,7 +218,8 @@ mod tests {
     }
 
     /// #512: the menu offers EVERY command the registry serves — the direction that was broken
-    /// (`/review`, `/rewind` and `/exit` were served and advertised but absent from the menu).
+    /// (`/review` (now `/review-queue`), `/rewind` and `/exit` were served and advertised but
+    /// absent from the menu).
     #[test]
     fn the_menu_offers_every_registered_command() {
         assert_eq!(matches("/").len(), names().count());
@@ -209,5 +229,19 @@ mod tests {
                 "the menu withholds the served command {name}"
             );
         }
+    }
+
+    /// #519: the built-in that views the SAGE memory queue is `/review-queue`, not `/review` — the
+    /// name `/review` belongs to the bundled diff-review skill, and a built-in of that name
+    /// silently shadowed it (the interactive resolver consults built-ins before skills). The queue
+    /// command stays discoverable under its new, unambiguous name.
+    #[test]
+    fn review_is_not_a_builtin_name() {
+        assert!(
+            !names().any(|name| name == "/review"),
+            "a built-in named /review would shadow the bundled review skill (#519)"
+        );
+        assert!(matches("/").contains(&"/review-queue"));
+        assert_eq!(complete("/review-q").as_deref(), Some("/review-queue"));
     }
 }
